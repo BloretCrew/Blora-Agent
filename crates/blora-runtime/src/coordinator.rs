@@ -645,18 +645,29 @@ impl Runtime {
     /// Sessions whose id or title contains `query`, or whose conversation text
     /// matches it (full-text index), most recently updated first.
     pub fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>> {
+        self.search_sessions_for_user(query, None)
+    }
+
+    /// Search sessions visible to one user. Both transcript matches and
+    /// title/id matches use the same user scope, so callers cannot leak other
+    /// users' session metadata through the list endpoint.
+    pub fn search_sessions_for_user(
+        &self,
+        query: &str,
+        user_id: Option<&str>,
+    ) -> Result<Vec<SessionSummary>> {
         let needle = query.trim().to_lowercase();
+        let sessions = self.store.list_sessions_for_user(user_id)?;
         if needle.is_empty() {
-            return self.list_sessions();
+            return Ok(sessions);
         }
         let matched: std::collections::HashSet<String> = self
             .store
-            .search_transcripts(query, 200, None, None)?
+            .search_transcripts(query, 200, None, user_id)?
             .into_iter()
             .map(|hit| hit.session_id)
             .collect();
-        Ok(self
-            .list_sessions()?
+        Ok(sessions
             .into_iter()
             .filter(|summary| {
                 let hay = format!("{} {}", summary.id, summary.title.as_deref().unwrap_or(""))
@@ -4184,5 +4195,63 @@ mod tests {
         let hits = runtime.search_sessions("unique-needle-xyz").unwrap();
         assert_eq!(hits.len(), 1);
         assert!(runtime.search_sessions("no-such-text").unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_sessions_for_user_scopes_text_and_metadata_matches() {
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let (alice, _) = runtime.create_user("alice").unwrap();
+        let (bob, _) = runtime.create_user("bob").unwrap();
+        let alice_session = session(&runtime, Mode::Code, "/tmp");
+        let bob_session = session(&runtime, Mode::Code, "/tmp");
+        runtime.set_session_user(&alice_session, &alice.id).unwrap();
+        runtime.set_session_user(&bob_session, &bob.id).unwrap();
+        runtime
+            .set_session_title(&alice_session, "alpha private title", false)
+            .unwrap();
+        runtime
+            .set_session_title(&bob_session, "beta private title", false)
+            .unwrap();
+        runtime
+            .append_event(
+                &alice_session,
+                None,
+                KnownPayload::UserInput(blora_events::UserInput {
+                    text: "alice transcript needle".to_owned(),
+                }),
+            )
+            .unwrap();
+        runtime
+            .append_event(
+                &bob_session,
+                None,
+                KnownPayload::UserInput(blora_events::UserInput {
+                    text: "bob transcript needle".to_owned(),
+                }),
+            )
+            .unwrap();
+
+        let alice_text = runtime
+            .search_sessions_for_user("alice transcript needle", Some(&alice.id))
+            .unwrap();
+        assert_eq!(alice_text.len(), 1);
+        assert_eq!(alice_text[0].id, alice_session);
+        assert!(
+            runtime
+                .search_sessions_for_user("bob transcript needle", Some(&alice.id))
+                .unwrap()
+                .is_empty()
+        );
+        let alice_metadata = runtime
+            .search_sessions_for_user("private title", Some(&alice.id))
+            .unwrap();
+        assert_eq!(alice_metadata.len(), 1);
+        assert_eq!(alice_metadata[0].id, alice_session);
+        assert!(
+            runtime
+                .search_sessions_for_user("bob", Some(&alice.id))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

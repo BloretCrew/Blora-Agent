@@ -45,12 +45,6 @@ pub fn host_shell() -> HostShell {
     launch().kind
 }
 
-/// Program selected for the host shell.
-#[must_use]
-pub fn host_shell_program() -> &'static str {
-    &launch().program
-}
-
 /// Run `script` in the host shell with `workspace` as the working directory.
 pub fn shell_command(workspace: &Path, script: &str) -> Command {
     let launch = launch();
@@ -153,7 +147,7 @@ pub fn terminate_pid(pid: u32) -> std::io::Result<std::process::ExitStatus> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        if group.is_ok_and(|status| status.success()) {
+        if group.as_ref().is_ok_and(|status| status.success()) {
             return group;
         }
         command("kill")

@@ -6015,7 +6015,7 @@ fn list_session_lines(sessions: &[blora_storage::SessionSummary]) -> String {
 fn format_session_lines<'a>(
     sessions: impl Iterator<Item = &'a blora_storage::SessionSummary>,
 ) -> String {
-    let mut lines: Vec<String> = sessions
+    let lines: Vec<String> = sessions
         .map(|session| {
             format!(
                 "{}  {}  {}  {}",
@@ -6029,8 +6029,44 @@ fn format_session_lines<'a>(
     if lines.is_empty() {
         return "no sessions".to_owned();
     }
-    lines.sort();
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod session_list_order_tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn format_session_lines_preserves_recency_order() {
+        let recent = blora_storage::SessionSummary {
+            id: SessionId::generate(),
+            title: Some("recent".to_owned()),
+            workspace_path: "/tmp".to_owned(),
+            mode: Mode::Code,
+            status: blora_types::SessionStatus::Active,
+            parent_session_id: None,
+            updated_at: Utc::now(),
+            last_sequence: 2,
+        };
+        let older = blora_storage::SessionSummary {
+            id: SessionId::generate(),
+            title: Some("older".to_owned()),
+            workspace_path: "/tmp".to_owned(),
+            mode: Mode::Code,
+            status: blora_types::SessionStatus::Active,
+            parent_session_id: None,
+            updated_at: Utc::now() - chrono::Duration::hours(1),
+            last_sequence: 1,
+        };
+        let output = format_session_lines([&recent, &older].into_iter());
+        let recent_index = output.find("recent").unwrap();
+        let older_index = output.find("older").unwrap();
+        assert!(
+            recent_index < older_index,
+            "unexpected session order: {output}"
+        );
+    }
 }
 
 fn session_status(runtime: &Runtime, session_id: &SessionId) -> String {

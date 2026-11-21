@@ -1806,6 +1806,17 @@ mod tests {
     fn cancellable_pty_shell_stops_a_long_command() {
         let dir = tempfile::tempdir().unwrap();
         let backend = LocalBackend::new(Policy::new(dir.path(), true).unwrap());
+        #[cfg(not(windows))]
+        if std::process::Command::new("script")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping PTY cancellation test: `script` is unavailable");
+            return;
+        }
         let command = match host::host_shell() {
             HostShell::Cmd => "ping -n 30 127.0.0.1",
             HostShell::Posix | HostShell::PowerShell => "sleep 30",

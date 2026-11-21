@@ -829,7 +829,10 @@ async fn list_sessions(
     let user = current_user(&state, &headers)?;
     let user_id = user.as_ref().map(|item| item.id.as_str());
     let sessions = if let Some(q) = query.q.filter(|value| !value.trim().is_empty()) {
-        state.runtime.search_sessions(&q).map_err(ApiError::from)?
+        state
+            .runtime
+            .search_sessions_for_user(&q, user_id)
+            .map_err(ApiError::from)?
     } else {
         state
             .runtime
