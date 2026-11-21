@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use crate::{
-    AnthropicProvider, GeminiProvider, MockProvider, OpenAiProvider, PassportProvider, Provider,
-    ResponsesProvider,
+    AnthropicProvider, CrewRouterProvider, GeminiProvider, MockProvider, OpenAiProvider,
+    PassportProvider, Provider, ResponsesProvider,
 };
 
 /// Build a provider from `BLORA_PROVIDER` or an explicit name.
@@ -109,6 +109,12 @@ fn passport_provider(user_token: &str) -> Option<Box<dyn Provider>> {
 }
 
 fn one(kind: &str) -> Box<dyn Provider> {
+    if kind.eq_ignore_ascii_case("crewrouter") {
+        if let Ok(Some(connection)) = blora_crewrouter::load_connection() {
+            return Box::new(CrewRouterProvider { connection });
+        }
+        return Box::new(InvalidCrewRouterProvider);
+    }
     if let Some(saved) = blora_catalog::find_saved(kind) {
         return saved_provider(&saved);
     }
@@ -126,6 +132,23 @@ fn one(kind: &str) -> Box<dyn Provider> {
         _ => OpenAiProvider::from_env()
             .map(|provider| Box::new(provider) as Box<dyn Provider>)
             .unwrap_or_else(|_| Box::new(MockProvider::new())),
+    }
+}
+
+struct InvalidCrewRouterProvider;
+impl Provider for InvalidCrewRouterProvider {
+    fn name(&self) -> &str {
+        "crewrouter"
+    }
+    fn complete(
+        &self,
+        _: &crate::CompletionRequest,
+        _: &blora_types::CancelToken,
+        _: &mut dyn FnMut(crate::StreamEvent) -> blora_types::Result<()>,
+    ) -> blora_types::Result<crate::Completion> {
+        Err(blora_types::BloraError::provider(
+            "未连接 CrewRouter：请在供应商列表中配置实例地址和 API Key",
+        ))
     }
 }
 

@@ -87,4 +87,4 @@ bridge 必需函数：`api(path, options)`、`getState()`、`stored(key, fallbac
 
 本子任务已运行 `node --test scripts/web-commands.test.cjs`：15 项独立 Node 单测通过，覆盖全部 79 项 CLI 目录、别名、hint/group/顺序、以 `/` 开头的模糊匹配、核心回退、帮助窗口、权限优先级与取消、任务确认字段、参数设置和重绘、退出刷新、记忆删除、actions 危险确认、缺少确认入口、运行中限制、plan prompt 及模式/路由/本地筛选。测试用 VM 与 Mock bridge，不代表真实 HTTP 或浏览器验证。
 
-集成已完成，主任务负责运行桌面与手机浏览器验收、服务端构建与 API 回归；具体结果应以主任务报告为准。本子任务没有执行 Playwright、Rust 构建、真实 PassPort 授权、线上模型、外部 CLI 登录、真实远端 Git 推送。浏览器剪贴板仍受安全上下文与授权限制，外部内核继续由自身认证/模型配置/权限边界控制。
+集成已完成，主任务负责运行桌面与手机浏览器验收、服务端构建与 API 回归；具体结果应以主任务报告为准。本子任务没有执行 Playwright、真实 PassPort 授权、线上模型、外部 CLI 登录、真实远端 Git 推送。CrewRouter 连接面板通过 workbench 服务端代理保存凭据，模型搜索读取当前用户/Team 可见模型并分页；切换会在确认后保留原回退顺序、将所选模型置首。服务端仅选定已明确关联的本人 Key，需 `models.read`、`keys.read`、`keys.secret`、`keys.write`，且会影响复用该 Key 的客户端。浏览器剪贴板仍受安全上下文与授权限制，外部内核继续由自身认证/模型配置/权限边界控制。

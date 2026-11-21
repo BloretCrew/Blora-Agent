@@ -13,6 +13,7 @@ members = [
     "crates/blora-imagine",
     "crates/blora-web",
     "crates/blora-catalog",
+    "crates/blora-crewrouter",
     "crates/blora-model",
     "crates/blora-runtime",
     "crates/blora-harness",
@@ -46,6 +47,7 @@ blora-tools = { path = "crates/blora-tools" }
 blora-imagine = { path = "crates/blora-imagine" }
 blora-web = { path = "crates/blora-web" }
 blora-catalog = { path = "crates/blora-catalog" }
+blora-crewrouter = { path = "crates/blora-crewrouter" }
 blora-model = { path = "crates/blora-model" }
 blora-runtime = { path = "crates/blora-runtime" }
 blora-harness = { path = "crates/blora-harness" }

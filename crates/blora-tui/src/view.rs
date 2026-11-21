@@ -66,6 +66,15 @@ pub enum ProviderPane {
     Models,
 }
 
+#[derive(Clone, Debug)]
+pub struct RoutingConfirmation {
+    pub model_id: String,
+    pub queue: Vec<String>,
+    pub key_name: String,
+    pub key_id: String,
+    pub harness: Option<String>,
+}
+
 /// Model-provider switch dialog shown via `/provider` with no arguments.
 #[derive(Clone, Debug)]
 pub struct ProviderDialog {
@@ -73,6 +82,8 @@ pub struct ProviderDialog {
     pub selected: usize,
     pub pane: ProviderPane,
     pub model_selected: usize,
+    pub confirmation: Option<RoutingConfirmation>,
+    pub error: Option<String>,
     pub fullscreen: bool,
     pub minimized: bool,
 }
@@ -542,6 +553,8 @@ pub struct FrameModel<'a> {
     pub index: usize,
     pub sidebar: &'a SidebarState,
     pub right_panel: Option<&'a crate::right_panel::RightPanel>,
+    pub mobile_drawer: MobileDrawer,
+    pub drawer_progress: f64,
     pub projection: Option<&'a SessionProjection>,
     pub pending: &'a [ApprovalRecord],
     pub input: &'a str,
@@ -590,6 +603,13 @@ pub struct FrameModel<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit {
     Transcript,
+    MobileLeftToggle,
+    MobileRightToggle,
+    MobileDrawerDismiss,
+    MobileDrawerClose,
+    MobilePanelTab(crate::right_panel::Tab),
+    MobilePanelClose(crate::right_panel::Tab),
+    MobilePanelAction,
     SidebarSession(usize),
     SidebarSettings,
     ToolSummary(Vec<usize>),
@@ -639,8 +659,8 @@ pub enum Hit {
     ProviderModelRow(usize),
     /// A row in the add-provider catalog list.
     AddProviderRow(usize),
-    /// Cycle the message-format step of the add-provider wizard.
-    AddProviderFormat,
+    /// Cycle the message format in the add-provider review step: `-1` or `1`.
+    AddProviderFormat(i8),
     /// A scheme row inside the theme picker.
     ThemeRow(usize),
     /// Auto / light / dark section tab (`0` auto, `1` light, `2` dark).
@@ -672,6 +692,13 @@ pub enum HintAction {
 #[derive(Clone, Debug, Default)]
 pub struct HitMap {
     pub sidebar: Option<Rect>,
+    pub mobile_drawer_active: bool,
+    pub mobile_left_toggle: Option<Rect>,
+    pub mobile_right_toggle: Option<Rect>,
+    pub mobile_drawer_dismiss: Option<Rect>,
+    pub mobile_drawer_close: Option<Rect>,
+    pub mobile_drawer_actions: Vec<(Rect, crate::right_panel::Action)>,
+    pub mobile_left_rows: Vec<(Rect, Hit)>,
     pub sidebar_projects: Option<Rect>,
     pub sidebar_sessions: Option<Rect>,
     pub sidebar_project_max: usize,
@@ -728,6 +755,8 @@ pub struct HitMap {
     pub tool_detail_rows: Vec<(Rect, usize)>,
     /// Catalog rows of the add-provider wizard.
     pub add_provider_rows: Vec<(Rect, usize)>,
+    /// Format-cycle arrows of the add-provider review step.
+    pub add_provider_formats: Vec<(Rect, i8)>,
     /// Scheme rows of the theme picker.
     pub theme_rows: Vec<(Rect, usize)>,
     /// Auto / light / dark section tabs.
@@ -744,6 +773,52 @@ impl HitMap {
     pub fn hit(&self, col: u16, row: u16) -> Option<Hit> {
         if self.modal && !self.modal_area.is_some_and(|rect| contains(rect, col, row)) {
             return None;
+        }
+        if self.mobile_drawer_active {
+            if self
+                .mobile_drawer_close
+                .is_some_and(|rect| contains(rect, col, row))
+            {
+                return Some(Hit::MobileDrawerClose);
+            }
+            if self
+                .mobile_drawer_dismiss
+                .is_some_and(|rect| contains(rect, col, row))
+            {
+                return Some(Hit::MobileDrawerDismiss);
+            }
+            if let Some((_, hit)) = self
+                .mobile_left_rows
+                .iter()
+                .find(|(rect, _)| contains(*rect, col, row))
+            {
+                return Some(hit.clone());
+            }
+            if let Some((_, action)) = self
+                .mobile_drawer_actions
+                .iter()
+                .find(|(rect, _)| contains(*rect, col, row))
+            {
+                return Some(match action {
+                    crate::right_panel::Action::Tab(tab) => Hit::MobilePanelTab(*tab),
+                    crate::right_panel::Action::Close(tab) => Hit::MobilePanelClose(*tab),
+                    crate::right_panel::Action::Collapse => Hit::MobileDrawerClose,
+                    _ => Hit::MobilePanelAction,
+                });
+            }
+            return None;
+        }
+        if self
+            .mobile_left_toggle
+            .is_some_and(|rect| contains(rect, col, row))
+        {
+            return Some(Hit::MobileLeftToggle);
+        }
+        if self
+            .mobile_right_toggle
+            .is_some_and(|rect| contains(rect, col, row))
+        {
+            return Some(Hit::MobileRightToggle);
         }
         for (rect, hit) in &self.sidebar_rows {
             if contains(*rect, col, row) {
@@ -830,6 +905,11 @@ impl HitMap {
         for (rect, idx) in &self.provider_rows {
             if contains(*rect, col, row) {
                 return Some(Hit::ProviderRow(*idx));
+            }
+        }
+        for (rect, delta) in &self.add_provider_formats {
+            if contains(*rect, col, row) {
+                return Some(Hit::AddProviderFormat(*delta));
             }
         }
         for (rect, idx) in &self.add_provider_rows {
@@ -1012,13 +1092,43 @@ fn contains(rect: Rect, col: u16, row: u16) -> bool {
         && row < rect.y.saturating_add(rect.height)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct SidebarState {
     pub projects: usize,
     pub sessions: usize,
     active: Option<String>,
     workspace: Option<String>,
     height: u16,
+    drawer: std::cell::Cell<MobileDrawer>,
+    drawer_progress: std::cell::Cell<f64>,
+    pub(crate) notice_scroll: std::cell::Cell<usize>,
+    pub(crate) notice_max: std::cell::Cell<usize>,
+    notice_body: std::cell::RefCell<String>,
+}
+
+impl Clone for SidebarState {
+    fn clone(&self) -> Self {
+        Self {
+            projects: self.projects,
+            sessions: self.sessions,
+            active: self.active.clone(),
+            workspace: self.workspace.clone(),
+            height: self.height,
+            drawer: std::cell::Cell::new(self.drawer.get()),
+            drawer_progress: std::cell::Cell::new(self.drawer_progress.get()),
+            notice_scroll: self.notice_scroll.clone(),
+            notice_max: self.notice_max.clone(),
+            notice_body: self.notice_body.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MobileDrawer {
+    #[default]
+    None,
+    Left,
+    Right,
 }
 
 pub(crate) fn canvas_regions(area: Rect) -> (Option<Rect>, Rect) {
@@ -1047,6 +1157,18 @@ fn sidebar_session_indices(sessions: &[SessionSummary], workspace: &Path) -> Vec
 }
 
 impl SidebarState {
+    pub fn drawer(&self) -> MobileDrawer {
+        self.drawer.get()
+    }
+    pub fn set_drawer(&self, drawer: MobileDrawer) {
+        self.drawer.set(drawer);
+    }
+    pub fn drawer_progress(&self) -> f64 {
+        self.drawer_progress.get()
+    }
+    pub fn set_drawer_progress(&self, progress: f64) {
+        self.drawer_progress.set(progress);
+    }
     pub fn sync(
         &mut self,
         sessions: &[SessionSummary],
@@ -1330,6 +1452,88 @@ fn render_sidebar(
     );
 }
 
+fn render_mobile_drawer(
+    frame: &mut Frame<'_>,
+    terminal: Rect,
+    model: &FrameModel<'_>,
+    drawer: MobileDrawer,
+    progress: f64,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let Some(side) = (drawer != MobileDrawer::None).then_some(drawer) else {
+        return;
+    };
+    let progress = progress.clamp(0.0, 1.0);
+    dim_region(frame.buffer_mut(), terminal, (1.0 - progress) * 0.68, theme);
+    let width = ((terminal.width as f64 * progress).round() as u16).clamp(1, terminal.width.max(1));
+    let area = match side {
+        MobileDrawer::Left => Rect::new(terminal.x, terminal.y, width, terminal.height),
+        MobileDrawer::Right => Rect::new(
+            terminal.right().saturating_sub(width),
+            terminal.y,
+            width,
+            terminal.height,
+        ),
+        MobileDrawer::None => return,
+    };
+    if progress >= 0.75 {
+        let close = Rect::new(area.x, area.y, 1, 1);
+        hits.mobile_drawer_close = Some(close);
+        hits.mobile_drawer_dismiss = match side {
+            MobileDrawer::Left => Some(Rect::new(
+                area.right().saturating_sub(1),
+                area.y,
+                terminal
+                    .right()
+                    .saturating_sub(area.right().saturating_sub(1)),
+                area.height,
+            )),
+            MobileDrawer::Right => Some(Rect::new(
+                terminal.x,
+                terminal.y,
+                area.x.saturating_sub(terminal.x),
+                terminal.height,
+            )),
+            MobileDrawer::None => None,
+        };
+    }
+    if side == MobileDrawer::Left {
+        if progress >= 0.75 {
+            hits.mobile_left_rows.clear();
+            let sidebar_area = area;
+            let mut left_hits = HitMap::default();
+            frame.render_widget(
+                Block::default().style(theme.base().bg(theme.bg_raised)),
+                area,
+            );
+            render_sidebar(frame, sidebar_area, model, theme, &mut left_hits);
+            hits.mobile_left_rows = left_hits.sidebar_rows;
+            let close = Rect::new(area.x, area.y, 1, 1);
+            frame.render_widget(Paragraph::new("×").style(theme.fg(theme.rose)), close);
+            hits.mobile_drawer_close = Some(close);
+            hits.mobile_drawer_dismiss = Some(Rect::new(
+                area.right().saturating_sub(1),
+                area.y,
+                terminal
+                    .right()
+                    .saturating_sub(area.right().saturating_sub(1)),
+                area.height,
+            ));
+        }
+    } else if progress >= 0.75 {
+        let close = Rect::new(area.x, area.y, 1, 1);
+        frame.render_widget(Paragraph::new("×").style(theme.fg(theme.rose)), close);
+        hits.mobile_drawer_close = Some(close);
+        hits.mobile_drawer_dismiss = Some(Rect::new(
+            terminal.x,
+            terminal.y,
+            area.x.saturating_sub(terminal.x),
+            terminal.height,
+        ));
+    }
+}
+
 pub fn draw(
     frame: &mut Frame<'_>,
     model: &FrameModel<'_>,
@@ -1337,61 +1541,104 @@ pub fn draw(
 ) -> HitMap {
     let theme = Theme::current();
     let terminal_area = frame.area();
+    let narrow = terminal_area.width < 100 || terminal_area.height < 18;
+    let right_narrow = terminal_area.width < 124 || terminal_area.height < 18;
+    let drawer = match model.mobile_drawer {
+        MobileDrawer::Left if narrow => MobileDrawer::Left,
+        MobileDrawer::Right if right_narrow => MobileDrawer::Right,
+        _ => MobileDrawer::None,
+    };
     let (main_area, _) = crate::right_panel::regions(
         terminal_area,
         model.right_panel.is_none_or(|panel| panel.collapsed()),
     );
-    let (sidebar, mut area) = canvas_regions(terminal_area);
+    let (sidebar, mut area) = if narrow {
+        (None, terminal_area)
+    } else {
+        canvas_regions(terminal_area)
+    };
     area.width = main_area.right().saturating_sub(area.x);
     frame.render_widget(Block::default().style(theme.base()), terminal_area);
 
     let show_slash = slash::is_open(model.input);
     let mention_height = model.mentions.map_or(0, |mentions| mentions.height());
     let show_notice = !show_slash && mention_height == 0 && model.notice.is_some();
+    if model.notice.is_none() {
+        model.sidebar.notice_body.borrow_mut().clear();
+        model.sidebar.notice_scroll.set(0);
+        model.sidebar.notice_max.set(0);
+    }
     let show_paste = !show_slash && mention_height == 0 && model.paste_preview.is_some();
     let extra = if show_slash {
         u16::try_from(model.slash_hits.len().clamp(1, slash::MAX_VISIBLE)).unwrap_or(1)
     } else if mention_height > 0 {
         mention_height
     } else if show_notice {
-        u16::try_from(model.notice.map(line_count).unwrap_or(1).clamp(1, 12)).unwrap_or(1)
+        u16::try_from((model.notice.map(line_count).unwrap_or(1) + 1).clamp(2, 12)).unwrap_or(2)
     } else if show_paste {
         u16::try_from(model.paste_preview.map(line_count).unwrap_or(1).clamp(1, 6)).unwrap_or(1)
     } else {
         0
     };
     let show_approval = !model.pending.is_empty();
-    let compact = area.height < 14;
-    let chrome_height = if compact { 5 } else { 6 };
-    let extra = extra.min(
-        area.height
-            .saturating_sub(chrome_height + u16::from(show_approval) + 3),
-    );
+    let compact = area.height < 14 || terminal_area.width < 60;
+    let tiny = area.height < 11;
+    let chrome_height = if tiny {
+        2
+    } else if compact {
+        4
+    } else {
+        6
+    };
+    let keep_approval = show_approval && !tiny;
+    let minimum_overlay = u16::from(show_slash || mention_height > 0 || show_notice);
+    let extra = if tiny {
+        if show_notice {
+            extra
+                .min(area.height.saturating_sub(5))
+                .max(minimum_overlay)
+        } else {
+            minimum_overlay.min(1)
+        }
+    } else {
+        extra
+            .min(area.height.saturating_sub(
+                chrome_height + u16::from(keep_approval) + if compact { 3 } else { 4 },
+            ))
+            .max(minimum_overlay)
+    };
 
-    let mut constraints = vec![
-        Constraint::Length(1),
-        Constraint::Length(u16::from(!compact)),
-        Constraint::Min(1),
-    ];
-    if show_approval {
+    let mut constraints = vec![Constraint::Length(1)]; // header
+    if !tiny {
+        constraints.push(Constraint::Length(1));
+    } // rule
+    constraints.push(Constraint::Min(1)); // transcript
+    if keep_approval {
         constraints.push(Constraint::Length(1));
     }
     if extra > 0 {
         constraints.push(Constraint::Length(extra));
     }
-    constraints.push(Constraint::Length(2));
-    constraints.push(Constraint::Length(1));
-    constraints.push(Constraint::Length(1));
+    constraints.push(Constraint::Length(2)); // composer
+    if !tiny {
+        constraints.push(Constraint::Length(1));
+    } // status
+    constraints.push(Constraint::Length(1)); // compact actions
 
     let chunks = Layout::vertical(constraints).split(area);
     let mut i = 0;
     let header = chunks[i];
     i += 1;
-    let rule = chunks[i];
-    i += 1;
+    let rule = if tiny {
+        Rect::new(area.x, area.y, 0, 0)
+    } else {
+        let rect = chunks[i];
+        i += 1;
+        rect
+    };
     let transcript = chunks[i];
     i += 1;
-    let approval = if show_approval {
+    let approval = if keep_approval {
         let rect = chunks[i];
         i += 1;
         Some(rect)
@@ -1407,8 +1654,13 @@ pub fn draw(
     };
     let composer = chunks[i];
     i += 1;
-    let status = chunks[i];
-    i += 1;
+    let status = if tiny {
+        Rect::new(area.x, area.bottom(), 0, 0)
+    } else {
+        let rect = chunks[i];
+        i += 1;
+        rect
+    };
     let hints = chunks[i];
 
     let mut hits = HitMap {
@@ -1417,13 +1669,16 @@ pub fn draw(
         overlay: overlay.map(inset),
         notice: show_notice,
         slash_open: show_slash,
+        mobile_drawer_active: drawer != MobileDrawer::None,
         ..HitMap::default()
     };
     if let Some(sidebar) = sidebar {
         render_sidebar(frame, sidebar, model, &theme, &mut hits);
     }
     render_header(frame, header, model, &theme, &mut hits);
-    render_rule(frame, rule, &theme);
+    if !tiny {
+        render_rule(frame, rule, &theme);
+    }
     render_transcript(
         frame,
         transcript,
@@ -1441,17 +1696,94 @@ pub fn draw(
         } else if let Some(mentions) = model.mentions.filter(|_| mention_height > 0) {
             crate::conversation::render_mentions(frame, inset(rect), mentions, &theme);
         } else if let Some(body) = model.notice {
-            render_notice(frame, rect, body, &theme);
+            render_scrollable_notice(frame, rect, body, &theme, model.sidebar);
         } else if let Some(body) = model.paste_preview {
             render_notice(frame, rect, body, &theme);
         }
     }
     render_composer(frame, composer, model, &theme, &mut hits);
-    render_status(frame, status, model, &theme);
-    render_hints(frame, hints, model, &theme, &mut hits);
+    if !tiny {
+        render_status(frame, status, model, &theme);
+    }
+    if !tiny {
+        render_hints(frame, hints, model, &theme, &mut hits);
+    } else {
+        render_hints(frame, hints, model, &theme, &mut hits);
+    }
     if let Some(panel) = model.right_panel {
-        panel.draw(frame, model, area);
+        if drawer == MobileDrawer::Right {
+            let progress = model.drawer_progress.clamp(0.0, 1.0);
+            let width = (terminal_area.width as f64 * progress)
+                .round()
+                .clamp(0.0, f64::from(terminal_area.width)) as u16;
+            let panel_area = Rect::new(
+                terminal_area.right().saturating_sub(width),
+                terminal_area.y,
+                width,
+                terminal_area.height,
+            );
+            panel.set_mobile_area(Some(panel_area));
+            panel.draw(frame, model, panel_area);
+            let close = Rect::new(
+                panel_area.x,
+                panel_area.y,
+                u16::from(width > 0),
+                u16::from(panel_area.height > 0),
+            );
+            frame.render_widget(Paragraph::new("×").style(theme.fg(theme.rose)), close);
+            hits.mobile_drawer_close = Some(close);
+            hits.mobile_drawer_actions = panel.mobile_hits();
+            hits.mobile_drawer_dismiss = Some(Rect::new(
+                terminal_area.x,
+                terminal_area.y,
+                panel_area.x.saturating_sub(terminal_area.x),
+                terminal_area.height,
+            ));
+        } else if !right_narrow {
+            panel.set_mobile_area(None);
+            panel.draw(frame, model, area);
+        } else {
+            panel.set_mobile_area(None);
+        }
         hits.side_tool_summary_rows = panel.chat_tool_rows();
+    } else if drawer == MobileDrawer::Right {
+        let close = Rect::new(
+            terminal_area.right().saturating_sub(1),
+            terminal_area.y,
+            1,
+            1,
+        );
+        frame.render_widget(Paragraph::new("×").style(theme.fg(theme.rose)), close);
+        hits.mobile_drawer_close = Some(close);
+        hits.mobile_drawer_dismiss = Some(Rect::new(
+            terminal_area.x,
+            terminal_area.y,
+            terminal_area.width.saturating_sub(1),
+            terminal_area.height,
+        ));
+    }
+    if drawer == MobileDrawer::None {
+        if narrow {
+            let toggle = Rect::new(header.x, header.y, 1, 1);
+            frame.render_widget(Paragraph::new("≡").style(theme.fg(theme.rose)), toggle);
+            hits.mobile_left_toggle = Some(toggle);
+        }
+        if right_narrow {
+            let toggle = Rect::new(header.right().saturating_sub(1), header.y, 1, 1);
+            frame.render_widget(Paragraph::new("◧").style(theme.fg(theme.rose)), toggle);
+            hits.mobile_right_toggle = Some(toggle);
+        }
+    }
+    if drawer != MobileDrawer::None {
+        render_mobile_drawer(
+            frame,
+            terminal_area,
+            model,
+            drawer,
+            model.drawer_progress,
+            &theme,
+            &mut hits,
+        );
     }
     dim_region(
         frame.buffer_mut(),
@@ -1511,7 +1843,16 @@ pub fn draw_animated(
         HitMap::default()
     };
     let depth: f64 = visuals.layers.iter().map(|layer| layer.weight(now)).sum();
-    dim_region(frame.buffer_mut(), area, depth, &theme);
+    // Quantize the full-canvas dimming separately from the dialog fade. A
+    // per-frame color change across every cell floods terminal output and can
+    // appear as tearing/flicker, especially over SSH. The dialog itself still
+    // fades continuously; the large background only needs a handful of steps.
+    dim_region(
+        frame.buffer_mut(),
+        area,
+        quantize_dialog_depth(depth),
+        &theme,
+    );
     let count = visuals.layers.len();
     for index in 0..count {
         let above: f64 = visuals.layers[index + 1..]
@@ -1548,7 +1889,9 @@ pub fn draw_animated(
                 retheme_layer(&mut layer, old, theme);
             }
             let rect = layer.area;
-            let retain = (0.72_f64.powf(above) * (0.35 + 0.65 * visual.weight(now))).max(0.35);
+            let layer_weight = quantize_dialog_weight(visual.weight(now));
+            let above = quantize_dialog_depth(above);
+            let retain = (0.72_f64.powf(above) * (0.35 + 0.65 * layer_weight)).max(0.35);
             blend_region(&mut layer, rect, retain, &theme);
             copy_region(&layer, frame.buffer_mut());
         }
@@ -2141,6 +2484,7 @@ fn render_layer(
     {
         let dialog_hits = render_add_provider_dialog(frame, area, dialog, model.pointer, &theme);
         hits.add_provider_rows = dialog_hits.add_provider_rows;
+        hits.add_provider_formats = dialog_hits.add_provider_formats;
         hits.traffic_lights = dialog_hits.traffic_lights;
         hits.modal_area = dialog_hits.modal_area;
     } else if id == DialogId::Theme
@@ -2664,6 +3008,20 @@ fn color_rgb(color: Color, fallback: Color) -> (u8, u8, u8) {
             ANSI[index]
         }
     }
+}
+
+const DIALOG_ANIMATION_STEPS: f64 = 12.0;
+// Changing every background cell at 60 fps can saturate terminal output and
+// look like flicker. Keep the smaller dialog fade smooth, but update the full
+// canvas dimming in fewer, stable steps.
+const BACKDROP_ANIMATION_STEPS: f64 = 4.0;
+
+fn quantize_dialog_weight(weight: f64) -> f64 {
+    (weight.clamp(0.0, 1.0) * DIALOG_ANIMATION_STEPS).round() / DIALOG_ANIMATION_STEPS
+}
+
+fn quantize_dialog_depth(depth: f64) -> f64 {
+    (depth.max(0.0) * BACKDROP_ANIMATION_STEPS).round() / BACKDROP_ANIMATION_STEPS
 }
 
 fn dim_region(buffer: &mut ratatui::buffer::Buffer, area: Rect, depth: f64, theme: &Theme) {
@@ -3365,7 +3723,14 @@ fn render_settings_dialog(
         1 => &[
             ("主题", model.theme_name()),
             ("配色模式", theme::scheme().as_str()),
-            ("动画效果", "启用"),
+            (
+                "减少编辑器动画",
+                if model.right_panel.is_some_and(|panel| panel.reduce_motion) {
+                    "开启"
+                } else {
+                    "关闭"
+                },
+            ),
             ("界面语言", "简体中文"),
             (
                 "消息角色标记",
@@ -4640,7 +5005,7 @@ fn slash_label(cmd: &SlashCommand) -> String {
     }
 }
 
-fn render_notice(frame: &mut Frame<'_>, area: Rect, body: &str, theme: &Theme) {
+pub(crate) fn render_notice(frame: &mut Frame<'_>, area: Rect, body: &str, theme: &Theme) {
     let inner = inset(area);
     let lines: Vec<Line> = body
         .lines()
@@ -4654,6 +5019,57 @@ fn render_notice(frame: &mut Frame<'_>, area: Rect, body: &str, theme: &Theme) {
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(theme.bg_raised)),
         inner,
+    );
+}
+
+fn render_scrollable_notice(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    body: &str,
+    theme: &Theme,
+    state: &SidebarState,
+) {
+    if *state.notice_body.borrow() != body {
+        *state.notice_body.borrow_mut() = body.to_owned();
+        state.notice_scroll.set(0);
+    }
+    let inner = inset(area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut lines = Vec::new();
+    for line in body.lines() {
+        let mut current = String::new();
+        let mut width = 0;
+        for ch in line.chars() {
+            let cells = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if width + cells > inner.width as usize && !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                width = 0;
+            }
+            current.push(ch);
+            width += cells;
+        }
+        lines.push(current);
+    }
+    let capacity = inner.height.saturating_sub(1) as usize;
+    let max = lines.len().saturating_sub(capacity);
+    state.notice_max.set(max);
+    let offset = state.notice_scroll.get().min(max);
+    state.notice_scroll.set(offset);
+    let visible = lines
+        .iter()
+        .skip(offset)
+        .take(capacity)
+        .map(|line| Line::styled(line.clone(), theme.dim()))
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        Paragraph::new(visible).style(Style::default().bg(theme.bg_raised)),
+        Rect::new(inner.x, inner.y, inner.width, capacity as u16),
+    );
+    frame.render_widget(
+        Paragraph::new(format!("{}/{} PgUp/PgDn · Esc", offset + 1, max + 1)).style(theme.dim()),
+        Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
     );
 }
 
@@ -4784,6 +5200,51 @@ fn render_provider_dialog(
         return hits;
     }
     let inner = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+    if let Some(error) = &dialog.error {
+        frame.render_widget(
+            Paragraph::new(ellipsize(error, inner.width as usize)).style(theme.fg(theme.rust)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+    }
+    if let Some(confirm) = &dialog.confirmation {
+        let [message, queue, choices] = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Min(2),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "更新 CrewRouter Key「{}」的{}模型绑定？",
+                confirm.key_name,
+                if confirm.harness.is_some() {
+                    "DeepSeek Harness 专属"
+                } else {
+                    "默认"
+                }
+            ))
+            .style(theme.rose_bold()),
+            message,
+        );
+        frame.render_widget(
+            Paragraph::new(if confirm.harness.is_some() {
+                format!("模型 {} · 专属绑定不改变默认回退队列。", confirm.model_id)
+            } else {
+                format!(
+                    "模型 {} · 生效队列：{}\n复用该 Key 的其他客户端也会受到影响。",
+                    confirm.model_id,
+                    confirm.queue.join(" → ")
+                )
+            })
+            .style(theme.base()),
+            queue,
+        );
+        frame.render_widget(
+            Paragraph::new("Enter 确认更新 · Esc 取消".to_owned()).style(theme.mute()),
+            choices,
+        );
+        return hits;
+    }
     let (left_title, right_title, left, divider, right, hint_row) = if inner.width < 60 {
         let [left_title, left, right_title, right, hint_row] = Layout::vertical([
             Constraint::Length(1),
@@ -5874,6 +6335,17 @@ fn render_add_provider_dialog(
                 theme,
             );
         }
+        AddProviderStep::CustomBase if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
+            paint_prompt_block(
+                frame,
+                body,
+                "CrewRouter 实例地址",
+                &dialog.custom_base,
+                "https://router.example.com",
+                "远端实例使用 HTTPS；本地可用 localhost HTTP",
+                theme,
+            );
+        }
         AddProviderStep::CustomBase => {
             let preview = blora_catalog::openai_base_candidates(&dialog.custom_base)
                 .into_iter()
@@ -5906,7 +6378,11 @@ fn render_add_provider_dialog(
                 "API key",
                 &masked,
                 "",
-                "只保存在本机 ~/.config/blora/providers.json",
+                if dialog.custom_id.eq_ignore_ascii_case("crewrouter") {
+                    "只保存在本机 CrewRouter 配置文件（Unix 0600）"
+                } else {
+                    "只保存在本机 ~/.config/blora/providers.json"
+                },
                 theme,
             );
         }
@@ -5917,7 +6393,20 @@ fn render_add_provider_dialog(
                 Constraint::Min(2),
             ])
             .areas(body);
-            hits.add_provider_rows.push((format_row, 0));
+            // Only the ← / → glyphs cycle the format. The whole row used to be
+            // one hit target, so hovering anywhere on it cycled the format on
+            // every mouse move and fired a model fetch each time.
+            let label_width = dialog.format.label().width() as u16;
+            let left_arrow = Rect::new(format_row.x.saturating_add(7), format_row.y, 2, 1);
+            let right_arrow = Rect::new(
+                format_row.x.saturating_add(9).saturating_add(label_width),
+                format_row.y,
+                2,
+                1,
+            )
+            .intersection(format_row);
+            hits.add_provider_formats.push((left_arrow, -1));
+            hits.add_provider_formats.push((right_arrow, 1));
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(" 格式  ", theme.mute()),
@@ -6649,7 +7138,7 @@ pub(crate) fn title_label(
         .unwrap_or_default()
 }
 
-fn line_count(text: &str) -> usize {
+pub(crate) fn line_count(text: &str) -> usize {
     text.lines().count().max(1)
 }
 
@@ -6815,6 +7304,8 @@ mod tests {
             index: 0,
             sidebar: &SidebarState::default(),
             right_panel: None,
+            mobile_drawer: MobileDrawer::None,
+            drawer_progress: 0.0,
             projection: Some(&projection),
             pending: &[],
             input: "",
@@ -6957,6 +7448,8 @@ mod tests {
                 index: 0,
                 sidebar: &SidebarState::default(),
                 right_panel: None,
+                mobile_drawer: MobileDrawer::None,
+                drawer_progress: 0.0,
                 projection: None,
                 pending: &[],
                 input: "",
@@ -7038,6 +7531,8 @@ mod tests {
             index: 0,
             sidebar: &SidebarState::default(),
             right_panel: None,
+            mobile_drawer: MobileDrawer::None,
+            drawer_progress: 0.0,
             projection: None,
             pending: &[],
             input: "手机终端输入一段很长的中文消息用于验证光标",
@@ -7199,6 +7694,8 @@ mod tests {
             index: 0,
             sidebar: &SidebarState::default(),
             right_panel: None,
+            mobile_drawer: MobileDrawer::None,
+            drawer_progress: 0.0,
             projection: None,
             pending: &[],
             input: "手机终端输入一段很长的中文消息用于验证光标",
@@ -7958,6 +8455,8 @@ mod tests {
             index: 0,
             sidebar,
             right_panel: None,
+            mobile_drawer: MobileDrawer::None,
+            drawer_progress: 0.0,
             projection: None,
             pending: &[],
             input: "",
@@ -8062,6 +8561,181 @@ mod tests {
         let (sidebar, canvas) = canvas_regions(Rect::new(5, 7, 100, 18));
         assert_eq!(sidebar, Some(Rect::new(5, 7, 28, 18)));
         assert_eq!(canvas, Rect::new(33, 7, 72, 18));
+    }
+
+    #[test]
+    fn tiny_notice_wraps_and_scrolls_to_last_line() {
+        let sidebar = SidebarState::default();
+        let mut model = sidebar_model(&[], &sidebar);
+        model.notice = Some(
+            "[session]\n中文很长的命令输出需要换行并且保持完整\nsecond\nthird\nLAST_NOTICE_LINE",
+        );
+        let (_, hits) = sidebar_frame(24, 10, &model);
+        assert!(hits.notice);
+        assert!(hits.overlay.is_some());
+        assert!(sidebar.notice_max.get() > 0);
+        sidebar.notice_scroll.set(sidebar.notice_max.get());
+        let (terminal, _) = sidebar_frame(24, 10, &model);
+        assert!(frame_text(&terminal).contains("LAST_NOTICE_LINE"));
+        model.notice = Some("new output");
+        let (terminal, _) = sidebar_frame(24, 10, &model);
+        assert_eq!(sidebar.notice_scroll.get(), 0);
+        assert!(frame_text(&terminal).contains("new output"));
+    }
+    #[test]
+    fn right_drawer_animation_zero_width_stays_inside_frame() {
+        let sidebar = SidebarState::default();
+        let mut model = sidebar_model(&[], &sidebar);
+        let panel = crate::right_panel::RightPanel::default();
+        model.right_panel = Some(&panel);
+        model.mobile_drawer = MobileDrawer::Right;
+        for (width, height) in [(24, 10), (40, 24), (80, 24)] {
+            for progress in [0.0, 0.001, 0.1, 0.5, 1.0] {
+                model.drawer_progress = progress;
+                let (_, hits) = sidebar_frame(width, height, &model);
+                let close = hits.mobile_drawer_close.unwrap();
+                assert!(close.right() <= width);
+            }
+        }
+    }
+    #[test]
+    fn right_drawer_is_reachable_at_every_hidden_panel_size() {
+        let sidebar = SidebarState::default();
+        let mut model = sidebar_model(&[], &sidebar);
+        for (width, height) in [
+            (40, 24),
+            (60, 24),
+            (80, 24),
+            (99, 24),
+            (100, 24),
+            (120, 24),
+            (123, 24),
+            (160, 17),
+        ] {
+            model.mobile_drawer = MobileDrawer::None;
+            let (_, hits) = sidebar_frame(width, height, &model);
+            let toggle = hits
+                .mobile_right_toggle
+                .expect("hidden right panel has a drawer entry");
+            assert_eq!(hits.hit(toggle.x, toggle.y), Some(Hit::MobileRightToggle));
+            assert_eq!(
+                hits.mobile_left_toggle.is_some(),
+                width < 100 || height < 18
+            );
+            model.mobile_drawer = MobileDrawer::Right;
+            model.drawer_progress = 1.0;
+            let (_, hits) = sidebar_frame(width, height, &model);
+            assert!(hits.mobile_drawer_active, "{width}x{height}");
+            assert!(hits.mobile_drawer_close.is_some());
+        }
+        model.mobile_drawer = MobileDrawer::None;
+        let (_, hits) = sidebar_frame(124, 24, &model);
+        assert!(hits.mobile_right_toggle.is_none());
+    }
+
+    #[test]
+    fn mobile_drawers_cover_canvas_and_capture_background_hits() {
+        let sidebar = SidebarState::default();
+        let mut model = sidebar_model(&[], &sidebar);
+        let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        let mut hits = HitMap::default();
+        model.mobile_drawer = MobileDrawer::Left;
+        model.drawer_progress = 1.0;
+        terminal
+            .draw(|frame| hits = draw(frame, &model, &mut TranscriptCache::default()))
+            .unwrap();
+        assert_eq!(hits.hit(0, 0), Some(Hit::MobileDrawerClose));
+        assert_eq!(hits.hit(39, 12), Some(Hit::MobileDrawerDismiss));
+        assert_eq!(hits.hit(20, 10), None);
+
+        model.mobile_drawer = MobileDrawer::Right;
+        model.drawer_progress = 1.0;
+        terminal
+            .draw(|frame| hits = draw(frame, &model, &mut TranscriptCache::default()))
+            .unwrap();
+        assert_eq!(hits.hit(0, 0), Some(Hit::MobileDrawerClose));
+        assert_eq!(hits.hit(0, 12), None);
+
+        model.mobile_drawer = MobileDrawer::None;
+        terminal
+            .draw(|frame| hits = draw(frame, &model, &mut TranscriptCache::default()))
+            .unwrap();
+        assert!(hits.mobile_left_toggle.is_some());
+        assert!(hits.mobile_right_toggle.is_some());
+        assert_eq!(
+            hits.hit(hits.mobile_left_toggle.unwrap().x, 0),
+            Some(Hit::MobileLeftToggle)
+        );
+        assert_eq!(
+            hits.hit(hits.mobile_right_toggle.unwrap().x, 0),
+            Some(Hit::MobileRightToggle)
+        );
+    }
+
+    #[test]
+    fn tiny_mobile_canvas_keeps_composer_and_actions_inside_terminal() {
+        let mut model = FrameModel {
+            dialog_stack: &[],
+            workspace: Path::new("/tmp"),
+            sessions: &[],
+            index: 0,
+            sidebar: &SidebarState::default(),
+            right_panel: None,
+            mobile_drawer: MobileDrawer::None,
+            drawer_progress: 0.0,
+            projection: None,
+            pending: &[],
+            input: "输入中文",
+            status: "ready",
+            notice: None,
+            paste_preview: None,
+            passport_dialog: None,
+            provider_dialog: None,
+            add_provider_dialog: None,
+            theme_dialog: None,
+            context_dialog: None,
+            settings_dialog: None,
+            harness_dialog: None,
+            permission_dialog: None,
+            tool_dialog: None,
+            tool_detail_dialog: None,
+            slash_hits: &[],
+            slash_selected: 0,
+            mentions: None,
+            search: None,
+            hide_tools: false,
+            message_roles: true,
+            scroll: 0,
+            permission_mode: PermissionMode::Ask,
+            model: "model",
+            provider: "provider",
+            mode_menu: None,
+            project_picker: None,
+            folder_picker: None,
+            question_dialog: None,
+            session_picker: None,
+            git_dialog: None,
+            git_status: None,
+            user_label: "you",
+            running: false,
+            tick: 0,
+            pointer: None,
+            text_selection: None,
+        };
+        for (width, height) in [(20, 10), (24, 10), (32, 12), (40, 14), (60, 16), (80, 18)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut hits = HitMap::default();
+            terminal
+                .draw(|frame| hits = draw(frame, &model, &mut TranscriptCache::default()))
+                .unwrap();
+            assert!(hits.composer.width > 0 && hits.composer.height >= 2);
+            assert!(hits.composer.right() <= width && hits.composer.bottom() <= height);
+            assert!(hits.transcript.width > 0);
+            for (rect, _) in hits.hints {
+                assert!(rect.right() <= width && rect.bottom() <= height);
+            }
+            model.input = "/";
+        }
     }
 
     #[test]
@@ -8906,6 +9580,8 @@ mod tests {
             selected: 0,
             pane: ProviderPane::Providers,
             model_selected: 0,
+            confirmation: None,
+            error: None,
             fullscreen: false,
             minimized: false,
         }
@@ -9184,6 +9860,43 @@ mod tests {
     }
 
     #[test]
+    fn add_provider_review_hover_does_not_cycle_format() {
+        let dialog = AddProviderDialog {
+            step: AddProviderStep::Review,
+            catalog: Vec::new(),
+            selected: 0,
+            filter: String::new(),
+            custom_id: "crewrouter".to_owned(),
+            custom_base: "https://router.bloret.net".to_owned(),
+            api_key: "sk-test".to_owned(),
+            format: blora_catalog::MessageFormat::Openai,
+            preview_models: Vec::new(),
+            resolved_base: "https://router.bloret.net/v1".to_owned(),
+            error: None,
+            fullscreen: false,
+            minimized: false,
+        };
+        let (lines, hits) = render_add_provider_with_hits(Rect::new(0, 0, 80, 24), &dialog, None);
+        assert_eq!(hits.add_provider_formats.len(), 2);
+        let (left, left_delta) = hits.add_provider_formats[0];
+        let (right, right_delta) = hits.add_provider_formats[1];
+        assert_eq!((left_delta, right_delta), (-1, 1));
+        assert_eq!(hits.hit(left.x, left.y), Some(Hit::AddProviderFormat(-1)));
+        assert_eq!(hits.hit(right.x, right.y), Some(Hit::AddProviderFormat(1)));
+        // The label between the arrows must not be a hit target: hovering the
+        // row used to cycle the format and refetch models on every move.
+        let label_x = left.x + 2;
+        assert_eq!(hits.hit(label_x, left.y), None);
+        assert!(
+            lines
+                .iter()
+                .map(|line| flatten(line))
+                .any(|line| line.contains("格式") && line.contains("OpenAIChatCompletions")),
+            "format row still renders its label"
+        );
+    }
+
+    #[test]
     fn provider_dialog_retains_controls_on_compact_screens() {
         let dialog = sample_provider_dialog();
         let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 20, 4), &dialog, None);
@@ -9429,6 +10142,8 @@ mod tests {
             index: 0,
             sidebar: &SidebarState::default(),
             right_panel: None,
+            mobile_drawer: MobileDrawer::None,
+            drawer_progress: 0.0,
             projection: None,
             pending: &[],
             input: "手机终端输入一段很长的中文消息用于验证光标",
@@ -9487,7 +10202,14 @@ mod tests {
                     })
                     .unwrap();
                 assert!(hits.composer.height >= 2);
-                assert!(hits.transcript.height >= 3);
+                assert!(
+                    hits.transcript.height
+                        >= if height <= 10 || width <= 40 && height < 14 {
+                            0
+                        } else {
+                            3
+                        }
+                );
                 for rect in hits
                     .hints
                     .iter()
@@ -9626,6 +10348,29 @@ mod tests {
 #[cfg(test)]
 mod dialog_layer_tests {
     use super::*;
+
+    #[test]
+    fn dialog_animation_quantization_reduces_large_area_repaints() {
+        assert_eq!(quantize_dialog_weight(-0.1), 0.0);
+        assert_eq!(quantize_dialog_weight(0.0), 0.0);
+        assert_eq!(quantize_dialog_weight(1.0), 1.0);
+        assert_eq!(quantize_dialog_weight(1.2), 1.0);
+        assert_eq!(quantize_dialog_depth(0.0), 0.0);
+        assert_eq!(quantize_dialog_depth(-0.5), 0.0);
+        let mut samples = (0..=100)
+            .map(|step| quantize_dialog_weight(f64::from(step) / 100.0))
+            .collect::<Vec<_>>();
+        samples.sort_by(f64::total_cmp);
+        samples.dedup();
+        assert_eq!(
+            samples.len(),
+            13,
+            "100 animation samples should paint 12 intervals"
+        );
+        for (index, weight) in samples.into_iter().enumerate() {
+            assert!((weight - index as f64 / DIALOG_ANIMATION_STEPS).abs() < 1e-12);
+        }
+    }
 
     #[test]
     fn fractional_depth_and_window_visibility_are_continuous_and_clipped() {
@@ -9808,6 +10553,8 @@ mod dialog_layer_tests {
             selected: 0,
             pane: ProviderPane::Providers,
             model_selected: 0,
+            confirmation: None,
+            error: None,
             fullscreen: false,
             minimized: false,
         };
@@ -9824,6 +10571,8 @@ mod dialog_layer_tests {
             index: 0,
             sidebar: &SidebarState::default(),
             right_panel: None,
+            mobile_drawer: MobileDrawer::None,
+            drawer_progress: 0.0,
             projection: None,
             pending: &[],
             input: "draft",

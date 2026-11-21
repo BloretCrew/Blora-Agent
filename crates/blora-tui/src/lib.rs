@@ -4,6 +4,7 @@
 //! Terminal UI. Renders session projections, never provider payloads.
 
 mod conversation;
+mod crewrouter;
 mod dialogs;
 mod i18n;
 mod markdown;
@@ -45,12 +46,43 @@ use ratatui::backend::CrosstermBackend;
 
 const TOOL_SUMMARY_DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const SCROLL_ANIMATION_DURATION: Duration = Duration::from_millis(180);
+const DRAWER_ANIMATION_DURATION: Duration = Duration::from_millis(280);
 
 #[derive(Default)]
 struct ScrollAnimation {
     from: usize,
     to: usize,
     started: Option<Instant>,
+}
+
+#[derive(Default)]
+struct DrawerAnimation {
+    from: f64,
+    to: f64,
+    started: Option<Instant>,
+}
+
+impl DrawerAnimation {
+    fn set(&mut self, target: f64, now: Instant) {
+        self.from = self.value(now);
+        self.to = target;
+        self.started = Some(now);
+    }
+    fn value(&self, now: Instant) -> f64 {
+        let Some(started) = self.started else {
+            return self.to;
+        };
+        let t = now.saturating_duration_since(started).as_secs_f64()
+            / DRAWER_ANIMATION_DURATION.as_secs_f64();
+        let t = t.clamp(0.0, 1.0);
+        let eased = t * t * (3.0 - 2.0 * t);
+        self.from + (self.to - self.from) * eased
+    }
+    fn active(&self, now: Instant) -> bool {
+        self.started.is_some_and(|at| {
+            now.saturating_duration_since(at) < DRAWER_ANIMATION_DURATION && self.from != self.to
+        })
+    }
 }
 
 impl ScrollAnimation {
@@ -357,6 +389,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     let mut scroll = 0usize;
     let mut scroll_animation = ScrollAnimation::default();
     let mut sidebar = view::SidebarState::default();
+    let mut drawer_animation = DrawerAnimation::default();
     let mut right_panel = right_panel::RightPanel::default();
     let mut search: Option<String> = None;
     let mut hide_tools = false;
@@ -539,12 +572,31 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                 .map(|session| PathBuf::from(&session.workspace_path))
                 .unwrap_or_else(|| workspace.to_path_buf());
             let size = terminal.size().map_err(blora_types::BloraError::exec)?;
+            let drawer_available = match sidebar.drawer() {
+                view::MobileDrawer::Left => size.width < 100 || size.height < 18,
+                view::MobileDrawer::Right => size.width < 124 || size.height < 18,
+                view::MobileDrawer::None => true,
+            };
+            if !drawer_available {
+                sidebar.set_drawer(view::MobileDrawer::None);
+                drawer_animation.set(0.0, Instant::now());
+            }
             right_panel.sync(
                 runtime,
                 &active_workspace,
                 ratatui::layout::Rect::new(0, 0, size.width, size.height),
             );
+            if right_panel.file_confirmation_pending() && (size.width < 124 || size.height < 18) {
+                sidebar.set_drawer(view::MobileDrawer::Right);
+                drawer_animation.set(1.0, Instant::now());
+                right_panel.focused = true;
+            }
+            right_panel.sync_mobile_area(
+                ratatui::layout::Rect::new(0, 0, size.width, size.height),
+                sidebar.drawer() == view::MobileDrawer::Right,
+            );
             right_panel.inherit_controls(permission_mode, &model_override, &provider_override);
+            right_panel.reduce_motion = runtime.tui_reduce_motion().unwrap_or(false);
             let session_id = sessions.get(index).map(|item| item.id.clone());
             if dialog_session != session_id {
                 git_dialog = None;
@@ -773,6 +825,13 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
             }
             let animation_now = Instant::now();
             let animated_scroll = scroll_animation.value(scroll, animation_now);
+            sidebar.set_drawer_progress(drawer_animation.value(animation_now));
+            if sidebar.drawer() != view::MobileDrawer::None
+                && !drawer_animation.active(animation_now)
+                && drawer_animation.to == 0.0
+            {
+                sidebar.set_drawer(view::MobileDrawer::None);
+            }
             dialog_visuals.sync(dialog_stack.as_slice(), animation_now);
             terminal
                 .draw(|frame| {
@@ -801,6 +860,8 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                             index,
                             sidebar: &sidebar,
                             right_panel: Some(&right_panel),
+                            mobile_drawer: sidebar.drawer(),
+                            drawer_progress: sidebar.drawer_progress(),
                             projection,
                             pending: &pending,
                             input: &input,
@@ -946,24 +1007,101 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                     let _ = tx.send((request.id, status));
                 }));
             }
-            let wait_ms =
-                if dialog_visuals.active(animation_now) || scroll_animation.active(animation_now) {
-                    dialogs::ANIMATION_FRAME.as_millis() as u64
-                } else if right_panel.chat.as_ref().is_some_and(|chat| chat.running)
-                    || job.is_some()
-                    || git_generation.is_some()
-                    || git_sync.is_some()
-                    || session_job.is_some()
-                    || session_picker
-                        .as_ref()
-                        .is_some_and(|picker| picker.searching)
-                {
-                    50
-                } else {
-                    200
-                };
+            let wait_ms = if dialog_visuals.active(animation_now)
+                || scroll_animation.active(animation_now)
+                || drawer_animation.active(animation_now)
+                || right_panel.motion_active(animation_now)
+            {
+                dialogs::ANIMATION_FRAME.as_millis() as u64
+            } else if right_panel.chat.as_ref().is_some_and(|chat| chat.running)
+                || job.is_some()
+                || git_generation.is_some()
+                || git_sync.is_some()
+                || session_job.is_some()
+                || session_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.searching)
+            {
+                50
+            } else {
+                200
+            };
             if event::poll(Duration::from_millis(wait_ms)).map_err(blora_types::BloraError::exec)? {
                 let event = event::read().map_err(blora_types::BloraError::exec)?;
+                let top_dialog = dialog_stack.top();
+                if top_dialog.is_none() && !dialog_visuals.active(Instant::now()) {
+                    if let Event::Key(key) = &event {
+                        if key.kind == KeyEventKind::Press
+                            && key.code == KeyCode::Esc
+                            && sidebar.drawer() != view::MobileDrawer::None
+                        {
+                            sidebar.set_drawer(view::MobileDrawer::None);
+                            drawer_animation.set(0.0, Instant::now());
+                            continue;
+                        }
+                    }
+                    if let Event::Mouse(mouse) = &event {
+                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                            let hit = hits.hit(mouse.column, mouse.row);
+                            match hit.as_ref() {
+                                Some(
+                                    view::Hit::MobileDrawerDismiss | view::Hit::MobileDrawerClose,
+                                ) => {
+                                    drawer_animation.set(0.0, Instant::now());
+                                    continue;
+                                }
+                                Some(view::Hit::MobileLeftToggle) => {
+                                    sidebar.set_drawer(view::MobileDrawer::Left);
+                                    drawer_animation.set(1.0, Instant::now());
+                                    continue;
+                                }
+                                Some(view::Hit::MobileRightToggle) => {
+                                    sidebar.set_drawer(view::MobileDrawer::Right);
+                                    drawer_animation.set(1.0, Instant::now());
+                                    continue;
+                                }
+                                Some(view::Hit::MobilePanelTab(_)) => {
+                                    right_panel.event(&event, runtime, &active_workspace);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            if sidebar.drawer() == view::MobileDrawer::Left {
+                                match hit {
+                                    Some(view::Hit::SidebarSession(target)) => {
+                                        if target < sessions.len() {
+                                            index = target;
+                                            cached = None;
+                                        }
+                                        drawer_animation.set(0.0, Instant::now());
+                                    }
+                                    Some(
+                                        view::Hit::Hint(view::HintAction::New)
+                                        | view::Hit::SessionPicker
+                                        | view::Hit::ProjectPicker
+                                        | view::Hit::SidebarSettings,
+                                    ) => {
+                                        // The regular handlers below open these controls.
+                                    }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            if sidebar.drawer() == view::MobileDrawer::Right {
+                                if matches!(
+                                    hit,
+                                    Some(
+                                        view::Hit::MobilePanelClose(_)
+                                            | view::Hit::MobilePanelAction
+                                    )
+                                ) {
+                                    right_panel.event(&event, runtime, &active_workspace);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if closing_consumes_input(&dialog_visuals, &event) {
                     continue;
                 }
@@ -979,7 +1117,6 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                     cancel.cancel();
                     break Ok(());
                 }
-                let top_dialog = dialog_stack.top();
                 if top_dialog.is_none()
                     && !dialog_visuals.active(Instant::now())
                     && !pending.is_empty()
@@ -1060,9 +1197,54 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                 }
                 if top_dialog.is_none()
                     && !dialog_visuals.active(Instant::now())
+                    && right_panel.chat_focused()
+                    && matches!(&event, Event::Key(key) if key.code == KeyCode::Insert || (key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL)))
+                {
+                    if let Some(text) = read_clipboard_text() {
+                        right_panel.event(&Event::Paste(text), runtime, &active_workspace);
+                    }
+                    continue;
+                }
+                if top_dialog.is_none()
+                    && !dialog_visuals.active(Instant::now())
                     && right_panel.event(&event, runtime, &active_workspace)
                 {
                     continue;
+                }
+                if top_dialog.is_none() && notice.is_some() && hits.notice {
+                    let delta = match &event {
+                        Event::Key(key)
+                            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                        {
+                            match key.code {
+                                KeyCode::PageUp => Some(-4isize),
+                                KeyCode::PageDown => Some(4),
+                                _ => None,
+                            }
+                        }
+                        Event::Mouse(mouse)
+                            if hits.overlay.is_some_and(|area| {
+                                area.contains((mouse.column, mouse.row).into())
+                            }) =>
+                        {
+                            match mouse.kind {
+                                MouseEventKind::ScrollUp => Some(-3),
+                                MouseEventKind::ScrollDown => Some(3),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(delta) = delta {
+                        sidebar.notice_scroll.set(
+                            sidebar
+                                .notice_scroll
+                                .get()
+                                .saturating_add_signed(delta)
+                                .min(sidebar.notice_max.get()),
+                        );
+                        continue;
+                    }
                 }
                 if top_dialog == Some(DialogId::Onboarding)
                     && let Some(guide) = onboarding.as_mut()
@@ -1466,6 +1648,27 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                             continue;
                         }
                         match key.code {
+                            KeyCode::Esc
+                                if top_dialog == Some(DialogId::Provider)
+                                    && provider_dialog
+                                        .as_ref()
+                                        .is_some_and(|dialog| dialog.confirmation.is_some()) =>
+                            {
+                                if let Some(dialog) = provider_dialog.as_mut() {
+                                    dialog.confirmation = None;
+                                }
+                            }
+                            KeyCode::Esc
+                                if top_dialog == Some(DialogId::Provider)
+                                    && provider_dialog
+                                        .as_ref()
+                                        .is_some_and(|dialog| dialog.confirmation.is_some()) =>
+                            {
+                                if let Some(dialog) = provider_dialog.as_mut() {
+                                    dialog.confirmation = None;
+                                    status = "已取消 CrewRouter 路由变更".to_owned();
+                                }
+                            }
                             KeyCode::Esc if top_dialog.is_none() && text_selection.is_some() => {
                                 text_selection = None;
                                 selecting_text = false;
@@ -1611,7 +1814,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                             }
                             KeyCode::Left
                                 if top_dialog == Some(DialogId::Provider)
-                                    && provider_dialog.is_some() =>
+                                    && provider_dialog
+                                        .as_ref()
+                                        .is_some_and(|dialog| dialog.confirmation.is_none()) =>
                             {
                                 if let Some(dialog) = provider_dialog.as_mut() {
                                     dialog.pane = view::ProviderPane::Providers;
@@ -1619,7 +1824,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                             }
                             KeyCode::Right
                                 if top_dialog == Some(DialogId::Provider)
-                                    && provider_dialog.is_some() =>
+                                    && provider_dialog
+                                        .as_ref()
+                                        .is_some_and(|dialog| dialog.confirmation.is_none()) =>
                             {
                                 if let Some(dialog) = provider_dialog.as_mut()
                                     && !dialog.is_add()
@@ -1801,7 +2008,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                             }
                             KeyCode::Up
                                 if top_dialog == Some(DialogId::Provider)
-                                    && provider_dialog.is_some() =>
+                                    && provider_dialog
+                                        .as_ref()
+                                        .is_some_and(|dialog| dialog.confirmation.is_none()) =>
                             {
                                 if let Some(dialog) = provider_dialog.as_mut() {
                                     match dialog.pane {
@@ -1818,7 +2027,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                             }
                             KeyCode::Down
                                 if top_dialog == Some(DialogId::Provider)
-                                    && provider_dialog.is_some() =>
+                                    && provider_dialog
+                                        .as_ref()
+                                        .is_some_and(|dialog| dialog.confirmation.is_none()) =>
                             {
                                 if let Some(dialog) = provider_dialog.as_mut() {
                                     match dialog.pane {
@@ -1838,12 +2049,135 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                             }
                             KeyCode::Enter
                                 if top_dialog == Some(DialogId::Provider)
-                                    && provider_dialog.is_some() =>
+                                    && provider_dialog
+                                        .as_ref()
+                                        .is_some_and(|dialog| dialog.confirmation.is_some()) =>
+                            {
+                                if let Some(dialog) = provider_dialog.as_mut() {
+                                    if let Some(confirm) = dialog.confirmation.take() {
+                                        match blora_crewrouter::load_connection()
+                                            .map_err(|e| e.to_string())
+                                        {
+                                            Ok(Some(mut connection)) => {
+                                                let client = blora_crewrouter::Client::new(
+                                                    connection.clone(),
+                                                );
+                                                let fresh =
+                                                    client.list_keys().ok().and_then(|keys| {
+                                                        keys.into_iter().find(|key| {
+                                                            key.id == confirm.key_id && key.is_owner
+                                                        })
+                                                    });
+                                                let Some(fresh) = fresh else {
+                                                    status = "目标 CrewRouter Key 已不可访问或不再属于当前账户；未更新队列".to_owned();
+                                                    continue;
+                                                };
+                                                let direct_key_match = fresh.key_value.as_deref()
+                                                    == Some(connection.api_key.as_str());
+                                                let harness_binding = confirm.harness.is_some()
+                                                    && connection.key_id.as_deref()
+                                                        == Some(confirm.key_id.as_str());
+                                                if !direct_key_match && !harness_binding {
+                                                    status = "当前凭据与确认的 CrewRouter Key 不匹配；未更新路由".to_owned();
+                                                    continue;
+                                                }
+                                                if confirm.harness.is_none() {
+                                                    if let Some(found) =
+                                                        connection.key_id.as_deref()
+                                                    {
+                                                        if found != confirm.key_id {
+                                                            status =
+                                                                "连接绑定的 Key 已变化；未更新路由"
+                                                                    .to_owned();
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                                let update = if let Some(harness) =
+                                                    confirm.harness.as_deref()
+                                                {
+                                                    client.set_harness_model(
+                                                        &confirm.key_id,
+                                                        harness,
+                                                        Some(&confirm.model_id),
+                                                    )
+                                                } else {
+                                                    client.set_key_models(
+                                                        &confirm.key_id,
+                                                        &confirm.queue,
+                                                    )
+                                                };
+                                                match update {
+                                                    Ok(()) => {
+                                                        if confirm.harness.is_none() {
+                                                            connection.key_id =
+                                                                Some(confirm.key_id.clone());
+                                                        }
+                                                        if let Err(error) =
+                                                            blora_crewrouter::save_connection(
+                                                                &connection,
+                                                            )
+                                                        {
+                                                            status = format!(
+                                                                "模型路由已更新，但无法保存连接配置：{error}"
+                                                            );
+                                                        } else {
+                                                            let routing_error = session_id
+                                                                .as_ref()
+                                                                .and_then(|session_id| {
+                                                                    runtime
+                                                                        .set_session_routing(
+                                                                            session_id,
+                                                                            "crewrouter",
+                                                                            confirm
+                                                                                .model_id
+                                                                                .clone(),
+                                                                        )
+                                                                        .err()
+                                                                });
+                                                            provider_dialog = None;
+                                                            let scope = if confirm.harness.is_some()
+                                                            {
+                                                                "DeepSeek Harness 专属模型绑定"
+                                                            } else {
+                                                                "默认模型队列"
+                                                            };
+                                                            status = routing_error.map(|error| format!("Key 路由已更新，但会话路由更新失败：{error}")).unwrap_or_else(|| format!("已更新 CrewRouter Key「{}」的{scope}", confirm.key_name));
+                                                        }
+                                                    }
+                                                    Err(error) => {
+                                                        status = format!(
+                                                            "CrewRouter 模型队列更新失败（需 keys.write）：{error}"
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Ok(None) => status = "CrewRouter 连接已删除".to_owned(),
+                                            Err(error) => status = error,
+                                        }
+                                    }
+                                }
+                            }
+                            KeyCode::Enter
+                                if top_dialog == Some(DialogId::Provider)
+                                    && provider_dialog.as_ref().is_some_and(|dialog| {
+                                        dialog.confirmation.is_none() && dialog.error.is_none()
+                                    }) =>
                             {
                                 if let Some(dialog) = provider_dialog.as_mut() {
                                     if dialog.is_add() {
                                         dialog_stack.activate(DialogId::AddProvider);
                                         add_provider_dialog = Some(open_add_provider_dialog());
+                                    } else if dialog
+                                        .current()
+                                        .is_some_and(|option| option.id == "crewrouter")
+                                        && blora_crewrouter::load_connection()
+                                            .ok()
+                                            .flatten()
+                                            .is_none()
+                                    {
+                                        dialog_stack.activate(DialogId::AddProvider);
+                                        add_provider_dialog = Some(open_crewrouter_setup_dialog());
                                     } else if dialog
                                         .current()
                                         .is_some_and(|option| !option.available)
@@ -1852,6 +2186,15 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                         onboarding = Some(onboarding::Onboarding::new(true));
                                     } else if dialog.pane == view::ProviderPane::Providers
                                         && !dialog.current_models().is_empty()
+                                        && dialog
+                                            .current()
+                                            .is_some_and(|option| option.id != "crewrouter")
+                                    {
+                                        dialog.pane = view::ProviderPane::Models;
+                                    } else if dialog
+                                        .current()
+                                        .is_some_and(|option| option.id == "crewrouter")
+                                        && dialog.pane == view::ProviderPane::Providers
                                     {
                                         dialog.pane = view::ProviderPane::Models;
                                     } else if let Some(status_text) = commit_owned_provider_dialog(
@@ -2540,6 +2883,12 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     refresh_context_activity(runtime, dialog);
                                 }
                             }
+                            KeyCode::Esc
+                                if top_dialog.is_none()
+                                    && sidebar.drawer() != view::MobileDrawer::None =>
+                            {
+                                drawer_animation.set(0.0, Instant::now());
+                            }
                             KeyCode::Esc if top_dialog.is_none() && notice.is_some() => {
                                 notice = None;
                             }
@@ -2668,6 +3017,8 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     mouse.row,
                                     mouse.kind == MouseEventKind::ScrollUp,
                                 ) => {}
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                                if sidebar.drawer() != view::MobileDrawer::None => {}
                             MouseEventKind::ScrollUp => {
                                 if hits.over_slash(mouse.column, mouse.row) {
                                     slash_selected = slash_selected.saturating_sub(1);
@@ -2694,6 +3045,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                 }
                             }
                             MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left) => {
+                                if sidebar.drawer() != view::MobileDrawer::None {
+                                    continue;
+                                }
                                 if top_dialog.is_none()
                                     && selecting_text
                                     && let Some(selection) = text_selection.as_mut()
@@ -2703,6 +3057,31 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                 let hit = hits.hit(mouse.column, mouse.row);
                                 if !dialog_accepts_hit(top_dialog, hit.as_ref()) {
                                     continue;
+                                }
+                                match hit.as_ref() {
+                                    Some(view::Hit::MobileLeftToggle) => {
+                                        sidebar.set_drawer(view::MobileDrawer::Left);
+                                        drawer_animation.set(1.0, Instant::now());
+                                        continue;
+                                    }
+                                    Some(view::Hit::MobileRightToggle) => {
+                                        sidebar.set_drawer(view::MobileDrawer::Right);
+                                        drawer_animation.set(1.0, Instant::now());
+                                        continue;
+                                    }
+                                    Some(
+                                        view::Hit::MobileDrawerDismiss
+                                        | view::Hit::MobileDrawerClose,
+                                    ) => {
+                                        drawer_animation.set(0.0, Instant::now());
+                                        continue;
+                                    }
+                                    Some(view::Hit::MobilePanelTab(_)) => {
+                                        right_panel.event(&event, runtime, &active_workspace);
+                                        drawer_animation.set(0.0, Instant::now());
+                                        continue;
+                                    }
+                                    _ => {}
                                 }
                                 match hit {
                                     Some(view::Hit::PermissionRow(index)) => {
@@ -2719,27 +3098,32 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                         if let Some(dialog) = provider_dialog.as_mut() {
                                             dialog.selected = idx;
                                             dialog.model_selected = 0;
-                                            dialog.pane = view::ProviderPane::Providers;
+                                            dialog.confirmation = None;
+                                            dialog.pane = if dialog
+                                                .current()
+                                                .is_some_and(|option| option.id == "crewrouter")
+                                            {
+                                                view::ProviderPane::Models
+                                            } else {
+                                                view::ProviderPane::Providers
+                                            };
                                         }
                                     }
                                     Some(view::Hit::ProviderModelRow(idx)) => {
                                         if let Some(dialog) = provider_dialog.as_mut() {
                                             dialog.model_selected = idx;
+                                            dialog.confirmation = None;
                                             dialog.pane = view::ProviderPane::Models;
                                         }
                                     }
+                                    // Hover only previews the catalog selection.
+                                    // It must never change the format: the review
+                                    // row used to cycle and refetch on every move.
                                     Some(view::Hit::AddProviderRow(idx)) => {
-                                        if let Some(dialog) = add_provider_dialog.as_mut() {
-                                            match dialog.step {
-                                                view::AddProviderStep::Catalog => {
-                                                    dialog.selected = idx
-                                                }
-                                                view::AddProviderStep::Review => {
-                                                    dialog.format = cycle_format(dialog.format, 1);
-                                                    refresh_add_preview(dialog);
-                                                }
-                                                _ => {}
-                                            }
+                                        if let Some(dialog) = add_provider_dialog.as_mut()
+                                            && dialog.step == view::AddProviderStep::Catalog
+                                        {
+                                            dialog.selected = idx;
                                         }
                                     }
                                     Some(view::Hit::ThemeTab(idx)) => {
@@ -2758,6 +3142,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                 }
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
+                                if sidebar.drawer() != view::MobileDrawer::None {
+                                    selecting_text = false;
+                                    continue;
+                                }
                                 if let Some(selection) = text_selection
                                     && selecting_text
                                     && top_dialog.is_none()
@@ -2779,8 +3167,84 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                             }
                             MouseEventKind::Down(MouseButton::Left) => {
                                 let hit = hits.hit(mouse.column, mouse.row);
+                                if sidebar.drawer() != view::MobileDrawer::None
+                                    && !matches!(
+                                        hit,
+                                        Some(
+                                            view::Hit::MobileDrawerDismiss
+                                                | view::Hit::MobileDrawerClose
+                                                | view::Hit::MobilePanelTab(_)
+                                                | view::Hit::MobilePanelClose(_)
+                                                | view::Hit::MobilePanelAction
+                                                | view::Hit::SidebarSession(_)
+                                                | view::Hit::SessionPicker
+                                                | view::Hit::ProjectPicker
+                                                | view::Hit::SidebarSettings
+                                                | view::Hit::Hint(view::HintAction::New)
+                                        )
+                                    )
+                                {
+                                    continue;
+                                }
                                 if !dialog_accepts_hit(top_dialog, hit.as_ref()) {
                                     continue;
+                                }
+                                match hit.as_ref() {
+                                    Some(view::Hit::MobileLeftToggle) => {
+                                        sidebar.set_drawer(view::MobileDrawer::Left);
+                                        drawer_animation.set(1.0, Instant::now());
+                                        continue;
+                                    }
+                                    Some(view::Hit::MobileRightToggle) => {
+                                        sidebar.set_drawer(view::MobileDrawer::Right);
+                                        drawer_animation.set(1.0, Instant::now());
+                                        continue;
+                                    }
+                                    Some(
+                                        view::Hit::MobileDrawerDismiss
+                                        | view::Hit::MobileDrawerClose,
+                                    ) => {
+                                        drawer_animation.set(0.0, Instant::now());
+                                        continue;
+                                    }
+                                    Some(view::Hit::MobilePanelTab(_)) => {
+                                        right_panel.event(&event, runtime, &active_workspace);
+                                        drawer_animation.set(0.0, Instant::now());
+                                        continue;
+                                    }
+                                    Some(view::Hit::MobilePanelClose(_)) => {
+                                        right_panel.event(&event, runtime, &active_workspace);
+                                        drawer_animation.set(0.0, Instant::now());
+                                        continue;
+                                    }
+                                    Some(view::Hit::MobilePanelAction) => {
+                                        right_panel.event(&event, runtime, &active_workspace);
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                                if sidebar.drawer() == view::MobileDrawer::Left {
+                                    match hit.as_ref() {
+                                        Some(view::Hit::SidebarSession(target)) => {
+                                            if *target < sessions.len() {
+                                                index = *target;
+                                                cached = None;
+                                            }
+                                            drawer_animation.set(0.0, Instant::now());
+                                            continue;
+                                        }
+                                        Some(view::Hit::Hint(view::HintAction::New)) => {
+                                            drawer_animation.set(0.0, Instant::now());
+                                        }
+                                        Some(
+                                            view::Hit::SessionPicker
+                                            | view::Hit::ProjectPicker
+                                            | view::Hit::SidebarSettings,
+                                        ) => {
+                                            drawer_animation.set(0.0, Instant::now());
+                                        }
+                                        _ => {}
+                                    }
                                 }
                                 let open_tool_summary =
                                     if tool_dialog.is_none() && tool_detail_dialog.is_none() {
@@ -3266,6 +3730,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                         index = target;
                                         cached = None;
                                     }
+                                    if sidebar.drawer() == view::MobileDrawer::Left {
+                                        sidebar.set_drawer(view::MobileDrawer::None);
+                                        drawer_animation.set(0.0, Instant::now());
+                                    }
                                     continue;
                                 }
                                 if hit == Some(view::Hit::SidebarSettings) {
@@ -3300,6 +3768,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     if project_index < projects.len() {
                                         project_picker = None;
                                     }
+                                    if sidebar.drawer() == view::MobileDrawer::Left {
+                                        sidebar.set_drawer(view::MobileDrawer::None);
+                                        drawer_animation.set(0.0, Instant::now());
+                                    }
                                     continue;
                                 }
                                 if !modal_open
@@ -3313,6 +3785,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     continue;
                                 }
                                 if matches!(hit, Some(view::Hit::ProjectPicker)) {
+                                    if sidebar.drawer() == view::MobileDrawer::Left {
+                                        sidebar.set_drawer(view::MobileDrawer::None);
+                                        drawer_animation.set(0.0, Instant::now());
+                                    }
                                     dialog_stack.activate(DialogId::Project);
                                     project_picker = Some(view::ProjectPicker {
                                         selected: 0,
@@ -3332,9 +3808,17 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     }
                                     session_picker = None;
                                     cached = None;
+                                    if sidebar.drawer() == view::MobileDrawer::Left {
+                                        sidebar.set_drawer(view::MobileDrawer::None);
+                                        drawer_animation.set(0.0, Instant::now());
+                                    }
                                     continue;
                                 }
                                 if matches!(hit, Some(view::Hit::SessionPicker)) {
+                                    if sidebar.drawer() == view::MobileDrawer::Left {
+                                        sidebar.set_drawer(view::MobileDrawer::None);
+                                        drawer_animation.set(0.0, Instant::now());
+                                    }
                                     session_generation += 1;
                                     session_epoch.store(
                                         session_generation,
@@ -3448,6 +3932,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     if let Some(dialog) = provider_dialog.as_mut() {
                                         dialog.selected = idx;
                                         dialog.model_selected = 0;
+                                        dialog.confirmation = None;
                                         if dialog.is_add() {
                                             dialog_stack.activate(DialogId::AddProvider);
                                             add_provider_dialog = Some(open_add_provider_dialog());
@@ -3467,14 +3952,23 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     if let Some(dialog) = provider_dialog.as_mut() {
                                         dialog.model_selected = idx;
                                         dialog.pane = view::ProviderPane::Models;
-                                        if let Some(status_text) = commit_owned_provider_dialog(
-                                            &mut right_panel,
-                                            dialog,
-                                            &mut provider_override,
-                                            &mut model_override,
-                                            runtime,
-                                            session_id.as_ref(),
-                                        ) {
+                                        if dialog
+                                            .current()
+                                            .is_some_and(|option| option.id == "crewrouter")
+                                        {
+                                            status =
+                                                "CrewRouter 模型已选中，请按 Enter 确认更新队列"
+                                                    .to_owned();
+                                        } else if let Some(status_text) =
+                                            commit_owned_provider_dialog(
+                                                &mut right_panel,
+                                                dialog,
+                                                &mut provider_override,
+                                                &mut model_override,
+                                                runtime,
+                                                session_id.as_ref(),
+                                            )
+                                        {
                                             provider_dialog = None;
                                             status = status_text;
                                         }
@@ -3482,35 +3976,37 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     continue;
                                 }
                                 if let Some(view::Hit::AddProviderRow(idx)) = hit {
-                                    if let Some(dialog) = add_provider_dialog.as_mut() {
-                                        match dialog.step {
-                                            view::AddProviderStep::Catalog => {
-                                                dialog.selected = idx;
-                                                match advance_add_provider(dialog) {
-                                                    AddAdvance::Stay => {}
-                                                    AddAdvance::Saved(saved) => {
-                                                        status = accept_saved_provider(
-                                                            saved,
-                                                            &mut provider_override,
-                                                            &mut model_override,
-                                                            &mut provider_dialog,
-                                                            logged_in,
-                                                            runtime,
-                                                            session_id.as_ref(),
-                                                        );
-                                                        add_provider_dialog = None;
-                                                    }
-                                                    AddAdvance::Fail(err) => {
-                                                        dialog.error = Some(err);
-                                                    }
-                                                }
+                                    if let Some(dialog) = add_provider_dialog.as_mut()
+                                        && dialog.step == view::AddProviderStep::Catalog
+                                    {
+                                        dialog.selected = idx;
+                                        match advance_add_provider(dialog) {
+                                            AddAdvance::Stay => {}
+                                            AddAdvance::Saved(saved) => {
+                                                status = accept_saved_provider(
+                                                    saved,
+                                                    &mut provider_override,
+                                                    &mut model_override,
+                                                    &mut provider_dialog,
+                                                    logged_in,
+                                                    runtime,
+                                                    session_id.as_ref(),
+                                                );
+                                                add_provider_dialog = None;
                                             }
-                                            view::AddProviderStep::Review => {
-                                                dialog.format = cycle_format(dialog.format, 1);
-                                                refresh_add_preview(dialog);
+                                            AddAdvance::Fail(err) => {
+                                                dialog.error = Some(err);
                                             }
-                                            _ => {}
                                         }
+                                    }
+                                    continue;
+                                }
+                                if let Some(view::Hit::AddProviderFormat(delta)) = hit {
+                                    if let Some(dialog) = add_provider_dialog.as_mut()
+                                        && dialog.step == view::AddProviderStep::Review
+                                    {
+                                        dialog.format = cycle_format(dialog.format, delta);
+                                        refresh_add_preview(dialog);
                                     }
                                     continue;
                                 }
@@ -3790,6 +4286,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
         }
     });
 
+    right_panel.persist_editor_workspace(runtime);
     disable_raw_mode().ok();
     execute!(
         io::stdout(),
@@ -3957,6 +4454,9 @@ fn provider_options(provider_override: &str, logged_in: bool) -> Vec<view::Provi
         models: models_for_provider("blora"),
     }];
     for mut saved in blora_catalog::load_saved() {
+        if saved.id.eq_ignore_ascii_case("crewrouter") {
+            continue;
+        }
         if entries
             .iter()
             .any(|option| option.id.eq_ignore_ascii_case(&saved.id))
@@ -4004,6 +4504,51 @@ fn provider_options(provider_override: &str, logged_in: bool) -> Vec<view::Provi
                     hint: String::new(),
                 })
                 .collect(),
+        });
+    }
+    let crewrouter_connection = blora_crewrouter::load_connection();
+    if let Ok(Some(connection)) = crewrouter_connection.as_ref() {
+        let models_result = blora_crewrouter::Client::new(connection.clone()).model_library();
+        let load_error = models_result
+            .as_ref()
+            .err()
+            .map(|error| format!("CrewRouter 模型库加载失败（需要 models.read；Key 绑定还需 keys.read/write/secret）：{error}"));
+        let models = models_result
+            .unwrap_or_default()
+            .into_iter()
+            .map(|model| {
+                let id = model.model_id;
+                let display = if model.name.is_empty() {
+                    id.clone()
+                } else {
+                    model.name
+                };
+                view::ModelOption {
+                    id,
+                    display,
+                    hint: model.team_name,
+                }
+            })
+            .collect();
+        let available = load_error.is_none();
+        entries.push(view::ProviderOption {
+            id: "crewrouter".to_owned(),
+            display: "CrewRouter".to_owned(),
+            hint: load_error.unwrap_or_else(|| format!("{} · 已连接", connection.base_url)),
+            available,
+            models,
+        });
+    } else {
+        let hint = match crewrouter_connection {
+            Err(error) => format!("CrewRouter 配置不可用：{error}"),
+            _ => "配置实例 URL 和 API Key".to_owned(),
+        };
+        entries.push(view::ProviderOption {
+            id: "crewrouter".to_owned(),
+            display: "连接 CrewRouter…".to_owned(),
+            hint,
+            available: false,
+            models: Vec::new(),
         });
     }
     entries.push(view::ProviderOption {
@@ -4111,6 +4656,8 @@ fn open_provider_dialog(
         selected,
         pane: view::ProviderPane::Providers,
         model_selected,
+        confirmation: None,
+        error: None,
         fullscreen: false,
         minimized: false,
     }
@@ -4118,7 +4665,7 @@ fn open_provider_dialog(
 
 fn commit_owned_provider_dialog(
     panel: &mut right_panel::RightPanel,
-    dialog: &view::ProviderDialog,
+    dialog: &mut view::ProviderDialog,
     provider: &mut String,
     model: &mut String,
     runtime: &Runtime,
@@ -4147,18 +4694,86 @@ fn commit_owned_provider_dialog(
 }
 
 fn commit_provider_dialog(
-    dialog: &view::ProviderDialog,
+    dialog: &mut view::ProviderDialog,
     provider_override: &mut String,
     model_override: &mut String,
     runtime: &Runtime,
     session_id: Option<&SessionId>,
 ) -> Option<String> {
+    if dialog.confirmation.is_some() {
+        return Some("请先完成 CrewRouter 模型切换确认".to_owned());
+    }
     let option = dialog.current()?;
+    if option.id == "crewrouter" && blora_crewrouter::load_connection().ok().flatten().is_none() {
+        return None;
+    }
     if option.id == blora_catalog::ADD_PROVIDER_ID {
         return None;
     }
     if !option.available {
         return None;
+    }
+    if option.id == "crewrouter" {
+        let model_id = option.models.get(dialog.model_selected)?.id.clone();
+        let connection = match blora_crewrouter::load_connection().ok().flatten() {
+            Some(connection) => connection,
+            None => return Some("请先连接 CrewRouter".to_owned()),
+        };
+        let client = blora_crewrouter::Client::new(connection.clone());
+        let keys = match client.list_keys() {
+            Ok(keys) => keys,
+            Err(error) => {
+                return Some(format!(
+                    "无法读取 CrewRouter API Key（需 keys.read）：{error}"
+                ));
+            }
+        };
+        let key = keys
+            .iter()
+            .find(|key| connection.key_id.as_deref() == Some(key.id.as_str()) && key.is_owner)
+            .or_else(|| {
+                keys.iter().find(|key| {
+                    key.key_value.as_deref() == Some(connection.api_key.as_str()) && key.is_owner
+                })
+            });
+        let Some(key) = key else {
+            return Some("当前 CrewRouter 凭据无法确定可管理的本人 Key；请使用具备 keys.read/keys.write 权限的 Key".to_owned());
+        };
+        let direct_key_match = key.key_value.as_deref() == Some(connection.api_key.as_str());
+        let harness_scoped =
+            !direct_key_match && connection.key_id.as_deref() == Some(key.id.as_str());
+        if !direct_key_match && !harness_scoped {
+            return Some(
+                "当前 CrewRouter Key 无法安全绑定到本人 API Key；请用本人 Key 重新连接".to_owned(),
+            );
+        }
+        if harness_scoped {
+            dialog.confirmation = Some(view::RoutingConfirmation {
+                model_id: model_id.clone(),
+                queue: Vec::new(),
+                key_name: key.name.clone(),
+                key_id: key.id.clone(),
+                harness: Some("deepseek_harness".to_owned()),
+            });
+        } else {
+            let mut queue = key.model_ids.clone();
+            if queue.is_empty() {
+                if let Some(current) = &key.current_model_id {
+                    queue.push(current.clone());
+                }
+            }
+            queue.retain(|item| item != &model_id);
+            queue.insert(0, model_id.clone());
+            queue.truncate(10);
+            dialog.confirmation = Some(view::RoutingConfirmation {
+                model_id,
+                queue,
+                key_name: key.name.clone(),
+                key_id: key.id.clone(),
+                harness: None,
+            });
+        }
+        return Some(format!("请确认 CrewRouter Key「{}」路由队列变更", key.name));
     }
     *provider_override = option.id.clone();
     if let Some(model) = option.models.get(dialog.model_selected) {
@@ -4447,6 +5062,10 @@ fn tui_run_options(
     }
 }
 
+fn open_crewrouter_setup_dialog() -> view::AddProviderDialog {
+    crewrouter::open_connection_dialog()
+}
+
 fn open_add_provider_dialog() -> view::AddProviderDialog {
     let (catalog, error) = match blora_catalog::fetch_catalog() {
         Ok(list) => (list, None),
@@ -4503,7 +5122,11 @@ fn accept_saved_provider(
 ) -> String {
     *provider_override = saved.id.clone();
     if let Some(model) = saved.models.first() {
-        *model_override = model.id.clone();
+        *model_override = if saved.id == "crewrouter" {
+            "auto".to_owned()
+        } else {
+            model.id.clone()
+        };
     }
     if let Some(session_id) = session_id {
         let _ = runtime.set_session_routing(
@@ -4660,6 +5283,25 @@ fn refresh_add_preview(dialog: &mut view::AddProviderDialog) {
 }
 
 fn finish_add_provider(dialog: &view::AddProviderDialog) -> AddAdvance {
+    if dialog.custom_id.eq_ignore_ascii_case("crewrouter") {
+        return match crewrouter::connect(&dialog.custom_base, &dialog.api_key) {
+            crewrouter::ConnectResult::Connected { model_count } => {
+                AddAdvance::Saved(blora_catalog::SavedProvider {
+                    id: "crewrouter".into(),
+                    name: "CrewRouter".into(),
+                    api_key: String::new(),
+                    base_url: dialog.custom_base.clone(),
+                    format: blora_catalog::MessageFormat::Openai,
+                    models: vec![blora_catalog::CatalogModel {
+                        id: "auto".into(),
+                        name: format!("已连接 · {model_count} 个可用模型"),
+                        context: None,
+                    }],
+                })
+            }
+            crewrouter::ConnectResult::Failed(error) => AddAdvance::Fail(error),
+        };
+    }
     let (id, name, mut entry, base) = match add_provider_draft(dialog) {
         Ok(draft) => draft,
         Err(err) => return AddAdvance::Fail(err),
@@ -4769,6 +5411,10 @@ fn apply_settings_row(
                 scheme: schemes[next],
             });
         }
+        (1, 2) => {
+            let enabled = runtime.tui_reduce_motion()?;
+            runtime.set_tui_reduce_motion(!enabled)?;
+        }
         (1, 4) => {
             let enabled = runtime.tui_message_roles()?;
             runtime.set_tui_message_roles(!enabled)?;
@@ -4806,6 +5452,7 @@ fn apply_settings(
             "settings",
             settings_text(
                 runtime.tui_message_roles().unwrap_or(true),
+                runtime.tui_reduce_motion().unwrap_or(false),
                 *permission_mode,
                 *hide_tools,
                 model,
@@ -4814,7 +5461,7 @@ fn apply_settings(
         );
     }
     let Some((key, value)) = args.split_once('=') else {
-        return SlashOutcome::Status("用法：/settings [theme=珊瑚|scheme=dark|permission=default|auto-approve=on|hide-tools=on|message-roles=off|provider=名称|model=名称]".to_owned());
+        return SlashOutcome::Status("用法：/settings [theme=珊瑚|scheme=dark|permission=default|auto-approve=on|hide-tools=on|message-roles=off|reduce-motion=on|provider=名称|model=名称]".to_owned());
     };
     let key = key.trim().to_ascii_lowercase();
     let value = value.trim();
@@ -4861,6 +5508,13 @@ fn apply_settings(
             }
             None => SlashOutcome::Status("布尔设置使用 on 或 off".to_owned()),
         },
+        "reduce-motion" => match parse_setting_bool(value) {
+            Some(enabled) => match runtime.set_tui_reduce_motion(enabled) {
+                Ok(()) => SlashOutcome::Status(format!("reduce-motion={enabled}")),
+                Err(err) => SlashOutcome::Status(format!("保存动画设置失败：{err}")),
+            },
+            None => SlashOutcome::Status("布尔设置使用 on 或 off".to_owned()),
+        },
         "message-roles" => match parse_setting_bool(value) {
             Some(enabled) => match runtime.set_tui_message_roles(enabled) {
                 Ok(()) => SlashOutcome::Status(format!("message-roles={enabled}")),
@@ -4890,13 +5544,14 @@ fn parse_setting_bool(value: &str) -> Option<bool> {
 
 fn settings_text(
     message_roles: bool,
+    reduce_motion: bool,
     permission_mode: PermissionMode,
     hide_tools: bool,
     model: &str,
     provider: &str,
 ) -> String {
     format!(
-        "当前设置\ntheme={}\nscheme={}\npermission={permission_mode}\nhide-tools={hide_tools}\nmessage-roles={message_roles}\nprovider={}\nmodel={}\n\n修改示例：/settings theme=indigo、/settings permission=acceptEdits",
+        "当前设置\ntheme={}\nscheme={}\npermission={permission_mode}\nhide-tools={hide_tools}\nmessage-roles={message_roles}\nreduce-motion={reduce_motion}\nprovider={}\nmodel={}\n\n修改示例：/settings theme=indigo、/settings permission=acceptEdits",
         theme::palette().as_str(),
         theme::scheme().as_str(),
         if provider.is_empty() {
@@ -6256,7 +6911,7 @@ fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>) -> bool {
             )
             | (
                 Some(DialogId::AddProvider),
-                Some(Hit::AddProviderRow(_) | Hit::AddProviderFormat)
+                Some(Hit::AddProviderRow(_) | Hit::AddProviderFormat(_))
             )
             | (
                 Some(DialogId::Theme),
@@ -6642,7 +7297,7 @@ fn handle_traffic_light(
     }
 }
 
-fn paste_clipboard(input: &mut String, preview: &mut Option<String>) {
+pub(crate) fn paste_clipboard(input: &mut String, preview: &mut Option<String>) {
     if let Some((image_preview, bytes)) = read_clipboard_image_preview() {
         input.push_str(&format!("[图片 {}]", format_bytes(bytes)));
         *preview = Some(format!(
@@ -6657,7 +7312,7 @@ fn paste_clipboard(input: &mut String, preview: &mut Option<String>) {
     }
 }
 
-fn insert_pasted_text(input: &mut String, preview: &mut Option<String>, text: &str) {
+pub(crate) fn insert_pasted_text(input: &mut String, preview: &mut Option<String>, text: &str) {
     if let Some((image_preview, bytes)) = read_clipboard_image_preview() {
         input.push_str(&format!("[图片 {}]", format_bytes(bytes)));
         *preview = Some(format!(
@@ -6796,7 +7451,7 @@ fn ascii_image_preview(text: &str) -> String {
         .join("\n")
 }
 
-fn read_clipboard_text() -> Option<String> {
+pub(crate) fn read_clipboard_text() -> Option<String> {
     #[cfg(windows)]
     if let Some(text) = clipboard_output(
         "powershell.exe",
@@ -6817,7 +7472,7 @@ fn read_clipboard_text() -> Option<String> {
     None
 }
 
-fn copy_text_to_clipboard(text: &str) -> String {
+pub(crate) fn copy_text_to_clipboard(text: &str) -> String {
     if write_clipboard(text) {
         return format!("copied {} chars", text.chars().count());
     }

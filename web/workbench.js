@@ -13,6 +13,8 @@
     return `/api/sessions/${encodeURIComponent(id)}${suffix}`;
   };
   const post = (path, body = {}) => bridge().api(path, { method: 'POST', body: JSON.stringify(body), silent: true });
+  const put = (path, body = {}) => bridge().api(path, { method: 'PUT', body: JSON.stringify(body), silent: true });
+  const crewRouterConnection = () => bridge().api('/api/crewrouter/connection', { silent: true });
   const rows = (data, key) => Array.isArray(data) ? data : data?.[key] || [];
   function node(tag, text, className) {
     const el = document.createElement(tag); if (text != null) el.textContent = String(text);
@@ -169,7 +171,9 @@
   }
   function providerDialog(win, modelOnly = false, options = {}) {
     const provider = options.provider || bridge().stored('blora-provider');
+    if (!modelOnly) crewRouterConnection().then(connection => { if (connection.connected) button(win.body, '浏览 CrewRouter 模型库', () => open('crewrouter-models')); }).catch(() => {});
     if (!modelOnly) button(win.body, '新增供应商', () => open('add-provider'));
+    if (!modelOnly) button(win.body, '连接 CrewRouter', () => open('crewrouter-connect'));
     const endpoint = modelOnly ? `/api/providers/${encodeURIComponent(provider || 'default')}/models` : '/api/providers';
     load(win, () => bridge().api(endpoint, { silent: true }), data => {
       const items = rows(data, modelOnly ? 'models' : 'providers');
@@ -183,6 +187,65 @@
         }); select.disabled = (item.has_credentials === false || item.has_api_key === false || item.available === false) || state().running;
       });
     });
+  }
+  function crewRouterConnect(win) {
+    const base = field(win.body, 'CrewRouter 实例地址（HTTPS）', { type: 'url', required: true });
+    const key = field(win.body, 'CrewRouter API Key（已连接时留空可重新验证）', { type: 'password' }); key.autocomplete = 'new-password';
+    note(win.body, '仅保存 CrewRouter API Key；完整模型库和 Key 管理分别需要 models.read、keys.read、keys.write 权限。模型切换会更新所选 Key 的服务端路由队列。');
+    action(win, win.body, '验证并连接', async () => {
+      if (!base.reportValidity()) throw new Error('请填写实例地址。');
+      if (!key.value) { const existing = await crewRouterConnection(); if (!existing.connected || existing.base_url !== base.value.replace(/\/$/, '')) throw new Error('首次连接或更换实例地址时必须提供 API Key。'); }
+      const url = new URL(base.value); if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) throw new Error('远程 CrewRouter 必须使用 HTTPS。');
+      try { await post('/api/crewrouter/connection', { base_url: base.value, api_key: key.value }); }
+      catch (err) { throw new Error(`CrewRouter 连接失败（HTTP ${err.status || '网络错误'}）。请确认 API Key 有效且实例可访问。`); }
+      finally { key.value = ''; }
+      await win.close(true); open('crewrouter-models');
+    }, true);
+    win.onClose = () => { key.value = ''; };
+  }
+  function crewRouterModels(win) {
+    const search = field(win.body, '搜索模型', { placeholder: '输入名称或模型 ID' });
+    const results = node('div', null, 'provider-list'); win.body.append(results);
+    let requestVersion = 0; let page = 1; let busy = false; let hasMore = false; let query = '';
+    const loadModels = async (reset = false) => {
+      if (busy) return;
+      if (reset) { page = 1; query = search.value; results.replaceChildren(); hasMore = false; }
+      const version = ++requestVersion; busy = true;
+      try {
+      const data = await bridge().api(`/api/crewrouter/models?q=${encodeURIComponent(query)}&page=${page}`, { silent: true });
+      if (version !== requestVersion || !win.body.isConnected) return;
+      const items = rows(data, 'models');
+      if (!items.length && page === 1) { note(results, '没有找到可见模型，或 API Key 缺少 models.read 权限。'); return; }
+      items.forEach(model => {
+        const id = model.model_id || model.id;
+        action(win, results, `${model.name || id} · ${id}${model.provider_name ? ` · ${model.provider_name}` : ''}`, async () => {
+          if (state().running) throw new Error('运行中不能切换模型。');
+          const keysData = await bridge().api('/api/crewrouter/keys', { silent: true });
+          const keys = rows(keysData, 'keys');
+          if (!keys.length) throw new Error('无法读取 API Key，需 keys.read 权限。');
+          const connection = await bridge().api('/api/crewrouter/connection', { silent: true });
+          const selected = keys.find(k => String(k.id) === String(connection.key_id) && k.is_owner) || keys.find(k => k.key_value != null && k.is_owner);
+          if (!selected) throw new Error('未找到已确认关联的本人 CrewRouter API Key；需 keys.read 和 keys.secret 权限。');
+          if (selected.key_value == null && String(connection.key_id) !== String(selected.id)) throw new Error('当前凭据不能安全关联到本人 API Key。');
+          const queue = Array.isArray(selected.model_ids) ? selected.model_ids.slice() : [];
+          if (!queue.length && selected.current_model_id) queue.push(selected.current_model_id);
+          const harnessScoped = selected.key_value == null && String(connection.key_id) === String(selected.id);
+          const nextQueue = [id, ...queue.filter(modelId => modelId !== id)].slice(0, 10);
+          if (!globalThis.confirm(harnessScoped ? `将把 Key“${selected.name}”的 DeepSeek Harness 专属模型绑定改为 ${id}，不影响该 Key 的默认模型队列。继续？` : `将把 CrewRouter Key“${selected.name}”的优先模型设为 ${id}，并保留原回退队列：${nextQueue.join(' → ')}。这会影响使用该 Key 的其他客户端。继续？`)) return;
+          if (harnessScoped) await put(`/api/crewrouter/keys/${encodeURIComponent(selected.id)}/harness-models`, { harness: 'deepseek_harness', model_id: id });
+          else await put(`/api/crewrouter/keys/${encodeURIComponent(selected.id)}/models`, { models: nextQueue });
+          if (sessionId()) { await post(sessionPath('/routing'), { provider: 'crewrouter', model: id }); await bridge().selectSession(sessionId()); }
+          bridge().store('blora-provider', 'crewrouter'); bridge().store('blora-model', id); await bridge().refreshSettings(); win.close(true);
+        });
+      });
+      hasMore = data?.has_more === true || data?.pagination?.has_next === true;
+      if (hasMore) { const more = button(results, '加载更多模型', async () => { page++; await loadModels(false); }); more.dataset.role = 'load-more'; }
+      } finally { busy = false; }
+    };
+    let searchTimer;
+    search.addEventListener('input', () => { clearTimeout(searchTimer); requestVersion++; busy = false; searchTimer = setTimeout(() => loadModels(true).catch(err => note(results, err.message)), 250); });
+    win.onClose = () => { clearTimeout(searchTimer); requestVersion++; };
+    loadModels(true).catch(err => note(results, err.message));
   }
   function addProvider(win) {
     const name = field(win.body, '供应商 ID', { required: true });
@@ -386,14 +449,14 @@
       })); if (!items.length) note(market, '市场没有可用插件。');
     });
   }
-  const titles = { session: '会话', project: '项目', folder: '目录', file: '文件', mode: '工作模式', harness: '执行内核', provider: '供应商', model: '模型', 'add-provider': '新增供应商', permission: '权限', theme: '主题预览', settings: '设置', context: '上下文', tools: '工具', 'tool-detail': '工具详情', 'reasoning-detail': '完整思考过程', git: 'Git', tasks: '任务', memory: '记忆', plugins: '插件与集成', diagnostics: '诊断', help: '帮助', passport: 'PassPort 账号' };
+  const titles = { session: '会话', project: '项目', folder: '目录', file: '文件', mode: '工作模式', harness: '执行内核', provider: '供应商', model: '模型', 'add-provider': '新增供应商', 'crewrouter-connect': '连接 CrewRouter', 'crewrouter-models': 'CrewRouter 模型库', permission: '权限', theme: '主题预览', settings: '设置', context: '上下文', tools: '工具', 'tool-detail': '工具详情', 'reasoning-detail': '完整思考过程', git: 'Git', tasks: '任务', memory: '记忆', plugins: '插件与集成', diagnostics: '诊断', help: '帮助', passport: 'PassPort 账号' };
   const aliases = { sessions: 'session', projects: 'project', files: 'folder', permissions: 'permission', models: 'model', providers: 'provider', 'provider-add': 'add-provider', 'tool-details': 'tool-detail', 'run-mode': 'mode', 'git-operations': 'git' };
   function open(name, options = {}) {
     name = aliases[name] || name;
     if (!titles[name]) { bridge().showAlert(`未知工作台窗口：${name}`); return null; }
     const win = dialogs.open(name, { title: titles[name], parent: options.parent });
     if (win.initialized) return win; win.initialized = true;
-    win.sessionId = sessionId(); win.sessionScoped = ['mode', 'harness', 'permission', 'context', 'git', 'memory', 'tools', 'plugins', 'diagnostics', 'provider', 'model', 'project', 'folder', 'file'].includes(name);
+    win.sessionId = sessionId(); win.sessionScoped = ['mode', 'harness', 'permission', 'context', 'git', 'memory', 'tools', 'plugins', 'diagnostics', 'provider', 'model', 'crewrouter-models', 'project', 'folder', 'file'].includes(name);
     try {
       switch (name) {
         case 'session': sessionDialog(win); break;
@@ -413,6 +476,8 @@
         case 'provider': providerDialog(win); break;
         case 'model': providerDialog(win, true, options); break;
         case 'add-provider': addProvider(win); break;
+        case 'crewrouter-connect': crewRouterConnect(win); break;
+        case 'crewrouter-models': crewRouterModels(win); break;
         case 'permission': permissionDialog(win); break;
         case 'theme': themeDialog(win); break;
         case 'settings': settingsDialog(win); break;

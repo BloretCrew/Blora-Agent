@@ -11,6 +11,7 @@ description = "Local HTTP and SSE server for Blora Agent."
 axum.workspace = true
 blora-auth.workspace = true
 blora-catalog.workspace = true
+blora-crewrouter.workspace = true
 blora-harness.workspace = true
 blora-model.workspace = true
 chrono.workspace = true

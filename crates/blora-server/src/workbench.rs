@@ -27,6 +27,23 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/providers", get(providers).post(save_provider))
         .route("/api/providers/catalog", get(catalog))
         .route("/api/providers/{provider}/models", get(models))
+        .route(
+            "/api/crewrouter/connection",
+            get(crewrouter_connection)
+                .post(save_crewrouter_connection)
+                .delete(delete_crewrouter_connection),
+        )
+        .route("/api/crewrouter/instance", get(crewrouter_instance))
+        .route("/api/crewrouter/models", get(crewrouter_models))
+        .route("/api/crewrouter/keys", get(crewrouter_keys))
+        .route(
+            "/api/crewrouter/keys/{id}/models",
+            axum::routing::put(crewrouter_set_key_models),
+        )
+        .route(
+            "/api/crewrouter/keys/{id}/harness-models",
+            axum::routing::put(crewrouter_set_key_harness_model),
+        )
         .route("/api/directories", get(directories))
         .route("/api/projects", get(directories))
         .route("/api/sessions/{id}/harness", post(set_harness))
@@ -295,6 +312,211 @@ async fn save_provider(
         Ok(Json(json!({"provider": result})))
     })
     .await
+}
+
+async fn crewrouter_connection(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    current_user(&state, &headers)?;
+    if state.require_auth {
+        return Err(ApiError::forbidden());
+    }
+    let connection = blora_crewrouter::load_connection()
+        .map_err(|_| ApiError("CrewRouter 配置读取失败".into()))?;
+    Ok(Json(
+        json!({"connected": connection.is_some(), "base_url": connection.as_ref().map(|c| &c.base_url), "has_api_key": connection.as_ref().is_some_and(|c| !c.api_key.is_empty()), "key_id": connection.and_then(|c| c.key_id)}),
+    ))
+}
+#[derive(Deserialize)]
+struct CrewRouterConnectionBody {
+    base_url: String,
+    api_key: String,
+    #[serde(default)]
+    key_id: Option<String>,
+}
+async fn save_crewrouter_connection(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Json(body): Json<CrewRouterConnectionBody>,
+) -> Result<Json<Value>, ApiError> {
+    current_user(&state, &headers)?;
+    if body.api_key.trim().is_empty() {
+        let saved = blora_crewrouter::load_connection()
+            .map_err(|_| ApiError("CrewRouter 配置读取失败".into()))?
+            .ok_or_else(|| ApiError("首次连接必须提供 API Key".into()))?;
+        if saved.base_url != body.base_url.trim().trim_end_matches('/') {
+            return Err(ApiError("更换实例地址时必须重新提供 API Key".into()));
+        }
+        let client = blora_crewrouter::Client::new(saved.clone());
+        return blocking(move || {
+            client.validate_instance().map_err(|e| ApiError(e.to_string()))?;
+            Ok(Json(json!({"connected": true, "base_url": saved.base_url, "has_api_key": true, "key_id": saved.key_id})))
+        }).await;
+    }
+    let mut connection = blora_crewrouter::Connection::new(&body.base_url, &body.api_key)
+        .map_err(|_| ApiError("CrewRouter 地址或 API Key 无效".into()))?;
+    let previous = blora_crewrouter::load_connection()
+        .map_err(|_| ApiError("CrewRouter 配置读取失败".into()))?;
+    connection.key_id = body.key_id.or_else(|| {
+        previous
+            .filter(|saved| {
+                saved.base_url == connection.base_url && saved.api_key == connection.api_key
+            })
+            .and_then(|saved| saved.key_id)
+    });
+    let client = blora_crewrouter::Client::new(connection.clone());
+    blocking(move || {
+        client.validate_instance().map_err(|e| ApiError(e.to_string()))?;
+        client.list_models().map_err(|e| ApiError(e.to_string()))?;
+        let keys = client.list_keys().map_err(|error| ApiError(format!("连接验证需要读取本人 Key（keys.read 和 keys.secret）：{error}")))?;
+        let key = keys.iter().find(|key| key.is_owner && key.key_value.as_deref() == Some(connection.api_key.as_str())).ok_or_else(|| ApiError("无法将所提供的 API Key 安全关联到本人 Key；请授予 keys.secret 并使用本人 Key 连接".into()))?;
+        connection.key_id = Some(key.id.clone());
+        blora_crewrouter::save_connection(&connection)
+            .map_err(|_| ApiError("无法安全保存 CrewRouter 配置".into()))?;
+        Ok(Json(json!({"connected": true, "base_url": connection.base_url, "has_api_key": true, "key_id": connection.key_id})))
+    }).await
+}
+async fn delete_crewrouter_connection(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    current_user(&state, &headers)?;
+    blocking(|| {
+        blora_crewrouter::remove_connection()
+            .map_err(|_| ApiError("无法删除 CrewRouter 配置".into()))?;
+        Ok(Json(json!({"connected": false})))
+    })
+    .await
+}
+async fn crewrouter_client(
+    state: &AppState,
+    headers: &HttpHeaderMap,
+) -> Result<blora_crewrouter::Client, ApiError> {
+    current_user(state, headers)?;
+    let connection = blora_crewrouter::load_connection()
+        .map_err(|_| ApiError("CrewRouter 配置读取失败".into()))?
+        .ok_or_else(|| ApiError("尚未连接 CrewRouter".into()))?;
+    Ok(blora_crewrouter::Client::new(connection))
+}
+async fn crewrouter_instance(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let client = crewrouter_client(&state, &headers).await?;
+    blocking(move || {
+        client
+            .validate_instance()
+            .map(Json)
+            .map_err(|e| ApiError(e.to_string()))
+    })
+    .await
+}
+async fn crewrouter_models(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let client = crewrouter_client(&state, &headers).await?;
+    let q = query.get("q").cloned().unwrap_or_default();
+    let page = query.get("page").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let result = blocking(move || {
+        client
+            .model_library_page(&q, page, 50)
+            .map_err(|e| ApiError(e.to_string()))
+    })
+    .await?;
+    Ok(Json(
+        json!({"models": result.models, "page": result.page, "has_more": result.has_more}),
+    ))
+}
+async fn crewrouter_keys(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let client = crewrouter_client(&state, &headers).await?;
+    let keys = blocking(move || client.list_keys().map_err(|e| ApiError(e.to_string()))).await?;
+    Ok(Json(
+        json!({"keys": keys.into_iter().map(|k| json!({"id": k.id, "name": k.name, "is_owner": k.is_owner, "is_co_key": k.is_co_key, "model_ids": k.model_ids, "current_model_id": k.current_model_id, "model_queue": k.model_queue, "harness_models": k.harness_models})).collect::<Vec<_>>()}),
+    ))
+}
+#[derive(Deserialize)]
+struct CrewRouterQueueBody {
+    models: Vec<String>,
+}
+async fn crewrouter_set_key_harness_model(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<CrewRouterHarnessBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _owner = current_user(&state, &headers)?;
+    let client = crewrouter_client(&state, &headers).await?;
+    if body.harness != "deepseek_harness" || body.model_id.trim().is_empty() {
+        return Err(ApiError(
+            "仅接受有效的 deepseek_harness 专属模型绑定".into(),
+        ));
+    }
+    let client_for_check = client.clone();
+    let api_key = client.connection().api_key.clone();
+    let id_for_check = id.clone();
+    let key = blocking(move || {
+        client_for_check
+            .list_keys()
+            .map_err(|e| ApiError(e.to_string()))?
+            .into_iter()
+            .find(|key| key.id == id_for_check && key.is_owner)
+            .ok_or_else(ApiError::forbidden)
+    })
+    .await?;
+    let harness_binding =
+        key.key_value.is_none() && client.connection().key_id.as_deref() == Some(id.as_str());
+    if key.key_value.as_deref() != Some(api_key.as_str()) && !harness_binding {
+        return Err(ApiError::forbidden());
+    }
+    let key_id = id.clone();
+    let model_id = body.model_id.clone();
+    let harness = body.harness.clone();
+    blocking(move || {
+        client
+            .set_harness_model(&key_id, &harness, Some(&model_id))
+            .map_err(|e| ApiError(e.to_string()))
+    })
+    .await?;
+    Ok(Json(
+        json!({"updated":true,"harness":body.harness,"model_id":body.model_id}),
+    ))
+}
+#[derive(Deserialize)]
+struct CrewRouterHarnessBody {
+    harness: String,
+    model_id: String,
+}
+async fn crewrouter_set_key_models(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<CrewRouterQueueBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _owner = current_user(&state, &headers)?;
+    let client = crewrouter_client(&state, &headers).await?;
+    if body.models.is_empty()
+        || body.models.len() > 10
+        || body.models.iter().any(|m| m.trim().is_empty())
+    {
+        return Err(ApiError("模型队列需包含 1–10 个有效模型 ID".into()));
+    }
+    let models = body.models;
+    let response_models = models.clone();
+    blocking(move || {
+        client
+            .set_key_models(&id, &models)
+            .map_err(|e| ApiError(e.to_string()))
+    })
+    .await?;
+    Ok(Json(
+        json!({"updated": true, "model_queue": response_models}),
+    ))
 }
 
 #[derive(Default, Deserialize)]
@@ -865,6 +1087,20 @@ mod tests {
         )
         .unwrap();
         assert!(validate_write_target(root.path(), ".blora/memory.md").is_err());
+    }
+
+    #[test]
+    fn crewrouter_model_switch_requires_authenticated_user_without_admin_context() {
+        let base = "async fn crewrouter_set_key_models";
+        let source = include_str!("workbench.rs");
+        let start = source.find(base).unwrap();
+        let body = &source[start
+            ..source[start..]
+                .find("#[derive(Default, Deserialize)]")
+                .map(|i| start + i)
+                .unwrap_or(source.len())];
+        assert!(body.contains("let _owner = current_user(&state, &headers)?"));
+        assert!(body.contains("set_key_models(&id, &models)"));
     }
 
     #[test]

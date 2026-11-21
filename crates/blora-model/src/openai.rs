@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::{ChatMessage, Completion, CompletionRequest, Provider, StreamEvent, ToolCall, http};
 
-fn openai_messages(messages: &[ChatMessage]) -> Vec<Value> {
+pub(crate) fn openai_messages(messages: &[ChatMessage]) -> Vec<Value> {
     messages
         .iter()
         .map(|message| {
@@ -85,20 +85,6 @@ impl OpenAiProvider {
 
 /// Build the Chat Completions request body for `model`.
 pub(crate) fn chat_completions_body(request: &CompletionRequest, model: &str) -> Value {
-    let tools: Vec<Value> = request
-        .tools
-        .iter()
-        .map(|tool| {
-            json!({
-                "type": "function",
-                "function": {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.parameters,
-                }
-            })
-        })
-        .collect();
     let mut body = json!({
         "model": model,
         "stream": true,
@@ -106,11 +92,20 @@ pub(crate) fn chat_completions_body(request: &CompletionRequest, model: &str) ->
         "messages": openai_messages(&request.messages),
         "max_completion_tokens": request.max_output_tokens.unwrap_or_else(http::max_output_tokens),
     });
-    if !tools.is_empty() {
-        body["tools"] = Value::Array(tools);
-    }
     if let Some(key) = &request.cache_key {
         body["prompt_cache_key"] = json!(key);
+    }
+    body
+}
+
+pub(crate) fn chat_completions_body_with_tools(request: &CompletionRequest, model: &str) -> Value {
+    let mut body = chat_completions_body(request, model);
+    let tools = request.tools.iter().map(|tool| json!({
+        "type": "function",
+        "function": { "name": tool.name, "description": tool.description, "parameters": tool.parameters }
+    })).collect::<Vec<_>>();
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
     }
     body
 }
