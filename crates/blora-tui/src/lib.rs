@@ -1717,10 +1717,16 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                             add_provider_dialog = None;
                                         }
                                         view::AddProviderStep::CustomId => {
-                                            dialog.step = view::AddProviderStep::Catalog;
+                                            if dialog.custom_id == "crewrouter" {
+                                                add_provider_dialog = None;
+                                            } else {
+                                                dialog.step = view::AddProviderStep::Catalog;
+                                            }
                                         }
                                         view::AddProviderStep::CustomBase => {
-                                            dialog.step = if dialog.is_custom() {
+                                            dialog.step = if dialog.custom_id == "crewrouter" {
+                                                view::AddProviderStep::CustomId
+                                            } else if dialog.is_custom() {
                                                 view::AddProviderStep::CustomId
                                             } else {
                                                 view::AddProviderStep::Catalog
@@ -5421,6 +5427,10 @@ fn accept_saved_provider(
 fn advance_add_provider(dialog: &mut view::AddProviderDialog) -> AddAdvance {
     dialog.error = None;
     match dialog.step {
+        view::AddProviderStep::Catalog if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
+            dialog.step = view::AddProviderStep::CustomId;
+            AddAdvance::Stay
+        }
         view::AddProviderStep::Catalog => {
             if dialog.is_custom() {
                 dialog.step = view::AddProviderStep::CustomId;
@@ -5443,6 +5453,10 @@ fn advance_add_provider(dialog: &mut view::AddProviderDialog) -> AddAdvance {
                 AddAdvance::Fail("目录为空，可选手动添加".to_owned())
             }
         }
+        view::AddProviderStep::CustomId if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
+            dialog.step = view::AddProviderStep::CustomBase;
+            AddAdvance::Stay
+        }
         view::AddProviderStep::CustomId => {
             let id = dialog.custom_id.trim().to_ascii_lowercase();
             if !id
@@ -5458,6 +5472,18 @@ fn advance_add_provider(dialog: &mut view::AddProviderDialog) -> AddAdvance {
         }
         view::AddProviderStep::CustomBase => {
             let base = dialog.custom_base.trim();
+            if dialog.custom_id.eq_ignore_ascii_case("crewrouter") {
+                if !base.is_empty() {
+                    match blora_crewrouter::normalize_base_url(base) {
+                        Ok(value) => dialog.custom_base = value,
+                        Err(error) => return AddAdvance::Fail(error.to_string()),
+                    }
+                } else if blora_crewrouter::load_connection().ok().flatten().is_none() {
+                    return AddAdvance::Fail("首次连接必须填写 CrewRouter 实例根 URL".into());
+                }
+                dialog.step = view::AddProviderStep::ApiKey;
+                return AddAdvance::Stay;
+            }
             if base.is_empty() {
                 return AddAdvance::Fail("需要 API 基址".to_owned());
             }
@@ -5551,6 +5577,32 @@ fn refresh_add_preview(dialog: &mut view::AddProviderDialog) {
 
 fn finish_add_provider(dialog: &view::AddProviderDialog) -> AddAdvance {
     if dialog.custom_id.eq_ignore_ascii_case("crewrouter") {
+        let existing = blora_crewrouter::load_connection().ok().flatten();
+        if dialog.api_key.trim().is_empty()
+            && existing.is_some()
+            && (dialog.custom_base.trim().is_empty()
+                || existing.as_ref().is_some_and(|connection| {
+                    connection.base_url == dialog.custom_base.trim().trim_end_matches('/')
+                }))
+        {
+            let connection = existing.unwrap();
+            let _ = crewrouter::connect(&connection.base_url, "");
+            let models = blora_crewrouter::Client::new(connection.clone())
+                .model_library()
+                .unwrap_or_default();
+            return AddAdvance::Saved(blora_catalog::SavedProvider {
+                id: "crewrouter".into(),
+                name: "CrewRouter".into(),
+                api_key: String::new(),
+                base_url: connection.base_url,
+                format: blora_catalog::MessageFormat::Openai,
+                models: vec![blora_catalog::CatalogModel {
+                    id: "auto".into(),
+                    name: format!("已连接 · {} 个可用模型", models.len()),
+                    context: None,
+                }],
+            });
+        }
         return match crewrouter::connect(&dialog.custom_base, &dialog.api_key) {
             crewrouter::ConnectResult::Connected { model_count } => {
                 AddAdvance::Saved(blora_catalog::SavedProvider {

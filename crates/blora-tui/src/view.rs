@@ -6254,7 +6254,13 @@ fn render_add_provider_dialog(
     ) else {
         return hits;
     };
+    let crewrouter_setup = dialog.custom_id.eq_ignore_ascii_case("crewrouter");
     let title = match dialog.step {
+        AddProviderStep::Catalog if crewrouter_setup => "连接 CrewRouter · 专属设置".to_owned(),
+        AddProviderStep::CustomId if crewrouter_setup => "连接 CrewRouter · 连接说明".to_owned(),
+        AddProviderStep::CustomBase if crewrouter_setup => "连接 CrewRouter · 实例地址".to_owned(),
+        AddProviderStep::ApiKey if crewrouter_setup => "连接 CrewRouter · API Key".to_owned(),
+        AddProviderStep::Review if crewrouter_setup => "连接 CrewRouter · 确认".to_owned(),
         AddProviderStep::Catalog => {
             i18n::tr("dialog.add_provider.catalog", "添加供应商 · 选择来源")
         }
@@ -6352,6 +6358,9 @@ fn render_add_provider_dialog(
                 frame.render_widget(Paragraph::new(line).style(theme.base()), rect);
             }
         }
+        AddProviderStep::CustomId if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
+            frame.render_widget(Paragraph::new("CrewRouter 专属连接向导\n\n下一步填写服务实例的根地址（如 https://router.example.com），不附加 /v1。\n\n继续后会单独输入 API Key；已连接时保留字段为空即可重新验证或更新模型库。\n远程服务必须使用 HTTPS。".to_owned()).style(theme.base()), body);
+        }
         AddProviderStep::CustomId => {
             paint_prompt_block(
                 frame,
@@ -6364,13 +6373,22 @@ fn render_add_provider_dialog(
             );
         }
         AddProviderStep::CustomBase if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
+            let existing = blora_crewrouter::load_connection().ok().flatten();
+            let url = if dialog.custom_base.is_empty() {
+                existing
+                    .as_ref()
+                    .map(|connection| connection.base_url.as_str())
+                    .unwrap_or("")
+            } else {
+                dialog.custom_base.as_str()
+            };
             paint_prompt_block(
                 frame,
                 body,
-                "CrewRouter 实例地址",
-                &dialog.custom_base,
+                "CrewRouter 实例根 URL",
+                url,
                 "https://router.example.com",
-                "远端实例使用 HTTPS；本地可用 localhost HTTP",
+                "只填服务根地址；不要添加 /v1。远端必须 HTTPS。",
                 theme,
             );
         }
@@ -6395,6 +6413,25 @@ fn render_add_provider_dialog(
                 &dialog.custom_base,
                 "https://host/v1",
                 &hint,
+                theme,
+            );
+        }
+        AddProviderStep::ApiKey if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
+            let existing = blora_crewrouter::load_connection().ok().flatten();
+            let display = if !dialog.api_key.is_empty() {
+                "•".repeat(dialog.api_key.chars().count())
+            } else if existing.is_some() {
+                "(已保存的 Key；留空则保留)".to_owned()
+            } else {
+                String::new()
+            };
+            paint_prompt_block(
+                frame,
+                body,
+                "CrewRouter API Key",
+                &display,
+                "sk-…",
+                "不显示已保存密钥；留空保留原 Key，仅需新建/更换时输入",
                 theme,
             );
         }

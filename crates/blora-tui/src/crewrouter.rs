@@ -9,11 +9,13 @@ use crate::view;
 mod tests {
     use super::*;
     #[test]
-    fn connection_dialog_prepopulates_provider_id_without_key() {
+    fn connection_dialog_skips_models_dev_and_starts_at_intro() {
         let dialog = open_connection_dialog();
         assert_eq!(dialog.custom_id, "crewrouter");
+        assert!(dialog.catalog.is_empty());
         assert!(dialog.api_key.is_empty());
-        assert_eq!(dialog.step, view::AddProviderStep::CustomId);
+        assert_eq!(dialog.step, view::AddProviderStep::Catalog);
+        assert!(dialog.error.as_deref().unwrap().contains("专属连接"));
     }
 }
 
@@ -25,7 +27,7 @@ pub enum ConnectResult {
 
 pub fn open_connection_dialog() -> view::AddProviderDialog {
     view::AddProviderDialog {
-        step: view::AddProviderStep::CustomId,
+        step: view::AddProviderStep::Catalog,
         catalog: Vec::new(),
         selected: 0,
         filter: String::new(),
@@ -35,7 +37,7 @@ pub fn open_connection_dialog() -> view::AddProviderDialog {
         format: blora_catalog::MessageFormat::Openai,
         preview_models: Vec::new(),
         resolved_base: String::new(),
-        error: Some("连接 CrewRouter：填写实例地址（远端必须 HTTPS）和 API Key。".to_owned()),
+        error: Some("CrewRouter 专属连接：下一步输入实例 HTTPS URL，再输入 API Key。两个字段分步显示；已连接时可留空后 Enter 重验。".to_owned()),
         fullscreen: false,
         minimized: false,
     }

@@ -150,7 +150,7 @@ Git 窗口默认打开“操作”页。单击文件行选中并查看差异，�
 
 运行：`/compact` `/checkpoint` `/cancel` `/steer` `/yes` `/no` `/permissions` `/approvals` `/model` `/provider` `/exec` `/worktree`
 
-**CrewRouter TUI 操作：**输入 `/provider` 并回车打开两栏供应商/模型框；↑/↓ 移到“连接 CrewRouter…”并回车，填写实例地址与 API Key，按 Enter 逐步前进，最后在确认页验证并保存。连接后重新打开 `/provider`，选中 CrewRouter 并回车，等待右侧出现模型列表；若列表为空，先检查上方错误提示和 `models.read` 权限。CrewRouter 当前支持按模型 ID 精确查询：在模型栏输入完整 ID，按 Enter 发起查询，Backspace 修改。选中模型后 Enter 先显示将生效的队列/Key scope，再 Enter 才确认修改，Esc 取消。
+**CrewRouter TUI 操作：**输入 `/provider` 并回车打开供应商/模型选择框；未连接时选中“连接 CrewRouter…”并回车，先看到专属说明，再输入实例根 URL，最后单独输入 API Key，之后才进入连接确认页。这个流程不会询问供应商 ID、消息格式或 models.dev。已连接时，向导还可用于重验（实例地址与 Key 均留空即可）或更新连接信息。连接成功后重开 `/provider`、选 CrewRouter，右侧模型库在后台加载；可在模型栏输入文本筛选，Backspace 修改，回车重新查询。加载失败会显示权限/错误提示。选中模型后 Enter 先显示队列或 Harness scope，第二次 Enter 才确认远端修改，Esc 取消。
 
 模型开关在选择器中明确显示：直接拥有的本人 Key 可更新全局有序回退队列；如果 API Key 不公开自身 secret，但该连接已在 CrewRouter 侧绑定为本人 Key，则只更新 `deepseek_harness` 专属模型，不碰默认队列。两种更新都要求 `keys.read`、`keys.write`、`keys.secret` 并会影响共享该 Key 的客户端（专属绑定只影响 DeepSeek Harness 流量）。没有安全匹配到 Key/权限不足时拒绝切换并显示错误。`/model`（别名 `/m`）和 `/provider` 均打开这个 TUI 选择器；`/model <name>` 仍可设置会话模型覆盖。
 
