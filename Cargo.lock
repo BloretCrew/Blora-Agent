@@ -281,10 +281,13 @@ dependencies = [
 name = "blora-crewrouter"
 version = "0.1.0-beta.3"
 dependencies = [
+ "base64",
  "blora-types",
+ "chrono",
  "dirs",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "ureq",
  "uuid",

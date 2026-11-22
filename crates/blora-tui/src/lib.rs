@@ -309,8 +309,14 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     let mut session_generation = 0u64;
     let session_epoch = std::sync::atomic::AtomicU64::new(0);
     let (session_tx, session_rx) = std::sync::mpsc::sync_channel::<session_picker::Update>(2);
+    let (catalog_tx, catalog_rx) =
+        std::sync::mpsc::channel::<(Vec<blora_catalog::CatalogEntry>, Option<String>)>();
+    let mut catalog_loading = false;
     let (crew_models_tx, crew_models_rx) =
         std::sync::mpsc::channel::<(usize, usize, Result<Vec<blora_crewrouter::CrewModel>>)>();
+    let (crew_oauth_tx, crew_oauth_rx) =
+        std::sync::mpsc::channel::<(usize, Result<blora_crewrouter::OAuthCredential>)>();
+    let mut crew_oauth_generation = 0usize;
     let mut crew_models_generation = 0usize;
     let mut crew_models_loading = false;
     // PassPort user token of the logged-in user; drives the default provider.
@@ -445,10 +451,52 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
             } else {
                 confirmed_permission = permission_mode;
             }
+            if let Ok((catalog, error)) = catalog_rx.try_recv() {
+                catalog_loading = false;
+                if let Some(dialog) = add_provider_dialog.as_mut() {
+                    dialog.catalog = catalog;
+                    dialog.error = error;
+                    dialog.loading = false;
+                    dialog.clamp_catalog_selected();
+                }
+            }
             refresh_sessions(runtime, &mut sessions, &mut index);
             if session_job.as_ref().is_some_and(|job| job.is_finished()) {
                 if let Some(job) = session_job.take() {
                     let _ = job.join();
+                }
+            }
+            if let Ok((generation, result)) = crew_oauth_rx.try_recv() {
+                if generation == crew_oauth_generation {
+                    match result {
+                        Ok(credential) => {
+                            if let Some(dialog) = add_provider_dialog.as_mut() {
+                                let connection = blora_crewrouter::Connection {
+                                    base_url: dialog.custom_base.clone(),
+                                    api_key: String::new(),
+                                    key_id: None,
+                                    oauth: Some(credential),
+                                };
+                                match blora_crewrouter::save_connection(&connection) {
+                                    Ok(()) => {
+                                        dialog.oauth_waiting = false;
+                                        dialog.error = Some(
+                                            "OAuth 已连接并安全保存。Enter 载入模型库并完成设置。"
+                                                .into(),
+                                        );
+                                        dialog.device_code = None;
+                                    }
+                                    Err(e) => dialog.error = Some(e.to_string()),
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(dialog) = add_provider_dialog.as_mut() {
+                                dialog.oauth_waiting = false;
+                                dialog.error = Some(format!("OAuth 授权失败：{e}"));
+                            }
+                        }
+                    }
                 }
             }
             if let Ok((generation, selected, result)) = crew_models_rx.try_recv() {
@@ -470,7 +518,11 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                             } else {
                                                 model.name
                                             },
-                                            hint: model.team_name,
+                                            hint: if model.provider_name.is_empty() {
+                                                model.team_name
+                                            } else {
+                                                model.provider_name
+                                            },
                                         })
                                         .collect();
                                     option.available = true;
@@ -482,7 +534,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                             Err(error) => {
                                 dialog.loading = false;
                                 dialog.error = Some(format!(
-                                    "CrewRouter 模型库读取失败（需要 models.read）：{error}"
+                                    "CrewRouter 模型库读取失败（需要 models:read）：{error}"
                                 ));
                             }
                         }
@@ -1061,6 +1113,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                 || git_generation.is_some()
                 || git_sync.is_some()
                 || session_job.is_some()
+                || catalog_loading
                 || session_picker
                     .as_ref()
                     .is_some_and(|picker| picker.searching)
@@ -1788,6 +1841,122 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     refresh_add_preview(dialog);
                                 }
                             }
+                            KeyCode::Tab
+                                if top_dialog == Some(DialogId::AddProvider)
+                                    && add_provider_dialog.as_ref().is_some_and(|d| {
+                                        d.custom_id == "crewrouter"
+                                            && d.step == view::AddProviderStep::ApiKey
+                                    }) =>
+                            {
+                                if let Some(dialog) = add_provider_dialog.as_mut() {
+                                    dialog.device_code = None;
+                                    dialog.error = Some(
+                                        "已选择 API Key 备用连接方式；Enter 输入 API Key。".into(),
+                                    );
+                                }
+                            }
+                            KeyCode::Enter
+                                if top_dialog == Some(DialogId::AddProvider)
+                                    && add_provider_dialog.as_ref().is_some_and(|d| {
+                                        d.custom_id == "crewrouter"
+                                            && d.step == view::AddProviderStep::ApiKey
+                                            && d.device_code.is_none()
+                                            && d.error
+                                                .as_deref()
+                                                .is_some_and(|s| s.contains("已选择 API Key"))
+                                    }) =>
+                            {
+                                if let Some(dialog) = add_provider_dialog.as_mut() {
+                                    if let Ok(Some(existing)) = blora_crewrouter::load_connection()
+                                    {
+                                        if dialog.custom_base.is_empty() {
+                                            dialog.custom_base = existing.base_url;
+                                        }
+                                    }
+                                    let base = dialog.custom_base.clone();
+                                    dialog.error = Some("正在请求设备码…".into());
+                                    match blora_crewrouter::request_device_code(&base) {
+                                        Ok(device) => {
+                                            let url = device.verification_uri_complete.clone();
+                                            dialog.device_code = Some(device.clone());
+                                            dialog.oauth_waiting = true;
+                                            dialog.error = Some(format!(
+                                                "请在浏览器完成授权：{} · 设备码 {}",
+                                                device.verification_uri, device.user_code
+                                            ));
+                                            blora_runtime::open_url(&url);
+                                            let tx = crew_oauth_tx.clone();
+                                            crew_oauth_generation =
+                                                crew_oauth_generation.wrapping_add(1);
+                                            let generation = crew_oauth_generation;
+                                            scope.spawn(move || {
+                                                let result =
+                                                    blora_crewrouter::poll_until_authorized(
+                                                        &base,
+                                                        &device,
+                                                        &std::sync::atomic::AtomicBool::new(false),
+                                                    )
+                                                    .map_err(|e| {
+                                                        blora_types::BloraError::provider(
+                                                            e.to_string(),
+                                                        )
+                                                    });
+                                                let _ = tx.send((generation, result));
+                                            });
+                                        }
+                                        Err(e) => {
+                                            dialog.error =
+                                                Some(format!("CrewRouter OAuth 设备授权失败：{e}"))
+                                        }
+                                    }
+                                }
+                            }
+                            KeyCode::Enter
+                                if top_dialog == Some(DialogId::AddProvider)
+                                    && add_provider_dialog.as_ref().is_some_and(|d| {
+                                        d.custom_id == "crewrouter"
+                                            && d.step == view::AddProviderStep::ApiKey
+                                            && d.device_code.is_some()
+                                            && !d.oauth_waiting
+                                    }) =>
+                            {
+                                if let Some(dialog) = add_provider_dialog.as_mut() {
+                                    if let Some(device) = dialog.device_code.clone() {
+                                        match blora_crewrouter::poll_device_code(
+                                            &dialog.custom_base,
+                                            &device,
+                                        ) {
+                                            Ok(blora_crewrouter::DevicePoll::Pending) => {
+                                                dialog.error = Some("等待浏览器授权…".into())
+                                            }
+                                            Ok(blora_crewrouter::DevicePoll::SlowDown) => {
+                                                dialog.error =
+                                                    Some("请求过快，请稍候再按 Enter。".into())
+                                            }
+                                            Ok(blora_crewrouter::DevicePoll::Authorized(token)) => {
+                                                let connection = blora_crewrouter::Connection {
+                                                    base_url: dialog.custom_base.clone(),
+                                                    api_key: String::new(),
+                                                    key_id: None,
+                                                    oauth: Some(token),
+                                                };
+                                                match blora_crewrouter::save_connection(&connection)
+                                                {
+                                                    Ok(()) => {
+                                                        dialog.error =
+                                                            Some("OAuth 已连接并安全保存。".into());
+                                                        dialog.device_code = None;
+                                                    }
+                                                    Err(e) => dialog.error = Some(e.to_string()),
+                                                }
+                                            }
+                                            Err(e) => {
+                                                dialog.error = Some(format!("OAuth 轮询失败：{e}"))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             KeyCode::Enter
                                 if top_dialog == Some(DialogId::AddProvider)
                                     && add_provider_dialog.is_some() =>
@@ -2399,7 +2568,21 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                 if let Some(dialog) = provider_dialog.as_mut() {
                                     if dialog.is_add() {
                                         dialog_stack.activate(DialogId::AddProvider);
-                                        add_provider_dialog = Some(open_add_provider_dialog());
+                                        let mut add_dialog = open_add_provider_dialog();
+                                        add_dialog.loading = true;
+                                        add_provider_dialog = Some(add_dialog);
+                                        if !catalog_loading {
+                                            catalog_loading = true;
+                                            let tx = catalog_tx.clone();
+                                            scope.spawn(move || {
+                                                let result = blora_catalog::fetch_catalog();
+                                                let (catalog, error) = match result {
+                                                    Ok(list) => (list, None),
+                                                    Err(err) => (Vec::new(), Some(err.to_string())),
+                                                };
+                                                let _ = tx.send((catalog, error));
+                                            });
+                                        }
                                     } else if dialog
                                         .current()
                                         .is_some_and(|option| option.id == "crewrouter")
@@ -3303,7 +3486,17 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                 }
                             }
                             MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left) => {
+                                if sidebar.drawer() == view::MobileDrawer::None
+                                    && right_panel.resize_dragging()
+                                {
+                                    right_panel.event(&event, runtime, &active_workspace);
+                                    continue;
+                                }
                                 if sidebar.drawer() != view::MobileDrawer::None {
+                                    continue;
+                                }
+                                if right_panel.resize_dragging() {
+                                    right_panel.event(&event, runtime, &active_workspace);
                                     continue;
                                 }
                                 if top_dialog.is_none()
@@ -3314,6 +3507,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                 }
                                 let hit = hits.hit(mouse.column, mouse.row);
                                 if !dialog_accepts_hit(top_dialog, hit.as_ref()) {
+                                    continue;
+                                }
+                                if matches!(hit, Some(view::Hit::RightPanelResize)) {
+                                    right_panel.event(&event, runtime, &active_workspace);
                                     continue;
                                 }
                                 match hit.as_ref() {
@@ -3418,6 +3615,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                 }
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
+                                if right_panel.resize_dragging() {
+                                    right_panel.event(&event, runtime, &active_workspace);
+                                    continue;
+                                }
                                 if sidebar.drawer() != view::MobileDrawer::None {
                                     selecting_text = false;
                                     continue;
@@ -3463,6 +3664,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     continue;
                                 }
                                 if !dialog_accepts_hit(top_dialog, hit.as_ref()) {
+                                    continue;
+                                }
+                                if matches!(hit, Some(view::Hit::RightPanelResize)) {
+                                    right_panel.event(&event, runtime, &active_workspace);
                                     continue;
                                 }
                                 match hit.as_ref() {
@@ -4211,7 +4416,23 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                         dialog.confirmation = None;
                                         if dialog.is_add() {
                                             dialog_stack.activate(DialogId::AddProvider);
-                                            add_provider_dialog = Some(open_add_provider_dialog());
+                                            let mut add_dialog = open_add_provider_dialog();
+                                            add_dialog.loading = true;
+                                            add_provider_dialog = Some(add_dialog);
+                                            if !catalog_loading {
+                                                catalog_loading = true;
+                                                let tx = catalog_tx.clone();
+                                                scope.spawn(move || {
+                                                    let result = blora_catalog::fetch_catalog();
+                                                    let (catalog, error) = match result {
+                                                        Ok(list) => (list, None),
+                                                        Err(err) => {
+                                                            (Vec::new(), Some(err.to_string()))
+                                                        }
+                                                    };
+                                                    let _ = tx.send((catalog, error));
+                                                });
+                                            }
                                         } else if dialog
                                             .current()
                                             .is_some_and(|option| !option.available)
@@ -5340,9 +5561,7 @@ fn open_crewrouter_setup_dialog() -> view::AddProviderDialog {
 }
 
 fn open_add_provider_dialog() -> view::AddProviderDialog {
-    // Opening the modal must stay responsive: fetch_catalog performs synchronous
-    // network IO and the models.dev endpoint may be slow or unreachable. The
-    // catalog can be loaded separately once the dialog is visible.
+    // The dialog is displayed before fetching the remote provider catalog.
     let catalog = blora_catalog::cached_catalog();
     view::AddProviderDialog {
         step: view::AddProviderStep::Catalog,
@@ -5352,10 +5571,13 @@ fn open_add_provider_dialog() -> view::AddProviderDialog {
         custom_id: String::new(),
         custom_base: String::new(),
         api_key: String::new(),
+        device_code: None,
+        oauth_waiting: false,
         format: blora_catalog::MessageFormat::Openai,
         preview_models: Vec::new(),
         resolved_base: String::new(),
         error: None,
+        loading: false,
         fullscreen: false,
         minimized: false,
     }
@@ -7486,10 +7708,13 @@ mod dialog_input_tests {
             custom_id: String::new(),
             custom_base: String::new(),
             api_key: String::new(),
+            device_code: None,
+            oauth_waiting: false,
             format: blora_catalog::MessageFormat::Openai,
             preview_models: Vec::new(),
             resolved_base: String::new(),
             error: None,
+            loading: false,
             fullscreen: false,
             minimized: false,
         });

@@ -130,10 +130,14 @@ pub struct AddProviderDialog {
     pub custom_id: String,
     pub custom_base: String,
     pub api_key: String,
+    pub device_code: Option<blora_crewrouter::DeviceCode>,
+    pub oauth_waiting: bool,
     pub format: blora_catalog::MessageFormat,
     pub preview_models: Vec<blora_catalog::CatalogModel>,
     pub resolved_base: String,
     pub error: Option<String>,
+    /// True while the remote provider catalog is being fetched.
+    pub loading: bool,
     pub fullscreen: bool,
     pub minimized: bool,
 }
@@ -609,6 +613,7 @@ pub enum Hit {
     Transcript,
     MobileLeftToggle,
     MobileRightToggle,
+    RightPanelResize,
     MobileDrawerDismiss,
     MobileDrawerClose,
     MobilePanelTab(crate::right_panel::Tab),
@@ -702,6 +707,7 @@ pub struct HitMap {
     pub mobile_drawer_dismiss: Option<Rect>,
     pub mobile_drawer_close: Option<Rect>,
     pub mobile_drawer_actions: Vec<(Rect, crate::right_panel::Action)>,
+    pub right_panel_resize: Option<Rect>,
     pub mobile_left_rows: Vec<(Rect, Hit)>,
     pub sidebar_projects: Option<Rect>,
     pub sidebar_sessions: Option<Rect>,
@@ -823,6 +829,12 @@ impl HitMap {
             .is_some_and(|rect| contains(rect, col, row))
         {
             return Some(Hit::MobileRightToggle);
+        }
+        if self
+            .right_panel_resize
+            .is_some_and(|rect| contains(rect, col, row))
+        {
+            return Some(Hit::RightPanelResize);
         }
         for (rect, hit) in &self.sidebar_rows {
             if contains(*rect, col, row) {
@@ -1746,6 +1758,9 @@ pub fn draw(
         } else if !right_narrow {
             panel.set_mobile_area(None);
             panel.draw(frame, model, area);
+            hits.right_panel_resize = panel
+                .resize_handle_x()
+                .map(|x| Rect::new(x, area.y, 1, area.height));
         } else {
             panel.set_mobile_area(None);
         }
@@ -2487,7 +2502,8 @@ fn render_layer(
     } else if id == DialogId::AddProvider
         && let Some(dialog) = model.add_provider_dialog
     {
-        let dialog_hits = render_add_provider_dialog(frame, area, dialog, model.pointer, &theme);
+        let dialog_hits =
+            render_add_provider_dialog(frame, area, dialog, model.pointer, &theme, model.tick);
         hits.add_provider_rows = dialog_hits.add_provider_rows;
         hits.add_provider_formats = dialog_hits.add_provider_formats;
         hits.traffic_lights = dialog_hits.traffic_lights;
@@ -6242,6 +6258,7 @@ fn render_add_provider_dialog(
     dialog: &AddProviderDialog,
     pointer: Option<(u16, u16)>,
     theme: &Theme,
+    tick: u64,
 ) -> HitMap {
     let mut hits = HitMap::default();
     let compact_height = 18;
@@ -6291,8 +6308,15 @@ fn render_add_provider_dialog(
             let total = filtered.len().saturating_add(1);
             let [filter_row, list_body] =
                 Layout::vertical([Constraint::Length(1), Constraint::Min(2)]).areas(body);
-            let filter_shown = if dialog.filter.is_empty() {
+            let loading_suffix = if dialog.loading {
+                format!("  {} 正在加载供应商列表…", spinner(tick))
+            } else {
+                String::new()
+            };
+            let filter_shown = if dialog.filter.is_empty() && !dialog.loading {
                 "▏".to_owned()
+            } else if dialog.filter.is_empty() {
+                String::new()
             } else {
                 format!("{}▏", dialog.filter)
             };
@@ -6300,6 +6324,7 @@ fn render_add_provider_dialog(
                 Paragraph::new(Line::from(vec![
                     Span::styled(" 筛选  ", theme.mute()),
                     Span::styled(filter_shown, theme.fg(theme.text)),
+                    Span::styled(loading_suffix, theme.fg(theme.sage)),
                 ]))
                 .style(theme.base()),
                 filter_row,
@@ -6417,23 +6442,24 @@ fn render_add_provider_dialog(
             );
         }
         AddProviderStep::ApiKey if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
-            let existing = blora_crewrouter::load_connection().ok().flatten();
-            let display = if !dialog.api_key.is_empty() {
-                "•".repeat(dialog.api_key.chars().count())
-            } else if existing.is_some() {
-                "(已保存的 Key；留空则保留)".to_owned()
+            if let Some(device) = dialog.device_code.as_ref() {
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "CrewRouter OAuth 设备码登录\n\n请访问：{}\n\n在浏览器输入设备码：{}\n\n{}",
+                        device.verification_uri,
+                        device.user_code,
+                        if dialog.oauth_waiting {
+                            "等待浏览器完成授权…（Esc 取消）"
+                        } else {
+                            "提交授权后回到此处，Enter 轮询状态"
+                        }
+                    ))
+                    .style(theme.base()),
+                    body,
+                );
             } else {
-                String::new()
-            };
-            paint_prompt_block(
-                frame,
-                body,
-                "CrewRouter API Key",
-                &display,
-                "sk-…",
-                "不显示已保存密钥；留空保留原 Key，仅需新建/更换时输入",
-                theme,
-            );
+                frame.render_widget(Paragraph::new("CrewRouter 连接方式\n\nEnter：使用 OAuth 设备码登录（推荐）\n\nTab：改用 API Key 直接连接".to_owned()).style(theme.base()), body);
+            }
         }
         AddProviderStep::ApiKey => {
             let masked: String = dialog.api_key.chars().map(|_| '•').collect();
@@ -9790,7 +9816,8 @@ mod tests {
         let mut hits = HitMap::default();
         terminal
             .draw(|frame| {
-                hits = render_add_provider_dialog(frame, area, dialog, pointer, &Theme::current());
+                hits =
+                    render_add_provider_dialog(frame, area, dialog, pointer, &Theme::current(), 0);
             })
             .unwrap();
         let mut lines = Vec::new();
@@ -9827,10 +9854,13 @@ mod tests {
             custom_id: String::new(),
             custom_base: String::new(),
             api_key: String::new(),
+            device_code: None,
+            oauth_waiting: false,
             format: blora_catalog::MessageFormat::Openai,
             preview_models: Vec::new(),
             resolved_base: String::new(),
             error: None,
+            loading: false,
             fullscreen: false,
             minimized: false,
         };
@@ -9845,6 +9875,45 @@ mod tests {
             hits.hit(hits.add_provider_rows[0].0.x, hits.add_provider_rows[0].0.y),
             Some(Hit::AddProviderRow(0))
         );
+    }
+
+    #[test]
+    fn add_provider_loading_shows_animated_spinner() {
+        let dialog = AddProviderDialog {
+            step: AddProviderStep::Catalog,
+            catalog: Vec::new(),
+            selected: 0,
+            filter: String::new(),
+            custom_id: String::new(),
+            custom_base: String::new(),
+            api_key: String::new(),
+            device_code: None,
+            oauth_waiting: false,
+            format: blora_catalog::MessageFormat::Openai,
+            preview_models: Vec::new(),
+            resolved_base: String::new(),
+            error: None,
+            loading: true,
+            fullscreen: false,
+            minimized: false,
+        };
+        let (first, _) = render_add_provider_with_hits(Rect::new(0, 0, 80, 24), &dialog, None);
+        let mut next = None;
+        for tick in 1..40 {
+            let (lines, _) = render_add_provider_with_hits(Rect::new(0, 0, 80, 24), &dialog, None);
+            if lines != first {
+                next = Some(lines);
+                break;
+            }
+        }
+        let first_text = first.iter().map(|line| flatten(line)).collect::<String>();
+        let next_text = next
+            .expect("spinner frame should change")
+            .iter()
+            .map(|line| flatten(line))
+            .collect::<String>();
+        assert!(first_text.contains("正在加载供应商列表"));
+        assert_ne!(first_text, next_text);
     }
 
     #[test]
@@ -9878,10 +9947,13 @@ mod tests {
             custom_id: String::new(),
             custom_base: String::new(),
             api_key: String::new(),
+            device_code: None,
+            oauth_waiting: false,
             format: blora_catalog::MessageFormat::Openai,
             preview_models: Vec::new(),
             resolved_base: String::new(),
             error: None,
+            loading: false,
             fullscreen: false,
             minimized: false,
         };
@@ -9909,6 +9981,9 @@ mod tests {
             custom_id: "crewrouter".to_owned(),
             custom_base: "https://router.bloret.net".to_owned(),
             api_key: "sk-test".to_owned(),
+            device_code: None,
+            oauth_waiting: false,
+            loading: false,
             format: blora_catalog::MessageFormat::Openai,
             preview_models: vec![
                 blora_catalog::CatalogModel {
@@ -9945,6 +10020,9 @@ mod tests {
             custom_id: "crewrouter".to_owned(),
             custom_base: "https://router.bloret.net".to_owned(),
             api_key: "sk-test".to_owned(),
+            device_code: None,
+            oauth_waiting: false,
+            loading: false,
             format: blora_catalog::MessageFormat::Openai,
             preview_models: Vec::new(),
             resolved_base: "https://router.bloret.net/v1".to_owned(),

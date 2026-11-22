@@ -34,10 +34,13 @@ pub fn open_connection_dialog() -> view::AddProviderDialog {
         custom_id: "crewrouter".to_owned(),
         custom_base: String::new(),
         api_key: String::new(),
+        device_code: None,
+        oauth_waiting: false,
         format: blora_catalog::MessageFormat::Openai,
         preview_models: Vec::new(),
         resolved_base: String::new(),
         error: Some("CrewRouter 专属连接：下一步输入实例 HTTPS URL，再输入 API Key。两个字段分步显示；已连接时可留空后 Enter 重验。".to_owned()),
+        loading: false,
         fullscreen: false,
         minimized: false,
     }

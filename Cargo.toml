@@ -55,6 +55,7 @@ blora-tui = { path = "crates/blora-tui" }
 blora-github = { path = "crates/blora-github" }
 axum = { version = "0.8", features = ["json", "ws"] }
 sha2 = "0.10"
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.28"

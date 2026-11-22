@@ -14,14 +14,46 @@ use blora_types::{BloraError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod device_oauth;
+pub use device_oauth::{
+    DeviceCode, PollResult as DevicePoll, poll_device_code, poll_until_authorized,
+    request_device_code,
+};
+
 const MAX_BODY: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Connection {
     pub base_url: String,
+    #[serde(default)]
     pub api_key: String,
     #[serde(default)]
     pub key_id: Option<String>,
+    #[serde(default)]
+    pub oauth: Option<OAuthCredential>,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthCredential {
+    pub client_id: String,
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<i64>,
+    pub scope: String,
+}
+impl std::fmt::Debug for OAuthCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthCredential")
+            .field("client_id", &self.client_id)
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -29,6 +61,7 @@ impl std::fmt::Debug for Connection {
             .field("base_url", &self.base_url)
             .field("api_key", &"[REDACTED]")
             .field("key_id", &self.key_id)
+            .field("oauth", &self.oauth)
             .finish()
     }
 }
@@ -43,6 +76,7 @@ impl Connection {
             base_url,
             api_key: api_key.to_owned(),
             key_id: None,
+            oauth: None,
         })
     }
 }
@@ -109,11 +143,15 @@ impl Client {
     #[must_use]
     pub fn new(connection: Connection) -> Self {
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(30))
-            .timeout_write(Duration::from_secs(10))
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(5))
+            .timeout_write(Duration::from_secs(3))
             .build();
         Self { connection, agent }
+    }
+    pub fn set_oauth_credential(&mut self, credential: OAuthCredential) {
+        self.connection.oauth = Some(credential);
+        self.connection.api_key.clear();
     }
     pub fn validate_instance(&self) -> std::result::Result<Value, CrewError> {
         self.get("/api/instance", false)
@@ -137,21 +175,92 @@ impl Client {
         limit: usize,
     ) -> std::result::Result<ModelPage, CrewError> {
         if query.is_empty() && page == 1 {
-            let _ = self.get("/api/user/model-library", true)?;
+            let library = self.get("/api/user/model-library", true)?;
+            return self.models_from_library(&library, page, limit);
         }
         self.search_models_page(query, page, limit)
     }
+    fn models_from_library(
+        &self,
+        library: &Value,
+        page: usize,
+        limit: usize,
+    ) -> std::result::Result<ModelPage, CrewError> {
+        let mut models = Vec::new();
+        let teams = library
+            .get("teams")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for team in &teams {
+            let team_name = team
+                .get("team_name")
+                .or_else(|| team.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let providers = team
+                .get("providers")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for provider in &providers {
+                let provider_name = provider
+                    .get("provider_name")
+                    .or_else(|| provider.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let items = provider
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for item in &items {
+                    if let Some(mut model) = model_from_library(item, provider, team) {
+                        if model.provider_name.is_empty() {
+                            model.provider_name = provider_name.to_owned();
+                        }
+                        if model.team_name.is_empty() {
+                            model.team_name = team_name.to_owned();
+                        }
+                        models.push(model);
+                    }
+                }
+            }
+        }
+        let total = models.len();
+        let start = page.saturating_sub(1).saturating_mul(limit);
+        let selected = models
+            .into_iter()
+            .skip(start)
+            .take(limit)
+            .collect::<Vec<_>>();
+        let has_more = start.saturating_add(selected.len()) < total;
+        Ok(ModelPage {
+            models: selected,
+            page,
+            has_more,
+        })
+    }
     pub fn model_library(&self) -> std::result::Result<Vec<CrewModel>, CrewError> {
+        // `/model-library` returns provider groups with models intentionally unloaded;
+        // fetch the flattened searchable model endpoint to populate selectable items.
         let mut models = Vec::new();
         let mut page = 1;
         loop {
-            let batch = self.model_library_page("", page, 50)?;
+            let batch = self.search_models_page("", page, 50)?;
             models.extend(batch.models);
             if !batch.has_more || page >= 1000 {
                 break;
             }
             page += 1;
         }
+        models.sort_by(|a, b| {
+            a.provider_name
+                .to_lowercase()
+                .cmp(&b.provider_name.to_lowercase())
+                .then_with(|| a.team_name.to_lowercase().cmp(&b.team_name.to_lowercase()))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
         let mut seen = std::collections::HashSet::new();
         models.retain(|item| seen.insert((item.model_id.clone(), item.team_name.clone())));
         Ok(models)
@@ -285,12 +394,9 @@ impl Client {
         let mut req = self
             .agent
             .request(method, &url)
-            .set(
-                "Authorization",
-                &format!("Bearer {}", self.connection.api_key),
-            )
-            .set("Accept", "application/json")
-            .set("User-Agent", "blora-agent/0.1 CrewRouter-client");
+            .set("Accept", "application/json");
+        req = self.apply_auth(req);
+        req = req.set("User-Agent", "blora-agent/0.1 CrewRouter-client");
         if method == "PUT" || method == "POST" {
             req = req.set("Content-Type", "application/json");
         }
@@ -311,14 +417,23 @@ impl Client {
         })
         .and_then(read_json)
     }
+    fn apply_auth(&self, request: ureq::Request) -> ureq::Request {
+        if let Some(oauth) = self.connection.oauth.as_ref() {
+            request.set("Authorization", &format!("Bearer {}", oauth.access_token))
+        } else if !self.connection.api_key.is_empty() {
+            request.set(
+                "Authorization",
+                &format!("Bearer {}", self.connection.api_key),
+            )
+        } else {
+            request
+        }
+    }
     fn get(&self, path: &str, authenticated: bool) -> std::result::Result<Value, CrewError> {
         let url = format!("{}{}", self.connection.base_url, path);
         let mut req = self.agent.get(&url).set("Accept", "application/json");
         if authenticated {
-            req = req.set(
-                "Authorization",
-                &format!("Bearer {}", self.connection.api_key),
-            );
+            req = self.apply_auth(req);
         }
         req.call()
             .map(|res| res.into_reader())
