@@ -485,6 +485,34 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                                 .into(),
                                         );
                                         dialog.device_code = None;
+                                        if let Ok(connection) = blora_crewrouter::load_connection()
+                                        {
+                                            if let Some(connection) = connection {
+                                                let tx = crew_models_tx.clone();
+                                                let selected = provider_dialog
+                                                    .as_ref()
+                                                    .and_then(|p| {
+                                                        p.options
+                                                            .iter()
+                                                            .position(|o| o.id == "crewrouter")
+                                                    })
+                                                    .unwrap_or(0);
+                                                let generation =
+                                                    crew_models_generation.wrapping_add(1);
+                                                crew_models_generation = generation;
+                                                scope.spawn(move || {
+                                                    let result =
+                                                        blora_crewrouter::Client::new(connection)
+                                                            .model_library()
+                                                            .map_err(|e| {
+                                                                blora_types::BloraError::provider(
+                                                                    e.to_string(),
+                                                                )
+                                                            });
+                                                    let _ = tx.send((generation, selected, result));
+                                                });
+                                            }
+                                        }
                                     }
                                     Err(e) => dialog.error = Some(e.to_string()),
                                 }
