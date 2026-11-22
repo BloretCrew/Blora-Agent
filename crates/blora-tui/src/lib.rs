@@ -4210,8 +4210,48 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                             .current()
                                             .is_some_and(|option| !option.available)
                                         {
-                                            dialog_stack.activate(DialogId::Onboarding);
-                                            onboarding = Some(onboarding::Onboarding::new(true));
+                                            if dialog
+                                                .current()
+                                                .is_some_and(|option| option.id == "crewrouter")
+                                            {
+                                                dialog_stack.activate(DialogId::AddProvider);
+                                                add_provider_dialog =
+                                                    Some(open_crewrouter_setup_dialog());
+                                            } else {
+                                                dialog_stack.activate(DialogId::Onboarding);
+                                                onboarding =
+                                                    Some(onboarding::Onboarding::new(true));
+                                            }
+                                        } else if dialog
+                                            .current()
+                                            .is_some_and(|option| option.id == "crewrouter")
+                                        {
+                                            dialog.pane = view::ProviderPane::Models;
+                                            if !dialog.loading && dialog.current_models().is_empty()
+                                            {
+                                                if let Ok(Some(connection)) =
+                                                    blora_crewrouter::load_connection()
+                                                {
+                                                    crew_models_generation =
+                                                        crew_models_generation.wrapping_add(1);
+                                                    let generation = crew_models_generation;
+                                                    dialog.loading = true;
+                                                    dialog.error = None;
+                                                    let tx = crew_models_tx.clone();
+                                                    scope.spawn(move || {
+                                                        let result = blora_crewrouter::Client::new(
+                                                            connection,
+                                                        )
+                                                        .model_library()
+                                                        .map_err(|error| {
+                                                            blora_types::BloraError::provider(
+                                                                error.to_string(),
+                                                            )
+                                                        });
+                                                        let _ = tx.send((generation, idx, result));
+                                                    });
+                                                }
+                                            }
                                         } else {
                                             dialog.pane = view::ProviderPane::Models;
                                         }
