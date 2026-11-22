@@ -162,7 +162,7 @@ impl Runtime {
         }
         // A previous process may have died with children still marked running.
         // Reclaim that concurrency budget before admitting a new child.
-        let _ = self.reconcile_stale_agents();
+        self.reconcile_stale_agents()?;
         let parent = self
             .show_session(parent_session)?
             .session
@@ -418,16 +418,9 @@ impl Runtime {
             token.cancel();
             // The run loop owns the terminal transition; only claim it here if
             // the child is still running, so a completed result is not lost.
-            self.store.finish_agent_with_event(
-                agent_id,
-                "cancelled",
-                Some("cancelled"),
-                KnownPayload::SubagentFailed(SubagentFailed {
-                    agent_id: agent_id.clone(),
-                    error: "cancelled".to_owned(),
-                }),
-                Utc::now(),
-            )?;
+            // The child run's owner records the terminal transition after the
+            // run loop has observed cancellation. Do not mark it finished here:
+            // that would free capacity while the child is still executing.
             return Ok(());
         }
         // Owned by another live process: hand the request over and let the
@@ -919,6 +912,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             };
             runtime.cancel_subagent(&agent_id).unwrap();
+            let still_running = runtime.get_subagent(&agent_id).unwrap();
+            assert_eq!(still_running.status, "running");
+            assert_eq!(runtime.get_subagent(&agent_id).unwrap().status, "running");
             let report = handle.join().unwrap().unwrap();
             assert!(report.contains("status=\"cancelled\""), "{report}");
             let projection = runtime.show_session(&session).unwrap();
