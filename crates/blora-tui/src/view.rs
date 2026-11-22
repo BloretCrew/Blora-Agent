@@ -80,10 +80,13 @@ pub struct RoutingConfirmation {
 pub struct ProviderDialog {
     pub options: Vec<ProviderOption>,
     pub selected: usize,
+    pub search: String,
+    pub search_cursor: usize,
+    pub loading: bool,
+    pub error: Option<String>,
     pub pane: ProviderPane,
     pub model_selected: usize,
     pub confirmation: Option<RoutingConfirmation>,
-    pub error: Option<String>,
     pub fullscreen: bool,
     pub minimized: bool,
 }
@@ -553,6 +556,7 @@ pub struct FrameModel<'a> {
     pub index: usize,
     pub sidebar: &'a SidebarState,
     pub right_panel: Option<&'a crate::right_panel::RightPanel>,
+    pub suppress_cursor: bool,
     pub mobile_drawer: MobileDrawer,
     pub drawer_progress: f64,
     pub projection: Option<&'a SessionProjection>,
@@ -1833,6 +1837,7 @@ pub fn draw_animated(
     let mut hits = if let Some(model) = model {
         let mut base = model.clone();
         base.dialog_stack = &[];
+        base.suppress_cursor |= !visuals.layers.is_empty();
         draw(frame, &base, transcript_cache)
     } else {
         frame.render_widget(Block::default().style(theme.base()), area);
@@ -1842,18 +1847,19 @@ pub fn draw_animated(
         );
         HitMap::default()
     };
-    let depth: f64 = visuals.layers.iter().map(|layer| layer.weight(now)).sum();
-    // Quantize the full-canvas dimming separately from the dialog fade. A
-    // per-frame color change across every cell floods terminal output and can
-    // appear as tearing/flicker, especially over SSH. The dialog itself still
-    // fades continuously; the large background only needs a handful of steps.
-    dim_region(
-        frame.buffer_mut(),
-        area,
-        quantize_dialog_depth(depth),
-        &theme,
-    );
     let count = visuals.layers.len();
+    if model.as_ref().is_some_and(|model| model.suppress_cursor) && count == 0 {
+        frame.set_cursor_position((area.x, area.y));
+    }
+    let depth: f64 = visuals
+        .layers
+        .iter()
+        .map(|layer| ease_backdrop_weight(layer.weight(now)))
+        .sum();
+    // Ease each modal's contribution before combining stack depth. This keeps a
+    // single fully-open modal at its established dim level, while the whole
+    // background changes continuously with a nonlinear curve.
+    dim_region(frame.buffer_mut(), area, depth, &theme);
     for index in 0..count {
         let above: f64 = visuals.layers[index + 1..]
             .iter()
@@ -1889,9 +1895,8 @@ pub fn draw_animated(
                 retheme_layer(&mut layer, old, theme);
             }
             let rect = layer.area;
-            let layer_weight = quantize_dialog_weight(visual.weight(now));
-            let above = quantize_dialog_depth(above);
-            let retain = (0.72_f64.powf(above) * (0.35 + 0.65 * layer_weight)).max(0.35);
+            let weight = visual.weight(now).clamp(0.0, 1.0);
+            let retain = (0.72_f64.powf(above.max(0.0)) * (0.35 + 0.65 * weight)).max(0.35);
             blend_region(&mut layer, rect, retain, &theme);
             copy_region(&layer, frame.buffer_mut());
         }
@@ -3010,27 +3015,21 @@ fn color_rgb(color: Color, fallback: Color) -> (u8, u8, u8) {
     }
 }
 
-const DIALOG_ANIMATION_STEPS: f64 = 12.0;
-// Changing every background cell at 60 fps can saturate terminal output and
-// look like flicker. Keep the smaller dialog fade smooth, but update the full
-// canvas dimming in fewer, stable steps.
-const BACKDROP_ANIMATION_STEPS: f64 = 4.0;
-
-fn quantize_dialog_weight(weight: f64) -> f64 {
-    (weight.clamp(0.0, 1.0) * DIALOG_ANIMATION_STEPS).round() / DIALOG_ANIMATION_STEPS
+fn ease_backdrop_weight(weight: f64) -> f64 {
+    let t = weight.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
-fn quantize_dialog_depth(depth: f64) -> f64 {
-    (depth.max(0.0) * BACKDROP_ANIMATION_STEPS).round() / BACKDROP_ANIMATION_STEPS
+fn dialog_backdrop_retain(depth: f64) -> f64 {
+    0.72_f64.powf(depth.max(0.0)).max(0.35)
 }
 
 fn dim_region(buffer: &mut ratatui::buffer::Buffer, area: Rect, depth: f64, theme: &Theme) {
-    if depth == 0.0 {
+    if depth <= 0.0 {
         return;
     }
     // Compute from the freshly rendered layer to keep redraws and closing reversible.
-    let retain = 0.72_f64.powf(depth.max(0.0)).max(0.35);
-    blend_region(buffer, area, retain, theme);
+    blend_region(buffer, area, dialog_backdrop_retain(depth), theme);
 }
 
 fn blend_region(buffer: &mut ratatui::buffer::Buffer, area: Rect, retain: f64, theme: &Theme) {
@@ -5200,12 +5199,6 @@ fn render_provider_dialog(
         return hits;
     }
     let inner = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
-    if let Some(error) = &dialog.error {
-        frame.render_widget(
-            Paragraph::new(ellipsize(error, inner.width as usize)).style(theme.fg(theme.rust)),
-            Rect::new(inner.x, inner.y, inner.width, 1),
-        );
-    }
     if let Some(confirm) = &dialog.confirmation {
         let [message, queue, choices] = Layout::vertical([
             Constraint::Length(2),
@@ -5245,7 +5238,36 @@ fn render_provider_dialog(
         );
         return hits;
     }
-    let (left_title, right_title, left, divider, right, hint_row) = if inner.width < 60 {
+    let show_filter = !dialog.search.is_empty() || dialog.loading || dialog.error.is_some();
+    let [filter, body] = Layout::vertical([
+        Constraint::Length(if show_filter { 1 } else { 0 }),
+        Constraint::Min(1),
+    ])
+    .areas(inner);
+    if show_filter {
+        let filter_text = dialog
+            .error
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "筛选：{}{}",
+                    dialog.search,
+                    if dialog.loading { " 读取中…" } else { "" }
+                )
+            });
+        frame.render_widget(
+            Paragraph::new(ellipsize(&filter_text, filter.width as usize)).style(theme.fg(
+                if dialog.error.is_some() {
+                    theme.rust
+                } else {
+                    theme.text_dim
+                },
+            )),
+            filter,
+        );
+    }
+    let (left_title, right_title, left, divider, right, hint_row) = if body.width < 60 {
         let [left_title, left, right_title, right, hint_row] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
@@ -5253,7 +5275,7 @@ fn render_provider_dialog(
             Constraint::Min(1),
             Constraint::Length(1),
         ])
-        .areas(inner);
+        .areas(body);
         (
             left_title,
             right_title,
@@ -5268,7 +5290,7 @@ fn render_provider_dialog(
             Constraint::Min(0),
             Constraint::Length(1),
         ])
-        .areas(inner);
+        .areas(body);
         let columns = [
             Constraint::Percentage(42),
             Constraint::Length(1),
@@ -5289,6 +5311,12 @@ fn render_provider_dialog(
                 theme.dim()
             }),
             rect,
+        );
+    }
+    if !dialog.search.is_empty() && dialog.pane == ProviderPane::Providers {
+        frame.render_widget(
+            Paragraph::new(format!("筛选：{}", dialog.search)).style(theme.fg(theme.text_dim)),
+            hint_row,
         );
     }
     frame.render_widget(
@@ -6828,7 +6856,9 @@ fn render_composer(
     frame.render_widget(Paragraph::new(line).style(theme.base()), info);
 
     let cursor_x = prompt.x.saturating_add(2).saturating_add(cursor_col);
-    if cursor_x < prompt.x.saturating_add(prompt.width)
+    if !model.suppress_cursor
+        && model.dialog_stack.is_empty()
+        && cursor_x < prompt.x.saturating_add(prompt.width)
         && !model.right_panel.is_some_and(|panel| panel.focused)
     {
         frame.set_cursor_position(Position::new(cursor_x, prompt.y));
@@ -7299,6 +7329,7 @@ mod tests {
         assert!(projection.pending_input.is_some());
         let mut model = FrameModel {
             dialog_stack: &[],
+            suppress_cursor: false,
             workspace: Path::new("/tmp"),
             sessions: &[],
             index: 0,
@@ -7443,6 +7474,7 @@ mod tests {
             let stack = [DialogId::Question];
             let model = FrameModel {
                 dialog_stack: &stack,
+                suppress_cursor: true,
                 workspace: &dir,
                 sessions: &[],
                 index: 0,
@@ -7531,6 +7563,7 @@ mod tests {
             index: 0,
             sidebar: &SidebarState::default(),
             right_panel: None,
+            suppress_cursor: false,
             mobile_drawer: MobileDrawer::None,
             drawer_progress: 0.0,
             projection: None,
@@ -7694,6 +7727,7 @@ mod tests {
             index: 0,
             sidebar: &SidebarState::default(),
             right_panel: None,
+            suppress_cursor: false,
             mobile_drawer: MobileDrawer::None,
             drawer_progress: 0.0,
             projection: None,
@@ -8455,6 +8489,7 @@ mod tests {
             index: 0,
             sidebar,
             right_panel: None,
+            suppress_cursor: false,
             mobile_drawer: MobileDrawer::None,
             drawer_progress: 0.0,
             projection: None,
@@ -8676,6 +8711,7 @@ mod tests {
     fn tiny_mobile_canvas_keeps_composer_and_actions_inside_terminal() {
         let mut model = FrameModel {
             dialog_stack: &[],
+            suppress_cursor: false,
             workspace: Path::new("/tmp"),
             sessions: &[],
             index: 0,
@@ -9578,10 +9614,13 @@ mod tests {
                 },
             ],
             selected: 0,
+            search: String::new(),
+            search_cursor: 0,
+            loading: false,
+            error: None,
             pane: ProviderPane::Providers,
             model_selected: 0,
             confirmation: None,
-            error: None,
             fullscreen: false,
             minimized: false,
         }
@@ -10142,6 +10181,7 @@ mod tests {
             index: 0,
             sidebar: &SidebarState::default(),
             right_panel: None,
+            suppress_cursor: false,
             mobile_drawer: MobileDrawer::None,
             drawer_progress: 0.0,
             projection: None,
@@ -10350,26 +10390,26 @@ mod dialog_layer_tests {
     use super::*;
 
     #[test]
-    fn dialog_animation_quantization_reduces_large_area_repaints() {
-        assert_eq!(quantize_dialog_weight(-0.1), 0.0);
-        assert_eq!(quantize_dialog_weight(0.0), 0.0);
-        assert_eq!(quantize_dialog_weight(1.0), 1.0);
-        assert_eq!(quantize_dialog_weight(1.2), 1.0);
-        assert_eq!(quantize_dialog_depth(0.0), 0.0);
-        assert_eq!(quantize_dialog_depth(-0.5), 0.0);
-        let mut samples = (0..=100)
-            .map(|step| quantize_dialog_weight(f64::from(step) / 100.0))
-            .collect::<Vec<_>>();
-        samples.sort_by(f64::total_cmp);
-        samples.dedup();
-        assert_eq!(
-            samples.len(),
-            13,
-            "100 animation samples should paint 12 intervals"
-        );
-        for (index, weight) in samples.into_iter().enumerate() {
-            assert!((weight - index as f64 / DIALOG_ANIMATION_STEPS).abs() < 1e-12);
+    fn backdrop_brightness_is_continuous_nonlinear_and_bounded() {
+        assert_eq!(ease_backdrop_weight(0.0), 0.0);
+        assert_eq!(ease_backdrop_weight(0.5), 0.5);
+        assert_eq!(ease_backdrop_weight(1.0), 1.0);
+        assert_eq!(ease_backdrop_weight(-0.1), 0.0);
+        assert_eq!(ease_backdrop_weight(1.1), 1.0);
+        let mut previous = 0.0;
+        for step in 0..=100 {
+            let t = f64::from(step) / 100.0;
+            let eased = ease_backdrop_weight(t);
+            assert!(eased >= previous && eased <= 1.0);
+            assert!((eased + ease_backdrop_weight(1.0 - t) - 1.0).abs() < 1e-9);
+            previous = eased;
         }
+        assert_eq!(dialog_backdrop_retain(0.0), 1.0);
+        assert_eq!(dialog_backdrop_retain(-1.0), 1.0);
+        let start = dialog_backdrop_retain(0.2);
+        let end = dialog_backdrop_retain(1.0);
+        assert!(1.0 > start && start > end && end >= 0.35);
+        assert_ne!(ease_backdrop_weight(0.2), 0.2);
     }
 
     #[test]
@@ -10551,10 +10591,13 @@ mod dialog_layer_tests {
         let provider = ProviderDialog {
             options: vec![],
             selected: 0,
+            search: String::new(),
+            search_cursor: 0,
+            loading: false,
+            error: None,
             pane: ProviderPane::Providers,
             model_selected: 0,
             confirmation: None,
-            error: None,
             fullscreen: false,
             minimized: false,
         };
@@ -10571,6 +10614,7 @@ mod dialog_layer_tests {
             index: 0,
             sidebar: &SidebarState::default(),
             right_panel: None,
+            suppress_cursor: false,
             mobile_drawer: MobileDrawer::None,
             drawer_progress: 0.0,
             projection: None,
@@ -10622,7 +10666,11 @@ mod dialog_layer_tests {
                 })
                 .unwrap();
             let base = terminal.backend().buffer().clone();
+            // The composer normally owns the cursor; opening any stacked dialog
+            // must hide it instead of letting it jump between page/editor fields.
+            assert!(terminal.backend().buffer().area.width > 0);
             model.dialog_stack = &[DialogId::Provider, DialogId::Settings];
+            model.suppress_cursor = true;
             terminal
                 .draw(|f| {
                     hits = draw(f, &model, &mut cache);

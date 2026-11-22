@@ -48,7 +48,16 @@ struct AppState {
     passport: Option<PassportConfig>,
     device_attempts: Arc<Mutex<HashMap<String, DeviceAttempt>>>,
     passport_sessions: Arc<Mutex<HashMap<String, (String, std::time::Instant)>>>,
+    clients: Arc<Mutex<HashMap<String, ClientLease>>>,
 }
+
+#[derive(Clone)]
+struct ClientLease {
+    session_id: String,
+    expires_at: std::time::Instant,
+}
+
+const CLIENT_LEASE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct DeviceAttempt {
@@ -196,6 +205,7 @@ pub async fn serve(
         passport: passport_config(),
         device_attempts: Arc::new(Mutex::new(HashMap::new())),
         passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+        clients: Arc::new(Mutex::new(HashMap::new())),
     };
     let listener = TcpListener::bind(bind)
         .await
@@ -232,6 +242,15 @@ fn app(state: AppState) -> Router {
         .route("/api/sessions/{id}/mode", post(set_session_mode))
         .route("/api/sessions/{id}/images/{name}", get(session_image))
         .route("/api/sessions/{id}/run", post(run_session))
+        .route("/api/sessions/{id}/runs", post(start_session_run))
+        .route(
+            "/api/sessions/{id}/clients",
+            get(session_clients).post(connect_session_client),
+        )
+        .route(
+            "/api/sessions/{id}/clients/{client_id}",
+            post(heartbeat_session_client).delete(disconnect_session_client),
+        )
         .route("/api/sessions/{id}/events", get(session_events))
         .route("/api/sessions/{id}/fork", post(fork_session))
         .route("/api/sessions/{id}/export", get(export_session))
@@ -956,6 +975,186 @@ async fn show_session(
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
     ensure_session(&state, &headers, &session_id)?;
     to_json(&state, &session_id).map(Json)
+}
+
+#[derive(Serialize)]
+struct ClientCount {
+    session_id: String,
+    clients: usize,
+}
+#[derive(Serialize)]
+struct ClientId {
+    client_id: String,
+    lease_seconds: u64,
+}
+
+async fn connect_session_client(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ClientId>, ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    let client_id = SessionId::generate().to_string();
+    let mut clients = state
+        .clients
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    clients.retain(|_, lease| lease.expires_at > now);
+    clients.insert(
+        client_id.clone(),
+        ClientLease {
+            session_id: id,
+            expires_at: now + CLIENT_LEASE_TTL,
+        },
+    );
+    Ok(Json(ClientId {
+        client_id,
+        lease_seconds: CLIENT_LEASE_TTL.as_secs(),
+    }))
+}
+
+async fn heartbeat_session_client(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path((id, client_id)): Path<(String, String)>,
+) -> Result<Json<ClientId>, ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    let mut clients = state
+        .clients
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lease = clients
+        .get_mut(&client_id)
+        .filter(|lease| lease.session_id == id)
+        .ok_or_else(|| ApiError("client lease expired or unknown".to_owned()))?;
+    lease.expires_at = std::time::Instant::now() + CLIENT_LEASE_TTL;
+    Ok(Json(ClientId {
+        client_id,
+        lease_seconds: CLIENT_LEASE_TTL.as_secs(),
+    }))
+}
+
+async fn disconnect_session_client(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path((id, client_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    let mut clients = state
+        .clients
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let removed = clients
+        .get(&client_id)
+        .is_some_and(|lease| lease.session_id == id);
+    if removed {
+        clients.remove(&client_id);
+    }
+    Ok(Json(serde_json::json!({"disconnected": removed})))
+}
+
+async fn session_clients(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ClientCount>, ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    let mut clients = state
+        .clients
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clients.retain(|_, lease| lease.expires_at > std::time::Instant::now());
+    let count = clients
+        .values()
+        .filter(|lease| lease.session_id == id)
+        .count();
+    Ok(Json(ClientCount {
+        session_id: id,
+        clients: count,
+    }))
+}
+
+async fn start_session_run(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<RunBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    if body.prompt.trim().is_empty() {
+        return Err(ApiError("prompt is empty".to_owned()));
+    }
+    let passport_user_token = current_user(&state, &headers)?.and_then(|user| {
+        let token = user
+            .passport_app_token
+            .filter(|token| !token.trim().is_empty())?;
+        if user
+            .passport_token_expires_at
+            .is_some_and(|expires| expires <= chrono::Utc::now())
+        {
+            return None;
+        }
+        Some(token)
+    });
+    let permission = match body.permission_mode.as_deref() {
+        None | Some("") => None,
+        Some(text) => Some(
+            PermissionMode::parse(text)
+                .ok_or_else(|| ApiError(format!("unknown permission_mode: {text}")))?,
+        ),
+    };
+    let auto_approve = permission.map_or(body.auto_approve, PermissionMode::auto_approve);
+    if (body.auto_approve || permission == Some(PermissionMode::Yolo)) && !body.confirmed {
+        return Err(ApiError(
+            "confirmed: true is required for bypassPermissions".to_owned(),
+        ));
+    }
+    let options = RunOptions {
+        mock: body.mock
+            || blora_model::should_auto_mock(
+                body.provider.as_deref().unwrap_or(""),
+                passport_user_token.as_deref(),
+            ),
+        auto_approve,
+        interactive: !auto_approve,
+        can_ask: true,
+        provider: body.provider.unwrap_or_default(),
+        model: body.model.unwrap_or_default(),
+        worktree: body.worktree,
+        passport_user_token,
+        permission,
+        ..RunOptions::default()
+    };
+    let cancel = CancelToken::new();
+    {
+        let mut active = state
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.contains_key(&id) {
+            return Err(ApiError("session is running".to_owned()));
+        }
+        active.insert(id.clone(), cancel.clone());
+    }
+    let runtime = state.runtime.clone();
+    let cancels = state.cancels.clone();
+    let id_for_task = id.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = runtime.run_foreground(&session_id, &body.prompt, &cancel, &options);
+        cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id_for_task);
+    });
+    Ok(Json(
+        serde_json::json!({"session_id": id, "status": "accepted"}),
+    ))
 }
 
 async fn run_session(
@@ -2189,6 +2388,7 @@ mod tests {
                 passport: Some(PassportConfig::new("test", "secret", oauth_base).unwrap()),
                 device_attempts: Arc::new(Mutex::new(HashMap::new())),
                 passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+                clients: Arc::new(Mutex::new(HashMap::new())),
             };
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3104,6 +3304,7 @@ mod tests {
             passport: None,
             device_attempts: Arc::new(Mutex::new(HashMap::new())),
             passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
