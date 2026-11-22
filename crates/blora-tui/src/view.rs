@@ -6261,17 +6261,17 @@ fn render_add_provider_dialog(
     tick: u64,
 ) -> HitMap {
     let mut hits = HitMap::default();
-    let compact_height = 18;
+    let crewrouter_setup = dialog.custom_id.eq_ignore_ascii_case("crewrouter");
+    let compact_height = if crewrouter_setup { 12 } else { 18 };
     let Some(frame_y) = dialog_outer(
         area,
-        64,
+        if crewrouter_setup { 58 } else { 64 },
         compact_height,
         dialog.fullscreen,
         dialog.minimized,
     ) else {
         return hits;
     };
-    let crewrouter_setup = dialog.custom_id.eq_ignore_ascii_case("crewrouter");
     let title = match dialog.step {
         AddProviderStep::Catalog if crewrouter_setup => "连接 CrewRouter · 专属设置".to_owned(),
         AddProviderStep::CustomId if crewrouter_setup => "连接 CrewRouter · 连接说明".to_owned(),
@@ -9835,6 +9835,43 @@ mod tests {
             lines.push(line);
         }
         (lines, hits)
+    }
+
+    #[test]
+    fn crewrouter_setup_dialog_stays_compact_across_steps() {
+        let area = Rect::new(0, 0, 100, 30);
+        for step in [
+            AddProviderStep::Catalog,
+            AddProviderStep::CustomId,
+            AddProviderStep::CustomBase,
+            AddProviderStep::ApiKey,
+        ] {
+            let dialog = AddProviderDialog {
+                step,
+                catalog: Vec::new(),
+                selected: 0,
+                filter: String::new(),
+                custom_id: "crewrouter".into(),
+                custom_base: String::new(),
+                api_key: String::new(),
+                device_code: None,
+                oauth_waiting: false,
+                format: blora_catalog::MessageFormat::Openai,
+                preview_models: Vec::new(),
+                resolved_base: String::new(),
+                error: None,
+                loading: false,
+                fullscreen: false,
+                minimized: false,
+            };
+            let (_, hits) = render_add_provider_with_hits(area, &dialog, None);
+            let modal = hits.modal_area.expect("modal frame");
+            assert_eq!(modal.height, 12, "{step:?} height");
+            assert!(
+                modal.width < 64,
+                "CrewRouter dialog should be narrower than generic wizard"
+            );
+        }
     }
 
     #[test]
