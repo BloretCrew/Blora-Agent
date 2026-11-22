@@ -58,10 +58,24 @@ pub struct ModelOption {
     pub id: String,
     pub display: String,
     pub hint: String,
+    pub selectable: bool,
+    pub team_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub price_hint: String,
+    pub performance_hint: String,
+    pub description: String,
+    pub starred: bool,
+    pub model: Option<blora_crewrouter::CrewModel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderPane {
+    Providers,
+    Models,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrewNav {
+    Teams,
     Providers,
     Models,
 }
@@ -79,6 +93,12 @@ pub struct RoutingConfirmation {
 #[derive(Clone, Debug)]
 pub struct ProviderDialog {
     pub options: Vec<ProviderOption>,
+    pub crew_library: Option<blora_crewrouter::ModelLibrary>,
+    pub crew_team_selected: usize,
+    pub crew_provider_selected: usize,
+    pub crew_model_selected: usize,
+    pub crew_nav: CrewNav,
+    pub crew_filter: String,
     pub selected: usize,
     pub search: String,
     pub search_cursor: usize,
@@ -112,6 +132,13 @@ impl ProviderDialog {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrewAuthMode {
+    Choose,
+    OAuthDevice,
+    ApiKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddProviderStep {
     Catalog,
     CustomId,
@@ -130,6 +157,8 @@ pub struct AddProviderDialog {
     pub custom_id: String,
     pub custom_base: String,
     pub api_key: String,
+    pub auth_mode: CrewAuthMode,
+    pub cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub device_code: Option<blora_crewrouter::DeviceCode>,
     pub oauth_waiting: bool,
     pub format: blora_catalog::MessageFormat,
@@ -666,6 +695,8 @@ pub enum Hit {
     ProviderRow(usize),
     /// A model row in the right pane of the provider-switch dialog.
     ProviderModelRow(usize),
+    CrewTeamRow(usize),
+    CrewProviderRow(usize),
     /// A row in the add-provider catalog list.
     AddProviderRow(usize),
     /// Cycle the message format in the add-provider review step: `-1` or `1`.
@@ -762,6 +793,9 @@ pub struct HitMap {
     pub provider_rows: Vec<(Rect, usize)>,
     /// Model rows of the provider-switch dialog.
     pub provider_model_rows: Vec<(Rect, usize)>,
+    pub crew_team_rows: Vec<(Rect, usize)>,
+    pub crew_provider_rows: Vec<(Rect, usize)>,
+    pub crew_model_rows: Vec<(Rect, usize)>,
     pub tool_detail_rows: Vec<(Rect, usize)>,
     /// Catalog rows of the add-provider wizard.
     pub add_provider_rows: Vec<(Rect, usize)>,
@@ -911,6 +945,21 @@ impl HitMap {
         for (rect, idx) in &self.slash_rows {
             if contains(*rect, col, row) {
                 return Some(Hit::Slash(*idx));
+            }
+        }
+        for (rect, idx) in &self.crew_model_rows {
+            if contains(*rect, col, row) {
+                return Some(Hit::ProviderModelRow(*idx));
+            }
+        }
+        for (rect, idx) in &self.crew_provider_rows {
+            if contains(*rect, col, row) {
+                return Some(Hit::CrewProviderRow(*idx));
+            }
+        }
+        for (rect, idx) in &self.crew_team_rows {
+            if contains(*rect, col, row) {
+                return Some(Hit::CrewTeamRow(*idx));
             }
         }
         for (rect, idx) in &self.provider_model_rows {
@@ -5188,11 +5237,22 @@ fn render_provider_dialog(
     theme: &Theme,
 ) -> HitMap {
     let mut hits = HitMap::default();
-    let models = dialog.current_models();
-    let row_count = dialog.options.len().max(models.len()).clamp(1, 8) as u16;
+    let crewrouter = dialog.current().is_some_and(|o| o.id == "crewrouter");
+    let teams = dialog
+        .crew_library
+        .as_ref()
+        .map(|l| l.teams.as_slice())
+        .unwrap_or(&[]);
+    let generic_models = dialog.current_models();
+    let row_count = (if crewrouter {
+        teams.len().max(8)
+    } else {
+        dialog.options.len().max(generic_models.len())
+    })
+    .clamp(1, 8) as u16;
     let Some(frame_area) = dialog_outer(
         area,
-        96,
+        if crewrouter { 132 } else { 96 },
         (row_count * 2 + 6).max(12),
         dialog.fullscreen,
         dialog.minimized,
@@ -5215,6 +5275,9 @@ fn render_provider_dialog(
         return hits;
     }
     let inner = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+    if crewrouter && dialog.confirmation.is_none() {
+        return render_crewrouter_tree(frame, inner, dialog, theme, hits);
+    }
     if let Some(confirm) = &dialog.confirmation {
         let [message, queue, choices] = Layout::vertical([
             Constraint::Length(2),
@@ -5339,6 +5402,7 @@ fn render_provider_dialog(
         Paragraph::new(vec![Line::from("│"); divider.height as usize]).style(theme.mute()),
         divider,
     );
+    let models = generic_models;
     // Keep the keyboard selection visible in lists taller than the dialog.
     let capacity = usize::from(left.height / 2).max(1);
     let provider_start = dialog.selected.saturating_sub(capacity - 1);
@@ -5461,6 +5525,212 @@ fn render_provider_dialog(
     frame.render_widget(
         Paragraph::new(ellipsize(hint, hint_row.width as usize)).style(theme.mute()),
         hint_row,
+    );
+    hits
+}
+
+fn render_crewrouter_tree(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    dialog: &ProviderDialog,
+    theme: &Theme,
+    mut hits: HitMap,
+) -> HitMap {
+    let [ta, pa, ma, h] = Layout::vertical([
+        Constraint::Percentage(25),
+        Constraint::Percentage(25),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(body);
+    let Some(lib) = dialog.crew_library.as_ref() else {
+        frame.render_widget(
+            Paragraph::new("Loading CrewRouter Team directory…".to_owned()).style(theme.mute()),
+            ta,
+        );
+        return hits;
+    };
+    if lib.teams.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No available Team".to_owned()).style(theme.mute()),
+            ta,
+        );
+        return hits;
+    }
+    let ti = dialog.crew_team_selected.min(lib.teams.len() - 1);
+    let team = &lib.teams[ti];
+    for (i, t) in lib.teams.iter().enumerate().take(ta.height as usize) {
+        let r = Rect::new(ta.x, ta.y + i as u16, ta.width, 1);
+        hits.crew_team_rows.push((r, i));
+        let s = format!(
+            "{} {}{}{}",
+            if i == ti { "❯" } else { " " },
+            t.name,
+            if t.is_personal { " · Personal" } else { "" },
+            if t.is_default { " · Default" } else { "" }
+        );
+        frame.render_widget(
+            Paragraph::new(ellipsize(&s, r.width as usize)).style(if i == ti {
+                theme.rose_bold()
+            } else {
+                theme.base()
+            }),
+            r,
+        );
+    }
+    if team.providers.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No providers in this Team".to_owned()).style(theme.mute()),
+            pa,
+        );
+        return hits;
+    }
+    let pi = dialog.crew_provider_selected.min(team.providers.len() - 1);
+    let provider = &team.providers[pi];
+    for (i, p) in team.providers.iter().enumerate().take(pa.height as usize) {
+        let r = Rect::new(pa.x, pa.y + i as u16, pa.width, 1);
+        hits.crew_provider_rows.push((r, i));
+        let s = format!(
+            "{} {} · {}{}",
+            if i == pi { "❯" } else { " " },
+            p.name,
+            p.visible_model_count,
+            if !p.enabled {
+                " · Disabled"
+            } else if p.hidden {
+                " · Hidden"
+            } else {
+                ""
+            }
+        );
+        frame.render_widget(
+            Paragraph::new(ellipsize(&s, r.width as usize)).style(if !p.enabled {
+                theme.mute()
+            } else if i == pi {
+                theme.rose_bold()
+            } else {
+                theme.base()
+            }),
+            r,
+        );
+    }
+    if !provider.models_loaded {
+        frame.render_widget(
+            Paragraph::new(
+                if dialog.loading {
+                    "Loading provider models…"
+                } else {
+                    "Select provider, then Enter to load models"
+                }
+                .to_owned(),
+            )
+            .style(theme.mute()),
+            ma,
+        );
+    } else {
+        let q = dialog.crew_filter.to_lowercase();
+        let models = provider
+            .models
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                q.is_empty()
+                    || m.model_id.to_lowercase().contains(&q)
+                    || m.name.to_lowercase().contains(&q)
+                    || m.alias.to_lowercase().contains(&q)
+                    || m.series.to_lowercase().contains(&q)
+            })
+            .collect::<Vec<_>>();
+        if models.is_empty() {
+            frame.render_widget(
+                Paragraph::new("No matching models · type to filter".to_owned())
+                    .style(theme.mute()),
+                ma,
+            );
+        } else {
+            let cap = usize::from(ma.height / 3).max(1);
+            let start = dialog
+                .crew_model_selected
+                .saturating_sub(cap.saturating_sub(1));
+            for (pos, (idx, m)) in models.iter().enumerate().skip(start).take(cap) {
+                let y = ma.y + ((pos - start) * 3) as u16;
+                if y >= ma.bottom() {
+                    break;
+                }
+                let r = Rect::new(ma.x, y, ma.width, 3.min(ma.bottom() - y));
+                hits.crew_model_rows.push((r, *idx));
+                let selected = *idx == dialog.crew_model_selected;
+                let name = if m.alias.is_empty() {
+                    &m.name
+                } else {
+                    &m.alias
+                };
+                let title = format!(
+                    "{} {}{}",
+                    if selected { "❯" } else { " " },
+                    name,
+                    if m.is_starred { " ★" } else { "" }
+                );
+                let price = format!(
+                    "{} · Input {} · Output {} /1K",
+                    m.series,
+                    m.input_price
+                        .map(|v| format!("${v}"))
+                        .unwrap_or_else(|| "—".into()),
+                    m.output_price
+                        .map(|v| format!("${v}"))
+                        .unwrap_or_else(|| "—".into())
+                );
+                let quality = match m.test_ok {
+                    Some(ok) => format!(
+                        "Test {} · {}ms · {}t/s",
+                        if ok { "✓" } else { "✗" },
+                        m.test_latency_ms
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "?".into()),
+                        m.test_tokens_per_second
+                            .map(|v| format!("{v:.1}"))
+                            .unwrap_or_else(|| "?".into())
+                    ),
+                    None => ellipsize(&m.description, r.width as usize),
+                };
+                let style = if !m.provider_enabled || m.is_hidden {
+                    theme.mute()
+                } else if selected {
+                    theme.rose_bold()
+                } else {
+                    theme.base()
+                };
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(Span::styled(ellipsize(&title, r.width as usize), style)),
+                        Line::from(Span::styled(
+                            ellipsize(&price, r.width as usize),
+                            theme.fg(theme.text_dim),
+                        )),
+                        Line::from(Span::styled(
+                            ellipsize(&quality, r.width as usize),
+                            theme.mute(),
+                        )),
+                    ])
+                    .style(if selected {
+                        theme.base().bg(theme.bg_select)
+                    } else {
+                        theme.base()
+                    }),
+                    r,
+                );
+            }
+        }
+    }
+    let nav = match dialog.crew_nav {
+        CrewNav::Teams => "↑↓ Team · Enter Providers",
+        CrewNav::Providers => "↑↓ Providers · Enter Load · ← Team",
+        CrewNav::Models => "↑↓ Models · Type filter · Enter Select · Esc Back",
+    };
+    frame.render_widget(
+        Paragraph::new(ellipsize(nav, h.width as usize)).style(theme.mute()),
+        h,
     );
     hits
 }
@@ -6276,6 +6546,14 @@ fn render_add_provider_dialog(
         AddProviderStep::Catalog if crewrouter_setup => "连接 CrewRouter · 专属设置".to_owned(),
         AddProviderStep::CustomId if crewrouter_setup => "连接 CrewRouter · 连接说明".to_owned(),
         AddProviderStep::CustomBase if crewrouter_setup => "连接 CrewRouter · 实例地址".to_owned(),
+        AddProviderStep::ApiKey if crewrouter_setup && dialog.auth_mode == CrewAuthMode::Choose => {
+            "连接 CrewRouter · 登录方式".to_owned()
+        }
+        AddProviderStep::ApiKey
+            if crewrouter_setup && dialog.auth_mode == CrewAuthMode::OAuthDevice =>
+        {
+            "连接 CrewRouter · OAuth 授权".to_owned()
+        }
         AddProviderStep::ApiKey if crewrouter_setup => "连接 CrewRouter · API Key".to_owned(),
         AddProviderStep::Review if crewrouter_setup => "连接 CrewRouter · 确认".to_owned(),
         AddProviderStep::Catalog => {
@@ -6442,7 +6720,20 @@ fn render_add_provider_dialog(
             );
         }
         AddProviderStep::ApiKey if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
-            if let Some(device) = dialog.device_code.as_ref() {
+            if dialog.auth_mode == CrewAuthMode::Choose {
+                frame.render_widget(Paragraph::new("CrewRouter sign-in\n\nEnter: authorize with OAuth device code (recommended)\nTab: connect with your API Key".to_owned()).style(theme.base()),body);
+            } else if dialog.auth_mode == CrewAuthMode::ApiKey {
+                let masked = dialog.api_key.chars().map(|_| '•').collect::<String>();
+                paint_prompt_block(
+                    frame,
+                    body,
+                    "CrewRouter API Key",
+                    &masked,
+                    "cr-sk-…",
+                    "Stored only in the local private connection file",
+                    theme,
+                );
+            } else if let Some(device) = dialog.device_code.as_ref() {
                 frame.render_widget(
                     Paragraph::new(format!(
                         "CrewRouter OAuth 设备码登录\n\n请访问：{}\n\n在浏览器输入设备码：{}\n\n{}",
@@ -9655,6 +9946,14 @@ mod tests {
                         id: "blora".to_owned(),
                         display: "Blora".to_owned(),
                         hint: String::new(),
+                        selectable: true,
+                        team_id: None,
+                        provider_id: None,
+                        price_hint: String::new(),
+                        performance_hint: String::new(),
+                        description: String::new(),
+                        starred: false,
+                        model: None,
                     }],
                 },
                 ProviderOption {
@@ -9666,6 +9965,14 @@ mod tests {
                         id: "gpt-4o-mini".to_owned(),
                         display: "gpt-4o-mini".to_owned(),
                         hint: String::new(),
+                        selectable: true,
+                        team_id: None,
+                        provider_id: None,
+                        price_hint: String::new(),
+                        performance_hint: String::new(),
+                        description: String::new(),
+                        starred: false,
+                        model: None,
                     }],
                 },
                 ProviderOption {
@@ -9676,6 +9983,12 @@ mod tests {
                     models: Vec::new(),
                 },
             ],
+            crew_library: None,
+            crew_team_selected: 0,
+            crew_provider_selected: 0,
+            crew_model_selected: 0,
+            crew_nav: CrewNav::Teams,
+            crew_filter: String::new(),
             selected: 0,
             search: String::new(),
             search_cursor: 0,
@@ -9772,6 +10085,14 @@ mod tests {
                 id: format!("model-{index}"),
                 display: format!("model-{index}"),
                 hint: "很长的模型说明".repeat(20),
+                selectable: true,
+                team_id: None,
+                provider_id: None,
+                price_hint: String::new(),
+                performance_hint: String::new(),
+                description: String::new(),
+                starred: false,
+                model: None,
             })
             .collect();
         dialog.pane = ProviderPane::Models;
@@ -9854,6 +10175,8 @@ mod tests {
                 custom_id: "crewrouter".into(),
                 custom_base: String::new(),
                 api_key: String::new(),
+                auth_mode: CrewAuthMode::Choose,
+                cancel_token: None,
                 device_code: None,
                 oauth_waiting: false,
                 format: blora_catalog::MessageFormat::Openai,
@@ -9891,6 +10214,8 @@ mod tests {
             custom_id: String::new(),
             custom_base: String::new(),
             api_key: String::new(),
+            auth_mode: CrewAuthMode::Choose,
+            cancel_token: None,
             device_code: None,
             oauth_waiting: false,
             format: blora_catalog::MessageFormat::Openai,
@@ -9924,6 +10249,8 @@ mod tests {
             custom_id: String::new(),
             custom_base: String::new(),
             api_key: String::new(),
+            auth_mode: CrewAuthMode::Choose,
+            cancel_token: None,
             device_code: None,
             oauth_waiting: false,
             format: blora_catalog::MessageFormat::Openai,
@@ -9984,6 +10311,8 @@ mod tests {
             custom_id: String::new(),
             custom_base: String::new(),
             api_key: String::new(),
+            auth_mode: CrewAuthMode::Choose,
+            cancel_token: None,
             device_code: None,
             oauth_waiting: false,
             format: blora_catalog::MessageFormat::Openai,
@@ -10018,6 +10347,8 @@ mod tests {
             custom_id: "crewrouter".to_owned(),
             custom_base: "https://router.bloret.net".to_owned(),
             api_key: "sk-test".to_owned(),
+            auth_mode: CrewAuthMode::Choose,
+            cancel_token: None,
             device_code: None,
             oauth_waiting: false,
             loading: false,
@@ -10057,6 +10388,8 @@ mod tests {
             custom_id: "crewrouter".to_owned(),
             custom_base: "https://router.bloret.net".to_owned(),
             api_key: "sk-test".to_owned(),
+            auth_mode: CrewAuthMode::Choose,
+            cancel_token: None,
             device_code: None,
             oauth_waiting: false,
             loading: false,
@@ -10742,6 +11075,12 @@ mod dialog_layer_tests {
         use ratatui::{Terminal, backend::TestBackend};
         let provider = ProviderDialog {
             options: vec![],
+            crew_library: None,
+            crew_team_selected: 0,
+            crew_provider_selected: 0,
+            crew_model_selected: 0,
+            crew_nav: CrewNav::Teams,
+            crew_filter: String::new(),
             selected: 0,
             search: String::new(),
             search_cursor: 0,
