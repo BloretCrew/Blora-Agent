@@ -166,6 +166,10 @@ pub struct Runtime {
     /// Cancellation tokens for background subagents.
     pub(crate) subagent_cancels:
         std::sync::Arc<Mutex<std::collections::HashMap<AgentId, CancelToken>>>,
+    pub(crate) subagent_handoffs:
+        std::sync::Arc<Mutex<std::collections::HashMap<SessionId, String>>>,
+    pub(crate) subagent_owners:
+        std::sync::Arc<Mutex<std::collections::HashMap<SessionId, (SessionId, String)>>>,
 }
 
 impl Runtime {
@@ -194,6 +198,8 @@ impl Runtime {
             #[cfg(test)]
             test_provider: std::sync::Arc::new(Mutex::new(None)),
             subagent_cancels: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+            subagent_handoffs: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+            subagent_owners: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -929,18 +935,28 @@ impl Runtime {
     /// Sessions whose id or title contains `query`, or whose conversation text
     /// matches it (full-text index), most recently updated first.
     pub fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>> {
+        self.search_sessions_for_user(query, None)
+    }
+
+    /// Search sessions visible to one user. Both text and metadata matches
+    /// share the same owner scope.
+    pub fn search_sessions_for_user(
+        &self,
+        query: &str,
+        user_id: Option<&str>,
+    ) -> Result<Vec<SessionSummary>> {
         let needle = query.trim().to_lowercase();
+        let sessions = self.store.list_sessions_for_user(user_id)?;
         if needle.is_empty() {
-            return self.list_sessions();
+            return Ok(sessions);
         }
         let matched: std::collections::HashSet<String> = self
             .store
-            .search_transcripts(query, 200, None, None)?
+            .search_transcripts(query, 200, None, user_id)?
             .into_iter()
             .map(|hit| hit.session_id)
             .collect();
-        Ok(self
-            .list_sessions()?
+        Ok(sessions
             .into_iter()
             .filter(|summary| {
                 let hay = format!("{} {}", summary.id, summary.title.as_deref().unwrap_or(""))
@@ -1610,10 +1626,11 @@ impl Runtime {
                     Some(&run_id),
                     Some(&turn_id),
                     KnownPayload::AssistantMessageCompleted(AssistantMessageCompleted {
-                        text: assistant_text,
+                        text: assistant_text.clone(),
                         ..Default::default()
                     }),
                 )?;
+                let _ = self.relay_subagent_progress(session_id, &assistant_text);
             }
 
             self.emit(
@@ -2528,6 +2545,9 @@ impl Runtime {
                     && self.tool_enabled(&call.name)
                     && ToolRegistry::is_read_only(&call.name)
             });
+        let parallel_delegates = calls.len() > 1
+            && self.config.hooks_dir().is_none()
+            && calls.iter().all(|call| call.name == "delegate");
         let precomputed: Vec<Option<Result<ToolOutcome>>> = if all_read_only {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = calls
@@ -2563,6 +2583,38 @@ impl Runtime {
                         handle.map(|handle| {
                             handle.join().unwrap_or_else(|_| {
                                 Err(BloraError::Other("tool thread panicked".to_owned()))
+                            })
+                        })
+                    })
+                    .collect()
+            })
+        } else if parallel_delegates {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = calls
+                    .iter()
+                    .map(|call| {
+                        Some(scope.spawn(move || {
+                            let arguments: Value = serde_json::from_str(&call.arguments)
+                                .unwrap_or_else(|_| json!({"raw": call.arguments}));
+                            let role = arguments
+                                .get("role")
+                                .and_then(Value::as_str)
+                                .unwrap_or("worker");
+                            let prompt = arguments
+                                .get("prompt")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            self.spawn_subagent(session_id, role, prompt, options, cancel)
+                                .map(ToolOutcome::text)
+                        }))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(BloraError::Other("subagent thread panicked".to_owned()))
                             })
                         })
                     })
@@ -2731,7 +2783,9 @@ impl Runtime {
         )?;
         let execute = |backend: &LocalBackend| -> Result<ToolOutcome> {
             let result: Result<String> = match call.name.as_str() {
-                "shell" => self.execute_shell(session_id, run_id, turn_id, backend, &arguments),
+                "shell" => {
+                    self.execute_shell(session_id, run_id, turn_id, backend, &arguments, cancel)
+                }
                 "delegate" => {
                     let prompt = arguments
                         .get("prompt")
@@ -2743,6 +2797,7 @@ impl Runtime {
                         .unwrap_or("worker");
                     self.spawn_subagent(session_id, role, prompt, options, cancel)
                 }
+                "handoff" => self.record_subagent_handoff(session_id, &arguments),
                 "structured_output" => {
                     self.structured_output_tool(session_id, run_id, turn_id, &arguments, options)
                 }
@@ -3303,6 +3358,7 @@ impl Runtime {
         turn_id: &TurnId,
         backend: &LocalBackend,
         arguments: &Value,
+        cancel: &CancelToken,
     ) -> Result<String> {
         let command = arguments
             .get("command")
@@ -3343,7 +3399,7 @@ impl Runtime {
                 .map(|secs| std::time::Duration::from_secs(secs.clamp(1, 600)));
             ShellKind::Foreground(timeout)
         };
-        let output = backend.shell_prepared(command, &effective, kind)?;
+        let output = backend.shell_prepared_cancellable(command, &effective, kind, cancel)?;
         let next = backend.normalize_cwd(&shell_cwd_after(&effective, command, output.success))?;
         if next != previous {
             self.emit(
@@ -3546,6 +3602,8 @@ fn runtime_handled_tool(name: &str) -> bool {
             | "artifact"
             | "schedule"
             | "subagent"
+            | "handoff"
+            | "delegate"
             | "structured_output"
             | "goal"
             | "team"
@@ -4468,6 +4526,103 @@ mod tests {
             auto_approve: true,
             ..RunOptions::default()
         }
+    }
+
+    #[test]
+    fn cancelling_subagent_does_not_cancel_parent_run_token() {
+        struct WaitCancel;
+        impl Provider for WaitCancel {
+            fn name(&self) -> &str {
+                "mock"
+            }
+            fn complete(
+                &self,
+                _request: &CompletionRequest,
+                cancel: &CancelToken,
+                _on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+            ) -> Result<Completion> {
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(BloraError::Cancelled)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let parent = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+        *runtime.test_provider.lock().unwrap() = Some(std::sync::Arc::new(WaitCancel));
+        let parent_cancel = CancelToken::new();
+        let child_parent = parent_cancel.clone();
+        let child_session = parent.clone();
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| {
+                runtime.spawn_subagent(&child_session, "code", "wait", &yolo(), &child_parent)
+            });
+            let agent = loop {
+                let rows = runtime.list_subagents(&parent).unwrap();
+                if let Some(agent) = rows.into_iter().find(|a| a.status == "running") {
+                    break agent;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            runtime.cancel_subagent(&agent.id).unwrap();
+            let report = running.join().unwrap().unwrap();
+            assert!(report.contains("status=\"cancelled\""), "{report}");
+        });
+        assert!(!parent_cancel.is_cancelled());
+        assert_eq!(
+            runtime
+                .get_subagent(&runtime.list_subagents(&parent).unwrap()[0].id)
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn cross_process_agent_cancel_is_polled_by_owner() {
+        struct WaitCancel;
+        impl Provider for WaitCancel {
+            fn name(&self) -> &str {
+                "mock"
+            }
+            fn complete(
+                &self,
+                _request: &CompletionRequest,
+                cancel: &CancelToken,
+                _on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+            ) -> Result<Completion> {
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(BloraError::Cancelled)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let owner = Runtime::new(SqliteStore::open(&path).unwrap());
+        let controller = Runtime::new(SqliteStore::open(&path).unwrap());
+        let parent = session(&owner, Mode::Code, dir.path().to_str().unwrap());
+        *owner.test_provider.lock().unwrap() = Some(std::sync::Arc::new(WaitCancel));
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                owner.spawn_subagent(&parent, "code", "wait", &yolo(), &CancelToken::new())
+            });
+            let agent = loop {
+                let rows = controller.list_subagents(&parent).unwrap();
+                if let Some(agent) = rows.into_iter().find(|a| a.status == "running") {
+                    break agent;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            controller.cancel_subagent(&agent.id).unwrap();
+            let output = handle.join().unwrap().unwrap();
+            assert!(output.contains("status=\"cancelled\""), "{output}");
+            assert_eq!(
+                controller.get_subagent(&agent.id).unwrap().status,
+                "cancelled"
+            );
+        });
     }
 
     #[test]
@@ -6028,5 +6183,60 @@ mod tests {
         let hits = runtime.search_sessions("unique-needle-xyz").unwrap();
         assert_eq!(hits.len(), 1);
         assert!(runtime.search_sessions("no-such-text").unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_sessions_for_user_scopes_text_and_metadata() {
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let (alice, _) = runtime.create_user("alice").unwrap();
+        let (bob, _) = runtime.create_user("bob").unwrap();
+        let a = session(&runtime, Mode::Code, "/tmp");
+        let b = session(&runtime, Mode::Code, "/tmp");
+        runtime.set_session_user(&a, &alice.id).unwrap();
+        runtime.set_session_user(&b, &bob.id).unwrap();
+        runtime
+            .set_session_title(&a, "alice private title", false)
+            .unwrap();
+        runtime
+            .set_session_title(&b, "bob private title", false)
+            .unwrap();
+        runtime
+            .append_event(
+                &a,
+                None,
+                KnownPayload::UserInput(UserInput {
+                    text: "alice unique transcript needle".to_owned(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        runtime
+            .append_event(
+                &b,
+                None,
+                KnownPayload::UserInput(UserInput {
+                    text: "bob unique transcript needle".to_owned(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .search_sessions_for_user("alice unique transcript needle", Some(&alice.id))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            runtime
+                .search_sessions_for_user("bob unique transcript needle", Some(&alice.id))
+                .unwrap()
+                .is_empty()
+        );
+        let metadata = runtime
+            .search_sessions_for_user("private title", Some(&alice.id))
+            .unwrap();
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0].id, a);
     }
 }

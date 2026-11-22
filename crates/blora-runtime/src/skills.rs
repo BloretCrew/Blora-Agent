@@ -151,6 +151,9 @@ impl Runtime {
             Some(id) => self.store.session_user_id(id)?,
             None => None,
         };
+        if user.is_none() && self.store.has_owned_sessions()? {
+            return Ok(Vec::new());
+        }
         self.store
             .search_transcripts(query, limit, session_id, user.as_deref())
     }

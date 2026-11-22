@@ -331,6 +331,7 @@ impl RuntimeStore for InMemoryStore {
     fn session_user_id(&self, session_id: &SessionId) -> Result<Option<String>> {
         self.inner.session_user_id(session_id)
     }
+    fn has_owned_sessions(&self) -> Result<bool> { self.inner.has_owned_sessions() }
     fn set_session_setting(&self, session_id: &SessionId, key: &str, value: &str) -> Result<()> {
         self.inner.set_session_setting(session_id, key, value)
     }

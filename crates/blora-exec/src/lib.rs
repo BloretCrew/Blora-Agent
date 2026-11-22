@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blora_policy::Policy;
-use blora_types::{BloraError, Result};
+use blora_types::{BloraError, CancelToken, Result};
 mod attachment;
 mod glob;
 mod grep;
@@ -351,6 +351,57 @@ impl LocalBackend {
         }
     }
 
+    /// Run a prepared shell command cooperatively cancellable by the enclosing run.
+    pub fn shell_prepared_cancellable(
+        &self,
+        command: &str,
+        cwd: &str,
+        kind: ShellKind,
+        cancel: &CancelToken,
+    ) -> Result<ShellOutput> {
+        self.policy.require(
+            self.policy.shell_command(command),
+            &format!("shell {command}"),
+        )?;
+        if command.trim().is_empty() {
+            return Err(BloraError::Exec("empty command".to_owned()));
+        }
+        let effective = self.normalize_cwd(cwd)?;
+        let (run, at) = if let Some(target) = plain_cd_target(command) {
+            let raw = match target {
+                CdTarget::Root => ".".to_owned(),
+                CdTarget::Path(path) => join_cwd(&effective, &path),
+            };
+            let dest = self.normalize_cwd(&raw)?;
+            (host::cd_into(&dest), ".".to_owned())
+        } else {
+            (command.to_owned(), effective)
+        };
+        let run = wrap_cwd(&at, &run);
+        match kind {
+            ShellKind::Foreground(timeout) => {
+                let (text, success) = self.spawn_shell_cancellable(&run, timeout, Some(cancel))?;
+                Ok(ShellOutput { text, success })
+            }
+            ShellKind::Background => Ok(ShellOutput {
+                text: self.spawn_background_unchecked(&run)?,
+                success: true,
+            }),
+            ShellKind::Pty => {
+                if !self.pty_enabled {
+                    return Err(BloraError::Policy(
+                        "PTY is disabled for this backend".to_owned(),
+                    ));
+                }
+                let (text, success) = self
+                    .clone()
+                    .with_isolation(Isolation::Pty)
+                    .spawn_shell_cancellable(&run, None, Some(cancel))?;
+                Ok(ShellOutput { text, success })
+            }
+        }
+    }
+
     /// Workspace-relative directory, or `.` for the workspace root.
     /// The path must exist, be a directory, and stay inside the workspace.
     pub fn normalize_cwd(&self, cwd: &str) -> Result<String> {
@@ -374,13 +425,31 @@ impl LocalBackend {
     }
 
     fn spawn_shell(&self, command: &str, timeout: Option<Duration>) -> Result<(String, bool)> {
+        self.spawn_shell_cancellable(command, timeout, None)
+    }
+
+    fn spawn_shell_cancellable(
+        &self,
+        command: &str,
+        timeout: Option<Duration>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(String, bool)> {
         let timeout = timeout.unwrap_or(DEFAULT_SHELL_TIMEOUT);
         if command.trim().is_empty() {
             return Err(BloraError::Exec("empty command".to_owned()));
         }
-        let mut child = self
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(BloraError::Cancelled);
+        }
+        let mut command_builder = self
             .isolation
-            .shell_command(self.policy.workspace(), command)?
+            .shell_command(self.policy.workspace(), command)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command_builder.process_group(0);
+        }
+        let mut child = command_builder
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -397,14 +466,33 @@ impl LocalBackend {
             let status = child.wait();
             let _ = tx.send(status);
         });
-        let status = match rx.recv_timeout(timeout) {
-            Ok(status) => status.map_err(BloraError::exec)?,
-            Err(_) => {
+        let started = Instant::now();
+        let status = loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
                 let _ = terminate_pid(pid);
-                return Err(BloraError::Exec(format!(
-                    "command timed out after {}s",
-                    timeout.as_secs()
-                )));
+                return Err(BloraError::Cancelled);
+            }
+            let wait = if cancel.is_some() {
+                timeout
+                    .saturating_sub(started.elapsed())
+                    .min(Duration::from_millis(50))
+            } else {
+                timeout
+            };
+            match rx.recv_timeout(wait) {
+                Ok(status) => break status.map_err(BloraError::exec)?,
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if cancel.is_some() && started.elapsed() < timeout =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    let _ = terminate_pid(pid);
+                    return Err(BloraError::Exec(format!(
+                        "command timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
             }
         };
         let stdout = stdout_handle
@@ -1666,6 +1754,25 @@ mod tests {
         assert_eq!(backend.apply_patch("a.txt", "x", "y", true).unwrap(), 2);
         assert_eq!(backend.read_file("a.txt").unwrap(), "y\ny\n");
         assert!(backend.apply_patch("a.txt", "zzz", "y", false).is_err());
+    }
+
+    #[test]
+    fn cancellable_shell_stops_long_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(Policy::new(dir.path(), true).unwrap());
+        let token = CancelToken::new();
+        let cancel = token.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            cancel.cancel();
+        });
+        let result = backend.shell_prepared_cancellable(
+            "sleep 30",
+            ".",
+            ShellKind::Foreground(None),
+            &token,
+        );
+        assert!(matches!(result, Err(BloraError::Cancelled)), "{result:?}");
     }
 
     #[test]

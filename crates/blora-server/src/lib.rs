@@ -25,7 +25,7 @@ use blora_auth::PassportConfig;
 use blora_runtime::{CancelToken, PermissionMode, RunOptions, Runtime};
 use blora_session::{TranscriptItem, format_routing_switch, relative_zh};
 use blora_storage::{CreateSession, CreateTask};
-use blora_types::{ApprovalId, Mode, SessionId, TaskId, TeamId, TeamTaskId};
+use blora_types::{AgentId, ApprovalId, Mode, SessionId, TaskId, TeamId, TeamTaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -267,6 +267,8 @@ fn app(state: AppState) -> Router {
         .route("/api/sessions/{id}/cancel", post(cancel_session))
         .route("/api/sessions/{id}/steer", post(steer_session))
         .route("/api/sessions/{id}/input", post(answer_input))
+        .route("/api/agents/{id}/steer", post(steer_agent))
+        .route("/api/agents/{id}/cancel", post(cancel_agent))
         .route("/api/usage", get(usage))
         .route("/api/plugins", get(plugins))
         .route("/api/artifacts", get(list_artifacts))
@@ -869,7 +871,10 @@ async fn list_sessions(
     let user = current_user(&state, &headers)?;
     let user_id = user.as_ref().map(|item| item.id.as_str());
     let sessions = if let Some(q) = query.q.filter(|value| !value.trim().is_empty()) {
-        state.runtime.search_sessions(&q).map_err(ApiError::from)?
+        state
+            .runtime
+            .search_sessions_for_user(&q, user_id)
+            .map_err(ApiError::from)?
     } else {
         state
             .runtime
@@ -1635,6 +1640,48 @@ async fn cancel_task(
 #[derive(Deserialize)]
 struct SteerBody {
     message: String,
+}
+
+fn ensure_agent(
+    state: &AppState,
+    headers: &HttpHeaderMap,
+    agent_id: &AgentId,
+) -> Result<blora_storage::AgentRecord, ApiError> {
+    let agent = state
+        .runtime
+        .get_subagent(agent_id)
+        .map_err(ApiError::from)?;
+    ensure_session(state, headers, &agent.parent_session_id)?;
+    Ok(agent)
+}
+
+async fn steer_agent(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<SteerBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let agent_id = AgentId::parse(&id).map_err(ApiError::from)?;
+    ensure_agent(&state, &headers, &agent_id)?;
+    state
+        .runtime
+        .steer_subagent(&agent_id, &body.message)
+        .map_err(ApiError::from)?;
+    Ok(Json(json!({"queued": true, "agent_id": id})))
+}
+
+async fn cancel_agent(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let agent_id = AgentId::parse(&id).map_err(ApiError::from)?;
+    ensure_agent(&state, &headers, &agent_id)?;
+    state
+        .runtime
+        .cancel_subagent(&agent_id)
+        .map_err(ApiError::from)?;
+    Ok(Json(json!({"cancel_requested": id})))
 }
 
 async fn steer_session(

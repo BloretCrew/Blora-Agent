@@ -70,7 +70,7 @@ function harness() {
 
 test('catalog matches every CLI name, alias, hint, group and display order', () => {
   const { commands } = harness();
-  assert.equal(cli.length, 80);
+  assert.equal(cli.length, 86);
   assert.deepEqual(plain(commands.catalog).map(({ name, aliases, hint, group }) => ({ name, aliases, hint, group })), cli);
   for (const row of cli) {
     assert.equal(commands.resolve(` /${row.name.toUpperCase()} `).name, row.name);
@@ -105,6 +105,14 @@ test('core commands and every core alias fall back without side effects', async 
   assert.equal(await h.execute('普通提示词'), false);
   assert.equal(await h.execute('/unknown'), false);
   assert.equal(h.calls.length, 0);
+});
+
+test('subagent steer and cancel call scoped agent control APIs', async () => {
+  const h = harness();
+  assert.equal(await h.execute('/steer-agent agt_test check path'), true);
+  assert.deepEqual(h.requests()[0], { kind: 'api', url: '/api/agents/agt_test/steer', body: { message: 'check path' } });
+  assert.equal(await h.execute('/cancel-agent agt_test'), true);
+  assert.deepEqual(h.requests()[1], { kind: 'api', url: '/api/agents/agt_test/cancel', body: {} });
 });
 
 test('help delegates query to the UI help window', async () => {

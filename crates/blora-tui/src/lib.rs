@@ -30,7 +30,7 @@ use blora_policy::PermissionMode;
 use blora_runtime::{CancelToken, RunOptions, Runtime};
 use blora_session::TranscriptItem;
 use blora_storage::{CreateSession, CreateTask};
-use blora_types::{Mode, Result, SessionId, TaskId};
+use blora_types::{AgentId, Mode, Result, SessionId, TaskId};
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -5856,12 +5856,45 @@ fn slash(
             Ok(rows) => panel(
                 "agents",
                 rows.into_iter()
-                    .map(|row| format!("{}  {}  {}", row.id, row.role, row.status))
+                    .map(|row| {
+                        format!(
+                            "{}  {}  {}  {}",
+                            row.id,
+                            row.role,
+                            row.status,
+                            row.summary.as_deref().unwrap_or("-")
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
             Err(err) => SlashOutcome::Status(err.to_string()),
         },
+        "steer-agent" => {
+            let Some((id, message)) = args.split_once(char::is_whitespace) else {
+                return SlashOutcome::Status("usage: /steer-agent <id> <message>".to_owned());
+            };
+            match AgentId::parse(id.trim()) {
+                Ok(id) => SlashOutcome::Status(
+                    runtime
+                        .steer_subagent(&id, message.trim())
+                        .map(|()| format!("queued for {id}"))
+                        .unwrap_or_else(|err| err.to_string()),
+                ),
+                Err(err) => SlashOutcome::Status(err.to_string()),
+            }
+        }
+        "cancel-agent" => {
+            match AgentId::parse(args.split_whitespace().next().unwrap_or_default()) {
+                Ok(id) => SlashOutcome::Status(
+                    runtime
+                        .cancel_subagent(&id)
+                        .map(|()| format!("cancel requested for {id}"))
+                        .unwrap_or_else(|err| err.to_string()),
+                ),
+                Err(err) => SlashOutcome::Status(err.to_string()),
+            }
+        }
         "git" => match runtime.workspace_info(workspace) {
             Ok(info) => panel("git", format!("{}\n{}", info.git_branch, info.git_status)),
             Err(err) => SlashOutcome::Status(err.to_string()),

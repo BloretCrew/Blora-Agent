@@ -784,13 +784,14 @@ mod editor_tests {
             assert_eq!(buffer[(code.x, 2)].symbol(), "找");
             assert_eq!(buffer[(code.x, 3)].symbol(), "替");
             if width >= 44 {
-                assert_ne!(
+                // The active search selection intentionally covers the first match,
+                // so assert the highlight on the second match and distinguish it
+                // from the current-match style.
+                let inactive_match = buffer[(code.x + 13, code.y)].bg;
+                assert_eq!(inactive_match, crate::theme::Theme::current().bg_select);
+                assert_eq!(
                     buffer[(code.x + 7, code.y)].bg,
-                    ratatui::style::Color::Reset
-                );
-                assert_ne!(
-                    buffer[(code.x + 13, code.y)].bg,
-                    ratatui::style::Color::Reset
+                    crate::theme::Theme::current().amber
                 );
             }
         }

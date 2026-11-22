@@ -13,7 +13,7 @@ use std::sync::Arc;
 use blora_runtime::{CancelToken, DEFAULT_MAX_TURNS, PermissionMode, RunOptions, Runtime};
 use blora_session::TranscriptItem;
 use blora_storage::{CreateSession, CreateTask, SqliteStore};
-use blora_types::{Mode, SessionId, TaskId};
+use blora_types::{AgentId, Mode, SessionId, TaskId};
 use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
 
@@ -151,6 +151,11 @@ enum Commands {
         #[command(subcommand)]
         command: TaskCommands,
     },
+    /// Subagent control.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommands,
+    },
     /// Copy the SQLite state file (and WAL) to a backup path.
     Backup { path: Option<PathBuf> },
     /// Restore state from a backup SQLite file.
@@ -276,6 +281,21 @@ enum SessionCommands {
     },
     Search {
         query: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentCommands {
+    List {
+        #[arg(long)]
+        session: String,
+    },
+    Steer {
+        id: String,
+        message: String,
+    },
+    Cancel {
+        id: String,
     },
 }
 
@@ -543,6 +563,30 @@ fn dispatch(
                         println!("pumped {id}");
                     }
                 }
+            }
+        },
+        Commands::Agent { command } => match command {
+            AgentCommands::List { session } => {
+                let parent = SessionId::parse(&session)?;
+                for agent in runtime.list_subagents(&parent)? {
+                    println!(
+                        "{}  {}  {}  {}",
+                        agent.id,
+                        agent.role,
+                        agent.status,
+                        agent.summary.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            AgentCommands::Steer { id, message } => {
+                let id = AgentId::parse(&id)?;
+                runtime.steer_subagent(&id, &message)?;
+                println!("queued for {id}");
+            }
+            AgentCommands::Cancel { id } => {
+                let id = AgentId::parse(&id)?;
+                runtime.cancel_subagent(&id)?;
+                println!("cancel requested for {id}");
             }
         },
         Commands::Tui { workspace } => {
