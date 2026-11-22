@@ -70,7 +70,8 @@ function harness() {
 
 test('catalog matches every CLI name, alias, hint, group and display order', () => {
   const { commands } = harness();
-  assert.equal(cli.length, 82);
+  assert.equal(cli.length, 83);
+  assert.deepEqual(plain(commands.catalog.map(row => row.name)), cli.map(row => row.name));
   assert.deepEqual(plain(commands.catalog).map(({ name, aliases, hint, group }) => ({ name, aliases, hint, group })), cli);
   for (const row of cli) {
     assert.equal(commands.resolve(` /${row.name.toUpperCase()} `).name, row.name);
@@ -279,7 +280,7 @@ test('mode parameters create sessions; model aliases use routing; search and too
   assert.equal(h.prefs.get('blora-hide-tools'), 'off');
 });
 
-test('steer-agent and cancel-agent call the agent control API', async () => {
+test('steer-agent, cancel-agent and resume-agent call the agent API', async () => {
   const h = harness();
   await h.execute('/steer-subagent agt_test 补充路径');
   assert.deepEqual(h.requests()[0], {
@@ -289,4 +290,10 @@ test('steer-agent and cancel-agent call the agent control API', async () => {
   });
   await h.execute('/stop-agent agt_test');
   assert.equal(h.requests()[1].url, '/api/agents/agt_test/cancel');
+  await h.execute('/resume-subagent agt_test continue work');
+  assert.deepEqual(h.requests()[2], {
+    kind: 'api',
+    url: '/api/agents/agt_test/resume',
+    body: { prompt: 'continue work' },
+  });
 });

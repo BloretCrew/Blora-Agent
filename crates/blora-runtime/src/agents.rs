@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use blora_events::{
     KnownPayload, SubagentCompleted, SubagentFailed, SubagentMessage, SubagentSpawned,
@@ -12,6 +13,130 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::coordinator::{RunOptions, Runtime};
+
+fn subagent_run_options(options: &RunOptions, spec: &RoleSpec) -> RunOptions {
+    RunOptions {
+        model: options.model.clone(),
+        mock: options.mock,
+        auto_approve: options.auto_approve && !spec.read_only,
+        interactive: options.interactive,
+        max_turns: spec.budget,
+        provider: options.provider.clone(),
+        read_only: spec.read_only,
+        worktree: false,
+        passport_user_token: options.passport_user_token.clone(),
+        permission: if spec.read_only {
+            Some(blora_policy::PermissionMode::Plan)
+        } else {
+            options.permission
+        },
+        can_ask: false,
+    }
+}
+
+fn finish_background_subagent(
+    runtime: &Runtime,
+    agent_id: &AgentId,
+    child_session: &SessionId,
+    cancelled: bool,
+    result: Result<blora_types::RunId>,
+) -> Result<()> {
+    let projection = runtime.show_session(child_session).ok();
+    let run_status = projection
+        .as_ref()
+        .and_then(|projection| projection.runs.last())
+        .map(|run| run.status);
+    let control = runtime.store.get_agent(agent_id).ok();
+    let cancelled = child_was_cancelled(
+        run_status,
+        cancelled,
+        control.as_ref().map(|agent| agent.status.as_str()),
+    );
+    let summary = runtime
+        .subagent_handoffs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(child_session)
+        .or_else(|| {
+            projection.as_ref().and_then(|projection| {
+                projection
+                    .transcript
+                    .iter()
+                    .rev()
+                    .find_map(|item| match item {
+                        blora_session::TranscriptItem::Assistant { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+            })
+        })
+        .unwrap_or_else(|| "subagent finished without text".to_owned());
+    let (input_tokens, output_tokens, turns) = projection
+        .as_ref()
+        .map(|projection| {
+            (
+                projection.input_tokens,
+                projection.output_tokens,
+                projection
+                    .transcript
+                    .iter()
+                    .filter(|item| matches!(item, blora_session::TranscriptItem::Assistant { .. }))
+                    .count() as u32,
+            )
+        })
+        .unwrap_or_default();
+    let (status, payload, output) = if cancelled {
+        (
+            "cancelled",
+            KnownPayload::SubagentFailed(SubagentFailed {
+                agent_id: agent_id.clone(),
+                error: "cancelled".to_owned(),
+            }),
+            "cancelled".to_owned(),
+        )
+    } else if let Err(error) = result {
+        let error = error.to_string();
+        (
+            "failed",
+            KnownPayload::SubagentFailed(SubagentFailed {
+                agent_id: agent_id.clone(),
+                error: error.clone(),
+            }),
+            error,
+        )
+    } else {
+        (
+            "completed",
+            KnownPayload::SubagentCompleted(SubagentCompleted {
+                agent_id: agent_id.clone(),
+                summary: Some(summary.clone()),
+                input_tokens,
+                output_tokens,
+                turns,
+            }),
+            summary,
+        )
+    };
+    runtime
+        .store
+        .finish_agent_with_event(agent_id, status, Some(&output), payload, Utc::now())?;
+    Ok(())
+}
+
+fn require_agent_id(id: Option<AgentId>) -> Result<AgentId> {
+    id.ok_or_else(|| BloraError::Other("subagent action needs agent_id".to_owned()))
+}
+
+fn format_agent(agent: &AgentRecord) -> String {
+    format!(
+        "{}  {}  {}  turns {}/{}  {}",
+        agent.id,
+        agent.role,
+        agent.status,
+        agent.budget_turns,
+        agent.depth,
+        agent.summary.as_deref().unwrap_or("")
+    )
+}
 
 pub const MAX_SUBAGENT_DEPTH: u32 = 2;
 pub const MAX_RUNNING_CHILDREN: u32 = 3;
@@ -43,6 +168,217 @@ impl Runtime {
 
     pub fn get_subagent(&self, agent_id: &AgentId) -> Result<AgentRecord> {
         self.store.get_agent(agent_id)
+    }
+
+    /// Start a child agent in the background, returning its identifier before
+    /// waiting for the model run to finish.
+    pub fn spawn_subagent_background(
+        &self,
+        parent_session: &SessionId,
+        role: &str,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<String> {
+        if prompt.trim().is_empty() {
+            return Err(BloraError::Other(
+                "subagent prompt must not be empty".to_owned(),
+            ));
+        }
+        let role = normalize_role(role);
+        let depth = self.session_depth(parent_session)? + 1;
+        if depth > MAX_SUBAGENT_DEPTH {
+            return Err(BloraError::Policy(format!(
+                "subagent depth {depth} exceeds {MAX_SUBAGENT_DEPTH}"
+            )));
+        }
+        self.reconcile_stale_agents()?;
+        let parent = self
+            .show_session(parent_session)?
+            .session
+            .ok_or_else(|| BloraError::SessionNotFound(parent_session.to_string()))?;
+        let spec = resolve_role(&parent.workspace_path, &role);
+        let child_session = self.create_session(CreateSession {
+            title: Some(format!("subagent:{role}")),
+            workspace_path: parent.workspace_path.clone(),
+            mode: if parent.mode == Mode::Imagine {
+                Mode::Code
+            } else {
+                parent.mode
+            },
+            parent_session_id: Some(parent_session.clone()),
+            user_id: None,
+        })?;
+        let agent_id = AgentId::generate();
+        let cancel = CancelToken::new();
+        let now = Utc::now();
+        if let Err(error) = self.store.try_insert_running_agent(
+            &AgentRecord {
+                id: agent_id.clone(),
+                parent_session_id: parent_session.clone(),
+                child_session_id: child_session.clone(),
+                role: role.clone(),
+                depth,
+                status: "running".to_owned(),
+                budget_turns: spec.budget,
+                summary: None,
+                owner_pid: Some(std::process::id()),
+                cancel_requested: false,
+                created_at: now,
+                updated_at: now,
+            },
+            MAX_RUNNING_CHILDREN,
+        ) {
+            let _ = self.archive_session(&child_session);
+            return Err(error);
+        }
+        self.subagent_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent_id.clone(), cancel.clone());
+        self.subagent_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                child_session.clone(),
+                (parent_session.clone(), role.clone()),
+            );
+        let _guard = SubagentCancelGuard {
+            runtime: self,
+            agent_id: agent_id.clone(),
+            child_session: child_session.clone(),
+        };
+        self.emit(
+            parent_session,
+            None,
+            None,
+            KnownPayload::SubagentSpawned(SubagentSpawned {
+                agent_id: agent_id.clone(),
+                role: role.clone(),
+                child_session_id: Some(child_session.clone()),
+                prompt: Some(prompt.to_owned()),
+                depth,
+            }),
+        )?;
+        let child_options = subagent_run_options(options, &spec);
+        let brief = subagent_brief(&role, &spec.duty, prompt, depth < MAX_SUBAGENT_DEPTH);
+        let runtime = self.clone();
+        let child_for_thread = child_session.clone();
+        let id_for_thread = agent_id.clone();
+        std::thread::spawn(move || {
+            let guard = SubagentCancelGuard {
+                runtime: &runtime,
+                agent_id: id_for_thread.clone(),
+                child_session: child_for_thread.clone(),
+            };
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+            let store = runtime.store.clone();
+            let watch_id = id_for_thread.clone();
+            let watch_cancel = cancel.clone();
+            let watcher = std::thread::spawn(move || {
+                loop {
+                    match stop_rx.recv_timeout(Duration::from_millis(250)) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if store.agent_cancel_requested(&watch_id).unwrap_or(false) {
+                                watch_cancel.cancel();
+                                return;
+                            }
+                        }
+                        _ => return,
+                    }
+                }
+            });
+            let result = runtime.run(&child_for_thread, &brief, &cancel, &child_options);
+            drop(stop_tx);
+            let _ = watcher.join();
+            let _ = guard;
+            let _ = finish_background_subagent(
+                &runtime,
+                &id_for_thread,
+                &child_for_thread,
+                cancel.is_cancelled(),
+                result,
+            );
+        });
+        Ok(agent_id.to_string())
+    }
+
+    /// Resume a terminal child in its existing session as a background run.
+    pub fn resume_subagent(
+        &self,
+        agent_id: &AgentId,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<String> {
+        if prompt.trim().is_empty() {
+            return Err(BloraError::Other(
+                "subagent resume needs a prompt".to_owned(),
+            ));
+        }
+        let agent = self.store.get_agent(agent_id)?;
+        if agent.status == "running" {
+            return Err(BloraError::Other(format!(
+                "subagent {agent_id} is still running"
+            )));
+        }
+        self.reconcile_stale_agents()?;
+        let parent = self
+            .show_session(&agent.parent_session_id)?
+            .session
+            .ok_or_else(|| BloraError::SessionNotFound(agent.parent_session_id.to_string()))?;
+        let spec = resolve_role(&parent.workspace_path, &agent.role);
+        let cancel = CancelToken::new();
+        match self
+            .store
+            .resume_agent_if_terminal(agent_id, std::process::id(), Utc::now())
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(BloraError::Other(format!(
+                    "subagent {agent_id} changed state before resume"
+                )));
+            }
+            Err(error) => {
+                return Err(error);
+            }
+        }
+        self.subagent_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent.id.clone(), cancel.clone());
+        self.subagent_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                agent.child_session_id.clone(),
+                (agent.parent_session_id.clone(), agent.role.clone()),
+            );
+        let child_options = subagent_run_options(options, &spec);
+        let brief = subagent_brief(
+            &agent.role,
+            &spec.duty,
+            prompt,
+            agent.depth < MAX_SUBAGENT_DEPTH,
+        );
+        let runtime = self.clone();
+        let agent_id = agent.id.clone();
+        let result_agent_id = agent_id.clone();
+        let child_session = agent.child_session_id.clone();
+        std::thread::spawn(move || {
+            let _guard = SubagentCancelGuard {
+                runtime: &runtime,
+                agent_id: agent_id.clone(),
+                child_session: child_session.clone(),
+            };
+            let result = runtime.run(&child_session, &brief, &cancel, &child_options);
+            let _ = finish_background_subagent(
+                &runtime,
+                &agent_id,
+                &child_session,
+                cancel.is_cancelled(),
+                result,
+            );
+        });
+        Ok(result_agent_id.to_string())
     }
 
     /// Converge child agents left `running` by a dead process.
@@ -245,24 +581,7 @@ impl Runtime {
                 depth,
             }),
         )?;
-        let child_options = RunOptions {
-            model: options.model.clone(),
-            mock: options.mock,
-            auto_approve: options.auto_approve && !spec.read_only,
-            interactive: options.interactive,
-            // Children report to the parent agent; only the parent talks to the user.
-            can_ask: false,
-            max_turns: spec.budget,
-            provider: options.provider.clone(),
-            read_only: spec.read_only,
-            worktree: false,
-            passport_user_token: options.passport_user_token.clone(),
-            permission: if spec.read_only {
-                Some(blora_policy::PermissionMode::Plan)
-            } else {
-                options.permission
-            },
-        };
+        let child_options = subagent_run_options(options, &spec);
         let child_prompt = subagent_brief(&role, &spec.duty, prompt, depth < MAX_SUBAGENT_DEPTH);
         let result = {
             // Another process can only ask us to stop through the database.
@@ -451,6 +770,132 @@ impl Runtime {
             }
         }
         Ok(delivered)
+    }
+
+    /// Handle a delegated-agent management action requested by the model.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn subagent_tool(
+        &self,
+        session_id: &SessionId,
+        run_id: &blora_types::RunId,
+        turn_id: &blora_types::TurnId,
+        arguments: &Value,
+        options: &RunOptions,
+        cancel: &CancelToken,
+    ) -> Result<String> {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BloraError::Other("subagent needs action".to_owned()))?;
+        let agent_id = arguments
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map(AgentId::parse)
+            .transpose()?;
+        match action {
+            "spawn" => {
+                let role = arguments
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("worker");
+                let prompt = arguments
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .filter(|prompt| !prompt.trim().is_empty())
+                    .ok_or_else(|| BloraError::Other("subagent spawn needs prompt".to_owned()))?;
+                if arguments
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+                {
+                    self.spawn_subagent_background(session_id, role, prompt, options)
+                        .map(|id| format!("spawned subagent {id} in background"))
+                } else {
+                    self.spawn_subagent(session_id, role, prompt, options, cancel)
+                }
+            }
+            "list" => {
+                let agents = self.list_subagents(session_id)?;
+                if agents.is_empty() {
+                    return Ok("(no subagents)".to_owned());
+                }
+                Ok(agents
+                    .iter()
+                    .map(format_agent)
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+            "send" => {
+                let id = require_agent_id(agent_id)?;
+                let message = arguments
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|message| !message.trim().is_empty())
+                    .ok_or_else(|| BloraError::Other("subagent send needs message".to_owned()))?;
+                self.steer_subagent(&id, message)?;
+                self.emit(
+                    session_id,
+                    Some(run_id),
+                    Some(turn_id),
+                    KnownPayload::SubagentMessage(SubagentMessage {
+                        agent_id: id.clone(),
+                        text: message.to_owned(),
+                    }),
+                )?;
+                Ok(format!("sent message to {id}"))
+            }
+            "wait" => {
+                let id = require_agent_id(agent_id)?;
+                let timeout = arguments
+                    .get("timeout_seconds")
+                    .and_then(Value::as_u64)
+                    .map_or(60, |seconds| seconds.clamp(1, 600));
+                self.wait_subagent(&id, Duration::from_secs(timeout))
+            }
+            "resume" => {
+                let id = require_agent_id(agent_id)?;
+                let prompt = arguments
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .filter(|prompt| !prompt.trim().is_empty())
+                    .ok_or_else(|| BloraError::Other("subagent resume needs prompt".to_owned()))?;
+                self.resume_subagent(&id, prompt, options)
+                    .map(|id| format!("resumed subagent {id}"))
+            }
+            "close" => {
+                let id = require_agent_id(agent_id)?;
+                self.cancel_subagent(&id)?;
+                Ok(format!("close requested for {id}"))
+            }
+            "status" => {
+                let id = require_agent_id(agent_id)?;
+                let agent = self.get_subagent(&id)?;
+                Ok(format_agent(&agent))
+            }
+            other => Err(BloraError::Other(format!(
+                "unknown subagent action: {other}"
+            ))),
+        }
+    }
+
+    /// Wait for a subagent to leave the running state, up to the requested timeout.
+    pub fn wait_subagent(&self, agent_id: &AgentId, timeout: Duration) -> Result<String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let agent = self.store.get_agent(agent_id)?;
+            if agent.status != "running" {
+                return Ok(format!(
+                    "{} {} {}",
+                    agent.id,
+                    agent.status,
+                    agent.summary.unwrap_or_default()
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(format!("{} still running (timeout)", agent.id));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Queue a steering message for a running subagent. It is delivered as the
@@ -919,6 +1364,55 @@ mod tests {
             let projection = runtime.show_session(&session).unwrap();
             assert_eq!(projection.subagents[0].status, "cancelled");
         });
+    }
+
+    #[test]
+    fn resume_subagent_rejects_empty_prompt_and_running_agent() {
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let parent = session(&runtime, Mode::Code, ".");
+        let running = runtime
+            .spawn_subagent_background(&parent, "worker", "initial", &yolo())
+            .unwrap();
+        let id = AgentId::parse(&running).unwrap();
+        assert!(runtime.resume_subagent(&id, "again", &yolo()).is_err());
+        assert!(runtime.resume_subagent(&id, "  ", &yolo()).is_err());
+    }
+
+    #[test]
+    fn resume_subagent_reuses_child_session_and_completes() {
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let parent = session(&runtime, Mode::Code, ".");
+        let options = yolo();
+        let _ = runtime
+            .spawn_subagent(
+                &parent,
+                "worker",
+                "initial task",
+                &options,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let agent = runtime.list_subagents(&parent).unwrap().remove(0);
+        assert_eq!(agent.status, "completed");
+        let id = agent.id.clone();
+        let child_session = agent.child_session_id.clone();
+        runtime
+            .resume_subagent(&id, "continue task", &options)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let resumed = runtime.get_subagent(&id).unwrap();
+            if resumed.status != "running" {
+                assert_eq!(resumed.status, "completed");
+                assert_eq!(resumed.child_session_id, child_session);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "resume did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

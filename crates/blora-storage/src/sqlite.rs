@@ -726,6 +726,26 @@ impl SqliteStore {
         insert_agent_row(&conn, record)
     }
 
+    /// Atomically reclaim a terminal agent for one new background run.
+    /// Returns false if another caller already resumed or finished it.
+    pub fn resume_agent_if_terminal(
+        &self,
+        agent_id: &AgentId,
+        owner_pid: u32,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let conn = self.lock();
+        let changed = conn
+            .execute(
+                "UPDATE agents SET status = 'running', summary = NULL, owner_pid = ?1,
+                    cancel_requested = 0, updated_at = ?2
+                 WHERE id = ?3 AND status != 'running'",
+                params![i64::from(owner_pid), now.to_rfc3339(), agent_id.as_str()],
+            )
+            .map_err(BloraError::storage)?;
+        Ok(changed > 0)
+    }
+
     pub fn update_agent(
         &self,
         agent_id: &AgentId,
@@ -1585,6 +1605,66 @@ mod tests {
     use super::*;
     use blora_events::UserInput;
     use blora_session::TranscriptItem;
+
+    #[test]
+    fn resume_agent_if_terminal_updates_owner_atomically_and_only_once() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let parent = store
+            .create_session(CreateSession {
+                title: Some("parent".to_owned()),
+                workspace_path: ".".to_owned(),
+                mode: Mode::Agent,
+                parent_session_id: None,
+                user_id: None,
+            })
+            .unwrap();
+        let child = store
+            .create_session(CreateSession {
+                title: Some("child".to_owned()),
+                workspace_path: ".".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: Some(parent.clone()),
+                user_id: None,
+            })
+            .unwrap();
+        let now = Utc::now();
+        let id = AgentId::generate();
+        store
+            .try_insert_running_agent(
+                &AgentRecord {
+                    id: id.clone(),
+                    parent_session_id: parent,
+                    child_session_id: child,
+                    role: "worker".to_owned(),
+                    depth: 1,
+                    status: "completed".to_owned(),
+                    budget_turns: 6,
+                    summary: Some("old summary".to_owned()),
+                    owner_pid: None,
+                    cancel_requested: true,
+                    created_at: now,
+                    updated_at: now,
+                },
+                u32::MAX,
+            )
+            .unwrap();
+        assert!(
+            store
+                .resume_agent_if_terminal(&id, 4242, Utc::now())
+                .unwrap()
+        );
+        let running = store.get_agent(&id).unwrap();
+        assert_eq!(running.status, "running");
+        assert_eq!(running.summary, None);
+        assert_eq!(running.owner_pid, Some(4242));
+        assert!(!running.cancel_requested);
+        assert!(
+            !store
+                .resume_agent_if_terminal(&id, 4343, Utc::now())
+                .unwrap()
+        );
+        assert_eq!(store.get_agent(&id).unwrap().owner_pid, Some(4242));
+    }
 
     #[test]
     fn session_list_uses_latest_title_event_even_with_stale_metadata() {

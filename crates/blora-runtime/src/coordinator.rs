@@ -129,27 +129,29 @@ impl Default for RunOptions {
     }
 }
 
+#[derive(Clone)]
 pub struct Runtime {
     pub(crate) store: SqliteStore,
-    pub(crate) foreground_sessions: Mutex<std::collections::HashSet<SessionId>>,
+    pub(crate) foreground_sessions: std::sync::Arc<Mutex<std::collections::HashSet<SessionId>>>,
     /// Live event subscribers (SSE, TUI). Lossy: a slow subscriber drops events
     /// and must resynchronise from the store, which it can always do.
-    subscribers: Mutex<Vec<SyncSender<EventEnvelope>>>,
+    subscribers: std::sync::Arc<Mutex<Vec<SyncSender<EventEnvelope>>>>,
     /// Answers to open `ask_user` questions, keyed by request id. `None` is a dismissal.
-    pub(crate) input_answers: Mutex<std::collections::HashMap<String, Option<String>>>,
+    pub(crate) input_answers:
+        std::sync::Arc<Mutex<std::collections::HashMap<String, Option<String>>>>,
     /// Per-subagent cancel tokens so `cancel_subagent` can interrupt one child
     /// without stopping the parent run.
-    pub(crate) subagent_cancels: Mutex<HashMap<AgentId, CancelToken>>,
+    pub(crate) subagent_cancels: std::sync::Arc<Mutex<HashMap<AgentId, CancelToken>>>,
     /// Structured `handoff` reports keyed by child session, preferred over the
     /// last assistant message when the parent collects a subagent result.
-    pub(crate) subagent_handoffs: Mutex<HashMap<SessionId, String>>,
+    pub(crate) subagent_handoffs: std::sync::Arc<Mutex<HashMap<SessionId, String>>>,
     /// Child session -> (parent session, role). Approvals raised inside a
     /// subagent are recorded on the parent so an interactive UI can answer
     /// them; the child row is not where the user is looking.
-    pub(crate) subagent_owners: Mutex<HashMap<SessionId, (SessionId, String)>>,
+    pub(crate) subagent_owners: std::sync::Arc<Mutex<HashMap<SessionId, (SessionId, String)>>>,
     /// Scripted provider used by unit tests in place of the resolved chain.
     #[cfg(test)]
-    pub(crate) test_provider: Mutex<Option<std::sync::Arc<dyn Provider>>>,
+    pub(crate) test_provider: std::sync::Arc<Mutex<Option<std::sync::Arc<dyn Provider>>>>,
 }
 
 impl Runtime {
@@ -157,14 +159,14 @@ impl Runtime {
     pub fn new(store: SqliteStore) -> Self {
         Self {
             store,
-            foreground_sessions: Mutex::new(std::collections::HashSet::new()),
-            subscribers: Mutex::new(Vec::new()),
-            input_answers: Mutex::new(std::collections::HashMap::new()),
-            subagent_cancels: Mutex::new(HashMap::new()),
-            subagent_handoffs: Mutex::new(HashMap::new()),
-            subagent_owners: Mutex::new(HashMap::new()),
+            foreground_sessions: std::sync::Arc::new(Mutex::new(std::collections::HashSet::new())),
+            subscribers: std::sync::Arc::new(Mutex::new(Vec::new())),
+            input_answers: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+            subagent_cancels: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            subagent_handoffs: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            subagent_owners: std::sync::Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
-            test_provider: Mutex::new(None),
+            test_provider: std::sync::Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1496,6 +1498,9 @@ impl Runtime {
         let parallel_delegates = calls.len() > 1
             && std::env::var_os("BLORA_HOOKS_DIR").is_none()
             && calls.iter().all(|call| call.name == "delegate");
+        let parallel_subagents = calls.len() > 1
+            && std::env::var_os("BLORA_HOOKS_DIR").is_none()
+            && calls.iter().all(|call| call.name == "subagent");
         let precomputed: Vec<Option<Result<String>>> = if all_read_only {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = calls
@@ -1552,6 +1557,31 @@ impl Runtime {
                                 .and_then(Value::as_str)
                                 .unwrap_or("worker");
                             self.spawn_subagent(session_id, role, prompt, options, cancel)
+                        }))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(BloraError::Other("subagent thread panicked".to_owned()))
+                            })
+                        })
+                    })
+                    .collect()
+            })
+        } else if parallel_subagents {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = calls
+                    .iter()
+                    .map(|call| {
+                        Some(scope.spawn(move || {
+                            let arguments: Value = serde_json::from_str(&call.arguments)
+                                .unwrap_or_else(|_| json!({ "raw": call.arguments }));
+                            self.subagent_tool(
+                                session_id, run_id, turn_id, &arguments, options, cancel,
+                            )
                         }))
                     })
                     .collect();
@@ -1717,6 +1747,9 @@ impl Runtime {
         )?;
         let execute = |backend: &LocalBackend| match call.name.as_str() {
             "shell" => self.execute_shell(session_id, run_id, turn_id, backend, &arguments, cancel),
+            "subagent" if mode == Mode::Agent => {
+                self.subagent_tool(session_id, run_id, turn_id, &arguments, options, cancel)
+            }
             "delegate" => {
                 let prompt = arguments
                     .get("prompt")
@@ -2226,7 +2259,14 @@ impl Provider for SharedProvider {
 fn runtime_handled_tool(name: &str) -> bool {
     matches!(
         name,
-        "recall" | "update_plan" | "shell" | "ask_user" | "session_search" | "delegate" | "handoff"
+        "recall"
+            | "update_plan"
+            | "shell"
+            | "ask_user"
+            | "session_search"
+            | "delegate"
+            | "subagent"
+            | "handoff"
     )
 }
 
@@ -2833,6 +2873,77 @@ mod tests {
             .filter(|item| matches!(item, TranscriptItem::Tool { name, .. } if name == "delegate"))
             .count();
         assert_eq!(delegates, 2);
+    }
+
+    #[test]
+    fn agent_mode_subagent_tool_resumes_existing_child_session() {
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let session = session(&runtime, Mode::Agent, ".");
+        let recorder = Recorder::install(
+            &runtime,
+            vec![
+                text_reply("initial answer", "stop"),
+                text_reply("child answer", "stop"),
+                tool_reply(
+                    "resume",
+                    "subagent",
+                    &json!({"action":"resume","agent_id":"PLACEHOLDER","prompt":"continue task"})
+                        .to_string(),
+                ),
+                text_reply("done", "stop"),
+            ],
+            None,
+        );
+        let options = RunOptions {
+            mock: true,
+            ..RunOptions::default()
+        };
+        runtime
+            .run(&session, "first request", &CancelToken::new(), &options)
+            .unwrap();
+        runtime
+            .spawn_subagent(
+                &session,
+                "worker",
+                "initial task",
+                &options,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let spawned = runtime.list_subagents(&session).unwrap();
+        assert_eq!(spawned.len(), 1);
+        let id = spawned[0].id.clone();
+        let child = spawned[0].child_session_id.clone();
+        let mut script = recorder.script.lock().unwrap();
+        let resume_call = script
+            .front_mut()
+            .and_then(|completion| completion.tool_calls.first_mut())
+            .expect("resume lifecycle tool call");
+        resume_call.arguments = json!({
+            "action":"resume",
+            "agent_id":id.to_string(),
+            "prompt":"continue task"
+        })
+        .to_string();
+        drop(script);
+        runtime
+            .run(&session, "resume child", &CancelToken::new(), &options)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let resumed = loop {
+            let agent = runtime.get_subagent(&id).unwrap();
+            if agent.status != "running" {
+                break agent;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "resume did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(resumed.status, "completed");
+        assert_eq!(resumed.child_session_id, child);
+        assert_eq!(resumed.summary.as_deref(), Some("done"));
     }
 
     #[test]

@@ -5827,6 +5827,29 @@ fn slash(
                 Err(err) => SlashOutcome::Status(err.to_string()),
             }
         }
+        "resume-agent" => {
+            let Some((id, prompt)) = args.split_once(char::is_whitespace) else {
+                return SlashOutcome::Status("usage: /resume-agent <id> <prompt>".to_owned());
+            };
+            match AgentId::parse(id.trim()) {
+                Ok(agent_id) => {
+                    let options = RunOptions {
+                        model: model.clone(),
+                        provider: provider.clone(),
+                        auto_approve: permission_mode.auto_approve(),
+                        interactive: true,
+                        can_ask: true,
+                        permission: Some(*permission_mode),
+                        ..RunOptions::default()
+                    };
+                    runtime
+                        .resume_subagent(&agent_id, prompt.trim(), &options)
+                        .map(|id| SlashOutcome::Status(format!("resumed subagent {id}")))
+                        .unwrap_or_else(|err| SlashOutcome::Status(err.to_string()))
+                }
+                Err(err) => SlashOutcome::Status(err.to_string()),
+            }
+        }
         "cancel-agent" => {
             if args.is_empty() {
                 SlashOutcome::Status("usage: /cancel-agent <id>".to_owned())

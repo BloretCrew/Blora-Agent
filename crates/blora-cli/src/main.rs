@@ -205,6 +205,19 @@ enum AgentCommands {
         /// Subagent identifier (`agt_…`).
         id: String,
     },
+    /// Resume a finished subagent in its existing child session.
+    Resume {
+        /// Subagent identifier (`agt_…`).
+        id: String,
+        /// New task prompt.
+        prompt: String,
+        /// Force mock provider for the resumed run.
+        #[arg(long)]
+        mock: bool,
+        /// Auto-approve writes for this run.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -584,6 +597,21 @@ fn dispatch(
                 let agent_id = AgentId::parse(&id)?;
                 runtime.cancel_subagent(&agent_id)?;
                 println!("cancel requested for {agent_id}");
+            }
+            AgentCommands::Resume {
+                id,
+                prompt,
+                mock,
+                yes,
+            } => {
+                let agent_id = AgentId::parse(&id)?;
+                let options = RunOptions {
+                    mock,
+                    auto_approve: yes,
+                    ..RunOptions::default()
+                };
+                let resumed = runtime.resume_subagent(&agent_id, &prompt, &options)?;
+                println!("resumed {resumed}");
             }
         },
         Commands::Tui { workspace } => {
@@ -1244,6 +1272,32 @@ mod tests {
                 assert_eq!(message, "hello");
             }
             other => panic!("expected agent steer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_resume_command_parses() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "agent",
+            "resume",
+            "agt_x",
+            "continue work",
+            "--mock",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Agent {
+                command:
+                    AgentCommands::Resume {
+                        id, prompt, mock, ..
+                    },
+            }) => {
+                assert_eq!(id, "agt_x");
+                assert_eq!(prompt, "continue work");
+                assert!(mock);
+            }
+            other => panic!("expected agent resume, got {other:?}"),
         }
     }
 

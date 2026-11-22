@@ -148,7 +148,7 @@ Git 窗口默认打开“操作”页。单击文件行选中并查看差异，�
 
 `/model`（别名 `/m`）和 `/provider` 打开供应商与模型选择框。使用 ↑/↓ 选择、←/→ 切换栏、Enter 确认、Esc 关闭；`/model <name>` 继续支持直接设置模型。
 
-工作：`/tasks` `/task` `/cron` `/loop` `/pause` `/unpause` `/cancel-task` `/pump` `/agents` `/steer-agent` `/cancel-agent` `/search` `/find` `/clear` `/tools` `/copy`
+工作：`/tasks` `/task` `/cron` `/loop` `/pause` `/unpause` `/cancel-task` `/pump` `/agents` `/steer-agent` `/cancel-agent` `/resume-agent` `/search` `/find` `/clear` `/tools` `/copy`
 
 子会话：`/sessions all` 列出 `delegate` / `fork` 产生的子会话；`/goto <完整会话 ID>` 可直接打开它们。默认 `/sessions`、侧栏和会话选择器只显示根会话。
 

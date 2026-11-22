@@ -200,6 +200,25 @@ impl ToolRegistry {
                 read_only: false,
             },
             ToolSpec {
+                name: "subagent",
+                description: "Manage persistent child agents: spawn a background child, list/status/wait, send it guidance, resume a finished child in its existing session, or request cancellation. Use delegate for a one-shot synchronous child report; use subagent when the task needs lifecycle control.",
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["spawn", "list", "send", "wait", "resume", "close", "status"]},
+                        "agent_id": {"type": "string"},
+                        "role": {"type": "string"},
+                        "timeout_seconds": {"type": "integer"},
+                        "prompt": {"type": "string"},
+                        "background": {"type": "boolean"},
+                        "message": {"type": "string"},
+                        "timeout_seconds": {"type": "integer"}
+                    },
+                    "required": ["action"]
+                }),
+                read_only: false,
+            },
+            ToolSpec {
                 name: "delegate",
                 description: "Spawn a child agent with a small turn budget and return its final report. The child cannot see this conversation, so the prompt must be a complete brief: goal, relevant paths, constraints, and what to report. Built-in roles: research, review, plan (read-only), code (may edit). Other names load `.blora/agents/{role}.md` when present. Multiple delegate calls in one batch run in parallel (up to 3).",
                 parameters: json!({
@@ -446,7 +465,8 @@ impl ToolRegistry {
             Mode::Imagine => name == "generate_image",
             Mode::Code => !matches!(
                 name,
-                "generate_image"
+                "subagent"
+                    | "generate_image"
                     | "web_search"
                     | "web_fetch"
                     | "read_document"
@@ -454,7 +474,10 @@ impl ToolRegistry {
                     | "skill_manage"
                     | "session_search"
             ),
-            Mode::Work => !matches!(name, "generate_image" | "skill_manage" | "session_search"),
+            Mode::Work => !matches!(
+                name,
+                "subagent" | "generate_image" | "skill_manage" | "session_search"
+            ),
             Mode::Agent => name != "generate_image",
         }
     }
@@ -755,10 +778,14 @@ mod tests {
             assert!(code.contains(&name) && work.contains(&name) && agent.contains(&name));
         }
         assert!(!code.contains(&"web_search") && !code.contains(&"skill_manage"));
+        assert!(!code.contains(&"subagent"));
+        assert!(agent.contains(&"subagent"));
         for name in ["web_search", "web_fetch", "read_document", "schedule_task"] {
             assert!(work.contains(&name) && agent.contains(&name), "{name}");
         }
         assert!(!work.contains(&"skill_manage"));
+        assert!(!work.contains(&"subagent"));
+        assert!(agent.contains(&"subagent"));
         assert!(agent.contains(&"skill_manage") && agent.contains(&"session_search"));
     }
 
