@@ -914,7 +914,6 @@ mod tests {
             runtime.cancel_subagent(&agent_id).unwrap();
             let still_running = runtime.get_subagent(&agent_id).unwrap();
             assert_eq!(still_running.status, "running");
-            assert_eq!(runtime.get_subagent(&agent_id).unwrap().status, "running");
             let report = handle.join().unwrap().unwrap();
             assert!(report.contains("status=\"cancelled\""), "{report}");
             let projection = runtime.show_session(&session).unwrap();
