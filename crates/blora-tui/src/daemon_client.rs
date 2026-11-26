@@ -281,16 +281,15 @@ impl DaemonClient {
             }
         }
         #[cfg(windows)]
-        return Err(DaemonClientError::Decode(
-            "Windows daemon ACL setup is not implemented".to_owned(),
-        ));
-        #[cfg(not(windows))]
         {
-            Self::verify_endpoint(endpoint)?;
-            let token = std::fs::read_to_string(token_path)
-                .map_err(|error| DaemonClientError::Transport(error.to_string()))?;
-            Self::connect_with_tokens(endpoint, Some(token.clone()), Some(token))
+            blora_types::restrict_private_path(home, true)
+                .and_then(|()| blora_types::restrict_private_path(&token_path, false))
+                .map_err(|error| DaemonClientError::Decode(error.to_string()))?;
         }
+        Self::verify_endpoint(endpoint)?;
+        let token = std::fs::read_to_string(token_path)
+            .map_err(|error| DaemonClientError::Transport(error.to_string()))?;
+        Self::connect_with_tokens(endpoint, Some(token.clone()), Some(token))
     }
 
     fn verify_endpoint(endpoint: SocketAddr) -> Result<(), DaemonClientError> {

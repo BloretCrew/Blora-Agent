@@ -88,7 +88,7 @@ viewer 的 `POST /api/sessions/:id/runs/:request_id/recovery-ack` body 为 `{"cl
 
 `GET /health` 返回 `{service:"blora-daemon",protocol_version:1,status:"ready",capabilities:[...]}`，供本机生命周期管理器检查服务版本、就绪状态和能力。当前 viewer/picker 需要 `sessions.read`、`sessions.create`、`sessions.search`、`sessions.previews`、`events.history`、`clients.lease`；mock run capability 标记为 `runs.mock`，中断状态支持标记为 `runs.interrupted`。审批和 input endpoint 承载真实 run 的权限交互。缺少必要能力的 client 必须拒绝附着并显示兼容性错误。daemon 控制面使用每次启动随机生成的 token：一般 `/api/*` 与 `/ws` 使用 `Authorization: Bearer <token>`，控制端点使用 `X-Blora-Daemon-Control`。token 仅放在用户私有 `daemon.control` 文件，不进入 discovery JSON、canonical event 或日志。`/daemon/status` 与 `/daemon/stop` 拒绝无效 token。`POST /daemon/stop` 请求 `{stop_running:boolean}`；服务端在 run-admission 锁内核验 active runs，默认有工作时以 409 拒绝，明确 `true` 时取消活动运行、锁存 stopping、随后 Axum graceful shutdown 并停止 Runtime pump；锁存后新的同步/异步 run 均被拒绝。该 check/cancel/stop 是服务端原子决策，不依赖客户端 status 快照。
 
-Loopback 地址不构成本机 API 普通 `/api` 的客户端授权边界；daemon 专用客户端凭据方案尚未覆盖 session/run 等一般 API，因此现阶段 daemon 附着客户端还不能安全开放给任意本机进程，更不能把 API 改绑到非 loopback 地址。Windows ACL 尚未实现，Windows daemon 启动会 fail closed。
+Loopback 地址不构成本机 API 普通 `/api` 的客户端授权边界；daemon token 只能将访问范围约束到同一 Windows SID/Unix 用户，而非同用户进程，因此 daemon 附着客户端不能开放给任意本机进程，更不能把 API 改绑到非 loopback 地址。Windows home/token 已使用当前用户 SID 的受保护 DACL；实现已加入但尚待 Windows runner 实测，Windows 后台 daemon 启动仍不支持。
 
 ## 首次引导与设备授权
 

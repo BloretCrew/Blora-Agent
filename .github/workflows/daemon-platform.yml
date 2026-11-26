@@ -73,16 +73,14 @@ jobs:
           target/debug/blora --home "$home" daemon stop
           test ! -e "$home/daemon.json"
           target/debug/blora --home "$home" session list >/dev/null
-      - name: Verify Windows daemon remains fail-closed
+      - name: Verify Windows daemon owner-only ACL
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          cargo test --locked -p blora-cli daemon_lock_fails_closed_without_creating_credentials_without_windows_acl
-          if ($LASTEXITCODE -ne 0) { throw "Windows ACL fail-closed lock test failed" }
-          cargo test --locked -p blora-cli daemon_credentials_fail_closed_without_windows_acl
-          if ($LASTEXITCODE -ne 0) { throw "Windows ACL fail-closed permission test failed" }
+          cargo test --locked -p blora-cli daemon_home_and_control_token_have_protected_current_user_only_acl
+          if ($LASTEXITCODE -ne 0) { throw "Windows owner-only ACL test failed" }
           $home = Join-Path $env:TEMP "blora-daemon-ci-$([guid]::NewGuid().ToString('N'))"
           try {
             $output = cargo run --locked -p blora-cli -- --home $home daemon start --background 2>&1 | Out-String

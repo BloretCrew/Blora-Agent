@@ -241,10 +241,8 @@ pub fn read_control_token(home: &Path) -> io::Result<String> {
     #[cfg(windows)]
     {
         let _ = metadata;
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Windows daemon control ACL is not implemented yet",
-        ));
+        blora_types::restrict_private_path(home, true)?;
+        blora_types::restrict_private_path(&path, false)?;
     }
     #[cfg(not(windows))]
     std::fs::read_to_string(path)
@@ -261,7 +259,9 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = options.open(path)?;
     use std::io::Write;
     file.write_all(bytes)?;
-    file.sync_all()
+    file.sync_all()?;
+    drop(file);
+    restrict_permissions(path)
 }
 
 pub fn read_discovery(home: &Path) -> io::Result<Option<(SocketAddr, u32)>> {
@@ -305,18 +305,15 @@ pub fn read_discovery(home: &Path) -> io::Result<Option<(SocketAddr, u32)>> {
     Ok(Some((endpoint, record.pid)))
 }
 
-#[cfg(unix)]
 fn restrict_permissions(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(windows)]
-fn restrict_permissions(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Windows daemon ACL setup is not implemented; refusing to create daemon credentials",
-    ))
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private path must not be a symlink",
+        ));
+    }
+    blora_types::restrict_private_path(path, metadata.is_dir())
 }
 
 #[cfg(test)]
@@ -324,6 +321,37 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_path_modes_are_restricted_by_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let private_dir = dir.path().join("private");
+        std::fs::create_dir(&private_dir).unwrap();
+        restrict_permissions(&private_dir).unwrap();
+        let private_file = private_dir.join("token");
+        write_private_file(&private_file, b"secret").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&private_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&private_file)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -406,24 +434,40 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn daemon_lock_fails_closed_without_creating_credentials_without_windows_acl() {
+    fn daemon_home_and_control_token_have_protected_current_user_only_acl() {
         let dir = tempfile::tempdir().unwrap();
-        let address = "127.0.0.1:0".parse().unwrap();
-        let error = DaemonLock::acquire(dir.path(), address).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert!(!dir.path().join("daemon.json").exists());
-        assert!(!dir.path().join("daemon.control").exists());
-    }
+        let home = dir.path().join("daemon-home");
+        std::fs::create_dir(&home).unwrap();
+        restrict_permissions(&home).unwrap();
+        let token = home.join("daemon.control");
+        write_private_file(&token, b"private-token").unwrap();
+        restrict_permissions(&token).unwrap();
+        assert_eq!(read_control_token(&home).unwrap(), "private-token");
 
-    #[cfg(windows)]
-    #[test]
-    fn daemon_credentials_fail_closed_without_windows_acl() {
-        let error = restrict_permissions(Path::new("daemon.control")).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        let script = r#"$ErrorActionPreference = 'Stop'
+$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+foreach ($path in @($env:BLORA_TEST_HOME, $env:BLORA_TEST_TOKEN)) {
+    $acl = Get-Acl -LiteralPath $path
+    if (-not $acl.AreAccessRulesProtected) { exit 2 }
+    $sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+    if ($sids.Count -ne 1 -or $sids[0] -ne $identity) { exit 3 }
+}
+"#;
+        let result = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ])
+            .env("BLORA_TEST_HOME", &home)
+            .env("BLORA_TEST_TOKEN", &token)
+            .status()
+            .unwrap();
         assert!(
-            error
-                .to_string()
-                .contains("Windows daemon ACL setup is not implemented")
+            result.success(),
+            "home or token ACL is not current-user-only"
         );
     }
 

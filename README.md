@@ -47,7 +47,7 @@ cargo run -p blora-cli -- task pump
 cargo run -p blora-cli -- acp
 ```
 
-Daemon 仅绑定 loopback，但同一用户下能读取 daemon home 中 `daemon.control` 的进程仍可调用其普通 API（默认位于 `~/.blora/daemon.control`，可由 `$BLORA_HOME` 或 `--home` 改变）；loopback 不提供同用户进程隔离。不要将 daemon 端口转发到 LAN。Windows daemon ACL 尚未实现，启动会安全拒绝。
+Daemon 仅绑定 loopback；home 与 `daemon.control` 通过 Unix 私有权限或 Windows 当前用户 SID 专属 ACL 保护。能以同一用户身份访问该 home 的进程仍可调用普通 API；loopback 不提供同用户进程隔离。不要将 daemon 端口转发到 LAN。Windows ACL 实现已加入，但仍需 Windows runner 实测验收；Windows 后台启动暂不支持。
 
 ## 0.1.0 测试版
 
@@ -86,7 +86,7 @@ cargo run -p blora-cli -- run --session ses_… --yes "fix the failing test"
 - 结束超时进程用 `taskkill /T /F`。`BLORA_EXEC=pty` 在 Windows 上退回普通 shell，因为没有 Unix 的 `script`。
 - `BLORA_EXEC=bwrap` 只在 Linux 上可用。Docker 隔离仍然调用本机 `docker`。
 - Hook 可以是 `.exe`、`.cmd`、`.bat`、`.ps1`。没有扩展名的脚本只在 POSIX shell 下按 shebang 运行。
-- 数据目录默认是 `%USERPROFILE%\.blora`。Unix 上该目录权限为 `0700`；Windows daemon 的专用 ACL 尚未实现，因此 daemon start 会安全拒绝启动；现有 TUI/Web 使用 Windows 用户目录默认 ACL。
+- 数据目录默认是 `%USERPROFILE%\.blora`。Unix daemon home 使用 `0700`；Windows daemon home 和 control token 使用当前用户 SID 的受保护 DACL。Windows 后台 daemon 启动仍不支持；ACL 代码已实现，需 Windows CI runner 实际验收。
 
 ## 仓库结构
 

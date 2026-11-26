@@ -9,6 +9,7 @@ mod error;
 mod harness;
 mod id;
 mod mode;
+mod private_fs;
 mod status;
 mod time;
 mod visibility;
@@ -22,6 +23,7 @@ pub use id::{
     WorkspaceId,
 };
 pub use mode::Mode;
+pub use private_fs::restrict_private_path;
 pub use status::{RunStatus, SessionStatus, TaskStatus};
 pub use time::{Clock, FrozenClock, SystemClock};
 pub use visibility::Visibility;
