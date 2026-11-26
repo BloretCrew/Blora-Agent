@@ -1076,8 +1076,8 @@ fn format_daemon_run_request_status(status: &blora_tui::daemon_client::RunReques
                     .iter()
                     .map(|tool| {
                         format!(
-                            "{} [requested={}, started={}, output_recorded={}, completed={}, failed={}]",
-                            tool.name, tool.requested, tool.started, tool.output_recorded, tool.completed, tool.failed
+                            "{} [requested={}, started={}, output_recorded={}, completed={}, failed={}] — {}",
+                            tool.name, tool.requested, tool.started, tool.output_recorded, tool.completed, tool.failed, tool.verification_focus
                         )
                     })
                     .collect::<Vec<_>>()

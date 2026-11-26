@@ -1464,6 +1464,7 @@ struct RecoveryGuidance {
 #[derive(Serialize)]
 struct RecordedToolEvidence {
     name: String,
+    verification_focus: &'static str,
     requested: bool,
     started: bool,
     output_recorded: bool,
@@ -1594,6 +1595,27 @@ async fn acknowledge_interrupted_run(
     }))
 }
 
+fn recovery_verification_focus(tool: &str) -> &'static str {
+    match tool {
+        "write_file" | "apply_patch" => {
+            "inspect the named workspace file and current diff; do not overwrite without review"
+        }
+        "shell" | "process" => {
+            "inspect workspace state, processes, and any external systems the command may have touched"
+        }
+        "git_worktree" => {
+            "inspect repository refs and worktree directories before retrying or removing anything"
+        }
+        "schedule_task" => "inspect queued/running task state before creating a replacement task",
+        "git_commit" | "git_push" | "git_pull" => {
+            "inspect repository history and remote state before retrying the Git operation"
+        }
+        _ => {
+            "inspect the relevant workspace and external system; the recorded request does not prove its effect"
+        }
+    }
+}
+
 fn recorded_tool_evidence(
     events: &[blora_events::EventEnvelope],
     run_id: Option<&str>,
@@ -1620,6 +1642,7 @@ fn recorded_tool_evidence(
             .entry(name.to_owned())
             .or_insert_with(|| RecordedToolEvidence {
                 name: name.to_owned(),
+                verification_focus: recovery_verification_focus(name),
                 requested: false,
                 started: false,
                 output_recorded: false,
@@ -4675,6 +4698,12 @@ mod tests {
         assert_eq!(
             status["recovery_guidance"]["recorded_tools"][0]["name"],
             "write_file"
+        );
+        assert!(
+            status["recovery_guidance"]["recorded_tools"][0]["verification_focus"]
+                .as_str()
+                .unwrap()
+                .contains("workspace file")
         );
         assert_eq!(
             status["recovery_guidance"]["recorded_tools"][0]["requested"],
