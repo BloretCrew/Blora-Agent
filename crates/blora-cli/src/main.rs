@@ -1630,6 +1630,29 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn local_backend_resolver_refuses_daemon_owner_before_opening_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let record = serde_json::json!({
+            "pid":std::process::id(),
+            "endpoint":listener.local_addr().unwrap().to_string(),
+            "protocol_version":1
+        });
+        std::fs::write(
+            dir.path().join("daemon.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let error = match resolve_tui_backend(dir.path(), "local") {
+            Ok(TuiBackend::Local(_)) => panic!("local backend opened while daemon owns home"),
+            Ok(TuiBackend::Daemon(_)) => panic!("local backend unexpectedly selected daemon"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("cannot yet attach"));
+        assert!(!dir.path().join("state.sqlite").exists());
+    }
+
+    #[test]
     fn explicit_local_tui_refuses_to_open_a_second_runtime_while_daemon_is_live() {
         let dir = tempfile::tempdir().unwrap();
         ensure_local_tui_backend(dir.path()).unwrap();
