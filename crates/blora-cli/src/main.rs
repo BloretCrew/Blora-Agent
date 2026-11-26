@@ -1901,6 +1901,23 @@ mod tests {
     }
 
     #[test]
+    fn daemon_session_list_formatter_shows_typed_summary_fields_and_empty_title() {
+        let sessions = vec![blora_tui::daemon_client::DaemonSessionSummary {
+            id: "ses_list".to_owned(),
+            title: None,
+            workspace_path: "/workspace/project".to_owned(),
+            mode: "code".to_owned(),
+            status: "active".to_owned(),
+            updated_at: "2026-11-26T01:00:00Z".to_owned(),
+            last_sequence: 17,
+            run_status: Some("waiting_input".to_owned()),
+        }];
+        let output = format_daemon_session_list(&sessions);
+        assert_eq!(output, "ses_list  active  code  -  seq=17");
+        assert!(!output.contains("waiting_input"));
+    }
+
+    #[test]
     fn daemon_session_snapshot_formatter_uses_only_safe_transcript_details() {
         let snapshot: blora_tui::daemon_client::SessionSnapshot = serde_json::from_value(
             serde_json::json!({
