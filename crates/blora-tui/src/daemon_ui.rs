@@ -187,6 +187,10 @@ fn can_submit_run(recovery_required: bool, recovery_confirmed: bool) -> bool {
     !recovery_required || recovery_confirmed
 }
 
+fn recovery_replacement_request_id(pending: &mut Option<String>) -> &str {
+    pending.get_or_insert_with(|| blora_types::SessionId::generate().to_string())
+}
+
 fn can_acknowledge_recovery_review(
     recovery_required: bool,
     history_reviewed: bool,
@@ -381,6 +385,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     let mut recovery_checklist_pending = false;
     let mut interrupted_request_id: Option<String> = None;
     let mut confirmed_replacement_id: Option<String> = None;
+    let mut pending_recovery_replacement_id: Option<String> = None;
     let mut pending_answer: Option<String> = None;
     let mut pending_approval: Option<String> = None;
     let mut steer_mode = false;
@@ -730,7 +735,9 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         message = "缺少 interrupted request ID，无法记录恢复确认。".to_owned();
                         continue;
                     };
-                    let replacement_request_id = blora_types::SessionId::generate().to_string();
+                    let replacement_request_id =
+                        recovery_replacement_request_id(&mut pending_recovery_replacement_id)
+                            .to_owned();
                     match client.acknowledge_interrupted_run(
                         session_id,
                         interrupted_request_id,
@@ -751,6 +758,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         {
                             recovery_confirmed = true;
                             confirmed_replacement_id = Some(replacement_request_id);
+                            pending_recovery_replacement_id = None;
                             message = "已记录你声明检查过的 history/tools/workspace/external systems。该记录不证明副作用安全；下一次 run 使用新 request ID。".to_owned();
                         }
                         Ok(_) => {
@@ -763,6 +771,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 }
                 KeyCode::Char('n') | KeyCode::Esc => {
                     recovery_checklist_pending = false;
+                    pending_recovery_replacement_id = None;
                     message = "已取消恢复核对确认；不会提交 replacement run。".to_owned();
                 }
                 _ => message = "按 y 确认四类已检查项，或按 n/Esc 取消。".to_owned(),
@@ -1302,6 +1311,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                                     recovery_confirmed = false;
                                     interrupted_request_id = None;
                                     confirmed_replacement_id = None;
+                                    pending_recovery_replacement_id = None;
                                 }
                                 message = format!(
                                     "{} 已受理：{}",
@@ -1591,6 +1601,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 recovery_confirmed = false;
                 interrupted_request_id = None;
                 confirmed_replacement_id = None;
+                pending_recovery_replacement_id = None;
                 event_cursor = None;
                 event_stream = None;
                 pending_answer = None;
@@ -1964,6 +1975,15 @@ mod tests {
 
     fn decode_snapshot(value: Value) -> SessionSnapshot {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn recovery_ack_retry_reuses_replacement_request_id() {
+        let mut pending = None;
+        let first = recovery_replacement_request_id(&mut pending).to_owned();
+        assert_eq!(recovery_replacement_request_id(&mut pending), first);
+        pending = None;
+        assert_ne!(recovery_replacement_request_id(&mut pending), first);
     }
 
     #[test]
