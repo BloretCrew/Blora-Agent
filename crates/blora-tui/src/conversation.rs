@@ -72,6 +72,35 @@ pub(crate) fn render_transcript(
     }
 }
 
+pub(crate) enum DisplayMessage<'a> {
+    User(&'a str),
+    Assistant(&'a str),
+    Notice(String),
+}
+
+pub(crate) fn display_message_lines<'a>(
+    messages: impl IntoIterator<Item = DisplayMessage<'a>>,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for message in messages {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        match message {
+            DisplayMessage::User(text) => lines.extend(view::role_block_lines(
+                "you", theme.rose, text, width, None, true, theme,
+            )),
+            DisplayMessage::Assistant(text) => lines.extend(view::role_block_lines(
+                "Blora", theme.sage, text, width, None, true, theme,
+            )),
+            DisplayMessage::Notice(text) => lines.push(Line::from(Span::styled(text, theme.dim()))),
+        }
+    }
+    lines
+}
+
 pub(crate) fn render_readonly_lines(
     frame: &mut Frame<'_>,
     area: Rect,

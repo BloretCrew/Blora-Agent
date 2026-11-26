@@ -5,7 +5,7 @@
 
 use crate::daemon_client::{SessionSnapshot, SessionTranscriptDetails};
 use crate::theme::Theme;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionDisplaySnapshot {
@@ -83,26 +83,14 @@ impl SessionDisplaySnapshot {
     }
 
     pub fn transcript_ratatui_lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-        use crate::view::role_block_lines;
-        let mut lines = Vec::new();
-        for item in &self.transcript {
-            if !lines.is_empty() {
-                lines.push(Line::default());
+        let display_items = self.transcript.iter().map(|item| match item {
+            DisplayTranscriptItem::User(text) => crate::conversation::DisplayMessage::User(text),
+            DisplayTranscriptItem::Assistant(text) => {
+                crate::conversation::DisplayMessage::Assistant(text)
             }
-            match item {
-                DisplayTranscriptItem::User(text) => lines.extend(role_block_lines(
-                    "you", theme.rose, text, width, None, true, theme,
-                )),
-                DisplayTranscriptItem::Assistant(text) => lines.extend(role_block_lines(
-                    "Blora", theme.sage, text, width, None, true, theme,
-                )),
-                other => lines.push(Line::from(Span::styled(
-                    format_display_item(other),
-                    theme.dim(),
-                ))),
-            }
-        }
-        lines
+            other => crate::conversation::DisplayMessage::Notice(format_display_item(other)),
+        });
+        crate::conversation::display_message_lines(display_items, width, theme)
     }
 
     pub fn transcript_lines(&self) -> Vec<String> {
