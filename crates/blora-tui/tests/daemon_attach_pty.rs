@@ -121,7 +121,7 @@ fn explicit_attach_starts_daemon_on_demand() {
         .into_json()
         .unwrap();
     assert!(sessions.as_array().unwrap().len() >= 2);
-    writer.write_all(b"q").unwrap();
+    writer.write_all(b"q2").unwrap();
     writer.flush().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -129,7 +129,11 @@ fn explicit_attach_starts_daemon_on_demand() {
             assert!(status.success(), "viewer exited unsuccessfully: {status}");
             break;
         }
-        assert!(Instant::now() < deadline, "viewer did not exit");
+        assert!(
+            Instant::now() < deadline,
+            "viewer did not exit: {}",
+            parser.screen().contents()
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
     let status = Command::new(&binary)
@@ -320,7 +324,7 @@ fn viewer_requires_history_review_before_ack_and_replacement_run() {
     assert_eq!(audit["payload"]["replacement_request_id"], replacement_id);
     assert_eq!(audit["payload"]["side_effects_verified"], false);
 
-    writer.write_all(b"q").unwrap();
+    writer.write_all(b"q2").unwrap();
     writer.flush().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -328,7 +332,11 @@ fn viewer_requires_history_review_before_ack_and_replacement_run() {
             assert!(status.success(), "viewer exited unsuccessfully: {status}");
             break;
         }
-        assert!(Instant::now() < deadline, "viewer did not exit");
+        assert!(
+            Instant::now() < deadline,
+            "viewer did not exit: {}",
+            parser.screen().contents()
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
     ureq::post(&format!("http://{endpoint}/daemon/stop"))
@@ -486,14 +494,18 @@ fn default_entry_attaches_to_existing_daemon_and_runs_a_session() {
             .to_string()
             .contains("default viewer run")
     );
-    send_to_pty(&mut writer, b"q");
+    send_to_pty(&mut writer, b"q2");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = viewer.try_wait().unwrap() {
             assert!(status.success(), "viewer exited unsuccessfully: {status}");
             break;
         }
-        assert!(Instant::now() < deadline, "viewer did not exit");
+        assert!(
+            Instant::now() < deadline,
+            "viewer did not exit: {}",
+            parser.screen().contents()
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
     ureq::post(&format!("http://{endpoint}/daemon/stop"))

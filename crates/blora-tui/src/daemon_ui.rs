@@ -277,7 +277,7 @@ fn interrupted_run_notice(snapshot: &SessionSnapshot) -> Option<&'static str> {
 fn session_is_busy(snapshot: &SessionSnapshot) -> bool {
     !matches!(
         snapshot.run_status.as_deref(),
-        None | Some("idle" | "succeeded" | "failed" | "cancelled" | "interrupted")
+        None | Some("idle" | "succeeded" | "completed" | "failed" | "cancelled" | "interrupted",)
     )
 }
 
