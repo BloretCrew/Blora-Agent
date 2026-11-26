@@ -520,6 +520,8 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     let mut git_sync_direction: Option<String> = None;
     let mut usage_view: Option<(blora_storage::UsageActivity, usize, usize, usize)> = None;
     let mut usage_cache: Option<(blora_storage::UsageActivity, Instant)> = None;
+    let mut mode_picker: Option<usize> = None;
+    let mut session_mode: Option<String> = None;
     loop {
         if selected >= sessions.len() && !sessions.is_empty() {
             selected = sessions.len() - 1;
@@ -529,7 +531,25 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(5), Constraint::Length(3)])
                 .split(frame.area());
-            let items = if let Some((activity, page, range, scroll)) = &usage_view {
+            let items = if let Some(selected_mode) = mode_picker {
+                crate::view::MODE_OPTIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, option)| {
+                        let marker = if session_mode.as_deref() == Some(option.mode.as_str()) {
+                            "●"
+                        } else {
+                            "○"
+                        };
+                        ListItem::new(format!("{marker} {} · {}", option.title, option.description))
+                            .style(if index == selected_mode {
+                                Style::default().fg(Color::Black).bg(Color::Cyan)
+                            } else {
+                                Style::default()
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            } else if let Some((activity, page, range, scroll)) = &usage_view {
                 daemon_usage_lines(
                     activity,
                     *page,
@@ -607,7 +627,9 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             let selected_session_archived = sessions
                 .get(selected)
                 .is_some_and(|session| session.status.as_deref() == Some("archived"));
-            let title = if usage_view.is_some() {
+            let title = if mode_picker.is_some() {
+                "Session mode · ↑/↓ select · Enter apply · Esc cancel"
+            } else if usage_view.is_some() {
                 "Usage activity · ←/→ page · r range · R refresh · ↑/↓ scroll · Esc back"
             } else if file_document.is_some() {
                 "Workspace editor · Ctrl+S save · Esc back · dirty edits are local until saved"
@@ -622,7 +644,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             } else if file_browser {
                 "Workspace · ↑/↓ select · Enter open · r refresh · Esc back"
             } else if lease.is_some() {
-                "Session · f files · g Git · r run · p mock · u check request · ! acknowledge recovery review · R refresh · a approve · i answer · s steer · h history · q exit"
+                "Session · M mode · f files · g Git · r run · p mock · u check request · ! acknowledge recovery review · R refresh · a approve · i answer · s steer · h history · q exit"
             } else if search_mode {
                 "Search sessions · Enter search · n next page · Esc cancel"
             } else if selected_session_archived {
@@ -854,6 +876,48 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             _ => continue,
         };
         if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if let Some(selected_mode) = mode_picker {
+            match key.code {
+                KeyCode::Esc => {
+                    mode_picker = None;
+                    message = "已取消 session mode 切换。".to_owned();
+                }
+                KeyCode::Up => mode_picker = Some(selected_mode.saturating_sub(1)),
+                KeyCode::Down => {
+                    mode_picker =
+                        Some((selected_mode + 1).min(crate::view::MODE_OPTIONS.len() - 1));
+                }
+                KeyCode::Enter => {
+                    let Some((session_id, _, _)) = lease.as_ref() else {
+                        mode_picker = None;
+                        message = "session lease 已失效；不能切换 mode。".to_owned();
+                        continue;
+                    };
+                    let session_id = session_id.clone();
+                    let option = crate::view::MODE_OPTIONS[selected_mode];
+                    match client.set_session_mode(&session_id, option.mode.as_str()) {
+                        Ok(_) => match client.show_session(&session_id) {
+                            Ok(snapshot) => {
+                                let sequence = snapshot.last_sequence;
+                                session_mode = Some(snapshot.mode.clone());
+                                transcript_lines = projection_lines(&snapshot);
+                                event_cursor = Some((session_id.clone(), sequence, Instant::now()));
+                                event_stream = Some((
+                                    session_id.clone(),
+                                    client.subscribe_events(session_id.clone(), sequence),
+                                ));
+                                message = format!("session mode 已切换为 {}。", option.title);
+                                mode_picker = None;
+                            }
+                            Err(error) => message = format!("mode 已保存但快照刷新失败：{error}"),
+                        },
+                        Err(error) => message = format!("session mode 切换失败：{error}"),
+                    }
+                }
+                _ => {}
+            }
             continue;
         }
         if key.code == KeyCode::Char('R') && usage_view.is_some() {
@@ -1673,6 +1737,22 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 prompt.clear();
                 input_mode = true;
             }
+            KeyCode::Char('M') if lease.is_some() => {
+                let current_mode = lease
+                    .as_ref()
+                    .and_then(|(session_id, _, _)| client.show_session(session_id).ok())
+                    .map(|snapshot| snapshot.mode);
+                let selected = current_mode
+                    .as_deref()
+                    .and_then(|mode| {
+                        crate::view::MODE_OPTIONS
+                            .iter()
+                            .position(|option| option.mode.as_str() == mode)
+                    })
+                    .unwrap_or(0);
+                mode_picker = Some(selected);
+                message = "选择 session mode：↑/↓ 浏览，Enter 应用，Esc 取消。".to_owned();
+            }
             KeyCode::Char('U') => {
                 if let Some((activity, cached_at)) = usage_cache.as_ref()
                     && cached_at.elapsed() < Duration::from_secs(30)
@@ -1751,6 +1831,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         match client.show_session(&session_id) {
                             Ok(snapshot) => {
                                 let sequence = snapshot.last_sequence;
+                                session_mode = Some(snapshot.mode.clone());
                                 transcript_lines = projection_lines(&snapshot);
                                 event_cursor = Some((session_id.clone(), sequence, Instant::now()));
                                 event_stream = Some((
@@ -1801,6 +1882,8 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     }
                 }
                 lease = None;
+                session_mode = None;
+                mode_picker = None;
                 file_browser = false;
                 workspace_path.clear();
                 workspace_entries.clear();
@@ -1828,6 +1911,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         message = match client.show_session(&session_id) {
                             Ok(snapshot) => {
                                 let sequence = snapshot.last_sequence;
+                                session_mode = Some(snapshot.mode.clone());
                                 transcript_lines = projection_lines(&snapshot);
                                 event_cursor = Some((session_id.clone(), sequence, Instant::now()));
                                 event_stream = Some((

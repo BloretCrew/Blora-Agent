@@ -498,6 +498,18 @@ fn default_entry_attaches_to_existing_daemon_and_runs_a_session() {
         serde_json::from_str(editor_state["state"].as_str().unwrap()).unwrap();
     assert_eq!(editor_state["active"], "edit.txt");
     assert_eq!(editor_state["documents"][0]["path"], "edit.txt");
+    send_to_pty(&mut writer, b"M");
+    wait_for("Session mode", &mut parser);
+    send_to_pty(&mut writer, b"\x1b[B\x1b[B");
+    send_to_pty(&mut writer, b"\r");
+    wait_for("session mode 已切换为 Agent", &mut parser);
+    let changed_mode = ureq::get(&format!("http://{endpoint}/api/sessions/{session_id}"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .unwrap()
+        .into_json::<serde_json::Value>()
+        .unwrap();
+    assert_eq!(changed_mode["mode"], "agent");
     send_to_pty(&mut writer, b"U");
     wait_for("Usage activity", &mut parser);
     wait_for("总 token  0", &mut parser);
