@@ -380,6 +380,14 @@ impl Runtime {
         self.store.usage_activity()
     }
 
+    pub fn usage_activity_for_user(
+        &self,
+        user_id: Option<&str>,
+        limit: usize,
+    ) -> Result<blora_storage::UsageActivity> {
+        self.store.usage_activity_for_user(user_id, limit)
+    }
+
     /// Queue a user message to be delivered at the next safe point of a running
     /// session (between model turns). Safe to call from another thread.
     pub fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()> {

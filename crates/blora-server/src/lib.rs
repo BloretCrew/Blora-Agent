@@ -424,6 +424,7 @@ fn app(state: AppState) -> Router {
         .route("/api/sessions/{id}/steer", post(steer_session))
         .route("/api/sessions/{id}/input", post(answer_input))
         .route("/api/usage", get(usage))
+        .route("/api/usage/activity", get(usage_activity))
         .route("/api/plugins", get(plugins))
         .route("/api/artifacts", get(list_artifacts))
         .route("/api/tasks", get(list_tasks).post(create_task))
@@ -2931,8 +2932,16 @@ async fn usage(
     headers: HttpHeaderMap,
     Query(query): Query<TaskQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let user = current_user(&state, &headers)?;
     let session_id = query.session.as_deref().map(SessionId::parse).transpose()?;
     if let Some(id) = &session_id {
+        if let Some(user) = user.as_ref() {
+            match state.runtime.session_user_id(id).map_err(ApiError::from)? {
+                Some(owner) if owner != user.id => return Err(ApiError::forbidden()),
+                None if state.require_auth => return Err(ApiError::forbidden()),
+                _ => {}
+            }
+        }
         ensure_session(&state, &headers, id)?;
     } else if state.require_auth {
         return Err(ApiError("session query is required".to_owned()));
@@ -2945,6 +2954,78 @@ async fn usage(
         "input_tokens": totals.input_tokens,
         "output_tokens": totals.output_tokens,
         "cached_tokens": totals.cached_tokens,
+    })))
+}
+
+const MAX_USAGE_ACTIVITY_ROWS: usize = 100_000;
+
+#[derive(Deserialize)]
+struct UsageActivityQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct UsageSampleJson {
+    day: String,
+    model: String,
+    session_id: String,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+}
+
+#[derive(Serialize)]
+struct SessionSpanJson {
+    id: String,
+    created_at: String,
+    updated_at: String,
+}
+
+async fn usage_activity(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Query(query): Query<UsageActivityQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user = current_user(&state, &headers)?;
+    let limit = query
+        .limit
+        .unwrap_or(MAX_USAGE_ACTIVITY_ROWS)
+        .clamp(1, MAX_USAGE_ACTIVITY_ROWS);
+    let activity = state
+        .runtime
+        .usage_activity_for_user(user.as_ref().map(|user| user.id.as_str()), limit + 1)
+        .map_err(ApiError::from)?;
+    let truncated = activity.samples.len() > limit || activity.sessions.len() > limit;
+    if truncated {
+        return Err(ApiError::payload_too_large(format!(
+            "usage activity exceeds the requested {limit} row limit"
+        )));
+    }
+    let samples = activity
+        .samples
+        .into_iter()
+        .map(|sample| UsageSampleJson {
+            day: sample.day.to_string(),
+            model: sample.model,
+            session_id: sample.session_id,
+            input_tokens: sample.input_tokens,
+            output_tokens: sample.output_tokens,
+            cached_tokens: sample.cached_tokens,
+        })
+        .collect::<Vec<_>>();
+    let sessions = activity
+        .sessions
+        .into_iter()
+        .map(|session| SessionSpanJson {
+            id: session.id,
+            created_at: session.created_at.to_rfc3339(),
+            updated_at: session.updated_at.to_rfc3339(),
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(serde_json::json!({
+        "truncated": false,
+        "samples": samples,
+        "sessions": sessions,
     })))
 }
 
@@ -3599,6 +3680,10 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, headers: HttpHeaderMap)
 struct ApiError(String);
 
 impl ApiError {
+    fn payload_too_large(message: impl Into<String>) -> Self {
+        Self(format!("payload_too_large: {}", message.into()))
+    }
+
     fn not_found(message: &str) -> Self {
         Self(format!("not_found: {message}"))
     }
@@ -3629,6 +3714,7 @@ impl IntoResponse for ApiError {
             "forbidden" => StatusCode::FORBIDDEN,
             message if message.starts_with("not_found:") => StatusCode::NOT_FOUND,
             message if message.starts_with("conflict:") => StatusCode::CONFLICT,
+            message if message.starts_with("payload_too_large:") => StatusCode::PAYLOAD_TOO_LARGE,
             _ => StatusCode::BAD_REQUEST,
         };
         (status, self.0).into_response()
@@ -5452,6 +5538,76 @@ mod tests {
                 .0,
             200
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_usage_activity_is_bearer_protected_user_scoped_and_bounded() {
+        use blora_events::{KnownPayload, RunCreated, UsageRecorded};
+
+        let h = OAuthHarness::new(true).await;
+        let (owner, owner_token) = h.state.runtime.create_user("usage-owner").unwrap();
+        let (other, _other_token) = h.state.runtime.create_user("usage-other").unwrap();
+        let make_usage_session = |title: &str, user_id: &str, tokens: u64| {
+            let session = h
+                .state
+                .runtime
+                .create_session(CreateSession {
+                    title: Some(title.to_owned()),
+                    workspace_path: h.state.workspace.display().to_string(),
+                    mode: Mode::Code,
+                    parent_session_id: None,
+                })
+                .unwrap();
+            h.state.runtime.set_session_user(&session, user_id).unwrap();
+            let run = blora_types::RunId::generate();
+            h.state
+                .runtime
+                .append_event(
+                    &session,
+                    Some(&run),
+                    KnownPayload::RunCreated(RunCreated {
+                        mode: Mode::Code,
+                        model: Some(title.to_owned()),
+                        permission_mode: None,
+                    }),
+                )
+                .unwrap();
+            h.state
+                .runtime
+                .append_event(
+                    &session,
+                    Some(&run),
+                    KnownPayload::UsageRecorded(UsageRecorded {
+                        input_tokens: tokens,
+                        output_tokens: 1,
+                        cached_tokens: 0,
+                    }),
+                )
+                .unwrap();
+            session
+        };
+        let own = make_usage_session("private-model-own", &owner.id, 7);
+        let second_own = make_usage_session("private-model-own-second", &owner.id, 11);
+        let _other = make_usage_session("private-model-other", &other.id, 99);
+        assert_eq!(h.request("/api/usage/activity", "", None, "").await.0, 401);
+        let (status, _, body) = h
+            .request("/api/usage/activity?limit=10", "", None, &owner_token)
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let activity: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(activity["truncated"], false);
+        assert_eq!(activity["samples"].as_array().unwrap().len(), 2);
+        assert_eq!(activity["samples"][0]["session_id"], own.as_str());
+        assert_eq!(activity["samples"][0]["model"], "private-model-own");
+        assert_eq!(activity["samples"][1]["session_id"], second_own.as_str());
+        assert_eq!(activity["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(activity["sessions"][0]["id"], own.as_str());
+        assert_eq!(activity["sessions"][1]["id"], second_own.as_str());
+        let (status, _, body) = h
+            .request("/api/usage/activity?limit=1", "", None, &owner_token)
+            .await;
+        assert_eq!(status, 413, "{body}");
+        assert!(body.contains("usage activity exceeds the requested 1 row limit"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

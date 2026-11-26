@@ -106,6 +106,12 @@ pub struct TuiPreferences {
     pub onboarding_version: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct DaemonUsageActivity {
+    pub samples: Vec<blora_storage::UsageSample>,
+    pub sessions: Vec<blora_storage::SessionSpan>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct DaemonUsage {
     pub input_tokens: u64,
@@ -530,6 +536,74 @@ impl DaemonClient {
             |id| format!("/api/usage?session={}", encode_query_component(id)),
         );
         self.get_json(&path)
+    }
+
+    pub fn usage_activity(&self, limit: usize) -> Result<DaemonUsageActivity, DaemonClientError> {
+        let limit = limit.clamp(1, 100_000);
+        let response: Value = self.get_json(&format!("/api/usage/activity?limit={limit}"))?;
+        if response["truncated"] == true {
+            return Err(DaemonClientError::Decode(format!(
+                "usage activity exceeded the requested {limit} row limit"
+            )));
+        }
+        #[derive(Deserialize)]
+        struct Response {
+            samples: Vec<UsageSample>,
+            sessions: Vec<UsageSessionSpan>,
+        }
+        #[derive(Deserialize)]
+        struct UsageSample {
+            day: String,
+            model: String,
+            session_id: String,
+            input_tokens: u64,
+            output_tokens: u64,
+            cached_tokens: u64,
+        }
+        #[derive(Deserialize)]
+        struct UsageSessionSpan {
+            id: String,
+            created_at: String,
+            updated_at: String,
+        }
+        let response: Response = serde_json::from_value(response)
+            .map_err(|error| DaemonClientError::Decode(error.to_string()))?;
+        let samples = response
+            .samples
+            .into_iter()
+            .map(|sample| {
+                Ok(blora_storage::UsageSample {
+                    day: chrono::NaiveDate::parse_from_str(&sample.day, "%Y-%m-%d")
+                        .map_err(|error| DaemonClientError::Decode(error.to_string()))?,
+                    model: sample.model,
+                    session_id: sample.session_id,
+                    input_tokens: sample.input_tokens,
+                    output_tokens: sample.output_tokens,
+                    cached_tokens: sample.cached_tokens,
+                })
+            })
+            .collect::<Result<Vec<_>, DaemonClientError>>()?;
+        let sessions = response
+            .sessions
+            .into_iter()
+            .map(|session| {
+                Ok(blora_storage::SessionSpan {
+                    id: session.id,
+                    created_at: chrono::DateTime::parse_from_rfc3339(&session.created_at)
+                        .map_err(|error| DaemonClientError::Decode(error.to_string()))?
+                        .with_timezone(&chrono::Utc),
+                    updated_at: chrono::DateTime::parse_from_rfc3339(&session.updated_at)
+                        .map_err(|error| DaemonClientError::Decode(error.to_string()))?
+                        .with_timezone(&chrono::Utc),
+                })
+            })
+            .collect::<Result<Vec<_>, DaemonClientError>>()?;
+        if samples.len() > limit || sessions.len() > limit {
+            return Err(DaemonClientError::Decode(format!(
+                "daemon returned more than the requested {limit} usage rows"
+            )));
+        }
+        Ok(DaemonUsageActivity { samples, sessions })
     }
 
     pub fn plugins(&self) -> Result<Value, DaemonClientError> {
@@ -1595,6 +1669,14 @@ mod tests {
                     "GET /api/usage?session=ses_usage",
                     r#"{"input_tokens":10,"output_tokens":20,"cached_tokens":3}"#,
                 ),
+                (
+                    "GET /api/usage/activity?limit=8",
+                    r#"{"truncated":false,"samples":[{"day":"2026-11-25","model":"model-a","session_id":"ses_usage","input_tokens":10,"output_tokens":20,"cached_tokens":3}],"sessions":[{"id":"ses_usage","created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-25T00:00:00Z"}]}"#,
+                ),
+                (
+                    "GET /api/usage/activity?limit=1",
+                    r#"{"truncated":true,"limit":1}"#,
+                ),
                 ("GET /api/plugins", r#"{"plugins":["lint"]}"#),
                 (
                     "GET /api/settings",
@@ -1638,6 +1720,12 @@ mod tests {
         assert_eq!(usage.input_tokens, 10);
         assert_eq!(usage.output_tokens, 20);
         assert_eq!(usage.cached_tokens, 3);
+        let activity = client.usage_activity(8).unwrap();
+        assert_eq!(activity.samples.len(), 1);
+        assert_eq!(activity.samples[0].model, "model-a");
+        assert_eq!(activity.samples[0].day.to_string(), "2026-11-25");
+        assert_eq!(activity.sessions[0].id, "ses_usage");
+        assert!(client.usage_activity(1).is_err());
         assert_eq!(client.plugins().unwrap()["plugins"][0], "lint");
         let settings = client.settings().unwrap();
         assert_eq!(settings["provider"], "openai");

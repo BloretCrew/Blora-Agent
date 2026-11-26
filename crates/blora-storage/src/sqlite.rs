@@ -1055,6 +1055,14 @@ impl SqliteStore {
 
     /// Daily usage joined to run models, plus every session’s lifetime.
     pub fn usage_activity(&self) -> Result<UsageActivity> {
+        self.usage_activity_for_user(None, 100_000)
+    }
+
+    pub fn usage_activity_for_user(
+        &self,
+        user_id: Option<&str>,
+        limit: usize,
+    ) -> Result<UsageActivity> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
@@ -1065,22 +1073,28 @@ impl SqliteStore {
                         SUM(u.output_tokens),
                         SUM(u.cached_tokens)
                  FROM provider_usage u
+                 JOIN sessions s ON s.id = u.session_id
                  LEFT JOIN runs r ON r.id = u.run_id
+                 WHERE (?1 IS NULL OR s.user_id = ?1)
                  GROUP BY 1, 2, 3
-                 ORDER BY 1, 2, 3",
+                 ORDER BY 1, 2, 3
+                 LIMIT ?2",
             )
             .map_err(BloraError::storage)?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            })
+            .query_map(
+                params![user_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
             .map_err(BloraError::storage)?;
         let mut samples = Vec::new();
         for row in rows {
@@ -1100,16 +1114,23 @@ impl SqliteStore {
         }
         drop(stmt);
         let mut stmt = conn
-            .prepare("SELECT id, created_at, updated_at FROM sessions ORDER BY created_at")
+            .prepare(
+                "SELECT id, created_at, updated_at FROM sessions
+                 WHERE (?1 IS NULL OR user_id = ?1)
+                 ORDER BY created_at LIMIT ?2",
+            )
             .map_err(BloraError::storage)?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
+            .query_map(
+                params![user_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
             .map_err(BloraError::storage)?;
         let mut sessions = Vec::new();
         for row in rows {
@@ -1826,6 +1847,65 @@ mod tests {
                 .as_deref(),
             Some("interrupted")
         );
+    }
+
+    #[test]
+    fn usage_activity_filters_owner_and_enforces_query_limit_in_sql() {
+        use blora_events::{RunCreated, UsageRecorded};
+        use blora_types::RunId;
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let owner = store.create_user("usage owner").unwrap().0;
+        let other = store.create_user("usage other").unwrap().0;
+        let make_session = |title: &str, owner_id: &str| {
+            let session = store
+                .create_session(CreateSession {
+                    title: Some(title.to_owned()),
+                    workspace_path: format!("/tmp/{title}"),
+                    mode: Mode::Code,
+                    parent_session_id: None,
+                })
+                .unwrap();
+            store.set_session_user(&session, owner_id).unwrap();
+            let run = RunId::generate();
+            store
+                .append(
+                    NewEvent::new(
+                        session.clone(),
+                        KnownPayload::RunCreated(RunCreated {
+                            mode: Mode::Code,
+                            model: Some(title.to_owned()),
+                            permission_mode: None,
+                        }),
+                    )
+                    .with_run(run.clone()),
+                )
+                .unwrap();
+            store
+                .append(
+                    NewEvent::new(
+                        session.clone(),
+                        KnownPayload::UsageRecorded(UsageRecorded {
+                            input_tokens: 3,
+                            output_tokens: 2,
+                            cached_tokens: 1,
+                        }),
+                    )
+                    .with_run(run),
+                )
+                .unwrap();
+            session
+        };
+        let visible = make_session("visible-usage", &owner.id);
+        let _hidden = make_session("hidden-usage", &other.id);
+        let activity = store.usage_activity_for_user(Some(&owner.id), 10).unwrap();
+        assert_eq!(activity.samples.len(), 1);
+        assert_eq!(activity.samples[0].session_id, visible.to_string());
+        assert_eq!(activity.sessions.len(), 1);
+        assert_eq!(activity.sessions[0].id, visible.to_string());
+        let limited = store.usage_activity_for_user(Some(&owner.id), 0).unwrap();
+        assert!(limited.samples.is_empty());
+        assert!(limited.sessions.is_empty());
     }
 
     #[test]
