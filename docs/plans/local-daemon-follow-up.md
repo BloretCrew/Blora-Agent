@@ -16,7 +16,7 @@
 - Daemon health 声明 `sessions.create`；viewer 使用同一 daemon 创建 session；client 缺此 capability 时在 handshake 阶段拒绝连接。
 - SSE cursor replay/live continuity、tail gap 检测、bounded history 分页；211 条 history 跨多页连续性；viewer SSE reconnect 与 backpressure 下未投递事件不推进 cursor。
 - Unix loopback foreground 与显式 `daemon start --background` 生命周期、stale discovery 可达性判断、stop 等待 discovery 不可达且 home lock 释放；PTY attach 与临时 home smoke。
-- 文档/格式门禁已持续运行；TUI 的 0-based viewport 和 spinner 测试缺陷已修正，当前 `cargo test -p blora-tui` 为 285 passed。
+- 文档/格式门禁已持续运行；daemon-platform workflow 的 PR/push path filters 覆盖 README、operations 与 plans 文档，以免平台支持说明变更时漏跑 Windows/macOS fail-closed 验证；TUI 当前全量 311 项通过。
 
 ## 仍待完成的产品级任务
 

@@ -9,7 +9,10 @@ on:
       - 'crates/**'
       - 'docs/architecture/**'
       - 'docs/decisions/**'
+      - 'docs/operations/**'
+      - 'docs/plans/**'
       - 'docs/protocols/**'
+      - 'README.md'
       - 'scripts/**'
       - 'web/**'
   push:
@@ -21,7 +24,10 @@ on:
       - 'crates/**'
       - 'docs/architecture/**'
       - 'docs/decisions/**'
+      - 'docs/operations/**'
+      - 'docs/plans/**'
       - 'docs/protocols/**'
+      - 'README.md'
       - 'scripts/**'
       - 'web/**'
   workflow_dispatch:
