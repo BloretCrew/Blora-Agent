@@ -508,13 +508,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some(Commands::Usage { session }) => {
-            let runtime = Runtime::new(open_store(cli.home.as_deref())?);
-            let session_id = session.as_deref().map(SessionId::parse).transpose()?;
-            let totals = runtime.usage(session_id.as_ref())?;
-            println!(
-                "input={} output={} cached={}",
-                totals.input_tokens, totals.output_tokens, totals.cached_tokens
-            );
+            let home = resolve_home(cli.home.as_deref())?;
+            println!("{}", usage_summary(&home, session.as_deref())?);
             Ok(())
         }
         Some(other) => {
@@ -981,6 +976,31 @@ fn last_assistant(
             _ => None,
         })
         .unwrap_or_default())
+}
+
+fn usage_summary(
+    home: &std::path::Path,
+    session: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let session_id = session.map(SessionId::parse).transpose()?;
+    let (input, output, cached) = if daemon::read_discovery(home)?.is_some() {
+        let client = blora_tui::daemon_client::DaemonClient::connect_discovered(home)?;
+        let totals = client.usage(session_id.as_ref().map(SessionId::as_str))?;
+        (
+            totals.input_tokens,
+            totals.output_tokens,
+            totals.cached_tokens,
+        )
+    } else {
+        let runtime = Runtime::new(open_store(Some(home))?);
+        let totals = runtime.usage(session_id.as_ref())?;
+        (
+            totals.input_tokens,
+            totals.output_tokens,
+            totals.cached_tokens,
+        )
+    };
+    Ok(format!("input={input} output={output} cached={cached}"))
 }
 
 fn parse_permission(text: &str) -> Result<PermissionMode, String> {
@@ -1550,6 +1570,101 @@ mod tests {
 
         drop(lock);
         assert!(daemon_shutdown_complete(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn usage_query_without_daemon_opens_local_store_and_keeps_output_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = usage_summary(dir.path(), None).unwrap();
+        assert_eq!(output, "input=0 output=0 cached=0");
+        assert!(dir.path().join("state.sqlite").is_file());
+    }
+
+    #[test]
+    fn usage_query_with_daemon_reads_remote_totals_without_opening_local_store() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (probe, _) = listener.accept().unwrap();
+            drop(probe);
+            let health = r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#;
+            for (expected_path, expected_auth, body) in [
+                ("GET /health ", false, health),
+                ("GET /health ", true, health),
+                (
+                    "GET /api/usage?session=ses_usage ",
+                    true,
+                    r#"{"input_tokens":7,"output_tokens":5,"cached_tokens":2}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_usage_http_request(&mut stream);
+                assert!(request.starts_with(expected_path), "{request}");
+                assert_eq!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer usage-token"),
+                    expected_auth,
+                    "{request}"
+                );
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let record = serde_json::json!({
+            "pid": std::process::id(),
+            "endpoint": endpoint.to_string(),
+            "protocol_version": 1
+        });
+        std::fs::write(
+            dir.path().join("daemon.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("daemon.control"), "usage-token").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.path().join("daemon.control"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        let output = usage_summary(dir.path(), Some("ses_usage")).unwrap();
+        assert_eq!(output, "input=7 output=5 cached=2");
+        assert!(!dir.path().join("state.sqlite").exists());
+        server.join().unwrap();
+    }
+
+    fn read_usage_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            let read = stream.read(&mut byte).unwrap();
+            assert!(
+                read > 0,
+                "peer closed before completing request headers: {:?}",
+                String::from_utf8_lossy(&bytes)
+            );
+            bytes.push(byte[0]);
+        }
+        let headers = String::from_utf8_lossy(&bytes);
+        let body_len = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let start = bytes.len();
+        bytes.resize(start + body_len, 0);
+        stream.read_exact(&mut bytes[start..]).unwrap();
+        String::from_utf8(bytes).unwrap()
     }
 
     #[test]
