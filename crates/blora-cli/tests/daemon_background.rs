@@ -28,6 +28,145 @@ impl Drop for DaemonHome {
 }
 
 #[test]
+fn daemon_startup_recovers_crash_left_request_and_survives_process_sigkill_restart() {
+    use blora_runtime::Runtime;
+    use blora_storage::{CreateSession, SqliteStore};
+    use blora_types::Mode;
+
+    let temp = tempfile::tempdir().expect("temporary root");
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("create workspace");
+    let daemon = DaemonHome {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_blora")),
+        home: home.clone(),
+    };
+    let session_id = {
+        let runtime = Runtime::new(SqliteStore::open(home.join("state.sqlite")).unwrap());
+        let session = runtime
+            .create_session(CreateSession {
+                title: Some("daemon-crash-recovery".to_owned()),
+                workspace_path: workspace.display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        runtime
+            .reserve_run_request(&session, "req_crash_recovery", "prompt-hash")
+            .unwrap();
+        session.to_string()
+    };
+
+    let start_daemon = || {
+        let output = Command::new(&daemon.binary)
+            .arg("--home")
+            .arg(&home)
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(["daemon", "start", "--background", "--bind", "127.0.0.1:0"])
+            .output()
+            .expect("start background daemon");
+        assert!(
+            output.status.success(),
+            "background daemon start failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let wait_for_discovery = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let path = home.join("daemon.json");
+            if path.is_file() {
+                let record: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                let endpoint = record["endpoint"].as_str().unwrap();
+                let token = std::fs::read_to_string(home.join("daemon.control")).unwrap();
+                let pid = record["pid"].as_u64().unwrap() as u32;
+                return (endpoint.to_owned(), token, pid);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not publish discovery"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    start_daemon();
+    let (endpoint, token, daemon_pid) = wait_for_discovery();
+    let session: serde_json::Value =
+        ureq::get(&format!("http://{endpoint}/api/sessions/{session_id}"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+    assert_eq!(session["run_status"], "interrupted");
+    assert_eq!(session["interrupted_request_id"], "req_crash_recovery");
+    let killed = Command::new("kill")
+        .args(["-9", &daemon_pid.to_string()])
+        .status()
+        .expect("send SIGKILL to this test's daemon PID");
+    assert!(killed.success(), "SIGKILL daemon PID {daemon_pid} failed");
+
+    let lock_path = home.join("daemon.lock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match fs4::FileExt::try_lock_shared(
+            &std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap(),
+        ) {
+            Ok(()) => break,
+            Err(fs4::TryLockError::WouldBlock) => {}
+            Err(fs4::TryLockError::Error(error)) => panic!("probe released daemon lock: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "crashed daemon did not release home lock"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    start_daemon();
+    let (endpoint, token, _restarted_pid) = wait_for_discovery();
+    let status: serde_json::Value = ureq::get(&format!(
+        "http://{endpoint}/api/sessions/{session_id}/runs/req_crash_recovery"
+    ))
+    .set("Authorization", &format!("Bearer {token}"))
+    .call()
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(status["status"], "interrupted");
+    let snapshot: serde_json::Value =
+        ureq::get(&format!("http://{endpoint}/api/sessions/{session_id}"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+    assert_eq!(snapshot["interrupted_request_id"], "req_crash_recovery");
+    assert_eq!(
+        snapshot["transcript"].as_array().unwrap().len(),
+        session["transcript"].as_array().unwrap().len()
+    );
+    let stopped = daemon.command(&["daemon", "stop"]);
+    assert!(
+        stopped.status.success(),
+        "restarted daemon stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while home.join("daemon.json").exists() {
+        assert!(Instant::now() < deadline, "restarted daemon did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn background_start_status_stop_releases_home_for_cli_runtime() {
     let temp = tempfile::tempdir().expect("temporary root");
     let home = temp.path().join("home");
