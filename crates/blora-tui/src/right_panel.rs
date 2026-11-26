@@ -429,16 +429,16 @@ impl RightPanel {
     }
     pub fn approvals(
         &self,
-        runtime: &Runtime,
+        backend: &dyn crate::approval_backend::ApprovalBackend,
         main: Option<&SessionId>,
-    ) -> Vec<blora_storage::ApprovalRecord> {
+    ) -> Vec<crate::approval_backend::ApprovalSummary> {
         let primary = main
-            .and_then(|id| runtime.pending_approvals(id).ok())
+            .and_then(|id| backend.pending_approvals(id.as_str()).ok())
             .unwrap_or_default();
         let side = self
             .chat
             .as_ref()
-            .and_then(|chat| runtime.pending_approvals(&chat.id).ok())
+            .and_then(|chat| backend.pending_approvals(chat.id.as_str()).ok())
             .unwrap_or_default();
         if !side.is_empty() && (self.chat_focused() || primary.is_empty()) {
             side

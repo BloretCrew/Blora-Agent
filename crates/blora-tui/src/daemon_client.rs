@@ -777,7 +777,10 @@ impl DaemonClient {
     }
 
     pub fn pending_approvals(&self, session_id: &str) -> Result<Vec<Value>, DaemonClientError> {
-        self.get_json(&format!("/api/approvals?session={session_id}"))
+        self.get_json(&format!(
+            "/api/approvals?session={}",
+            encode_query_component(session_id)
+        ))
     }
 
     pub fn resolve_approval(
@@ -786,7 +789,10 @@ impl DaemonClient {
         allow: bool,
     ) -> Result<Value, DaemonClientError> {
         self.post_json(
-            &format!("/api/approvals/{approval_id}/resolve"),
+            &format!(
+                "/api/approvals/{}/resolve",
+                encode_query_component(approval_id)
+            ),
             &serde_json::json!({"allow":allow}),
         )
     }
@@ -1235,9 +1241,9 @@ mod tests {
                     "GET /health",
                     r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                 ),
-                ("GET /api/approvals?session=ses_test", "[]"),
+                ("GET /api/approvals?session=ses_test%26other%3D1", "[]"),
                 (
-                    "POST /api/approvals/apr_test/resolve",
+                    "POST /api/approvals/apr_test%2Fother%3Fx/resolve",
                     r#"{"resolved":"apr_test","allow":true}"#,
                 ),
                 ("POST /api/sessions/ses_test/input", r#"{"answered":true}"#),
@@ -1256,9 +1262,14 @@ mod tests {
         });
         let client =
             DaemonClient::connect_with_token(endpoint, Some("daemon-token".to_owned())).unwrap();
-        assert!(client.pending_approvals("ses_test").unwrap().is_empty());
+        assert!(
+            client
+                .pending_approvals("ses_test&other=1")
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
-            client.resolve_approval("apr_test", true).unwrap()["allow"],
+            client.resolve_approval("apr_test/other?x", true).unwrap()["allow"],
             true
         );
         assert_eq!(

@@ -2983,6 +2983,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                             runtime,
                                             runtime,
                                             runtime,
+                                            runtime,
                                             &mut reduce_motion,
                                             &mut message_roles,
                                             &command,
@@ -4639,6 +4640,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                                     runtime,
                                                     runtime,
                                                     runtime,
+                                                    runtime,
                                                     &mut reduce_motion,
                                                     &mut message_roles,
                                                     &command,
@@ -4798,6 +4800,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                                 &mut dialog_stack,
                                                 &mut settings_dialog,
                                                 slash(
+                                                    runtime,
                                                     runtime,
                                                     runtime,
                                                     runtime,
@@ -6336,6 +6339,7 @@ fn split_slash(input: &str) -> (&str, &str) {
 #[allow(clippy::too_many_arguments)]
 fn slash(
     runtime: &Runtime,
+    approval_backend: &dyn approval_backend::ApprovalBackend,
     session_usage_backend: &dyn session_usage::SessionUsageBackend,
     display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
     reduce_motion: &mut bool,
@@ -6501,7 +6505,7 @@ fn slash(
             env_flag("BLORA_PTY", "0"),
             env_flag("BLORA_WORKTREE", "0"),
         )),
-        "approvals" => match runtime.pending_approvals(session_id) {
+        "approvals" => match approval_backend.pending_approvals(session_id.as_str()) {
             Ok(rows) if rows.is_empty() => SlashOutcome::Status("no pending approvals".to_owned()),
             Ok(rows) => panel(
                 "approvals",
@@ -7653,6 +7657,7 @@ mod dialog_input_tests {
                 &runtime,
                 &runtime,
                 &runtime,
+                &runtime,
                 &mut false,
                 &mut true,
                 command,
@@ -8262,6 +8267,7 @@ mod permission_tests {
             let mut reduce_motion = false;
             let mut message_roles = true;
             let outcome = slash(
+                &runtime,
                 &runtime,
                 &runtime,
                 &runtime,

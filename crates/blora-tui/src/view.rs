@@ -7,7 +7,7 @@ use std::path::Path;
 
 use blora_policy::PermissionMode;
 use blora_session::{SessionProjection, TranscriptItem};
-use blora_storage::{ApprovalRecord, SessionSummary};
+use blora_storage::SessionSummary;
 use blora_types::Mode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
@@ -564,7 +564,7 @@ pub struct FrameModel<'a> {
     pub mobile_drawer: MobileDrawer,
     pub drawer_progress: f64,
     pub projection: Option<&'a SessionProjection>,
-    pub pending: &'a [ApprovalRecord],
+    pub pending: &'a [crate::approval_backend::ApprovalSummary],
     pub input: &'a str,
     pub status: &'a str,
     pub notice: Option<&'a str>,
