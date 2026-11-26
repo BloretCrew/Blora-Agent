@@ -191,6 +191,10 @@ fn recovery_replacement_request_id(pending: &mut Option<String>) -> &str {
     pending.get_or_insert_with(|| blora_types::SessionId::generate().to_string())
 }
 
+fn recovery_history_is_reviewable(complete: bool, gap: bool) -> bool {
+    complete && !gap
+}
+
 fn can_acknowledge_recovery_review(
     recovery_required: bool,
     history_reviewed: bool,
@@ -1781,6 +1785,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 }
                 let mut loaded = 0usize;
                 let mut gap = false;
+                let mut history_complete = false;
                 loop {
                     match client.event_page(session_id, cursor_state.1, 200) {
                         Ok(page) => {
@@ -1802,6 +1807,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                                 ));
                             }
                             if !page.has_more || page.next_after == page.after {
+                                history_complete = true;
                                 break;
                             }
                         }
@@ -1816,6 +1822,16 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     }
                 }
                 if message.starts_with("读取事件失败") || message.contains("状态冲突") {
+                    if recovery_required {
+                        recovery_history_reviewed = false;
+                    }
+                    continue;
+                }
+                if !history_complete {
+                    if recovery_required {
+                        recovery_history_reviewed = false;
+                    }
+                    message = "history 分页未能完整前进，不能确认恢复核对清单。".to_owned();
                     continue;
                 }
                 event_stream = Some((
@@ -1823,7 +1839,8 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     client.subscribe_events(session_id.clone(), cursor_state.1),
                 ));
                 if recovery_required {
-                    recovery_history_reviewed = !gap;
+                    recovery_history_reviewed =
+                        recovery_history_is_reviewable(history_complete, gap);
                 }
                 message = format!(
                     "已从 canonical history 补入 {loaded} 项事件，cursor={}{}{}；SSE 已续接。",
@@ -2165,6 +2182,14 @@ mod tests {
         assert!(!confirmed);
         assert!(!history_reviewed);
         assert!(!can_submit_run(required, confirmed));
+    }
+
+    #[test]
+    fn recovery_history_gate_requires_complete_gap_free_pages() {
+        assert!(recovery_history_is_reviewable(true, false));
+        assert!(!recovery_history_is_reviewable(true, true));
+        assert!(!recovery_history_is_reviewable(false, false));
+        assert!(!recovery_history_is_reviewable(false, true));
     }
 
     #[test]
