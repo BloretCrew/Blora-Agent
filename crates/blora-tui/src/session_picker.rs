@@ -263,7 +263,7 @@ mod tests {
         let endpoint = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             for body in [
-                r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                 r#"[{"id":"ses_picker","title":"picker","workspace_path":"/workspace/picker","mode":"code","status":"active","updated_at":"2026-11-26T01:00:00Z","last_sequence":9}]"#,
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -292,7 +292,7 @@ mod tests {
         let endpoint = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             for body in [
-                r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                 r#"[{"id":"ses_picker","title":"picker","workspace_path":"/workspace/picker","mode":"future_mode","status":"active","updated_at":"2026-11-26T01:00:00Z","last_sequence":9}]"#,
             ] {
                 let (mut stream, _) = listener.accept().unwrap();

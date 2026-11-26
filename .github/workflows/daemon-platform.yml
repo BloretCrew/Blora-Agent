@@ -78,9 +78,11 @@ jobs:
           target/debug/blora --home "$home" daemon stop
           test ! -e "$home/daemon.json"
           target/debug/blora --home "$home" session list >/dev/null
-      - name: Verify systemd user unit syntax
+      - name: Verify systemd user unit syntax and security baseline
         if: runner.os == 'Linux'
-        run: systemd-analyze verify contrib/systemd/blora-daemon.service
+        run: |
+          systemd-analyze verify contrib/systemd/blora-daemon.service
+          systemd-analyze security --offline=yes --no-pager --threshold=40 contrib/systemd/blora-daemon.service
       - name: Verify Windows daemon owner-only ACL
         if: runner.os == 'Windows'
         shell: pwsh
