@@ -15,6 +15,7 @@ mod question;
 mod right_panel;
 mod right_terminal;
 mod selection;
+pub mod session_actions;
 mod session_mentions;
 mod session_picker;
 pub mod session_snapshot_view;
@@ -3203,7 +3204,11 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                 {
                                     let option = view::MODE_OPTIONS
                                         [menu.selected.min(view::MODE_OPTIONS.len() - 1)];
-                                    match runtime.set_session_mode(id, option.mode) {
+                                    match session_actions::SessionModeBackend::set_session_mode(
+                                        runtime,
+                                        id.as_str(),
+                                        option.mode,
+                                    ) {
                                         Ok(()) => {
                                             status = format!("已切换到 {} 模式", option.title)
                                         }
@@ -4341,7 +4346,11 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     if let Some(id) = session_id.as_ref() {
                                         let option = view::MODE_OPTIONS
                                             [index.min(view::MODE_OPTIONS.len() - 1)];
-                                        match runtime.set_session_mode(id, option.mode) {
+                                        match session_actions::SessionModeBackend::set_session_mode(
+                                            runtime,
+                                            id.as_str(),
+                                            option.mode,
+                                        ) {
                                             Ok(()) => {
                                                 status = format!("已切换到 {} 模式", option.title)
                                             }

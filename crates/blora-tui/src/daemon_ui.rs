@@ -928,7 +928,11 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     };
                     let session_id = session_id.clone();
                     let option = crate::view::MODE_OPTIONS[selected_mode];
-                    match client.set_session_mode(&session_id, option.mode.as_str()) {
+                    match crate::session_actions::SessionModeBackend::set_session_mode(
+                        &client,
+                        &session_id,
+                        option.mode,
+                    ) {
                         Ok(_) => match client.show_session(&session_id) {
                             Ok(snapshot) => {
                                 let sequence = snapshot.last_sequence;
@@ -1775,16 +1779,15 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 input_mode = true;
             }
             KeyCode::Char('M') if lease.is_some() => {
-                let current_mode = lease
-                    .as_ref()
-                    .and_then(|(session_id, _, _)| client.show_session(session_id).ok())
-                    .map(|snapshot| snapshot.mode);
+                let current_mode = lease.as_ref().and_then(|(session_id, _, _)| {
+                    crate::session_actions::SessionModeBackend::session_mode(&client, session_id)
+                        .ok()
+                });
                 let selected = current_mode
-                    .as_deref()
                     .and_then(|mode| {
                         crate::view::MODE_OPTIONS
                             .iter()
-                            .position(|option| option.mode.as_str() == mode)
+                            .position(|option| option.mode == mode)
                     })
                     .unwrap_or(0);
                 mode_picker = Some(selected);
