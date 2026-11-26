@@ -3,6 +3,7 @@
 
 //! Terminal UI. Renders session projections, never provider payloads.
 
+pub mod approval_backend;
 mod conversation;
 mod crewrouter;
 pub mod daemon_client;
@@ -1260,8 +1261,11 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                     && key.modifiers.is_empty()
                     && matches!(key.code, KeyCode::Char('y' | 'n'))
                 {
-                    let _ =
-                        runtime.resolve_approval(&pending[0].id, key.code == KeyCode::Char('y'));
+                    let _ = approval_backend::ApprovalBackend::resolve_approval(
+                        runtime,
+                        pending[0].id.as_str(),
+                        key.code == KeyCode::Char('y'),
+                    );
                     continue;
                 }
                 if top_dialog.is_none() && !dialog_visuals.active(Instant::now()) {
@@ -2236,13 +2240,21 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                 if top_dialog.is_none()
                                     && (input.is_empty() && !pending.is_empty()) =>
                             {
-                                let _ = runtime.resolve_approval(&pending[0].id, true);
+                                let _ = approval_backend::ApprovalBackend::resolve_approval(
+                                    runtime,
+                                    pending[0].id.as_str(),
+                                    true,
+                                );
                             }
                             KeyCode::Char('n')
                                 if top_dialog.is_none()
                                     && (input.is_empty() && !pending.is_empty()) =>
                             {
-                                let _ = runtime.resolve_approval(&pending[0].id, false);
+                                let _ = approval_backend::ApprovalBackend::resolve_approval(
+                                    runtime,
+                                    pending[0].id.as_str(),
+                                    false,
+                                );
                             }
                             KeyCode::Left
                                 if top_dialog == Some(DialogId::Theme)
@@ -4667,14 +4679,22 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     )
                                 ) {
                                     if let Some(first) = pending.first() {
-                                        let _ = runtime.resolve_approval(&first.id, true);
+                                        let _ = approval_backend::ApprovalBackend::resolve_approval(
+                                            runtime,
+                                            first.id.as_str(),
+                                            true,
+                                        );
                                     }
                                 } else if matches!(
                                     hit,
                                     Some(view::Hit::Deny | view::Hit::Hint(view::HintAction::Deny))
                                 ) {
                                     if let Some(first) = pending.first() {
-                                        let _ = runtime.resolve_approval(&first.id, false);
+                                        let _ = approval_backend::ApprovalBackend::resolve_approval(
+                                            runtime,
+                                            first.id.as_str(),
+                                            false,
+                                        );
                                     }
                                 } else if hit == Some(view::Hit::PrevSession) {
                                     index = index.saturating_sub(1);

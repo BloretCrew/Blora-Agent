@@ -2234,7 +2234,11 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             }
             KeyCode::Char('y' | 'n') if pending_approval.is_some() => {
                 let approval_id = pending_approval.take().unwrap();
-                match client.resolve_approval(&approval_id, key.code == KeyCode::Char('y')) {
+                match crate::approval_backend::ApprovalBackend::resolve_approval(
+                    &client,
+                    &approval_id,
+                    key.code == KeyCode::Char('y'),
+                ) {
                     Ok(_) => {
                         message = if key.code == KeyCode::Char('y') {
                             "审批已批准。".to_owned()
@@ -2290,7 +2294,11 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             KeyCode::Char('y' | 'n') if pending_approval.is_some() => {
                 let approval_id = pending_approval.take().unwrap();
                 let allow = key.code == KeyCode::Char('y');
-                match client.resolve_approval(&approval_id, allow) {
+                match crate::approval_backend::ApprovalBackend::resolve_approval(
+                    &client,
+                    &approval_id,
+                    allow,
+                ) {
                     Ok(_) => {
                         message = if allow {
                             "审批已批准。".to_owned()
