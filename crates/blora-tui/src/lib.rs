@@ -8,6 +8,7 @@ mod crewrouter;
 pub mod daemon_client;
 pub mod daemon_ui;
 mod dialogs;
+pub mod display_preferences;
 mod i18n;
 mod markdown;
 mod onboarding;
@@ -328,6 +329,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     let mut passport_username = String::from("you");
     let mut passport_needs_login = true;
     let mut passport_startup_error = None;
+    let mut reduce_motion =
+        display_preferences::DisplayPreferencesBackend::reduce_motion(runtime).unwrap_or(false);
+    let mut message_roles =
+        display_preferences::DisplayPreferencesBackend::message_roles(runtime).unwrap_or(true);
     if let Ok(users) = runtime.list_users() {
         for user in &users {
             match usable_passport_token(runtime, user) {
@@ -719,7 +724,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                 sidebar.drawer() == view::MobileDrawer::Right,
             );
             right_panel.inherit_controls(permission_mode, &model_override, &provider_override);
-            right_panel.reduce_motion = runtime.tui_reduce_motion().unwrap_or(false);
+            right_panel.reduce_motion = reduce_motion;
             let session_id = sessions.get(index).map(|item| item.id.clone());
             if dialog_session != session_id {
                 git_dialog = None;
@@ -1009,7 +1014,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                             mentions: Some(&mentions),
                             search: search.as_deref(),
                             hide_tools,
-                            message_roles: runtime.tui_message_roles().unwrap_or(true),
+                            message_roles,
                             scroll: animated_scroll,
                             permission_mode,
                             model,
@@ -2325,6 +2330,8 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     let increase = key.code == KeyCode::Right;
                                     if let Err(err) = apply_settings_row(
                                         runtime,
+                                        &mut reduce_motion,
+                                        &mut message_roles,
                                         dialog.page,
                                         dialog.selected,
                                         increase,
@@ -2961,6 +2968,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     if let Some(id) = session_id.as_ref() {
                                         match slash(
                                             runtime,
+                                            runtime,
+                                            &mut reduce_motion,
+                                            &mut message_roles,
                                             &command,
                                             id,
                                             &mut permission_mode,
@@ -4413,6 +4423,8 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                             .min(settings_page_len(dialog.page).saturating_sub(1));
                                         if let Err(err) = apply_settings_row(
                                             runtime,
+                                            &mut reduce_motion,
+                                            &mut message_roles,
                                             dialog.page,
                                             dialog.selected,
                                             true,
@@ -4611,6 +4623,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                                 &mut settings_dialog,
                                                 slash(
                                                     runtime,
+                                                    runtime,
+                                                    &mut reduce_motion,
+                                                    &mut message_roles,
                                                     &command,
                                                     id,
                                                     &mut permission_mode,
@@ -4761,6 +4776,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                                 &mut settings_dialog,
                                                 slash(
                                                     runtime,
+                                                    runtime,
+                                                    &mut reduce_motion,
+                                                    &mut message_roles,
                                                     &command,
                                                     id,
                                                     &mut permission_mode,
@@ -5942,7 +5960,9 @@ fn settings_page_len(page: usize) -> usize {
 }
 
 fn apply_settings_row(
-    runtime: &Runtime,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    reduce_motion: &mut bool,
+    message_roles: &mut bool,
     page: usize,
     selected: usize,
     increase: bool,
@@ -5990,12 +6010,18 @@ fn apply_settings_row(
             });
         }
         (1, 2) => {
-            let enabled = runtime.tui_reduce_motion()?;
-            runtime.set_tui_reduce_motion(!enabled)?;
+            let enabled = !*reduce_motion;
+            preferences
+                .set_reduce_motion(enabled)
+                .map_err(blora_types::BloraError::Other)?;
+            *reduce_motion = enabled;
         }
         (1, 4) => {
-            let enabled = runtime.tui_message_roles()?;
-            runtime.set_tui_message_roles(!enabled)?;
+            let enabled = !*message_roles;
+            preferences
+                .set_message_roles(enabled)
+                .map_err(blora_types::BloraError::Other)?;
+            *message_roles = enabled;
         }
         (0, 0) => {
             *permission_mode = if increase {
@@ -6017,7 +6043,9 @@ fn apply_settings_row(
 }
 
 fn apply_settings(
-    runtime: &Runtime,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    reduce_motion: &mut bool,
+    message_roles: &mut bool,
     args: &str,
     permission_mode: &mut PermissionMode,
     hide_tools: &mut bool,
@@ -6029,8 +6057,8 @@ fn apply_settings(
         return panel(
             "settings",
             settings_text(
-                runtime.tui_message_roles().unwrap_or(true),
-                runtime.tui_reduce_motion().unwrap_or(false),
+                *message_roles,
+                *reduce_motion,
                 *permission_mode,
                 *hide_tools,
                 model,
@@ -6087,15 +6115,21 @@ fn apply_settings(
             None => SlashOutcome::Status("布尔设置使用 on 或 off".to_owned()),
         },
         "reduce-motion" => match parse_setting_bool(value) {
-            Some(enabled) => match runtime.set_tui_reduce_motion(enabled) {
-                Ok(()) => SlashOutcome::Status(format!("reduce-motion={enabled}")),
+            Some(enabled) => match preferences.set_reduce_motion(enabled) {
+                Ok(()) => {
+                    *reduce_motion = enabled;
+                    SlashOutcome::Status(format!("reduce-motion={enabled}"))
+                }
                 Err(err) => SlashOutcome::Status(format!("保存动画设置失败：{err}")),
             },
             None => SlashOutcome::Status("布尔设置使用 on 或 off".to_owned()),
         },
         "message-roles" => match parse_setting_bool(value) {
-            Some(enabled) => match runtime.set_tui_message_roles(enabled) {
-                Ok(()) => SlashOutcome::Status(format!("message-roles={enabled}")),
+            Some(enabled) => match preferences.set_message_roles(enabled) {
+                Ok(()) => {
+                    *message_roles = enabled;
+                    SlashOutcome::Status(format!("message-roles={enabled}"))
+                }
                 Err(err) => SlashOutcome::Status(format!("保存消息角色标记失败：{err}")),
             },
             None => SlashOutcome::Status("布尔设置使用 on 或 off".to_owned()),
@@ -6278,6 +6312,9 @@ fn split_slash(input: &str) -> (&str, &str) {
 #[allow(clippy::too_many_arguments)]
 fn slash(
     runtime: &Runtime,
+    display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    reduce_motion: &mut bool,
+    message_roles: &mut bool,
     command: &str,
     session_id: &SessionId,
     permission_mode: &mut PermissionMode,
@@ -6307,7 +6344,16 @@ fn slash(
         "keymap" => panel("keymap", slash::keymap_text()),
         "theme" => apply_theme(args),
         "settings" if args.is_empty() => SlashOutcome::SettingsDialog,
-        "settings" => apply_settings(runtime, args, permission_mode, hide_tools, model, provider),
+        "settings" => apply_settings(
+            display_preferences,
+            reduce_motion,
+            message_roles,
+            args,
+            permission_mode,
+            hide_tools,
+            model,
+            provider,
+        ),
         "new" => open_session(runtime, workspace, sessions, index, Mode::Code, "tui"),
         "sessions" => panel("sessions", list_session_lines(sessions)),
         "goto" => goto_session(sessions, index, args),
@@ -7587,6 +7633,9 @@ mod dialog_input_tests {
         for command in ["/model", "/m", "/provider", "/model chosen-model"] {
             let result = slash(
                 &runtime,
+                &runtime,
+                &mut false,
+                &mut true,
                 command,
                 &SessionId::generate(),
                 &mut PermissionMode::Ask,
@@ -8191,8 +8240,13 @@ mod permission_tests {
             ),
         ] {
             let mut mode = PermissionMode::AutoEdit;
+            let mut reduce_motion = false;
+            let mut message_roles = true;
             let outcome = slash(
                 &runtime,
+                &runtime,
+                &mut reduce_motion,
+                &mut message_roles,
                 command,
                 &SessionId::generate(),
                 &mut mode,
@@ -8222,6 +8276,8 @@ mod permission_tests {
             let mut mode = initial;
             apply_settings_row(
                 &runtime,
+                &mut false,
+                &mut true,
                 0,
                 0,
                 false,
