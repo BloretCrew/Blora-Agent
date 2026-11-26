@@ -131,6 +131,9 @@ enum Commands {
     Tui {
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Backend mode: local runs the full Runtime TUI; daemon opens the daemon-only viewer.
+        #[arg(long, value_parser = ["local", "daemon"], default_value = "local")]
+        backend: String,
     },
     /// Alias for `blora web`.
     #[command(hide = true)]
@@ -481,14 +484,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 github::run(&runtime, event, token, dry_run, cli.workspace)
             }
         },
-        Some(Commands::Tui { workspace }) => {
+        Some(Commands::Tui { workspace, backend }) => {
             let home = resolve_home(cli.home.as_deref())?;
-            ensure_local_tui_backend(&home)?;
-            let runtime = Runtime::new(open_store(Some(&home))?);
-            let workspace = workspace
-                .or(cli.workspace)
-                .unwrap_or(std::env::current_dir()?);
-            blora_tui::run(&runtime, &workspace)?;
+            match resolve_tui_backend(&home, &backend)? {
+                TuiBackend::Daemon(client) => blora_tui::daemon_ui::run_daemon_client(client)?,
+                TuiBackend::Local(runtime) => {
+                    let workspace = workspace
+                        .or(cli.workspace)
+                        .unwrap_or(std::env::current_dir()?);
+                    blora_tui::run(&runtime, &workspace)?;
+                }
+            }
             Ok(())
         }
         Some(Commands::Session {
@@ -538,16 +544,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 local_session_command_error(&home, command)?;
             }
             let runtime = Runtime::new(open_store(cli.home.as_deref())?);
-            dispatch(runtime, other, cli.workspace)
+            dispatch(runtime, other)
         }
     }
 }
 
-fn dispatch(
-    runtime: Runtime,
-    command: Commands,
-    global_workspace: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn dispatch(runtime: Runtime, command: Commands) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Commands::License
         | Commands::Web { .. }
@@ -635,11 +637,8 @@ fn dispatch(
                 }
             }
         },
-        Commands::Tui { workspace } => {
-            let workspace = workspace
-                .or(global_workspace)
-                .unwrap_or(std::env::current_dir()?);
-            blora_tui::run(&runtime, &workspace)?;
+        Commands::Tui { .. } => {
+            unreachable!("TUI backend mode is dispatched before Runtime construction")
         }
         Commands::Session { command } => match command {
             SessionCommands::Create {
@@ -1136,6 +1135,25 @@ fn start_daemon_background(
     _bind: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     Err("background daemon start is currently supported on Unix only".into())
+}
+
+enum TuiBackend {
+    Local(Runtime),
+    Daemon(blora_tui::daemon_client::DaemonClient),
+}
+
+fn resolve_tui_backend(
+    home: &std::path::Path,
+    backend: &str,
+) -> Result<TuiBackend, Box<dyn std::error::Error>> {
+    match backend {
+        "local" => {
+            ensure_local_tui_backend(home)?;
+            Ok(TuiBackend::Local(Runtime::new(open_store(Some(home))?)))
+        }
+        "daemon" => Ok(TuiBackend::Daemon(connect_required_daemon(home)?)),
+        _ => Err(format!("unsupported TUI backend: {backend}").into()),
+    }
 }
 
 fn connect_required_daemon(
@@ -1792,6 +1810,40 @@ mod tests {
         bytes.resize(start + body_len, 0);
         stream.read_exact(&mut bytes[start..]).unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn tui_backend_resolver_daemon_mode_fails_closed_without_creating_local_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = match resolve_tui_backend(dir.path(), "daemon") {
+            Ok(TuiBackend::Daemon(_)) => panic!("daemon backend unexpectedly connected"),
+            Ok(TuiBackend::Local(_)) => panic!("daemon mode fell back to local Runtime"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("daemon is not running"));
+        assert!(!dir.path().join("state.sqlite").exists());
+    }
+
+    #[test]
+    fn tui_backend_option_parses_local_and_daemon_modes() {
+        for (args, expected) in [
+            (vec!["blora", "tui"], "local"),
+            (vec!["blora", "tui", "--backend", "daemon"], "daemon"),
+        ] {
+            assert!(matches!(
+                Cli::try_parse_from(args).unwrap().command,
+                Some(Commands::Tui { backend, .. }) if backend == expected
+            ));
+        }
+        assert!(Cli::try_parse_from(["blora", "tui", "--backend", "remote"]).is_err());
+    }
+
+    #[test]
+    fn daemon_backend_mode_requires_live_daemon_without_local_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = connect_required_daemon(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("daemon is not running"));
+        assert!(!dir.path().join("state.sqlite").exists());
     }
 
     #[test]
