@@ -360,6 +360,16 @@ fn viewer_requires_history_review_before_ack_and_replacement_run() {
 #[test]
 #[ignore = "requires cargo build -p blora-cli; runs the default daemon-attached viewer in a PTY"]
 fn default_entry_attaches_to_existing_daemon_and_runs_a_session() {
+    existing_daemon_viewer_uses_session_backend(&[]);
+}
+
+#[test]
+#[ignore = "requires cargo build -p blora-cli; runs the explicit daemon backend in a PTY"]
+fn explicit_tui_daemon_backend_runs_a_session() {
+    existing_daemon_viewer_uses_session_backend(&["tui", "--backend", "daemon"]);
+}
+
+fn existing_daemon_viewer_uses_session_backend(args: &[&str]) {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let workspace = root.path().join("workspace");
@@ -431,6 +441,9 @@ fn default_entry_attaches_to_existing_daemon_and_runs_a_session() {
     let mut command = CommandBuilder::new(&binary);
     command.arg("--home");
     command.arg(&home);
+    for arg in args {
+        command.arg(arg);
+    }
     command.env("TERM", "xterm-256color");
     let mut viewer = pair.slave.spawn_command(command).unwrap();
     drop(pair.slave);

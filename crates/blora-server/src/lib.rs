@@ -1722,7 +1722,12 @@ async fn session_run_status(
         .get_run_request(&session_id, &request_id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found("run request not found"))?;
-    let events = state.runtime.events(&session_id).map_err(ApiError::from)?;
+    let interrupted = record.status == "interrupted";
+    let events = if interrupted {
+        state.runtime.events(&session_id).map_err(ApiError::from)?
+    } else {
+        Vec::new()
+    };
     let recovery_replacement_request_id = events
         .iter()
         .rev()
@@ -1735,7 +1740,7 @@ async fn session_run_status(
                 .as_str()
                 .map(str::to_owned)
         });
-    let recovery_guidance = (record.status == "interrupted").then_some(RecoveryGuidance {
+    let recovery_guidance = interrupted.then(|| RecoveryGuidance {
         outcome: "unknown",
         automatic_replay: false,
         checks: [
@@ -2262,12 +2267,20 @@ fn default_event_limit() -> usize {
     500
 }
 
+#[derive(Serialize)]
+struct EventHistoryPage {
+    events: Vec<blora_events::EventEnvelope>,
+    after: u64,
+    next_after: u64,
+    has_more: bool,
+}
+
 async fn session_event_history(
     State(state): State<AppState>,
     headers: HttpHeaderMap,
     Path(id): Path<String>,
     Query(query): Query<EventHistoryQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<EventHistoryPage>, ApiError> {
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
     ensure_session(&state, &headers, &session_id)?;
     let limit = query.limit.clamp(1, MAX_EVENT_HISTORY_PAGE);
@@ -2280,9 +2293,12 @@ async fn session_event_history(
         events.pop();
     }
     let next_after = events.last().map_or(query.after, |event| event.sequence);
-    Ok(Json(
-        serde_json::json!({"events":events,"after":query.after,"next_after":next_after,"has_more":has_more}),
-    ))
+    Ok(Json(EventHistoryPage {
+        events,
+        after: query.after,
+        next_after,
+        has_more,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -2364,7 +2380,7 @@ async fn session_events(
                     let payload = if event.event_type == "tool.output" {
                         serde_json::Value::Null
                     } else {
-                        event.payload.clone()
+                        event.payload
                     };
                     if tx
                         .blocking_send(Ok(make(
@@ -2399,7 +2415,7 @@ async fn session_events(
                     let payload = if event.event_type == "tool.output" {
                         serde_json::Value::Null
                     } else {
-                        event.payload.clone()
+                        event.payload
                     };
                     if tx
                         .blocking_send(Ok(make(
@@ -2430,10 +2446,7 @@ async fn session_events(
                     if tx.is_closed() {
                         return;
                     }
-                    let latest = runtime
-                        .show_session(&session_id)
-                        .map(|projection| projection.last_sequence)
-                        .unwrap_or(cursor);
+                    let latest = runtime.last_sequence(&session_id).unwrap_or(cursor);
                     if latest > cursor {
                         let gap = make(
                             latest,
@@ -7286,6 +7299,20 @@ mod tests {
         let page: serde_json::Value = serde_json::from_str(&page).unwrap();
         assert!(page["events"].as_array().unwrap().is_empty());
         assert_eq!(page["next_after"], 999);
+        let after = u64::MAX;
+        let (status, _, page) = h
+            .request(
+                &format!("/api/sessions/{id}/events/history?after={after}&limit=2"),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{page}");
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        assert!(page["events"].as_array().unwrap().is_empty());
+        assert_eq!(page["next_after"], after);
+        assert_eq!(page["has_more"], false);
 
         for n in 5..210 {
             h.state

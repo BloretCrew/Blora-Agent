@@ -196,6 +196,27 @@ impl DaemonDocument {
         self.contents != self.original
     }
 
+    fn visible_lines(&self, height: usize) -> impl Iterator<Item = (&str, bool)> {
+        let prefix = &self.contents[..self.cursor];
+        let mut breaks = prefix.rmatch_indices('\n');
+        let cursor_line_start = breaks.next().map_or(0, |(offset, _)| offset + 1);
+        let start = height
+            .checked_sub(1)
+            .filter(|&above| above > 0)
+            .map_or(cursor_line_start, |above| {
+                breaks.nth(above - 1).map_or(0, |(offset, _)| offset + 1)
+            });
+        let mut offset = start;
+        self.contents[start..]
+            .split('\n')
+            .take(height)
+            .map(move |line| {
+                let has_cursor = offset == cursor_line_start;
+                offset += line.len() + 1;
+                (line, has_cursor)
+            })
+    }
+
     fn move_cursor_left(&mut self) {
         self.cursor = self.contents[..self.cursor]
             .char_indices()
@@ -523,16 +544,25 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     let mut usage_cache: Option<(blora_storage::UsageActivity, Instant)> = None;
     let mut mode_picker: Option<usize> = None;
     let mut session_mode: Option<String> = None;
+    let mut redraw = true;
     loop {
         if selected >= sessions.len() && !sessions.is_empty() {
             selected = sessions.len() - 1;
         }
-        terminal.draw(|frame| {
+        let draw = |frame: &mut ratatui::Frame<'_>| {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(5), Constraint::Length(3)])
                 .split(frame.area());
-            let items = if let Some(selected_mode) = mode_picker {
+            let show_transcript = lease.is_some()
+                && mode_picker.is_none()
+                && usage_view.is_none()
+                && git_view.is_none()
+                && file_document.is_none()
+                && !file_browser;
+            let items = if show_transcript {
+                Vec::new()
+            } else if let Some(selected_mode) = mode_picker {
                 crate::view::MODE_OPTIONS
                     .iter()
                     .enumerate()
@@ -542,12 +572,15 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         } else {
                             "○"
                         };
-                        ListItem::new(format!("{marker} {} · {}", option.title, option.description))
-                            .style(if index == selected_mode {
-                                Style::default().fg(Color::Black).bg(Color::Cyan)
-                            } else {
-                                Style::default()
-                            })
+                        ListItem::new(format!(
+                            "{marker} {} · {}",
+                            option.title, option.description
+                        ))
+                        .style(if index == selected_mode {
+                            Style::default().fg(Color::Black).bg(Color::Cyan)
+                        } else {
+                            Style::default()
+                        })
                     })
                     .collect::<Vec<_>>()
             } else if let Some((activity, page, range, scroll)) = &usage_view {
@@ -559,23 +592,20 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     chunks[0].height,
                     *scroll,
                 )
-                    .into_iter()
-                    .map(ListItem::new)
-                    .collect::<Vec<_>>()
+                .into_iter()
+                .map(ListItem::new)
+                .collect::<Vec<_>>()
             } else if let Some(lines) = &git_view {
                 lines.iter().cloned().map(ListItem::new).collect::<Vec<_>>()
             } else if let Some(document) = &file_document {
                 document
-                    .contents
-                    .split('\n')
-                    .enumerate()
-                    .map(|(index, line)| {
-                        let text = if index == document.contents[..document.cursor].matches('\n').count() {
-                            format!("{line}  ◀")
+                    .visible_lines(chunks[0].height.saturating_sub(2) as usize)
+                    .map(|(line, has_cursor)| {
+                        if has_cursor {
+                            ListItem::new(format!("{line}  ◀"))
                         } else {
-                            line.to_owned()
-                        };
-                        ListItem::new(text)
+                            ListItem::new(line)
+                        }
                     })
                     .collect::<Vec<_>>()
             } else if file_browser {
@@ -599,12 +629,6 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         })
                         .collect::<Vec<_>>()
                 }
-            } else if lease.is_some() {
-                transcript_lines
-                    .iter()
-                    .cloned()
-                    .map(ListItem::new)
-                    .collect::<Vec<_>>()
             } else {
                 sessions
                     .iter()
@@ -654,17 +678,15 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             } else {
                 "Blora daemon viewer · ↑/↓ select · Enter attach · f fork · / search · n next · c new · R refresh · q quit"
             };
-            if lease.is_some()
-                && usage_view.is_none()
-                && git_view.is_none()
-                && file_document.is_none()
-                && !file_browser
-            {
+            if show_transcript {
                 let inner = Block::default()
                     .title(title)
                     .borders(Borders::ALL)
                     .inner(chunks[0]);
-                frame.render_widget(Block::default().title(title).borders(Borders::ALL), chunks[0]);
+                frame.render_widget(
+                    Block::default().title(title).borders(Borders::ALL),
+                    chunks[0],
+                );
                 crate::conversation::render_readonly_lines(
                     frame,
                     inner,
@@ -721,7 +743,10 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 )),
                 chunks[1],
             );
-        })?;
+        };
+        if std::mem::take(&mut redraw) {
+            terminal.draw(draw)?;
+        }
 
         if let Some((session_id, current, renewed_at)) = &mut lease {
             if renewed_at.elapsed() >= Duration::from_secs((current.lease_seconds / 2).max(1)) {
@@ -733,6 +758,9 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     Err(error) => {
                         message = format!("lease 已失效：{error}。请选择会话重新附着。");
                         lease.take();
+                        event_cursor = None;
+                        event_stream = None;
+                        redraw = true;
                     }
                 }
             }
@@ -763,6 +791,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                             }
                             let sequence = item["sequence"].as_u64().unwrap_or(0);
                             if sequence > *cursor {
+                                redraw = true;
                                 *cursor = sequence;
                                 transcript_lines.push(ratatui::text::Line::raw(
                                     event_display_line(sequence, &item),
@@ -773,6 +802,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                             }
                         }
                         Ok(EventStreamMessage::Disconnected(error)) => {
+                            redraw = true;
                             message = format!("SSE 断开，正在按 cursor 重连：{error}");
                             event_stream = None;
                             break;
@@ -815,9 +845,12 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     }
                 }
                 if let Some(error) = replay_error {
-                    message = format!("历史事件同步失败：{error}");
+                    let notice = format!("历史事件同步失败：{error}");
+                    redraw |= replayed > 0 || message != notice;
+                    message = notice;
                 } else {
                     if replayed > 0 {
+                        redraw = true;
                         message = format!(
                             "已从 canonical history 补放 {replayed} 项，cursor={}",
                             *cursor
@@ -841,6 +874,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                             "succeeded" | "failed" | "cancelled" | "interrupted"
                         ) =>
                     {
+                        redraw = true;
                         let interrupted = status.status == "interrupted";
                         message = format!("Run {}: {}", request_id, status.status);
                         if interrupted {
@@ -879,14 +913,23 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         }
                     }
                     Ok(_) => {}
-                    Err(error) => message = format!("读取 run 状态失败：{error}"),
+                    Err(error) => {
+                        let notice = format!("读取 run 状态失败：{error}");
+                        redraw |= message != notice;
+                        message = notice;
+                    }
                 }
             }
         }
 
-        if !event::poll(Duration::from_millis(100))? {
+        if !event::poll(if redraw {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(100)
+        })? {
             continue;
         }
+        redraw = true;
         let key = match event::read()? {
             Event::Paste(text) if file_document.is_some() => {
                 if let Some(document) = file_document.as_mut() {
@@ -1541,8 +1584,13 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     };
                     if let Some(request_id) = pending_answer.clone() {
                         let answer = (!prompt.trim().is_empty()).then_some(prompt.as_str());
-                        match client.answer_input(session_id, &request_id, answer) {
-                            Ok(_) => {
+                        match crate::session_actions::SessionInputBackend::submit_answer(
+                            &client,
+                            session_id,
+                            &request_id,
+                            answer,
+                        ) {
+                            Ok(()) => {
                                 message = "已提交用户回答。".to_owned();
                                 pending_answer = None;
                                 prompt.clear();
@@ -1948,6 +1996,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 pending_recovery_replacement_id = None;
                 event_cursor = None;
                 event_stream = None;
+                transcript_lines.clear();
                 pending_answer = None;
                 pending_approval = None;
                 pending_request = None;
@@ -2392,6 +2441,33 @@ mod tests {
                 "last_sequence":0
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn daemon_editor_only_builds_viewport_rows_around_the_cursor() {
+        let contents = "first\n\n第三行\nfourth\n";
+        let mut document = DaemonDocument {
+            path: "test.txt".into(),
+            contents: contents.into(),
+            original: contents.into(),
+            revision: String::new(),
+            cursor: contents.find('三').unwrap(),
+        };
+        assert_eq!(
+            document.visible_lines(2).collect::<Vec<_>>(),
+            [("", false), ("第三行", true)]
+        );
+        assert_eq!(document.visible_lines(0).count(), 0);
+        document.cursor = contents.len();
+        assert_eq!(
+            document.visible_lines(2).collect::<Vec<_>>(),
+            [("fourth", false), ("", true)]
+        );
+        document.cursor = 0;
+        assert_eq!(
+            document.visible_lines(2).collect::<Vec<_>>(),
+            [("first", true), ("", false)]
         );
     }
 

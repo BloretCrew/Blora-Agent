@@ -494,6 +494,18 @@ impl SqliteStore {
         Ok(envelope)
     }
 
+    pub fn session_workspace_path(&self, session_id: &SessionId) -> Result<String> {
+        self.lock()
+            .query_row(
+                "SELECT workspace_path FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(BloraError::storage)?
+            .ok_or_else(|| BloraError::SessionNotFound(session_id.to_string()))
+    }
+
     pub fn load_events(&self, session_id: &SessionId) -> Result<Vec<EventEnvelope>> {
         self.load_events_after(session_id, 0)
     }
@@ -513,19 +525,22 @@ impl SqliteStore {
         after: u64,
         limit: usize,
     ) -> Result<Vec<EventEnvelope>> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT event_id, schema_version, session_id, run_id, turn_id, parent_event_id,
-                        causation_id, sequence, timestamp, actor, visibility, event_type, payload, metadata
-                 FROM events WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence ASC LIMIT ?3",
-            )
-            .map_err(BloraError::storage)?;
-        let rows = stmt
-            .query_map(
+        let Ok(after) = i64::try_from(after) else {
+            return Ok(Vec::new());
+        };
+        let rows = {
+            let conn = self.lock();
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT event_id, schema_version, session_id, run_id, turn_id, parent_event_id,
+                            causation_id, sequence, timestamp, actor, visibility, event_type, payload, metadata
+                     FROM events WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence ASC LIMIT ?3",
+                )
+                .map_err(BloraError::storage)?;
+            stmt.query_map(
                 params![
                     session_id.as_str(),
-                    after as i64,
+                    after,
                     i64::try_from(limit).unwrap_or(i64::MAX)
                 ],
                 |row| {
@@ -547,13 +562,11 @@ impl SqliteStore {
                     })
                 },
             )
-            .map_err(BloraError::storage)?;
-        let mut events = Vec::new();
-        for row in rows {
-            let row = row.map_err(BloraError::storage)?;
-            events.push(row.into_envelope()?);
-        }
-        Ok(events)
+            .map_err(BloraError::storage)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(BloraError::storage)?
+        };
+        rows.into_iter().map(EventRow::into_envelope).collect()
     }
 
     pub fn load_projection(&self, session_id: &SessionId) -> Result<SessionProjection> {

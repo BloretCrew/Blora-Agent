@@ -217,11 +217,8 @@ pub(super) fn bounded_path(state: &AppState, requested: &str) -> Result<PathBuf,
 }
 
 pub(super) fn session_workspace(state: &AppState, id: &SessionId) -> Result<PathBuf, ApiError> {
-    let projection = state.runtime.show_session(id)?;
-    let session = projection
-        .session
-        .ok_or_else(|| ApiError("session missing".to_owned()))?;
-    bounded_path(state, &session.workspace_path)
+    let workspace = state.runtime.session_workspace_path(id)?;
+    bounded_path(state, &workspace)
 }
 
 fn session(

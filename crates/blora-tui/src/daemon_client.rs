@@ -1236,7 +1236,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for (method_path, response_body) in [
+            for (index, (method_path, response_body)) in [
                 (
                     "GET /health",
                     r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
@@ -1247,11 +1247,22 @@ mod tests {
                     r#"{"resolved":"apr_test","allow":true}"#,
                 ),
                 ("POST /api/sessions/ses_test/input", r#"{"answered":true}"#),
+                ("POST /api/sessions/ses_test/input", r#"{"answered":true}"#),
                 ("POST /api/sessions/ses_test/steer", r#"{"queued":true}"#),
-            ] {
+            ].into_iter().enumerate() {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request = read_http_request(&mut stream);
                 assert!(request.starts_with(&format!("{method_path} HTTP/1.1")));
+                if method_path.ends_with("/input") {
+                    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                    let body: Value = serde_json::from_str(body).unwrap();
+                    assert_eq!(body["request_id"], "ask_test");
+                    if index == 3 {
+                        assert_eq!(body["answer"], "answer");
+                    } else {
+                        assert_eq!(body.get("answer"), Some(&Value::Null));
+                    }
+                }
                 assert!(
                     request
                         .to_ascii_lowercase()
@@ -1272,12 +1283,12 @@ mod tests {
             client.resolve_approval("apr_test/other?x", true).unwrap()["allow"],
             true
         );
-        assert_eq!(
-            client
-                .answer_input("ses_test", "ask_test", Some("answer"))
-                .unwrap()["answered"],
-            true
-        );
+        use crate::session_actions::SessionInputBackend;
+        assert!(client.submit_answer("invalid", "ask_test", None).is_err());
+        client
+            .submit_answer("ses_test", "ask_test", Some("answer"))
+            .unwrap();
+        client.submit_answer("ses_test", "ask_test", None).unwrap();
         assert_eq!(
             client.steer("ses_test", "next turn").unwrap()["queued"],
             true

@@ -26,10 +26,98 @@ impl SessionModeBackend for blora_runtime::Runtime {
     }
 }
 
+pub(crate) trait SessionInputBackend {
+    fn submit_answer(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        answer: Option<&str>,
+    ) -> Result<(), String>;
+}
+
+impl SessionInputBackend for blora_runtime::Runtime {
+    fn submit_answer(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        answer: Option<&str>,
+    ) -> Result<(), String> {
+        let id = blora_types::SessionId::parse(session_id).map_err(|error| error.to_string())?;
+        self.answer_input(&id, request_id, answer.map(str::to_owned))
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl SessionInputBackend for crate::daemon_client::DaemonClient {
+    fn submit_answer(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        answer: Option<&str>,
+    ) -> Result<(), String> {
+        let id = blora_types::SessionId::parse(session_id).map_err(|error| error.to_string())?;
+        self.answer_input(id.as_str(), request_id, answer)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use blora_storage::{CreateSession, SqliteStore};
+
+    #[test]
+    fn runtime_input_backend_does_not_answer_another_sessions_question() {
+        let runtime = blora_runtime::Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let make_session = || {
+            runtime
+                .create_session(CreateSession {
+                    title: None,
+                    workspace_path: "/tmp/input-backend".to_owned(),
+                    mode: Mode::Agent,
+                    parent_session_id: None,
+                })
+                .unwrap()
+        };
+        let first = make_session();
+        let second = make_session();
+        runtime
+            .append_event(
+                &first,
+                None,
+                blora_events::KnownPayload::InputRequested(blora_events::InputRequested {
+                    request_id: "ask_test".to_owned(),
+                    question: "Continue?".to_owned(),
+                    options: Vec::new(),
+                    call_id: None,
+                    questions: Vec::new(),
+                }),
+            )
+            .unwrap();
+        assert!(
+            runtime
+                .submit_answer(second.as_str(), "ask_test", None)
+                .is_err()
+        );
+        assert!(
+            runtime
+                .show_session(&first)
+                .unwrap()
+                .pending_input
+                .is_some()
+        );
+        runtime
+            .submit_answer(first.as_str(), "ask_test", None)
+            .unwrap();
+        assert!(
+            runtime
+                .show_session(&first)
+                .unwrap()
+                .pending_input
+                .is_none()
+        );
+    }
 
     #[test]
     fn runtime_mode_backend_reads_and_updates_only_the_requested_session() {

@@ -7582,7 +7582,7 @@ fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>) -> bool {
 }
 
 fn answer_question(
-    runtime: &Runtime,
+    backend: &dyn session_actions::SessionInputBackend,
     session_id: Option<&SessionId>,
     request_id: &str,
     answer: Option<String>,
@@ -7592,9 +7592,9 @@ fn answer_question(
         *status = i18n::tr("harness.no_session", "请先创建会话");
         return;
     };
-    *status = match runtime.answer_input(id, request_id, answer) {
+    *status = match backend.submit_answer(id.as_str(), request_id, answer.as_deref()) {
         Ok(()) => i18n::tr("question.sent", "已回答"),
-        Err(err) => err.to_string(),
+        Err(err) => err,
     };
 }
 

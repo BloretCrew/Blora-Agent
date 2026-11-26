@@ -667,6 +667,10 @@ impl Runtime {
         LocalBackend::new(policy).read_file(path)
     }
 
+    pub fn session_workspace_path(&self, session_id: &SessionId) -> Result<String> {
+        self.store.session_workspace_path(session_id)
+    }
+
     pub fn show_session(&self, session_id: &SessionId) -> Result<SessionProjection> {
         self.store.load_projection(session_id)
     }
