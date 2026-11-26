@@ -542,6 +542,32 @@ impl DaemonClient {
         self.get_json("/api/tui/preferences")
     }
 
+    pub fn session_editor_workspace(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, DaemonClientError> {
+        let response: Value =
+            self.get_json(&format!("/api/sessions/{session_id}/tui/editor-workspace"))?;
+        match response.get("state") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(state)) => Ok(Some(state.clone())),
+            Some(_) => Err(DaemonClientError::Decode(
+                "session editor workspace state must be a string or null".to_owned(),
+            )),
+        }
+    }
+
+    pub fn update_session_editor_workspace(
+        &self,
+        session_id: &str,
+        state: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.put_json(
+            &format!("/api/sessions/{session_id}/tui/editor-workspace"),
+            &serde_json::json!({"state":state}),
+        )
+    }
+
     pub fn update_tui_preferences(
         &self,
         reduce_motion: Option<bool>,
@@ -930,6 +956,65 @@ impl DaemonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_editor_workspace_client_uses_session_scoped_authenticated_routes() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (path, body) in [
+                (
+                    "GET /health",
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
+                ),
+                (
+                    "GET /api/sessions/ses_editor/tui/editor-workspace",
+                    r#"{"state":"{\"version\":1,\"documents\":[],\"active\":null}"}"#,
+                ),
+                (
+                    "PUT /api/sessions/ses_editor/tui/editor-workspace",
+                    r#"{"saved":true,"session_id":"ses_editor"}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request(&mut stream);
+                assert!(
+                    request.starts_with(&format!("{path} HTTP/1.1")),
+                    "{request}"
+                );
+                if path.contains("/api/") {
+                    assert!(
+                        request
+                            .to_ascii_lowercase()
+                            .contains("authorization: bearer editor-token")
+                    );
+                }
+                if path.starts_with("PUT") {
+                    let body: Value =
+                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    let state: Value =
+                        serde_json::from_str(body["state"].as_str().unwrap()).unwrap();
+                    assert_eq!(state["version"], 1);
+                    assert_eq!(state["documents"], serde_json::json!([]));
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let client =
+            DaemonClient::connect_with_token(endpoint, Some("editor-token".to_owned())).unwrap();
+        let state = client
+            .session_editor_workspace("ses_editor")
+            .unwrap()
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&state).unwrap()["version"], 1);
+        let result = client
+            .update_session_editor_workspace("ses_editor", &state)
+            .unwrap();
+        assert_eq!(result["saved"], true);
+        server.join().unwrap();
+    }
 
     #[test]
     fn session_summary_contract_requires_backend_identity_fields() {

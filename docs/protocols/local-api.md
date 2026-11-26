@@ -138,6 +138,8 @@ files 为当前目录下普通文件列表（name 文件名、path 绝对路径�
 
 `GET /api/workspace/list?path=相对路径&session=:id` 只列出这一层目录，供提问对话框里的文件夹和文件选择器使用。`path` 为空时按 `.` 处理。响应 `{path, entries}`。目录名以 `/` 结尾。拒绝绝对路径、`..` 和越出工作区的路径。
 
+`GET /api/sessions/:id/tui/editor-workspace` 与 `PUT` 仅通过 bearer-authenticated session 路由读取/保存该 session 的右栏编辑器位置元数据；存储 key 由 session ID 命名，不接受任意 workspace key。PUT body 为 `{state}`；state 必须为 version 1 JSON，≤128 KiB，最多 64 个文档，active/document 路径都必须是相对路径且不含 `..` 或 `.git`。此元数据不保存未写盘草稿或 undo history；本地 `RightPanel` 目前尚未接入这些 endpoint。
+
 ### Git
 
 所有 Git 接口以会话 workspace 为上下文，复用 Runtime，序列化服务器内 Git 操作。必须是允许范围内独立 Git 仓库；拒绝根外父仓库、根外 `.git` 符号链接和 `.git` 文件形式的 linked worktree/submodule（避免访问范围外 Git 管理目录）。

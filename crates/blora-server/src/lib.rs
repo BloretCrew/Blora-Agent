@@ -442,6 +442,10 @@ fn app(state: AppState) -> Router {
             "/api/tui/preferences",
             get(tui_preferences).post(update_tui_preferences),
         )
+        .route(
+            "/api/sessions/{id}/tui/editor-workspace",
+            get(session_editor_workspace).put(update_session_editor_workspace),
+        )
         .route("/api/login", post(login))
         .route(
             "/api/marketplace",
@@ -2956,6 +2960,101 @@ async fn tui_preferences(
 }
 
 #[derive(Deserialize)]
+struct SessionEditorWorkspaceBody {
+    state: String,
+}
+
+fn validate_editor_workspace_state(state: &str) -> Result<(), ApiError> {
+    if state.len() > 128 * 1024 {
+        return Err(ApiError(
+            "editor workspace state exceeds 128 KiB".to_owned(),
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(state)
+        .map_err(|_| ApiError("editor workspace state must be valid JSON".to_owned()))?;
+    if value["version"].as_u64() != Some(1) {
+        return Err(ApiError(
+            "unsupported editor workspace state version".to_owned(),
+        ));
+    }
+    let safe_relative = |value: &serde_json::Value| {
+        let path = std::path::Path::new(value.as_str()?);
+        (!path.as_os_str().is_empty()
+            && !path.is_absolute()
+            && path
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+            && !path
+                .components()
+                .any(|component| component.as_os_str() == ".git"))
+        .then_some(())
+    };
+    if let Some(active) = value.get("active").filter(|active| !active.is_null())
+        && safe_relative(active).is_none()
+    {
+        return Err(ApiError(
+            "editor workspace active path is invalid".to_owned(),
+        ));
+    }
+    if let Some(documents) = value.get("documents") {
+        let Some(documents) = documents.as_array() else {
+            return Err(ApiError(
+                "editor workspace documents must be an array".to_owned(),
+            ));
+        };
+        if documents.len() > 64 {
+            return Err(ApiError(
+                "editor workspace has more than 64 documents".to_owned(),
+            ));
+        }
+        if documents
+            .iter()
+            .any(|document| safe_relative(&document["path"]).is_none())
+        {
+            return Err(ApiError(
+                "editor workspace document path is invalid".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn session_editor_workspace(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = SessionId::parse(&id)?;
+    ensure_session(&state, &headers, &id)?;
+    let key = format!("daemon-session:{}", id.as_str());
+    let stored = state
+        .runtime
+        .tui_editor_workspace(&key)
+        .map_err(ApiError::from)?;
+    if let Some(value) = stored.as_deref() {
+        validate_editor_workspace_state(value)?;
+    }
+    Ok(Json(serde_json::json!({"state":stored})))
+}
+
+async fn update_session_editor_workspace(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<SessionEditorWorkspaceBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = SessionId::parse(&id)?;
+    ensure_session(&state, &headers, &id)?;
+    validate_editor_workspace_state(&body.state)?;
+    let key = format!("daemon-session:{}", id.as_str());
+    state
+        .runtime
+        .set_tui_editor_workspace(&key, &body.state)
+        .map_err(ApiError::from)?;
+    Ok(Json(serde_json::json!({"saved":true,"session_id":id})))
+}
+
+#[derive(Deserialize)]
 struct TuiPreferencesBody {
     reduce_motion: Option<bool>,
     message_roles: Option<bool>,
@@ -5409,6 +5508,101 @@ mod tests {
         assert_eq!(unchanged["onboarding_version"], 2);
         assert_eq!(unchanged["reduce_motion"], true);
         assert_eq!(unchanged["message_roles"], false);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_editor_workspace_state_is_bearer_protected_session_scoped_and_bounded() {
+        let h = OAuthHarness::new(false).await;
+        let (_, _, first_body) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"editor-state-first"})),
+                "",
+            )
+            .await;
+        let (_, _, second_body) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"editor-state-second"})),
+                "",
+            )
+            .await;
+        let first: serde_json::Value = serde_json::from_str(&first_body).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&second_body).unwrap();
+        let first_id = first["id"].as_str().unwrap();
+        let second_id = second["id"].as_str().unwrap();
+
+        let mut state = h.state.clone();
+        state.daemon_mode = true;
+        state.control_token = Some("editor-state-token".to_owned());
+        let daemon_harness = OAuthHarness::with_state(state).await;
+        let first_route = format!("/api/sessions/{first_id}/tui/editor-workspace");
+        let second_route = format!("/api/sessions/{second_id}/tui/editor-workspace");
+        assert_eq!(
+            daemon_harness.request(&first_route, "", None, "").await.0,
+            401
+        );
+        let (initial_status, _, initial_body) = daemon_harness
+            .request(&first_route, "", None, "editor-state-token")
+            .await;
+        assert_eq!(initial_status, 200, "{initial_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&initial_body).unwrap()["state"],
+            serde_json::Value::Null
+        );
+
+        let state = serde_json::json!({"version":1,"documents":[{"path":"src/main.rs","row":4,"column":2,"scroll":1,"horizontal":0}],"active":"src/main.rs"}).to_string();
+        let (save_status, save_body) = daemon_harness
+            .put_json(
+                &first_route,
+                serde_json::json!({"state":state}),
+                "editor-state-token",
+            )
+            .await;
+        assert_eq!(save_status, 200, "{save_body}");
+        assert_eq!(
+            h.state
+                .runtime
+                .tui_editor_workspace(&format!("daemon-session:{first_id}"))
+                .unwrap()
+                .as_deref(),
+            Some(state.as_str())
+        );
+        let (_, _, reread_body) = daemon_harness
+            .request(&first_route, "", None, "editor-state-token")
+            .await;
+        let reread: serde_json::Value = serde_json::from_str(&reread_body).unwrap();
+        let reread_state: serde_json::Value =
+            serde_json::from_str(reread["state"].as_str().unwrap()).unwrap();
+        assert_eq!(reread_state["active"], "src/main.rs");
+        let (_, _, isolated_body) = daemon_harness
+            .request(&second_route, "", None, "editor-state-token")
+            .await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&isolated_body).unwrap()["state"],
+            serde_json::Value::Null
+        );
+
+        let traversal = serde_json::json!({"version":1,"documents":[{"path":"../outside.rs"}],"active":"../outside.rs"}).to_string();
+        let (traversal_status, traversal_body) = daemon_harness
+            .put_json(
+                &first_route,
+                serde_json::json!({"state":traversal}),
+                "editor-state-token",
+            )
+            .await;
+        assert_eq!(traversal_status, 400, "{traversal_body}");
+        let oversized = "x".repeat(128 * 1024 + 1);
+        let (oversized_status, oversized_body) = daemon_harness
+            .put_json(
+                &first_route,
+                serde_json::json!({"state":oversized}),
+                "editor-state-token",
+            )
+            .await;
+        assert_eq!(oversized_status, 400, "{oversized_body}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
