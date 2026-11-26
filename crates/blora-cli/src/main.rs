@@ -1134,7 +1134,7 @@ fn format_run_request_status(record: &blora_storage::RunRequestRecord) -> String
 
 fn ensure_local_tui_backend(home: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     if daemon::read_discovery(home)?.is_some() {
-        return Err("the full local TUI cannot attach while the daemon owns this home; use `blora daemon attach` for the daemon viewer".into());
+        return Err("the full main TUI cannot yet attach to daemon-owned state; use `blora daemon attach` for the separate session viewer (sessions, run/approval/input, workspace editing, and Git; settings and other main-TUI panels are unsupported)".into());
     }
     Ok(())
 }
@@ -1485,9 +1485,14 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("cannot attach while the daemon owns this home")
+                .contains("full main TUI cannot yet attach")
         );
         assert!(error.to_string().contains("blora daemon attach"));
+        assert!(
+            error
+                .to_string()
+                .contains("settings and other main-TUI panels are unsupported")
+        );
         assert!(!dir.path().join("state.sqlite").exists());
     }
 
