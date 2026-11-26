@@ -654,10 +654,31 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             } else {
                 "Blora daemon viewer · ↑/↓ select · Enter attach · f fork · / search · n next · c new · R refresh · q quit"
             };
-            frame.render_widget(
-                List::new(items).block(Block::default().title(title).borders(Borders::ALL)),
-                chunks[0],
-            );
+            if lease.is_some()
+                && usage_view.is_none()
+                && git_view.is_none()
+                && file_document.is_none()
+                && !file_browser
+            {
+                let inner = Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .inner(chunks[0]);
+                frame.render_widget(Block::default().title(title).borders(Borders::ALL), chunks[0]);
+                crate::conversation::render_readonly_lines(
+                    frame,
+                    inner,
+                    &transcript_lines,
+                    0,
+                    None,
+                    &crate::theme::Theme::current(),
+                );
+            } else {
+                frame.render_widget(
+                    List::new(items).block(Block::default().title(title).borders(Borders::ALL)),
+                    chunks[0],
+                );
+            }
             frame.render_widget(
                 Paragraph::new(if let Some((_, page, range, _)) = usage_view.as_ref() {
                     format!(
