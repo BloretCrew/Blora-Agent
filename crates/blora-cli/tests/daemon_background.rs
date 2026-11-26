@@ -283,6 +283,118 @@ fn supervisor_restarts_crashed_daemon_and_stops_after_controlled_stop() {
 }
 
 #[test]
+fn supervisor_stops_after_configured_restart_limit() {
+    let temp = tempfile::tempdir().expect("temporary root");
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("create workspace");
+    let daemon = DaemonHome {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_blora")),
+        home: home.clone(),
+    };
+    let supervisor = Command::new(&daemon.binary)
+        .arg("--home")
+        .arg(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "daemon",
+            "supervise",
+            "--bind",
+            "127.0.0.1:0",
+            "--max-restarts",
+            "1",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn daemon supervisor");
+    let mut supervisor = SupervisorChild(supervisor);
+    let mut wait_pid = || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let record = std::fs::read(home.join("daemon.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            if let Some(record) = record
+                && let (Some(pid), Some(endpoint)) =
+                    (record["pid"].as_u64(), record["endpoint"].as_str())
+                && ureq::get(&format!("http://{endpoint}/health"))
+                    .call()
+                    .is_ok()
+            {
+                return pid as u32;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "supervisor did not publish daemon discovery"
+            );
+            assert!(
+                supervisor.0.try_wait().unwrap().is_none(),
+                "supervisor exited before daemon start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let first = wait_pid();
+    assert!(
+        Command::new("kill")
+            .args(["-9", &first.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let second_deadline = Instant::now() + Duration::from_secs(15);
+    let second = loop {
+        if let Some(record) = std::fs::read(home.join("daemon.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            && let (Some(pid), Some(endpoint)) = (
+                record["pid"].as_u64().map(|pid| pid as u32),
+                record["endpoint"].as_str(),
+            )
+            && pid != first
+            && ureq::get(&format!("http://{endpoint}/health"))
+                .call()
+                .is_ok()
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < second_deadline,
+            "supervisor did not perform its one allowed restart"
+        );
+        assert!(
+            supervisor.0.try_wait().unwrap().is_none(),
+            "supervisor exited before its allowed restart"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        Command::new("kill")
+            .args(["-9", &second.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = supervisor.0.try_wait().unwrap() {
+            assert!(
+                !status.success(),
+                "supervisor must report exhausted restart budget"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "supervisor ignored restart limit"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn background_start_status_stop_releases_home_for_cli_runtime() {
     let temp = tempfile::tempdir().expect("temporary root");
     let home = temp.path().join("home");
