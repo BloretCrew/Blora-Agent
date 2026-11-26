@@ -376,6 +376,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
         let _ = id;
     }
     let mut index = 0usize;
+    let picker_backend: &dyn session_picker::SessionPickerBackend = runtime;
     enable_raw_mode().map_err(blora_types::BloraError::exec)?;
     let mut stdout = stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide)
@@ -463,7 +464,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                     dialog.clamp_catalog_selected();
                 }
             }
-            refresh_sessions(runtime, &mut sessions, &mut index);
+            refresh_sessions_from(picker_backend, &mut sessions, &mut index);
             if session_job.as_ref().is_some_and(|job| job.is_finished()) {
                 if let Some(job) = session_job.take() {
                     let _ = job.join();
@@ -583,9 +584,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                     let request = picker.request(&sessions);
                     let tx = session_tx.clone();
                     let epoch = &session_epoch;
-                    session_job = Some(
-                        scope.spawn(move || session_picker::work(runtime, request, epoch, tx)),
-                    );
+                    session_job =
+                        Some(scope.spawn(move || {
+                            session_picker::work(picker_backend, request, epoch, tx)
+                        }));
                 }
             } else {
                 session_epoch.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
@@ -1456,7 +1458,11 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                 None,
                             ) {
                                 Ok(id) => {
-                                    refresh_sessions(runtime, &mut sessions, &mut index);
+                                    refresh_sessions_from(
+                                        picker_backend,
+                                        &mut sessions,
+                                        &mut index,
+                                    );
                                     if let Some(found) =
                                         sessions.iter().position(|item| item.id == id)
                                     {
@@ -4696,7 +4702,11 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                         None,
                                     ) {
                                         Ok(id) => {
-                                            refresh_sessions(runtime, &mut sessions, &mut index);
+                                            refresh_sessions_from(
+                                                picker_backend,
+                                                &mut sessions,
+                                                &mut index,
+                                            );
                                             if let Some(found) =
                                                 sessions.iter().position(|item| item.id == id)
                                             {
@@ -4870,7 +4880,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     result
 }
 
-fn refresh_sessions<B: session_picker::SessionPickerBackend + ?Sized>(
+fn refresh_sessions_from<B: session_picker::SessionPickerBackend + ?Sized>(
     backend: &B,
     sessions: &mut Vec<blora_storage::SessionSummary>,
     index: &mut usize,
@@ -5415,7 +5425,7 @@ fn open_project(
 ) {
     match create_session(runtime, path, Mode::Code, None) {
         Ok(id) => {
-            refresh_sessions(runtime, sessions, index);
+            refresh_sessions_from(runtime, sessions, index);
             *index = sessions
                 .iter()
                 .position(|session| session.id == id)
@@ -6760,7 +6770,7 @@ fn slash(
             "open with: blora --web   or   blora web --bind 127.0.0.1:8787".to_owned(),
         ),
         "reload" => {
-            refresh_sessions(runtime, sessions, index);
+            refresh_sessions_from(runtime, sessions, index);
             SlashOutcome::Status(format!("{} sessions", sessions.len()))
         }
         "next" => {
@@ -6815,7 +6825,7 @@ fn select_session(
     index: &mut usize,
     id: &SessionId,
 ) {
-    refresh_sessions(runtime, sessions, index);
+    refresh_sessions_from(runtime, sessions, index);
     if let Some(found) = sessions.iter().position(|item| item.id == *id) {
         *index = found;
     }

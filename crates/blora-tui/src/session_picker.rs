@@ -505,7 +505,7 @@ pub enum SearchCursor {
     Opaque(String),
 }
 
-pub trait SessionPickerBackend {
+pub trait SessionPickerBackend: Send + Sync {
     fn session_summaries(&self) -> Result<Vec<SessionSummary>, String>;
 
     fn session_message_previews(
