@@ -128,6 +128,8 @@ struct SessionListItem {
     status: String,
     updated_at: String,
     last_sequence: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_status: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1298,6 +1300,10 @@ async fn list_sessions(
             status: session.status.as_str().to_owned(),
             updated_at: session.updated_at.to_rfc3339(),
             last_sequence: session.last_sequence,
+            run_status: state
+                .daemon_mode
+                .then(|| session.latest_run_status.clone())
+                .flatten(),
         })
         .collect();
     Ok(Json(out))
@@ -4445,6 +4451,12 @@ mod tests {
             Some("pending-after-restart")
         );
         let daemon_harness = OAuthHarness::with_state(daemon_state).await;
+        let (list_status, _, list_body) = daemon_harness
+            .request("/api/sessions", "", None, "recovery-token")
+            .await;
+        assert_eq!(list_status, 200, "{list_body}");
+        let listed: serde_json::Value = serde_json::from_str(&list_body).unwrap();
+        assert_eq!(listed[0]["run_status"], "interrupted");
         let (answer_status, _, answer_body) = daemon_harness
             .request(
                 &format!("/api/sessions/{session_id}/input"),

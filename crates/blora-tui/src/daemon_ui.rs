@@ -39,7 +39,7 @@ impl ViewerSessionRow {
             id: summary.id,
             title: summary.title,
             status: Some(summary.status),
-            run_status: None,
+            run_status: summary.run_status,
             last_sequence: summary.last_sequence,
             preview: None,
             search_context: None,
@@ -61,6 +61,8 @@ impl ViewerSessionRow {
     fn displayed_status(&self) -> &str {
         if self.status.as_deref() == Some("archived") {
             "archived"
+        } else if self.status.is_none() {
+            "搜索命中"
         } else {
             self.run_status.as_deref().unwrap_or("idle")
         }
@@ -2187,8 +2189,11 @@ mod tests {
             status: "archived".to_owned(),
             updated_at: "2026-11-26T01:00:00Z".to_owned(),
             last_sequence: 12,
+            run_status: Some("running".to_owned()),
         });
         assert_eq!(row.displayed_status(), "archived");
+        row.status = Some("active".to_owned());
+        assert_eq!(row.displayed_status(), "running");
         row.run_status = Some("completed".to_owned());
         row.preview = Some("last assistant preview".to_owned());
         assert_eq!(row.displayed_preview(), "last assistant preview");
@@ -2206,6 +2211,7 @@ mod tests {
             panic!("one search hit produces one typed row");
         };
         assert_eq!(search_row.id, "ses_search");
+        assert_eq!(search_row.displayed_status(), "搜索命中");
         assert_eq!(search_row.displayed_preview(), "user: matching text");
     }
 

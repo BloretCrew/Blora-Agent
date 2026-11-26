@@ -45,6 +45,8 @@ pub struct DaemonSessionSummary {
     pub status: String,
     pub updated_at: String,
     pub last_sequence: u64,
+    #[serde(default)]
+    pub run_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

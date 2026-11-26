@@ -264,7 +264,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             for body in [
                 r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
-                r#"[{"id":"ses_picker","title":"picker","workspace_path":"/workspace/picker","mode":"code","status":"active","updated_at":"2026-11-26T01:00:00Z","last_sequence":9}]"#,
+                r#"[{"id":"ses_picker","title":"picker","workspace_path":"/workspace/picker","mode":"code","status":"active","updated_at":"2026-11-26T01:00:00Z","last_sequence":9,"run_status":"running"}]"#,
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request = read_picker_http_request(&mut stream);
@@ -286,6 +286,7 @@ mod tests {
         assert_eq!(rows[0].mode, blora_types::Mode::Code);
         assert_eq!(rows[0].status, blora_types::SessionStatus::Active);
         assert_eq!(rows[0].last_sequence, 9);
+        assert_eq!(rows[0].latest_run_status.as_deref(), Some("running"));
         server.join().unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -579,6 +580,7 @@ impl SessionPickerBackend for crate::daemon_client::DaemonClient {
                         .map_err(|error| error.to_string())?
                         .with_timezone(&chrono::Utc),
                     last_sequence: summary.last_sequence,
+                    latest_run_status: summary.run_status,
                 })
             })
             .collect()

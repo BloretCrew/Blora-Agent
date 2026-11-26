@@ -95,6 +95,7 @@ pub struct SessionSummary {
     pub status: SessionStatus,
     pub updated_at: DateTime<Utc>,
     pub last_sequence: u64,
+    pub latest_run_status: Option<String>,
 }
 
 pub struct SqliteStore {
@@ -584,7 +585,50 @@ impl SqliteStore {
                                   WHERE e.session_id = s.id AND e.event_type = 'session.title.changed'
                                   ORDER BY e.sequence DESC LIMIT 1), s.title),
                         s.workspace_path, s.mode, s.status, s.updated_at,
-                        COALESCE((SELECT MAX(sequence) FROM events e WHERE e.session_id = s.id), 0)
+                        COALESCE((SELECT MAX(sequence) FROM events e WHERE e.session_id = s.id), 0),
+                        CASE
+                            WHEN (SELECT latest.status FROM run_requests latest
+                                  WHERE latest.session_id = s.id
+                                  ORDER BY latest.accepted_at DESC, latest.request_id DESC LIMIT 1) = 'interrupted'
+                              OR EXISTS (
+                                  SELECT 1 FROM run_requests rr
+                                  WHERE rr.session_id = s.id AND rr.status = 'interrupted'
+                                    AND rr.run_id = (SELECT r.id FROM runs r WHERE r.session_id = s.id
+                                                     ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                              ) THEN 'interrupted'
+                            WHEN EXISTS (
+                                SELECT 1 FROM events approval
+                                WHERE approval.session_id = s.id
+                                  AND approval.event_type = 'approval.requested'
+                                  AND approval.run_id = (SELECT r.id FROM runs r WHERE r.session_id = s.id
+                                                         ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM events resolved
+                                      WHERE resolved.session_id = s.id
+                                        AND resolved.run_id = approval.run_id
+                                        AND resolved.event_type = 'approval.resolved'
+                                        AND resolved.sequence > approval.sequence
+                                  )
+                            ) THEN 'waiting_approval'
+                            WHEN EXISTS (
+                                SELECT 1 FROM events requested
+                                WHERE requested.session_id = s.id
+                                  AND requested.event_type = 'input.requested'
+                                  AND requested.run_id = (SELECT r.id FROM runs r WHERE r.session_id = s.id
+                                                          ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM events provided
+                                      WHERE provided.session_id = s.id
+                                        AND provided.run_id = requested.run_id
+                                        AND provided.event_type = 'input.provided'
+                                        AND json_extract(provided.payload, '$.request_id') =
+                                            json_extract(requested.payload, '$.request_id')
+                                        AND provided.sequence > requested.sequence
+                                  )
+                            ) THEN 'waiting_input'
+                            ELSE (SELECT r.status FROM runs r WHERE r.session_id = s.id
+                                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                        END
                  FROM sessions s
                  ORDER BY s.updated_at DESC",
             )
@@ -599,13 +643,22 @@ impl SqliteStore {
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, i64>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })
             .map_err(BloraError::storage)?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, title, workspace_path, mode, status, updated_at, last_sequence) =
-                row.map_err(BloraError::storage)?;
+            let (
+                id,
+                title,
+                workspace_path,
+                mode,
+                status,
+                updated_at,
+                last_sequence,
+                latest_run_status,
+            ) = row.map_err(BloraError::storage)?;
             out.push(SessionSummary {
                 id: SessionId::parse(&id)?,
                 title,
@@ -614,6 +667,7 @@ impl SqliteStore {
                 status: SessionStatus::parse(&status)?,
                 updated_at: parse_time(&updated_at)?,
                 last_sequence: u64::try_from(last_sequence).unwrap_or(0),
+                latest_run_status,
             });
         }
         Ok(out)
@@ -1615,10 +1669,9 @@ mod tests {
             id
         };
         let store = SqliteStore::open(&path).unwrap();
-        assert_eq!(
-            store.list_sessions().unwrap()[0].title.as_deref(),
-            Some("手动标题")
-        );
+        let summary = store.list_sessions().unwrap().remove(0);
+        assert_eq!(summary.title.as_deref(), Some("手动标题"));
+        assert_eq!(summary.latest_run_status, None);
         assert_eq!(
             store
                 .load_projection(&id)
@@ -1628,6 +1681,150 @@ mod tests {
                 .title
                 .as_deref(),
             Some("手动标题")
+        );
+    }
+
+    #[test]
+    fn session_summaries_include_latest_run_and_interrupted_ledger_status() {
+        use blora_events::{RunCreated, RunStarted};
+        use blora_types::{RunId, TurnId, Visibility};
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let session_id = store
+            .create_session(CreateSession {
+                title: Some("run-status".to_owned()),
+                workspace_path: "/tmp/run-status".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let run_id = RunId::generate();
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::RunCreated(RunCreated {
+                        mode: Mode::Code,
+                        model: None,
+                        permission_mode: None,
+                    }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate()),
+            )
+            .unwrap();
+        let last_sequence = store.last_sequence(&session_id).unwrap();
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::RunStarted(RunStarted { model: None }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate())
+                .with_visibility(Visibility::User),
+            )
+            .unwrap();
+        assert_eq!(last_sequence + 1, store.last_sequence(&session_id).unwrap());
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("running")
+        );
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::InputRequested(blora_events::InputRequested {
+                        request_id: "ask-run-status".to_owned(),
+                        question: "Continue?".to_owned(),
+                        options: Vec::new(),
+                        call_id: None,
+                        questions: Vec::new(),
+                    }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("waiting_input")
+        );
+        let approval_id = blora_types::ApprovalId::generate();
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::ApprovalRequested(blora_events::ApprovalRequested {
+                        approval_id: approval_id.clone(),
+                        capability: "file.write".to_owned(),
+                        summary: "write a file".to_owned(),
+                        policy_version: 1,
+                    }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("waiting_approval")
+        );
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::ApprovalResolved(blora_events::ApprovalResolved {
+                        approval_id,
+                        decision: "allow".to_owned(),
+                    }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("waiting_input")
+        );
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::InputProvided(blora_events::InputProvided {
+                        request_id: "ask-run-status".to_owned(),
+                        answer: Some("yes".to_owned()),
+                    }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("running")
+        );
+        store
+            .reserve_run_request(&session_id, "unassociated-interrupted", "hash")
+            .unwrap();
+        store
+            .finish_run_request(&session_id, "unassociated-interrupted", None, "interrupted")
+            .unwrap();
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("interrupted")
         );
     }
 

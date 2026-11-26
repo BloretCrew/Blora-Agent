@@ -3971,6 +3971,7 @@ mod tests {
             status: blora_types::SessionStatus::Active,
             updated_at: chrono::Utc::now(),
             last_sequence: 0,
+            latest_run_status: None,
         }];
         panel.chat.as_mut().unwrap().insert("@");
         panel.sync_mentions(&sessions);
