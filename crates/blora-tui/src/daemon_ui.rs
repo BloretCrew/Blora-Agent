@@ -130,21 +130,14 @@ fn list_sessions(client: &DaemonClient) -> Result<Vec<ViewerSessionRow>, DaemonC
 }
 
 fn daemon_usage_lines(
-    activity: &DaemonUsageActivity,
+    activity: &blora_storage::UsageActivity,
     page: usize,
     range: usize,
     width: u16,
     height: u16,
     scroll: usize,
 ) -> Vec<String> {
-    let summary = crate::usage_stats::summarize(
-        &blora_storage::UsageActivity {
-            samples: activity.samples.clone(),
-            sessions: activity.sessions.clone(),
-        },
-        range,
-        chrono::Utc::now().date_naive(),
-    );
+    let summary = crate::usage_stats::summarize(activity, range, chrono::Utc::now().date_naive());
     let theme = crate::theme::Theme::current();
     let rendered = if page == 0 {
         crate::usage_stats::overview(&summary, width as usize, &theme)
@@ -570,7 +563,17 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 .constraints([Constraint::Min(5), Constraint::Length(3)])
                 .split(frame.area());
             let items = if let Some((activity, page, range, scroll)) = &usage_view {
-                daemon_usage_lines(activity, *page, *range, chunks[0].width, chunks[0].height, *scroll)
+                daemon_usage_lines(
+                    &blora_storage::UsageActivity {
+                        samples: activity.samples.clone(),
+                        sessions: activity.sessions.clone(),
+                    },
+                    *page,
+                    *range,
+                    chunks[0].width,
+                    chunks[0].height,
+                    *scroll,
+                )
                     .into_iter()
                     .map(ListItem::new)
                     .collect::<Vec<_>>()

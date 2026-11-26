@@ -19,6 +19,7 @@ mod session_mentions;
 mod session_picker;
 mod slash;
 mod theme;
+pub mod usage_backend;
 mod usage_stats;
 mod view;
 
@@ -1315,7 +1316,11 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                         range: 0,
                                         fullscreen: false,
                                         minimized: false,
-                                        activity: runtime.usage_activity().unwrap_or_default(),
+                                        activity:
+                                            usage_backend::UsageActivityBackend::usage_activity(
+                                                runtime, 100_000,
+                                            )
+                                            .unwrap_or_default(),
                                     });
                                     dialog_stack.activate(DialogId::Context);
                                 }
@@ -4230,7 +4235,11 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                         range: 0,
                                         fullscreen: false,
                                         minimized: false,
-                                        activity: runtime.usage_activity().unwrap_or_default(),
+                                        activity:
+                                            usage_backend::UsageActivityBackend::usage_activity(
+                                                runtime, 100_000,
+                                            )
+                                            .unwrap_or_default(),
                                     });
                                     continue;
                                 }
@@ -7445,8 +7454,11 @@ mod git_status_tests {
     }
 }
 
-fn refresh_context_activity(runtime: &Runtime, dialog: &mut view::ContextDialog) {
-    if let Ok(activity) = runtime.usage_activity() {
+fn refresh_context_activity<B: usage_backend::UsageActivityBackend + ?Sized>(
+    backend: &B,
+    dialog: &mut view::ContextDialog,
+) {
+    if let Ok(activity) = backend.usage_activity(100_000) {
         dialog.activity = activity;
     }
 }
