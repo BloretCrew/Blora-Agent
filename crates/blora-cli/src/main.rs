@@ -282,6 +282,12 @@ enum SessionCommands {
     Show {
         id: String,
     },
+    /// Read-only session listing from the active daemon (never opens local Runtime).
+    DaemonList,
+    /// Read-only session snapshot from the active daemon (never opens local Runtime).
+    DaemonShow {
+        id: String,
+    },
     Replay {
         id: String,
     },
@@ -486,6 +492,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Some(Commands::Session {
+            command: SessionCommands::DaemonList,
+        }) => {
+            let home = resolve_home(cli.home.as_deref())?;
+            println!("{}", daemon_session_query(&home, None)?);
+            Ok(())
+        }
+        Some(Commands::Session {
+            command: SessionCommands::DaemonShow { id },
+        }) => {
+            let home = resolve_home(cli.home.as_deref())?;
+            println!("{}", daemon_session_query(&home, Some(&id))?);
+            Ok(())
+        }
+        Some(Commands::Session {
             command: SessionCommands::RunStatus { session, request },
         }) => {
             let home = resolve_home(cli.home.as_deref())?;
@@ -513,6 +533,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Some(other) => {
+            if let Commands::Session { command } = &other {
+                let home = resolve_home(cli.home.as_deref())?;
+                local_session_command_error(&home, command)?;
+            }
             let runtime = Runtime::new(open_store(cli.home.as_deref())?);
             dispatch(runtime, other, cli.workspace)
         }
@@ -533,6 +557,9 @@ fn dispatch(
         | Commands::Backup { .. }
         | Commands::Restore { .. }
         | Commands::Usage { .. }
+        | Commands::Session {
+            command: SessionCommands::DaemonList | SessionCommands::DaemonShow { .. },
+        }
         | Commands::Gateway { .. }
         | Commands::User { .. }
         | Commands::Plugin { .. }
@@ -631,6 +658,9 @@ fn dispatch(
                     parent_session_id: None,
                 })?;
                 println!("{id}");
+            }
+            SessionCommands::DaemonList | SessionCommands::DaemonShow { .. } => {
+                unreachable!("daemon-only session commands are handled before Runtime dispatch")
             }
             SessionCommands::List => {
                 for session in runtime.list_sessions()? {
@@ -978,6 +1008,21 @@ fn last_assistant(
         .unwrap_or_default())
 }
 
+fn local_session_command_error(
+    home: &std::path::Path,
+    command: &SessionCommands,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if daemon::read_discovery(home)?.is_some()
+        && matches!(
+            command,
+            SessionCommands::List | SessionCommands::Show { .. } | SessionCommands::Replay { .. }
+        )
+    {
+        return Err("local session list/show is unavailable while daemon owns this home; use `session daemon-list` or `session daemon-show <id>` for read-only daemon data".into());
+    }
+    Ok(())
+}
+
 fn usage_summary(
     home: &std::path::Path,
     session: Option<&str>,
@@ -1091,6 +1136,88 @@ fn start_daemon_background(
     _bind: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     Err("background daemon start is currently supported on Unix only".into())
+}
+
+fn connect_required_daemon(
+    home: &std::path::Path,
+) -> Result<blora_tui::daemon_client::DaemonClient, Box<dyn std::error::Error>> {
+    if daemon::read_discovery(home)?.is_none() {
+        return Err(
+            "daemon is not running; daemon-only session command will not open local Runtime".into(),
+        );
+    }
+    Ok(blora_tui::daemon_client::DaemonClient::connect_discovered(
+        home,
+    )?)
+}
+
+fn daemon_session_query(
+    home: &std::path::Path,
+    session: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let client = connect_required_daemon(home)?;
+    match session {
+        Some(id) => {
+            let id = SessionId::parse(id)?;
+            Ok(format_daemon_session_snapshot(
+                &client.show_session(id.as_str())?,
+            ))
+        }
+        None => Ok(format_daemon_session_list(
+            &client.list_session_summaries()?,
+        )),
+    }
+}
+
+fn format_daemon_session_list(
+    sessions: &[blora_tui::daemon_client::DaemonSessionSummary],
+) -> String {
+    sessions
+        .iter()
+        .map(|session| {
+            format!(
+                "{}  {}  {}  {}  seq={}",
+                session.id,
+                session.status,
+                session.mode,
+                session.title.as_deref().unwrap_or("-"),
+                session.last_sequence
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_daemon_session_snapshot(snapshot: &blora_tui::daemon_client::SessionSnapshot) -> String {
+    let mut lines = vec![format!(
+        "{}  {}  {}  {}  seq={}",
+        snapshot.id,
+        snapshot.status,
+        snapshot.mode,
+        snapshot.title.as_deref().unwrap_or("-"),
+        snapshot.last_sequence
+    )];
+    lines.extend(snapshot.transcript.iter().map(|item| {
+        let detail = match item.details.as_ref() {
+            Some(blora_tui::daemon_client::SessionTranscriptDetails::Tools { calls }) => calls
+                .iter()
+                .map(|call| format!("{} ({})", call.name, call.status))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Some(blora_tui::daemon_client::SessionTranscriptDetails::Question {
+                status, ..
+            }) => {
+                format!("({status})")
+            }
+            None => String::new(),
+        };
+        if detail.is_empty() {
+            format!("{}: {}", item.kind, item.text)
+        } else {
+            format!("{} {}: {}", item.kind, detail, item.text)
+        }
+    }));
+    lines.join("\n")
 }
 
 fn format_daemon_run_request_status(status: &blora_tui::daemon_client::RunRequestStatus) -> String {
@@ -1665,6 +1792,85 @@ mod tests {
         bytes.resize(start + body_len, 0);
         stream.read_exact(&mut bytes[start..]).unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn local_session_list_fails_closed_when_daemon_owns_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(
+            dir.path().join("daemon.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "pid": std::process::id(),
+                "endpoint": listener.local_addr().unwrap().to_string(),
+                "protocol_version": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for command in [
+            SessionCommands::List,
+            SessionCommands::Show {
+                id: "ses_local".to_owned(),
+            },
+            SessionCommands::Replay {
+                id: "ses_local".to_owned(),
+            },
+        ] {
+            let error = local_session_command_error(dir.path(), &command).unwrap_err();
+            assert!(error.to_string().contains("session daemon-list"));
+        }
+        assert!(!dir.path().join("state.sqlite").exists());
+    }
+
+    #[test]
+    fn daemon_only_session_commands_fail_closed_without_local_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = connect_required_daemon(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("daemon is not running"));
+        assert!(error.to_string().contains("will not open local Runtime"));
+        assert!(!dir.path().join("state.sqlite").exists());
+        assert!(matches!(
+            Cli::try_parse_from(["blora", "session", "daemon-show", "ses_remote"])
+                .unwrap()
+                .command,
+            Some(Commands::Session {
+                command: SessionCommands::DaemonShow { ref id }
+            }) if id == "ses_remote"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["blora", "session", "daemon-list"])
+                .unwrap()
+                .command,
+            Some(Commands::Session {
+                command: SessionCommands::DaemonList
+            })
+        ));
+    }
+
+    #[test]
+    fn daemon_session_snapshot_formatter_uses_only_safe_transcript_details() {
+        let snapshot: blora_tui::daemon_client::SessionSnapshot = serde_json::from_value(
+            serde_json::json!({
+                "id":"ses_safe",
+                "title":"safe snapshot",
+                "workspace_path":"/workspace",
+                "mode":"code",
+                "status":"active",
+                "last_sequence":2,
+                "run_status":"succeeded",
+                "transcript":[
+                    {"kind":"assistant","text":"hello"},
+                    {"kind":"tools","text":"read_file completed","details":{"type":"tools","calls":[{"name":"read_file","status":"completed"}]}}
+                ]
+            })
+        ).unwrap();
+        let output = format_daemon_session_snapshot(&snapshot);
+        assert!(output.contains("ses_safe"));
+        assert!(output.contains("assistant: hello"));
+        assert!(output.contains("read_file (completed)"));
+        assert!(!output.contains("arguments"));
+        assert!(!output.contains("output"));
     }
 
     #[test]
