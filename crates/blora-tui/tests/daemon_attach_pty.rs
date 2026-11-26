@@ -486,6 +486,18 @@ fn default_entry_attaches_to_existing_daemon_and_runs_a_session() {
     wait_for("Workspace ·", &mut parser);
     send_to_pty(&mut writer, b"\x1b");
     wait_for("Session ·", &mut parser);
+    let editor_state: serde_json::Value = ureq::get(&format!(
+        "http://{endpoint}/api/sessions/{session_id}/tui/editor-workspace"
+    ))
+    .set("Authorization", &format!("Bearer {token}"))
+    .call()
+    .unwrap()
+    .into_json()
+    .unwrap();
+    let editor_state: serde_json::Value =
+        serde_json::from_str(editor_state["state"].as_str().unwrap()).unwrap();
+    assert_eq!(editor_state["active"], "edit.txt");
+    assert_eq!(editor_state["documents"][0]["path"], "edit.txt");
     send_to_pty(&mut writer, b"p");
     send_to_pty(&mut writer, b"default viewer run");
     send_to_pty(&mut writer, b"\r");

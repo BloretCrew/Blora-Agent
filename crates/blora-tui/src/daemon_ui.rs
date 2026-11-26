@@ -87,6 +87,19 @@ fn hydrate_previews(client: &DaemonClient, sessions: &mut [Value]) {
     }
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct DaemonWorkspaceState {
+    version: u32,
+    documents: Vec<DaemonWorkspaceDocument>,
+    active: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DaemonWorkspaceDocument {
+    path: String,
+    cursor: usize,
+}
+
 struct DaemonFilePreview {
     path: String,
     lines: Vec<String>,
@@ -150,6 +163,53 @@ impl DaemonDocument {
                 .map_or(0, char::len_utf8);
         self.contents.replace_range(self.cursor..end, "");
     }
+}
+
+fn remember_editor_document(state: &mut DaemonWorkspaceState, document: &DaemonDocument) {
+    state.version = 1;
+    state.active = Some(document.path.clone());
+    if let Some(saved) = state
+        .documents
+        .iter_mut()
+        .find(|saved| saved.path == document.path)
+    {
+        saved.cursor = document.cursor;
+    } else {
+        if state.documents.len() >= 64 {
+            state.documents.remove(0);
+        }
+        state.documents.push(DaemonWorkspaceDocument {
+            path: document.path.clone(),
+            cursor: document.cursor,
+        });
+    }
+}
+
+fn save_daemon_workspace_state(
+    client: &DaemonClient,
+    session_id: &str,
+    state: &DaemonWorkspaceState,
+) -> Result<(), String> {
+    let serialized = serde_json::to_string(state).map_err(|error| error.to_string())?;
+    client
+        .update_session_editor_workspace(session_id, &serialized)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn restored_editor_cursor(state: &DaemonWorkspaceState, path: &str, contents: &str) -> usize {
+    let Some(document) = state
+        .documents
+        .iter()
+        .find(|document| document.path == path)
+    else {
+        return 0;
+    };
+    let mut cursor = document.cursor.min(contents.len());
+    while !contents.is_char_boundary(cursor) {
+        cursor = cursor.saturating_sub(1);
+    }
+    cursor
 }
 
 fn workspace_entry_names(response: &Value) -> Vec<String> {
@@ -397,6 +457,10 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     let mut event_stream: Option<(String, std::sync::mpsc::Receiver<EventStreamMessage>)> = None;
     let mut transcript_lines: Vec<String> = Vec::new();
     let mut file_browser = false;
+    let mut workspace_state = DaemonWorkspaceState {
+        version: 1,
+        ..DaemonWorkspaceState::default()
+    };
     let mut workspace_path = String::new();
     let mut workspace_entries: Vec<String> = Vec::new();
     let mut workspace_selection = 0usize;
@@ -789,16 +853,34 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         "草稿尚未保存；Ctrl+S 保存，Ctrl+Q 明确放弃，Esc 保留在编辑器。".to_owned();
                 }
                 KeyCode::Esc => {
+                    if let Some((session_id, _, _)) = lease.as_ref() {
+                        remember_editor_document(&mut workspace_state, document);
+                        if let Err(error) =
+                            save_daemon_workspace_state(&client, session_id, &workspace_state)
+                        {
+                            message = format!("editor 位置状态未保存：{error}");
+                        } else {
+                            message = "已返回文件预览；位置状态已保存。".to_owned();
+                        }
+                    }
                     file_document = None;
-                    message = "已返回文件预览。".to_owned();
                 }
                 KeyCode::Char('q')
                     if key
                         .modifiers
                         .contains(crossterm::event::KeyModifiers::CONTROL) =>
                 {
+                    if let Some((session_id, _, _)) = lease.as_ref() {
+                        remember_editor_document(&mut workspace_state, document);
+                        if let Err(error) =
+                            save_daemon_workspace_state(&client, session_id, &workspace_state)
+                        {
+                            message = format!("草稿已放弃；editor 位置状态未保存：{error}");
+                        } else {
+                            message = "已明确放弃未保存草稿；editor 位置状态已保存。".to_owned();
+                        }
+                    }
                     file_document = None;
-                    message = "已明确放弃未保存文件草稿。".to_owned();
                 }
                 KeyCode::Char('s')
                     if key
@@ -825,6 +907,10 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                                 .unwrap_or(&document.revision)
                                 .to_owned();
                             document.original = document.contents.clone();
+                            remember_editor_document(&mut workspace_state, document);
+                            let state_save_error =
+                                save_daemon_workspace_state(&client, session_id, &workspace_state)
+                                    .err();
                             if let Some(preview) = file_preview.as_mut() {
                                 if preview.path == document.path {
                                     preview.contents = document.contents.clone();
@@ -838,6 +924,9 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                                 }
                             }
                             message = format!("已保存 {}。", document.path);
+                            if let Some(error) = state_save_error {
+                                message.push_str(&format!(" editor 位置状态保存失败：{error}"));
+                            }
                         }
                         Err(error) => {
                             message = format!(
@@ -987,7 +1076,8 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         message = "该文件超过编辑大小限制或包含二进制内容，保持只读。".to_owned();
                         continue;
                     }
-                    let cursor = 0;
+                    let cursor =
+                        restored_editor_cursor(&workspace_state, &preview.path, &preview.contents);
                     file_document = Some(DaemonDocument {
                         path: preview.path.clone(),
                         contents: preview.contents.clone(),
@@ -1745,7 +1835,22 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         workspace_selection = 0;
                         file_preview = None;
                         file_browser = true;
-                        message = "workspace 根目录（目录以 / 结尾）。".to_owned();
+                        workspace_state = DaemonWorkspaceState {
+                            version: 1,
+                            ..DaemonWorkspaceState::default()
+                        };
+                        message = match client.session_editor_workspace(session_id) {
+                            Ok(Some(raw)) => match serde_json::from_str::<DaemonWorkspaceState>(&raw) {
+                                Ok(saved) if saved.version == 1 => {
+                                    workspace_state = saved;
+                                    "workspace 根目录（目录以 / 结尾）；已恢复文件位置。".to_owned()
+                                }
+                                Ok(_) => "editor workspace state version unsupported; position restore skipped".to_owned(),
+                                Err(error) => format!("editor workspace state malformed; restore skipped: {error}"),
+                            },
+                            Ok(None) => "workspace 根目录（目录以 / 结尾）。".to_owned(),
+                            Err(error) => format!("workspace 已打开，但 editor state 读取失败：{error}"),
+                        };
                     }
                     Err(error) => message = format!("读取 workspace 失败：{error}"),
                 }
