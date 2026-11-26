@@ -31,6 +31,7 @@
 ```bash
 cargo test --workspace
 cargo run -p blora-cli --                  # 有 daemon 时附着有限 viewer；否则为旧本地 TUI
+cargo run -p blora-cli -- tui              # 显式请求旧本地完整 TUI；home 已被 daemon 占用时安全拒绝
 cargo run -p blora-cli -- --web            # Web UI，默认 http://127.0.0.1:8787
 cargo run -p blora-cli -- web              # 同上
 cargo run -p blora-cli -- daemon start      # 前台启动 loopback daemon

@@ -475,6 +475,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 github::run(&runtime, event, token, dry_run, cli.workspace)
             }
         },
+        Some(Commands::Tui { workspace }) => {
+            let home = resolve_home(cli.home.as_deref())?;
+            ensure_local_tui_backend(&home)?;
+            let runtime = Runtime::new(open_store(Some(&home))?);
+            let workspace = workspace
+                .or(cli.workspace)
+                .unwrap_or(std::env::current_dir()?);
+            blora_tui::run(&runtime, &workspace)?;
+            Ok(())
+        }
         Some(Commands::Session {
             command: SessionCommands::RunStatus { session, request },
         }) => {
@@ -1122,6 +1132,13 @@ fn format_run_request_status(record: &blora_storage::RunRequestRecord) -> String
     output
 }
 
+fn ensure_local_tui_backend(home: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    if daemon::read_discovery(home)?.is_some() {
+        return Err("the full local TUI cannot attach while the daemon owns this home; use `blora daemon attach` for the daemon viewer".into());
+    }
+    Ok(())
+}
+
 fn verify_daemon_health(
     endpoint: SocketAddr,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
@@ -1446,6 +1463,33 @@ fn open_store_daemon_owner(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn explicit_local_tui_refuses_to_open_a_second_runtime_while_daemon_is_live() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_local_tui_backend(dir.path()).unwrap();
+        assert!(!dir.path().join("state.sqlite").exists());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let record = serde_json::json!({
+            "pid":std::process::id(),
+            "endpoint":listener.local_addr().unwrap().to_string(),
+            "protocol_version":1
+        });
+        std::fs::write(
+            dir.path().join("daemon.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let error = ensure_local_tui_backend(dir.path()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot attach while the daemon owns this home")
+        );
+        assert!(error.to_string().contains("blora daemon attach"));
+        assert!(!dir.path().join("state.sqlite").exists());
+    }
 
     #[cfg(windows)]
     #[test]
