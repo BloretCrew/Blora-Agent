@@ -18,8 +18,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use serde_json::Value;
 
 use crate::daemon_client::{
-    ClientLease, DaemonClient, DaemonClientError, DaemonSessionSummary, DaemonUsageActivity,
-    EventStreamMessage, SessionSnapshot, SessionTranscriptDetails,
+    ClientLease, DaemonClient, DaemonClientError, DaemonSessionSummary, EventStreamMessage,
+    SessionSnapshot, SessionTranscriptDetails,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -551,8 +551,8 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     let mut git_commit_message = String::new();
     let mut git_sync_mode = 0u8;
     let mut git_sync_direction: Option<String> = None;
-    let mut usage_view: Option<(DaemonUsageActivity, usize, usize, usize)> = None;
-    let mut usage_cache: Option<(DaemonUsageActivity, Instant)> = None;
+    let mut usage_view: Option<(blora_storage::UsageActivity, usize, usize, usize)> = None;
+    let mut usage_cache: Option<(blora_storage::UsageActivity, Instant)> = None;
     loop {
         if selected >= sessions.len() && !sessions.is_empty() {
             selected = sessions.len() - 1;
@@ -564,10 +564,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 .split(frame.area());
             let items = if let Some((activity, page, range, scroll)) = &usage_view {
                 daemon_usage_lines(
-                    &blora_storage::UsageActivity {
-                        samples: activity.samples.clone(),
-                        sessions: activity.sessions.clone(),
-                    },
+                    activity,
                     *page,
                     *range,
                     chunks[0].width,
@@ -893,7 +890,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             continue;
         }
         if key.code == KeyCode::Char('R') && usage_view.is_some() {
-            match client.usage_activity(100_000) {
+            match crate::usage_backend::UsageActivityBackend::usage_activity(&client, 100_000) {
                 Ok(activity) => {
                     usage_cache = Some((activity.clone(), Instant::now()));
                     if let Some((view_activity, _, _, scroll)) = usage_view.as_mut() {
@@ -1717,7 +1714,9 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     message = "已打开缓存的用量统计。使用 ←/→ 切页、r 切换范围，R 刷新，Esc 返回。"
                         .to_owned();
                 } else {
-                    match client.usage_activity(100_000) {
+                    match crate::usage_backend::UsageActivityBackend::usage_activity(
+                        &client, 100_000,
+                    ) {
                         Ok(activity) => {
                             usage_cache = Some((activity.clone(), Instant::now()));
                             usage_view = Some((activity, 0, 0, 0));
