@@ -20,6 +20,7 @@ pub mod session_actions;
 mod session_mentions;
 mod session_picker;
 pub mod session_snapshot_view;
+pub mod session_usage;
 mod slash;
 mod theme;
 pub mod usage_backend;
@@ -2969,6 +2970,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                         match slash(
                                             runtime,
                                             runtime,
+                                            runtime,
                                             &mut reduce_motion,
                                             &mut message_roles,
                                             &command,
@@ -4624,6 +4626,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                                 slash(
                                                     runtime,
                                                     runtime,
+                                                    runtime,
                                                     &mut reduce_motion,
                                                     &mut message_roles,
                                                     &command,
@@ -4775,6 +4778,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                                 &mut dialog_stack,
                                                 &mut settings_dialog,
                                                 slash(
+                                                    runtime,
                                                     runtime,
                                                     runtime,
                                                     &mut reduce_motion,
@@ -6312,6 +6316,7 @@ fn split_slash(input: &str) -> (&str, &str) {
 #[allow(clippy::too_many_arguments)]
 fn slash(
     runtime: &Runtime,
+    session_usage_backend: &dyn session_usage::SessionUsageBackend,
     display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
     reduce_motion: &mut bool,
     message_roles: &mut bool,
@@ -6634,15 +6639,8 @@ fn slash(
             Err(err) => SlashOutcome::Status(err.to_string()),
         },
         "usage" => SlashOutcome::Status(
-            runtime
-                .usage(Some(session_id))
-                .map(|totals| {
-                    format!(
-                        "in={} out={} cached={}",
-                        totals.input_tokens, totals.output_tokens, totals.cached_tokens
-                    )
-                })
-                .unwrap_or_else(|err| err.to_string()),
+            session_usage::format_session_usage(session_usage_backend, session_id)
+                .unwrap_or_else(|err| err),
         ),
         "memory" => memory_panel(runtime, workspace),
         "remember" => remember_cmd(runtime, workspace, args),
@@ -7634,6 +7632,7 @@ mod dialog_input_tests {
             let result = slash(
                 &runtime,
                 &runtime,
+                &runtime,
                 &mut false,
                 &mut true,
                 command,
@@ -8243,6 +8242,7 @@ mod permission_tests {
             let mut reduce_motion = false;
             let mut message_roles = true;
             let outcome = slash(
+                &runtime,
                 &runtime,
                 &runtime,
                 &mut reduce_motion,
