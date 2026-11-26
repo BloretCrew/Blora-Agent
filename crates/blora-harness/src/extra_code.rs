@@ -769,23 +769,41 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn output_retry_etxtbsy(
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Output> {
+        for attempt in 0..=5 {
+            match command.output() {
+                Err(error) if error.raw_os_error() == Some(26) && attempt < 5 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+                }
+                result => return result,
+            }
+        }
+        unreachable!("the bounded retry loop always returns")
+    }
+
+    #[cfg(unix)]
     #[test]
     fn fake_deepseek_stdout_is_one_final_document_with_null_stdin() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("fake-dsh");
+        let temporary = dir.path().join(".fake-dsh.tmp");
         std::fs::write(
-            &executable,
+            &temporary,
             "#!/bin/sh\nif read -r line; then exit 2; fi\nprintf 'first\\nsecond\\n'\n",
         )
         .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(&temporary, &executable).unwrap();
         let req = request(HarnessKind::DeepSeekHarness, PermissionMode::Yolo);
-        let output = std::process::Command::new(&executable)
-            .args(invocation(&req).unwrap())
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
+        let output = output_retry_etxtbsy(
+            std::process::Command::new(&executable)
+                .args(invocation(&req).unwrap())
+                .stdin(std::process::Stdio::null()),
+        )
+        .unwrap();
         assert!(output.status.success());
         let (parser, events) = parse(
             HarnessKind::DeepSeekHarness,
@@ -806,8 +824,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("fake-code");
-        std::fs::write(&executable, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let temporary = dir.path().join(".fake-code.tmp");
+        std::fs::write(&temporary, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(&temporary, &executable).unwrap();
         for kind in [
             HarnessKind::OpenCode,
             HarnessKind::QwenCode,
@@ -822,11 +842,12 @@ mod tests {
                 },
             );
             let args = invocation(&req).unwrap();
-            let result = std::process::Command::new(&executable)
-                .args(&args)
-                .stdin(std::process::Stdio::null())
-                .output()
-                .unwrap();
+            let result = output_retry_etxtbsy(
+                std::process::Command::new(&executable)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null()),
+            )
+            .unwrap();
             assert!(result.status.success());
             let expected: Vec<u8> = args
                 .iter()

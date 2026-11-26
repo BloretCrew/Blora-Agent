@@ -342,6 +342,9 @@ pub(super) struct Files {
     pub(super) horizontal: usize,
     pub(super) max_scroll: std::cell::Cell<usize>,
     pub(super) max_horizontal: std::cell::Cell<usize>,
+    /// Cached newline offsets for the active buffer; rebuilt when a file loads or edits.
+    line_index: std::cell::RefCell<Vec<usize>>,
+    pub(super) line_index_dirty: std::cell::Cell<bool>,
     positions: std::collections::HashMap<PathBuf, (usize, usize)>,
     restore: Option<PathBuf>,
     pub(super) message: String,
@@ -494,6 +497,8 @@ impl Files {
             horizontal: 0,
             max_scroll: 0.into(),
             max_horizontal: 0.into(),
+            line_index: std::cell::RefCell::new(vec![0]),
+            line_index_dirty: true.into(),
             positions: Default::default(),
             restore: None,
             message: String::new(),
@@ -523,6 +528,9 @@ impl Files {
         }
         self.scroll = 0;
         self.horizontal = 0;
+        self.line_index.get_mut().clear();
+        self.line_index.get_mut().push(0);
+        self.line_index_dirty.set(true);
         self.preview_path = preview.then(|| path.clone());
         if !preview {
             self.expanded.clear();
@@ -685,6 +693,7 @@ impl Files {
                 }) => {
                     self.preview = Some(preview);
                     self.editor = editor;
+                    self.line_index_dirty.set(true);
                     if let Some((row, column, scroll, horizontal)) = self.restore_position.take() {
                         if let Some(editor) = &mut self.editor {
                             editor.goto_line(row + 1);
@@ -716,6 +725,7 @@ impl Files {
                 Ok(FileData::Preview(text)) => {
                     self.restore_position = None;
                     self.preview = Some(text);
+                    self.line_index_dirty.set(true);
                     self.message = String::new();
                     if let Some(path) = self.preview_path.clone() {
                         self.register_active_document(path);
@@ -1603,8 +1613,15 @@ impl RightPanel {
             .map(|e| e.text.as_str())
             .or(files.preview.as_deref())
         {
-            let lines = highlight::lines(path, preview, theme.is_dark());
-            let total = lines.len();
+            if files.line_index_dirty.get() {
+                let mut line_index = files.line_index.borrow_mut();
+                line_index.clear();
+                line_index.push(0);
+                line_index.extend(preview.match_indices('\n').map(|(index, _)| index + 1));
+                files.line_index_dirty.set(false);
+            }
+            let line_index = files.line_index.borrow();
+            let total = line_index.len();
             let max = total.saturating_sub(content.height as usize);
             files.max_scroll.set(max);
             let offset = files.scroll.min(max);
@@ -1612,34 +1629,44 @@ impl RightPanel {
             let gutter = (digits as u16 + 1).min(content.width);
             let width = content.width.saturating_sub(gutter);
             code_area = Rect::new(content.x + gutter, content.y, width, content.height);
-            let max_width = lines.iter().map(|l| l.width()).max().unwrap_or(0);
-            files
-                .max_horizontal
-                .set(max_width.saturating_sub(width as usize));
+            // Avoid scanning and measuring every line on each frame. Horizontal scrolling
+            // remains available to the cursor without an O(file-size) width pass.
+            files.max_horizontal.set(usize::MAX / 2);
             // The cursor needs one extra display cell at the end of a line.
             let horizontal = files
                 .horizontal
                 .min(files.max_horizontal.get() + usize::from(editing));
-            let matches: Vec<_> = files
+            let search = files
                 .editor
                 .as_ref()
                 .filter(|editor| {
                     editor.search_active && !editor.goto_mode && !editor.search.is_empty()
                 })
-                .map(|editor| {
-                    preview
-                        .match_indices(&editor.search)
-                        .map(|(start, matched)| start..start + matched.len())
-                        .collect()
-                })
-                .unwrap_or_default();
-            for (row, (index, line)) in lines
-                .into_iter()
-                .enumerate()
-                .skip(offset)
-                .take(content.height as usize)
-                .enumerate()
-            {
+                .map(|editor| editor.search.as_str());
+            let mut line_start = line_index.get(offset).copied().unwrap_or(preview.len());
+            let visible_text = if preview.len() >= 64 * 1024 {
+                &preview[line_start..]
+            } else {
+                preview
+            };
+            let lines = highlight::lines_window(
+                path,
+                visible_text,
+                theme.is_dark(),
+                if preview.len() >= 64 * 1024 {
+                    0
+                } else {
+                    offset
+                },
+                content.height as usize,
+            );
+            for (row, line) in lines.into_iter().enumerate() {
+                if row > 0 {
+                    line_start = preview[line_start..]
+                        .find('\n')
+                        .map_or(preview.len(), |at| line_start + at + 1);
+                }
+                let index = offset + row;
                 let number = Rect::new(
                     content.x,
                     content.y + row as u16,
@@ -1657,13 +1684,13 @@ impl RightPanel {
                     text,
                 );
                 let selection = files.editor.as_ref().and_then(Editor::selection);
-                if selection.is_some() || !matches.is_empty() {
-                    let start = preview
-                        .split_inclusive('\n')
-                        .take(index)
-                        .map(str::len)
-                        .sum::<usize>();
+                if selection.is_some() || search.is_some() {
+                    let start = line_start;
                     let raw = preview[start..].split('\n').next().unwrap_or("");
+                    let match_starts: Vec<usize> = search
+                        .into_iter()
+                        .flat_map(|needle| raw.match_indices(needle).map(|(at, _)| at))
+                        .collect();
                     let mut column = 0usize;
                     for (byte, ch) in raw.char_indices() {
                         let cells = if ch == '\t' {
@@ -1674,11 +1701,7 @@ impl RightPanel {
                         let selected = selection
                             .as_ref()
                             .is_some_and(|selection| selection.contains(&(start + byte)));
-                        let match_index =
-                            matches.partition_point(|range| range.end <= start + byte);
-                        let matched = matches
-                            .get(match_index)
-                            .is_some_and(|range| range.contains(&(start + byte)));
+                        let matched = match_starts.binary_search(&byte).is_ok();
                         if selected || matched {
                             for cell in column..column + cells {
                                 if cell >= horizontal && cell - horizontal < width as usize {

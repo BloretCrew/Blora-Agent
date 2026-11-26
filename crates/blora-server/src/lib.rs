@@ -25,8 +25,9 @@ use blora_auth::PassportConfig;
 use blora_runtime::{CancelToken, PermissionMode, RunOptions, Runtime};
 use blora_session::{TranscriptItem, format_routing_switch, relative_zh};
 use blora_storage::{CreateSession, CreateTask};
-use blora_types::{ApprovalId, Mode, SessionId, TaskId};
+use blora_types::{ApprovalId, Mode, RunId, SessionId, TaskId};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -39,6 +40,20 @@ const IMAGINE_JS: &str = include_str!("../../../web/imagine.js");
 const APP_CSS: &str = include_str!("../../../web/app.css");
 const THINKING_ORBS_ENGINE: &str = include_str!("../../../web/vendor/thinking-orbs.engine.js");
 const THINKING_ORBS_HOST: &str = include_str!("../../../web/thinking-orbs-host.js");
+struct CancelMapCleanup {
+    map: Arc<Mutex<HashMap<String, CancelToken>>>,
+    id: String,
+}
+
+impl Drop for CancelMapCleanup {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     runtime: Arc<Runtime>,
@@ -49,6 +64,11 @@ struct AppState {
     device_attempts: Arc<Mutex<HashMap<String, DeviceAttempt>>>,
     passport_sessions: Arc<Mutex<HashMap<String, (String, std::time::Instant)>>>,
     clients: Arc<Mutex<HashMap<String, ClientLease>>>,
+    run_admission: Arc<Mutex<()>>,
+    shutdown: Option<tokio::sync::watch::Sender<bool>>,
+    control_token: Option<String>,
+    daemon_mode: bool,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -58,6 +78,7 @@ struct ClientLease {
 }
 
 const CLIENT_LEASE_TTL: Duration = Duration::from_secs(30);
+const MAX_EVENT_HISTORY_PAGE: usize = 2_000;
 
 #[derive(Clone)]
 struct DeviceAttempt {
@@ -79,6 +100,8 @@ struct CreateBody {
 #[derive(Deserialize)]
 struct RunBody {
     prompt: String,
+    #[serde(default)]
+    request_id: Option<String>,
     #[serde(default)]
     confirmed: bool,
     #[serde(default)]
@@ -110,6 +133,10 @@ struct SessionListItem {
 #[derive(Serialize)]
 struct SessionJson {
     run_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interrupted_request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_replacement_request_id: Option<String>,
     harness: blora_types::HarnessKind,
     provider: Option<String>,
     model: Option<String>,
@@ -144,6 +171,26 @@ struct PlanStepJson {
 struct TranscriptJson {
     kind: String,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<TranscriptDetail>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TranscriptDetail {
+    Tools {
+        calls: Vec<ToolCallDetail>,
+    },
+    Question {
+        options: Vec<String>,
+        status: String,
+    },
+}
+
+#[derive(Serialize)]
+struct ToolCallDetail {
+    name: String,
+    status: String,
 }
 
 #[derive(Serialize)]
@@ -188,15 +235,92 @@ pub async fn serve(
     workspace: PathBuf,
     require_auth: bool,
 ) -> Result<(), String> {
+    serve_with_shutdown(
+        runtime,
+        bind,
+        workspace,
+        require_auth,
+        std::future::pending(),
+    )
+    .await
+}
+
+pub async fn serve_with_shutdown<F>(
+    runtime: Arc<Runtime>,
+    bind: SocketAddr,
+    workspace: PathBuf,
+    require_auth: bool,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind(bind)
+        .await
+        .map_err(|err| err.to_string())?;
+    serve_inner(runtime, listener, workspace, require_auth, shutdown, None).await
+}
+
+pub async fn serve_with_listener_and_control<F>(
+    runtime: Arc<Runtime>,
+    listener: TcpListener,
+    workspace: PathBuf,
+    require_auth: bool,
+    shutdown: F,
+    control_token: String,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    serve_inner(
+        runtime,
+        listener,
+        workspace,
+        require_auth,
+        shutdown,
+        Some(control_token),
+    )
+    .await
+}
+
+async fn serve_inner<F>(
+    runtime: Arc<Runtime>,
+    listener: TcpListener,
+    workspace: PathBuf,
+    require_auth: bool,
+    shutdown: F,
+    control_token: Option<String>,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let combined_shutdown = async move {
+        tokio::select! {
+            _ = shutdown => {},
+            _ = async { while shutdown_rx.changed().await.is_ok() { if *shutdown_rx.borrow() { break; } } } => {},
+        }
+    };
     let tick_runtime = runtime.clone();
-    tokio::spawn(async move {
+    let pump = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             interval.tick().await;
             let runtime = tick_runtime.clone();
-            let _ = tokio::task::spawn_blocking(move || runtime.pump()).await;
+            if tokio::task::spawn_blocking(move || runtime.pump())
+                .await
+                .is_err()
+            {
+                tracing::error!("runtime pump task panicked");
+            }
         }
     });
+    let bind = listener.local_addr().map_err(|err| err.to_string())?;
+    if control_token.is_some() && !bind.ip().is_loopback() {
+        pump.abort();
+        let _ = pump.await;
+        return Err("daemon control endpoint requires a loopback bind address".to_owned());
+    }
     let state = AppState {
         runtime,
         workspace,
@@ -206,19 +330,31 @@ pub async fn serve(
         device_attempts: Arc::new(Mutex::new(HashMap::new())),
         passport_sessions: Arc::new(Mutex::new(HashMap::new())),
         clients: Arc::new(Mutex::new(HashMap::new())),
+        run_admission: Arc::new(Mutex::new(())),
+        shutdown: control_token.as_ref().map(|_| shutdown_tx.clone()),
+        daemon_mode: control_token.is_some(),
+        stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        control_token,
     };
-    let listener = TcpListener::bind(bind)
+    tracing::info!(
+        "listening on {}",
+        listener.local_addr().map_err(|err| err.to_string())?
+    );
+    let result = axum::serve(listener, app(state))
+        .with_graceful_shutdown(combined_shutdown)
         .await
-        .map_err(|err| err.to_string())?;
-    tracing::info!("listening on {bind}");
-    axum::serve(listener, app(state))
-        .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string());
+    pump.abort();
+    let _ = pump.await;
+    result
 }
 
 fn app(state: AppState) -> Router {
     Router::new()
         .merge(workbench::routes())
+        .route("/health", get(health))
+        .route("/daemon/status", get(daemon_status))
+        .route("/daemon/stop", post(daemon_stop))
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/imagine.js", get(imagine_js))
@@ -238,11 +374,21 @@ fn app(state: AppState) -> Router {
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/sessions/search", get(search_session_page))
+        .route("/api/sessions/previews", post(session_previews))
         .route("/api/sessions/{id}", get(show_session))
         .route("/api/sessions/{id}/mode", post(set_session_mode))
         .route("/api/sessions/{id}/images/{name}", get(session_image))
         .route("/api/sessions/{id}/run", post(run_session))
         .route("/api/sessions/{id}/runs", post(start_session_run))
+        .route(
+            "/api/sessions/{id}/runs/{request_id}",
+            get(session_run_status),
+        )
+        .route(
+            "/api/sessions/{id}/runs/{request_id}/recovery-ack",
+            post(acknowledge_interrupted_run),
+        )
         .route(
             "/api/sessions/{id}/clients",
             get(session_clients).post(connect_session_client),
@@ -251,7 +397,22 @@ fn app(state: AppState) -> Router {
             "/api/sessions/{id}/clients/{client_id}",
             post(heartbeat_session_client).delete(disconnect_session_client),
         )
+        .route(
+            "/api/sessions/{id}/clients/{client_id}/leave",
+            axum::routing::on(
+                axum::routing::MethodFilter::DELETE,
+                disconnect_and_count_session_clients,
+            ),
+        )
+        .route(
+            "/api/sessions/{id}/clients/{client_id}/exit",
+            post(exit_session_client),
+        )
         .route("/api/sessions/{id}/events", get(session_events))
+        .route(
+            "/api/sessions/{id}/events/history",
+            get(session_event_history),
+        )
         .route("/api/sessions/{id}/fork", post(fork_session))
         .route("/api/sessions/{id}/export", get(export_session))
         .route("/api/sessions/{id}/archive", post(archive_session))
@@ -272,19 +433,26 @@ fn app(state: AppState) -> Router {
         .route("/api/approvals/{id}/resolve", post(resolve_approval))
         .route("/api/workspace", get(workspace_snapshot))
         .route("/api/workspace/list", get(workspace_list))
-        .route("/api/workspace/file", get(workspace_file))
+        .route(
+            "/api/workspace/file",
+            get(workspace_file).put(workbench::write_workspace_file),
+        )
         .route("/api/settings", get(settings))
+        .route(
+            "/api/tui/preferences",
+            get(tui_preferences).post(update_tui_preferences),
+        )
         .route("/api/login", post(login))
         .route(
             "/api/marketplace",
             get(marketplace).post(install_market_plugin),
         )
         .route("/ws", get(ws_upgrade))
+        .layer(CorsLayer::new())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             gateway_auth,
         ))
-        .layer(CorsLayer::new())
         .with_state(state)
 }
 
@@ -309,12 +477,185 @@ async fn gateway_auth(
     }
     let public_api =
         path.starts_with("/api/auth/") || path == "/api/login" || path == "/api/settings";
+    if path.starts_with("/daemon/") {
+        return next.run(request).await;
+    }
+    if state.daemon_mode && (path.starts_with("/api/") || path == "/ws") {
+        let supplied = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap_or_default();
+        if !constant_time_eq(state.control_token.as_deref().unwrap_or_default(), supplied) {
+            return ApiError::unauthorized().into_response();
+        }
+    }
     if state.require_auth && ((path.starts_with("/api/") && !public_api) || path == "/ws") {
         if let Err(err) = current_user(&state, request.headers()) {
             return err.into_response();
         }
     }
     next.run(request).await
+}
+
+fn constant_time_eq(expected: &str, supplied: &str) -> bool {
+    expected.len() == supplied.len()
+        && expected
+            .bytes()
+            .zip(supplied.bytes())
+            .fold(0u8, |acc, (left, right)| acc | (left ^ right))
+            == 0
+}
+
+fn daemon_control_authorized(state: &AppState, headers: &HttpHeaderMap) -> bool {
+    let Some(expected) = state.control_token.as_deref() else {
+        return false;
+    };
+    let supplied = headers
+        .get("x-blora-daemon-control")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    constant_time_eq(expected, supplied)
+}
+
+async fn daemon_status(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !daemon_control_authorized(&state, &headers) {
+        return Err(ApiError::unauthorized());
+    }
+    let _admission = state
+        .run_admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let active_runs = state
+        .cancels
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    let waiting = state
+        .runtime
+        .list_sessions()
+        .map_err(ApiError::from)?
+        .into_iter()
+        .filter_map(|summary| {
+            let id = summary.id;
+            let projection = state.runtime.show_session(&id).ok()?;
+            let run = projection.runs.last()?;
+            if run.status.is_terminal() {
+                return None;
+            }
+            if state.daemon_mode {
+                let requests = state.runtime.list_run_requests(&id).ok()?;
+                if requests.iter().any(|request| {
+                    request.run_id.as_deref() == Some(run.id.as_str())
+                        && request.status == "interrupted"
+                }) {
+                    return None;
+                }
+            }
+            Some(id.to_string())
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(
+        serde_json::json!({"active_runs": active_runs, "waiting_sessions": waiting}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct DaemonStopBody {
+    #[serde(default)]
+    stop_running: bool,
+}
+
+async fn daemon_stop(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Json(body): Json<DaemonStopBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !daemon_control_authorized(&state, &headers) {
+        return Err(ApiError::unauthorized());
+    }
+    {
+        let _admission = state
+            .run_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = state
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        if !active.is_empty() && !body.stop_running {
+            return Err(ApiError::conflict(format!(
+                "daemon has active runs: {}",
+                active.join(", ")
+            )));
+        }
+        if body.stop_running {
+            let tokens = state
+                .cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            for token in &tokens {
+                token.cancel();
+            }
+        }
+        state
+            .stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    if body.stop_running {
+        let completed = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let active = state
+                    .cancels
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if active.is_empty() {
+                    return Ok::<(), Vec<String>>(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        match completed {
+            Ok(Ok(())) => {}
+            _ => {
+                state
+                    .stopping
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                return Err(ApiError::conflict(
+                    "cancel requested, but active runs did not stop within 30 seconds",
+                ));
+            }
+        }
+    }
+    if let Some(shutdown) = &state.shutdown {
+        let _ = shutdown.send(true);
+    }
+    Ok(Json(serde_json::json!({"stopping": true})))
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "service": "blora-daemon",
+        "protocol_version": 1,
+        "status": "ready",
+        "capabilities": ["sessions.read", "sessions.create", "sessions.search", "sessions.previews", "runs.mock", "runs.status", "events.history", "clients.lease", "daemon.atomic_stop", "runs.interrupted"],
+    }))
 }
 
 async fn index() -> Html<&'static str> {
@@ -757,16 +1098,13 @@ async fn thinking_orbs_host() -> Response {
 }
 
 async fn vendor_asset(Path(path): Path<String>) -> Response {
-    let Some(disk) = resolve_vendor(&path) else {
+    let Some(body) = resolve_vendor(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match std::fs::read_to_string(&disk) {
-        Ok(body) if path.ends_with(".css") => css_owned(body),
-        Ok(body) => js_owned(body),
-        Err(_) if path == "blora.css" => css(
-            ":root { --blora-background:#faf7f8; --blora-text:#2a1f24; --blora-primary:#9f5964; }",
-        ),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    if path.ends_with(".css") {
+        css(body)
+    } else {
+        js(body)
     }
 }
 
@@ -781,11 +1119,11 @@ async fn favicon() -> Response {
     (headers, FAVICON_SVG).into_response()
 }
 
-fn vendor_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../blora-design")
+mod vendor_assets {
+    include!(concat!(env!("OUT_DIR"), "/vendor_assets.rs"));
 }
 
-fn resolve_vendor(request: &str) -> Option<PathBuf> {
+fn resolve_vendor(request: &str) -> Option<&'static str> {
     let request = request.trim_start_matches('/');
     if request.is_empty() {
         return None;
@@ -803,25 +1141,131 @@ fn resolve_vendor(request: &str) -> Option<PathBuf> {
     if !matches!(ext, "css" | "js") {
         return None;
     }
-    let root = vendor_root();
-    let disk = match request {
-        "layout.css" | "layout.global.js" => {
-            root.join("addons/layout/dist").join(path.file_name()?)
-        }
-        "theming.css" | "theming.global.js" => {
-            root.join("addons/theming/dist").join(path.file_name()?)
-        }
-        "markdown.css" | "markdown.global.js" => {
-            root.join("addons/markdown/dist").join(path.file_name()?)
-        }
-        _ => root.join("packages/blora-design/dist").join(path),
-    };
-    disk.is_file().then_some(disk)
+    let relative = request;
+    vendor_assets::VENDOR_ASSETS
+        .iter()
+        .find_map(|(path, contents)| (*path == relative).then_some(*contents))
 }
 
 #[derive(Deserialize)]
 struct SessionListQuery {
     q: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SessionSearchQuery {
+    q: String,
+    #[serde(default = "default_session_search_limit")]
+    limit: usize,
+    cursor: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SearchCursor {
+    query_hash: String,
+    at: String,
+    rowid: i64,
+}
+
+#[derive(Deserialize)]
+struct SessionPreviewsBody {
+    ids: Vec<String>,
+}
+
+fn default_session_search_limit() -> usize {
+    20
+}
+
+async fn search_session_page(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Query(query): Query<SessionSearchQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user = current_user(&state, &headers)?;
+    if query.q.len() > 4096 {
+        return Err(ApiError("search query is too long".to_owned()));
+    }
+    let query_hash = format!("{:x}", sha2::Sha256::digest(query.q.as_bytes()));
+    if query
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.len() > 2048)
+    {
+        return Err(ApiError("search cursor is too long".to_owned()));
+    }
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            use base64::Engine;
+            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(cursor)
+                .map_err(|_| ApiError("invalid search cursor".to_owned()))?;
+            let cursor: SearchCursor = serde_json::from_slice(&decoded)
+                .map_err(|_| ApiError("invalid search cursor".to_owned()))?;
+            if cursor.query_hash != query_hash {
+                return Err(ApiError("search cursor does not match query".to_owned()));
+            }
+            Ok((cursor.at, cursor.rowid))
+        })
+        .transpose()?;
+    let limit = query.limit.clamp(1, 50);
+    let user_id = user.as_ref().map(|user| user.id.as_str());
+    let (hits, next) = state
+        .runtime
+        .session_search_page_for_user(&query.q, limit, user_id, cursor.as_ref())
+        .map_err(ApiError::from)?;
+    let hits = hits
+        .into_iter()
+        .filter(|hit| {
+            SessionId::parse(&hit.session_id)
+                .ok()
+                .is_some_and(|session_id| ensure_session(&state, &headers, &session_id).is_ok())
+        })
+        .collect::<Vec<_>>();
+    let next_cursor = next.map(|(at, rowid)| {
+        use base64::Engine;
+        let encoded = serde_json::to_vec(&SearchCursor {
+            query_hash,
+            at,
+            rowid,
+        })
+        .unwrap_or_default();
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(encoded)
+    });
+    Ok(Json(
+        serde_json::json!({"hits": hits, "next_cursor": next_cursor}),
+    ))
+}
+
+async fn session_previews(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Json(body): Json<SessionPreviewsBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    current_user(&state, &headers)?;
+    if body.ids.len() > 50 || body.ids.iter().any(|id| id.len() > 200) {
+        return Err(ApiError(
+            "at most 50 session ids of at most 200 bytes are allowed".to_owned(),
+        ));
+    }
+    let ids = body
+        .ids
+        .iter()
+        .map(SessionId::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::from)?;
+    let previews = state
+        .runtime
+        .session_message_previews(&ids)
+        .map_err(ApiError::from)?
+        .into_iter()
+        .filter(|(id, _, _)| ensure_session(&state, &headers, id).is_ok())
+        .map(|(id, last_sequence, preview)| {
+            serde_json::json!({"id": id, "last_sequence": last_sequence, "preview": preview})
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(serde_json::json!({"previews": previews})))
 }
 
 async fn list_sessions(
@@ -988,6 +1432,203 @@ struct ClientId {
     lease_seconds: u64,
 }
 
+#[derive(Serialize)]
+struct RunAccepted {
+    session_id: String,
+    request_id: String,
+    status: String,
+}
+
+#[derive(Serialize)]
+struct RunStatus {
+    session_id: String,
+    request_id: String,
+    run_id: Option<String>,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_replacement_request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_guidance: Option<RecoveryGuidance>,
+}
+
+#[derive(Serialize)]
+struct RecoveryGuidance {
+    outcome: &'static str,
+    automatic_replay: bool,
+    checks: [&'static str; 3],
+    next_step: &'static str,
+}
+
+#[derive(Deserialize)]
+struct RecoveryAckBody {
+    client_id: String,
+    replacement_request_id: String,
+}
+
+#[derive(Serialize)]
+struct RecoveryAckResponse {
+    acknowledged: bool,
+    side_effects_verified: bool,
+    sequence: u64,
+}
+
+async fn acknowledge_interrupted_run(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path((id, request_id)): Path<(String, String)>,
+    Json(body): Json<RecoveryAckBody>,
+) -> Result<Json<RecoveryAckResponse>, ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    if body.replacement_request_id.trim().is_empty()
+        || body.replacement_request_id == request_id
+        || body.replacement_request_id.len() > 250
+    {
+        return Err(ApiError(
+            "replacement_request_id must be non-empty, at most 250 bytes, and differ from the interrupted request"
+                .to_owned(),
+        ));
+    }
+    let _admission = state
+        .run_admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    let mut clients = state
+        .clients
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clients.retain(|_, lease| lease.expires_at > now);
+    if !clients
+        .get(&body.client_id)
+        .is_some_and(|lease| lease.session_id == id)
+    {
+        return Err(ApiError::not_found("client lease expired or unknown"));
+    }
+    drop(clients);
+
+    let request = state
+        .runtime
+        .get_run_request(&session_id, &request_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found("run request not found"))?;
+    if request.status != "interrupted" {
+        return Err(ApiError(format!(
+            "recovery acknowledgment requires an interrupted request, got {}",
+            request.status
+        )));
+    }
+    let events = state.runtime.events(&session_id).map_err(ApiError::from)?;
+    if let Some(event) = events.iter().find(|event| {
+        event.event_type == "run.recovery.acknowledged" && event.payload["request_id"] == request_id
+    }) {
+        if event.payload["replacement_request_id"] != body.replacement_request_id {
+            return Err(ApiError(
+                "interrupted request already has a different recovery acknowledgment".to_owned(),
+            ));
+        }
+        return Ok(Json(RecoveryAckResponse {
+            acknowledged: true,
+            side_effects_verified: false,
+            sequence: event.sequence,
+        }));
+    }
+    if events.iter().any(|event| {
+        event.event_type == "run.recovery.acknowledged"
+            && event.payload["replacement_request_id"] == body.replacement_request_id
+    }) {
+        return Err(ApiError(
+            "replacement_request_id is already bound to another recovery acknowledgment".to_owned(),
+        ));
+    }
+    if state
+        .runtime
+        .get_run_request(&session_id, &body.replacement_request_id)
+        .map_err(ApiError::from)?
+        .is_some()
+    {
+        return Err(ApiError(
+            "replacement_request_id is already present in the run ledger".to_owned(),
+        ));
+    }
+    state
+        .runtime
+        .append_event(
+            &session_id,
+            request
+                .run_id
+                .as_deref()
+                .map(RunId::parse)
+                .transpose()
+                .map_err(ApiError::from)?
+                .as_ref(),
+            blora_events::KnownPayload::RunRecoveryAcknowledged(
+                blora_events::RunRecoveryAcknowledged {
+                    request_id,
+                    replacement_request_id: body.replacement_request_id,
+                    side_effects_verified: false,
+                },
+            ),
+        )
+        .map_err(ApiError::from)?;
+    let sequence = state
+        .runtime
+        .last_sequence(&session_id)
+        .map_err(ApiError::from)?;
+    Ok(Json(RecoveryAckResponse {
+        acknowledged: true,
+        side_effects_verified: false,
+        sequence,
+    }))
+}
+
+async fn session_run_status(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path((id, request_id)): Path<(String, String)>,
+) -> Result<Json<RunStatus>, ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    let record = state
+        .runtime
+        .get_run_request(&session_id, &request_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found("run request not found"))?;
+    let recovery_replacement_request_id = state
+        .runtime
+        .events(&session_id)
+        .map_err(ApiError::from)?
+        .into_iter()
+        .rev()
+        .find(|event| {
+            event.event_type == "run.recovery.acknowledged"
+                && event.payload["request_id"] == request_id
+        })
+        .and_then(|event| {
+            event.payload["replacement_request_id"]
+                .as_str()
+                .map(str::to_owned)
+        });
+    let recovery_guidance = (record.status == "interrupted").then_some(RecoveryGuidance {
+        outcome: "unknown",
+        automatic_replay: false,
+        checks: [
+            "canonical event history for the request/run",
+            "tool request/output/completion details",
+            "workspace changes and affected external systems",
+        ],
+        next_step: "only after explicit user review, start a new run with a new request_id",
+    });
+    Ok(Json(RunStatus {
+        session_id: id,
+        request_id,
+        run_id: record.run_id,
+        status: record.status,
+        recovery_replacement_request_id,
+        recovery_guidance,
+    }))
+}
+
 async fn connect_session_client(
     State(state): State<AppState>,
     headers: HttpHeaderMap,
@@ -1026,11 +1667,13 @@ async fn heartbeat_session_client(
         .clients
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    clients.retain(|_, lease| lease.expires_at > now);
     let lease = clients
         .get_mut(&client_id)
         .filter(|lease| lease.session_id == id)
         .ok_or_else(|| ApiError("client lease expired or unknown".to_owned()))?;
-    lease.expires_at = std::time::Instant::now() + CLIENT_LEASE_TTL;
+    lease.expires_at = now + CLIENT_LEASE_TTL;
     Ok(Json(ClientId {
         client_id,
         lease_seconds: CLIENT_LEASE_TTL.as_secs(),
@@ -1055,6 +1698,104 @@ async fn disconnect_session_client(
         clients.remove(&client_id);
     }
     Ok(Json(serde_json::json!({"disconnected": removed})))
+}
+
+async fn disconnect_and_count_session_clients(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path((id, client_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    let now = std::time::Instant::now();
+    let mut clients = state
+        .clients
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clients.retain(|_, lease| lease.expires_at > now);
+    let removed = clients
+        .get(&client_id)
+        .is_some_and(|lease| lease.session_id == id);
+    if removed {
+        clients.remove(&client_id);
+    }
+    let remaining = clients
+        .values()
+        .filter(|lease| lease.session_id == id)
+        .count();
+    Ok(Json(serde_json::json!({
+        "disconnected": removed,
+        "remaining_clients": remaining,
+        "last_client": remaining == 0,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ClientExitBody {
+    decision: String,
+}
+
+async fn exit_session_client(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path((id, client_id)): Path<(String, String)>,
+    Json(body): Json<ClientExitBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    if !matches!(body.decision.as_str(), "stop" | "continue" | "cancel") {
+        return Err(ApiError(
+            "decision must be stop, continue, or cancel".to_owned(),
+        ));
+    }
+    let _admission = state
+        .run_admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    let mut clients = state
+        .clients
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clients.retain(|_, lease| lease.expires_at > now);
+    let Some(lease) = clients
+        .get_mut(&client_id)
+        .filter(|lease| lease.session_id == id)
+    else {
+        return Err(ApiError::not_found("client lease expired or unknown"));
+    };
+    if body.decision == "cancel" {
+        lease.expires_at = now + CLIENT_LEASE_TTL;
+        return Ok(Json(serde_json::json!({
+            "exit_cancelled": true,
+            "remaining_clients": clients.values().filter(|lease| lease.session_id == id).count(),
+            "work_cancelled": false
+        })));
+    }
+    clients.remove(&client_id);
+    let remaining = clients
+        .values()
+        .filter(|lease| lease.session_id == id)
+        .count();
+    let mut work_cancelled = false;
+    if body.decision == "stop" && remaining == 0 {
+        if let Some(cancel) = state
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+        {
+            cancel.cancel();
+            work_cancelled = true;
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "exit_cancelled": false,
+        "disconnected": true,
+        "remaining_clients": remaining,
+        "last_client": remaining == 0,
+        "work_cancelled": work_cancelled
+    })))
 }
 
 async fn session_clients(
@@ -1084,7 +1825,7 @@ async fn start_session_run(
     headers: HttpHeaderMap,
     Path(id): Path<String>,
     Json(body): Json<RunBody>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(StatusCode, Json<RunAccepted>), ApiError> {
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
     ensure_session(&state, &headers, &session_id)?;
     if body.prompt.trim().is_empty() {
@@ -1131,6 +1872,49 @@ async fn start_session_run(
         permission,
         ..RunOptions::default()
     };
+    let request_id = body
+        .request_id
+        .clone()
+        .unwrap_or_else(|| SessionId::generate().to_string());
+    let request_key = format!("{id}:{request_id}");
+    let _admission = state
+        .run_admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::conflict("daemon is stopping"));
+    }
+    if request_key.ends_with(':') || request_key.len() > 256 {
+        return Err(ApiError(
+            "request_id must not be empty or exceed 250 bytes".to_owned(),
+        ));
+    }
+    let prompt_hash = format!("{:x}", sha2::Sha256::digest(body.prompt.as_bytes()));
+    if let Some(record) = state
+        .runtime
+        .get_run_request(&session_id, &request_id)
+        .map_err(ApiError::from)?
+    {
+        if record.prompt_hash != prompt_hash {
+            return Err(ApiError::conflict(
+                "request_id was already used for a different prompt",
+            ));
+        }
+        if record.status == "interrupted" {
+            return Err(ApiError::conflict(
+                "run request was interrupted by daemon shutdown; inspect session before retrying",
+            ));
+        }
+        let status = format!("accepted:{}", record.status);
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(RunAccepted {
+                session_id: id,
+                request_id,
+                status,
+            }),
+        ));
+    }
     let cancel = CancelToken::new();
     {
         let mut active = state
@@ -1138,22 +1922,115 @@ async fn start_session_run(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if active.contains_key(&id) {
-            return Err(ApiError("session is running".to_owned()));
+            return Err(ApiError::conflict("session is running"));
         }
         active.insert(id.clone(), cancel.clone());
     }
-    let runtime = state.runtime.clone();
-    let cancels = state.cancels.clone();
-    let id_for_task = id.clone();
-    tokio::task::spawn_blocking(move || {
-        let _ = runtime.run_foreground(&session_id, &body.prompt, &cancel, &options);
-        cancels
+    let inserted = match state
+        .runtime
+        .reserve_run_request(&session_id, &request_id, &prompt_hash)
+    {
+        Ok(inserted) => inserted,
+        Err(error) => {
+            state
+                .cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            return Err(ApiError::from(error));
+        }
+    };
+    if !inserted {
+        state
+            .cancels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id_for_task);
+            .remove(&id);
+        return Err(ApiError::conflict("request_id was accepted concurrently"));
+    }
+    let runtime = state.runtime.clone();
+    let cancels = state.cancels.clone();
+    let request_id_for_task = request_id.clone();
+    let id_for_task = id.clone();
+    let options_for_task = options;
+    let prompt_for_task = body.prompt.clone();
+    tokio::task::spawn_blocking(move || {
+        let _cleanup = CancelMapCleanup {
+            map: cancels,
+            id: id_for_task,
+        };
+        let receiver = runtime.subscribe();
+        let monitor_runtime = runtime.clone();
+        let monitor_session = session_id.clone();
+        let monitor_request_id = request_id_for_task.clone();
+        let (monitor_stop, monitor_stop_rx) = std::sync::mpsc::channel::<()>();
+        let monitor = std::thread::spawn(move || {
+            loop {
+                if monitor_stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                match receiver.recv_timeout(Duration::from_millis(50)) {
+                    Ok(event) if event.session_id == monitor_session => {
+                        if event.event_type == "run.created"
+                            && let Some(run_id) = event.run_id.as_ref()
+                        {
+                            let _ = monitor_runtime.finish_run_request(
+                                &monitor_session,
+                                &monitor_request_id,
+                                Some(run_id.as_str()),
+                                "running",
+                            );
+                        }
+                        if matches!(
+                            event.event_type.as_str(),
+                            "run.completed" | "run.failed" | "run.cancelled"
+                        ) {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.run_foreground(&session_id, &prompt_for_task, &cancel, &options_for_task)
+        }));
+        let _ = monitor_stop.send(());
+        let _ = monitor.join();
+        let terminal_status = match outcome {
+            Ok(Ok(_)) if cancel.is_cancelled() => "cancelled",
+            Ok(Ok(_)) => "succeeded",
+            Ok(Err(error)) => {
+                tracing::warn!(session_id = %session_id, error = %error, "background run failed");
+                "failed"
+            }
+            Err(_) => {
+                tracing::error!(session_id = %session_id, "background run panicked");
+                "failed"
+            }
+        };
+        let run_id = runtime
+            .show_session(&session_id)
+            .ok()
+            .and_then(|projection| projection.runs.last().map(|run| run.id.to_string()));
+        if let Err(error) = runtime.finish_run_request(
+            &session_id,
+            &request_id_for_task,
+            run_id.as_deref(),
+            terminal_status,
+        ) {
+            tracing::error!(session_id = %session_id, error = %error, "failed to persist terminal run request state");
+        }
     });
-    Ok(Json(
-        serde_json::json!({"session_id": id, "status": "accepted"}),
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(RunAccepted {
+            session_id: id,
+            request_id,
+            status: "accepted".to_owned(),
+        }),
     ))
 }
 
@@ -1163,6 +2040,11 @@ async fn run_session(
     Path(id): Path<String>,
     Json(body): Json<RunBody>,
 ) -> Result<Json<SessionJson>, ApiError> {
+    if state.daemon_mode {
+        return Err(ApiError::conflict(
+            "synchronous run submission is unavailable in daemon mode; use POST /runs",
+        ));
+    }
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
     ensure_session(&state, &headers, &session_id)?;
     // Logged-in PassPort users run on the PassPort provider by default, so
@@ -1209,12 +2091,19 @@ async fn run_session(
         ..RunOptions::default()
     };
     {
+        let _admission = state
+            .run_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ApiError::conflict("daemon is stopping"));
+        }
         let mut active = state
             .cancels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if active.contains_key(&id) {
-            return Err(ApiError("session is running".to_owned()));
+            return Err(ApiError::conflict("session is running"));
         }
         active.insert(id.clone(), cancel.clone());
     }
@@ -1234,10 +2123,51 @@ async fn run_session(
     to_json(&state, &session_id).map(Json)
 }
 
+#[derive(Deserialize)]
+struct EventHistoryQuery {
+    #[serde(default)]
+    after: u64,
+    #[serde(default = "default_event_limit")]
+    limit: usize,
+}
+
+fn default_event_limit() -> usize {
+    500
+}
+
+async fn session_event_history(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<EventHistoryQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    let limit = query.limit.clamp(1, MAX_EVENT_HISTORY_PAGE);
+    let mut events = state
+        .runtime
+        .events_after_limit(&session_id, query.after, limit.saturating_add(1))
+        .map_err(ApiError::from)?;
+    let has_more = events.len() > limit;
+    if has_more {
+        events.pop();
+    }
+    let next_after = events.last().map_or(query.after, |event| event.sequence);
+    Ok(Json(
+        serde_json::json!({"events":events,"after":query.after,"next_after":next_after,"has_more":has_more}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct EventStreamQuery {
+    after: Option<u64>,
+}
+
 async fn session_events(
     State(state): State<AppState>,
     headers: HttpHeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<EventStreamQuery>,
 ) -> Result<Sse<impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>>>, ApiError>
 {
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
@@ -1264,20 +2194,75 @@ async fn session_events(
             .runs
             .last()
             .map(|run| run.status.as_str().to_owned());
+        let latest_sequence = projection.last_sequence;
+        let requested_after = query.after;
+        let mut cursor =
+            requested_after.map_or(latest_sequence, |after| after.min(latest_sequence));
+        let initial_payload = requested_after.map_or(serde_json::Value::Null, |after| {
+            serde_json::json!({
+                "after": cursor,
+                "requested_after": after,
+                "latest_sequence": latest_sequence,
+                "cursor_reset": after > latest_sequence,
+                "replaying": true
+            })
+        });
         if tx
             .blocking_send(Ok(make(
-                projection.last_sequence,
+                cursor,
                 "snapshot",
                 status.as_deref(),
-                serde_json::Value::Null,
+                initial_payload,
             )))
             .is_err()
         {
             return;
         }
+        if query.after.is_some() {
+            loop {
+                let Ok(batch) = runtime.events_after_limit(&session_id, cursor, 512) else {
+                    return;
+                };
+                if batch.is_empty() {
+                    let latest = runtime.last_sequence(&session_id).unwrap_or(cursor);
+                    if latest <= cursor {
+                        break;
+                    }
+                    continue;
+                }
+                for event in batch {
+                    if event.sequence <= cursor {
+                        continue;
+                    }
+                    let payload = if event.event_type == "tool.output" {
+                        serde_json::Value::Null
+                    } else {
+                        event.payload.clone()
+                    };
+                    if tx
+                        .blocking_send(Ok(make(
+                            event.sequence,
+                            &event.event_type,
+                            status.as_deref(),
+                            payload,
+                        )))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    cursor = event.sequence;
+                }
+                let latest = runtime.last_sequence(&session_id).unwrap_or(cursor);
+                if cursor >= latest {
+                    break;
+                }
+            }
+        } else {
+            cursor = latest_sequence;
+        }
         loop {
-            match receiver.recv_timeout(Duration::from_secs(15)) {
-                Ok(event) if event.session_id == session_id => {
+            match receiver.recv_timeout(Duration::from_secs(1)) {
+                Ok(event) if event.session_id == session_id && event.sequence > cursor => {
                     let status = runtime
                         .show_session(&session_id)
                         .ok()
@@ -1300,10 +2285,48 @@ async fn session_events(
                     {
                         return;
                     }
+                    if event.sequence > cursor.saturating_add(1) {
+                        let gap = make(
+                            event.sequence,
+                            "resync_required",
+                            status.as_deref(),
+                            serde_json::json!({"after": cursor}),
+                        );
+                        if tx.blocking_send(Ok(gap)).is_err() {
+                            return;
+                        }
+                    }
+                    cursor = event.sequence;
                 }
                 Ok(_) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if tx.is_closed() {
+                        return;
+                    }
+                    let latest = runtime
+                        .show_session(&session_id)
+                        .map(|projection| projection.last_sequence)
+                        .unwrap_or(cursor);
+                    if latest > cursor {
+                        let gap = make(
+                            latest,
+                            "resync_required",
+                            None,
+                            serde_json::json!({"after": cursor, "latest": latest}),
+                        );
+                        if tx.blocking_send(Ok(gap)).is_err() {
+                            return;
+                        }
+                        cursor = latest;
+                    } else if tx
+                        .blocking_send(Ok(make(
+                            cursor,
+                            "heartbeat",
+                            None,
+                            serde_json::json!({"latest": latest}),
+                        )))
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -1433,6 +2456,17 @@ async fn answer_input(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
     ensure_session(&state, &headers, &session_id)?;
+    if state.daemon_mode
+        && !state
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(session_id.as_str())
+    {
+        return Err(ApiError::conflict(
+            "run is not active; an interrupted question cannot be answered until recovery",
+        ));
+    }
     if body
         .answer
         .as_deref()
@@ -1523,6 +2557,17 @@ async fn resolve_approval(
         .find(|row| row.id.as_str() == id)
         .ok_or_else(|| ApiError("approval not pending".to_owned()))?;
     ensure_session(&state, &headers, &approval.session_id)?;
+    if state.daemon_mode
+        && !state
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(approval.session_id.as_str())
+    {
+        return Err(ApiError::conflict(
+            "run is not active; approval cannot resume an interrupted run",
+        ));
+    }
     state
         .runtime
         .resolve_approval(&ApprovalId::parse(&id)?, body.allow)
@@ -1695,9 +2740,11 @@ async fn workspace_file(
         .runtime
         .read_workspace_file(&workspace, &query.path)
         .map_err(ApiError::from)?;
+    let revision = format!("{:x}", sha2::Sha256::digest(contents.as_bytes()));
     Ok(Json(serde_json::json!({
         "path": query.path,
         "contents": contents,
+        "revision": revision,
     })))
 }
 
@@ -1780,6 +2827,48 @@ async fn plugins(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "plugins": plugins.iter().map(|plugin| plugin.name.clone()).collect::<Vec<_>>(),
     }))
+}
+
+async fn tui_preferences(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(serde_json::json!({
+        "reduce_motion": state.runtime.tui_reduce_motion().map_err(ApiError::from)?,
+        "message_roles": state.runtime.tui_message_roles().map_err(ApiError::from)?,
+        "onboarding_version": state.runtime.tui_onboarding_version().map_err(ApiError::from)?,
+    })))
+}
+
+#[derive(Deserialize)]
+struct TuiPreferencesBody {
+    reduce_motion: Option<bool>,
+    message_roles: Option<bool>,
+    onboarding_version: Option<u32>,
+}
+
+async fn update_tui_preferences(
+    State(state): State<AppState>,
+    Json(body): Json<TuiPreferencesBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Some(enabled) = body.reduce_motion {
+        state
+            .runtime
+            .set_tui_reduce_motion(enabled)
+            .map_err(ApiError::from)?;
+    }
+    if let Some(enabled) = body.message_roles {
+        state
+            .runtime
+            .set_tui_message_roles(enabled)
+            .map_err(ApiError::from)?;
+    }
+    if let Some(version) = body.onboarding_version {
+        state
+            .runtime
+            .complete_tui_onboarding(version)
+            .map_err(ApiError::from)?;
+    }
+    tui_preferences(State(state)).await
 }
 
 async fn settings(
@@ -1871,11 +2960,61 @@ fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, ApiError> {
     let session = projection
         .session
         .ok_or_else(|| ApiError("session missing".to_owned()))?;
-    Ok(SessionJson {
-        run_status: projection
+    let requests = state
+        .daemon_mode
+        .then(|| state.runtime.list_run_requests(id))
+        .transpose()
+        .map_err(ApiError::from)?;
+    let latest_request = requests.as_ref().and_then(|items| items.last());
+    let interrupted_request_id = if let Some(requests) = requests.as_ref() {
+        let latest_unassociated = latest_request
+            .filter(|request| request.status == "interrupted" && request.run_id.is_none());
+        latest_unassociated
+            .or_else(|| {
+                projection.runs.last().and_then(|run| {
+                    requests.iter().find(|request| {
+                        request.status == "interrupted"
+                            && request.run_id.as_deref() == Some(run.id.as_str())
+                    })
+                })
+            })
+            .or_else(|| latest_request.filter(|request| request.status == "interrupted"))
+            .map(|request| request.request_id.clone())
+    } else {
+        None
+    };
+    let recovery_replacement_request_id = if let Some(request_id) = interrupted_request_id.as_ref()
+    {
+        state
+            .runtime
+            .events(id)
+            .map_err(ApiError::from)?
+            .into_iter()
+            .rev()
+            .find(|event| {
+                event.event_type == "run.recovery.acknowledged"
+                    && event.payload["request_id"] == *request_id
+            })
+            .and_then(|event| {
+                event.payload["replacement_request_id"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+    let run_status = if interrupted_request_id.is_some() {
+        Some("interrupted".to_owned())
+    } else {
+        projection
             .runs
             .last()
-            .map(|run| run.status.as_str().to_owned()),
+            .map(|run| run.status.as_str().to_owned())
+    };
+    Ok(SessionJson {
+        run_status,
+        interrupted_request_id,
+        recovery_replacement_request_id,
         harness: projection.harness,
         provider: projection.provider.clone(),
         model: projection.model.clone(),
@@ -1916,6 +3055,16 @@ fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, ApiError> {
                         index += 1;
                     }
                     let group: Vec<&TranscriptItem> = items[start..index].iter().collect();
+                    let calls = group
+                        .iter()
+                        .filter_map(|item| match item {
+                            TranscriptItem::Tool { name, status, .. } => Some(ToolCallDetail {
+                                name: name.clone(),
+                                status: status.clone(),
+                            }),
+                            _ => None,
+                        })
+                        .collect();
                     out.push(TranscriptJson {
                         kind: "tools".to_owned(),
                         text: if session.mode == Mode::Imagine {
@@ -1923,6 +3072,7 @@ fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, ApiError> {
                         } else {
                             blora_session::summarize_tool_run(&group, false)
                         },
+                        details: Some(TranscriptDetail::Tools { calls }),
                     });
                     continue;
                 }
@@ -1930,23 +3080,28 @@ fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, ApiError> {
                     TranscriptItem::User { text, .. } => TranscriptJson {
                         kind: "user".to_owned(),
                         text: text.clone(),
+                        details: None,
                     },
                     TranscriptItem::Assistant { text, .. } => TranscriptJson {
                         kind: "assistant".to_owned(),
                         text: text.clone(),
+                        details: None,
                     },
                     TranscriptItem::Tool { .. } => unreachable!(),
                     TranscriptItem::System { summary, .. } => TranscriptJson {
                         kind: "system".to_owned(),
                         text: summary.clone(),
+                        details: None,
                     },
                     TranscriptItem::Reasoning { text, .. } => TranscriptJson {
                         kind: "reasoning".to_owned(),
                         text: text.clone(),
+                        details: None,
                     },
                     TranscriptItem::Question {
                         question,
                         answer,
+                        options,
                         status,
                         ..
                     } => TranscriptJson {
@@ -1955,6 +3110,10 @@ fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, ApiError> {
                             Some(answer) => format!("{question}\n→ {answer}"),
                             None => question.clone(),
                         },
+                        details: Some(TranscriptDetail::Question {
+                            options: options.clone(),
+                            status: status.clone(),
+                        }),
                     },
                     TranscriptItem::Routing {
                         from_provider,
@@ -1972,6 +3131,7 @@ fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, ApiError> {
                             to_model,
                             *at,
                         ),
+                        details: None,
                     },
                 });
                 index += 1;
@@ -2218,6 +3378,14 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, headers: HttpHeaderMap)
 struct ApiError(String);
 
 impl ApiError {
+    fn not_found(message: &str) -> Self {
+        Self(format!("not_found: {message}"))
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self(format!("conflict: {}", message.into()))
+    }
+
     fn unauthorized() -> Self {
         Self("unauthorized".to_owned())
     }
@@ -2238,6 +3406,8 @@ impl IntoResponse for ApiError {
         let status = match self.0.as_str() {
             "unauthorized" => StatusCode::UNAUTHORIZED,
             "forbidden" => StatusCode::FORBIDDEN,
+            message if message.starts_with("not_found:") => StatusCode::NOT_FOUND,
+            message if message.starts_with("conflict:") => StatusCode::CONFLICT,
             _ => StatusCode::BAD_REQUEST,
         };
         (status, self.0).into_response()
@@ -2245,15 +3415,6 @@ impl IntoResponse for ApiError {
 }
 
 fn css(body: &'static str) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/css; charset=utf-8"),
-    );
-    (headers, body).into_response()
-}
-
-fn css_owned(body: String) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -2271,18 +3432,29 @@ fn js(body: &'static str) -> Response {
     (headers, body).into_response()
 }
 
-fn js_owned(body: String) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/javascript; charset=utf-8"),
-    );
-    (headers, body).into_response()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_map_cleanup_removes_session_after_panic() {
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        map.lock()
+            .unwrap()
+            .insert("ses_panic".to_owned(), CancelToken::new());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
+            let map = map.clone();
+            move || {
+                let _cleanup = CancelMapCleanup {
+                    map,
+                    id: "ses_panic".to_owned(),
+                };
+                panic!("simulated run task panic");
+            }
+        }));
+        assert!(result.is_err());
+        assert!(!map.lock().unwrap().contains_key("ses_panic"));
+    }
 
     #[derive(Clone, Default)]
     struct MockOAuth {
@@ -2364,6 +3536,23 @@ mod tests {
     }
 
     impl OAuthHarness {
+        async fn with_state(state: AppState) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let router = app(state.clone());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            Self {
+                _dir: dir,
+                state,
+                mock: MockOAuth::default(),
+                base,
+                servers: vec![server],
+            }
+        }
+
         async fn new(require_auth: bool) -> Self {
             let mock = MockOAuth::default();
             let oauth = Router::new()
@@ -2389,6 +3578,11 @@ mod tests {
                 device_attempts: Arc::new(Mutex::new(HashMap::new())),
                 passport_sessions: Arc::new(Mutex::new(HashMap::new())),
                 clients: Arc::new(Mutex::new(HashMap::new())),
+                run_admission: Arc::new(Mutex::new(())),
+                shutdown: None,
+                control_token: None,
+                daemon_mode: false,
+                stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2403,6 +3597,48 @@ mod tests {
                 base,
                 servers: vec![oauth_server, server],
             }
+        }
+
+        async fn control_json_request(
+            &self,
+            path: &str,
+            token: &str,
+            body: serde_json::Value,
+        ) -> (u16, String) {
+            let url = format!("{}{path}", self.base);
+            let token = token.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let response = match ureq::post(&url)
+                    .set("X-Blora-Daemon-Control", &token)
+                    .send_json(body)
+                {
+                    Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+                    Err(error) => panic!("{error}"),
+                };
+                (response.status(), response.into_string().unwrap())
+            })
+            .await
+            .unwrap()
+        }
+
+        async fn control_request(&self, path: &str, token: &str, post: bool) -> (u16, String) {
+            let url = format!("{}{path}", self.base);
+            let token = token.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let request = if post {
+                    ureq::post(&url)
+                } else {
+                    ureq::get(&url)
+                }
+                .set("X-Blora-Daemon-Control", &token);
+                let response = match request.call() {
+                    Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+                    Err(error) => panic!("{error}"),
+                };
+                (response.status(), response.into_string().unwrap())
+            })
+            .await
+            .unwrap()
         }
 
         async fn request(
@@ -2440,6 +3676,43 @@ mod tests {
                 let status = response.status();
                 let cookie = response.header("Set-Cookie").unwrap_or("").to_owned();
                 (status, cookie, response.into_string().unwrap())
+            })
+            .await
+            .unwrap()
+        }
+
+        async fn put_json(
+            &self,
+            path: &str,
+            body: serde_json::Value,
+            bearer: &str,
+        ) -> (u16, String) {
+            let url = format!("{}{path}", self.base);
+            let bearer = bearer.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let response = match ureq::put(&url)
+                    .set("Content-Type", "application/json")
+                    .set("Authorization", &format!("Bearer {bearer}"))
+                    .send_string(&body.to_string())
+                {
+                    Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+                    Err(error) => panic!("{error}"),
+                };
+                (response.status(), response.into_string().unwrap())
+            })
+            .await
+            .unwrap()
+        }
+
+        async fn delete(&self, path: &str) -> (u16, String) {
+            let url = format!("{}{path}", self.base);
+            tokio::task::spawn_blocking(move || {
+                let response = match ureq::request("DELETE", &url).call() {
+                    Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+                    Err(err) => panic!("{err}"),
+                };
+                let status = response.status();
+                (status, response.into_string().unwrap())
             })
             .await
             .unwrap()
@@ -2495,6 +3768,1362 @@ mod tests {
             )
             .await
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_control_server_rejects_non_loopback_listener() {
+        let Some(address) = std::net::UdpSocket::bind("0.0.0.0:0")
+            .ok()
+            .and_then(|socket| socket.local_addr().ok())
+            .filter(|address| !address.ip().is_loopback())
+        else {
+            return;
+        };
+        let listener = match TcpListener::bind(address).await {
+            Ok(listener) => listener,
+            Err(_) => return,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Runtime::new(
+            blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
+        ));
+        let error = serve_with_listener_and_control(
+            runtime,
+            listener,
+            dir.path().to_path_buf(),
+            false,
+            std::future::pending(),
+            "control-token".to_owned(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("requires a loopback bind address"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_control_routes_require_token_and_stop_gracefully() {
+        let h = OAuthHarness::new(false).await;
+        let (status, _) = h.control_request("/daemon/status", "wrong", false).await;
+        assert_eq!(status, 401);
+
+        let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let state = AppState {
+            runtime: h.state.runtime.clone(),
+            workspace: h.state.workspace.clone(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: Some(shutdown.clone()),
+            control_token: Some("private-test-token".to_owned()),
+            daemon_mode: true,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let router = app(state);
+        let response = daemon_status(State(h.state.clone()), HttpHeaderMap::new()).await;
+        assert!(response.is_err());
+        let unauthorized_stop = daemon_stop(
+            State(h.state.clone()),
+            HttpHeaderMap::new(),
+            Json(DaemonStopBody {
+                stop_running: false,
+            }),
+        )
+        .await;
+        assert!(unauthorized_stop.is_err());
+        let authorized = HttpHeaderMap::from_iter([(
+            "x-blora-daemon-control".parse().unwrap(),
+            "private-test-token".parse().unwrap(),
+        )]);
+        let authorized_state = shutdown_test_state(
+            h.state.runtime.clone(),
+            &h.state.workspace,
+            shutdown.clone(),
+        );
+        let active_cancel = CancelToken::new();
+        authorized_state
+            .cancels
+            .lock()
+            .unwrap()
+            .insert("ses_active".to_owned(), active_cancel.clone());
+        let rejected = daemon_stop(
+            State(authorized_state.clone()),
+            authorized.clone(),
+            Json(DaemonStopBody {
+                stop_running: false,
+            }),
+        )
+        .await;
+        assert!(rejected.is_err());
+        assert!(!*shutdown_rx.borrow());
+        let cleanup_cancels = authorized_state.cancels.clone();
+        let cleanup_token = active_cancel.clone();
+        tokio::spawn(async move {
+            while !cleanup_token.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            cleanup_cancels.lock().unwrap().remove("ses_active");
+        });
+        let accepted = daemon_stop(
+            State(authorized_state.clone()),
+            authorized,
+            Json(DaemonStopBody { stop_running: true }),
+        )
+        .await;
+        assert!(accepted.is_ok());
+        assert!(active_cancel.is_cancelled());
+        assert!(
+            authorized_state
+                .stopping
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(*shutdown_rx.borrow_and_update());
+        let _ = router;
+    }
+
+    fn shutdown_test_state(
+        runtime: Arc<Runtime>,
+        workspace: &FsPath,
+        shutdown: tokio::sync::watch::Sender<bool>,
+    ) -> AppState {
+        AppState {
+            runtime,
+            workspace: workspace.to_path_buf(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: Some(shutdown),
+            control_token: Some("private-test-token".to_owned()),
+            daemon_mode: true,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_stop_route_rejects_new_run_after_stopping_is_latched() {
+        let h = OAuthHarness::new(false).await;
+        let (status, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"stop-admission"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let session_id = created["id"].as_str().unwrap();
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut state = shutdown_test_state(h.state.runtime.clone(), &h.state.workspace, shutdown);
+        state.control_token = Some("stop-route-token".to_owned());
+        let daemon_harness = OAuthHarness::with_state(state).await;
+        let (stop_status, stop_body) = daemon_harness
+            .control_json_request(
+                "/daemon/stop",
+                "stop-route-token",
+                serde_json::json!({"stop_running":false}),
+            )
+            .await;
+        assert_eq!(stop_status, 200, "{stop_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stop_body).unwrap()["stopping"],
+            true
+        );
+        assert!(*shutdown_rx.borrow());
+        let (run_status, _, run_body) = daemon_harness
+            .request(
+                &format!("/api/sessions/{session_id}/runs"),
+                "",
+                Some(serde_json::json!({
+                    "request_id":"late-run",
+                    "prompt":"must be rejected",
+                    "mock":true
+                })),
+                "stop-route-token",
+            )
+            .await;
+        assert_eq!(run_status, 409, "{run_body}");
+        assert!(run_body.contains("daemon is stopping"));
+        assert!(
+            h.state
+                .runtime
+                .get_run_request(&SessionId::parse(session_id).unwrap(), "late-run")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_picker_search_and_preview_http_endpoints_are_bounded_and_authorized() {
+        let h = OAuthHarness::new(false).await;
+        let (status, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"picker-session"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let id = created["id"].as_str().unwrap();
+        let session_id = SessionId::parse(id).unwrap();
+        for text in [
+            "needle first result",
+            "needle second result",
+            "latest preview",
+        ] {
+            h.state
+                .runtime
+                .append_event(
+                    &session_id,
+                    None,
+                    blora_events::KnownPayload::UserInput(blora_events::UserInput {
+                        text: text.to_owned(),
+                    }),
+                )
+                .unwrap();
+        }
+        let (status, _, first_body) = h
+            .request("/api/sessions/search?q=needle&limit=1", "", None, "")
+            .await;
+        assert_eq!(status, 200, "{first_body}");
+        let first: serde_json::Value = serde_json::from_str(&first_body).unwrap();
+        assert_eq!(first["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(first["hits"][0]["session_id"], id);
+        assert!(first["next_cursor"].is_string());
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let (status, _, second_body) = h
+            .request(
+                &format!("/api/sessions/search?q=needle&limit=1&cursor={cursor}"),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{second_body}");
+        let second: serde_json::Value = serde_json::from_str(&second_body).unwrap();
+        assert_eq!(second["hits"].as_array().unwrap().len(), 1);
+        assert_ne!(first["hits"][0]["snippet"], second["hits"][0]["snippet"]);
+        assert_eq!(
+            h.request(
+                &format!("/api/sessions/search?q=other&cursor={cursor}"),
+                "",
+                None,
+                "",
+            )
+            .await
+            .0,
+            400
+        );
+        let (status, _, preview_body) = h
+            .request(
+                "/api/sessions/previews",
+                "",
+                Some(serde_json::json!({"ids":[id]})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{preview_body}");
+        let previews: serde_json::Value = serde_json::from_str(&preview_body).unwrap();
+        assert_eq!(previews["previews"][0]["id"], id);
+        assert!(
+            previews["previews"][0]["preview"]
+                .as_str()
+                .unwrap()
+                .contains("latest preview")
+        );
+        assert_eq!(
+            h.request(
+                "/api/sessions/previews",
+                "",
+                Some(serde_json::json!({"ids":vec![id; 51]})),
+                "",
+            )
+            .await
+            .0,
+            400
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_picker_search_and_previews_hide_other_users_sessions() {
+        let h = OAuthHarness::new(true).await;
+        let (owner, owner_token) = h.state.runtime.create_user("picker-owner").unwrap();
+        let (other, other_token) = h.state.runtime.create_user("picker-other").unwrap();
+        let hidden_session = h
+            .state
+            .runtime
+            .create_session(CreateSession {
+                title: Some("private picker hit".to_owned()),
+                workspace_path: h.state.workspace.display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        h.state
+            .runtime
+            .set_session_user(&hidden_session, &other.id)
+            .unwrap();
+        h.state
+            .runtime
+            .append_event(
+                &hidden_session,
+                None,
+                blora_events::KnownPayload::UserInput(blora_events::UserInput {
+                    text: "private-only-picker-marker".to_owned(),
+                }),
+            )
+            .unwrap();
+        let visible_session = h
+            .state
+            .runtime
+            .create_session(CreateSession {
+                title: Some("visible picker hit".to_owned()),
+                workspace_path: h.state.workspace.display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        h.state
+            .runtime
+            .set_session_user(&visible_session, &owner.id)
+            .unwrap();
+        h.state
+            .runtime
+            .append_event(
+                &visible_session,
+                None,
+                blora_events::KnownPayload::UserInput(blora_events::UserInput {
+                    text: "visible-picker-marker".to_owned(),
+                }),
+            )
+            .unwrap();
+
+        let (owner_status, _, owner_search) = h
+            .request(
+                "/api/sessions/search?q=picker-marker",
+                "",
+                None,
+                &owner_token,
+            )
+            .await;
+        assert_eq!(owner_status, 200, "{owner_search}");
+        let owner_search: serde_json::Value = serde_json::from_str(&owner_search).unwrap();
+        assert_eq!(owner_search["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            owner_search["hits"][0]["session_id"],
+            visible_session.to_string()
+        );
+
+        let (other_status, _, other_search) = h
+            .request(
+                "/api/sessions/search?q=picker-marker",
+                "",
+                None,
+                &other_token,
+            )
+            .await;
+        assert_eq!(other_status, 200, "{other_search}");
+        let other_search: serde_json::Value = serde_json::from_str(&other_search).unwrap();
+        assert_eq!(other_search["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            other_search["hits"][0]["session_id"],
+            hidden_session.to_string()
+        );
+
+        let (preview_status, _, previews_body) = h
+            .request(
+                "/api/sessions/previews",
+                "",
+                Some(serde_json::json!({"ids":[hidden_session]})),
+                &owner_token,
+            )
+            .await;
+        assert_eq!(preview_status, 200, "{previews_body}");
+        let previews: serde_json::Value = serde_json::from_str(&previews_body).unwrap();
+        assert!(previews["previews"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_projection_marks_interrupted_ledger_run_without_rewriting_events() {
+        let h = OAuthHarness::new(false).await;
+        let (status, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"recovery-test"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let session_id = SessionId::parse(created["id"].as_str().unwrap()).unwrap();
+        let run_id = h
+            .state
+            .runtime
+            .run_mock(
+                &session_id,
+                "recovery probe",
+                &CancelToken::new(),
+                &blora_runtime::MockRunOptions::default(),
+            )
+            .unwrap();
+        h.state
+            .runtime
+            .reserve_run_request(&session_id, "recover-req", "prompt-hash")
+            .unwrap();
+        h.state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                blora_events::KnownPayload::InputRequested(blora_events::InputRequested {
+                    request_id: "pending-after-restart".to_owned(),
+                    question: "Continue deployment?".to_owned(),
+                    options: Vec::new(),
+                    call_id: None,
+                    questions: Vec::new(),
+                }),
+            )
+            .unwrap();
+        h.state
+            .runtime
+            .finish_run_request(
+                &session_id,
+                "recover-req",
+                Some(run_id.as_str()),
+                "interrupted",
+            )
+            .unwrap();
+
+        let daemon_state = AppState {
+            runtime: h.state.runtime.clone(),
+            workspace: h.state.workspace.clone(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: Some("recovery-token".to_owned()),
+            daemon_mode: true,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let daemon_json =
+            to_json(&daemon_state, &session_id).unwrap_or_else(|err| panic!("{}", err.0));
+        assert_eq!(daemon_json.run_status.as_deref(), Some("interrupted"));
+        assert_eq!(
+            daemon_json
+                .pending_input
+                .as_ref()
+                .map(|input| input.request_id.as_str()),
+            Some("pending-after-restart")
+        );
+        let daemon_harness = OAuthHarness::with_state(daemon_state).await;
+        let (answer_status, _, answer_body) = daemon_harness
+            .request(
+                &format!("/api/sessions/{session_id}/input"),
+                "",
+                Some(serde_json::json!({
+                    "request_id":"pending-after-restart",
+                    "answer":"yes"
+                })),
+                "recovery-token",
+            )
+            .await;
+        assert_eq!(answer_status, 409, "{answer_body}");
+        assert!(answer_body.contains("interrupted question cannot be answered"));
+        let web_json = to_json(&h.state, &session_id).unwrap_or_else(|err| panic!("{}", err.0));
+        assert_eq!(web_json.run_status.as_deref(), Some("completed"));
+        assert!(h.state.runtime.last_sequence(&session_id).unwrap() > 0);
+
+        let (status, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"recovery-before-run-created"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let pre_run_id = SessionId::parse(created["id"].as_str().unwrap()).unwrap();
+        let old_run_id = h
+            .state
+            .runtime
+            .run_mock(
+                &pre_run_id,
+                "completed before crash window",
+                &CancelToken::new(),
+                &blora_runtime::MockRunOptions::default(),
+            )
+            .unwrap();
+        h.state
+            .runtime
+            .reserve_run_request(&pre_run_id, "old-completed-request", "old-hash")
+            .unwrap();
+        h.state
+            .runtime
+            .finish_run_request(
+                &pre_run_id,
+                "old-completed-request",
+                Some(old_run_id.as_str()),
+                "succeeded",
+            )
+            .unwrap();
+        let sequence_before = h.state.runtime.last_sequence(&pre_run_id).unwrap();
+        h.state
+            .runtime
+            .reserve_run_request(&pre_run_id, "registered-no-run-id", "private-hash")
+            .unwrap();
+        h.state.runtime.recover_interrupted_run_requests().unwrap();
+        let pre_run_json =
+            to_json(&daemon_harness.state, &pre_run_id).unwrap_or_else(|err| panic!("{}", err.0));
+        assert_eq!(pre_run_json.run_status.as_deref(), Some("interrupted"));
+        assert_eq!(
+            h.state.runtime.last_sequence(&pre_run_id).unwrap(),
+            sequence_before,
+            "recovery must not append a synthetic run event"
+        );
+        let canonical_projection = h.state.runtime.show_session(&pre_run_id).unwrap();
+        assert_eq!(canonical_projection.runs.len(), 1);
+        assert_eq!(canonical_projection.runs[0].status.as_str(), "completed");
+        let ledger = h
+            .state
+            .runtime
+            .get_run_request(&pre_run_id, "registered-no-run-id")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ledger.status, "interrupted");
+        assert_eq!(ledger.run_id, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_pending_approval_is_visible_but_cannot_be_resolved() {
+        let h = OAuthHarness::new(false).await;
+        let (status, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"approval-recovery"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let session_id = created["id"].as_str().unwrap().to_owned();
+        let (accepted_status, _, accepted_body) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs"),
+                "",
+                Some(serde_json::json!({
+                    "request_id":"approval-recovery-request",
+                    "prompt":"WRITE_FILE please",
+                    "mock":true
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(accepted_status, 202, "{accepted_body}");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let approval = loop {
+            let pending = h
+                .state
+                .runtime
+                .pending_approvals(&SessionId::parse(&session_id).unwrap())
+                .unwrap();
+            if let Some(approval) = pending.into_iter().next() {
+                break approval;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "approval was not requested"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(approval.status, "pending");
+        h.state.runtime.recover_interrupted_run_requests().unwrap();
+        let run_id = h
+            .state
+            .runtime
+            .show_session(&approval.session_id)
+            .unwrap()
+            .runs
+            .last()
+            .unwrap()
+            .id
+            .to_string();
+        h.state
+            .runtime
+            .finish_run_request(
+                &approval.session_id,
+                "approval-recovery-request",
+                Some(&run_id),
+                "interrupted",
+            )
+            .unwrap();
+
+        let daemon_state = AppState {
+            runtime: h.state.runtime.clone(),
+            workspace: h.state.workspace.clone(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: Some("approval-recovery-token".to_owned()),
+            daemon_mode: true,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let daemon_harness = OAuthHarness::with_state(daemon_state).await;
+        let (list_status, _, list_body) = daemon_harness
+            .request(
+                &format!("/api/approvals?session={session_id}"),
+                "",
+                None,
+                "approval-recovery-token",
+            )
+            .await;
+        assert_eq!(list_status, 200, "{list_body}");
+        let approvals: serde_json::Value = serde_json::from_str(&list_body).unwrap();
+        assert_eq!(approvals.as_array().unwrap().len(), 1);
+        assert_eq!(approvals[0]["status"], "pending");
+
+        let (resolve_status, _, resolve_body) = daemon_harness
+            .request(
+                &format!("/api/approvals/{}/resolve", approval.id),
+                "",
+                Some(serde_json::json!({"allow":true})),
+                "approval-recovery-token",
+            )
+            .await;
+        assert_eq!(resolve_status, 409, "{resolve_body}");
+        assert!(resolve_body.contains("cannot resume an interrupted run"));
+        assert_eq!(
+            h.state
+                .runtime
+                .pending_approvals(&approval.session_id)
+                .unwrap()[0]
+                .status,
+            "pending"
+        );
+        let _ = h
+            .request(
+                &format!("/api/sessions/{session_id}/cancel"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_api_rejects_cross_origin_requests_even_with_bearer() {
+        let h = OAuthHarness::new(false).await;
+        let mut state = h.state.clone();
+        state.daemon_mode = true;
+        state.control_token = Some("origin-test-token".to_owned());
+        let daemon_harness = OAuthHarness::with_state(state).await;
+        let url = format!("{}/api/sessions", daemon_harness.base);
+        let host = daemon_harness.base.trim_start_matches("http://").to_owned();
+        let origin_request = |origin: String| {
+            let url = url.clone();
+            std::thread::spawn(move || {
+                let response = match ureq::get(&url)
+                    .set("Authorization", "Bearer origin-test-token")
+                    .set("Origin", &origin)
+                    .call()
+                {
+                    Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+                    Err(error) => panic!("{error}"),
+                };
+                response.status()
+            })
+        };
+        assert_eq!(
+            tokio::task::spawn_blocking({
+                let evil = origin_request("https://attacker.example".to_owned());
+                move || evil.join().unwrap()
+            })
+            .await
+            .unwrap(),
+            403
+        );
+        assert_eq!(
+            tokio::task::spawn_blocking({
+                let same = origin_request(format!("http://{host}"));
+                move || same.join().unwrap()
+            })
+            .await
+            .unwrap(),
+            200
+        );
+        let post_url = url.clone();
+        let cross_origin_post = tokio::task::spawn_blocking(move || {
+            match ureq::post(&post_url)
+                .set("Authorization", "Bearer origin-test-token")
+                .set("Origin", "https://attacker.example")
+                .send_json(serde_json::json!({"title":"must-not-be-created"}))
+            {
+                Ok(response) => response.status(),
+                Err(ureq::Error::Status(status, _)) => status,
+                Err(error) => panic!("{error}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cross_origin_post, 403);
+        assert!(h.state.runtime.list_sessions().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_cors_preflight_does_not_allow_cross_origin_api_access() {
+        let h = OAuthHarness::new(false).await;
+        let mut state = h.state.clone();
+        state.daemon_mode = true;
+        state.control_token = Some("cors-test-token".to_owned());
+        let harness = OAuthHarness::with_state(state).await;
+        let url = format!("{}/api/sessions", harness.base);
+        let response = tokio::task::spawn_blocking(move || {
+            let response = match ureq::request("OPTIONS", &url)
+                .set("Origin", "https://attacker.example")
+                .set("Access-Control-Request-Method", "GET")
+                .set("Access-Control-Request-Headers", "authorization")
+                .call()
+            {
+                Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+                Err(error) => panic!("{error}"),
+            };
+            (
+                response.status(),
+                response
+                    .header("Access-Control-Allow-Origin")
+                    .map(str::to_owned),
+                response
+                    .header("Access-Control-Allow-Credentials")
+                    .map(str::to_owned),
+            )
+        })
+        .await
+        .unwrap();
+        assert_ne!(response.0, 200);
+        assert!(response.1.is_none());
+        assert!(response.2.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_ack_requires_live_session_lease_and_persists_user_audit_event() {
+        let h = OAuthHarness::new(false).await;
+        let (status, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"recovery-audit"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let session_id = SessionId::parse(created["id"].as_str().unwrap()).unwrap();
+        h.state
+            .runtime
+            .reserve_run_request(&session_id, "req_interrupted", "private-hash")
+            .unwrap();
+        h.state
+            .runtime
+            .finish_run_request(&session_id, "req_interrupted", None, "interrupted")
+            .unwrap();
+        let client_id = "client-recovery-review";
+        let started_sequence = h.state.runtime.last_sequence(&session_id).unwrap();
+
+        let (status, _, _) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_interrupted/recovery-ack"),
+                "",
+                Some(serde_json::json!({
+                    "client_id": client_id,
+                    "replacement_request_id":"req_replacement"
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(status, 404, "ack without a live lease must fail closed");
+
+        h.state.clients.lock().unwrap().insert(
+            client_id.to_owned(),
+            ClientLease {
+                session_id: session_id.to_string(),
+                expires_at: std::time::Instant::now() + CLIENT_LEASE_TTL,
+            },
+        );
+        let (long_id_status, _, _) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_interrupted/recovery-ack"),
+                "",
+                Some(serde_json::json!({
+                    "client_id": client_id,
+                    "replacement_request_id":"x".repeat(251)
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(
+            long_id_status, 400,
+            "replacement ID must fit run submission limit"
+        );
+        assert_eq!(
+            h.state.runtime.last_sequence(&session_id).unwrap(),
+            started_sequence
+        );
+
+        let (status, _, body) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_interrupted/recovery-ack"),
+                "",
+                Some(serde_json::json!({
+                    "client_id": client_id,
+                    "replacement_request_id":"req_replacement"
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let receipt: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(receipt["acknowledged"], true);
+        assert_eq!(receipt["side_effects_verified"], false);
+        assert_eq!(receipt["sequence"], started_sequence + 1);
+        let events = h.state.runtime.events(&session_id).unwrap();
+        let event = events.last().unwrap();
+        assert_eq!(event.event_type, "run.recovery.acknowledged");
+        assert_eq!(event.actor, blora_types::Actor::User);
+        assert_eq!(event.payload["request_id"], "req_interrupted");
+        assert_eq!(event.payload["replacement_request_id"], "req_replacement");
+        assert_eq!(event.payload["side_effects_verified"], false);
+        assert_eq!(event.payload.as_object().unwrap().len(), 3);
+        assert!(
+            event.metadata.is_empty(),
+            "lease client ID must not enter canonical audit history"
+        );
+        let (history_status, _, history_body) = h
+            .request(
+                &format!(
+                    "/api/sessions/{session_id}/events/history?after={}&limit=10",
+                    started_sequence
+                ),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(history_status, 200, "{history_body}");
+        let history: serde_json::Value = serde_json::from_str(&history_body).unwrap();
+        let audit = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "run.recovery.acknowledged")
+            .expect("recovery acknowledgment must be visible in canonical history");
+        assert_eq!(audit["payload"]["request_id"], "req_interrupted");
+        assert_eq!(
+            audit["payload"]["replacement_request_id"],
+            "req_replacement"
+        );
+        assert_eq!(audit["payload"]["side_effects_verified"], false);
+        let mut daemon_state = h.state.clone();
+        daemon_state.daemon_mode = true;
+        daemon_state.control_token = Some("recovery-audit-token".to_owned());
+        let daemon_harness = OAuthHarness::with_state(daemon_state).await;
+        let (snapshot_status, _, snapshot_body) = daemon_harness
+            .request(
+                &format!("/api/sessions/{session_id}"),
+                "",
+                None,
+                "recovery-audit-token",
+            )
+            .await;
+        assert_eq!(snapshot_status, 200, "{snapshot_body}");
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshot_body).unwrap();
+        assert_eq!(snapshot["interrupted_request_id"], "req_interrupted");
+        assert_eq!(
+            snapshot["recovery_replacement_request_id"],
+            "req_replacement"
+        );
+        let (status_code, _, status_body) = daemon_harness
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_interrupted"),
+                "",
+                None,
+                "recovery-audit-token",
+            )
+            .await;
+        assert_eq!(status_code, 200, "{status_body}");
+        let status: serde_json::Value = serde_json::from_str(&status_body).unwrap();
+        assert_eq!(status["recovery_guidance"]["outcome"], "unknown");
+        assert_eq!(status["recovery_guidance"]["automatic_replay"], false);
+        assert_eq!(
+            status["recovery_guidance"]["checks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            status["recovery_guidance"]["next_step"],
+            "only after explicit user review, start a new run with a new request_id"
+        );
+        h.state
+            .runtime
+            .reserve_run_request(&session_id, "req_replacement", "another-hash")
+            .unwrap();
+        h.state
+            .runtime
+            .finish_run_request(&session_id, "req_replacement", None, "succeeded")
+            .unwrap();
+        h.state
+            .runtime
+            .reserve_run_request(&session_id, "req_already_used", "old-hash")
+            .unwrap();
+        h.state
+            .runtime
+            .finish_run_request(&session_id, "req_already_used", None, "interrupted")
+            .unwrap();
+        let (reused_status, _, _) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_already_used/recovery-ack"),
+                "",
+                Some(serde_json::json!({
+                    "client_id": client_id,
+                    "replacement_request_id":"req_replacement"
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(reused_status, 400, "replacement request IDs must be unused");
+
+        let (retry_status, _, retry_body) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_interrupted/recovery-ack"),
+                "",
+                Some(serde_json::json!({
+                    "client_id": client_id,
+                    "replacement_request_id":"req_replacement"
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(retry_status, 200, "{retry_body}");
+        let retry: serde_json::Value = serde_json::from_str(&retry_body).unwrap();
+        assert_eq!(retry["sequence"], receipt["sequence"]);
+        assert_eq!(
+            h.state.runtime.last_sequence(&session_id).unwrap(),
+            receipt["sequence"]
+        );
+
+        let (conflict_status, _, _) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_interrupted/recovery-ack"),
+                "",
+                Some(serde_json::json!({
+                    "client_id": client_id,
+                    "replacement_request_id":"req_other"
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(conflict_status, 400);
+        assert_eq!(
+            h.state.runtime.last_sequence(&session_id).unwrap(),
+            receipt["sequence"]
+        );
+
+        for request_id in ["req_shared_a", "req_shared_b"] {
+            h.state
+                .runtime
+                .reserve_run_request(&session_id, request_id, "unused-hash")
+                .unwrap();
+            h.state
+                .runtime
+                .finish_run_request(&session_id, request_id, None, "interrupted")
+                .unwrap();
+        }
+        let (first_binding_status, _, first_binding_body) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_shared_a/recovery-ack"),
+                "",
+                Some(serde_json::json!({
+                    "client_id": client_id,
+                    "replacement_request_id":"req_shared_replacement"
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(first_binding_status, 200, "{first_binding_body}");
+        let before_collision = h.state.runtime.last_sequence(&session_id).unwrap();
+        let (collision_status, _, collision_body) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_shared_b/recovery-ack"),
+                "",
+                Some(serde_json::json!({
+                    "client_id": client_id,
+                    "replacement_request_id":"req_shared_replacement"
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(collision_status, 400, "replacement ID is already bound");
+        assert!(collision_body.contains("already bound"));
+        assert_eq!(
+            h.state.runtime.last_sequence(&session_id).unwrap(),
+            before_collision
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_exit_atomically_preserves_work_for_other_clients() {
+        let h = OAuthHarness::new(false).await;
+        let (status, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"atomic-exit"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let session_id = created["id"].as_str().unwrap();
+        let lease1: serde_json::Value = serde_json::from_str(
+            &h.request(
+                &format!("/api/sessions/{session_id}/clients"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await
+            .2,
+        )
+        .unwrap();
+        let lease2: serde_json::Value = serde_json::from_str(
+            &h.request(
+                &format!("/api/sessions/{session_id}/clients"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await
+            .2,
+        )
+        .unwrap();
+        let cancel = CancelToken::new();
+        h.state
+            .cancels
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), cancel.clone());
+        let (first_status, _, first_body) = h
+            .request(
+                &format!(
+                    "/api/sessions/{session_id}/clients/{}/exit",
+                    lease1["client_id"].as_str().unwrap()
+                ),
+                "",
+                Some(serde_json::json!({"decision":"stop"})),
+                "",
+            )
+            .await;
+        assert_eq!(first_status, 200, "{first_body}");
+        let first: serde_json::Value = serde_json::from_str(&first_body).unwrap();
+        assert_eq!(first["remaining_clients"], 1);
+        assert_eq!(first["work_cancelled"], false);
+        assert!(!cancel.is_cancelled());
+        let lease3: serde_json::Value = serde_json::from_str(
+            &h.request(
+                &format!("/api/sessions/{session_id}/clients"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await
+            .2,
+        )
+        .unwrap();
+        let (cancel_exit_status, _, cancel_exit_body) = h
+            .request(
+                &format!(
+                    "/api/sessions/{session_id}/clients/{}/exit",
+                    lease3["client_id"].as_str().unwrap()
+                ),
+                "",
+                Some(serde_json::json!({"decision":"cancel"})),
+                "",
+            )
+            .await;
+        assert_eq!(cancel_exit_status, 200, "{cancel_exit_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&cancel_exit_body).unwrap()["exit_cancelled"],
+            true
+        );
+        assert!(!cancel.is_cancelled());
+
+        let (middle_status, _, middle_body) = h
+            .request(
+                &format!(
+                    "/api/sessions/{session_id}/clients/{}/exit",
+                    lease2["client_id"].as_str().unwrap()
+                ),
+                "",
+                Some(serde_json::json!({"decision":"stop"})),
+                "",
+            )
+            .await;
+        assert_eq!(middle_status, 200, "{middle_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&middle_body).unwrap()["work_cancelled"],
+            false
+        );
+        assert!(!cancel.is_cancelled());
+
+        let (last_status, _, last_body) = h
+            .request(
+                &format!(
+                    "/api/sessions/{session_id}/clients/{}/exit",
+                    lease3["client_id"].as_str().unwrap()
+                ),
+                "",
+                Some(serde_json::json!({"decision":"stop"})),
+                "",
+            )
+            .await;
+        assert_eq!(last_status, 200, "{last_body}");
+        let last: serde_json::Value = serde_json::from_str(&last_body).unwrap();
+        assert_eq!(last["remaining_clients"], 0);
+        assert_eq!(last["work_cancelled"], true);
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_mode_requires_bearer_token_for_session_api() {
+        let h = OAuthHarness::new(false).await;
+        let state = AppState {
+            runtime: h.state.runtime.clone(),
+            workspace: h.state.workspace.clone(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: Some("daemon-test-token".to_owned()),
+            daemon_mode: true,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let harness = OAuthHarness::with_state(state).await;
+        assert_eq!(harness.request("/api/sessions", "", None, "").await.0, 401);
+        assert_eq!(
+            harness
+                .request("/api/sessions", "", None, "daemon-test-token")
+                .await
+                .0,
+            200
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
+        let h = OAuthHarness::new(false).await;
+        let state = AppState {
+            runtime: h.state.runtime.clone(),
+            workspace: h.state.workspace.clone(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: Some("prefs-test-token".to_owned()),
+            daemon_mode: true,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let harness = OAuthHarness::with_state(state).await;
+        assert_eq!(
+            harness
+                .request("/api/tui/preferences", "", None, "")
+                .await
+                .0,
+            401
+        );
+        let (status, _, body) = harness
+            .request("/api/tui/preferences", "", None, "prefs-test-token")
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let initial: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(initial["reduce_motion"], false);
+        assert_eq!(initial["message_roles"], true);
+        assert_eq!(initial["onboarding_version"], 0);
+
+        let (status, _, body) = harness
+            .request(
+                "/api/tui/preferences",
+                "",
+                Some(serde_json::json!({
+                    "reduce_motion":true,
+                    "message_roles":false,
+                    "onboarding_version":2
+                })),
+                "prefs-test-token",
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let updated: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(updated["reduce_motion"], true);
+        assert_eq!(updated["message_roles"], false);
+        assert_eq!(updated["onboarding_version"], 2);
+
+        let (status, _, body) = harness
+            .request(
+                "/api/tui/preferences",
+                "",
+                Some(serde_json::json!({"onboarding_version":1})),
+                "prefs-test-token",
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let unchanged: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(unchanged["onboarding_version"], 2);
+        assert_eq!(unchanged["reduce_motion"], true);
+        assert_eq!(unchanged["message_roles"], false);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workbench_git_sync_requires_confirmation_clean_pull_and_uses_upstream() {
+        let h = OAuthHarness::new(false).await;
+        let workspace = h.state.workspace.join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let git_root = tempfile::tempdir().unwrap();
+        let root = git_root.path();
+        let remote = root.join("origin.git");
+        let other = root.join("other");
+        let git = |path: &FsPath, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} in {} failed: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        git(&root, &["init", "--bare", "origin.git"]);
+        git(&workspace, &["init", "--initial-branch=main"]);
+        git(&workspace, &["config", "user.name", "Git Sync Test"]);
+        git(
+            &workspace,
+            &["config", "user.email", "sync@example.invalid"],
+        );
+        std::fs::write(workspace.join("README.md"), "base\n").unwrap();
+        git(&workspace, &["add", "README.md"]);
+        git(&workspace, &["commit", "-m", "base"]);
+        git(
+            &workspace,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&workspace, &["push", "-u", "origin", "main"]);
+
+        let (_, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"workspace":"project"})),
+                "",
+            )
+            .await;
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let id = created["id"].as_str().unwrap();
+        let route = format!("/api/sessions/{id}/git/sync");
+        let unconfirmed = h
+            .request(
+                &route,
+                "",
+                Some(serde_json::json!({"direction":"pull"})),
+                "",
+            )
+            .await;
+        assert_eq!(unconfirmed.0, 400, "{}", unconfirmed.2);
+
+        std::fs::write(workspace.join("README.md"), "local dirty\n").unwrap();
+        let dirty_pull = h
+            .request(
+                &route,
+                "",
+                Some(serde_json::json!({"confirmed":true,"direction":"pull"})),
+                "",
+            )
+            .await;
+        assert_eq!(dirty_pull.0, 400, "{}", dirty_pull.2);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("README.md")).unwrap(),
+            "local dirty\n"
+        );
+        std::fs::write(workspace.join("README.md"), "base\n").unwrap();
+
+        git(&root, &["clone", "--branch", "main", "origin.git", "other"]);
+        git(&other, &["config", "user.name", "Git Sync Test"]);
+        git(&other, &["config", "user.email", "sync@example.invalid"]);
+        std::fs::write(other.join("README.md"), "remote fast-forward\n").unwrap();
+        git(&other, &["commit", "-am", "remote change"]);
+        git(&other, &["push", "origin", "main"]);
+        assert!(
+            git(&workspace, &["status", "--porcelain"]).is_empty(),
+            "worktree must be clean before pull"
+        );
+        let pulled = h
+            .request(
+                &route,
+                "",
+                Some(serde_json::json!({"confirmed":true,"direction":"pull"})),
+                "",
+            )
+            .await;
+        assert_eq!(pulled.0, 200, "{}", pulled.2);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("README.md")).unwrap(),
+            "remote fast-forward\n"
+        );
+
+        std::fs::write(workspace.join("README.md"), "local push\n").unwrap();
+        git(&workspace, &["commit", "-am", "local change"]);
+        let pushed = h
+            .request(
+                &route,
+                "",
+                Some(serde_json::json!({"confirmed":true,"direction":"push"})),
+                "",
+            )
+            .await;
+        assert_eq!(pushed.0, 200, "{}", pushed.2);
+        assert_eq!(git(&remote, &["show", "main:README.md"]), "local push\n");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2592,6 +5221,74 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_fork_archive_resume_routes_persist_expected_events() {
+        let h = OAuthHarness::new(false).await;
+        let (status, _, body) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"lifecycle-source"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let source: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let source_id = source["id"].as_str().unwrap();
+
+        let (fork_status, _, fork_body) = h
+            .request(
+                &format!("/api/sessions/{source_id}/fork"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await;
+        assert_eq!(fork_status, 200, "{fork_body}");
+        let fork: serde_json::Value = serde_json::from_str(&fork_body).unwrap();
+        let fork_id = fork["id"].as_str().unwrap();
+        assert_ne!(fork_id, source_id);
+
+        let (archive_status, _, archive_body) = h
+            .request(
+                &format!("/api/sessions/{fork_id}/archive"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await;
+        assert_eq!(archive_status, 200, "{archive_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&archive_body).unwrap()["archived"],
+            fork_id
+        );
+        let (resume_status, _, resume_body) = h
+            .request(
+                &format!("/api/sessions/{fork_id}/resume"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await;
+        assert_eq!(resume_status, 200, "{resume_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&resume_body).unwrap()["resumed"],
+            fork_id
+        );
+
+        let events = h
+            .state
+            .runtime
+            .events(&SessionId::parse(fork_id).unwrap())
+            .unwrap();
+        let event_types = events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>();
+        assert!(event_types.contains(&"session.archived"));
+        assert!(event_types.contains(&"session.resumed"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn workbench_git_requires_confirmation_and_commits_only_selected_files() {
         let h = OAuthHarness::new(false).await;
         let git = |args: &[&str]| {
@@ -2621,6 +5318,7 @@ mod tests {
         let body = serde_json::json!({"message":"selected", "files":["中文 文件.txt"]});
         assert_eq!(h.request(&route, "", Some(body), "").await.0, 400);
         assert_eq!(h.request(&route, "", Some(serde_json::json!({"confirmed":true,"message":"selected", "files":["../secret"]})), "").await.0, 400);
+        assert_eq!(h.request(&route, "", Some(serde_json::json!({"confirmed":true,"message":"selected", "files":[".git/config"]})), "").await.0, 400);
         let result = h.request(&route, "", Some(serde_json::json!({"confirmed":true,"message":"selected", "files":["中文 文件.txt"]})), "").await;
         assert_eq!(result.0, 200, "{}", result.2);
         assert_eq!(
@@ -2675,6 +5373,59 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_snapshot_transcript_details_omit_tool_arguments_and_output() {
+        let h = OAuthHarness::new(false).await;
+        let (_, _, created) = h
+            .request("/api/sessions", "", Some(serde_json::json!({})), "")
+            .await;
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let id = SessionId::parse(created["id"].as_str().unwrap()).unwrap();
+        let run = blora_types::RunId::generate();
+        let runtime = h.state.runtime.clone();
+        let emit = |payload: blora_events::KnownPayload| {
+            runtime.append_event(&id, Some(&run), payload).unwrap();
+        };
+        emit(blora_events::KnownPayload::RunCreated(
+            blora_events::RunCreated {
+                mode: Mode::Code,
+                model: None,
+                permission_mode: None,
+            },
+        ));
+        emit(blora_events::KnownPayload::ToolRequested(
+            blora_events::ToolRequested {
+                tool: "read_file".to_owned(),
+                arguments: serde_json::json!({"path":"/private/secret.txt"}),
+                call_id: Some("call_safe_meta".to_owned()),
+            },
+        ));
+        emit(blora_events::KnownPayload::ToolCompleted(
+            blora_events::ToolCompleted {
+                tool: "read_file".to_owned(),
+                ok: true,
+            },
+        ));
+
+        let snapshot = match to_json(&h.state, &id) {
+            Ok(snapshot) => serde_json::to_value(snapshot).unwrap(),
+            Err(error) => panic!("failed to serialize test session snapshot: {}", error.0),
+        };
+        let tool_entry = snapshot["transcript"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "tools")
+            .expect("tool transcript entry");
+        assert_eq!(
+            tool_entry["details"]["calls"],
+            serde_json::json!([{"name":"read_file","status":"completed"}])
+        );
+        let encoded = tool_entry.to_string();
+        assert!(!encoded.contains("/private/secret.txt"));
+        assert!(!encoded.contains("output"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn input_endpoint_answers_open_question_and_exposes_state() {
         let h = OAuthHarness::new(false).await;
         let (_, _, created) = h
@@ -2715,13 +5466,17 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["pending_input"]["question"], "Ship it?");
         assert_eq!(json["run_status"], "waiting_input");
-        assert!(
-            json["transcript"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|item| item["kind"] == "question.pending")
+        let transcript = json["transcript"].as_array().unwrap();
+        let question = transcript
+            .iter()
+            .find(|item| item["kind"] == "question.pending")
+            .expect("question transcript entry");
+        assert_eq!(question["details"]["type"], "question");
+        assert_eq!(
+            question["details"]["options"],
+            serde_json::json!(["Yes", "No"])
         );
+        assert_eq!(question["details"]["status"], "pending");
         let route = format!("/api/sessions/{id}/input");
         let wrong = h
             .request(
@@ -2747,6 +5502,197 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(json["pending_input"].is_null());
         assert_eq!(json["run_status"], "running");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workspace_file_put_requires_matching_revision_and_stays_in_session_root() {
+        let h = OAuthHarness::new(false).await;
+        let project = h.state.workspace.join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("edit.txt"), "before").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                project.join("edit.txt"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let (_, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"workspace":"project"})),
+                "",
+            )
+            .await;
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let id = created["id"].as_str().unwrap();
+
+        let read = h
+            .request(
+                &format!("/api/workspace/file?session={id}&path=edit.txt"),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(read.0, 200, "{}", read.2);
+        let read: serde_json::Value = serde_json::from_str(&read.2).unwrap();
+        assert_eq!(read["contents"], "before");
+        let revision = read["revision"].as_str().unwrap();
+
+        let (write_status, write_body) = h
+            .put_json(
+                "/api/workspace/file",
+                serde_json::json!({
+                    "session":id,
+                    "path":"edit.txt",
+                    "contents":"after",
+                    "expected_revision":revision
+                }),
+                "",
+            )
+            .await;
+        assert_eq!(write_status, 200, "{write_body}");
+        let receipt: serde_json::Value = serde_json::from_str(&write_body).unwrap();
+        assert_eq!(receipt["written"], true);
+        assert_eq!(
+            std::fs::read_to_string(project.join("edit.txt")).unwrap(),
+            "after"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(project.join("edit.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+
+        let (stale_status, stale_body) = h
+            .put_json(
+                "/api/workspace/file",
+                serde_json::json!({
+                    "session":id,
+                    "path":"edit.txt",
+                    "contents":"stale overwrite",
+                    "expected_revision":revision
+                }),
+                "",
+            )
+            .await;
+        assert_eq!(stale_status, 409, "{stale_body}");
+        assert_eq!(
+            std::fs::read_to_string(project.join("edit.txt")).unwrap(),
+            "after"
+        );
+
+        let (escape_status, escape_body) = h
+            .put_json(
+                "/api/workspace/file",
+                serde_json::json!({
+                    "session":id,
+                    "path":"../outside.txt",
+                    "contents":"escape",
+                    "expected_revision":"absent"
+                }),
+                "",
+            )
+            .await;
+        assert_eq!(escape_status, 403, "{escape_body}");
+        assert!(!h.state.workspace.join("outside.txt").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = h.state.workspace.join("outside-sentinel.txt");
+            std::fs::write(&outside, "unchanged").unwrap();
+            symlink(&outside, project.join("link.txt")).unwrap();
+            let (symlink_status, symlink_body) = h
+                .put_json(
+                    "/api/workspace/file",
+                    serde_json::json!({
+                        "session":id,
+                        "path":"link.txt",
+                        "contents":"overwrite",
+                        "expected_revision":"absent"
+                    }),
+                    "",
+                )
+                .await;
+            assert_eq!(symlink_status, 403, "{symlink_body}");
+            assert_eq!(std::fs::read_to_string(outside).unwrap(), "unchanged");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workspace_file_put_serializes_concurrent_writers_at_the_expected_revision() {
+        let h = OAuthHarness::new(false).await;
+        let project = h.state.workspace.join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("race.txt"), "base").unwrap();
+        let (_, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"workspace":"project"})),
+                "",
+            )
+            .await;
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let session_id = created["id"].as_str().unwrap().to_owned();
+        let (_, _, read_body) = h
+            .request(
+                &format!("/api/workspace/file?session={session_id}&path=race.txt"),
+                "",
+                None,
+                "",
+            )
+            .await;
+        let revision = serde_json::from_str::<serde_json::Value>(&read_body).unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let a = h.put_json(
+            "/api/workspace/file",
+            serde_json::json!({
+                "session":session_id,
+                "path":"race.txt",
+                "contents":"writer-a",
+                "expected_revision":revision
+            }),
+            "",
+        );
+        let b = h.put_json(
+            "/api/workspace/file",
+            serde_json::json!({
+                "session":session_id,
+                "path":"race.txt",
+                "contents":"writer-b",
+                "expected_revision":revision
+            }),
+            "",
+        );
+        let (a, b) = tokio::join!(a, b);
+        let statuses = [a.0, b.0];
+        assert_eq!(
+            statuses.iter().filter(|status| **status == 200).count(),
+            1,
+            "{statuses:?}"
+        );
+        assert_eq!(
+            statuses.iter().filter(|status| **status == 409).count(),
+            1,
+            "{statuses:?}"
+        );
+        let final_text = std::fs::read_to_string(project.join("race.txt")).unwrap();
+        assert!(final_text == "writer-a" || final_text == "writer-b");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2784,6 +5730,48 @@ mod tests {
             .await;
         assert_eq!(file.0, 200, "{}", file.2);
         assert!(file.2.contains("project contents"));
+        let outside = h.state.workspace.join("outside-secret.txt");
+        std::fs::write(&outside, "must not be exposed").unwrap();
+        for path in ["../outside-secret.txt", "%2E%2E%2Foutside-secret.txt"] {
+            let response = h
+                .request(
+                    &format!("/api/workspace/file?session={id}&path={path}"),
+                    "",
+                    None,
+                    "",
+                )
+                .await;
+            assert!(
+                (400..500).contains(&response.0),
+                "path={path}: {}",
+                response.2
+            );
+        }
+        let absolute = h
+            .request(
+                &format!(
+                    "/api/workspace/file?session={id}&path={}",
+                    outside.display()
+                ),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert!((400..500).contains(&absolute.0), "{}", absolute.2);
+        let list_escape = h
+            .request(
+                &format!("/api/workspace/list?session={id}&path=%2E%2E"),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert!((400..500).contains(&list_escape.0), "{}", list_escape.2);
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "must not be exposed"
+        );
         let dirs = h
             .request("/api/directories?path=project", "", None, "")
             .await;
@@ -3262,9 +6250,8 @@ mod tests {
 
     #[test]
     fn serves_nested_component_css() {
-        let path = resolve_vendor("components/alert/alert.css").expect("alert.css");
-        assert!(path.ends_with("alert.css"));
-        assert!(std::fs::read_to_string(path).unwrap().contains("blora"));
+        let css = resolve_vendor("components/alert/alert.css").expect("alert.css");
+        assert!(css.contains("blora"));
     }
 
     #[test]
@@ -3273,21 +6260,621 @@ mod tests {
         assert!(resolve_vendor("foundations/reset.css").is_some());
         assert!(resolve_vendor("foundations/base.css").is_some());
         assert!(resolve_vendor("foundations/layout.css").is_some());
-        assert!(
-            resolve_vendor("layout.css")
-                .unwrap()
-                .to_string_lossy()
-                .contains("addons/layout")
-        );
-        assert!(
-            resolve_vendor("markdown.css")
-                .unwrap()
-                .to_string_lossy()
-                .contains("addons/markdown")
-        );
+        assert!(!resolve_vendor("layout.css").unwrap().is_empty());
+        assert!(!resolve_vendor("markdown.css").unwrap().is_empty());
         assert!(resolve_vendor("markdown.global.js").is_some());
         assert!(resolve_vendor("../secret.css").is_none());
         assert!(resolve_vendor("components/alert/alert.rs").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_client_leases_cover_two_clients_and_atomic_last_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Runtime::new(
+            blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
+        ));
+        let id = runtime
+            .create_session(CreateSession {
+                title: Some("leases".into()),
+                workspace_path: dir.path().display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let state = AppState {
+            runtime,
+            workspace: dir.path().to_path_buf(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: None,
+            daemon_mode: false,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let h = OAuthHarness::with_state(state).await;
+        let (s1, _, c1) = h
+            .request(
+                &format!("/api/sessions/{id}/clients"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await;
+        let (s2, _, c2) = h
+            .request(
+                &format!("/api/sessions/{id}/clients"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await;
+        assert_eq!(s1, 200, "{c1}");
+        assert_eq!(s2, 200, "{c2}");
+        let c1: serde_json::Value = serde_json::from_str(&c1).unwrap();
+        let c2: serde_json::Value = serde_json::from_str(&c2).unwrap();
+        let id1 = c1["client_id"].as_str().unwrap();
+        let id2 = c2["client_id"].as_str().unwrap();
+        assert_ne!(id1, id2);
+        let (count_status, _, count_body) = h
+            .request(&format!("/api/sessions/{id}/clients"), "", None, "")
+            .await;
+        assert_eq!(count_status, 200, "{count_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&count_body).unwrap()["clients"],
+            2
+        );
+
+        let (wrong_session_status, _, _) = h
+            .request(
+                &format!("/api/sessions/ses_other/clients/{id1}"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await;
+        assert_eq!(wrong_session_status, 400);
+        let (wrong_client_status, _, _) = h
+            .request(
+                &format!("/api/sessions/{id}/clients/not-a-client"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await;
+        assert_eq!(wrong_client_status, 400);
+        let (wrong_disconnect_status, wrong_disconnect) = h
+            .delete(&format!("/api/sessions/ses_other/clients/{id1}/leave"))
+            .await;
+        assert_eq!(wrong_disconnect_status, 400, "{wrong_disconnect}");
+        assert!(wrong_disconnect.contains("session not found"));
+
+        let (status, _, heartbeat) = h
+            .request(
+                &format!("/api/sessions/{id}/clients/{id1}"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{heartbeat}");
+        let (status, remaining) = h
+            .delete(&format!("/api/sessions/{id}/clients/{id1}/leave"))
+            .await;
+        assert_eq!(status, 200, "{remaining}");
+        let remaining: serde_json::Value = serde_json::from_str(&remaining).unwrap();
+        assert_eq!(remaining["disconnected"], true);
+        assert_eq!(remaining["remaining_clients"], 1);
+        assert_eq!(remaining["last_client"], false);
+        let (count_status, _, count_body) = h
+            .request(&format!("/api/sessions/{id}/clients"), "", None, "")
+            .await;
+        assert_eq!(count_status, 200, "{count_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&count_body).unwrap()["clients"],
+            1
+        );
+
+        let (status, remaining) = h
+            .delete(&format!("/api/sessions/{id}/clients/{id2}/leave"))
+            .await;
+        assert_eq!(status, 200, "{remaining}");
+        let remaining: serde_json::Value = serde_json::from_str(&remaining).unwrap();
+        assert_eq!(remaining["disconnected"], true);
+        assert_eq!(remaining["remaining_clients"], 0);
+        assert_eq!(remaining["last_client"], true);
+        let (count_status, _, count_body) = h
+            .request(&format!("/api/sessions/{id}/clients"), "", None, "")
+            .await;
+        assert_eq!(count_status, 200, "{count_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&count_body).unwrap()["clients"],
+            0
+        );
+
+        let (status, repeat) = h
+            .delete(&format!("/api/sessions/{id}/clients/{id2}/leave"))
+            .await;
+        assert_eq!(status, 200, "{repeat}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&repeat).unwrap()["disconnected"],
+            false
+        );
+
+        let (expired_status, _, expired_body) = h
+            .request(
+                &format!("/api/sessions/{id}/clients"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await;
+        assert_eq!(expired_status, 200, "{expired_body}");
+        let expired: serde_json::Value = serde_json::from_str(&expired_body).unwrap();
+        let expired_client = expired["client_id"].as_str().unwrap().to_owned();
+        h.state
+            .clients
+            .lock()
+            .unwrap()
+            .get_mut(&expired_client)
+            .unwrap()
+            .expires_at = std::time::Instant::now() - Duration::from_secs(1);
+        let (expired_heartbeat, _, _) = h
+            .request(
+                &format!("/api/sessions/{id}/clients/{expired_client}"),
+                "",
+                Some(serde_json::json!({})),
+                "",
+            )
+            .await;
+        assert_eq!(expired_heartbeat, 400);
+        let (expired_exit, _, _) = h
+            .request(
+                &format!("/api/sessions/{id}/clients/{expired_client}/exit"),
+                "",
+                Some(serde_json::json!({"decision":"stop"})),
+                "",
+            )
+            .await;
+        assert_eq!(expired_exit, 404);
+        let (count_status, _, count_body) = h
+            .request(&format!("/api/sessions/{id}/clients"), "", None, "")
+            .await;
+        assert_eq!(count_status, 200, "{count_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&count_body).unwrap()["clients"],
+            0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn event_history_is_bounded_and_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(
+            blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
+        );
+        let id = runtime
+            .create_session(CreateSession {
+                title: Some("history".into()),
+                workspace_path: dir.path().display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        for n in 0..5 {
+            runtime
+                .append_event(
+                    &id,
+                    None,
+                    blora_events::KnownPayload::UserInput(blora_events::UserInput {
+                        text: format!("m{n}"),
+                    }),
+                )
+                .unwrap();
+        }
+        let events = runtime.events_after_limit(&id, 2, 2).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].sequence, 3);
+        assert_eq!(events[1].sequence, 4);
+        assert!(runtime.events_after_limit(&id, 99, 3).unwrap().is_empty());
+
+        let state = AppState {
+            runtime: Arc::new(runtime),
+            workspace: dir.path().to_path_buf(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: None,
+            daemon_mode: false,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let h = OAuthHarness::with_state(state).await;
+        let (status, _, page) = h
+            .request(
+                &format!("/api/sessions/{id}/events/history?after=2&limit=2"),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{page}");
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), 2);
+        assert_eq!(page["events"][0]["sequence"], 3);
+        assert_eq!(page["events"][1]["sequence"], 4);
+        assert_eq!(page["next_after"], 4);
+        assert_eq!(page["has_more"], true);
+        let (status, _, page) = h
+            .request(
+                &format!("/api/sessions/{id}/events/history?after=999&limit=2"),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{page}");
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        assert!(page["events"].as_array().unwrap().is_empty());
+        assert_eq!(page["next_after"], 999);
+
+        for n in 5..210 {
+            h.state
+                .runtime
+                .append_event(
+                    &id,
+                    None,
+                    blora_events::KnownPayload::UserInput(blora_events::UserInput {
+                        text: format!("paged-{n}"),
+                    }),
+                )
+                .unwrap();
+        }
+        let mut cursor = 0u64;
+        let mut sequences = Vec::new();
+        loop {
+            let (status, _, body) = h
+                .request(
+                    &format!("/api/sessions/{id}/events/history?after={cursor}&limit=100"),
+                    "",
+                    None,
+                    "",
+                )
+                .await;
+            assert_eq!(status, 200, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+            for event in page["events"].as_array().unwrap() {
+                sequences.push(event["sequence"].as_u64().unwrap());
+            }
+            let next_after = page["next_after"].as_u64().unwrap();
+            if !page["has_more"].as_bool().unwrap() {
+                break;
+            }
+            assert!(next_after > cursor, "history cursor did not advance");
+            cursor = next_after;
+        }
+        assert_eq!(sequences.len(), 211);
+        assert!(sequences.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sse_cursor_replays_history_then_continues_live_without_gaps() {
+        use std::io::{BufRead, BufReader};
+        let h = OAuthHarness::new(false).await;
+        let (status, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"sse-cursor"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        for number in 0..3 {
+            h.state
+                .runtime
+                .append_event(
+                    &SessionId::parse(&id).unwrap(),
+                    None,
+                    blora_events::KnownPayload::UserInput(blora_events::UserInput {
+                        text: format!("history-{number}"),
+                    }),
+                )
+                .unwrap();
+        }
+        let start_after = 1u64;
+        let (history_seen_tx, history_seen_rx) = std::sync::mpsc::channel();
+        let stream_base = h.base.clone();
+        let stream_id = id.clone();
+        let stream = std::thread::spawn(move || {
+            let response = ureq::get(&format!(
+                "{stream_base}/api/sessions/{stream_id}/events?after={start_after}"
+            ))
+            .call()
+            .unwrap();
+            let mut reader = BufReader::new(response.into_reader());
+            let mut sequences = Vec::new();
+            let mut history_signalled = false;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let Some(json) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                let event: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
+                let sequence = event["sequence"].as_u64().unwrap();
+                if event["type"] == "snapshot"
+                    || event["type"] == "heartbeat"
+                    || event["type"] == "resync_required"
+                {
+                    continue;
+                }
+                sequences.push(sequence);
+                if sequence == 4 && !history_signalled {
+                    history_signalled = true;
+                    history_seen_tx.send(()).unwrap();
+                }
+                if sequence == 5 {
+                    break;
+                }
+            }
+            sequences
+        });
+        history_seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("history replay did not reach sequence 4");
+        let live_started = std::time::Instant::now();
+        h.state
+            .runtime
+            .append_event(
+                &SessionId::parse(&id).unwrap(),
+                None,
+                blora_events::KnownPayload::UserInput(blora_events::UserInput {
+                    text: "live-after-replay".to_owned(),
+                }),
+            )
+            .unwrap();
+        let sequences = stream.join().unwrap();
+        assert!(live_started.elapsed() < Duration::from_secs(3));
+        assert_eq!(sequences, vec![2, 3, 4, 5]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run() {
+        let h = OAuthHarness::new(false).await;
+        let (missing_session_status, _, _) = h
+            .request(
+                "/api/sessions/ses_missing/runs",
+                "",
+                Some(serde_json::json!({"prompt":"must not run","mock":true})),
+                "",
+            )
+            .await;
+        assert_eq!(missing_session_status, 400);
+        let (invalid_id_status, _, _) = h
+            .request(
+                "/api/sessions/not-a-session/runs",
+                "",
+                Some(serde_json::json!({"prompt":"must not run","mock":true})),
+                "",
+            )
+            .await;
+        assert_eq!(invalid_id_status, 400);
+        let (status, _, created) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"async-run"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+        let id = created["id"].as_str().unwrap();
+        let (permission_status, _, permission_body) = h
+            .request(
+                &format!("/api/sessions/{id}/runs"),
+                "",
+                Some(serde_json::json!({
+                    "prompt":"must not run",
+                    "mock":true,
+                    "auto_approve":true,
+                    "confirmed":false,
+                    "request_id":"unconfirmed-request"
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(permission_status, 400, "{permission_body}");
+        assert!(h.state.cancels.lock().unwrap().is_empty());
+        assert!(
+            h.state
+                .runtime
+                .get_run_request(&SessionId::parse(id).unwrap(), "unconfirmed-request")
+                .unwrap()
+                .is_none()
+        );
+        let (status, _, body) = h.request(&format!("/api/sessions/{id}/runs"), "", Some(serde_json::json!({"prompt":"hello", "mock":true, "auto_approve":true, "confirmed":true})), "").await;
+        assert_eq!(status, 202, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["status"], "accepted");
+        let request_id = body["request_id"].as_str().unwrap();
+        let (run_status_code, _, run_status_body) = h
+            .request(
+                &format!("/api/sessions/{id}/runs/{request_id}"),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(run_status_code, 200, "{run_status_body}");
+        let run_status: serde_json::Value = serde_json::from_str(&run_status_body).unwrap();
+        assert!(matches!(
+            run_status["status"].as_str(),
+            Some("running" | "succeeded")
+        ));
+        assert!(
+            body["request_id"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        let (second_status, _, second_body) = h.request(&format!("/api/sessions/{id}/runs"), "", Some(serde_json::json!({"prompt":"again", "mock":true, "auto_approve":true, "confirmed":true})), "").await;
+        assert_eq!(second_status, 409, "{second_body}");
+        for _ in 0..100 {
+            if !h.state.cancels.lock().unwrap().contains_key(id) {
+                let projection = h
+                    .state
+                    .runtime
+                    .show_session(&SessionId::parse(id).unwrap())
+                    .unwrap();
+                if projection
+                    .runs
+                    .last()
+                    .is_some_and(|run| run.status.is_terminal())
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let request_id = "retry-req-1";
+        let request = serde_json::json!({"prompt":"idempotent", "mock":true, "auto_approve":true, "confirmed":true, "request_id":request_id});
+        let (first_status, _, first_body) = h
+            .request(
+                &format!("/api/sessions/{id}/runs"),
+                "",
+                Some(request.clone()),
+                "",
+            )
+            .await;
+        assert_eq!(first_status, 202, "{first_body}");
+        let first: serde_json::Value = serde_json::from_str(&first_body).unwrap();
+        let (retry_status, _, retry_body) = h
+            .request(
+                &format!("/api/sessions/{id}/runs"),
+                "",
+                Some(request.clone()),
+                "",
+            )
+            .await;
+        assert_eq!(retry_status, 202, "{retry_body}");
+        let retry: serde_json::Value = serde_json::from_str(&retry_body).unwrap();
+        assert_eq!(retry["request_id"], first["request_id"]);
+        for _ in 0..100 {
+            if !h.state.cancels.lock().unwrap().contains_key(id) {
+                let projection = h
+                    .state
+                    .runtime
+                    .show_session(&SessionId::parse(id).unwrap())
+                    .unwrap();
+                if projection
+                    .runs
+                    .last()
+                    .is_some_and(|run| run.status.is_terminal())
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (replay_status, _, replay_body) = h
+            .request(&format!("/api/sessions/{id}/runs"), "", Some(request), "")
+            .await;
+        assert_eq!(replay_status, 202, "{replay_body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&replay_body).unwrap()["request_id"],
+            first["request_id"]
+        );
+        let (persisted_status_code, _, persisted_body) = h
+            .request(
+                &format!("/api/sessions/{id}/runs/{request_id}"),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(persisted_status_code, 200, "{persisted_body}");
+        let persisted: serde_json::Value = serde_json::from_str(&persisted_body).unwrap();
+        assert!(matches!(
+            persisted["status"].as_str(),
+            Some("running" | "succeeded")
+        ));
+        let (mismatch_status, _, mismatch_body) = h.request(&format!("/api/sessions/{id}/runs"), "", Some(serde_json::json!({"prompt":"different", "mock":true, "auto_approve":true, "confirmed":true, "request_id":request_id})), "").await;
+        assert_eq!(mismatch_status, 409, "{mismatch_body}");
+        for _ in 0..100 {
+            let (status_code, _, body) = h
+                .request(
+                    &format!("/api/sessions/{id}/runs/{request_id}"),
+                    "",
+                    None,
+                    "",
+                )
+                .await;
+            if status_code == 200 {
+                let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+                if status["status"] == "succeeded"
+                    && status["run_id"]
+                        .as_str()
+                        .is_some_and(|run_id| run_id.starts_with("run_"))
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (persisted_status_code, _, persisted_body) = h
+            .request(
+                &format!("/api/sessions/{id}/runs/{request_id}"),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(persisted_status_code, 200, "{persisted_body}");
+        let persisted: serde_json::Value = serde_json::from_str(&persisted_body).unwrap();
+        assert_eq!(persisted["status"], "succeeded");
+        let run_id = persisted["run_id"].as_str().unwrap();
+        h.state
+            .runtime
+            .finish_run_request(
+                &SessionId::parse(id).unwrap(),
+                request_id,
+                Some(run_id),
+                "interrupted",
+            )
+            .unwrap();
+        let mut daemon_state = h.state.clone();
+        daemon_state.daemon_mode = true;
+        daemon_state.cancels = Arc::new(Mutex::new(HashMap::new()));
+        let daemon_harness = OAuthHarness::with_state(daemon_state).await;
+        let (interrupted_retry, _, interrupted_body) = daemon_harness
+            .request(
+                &format!("/api/sessions/{id}/runs"),
+                "",
+                Some(serde_json::json!({
+                    "prompt":"idempotent",
+                    "mock":true,
+                    "auto_approve":true,
+                    "confirmed":true,
+                    "request_id":request_id
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(interrupted_retry, 409, "{interrupted_body}");
+        assert!(interrupted_body.contains("inspect session before retrying"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3305,6 +6892,11 @@ mod tests {
             device_attempts: Arc::new(Mutex::new(HashMap::new())),
             passport_sessions: Arc::new(Mutex::new(HashMap::new())),
             clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: None,
+            daemon_mode: false,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3363,7 +6955,7 @@ mod tests {
 
     #[test]
     fn blora_css_imports_are_on_disk() {
-        let css = std::fs::read_to_string(resolve_vendor("blora.css").unwrap()).unwrap();
+        let css = resolve_vendor("blora.css").unwrap();
         for line in css.lines() {
             let Some(rest) = line.trim().strip_prefix("@import \"") else {
                 continue;

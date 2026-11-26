@@ -161,6 +161,17 @@ impl Runtime {
             .search_transcripts_page(query, limit, None, None, cursor)
     }
 
+    pub fn session_search_page_for_user(
+        &self,
+        query: &str,
+        limit: usize,
+        user_id: Option<&str>,
+        cursor: Option<&(String, i64)>,
+    ) -> Result<(Vec<blora_storage::SearchMatch>, Option<(String, i64)>)> {
+        self.store
+            .search_transcripts_page(query, limit, None, user_id, cursor)
+    }
+
     /// Batch latest message previews with canonical last-event sequences.
     pub fn session_message_previews(
         &self,

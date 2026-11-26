@@ -14,6 +14,7 @@ use files::*;
 use crate::{i18n, theme::Theme, view::FrameModel};
 use blora_runtime::{CancelToken, RunOptions, Runtime};
 use blora_session::SessionProjection;
+#[cfg(test)]
 use blora_session::TranscriptItem;
 use blora_storage::CreateSession;
 use blora_types::{Mode, SessionId};
@@ -22,6 +23,7 @@ use ratatui::{
     Frame,
     layout::Rect,
     style::Style,
+    text::Line,
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 use std::{
@@ -32,6 +34,7 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
     thread,
 };
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -77,6 +80,7 @@ pub(crate) enum Action {
     Cancel,
     Bottom,
     ExpandId,
+    ResizePanel,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -140,6 +144,10 @@ pub struct RightPanel {
     collapsed: bool,
     area: std::cell::Cell<Option<Rect>>,
     mobile_drawer: std::cell::Cell<bool>,
+    panel_width: std::cell::Cell<u16>,
+    resize_dragging: bool,
+    resize_origin: Option<(u16, u16)>,
+    page_transition_at: std::cell::Cell<Option<std::time::Instant>>,
     hits: std::cell::RefCell<Vec<(Rect, Action)>>,
     files: Files,
     saved_editor_workspace: Option<(PathBuf, String, std::time::Instant)>,
@@ -179,6 +187,10 @@ impl Default for RightPanel {
             collapsed: false,
             area: None.into(),
             mobile_drawer: false.into(),
+            panel_width: 36.into(),
+            resize_dragging: false,
+            resize_origin: None,
+            page_transition_at: std::cell::Cell::new(None),
             hits: std::cell::RefCell::new(vec![]),
             files: Files::new(),
             saved_editor_workspace: None,
@@ -209,10 +221,30 @@ impl Default for RightPanel {
     }
 }
 pub fn regions(area: Rect, collapsed: bool) -> (Rect, Option<Rect>) {
+    regions_with_width(area, collapsed, 36)
+}
+
+pub fn regions_with_width(area: Rect, collapsed: bool, requested: u16) -> (Rect, Option<Rect>) {
+    let max_width = area.width.saturating_sub(60);
+    let width = if max_width < 28 {
+        max_width
+    } else {
+        requested.clamp(28, max_width)
+    };
     if !collapsed && area.width >= 124 && area.height >= 18 {
         (
-            Rect::new(area.x, area.y, area.width - 36, area.height),
-            Some(Rect::new(area.right() - 36, area.y, 36, area.height)),
+            Rect::new(
+                area.x,
+                area.y,
+                area.width.saturating_sub(width),
+                area.height,
+            ),
+            Some(Rect::new(
+                area.right().saturating_sub(width),
+                area.y,
+                width,
+                area.height,
+            )),
         )
     } else {
         (area, None)
@@ -238,11 +270,27 @@ impl Drop for CancelGuard {
     }
 }
 impl RightPanel {
+    pub fn resize_handle_x(&self) -> Option<u16> {
+        self.area.get().map(|area| area.x)
+    }
+    pub fn width(&self) -> u16 {
+        self.panel_width.get()
+    }
+    pub fn resize_dragging(&self) -> bool {
+        self.resize_dragging
+    }
+    pub fn resize_to(&mut self, requested: u16) {
+        self.panel_width.set(requested.clamp(28, 80));
+    }
     pub(crate) fn motion_active(&self, now: std::time::Instant) -> bool {
-        !self.reduce_motion
-            && self.editor_transition_at.get().is_some_and(|at| {
-                now.saturating_duration_since(at) < std::time::Duration::from_millis(240)
-            })
+        if self.reduce_motion {
+            return false;
+        }
+        self.page_transition_at.get().is_some_and(|at| {
+            now.saturating_duration_since(at) < std::time::Duration::from_millis(180)
+        }) || self.editor_transition_at.get().is_some_and(|at| {
+            now.saturating_duration_since(at) < std::time::Duration::from_millis(240)
+        })
     }
     fn editor_motion_value(&self, now: std::time::Instant) -> f64 {
         if self.reduce_motion {
@@ -453,7 +501,8 @@ impl RightPanel {
         self.flush_editor_workspaces(runtime);
         let drawer_open = self.mobile_drawer.get();
         self.mobile_drawer.set(false);
-        self.area.set(regions(area, self.collapsed).1);
+        let (_, panel_area) = regions_with_width(area, self.collapsed, self.panel_width.get());
+        self.area.set(panel_area);
         if self.area.get().is_none() && !drawer_open {
             self.focused = false;
         }
@@ -588,6 +637,9 @@ impl RightPanel {
                 },
                 _ => {}
             }
+        }
+        if self.active != tab && !self.reduce_motion {
+            self.page_transition_at.set(Some(std::time::Instant::now()));
         }
         self.active = tab;
         if tab == Tab::Files {
@@ -956,6 +1008,31 @@ impl RightPanel {
             }
         }
         if let Event::Mouse(mouse) = event {
+            if self.resize_dragging && matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
+                self.resize_dragging = false;
+                self.resize_origin = None;
+                return true;
+            }
+            if self.resize_dragging && matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left))
+            {
+                if let Some((start_col, original_width)) = self.resize_origin {
+                    let delta = i32::from(start_col) - i32::from(mouse.column);
+                    let requested = (i32::from(original_width) + delta).clamp(28, 80) as u16;
+                    self.resize_to(requested);
+                }
+                return true;
+            }
+            if self.active == Tab::Info
+                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && self.area.get().is_some_and(|area| {
+                    mouse.column == area.x && mouse.row >= area.y && mouse.row < area.bottom()
+                })
+            {
+                self.resize_dragging = true;
+                self.resize_origin = Some((mouse.column, self.panel_width.get()));
+                self.focused = true;
+                return true;
+            }
             if self.active == Tab::Info
                 && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
                 && self
@@ -1023,6 +1100,17 @@ impl RightPanel {
             }
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                 self.editor_dragging = false;
+                if let Some(area) = self.area.get()
+                    && self.active == Tab::Info
+                    && mouse.column == area.x
+                    && mouse.row >= area.y
+                    && mouse.row < area.bottom()
+                {
+                    self.resize_dragging = true;
+                    self.resize_origin = Some((mouse.column, self.panel_width.get()));
+                    self.focused = true;
+                    return true;
+                }
                 if self.active == Tab::Info
                     && self
                         .area
@@ -1203,6 +1291,7 @@ impl RightPanel {
                         Action::Refresh => self.files.refresh(),
                         Action::Restart => self.restart_terminal(),
                         Action::ExpandId => self.expanded_id = !self.expanded_id,
+                        Action::ResizePanel => {}
                         Action::Send => {
                             if let Some(chat) = self.chat.as_mut() {
                                 chat.send();
@@ -1657,7 +1746,10 @@ impl RightPanel {
                         if let Some(editor) = self.files.editor.as_mut() {
                             if let Some(text) = editor.cut() {
                                 crate::copy_text_to_clipboard(&text);
-                                self.files.preview = Some(editor.text.clone());
+                                self.files.line_index_dirty.set(true);
+                                if let Some(path) = self.files.preview_path.as_deref() {
+                                    highlight::invalidate(path);
+                                }
                             }
                         }
                         return true;
@@ -1668,7 +1760,10 @@ impl RightPanel {
                         if let Some(text) = crate::read_clipboard_text() {
                             if let Some(editor) = self.files.editor.as_mut() {
                                 editor.insert(&text);
-                                self.files.preview = Some(editor.text.clone());
+                                self.files.line_index_dirty.set(true);
+                                if let Some(path) = self.files.preview_path.as_deref() {
+                                    highlight::invalidate(path);
+                                }
                             }
                         }
                         return true;
@@ -1705,7 +1800,10 @@ impl RightPanel {
                         Event::Key(key) => editor.key(*key),
                         _ => {}
                     }
-                    self.files.preview = Some(editor.text.clone());
+                    self.files.line_index_dirty.set(true);
+                    if let Some(path) = self.files.preview_path.as_deref() {
+                        highlight::invalidate(path);
+                    }
                     self.reveal_editor_cursor();
                 } else {
                     if let Event::Key(key) = event {
@@ -1988,6 +2086,28 @@ impl RightPanel {
             return;
         }
         frame.render_widget(Block::default().style(theme.base()), area);
+        let page_transition_active = self
+            .page_transition_at
+            .get()
+            .is_some_and(|start| start.elapsed() < std::time::Duration::from_millis(180));
+        if let Some(start) = self.page_transition_at.get() {
+            let progress = (start.elapsed().as_secs_f64() / 0.18).clamp(0.0, 1.0);
+            if progress >= 1.0 {
+                self.page_transition_at.set(None);
+            } else {
+                let eased = progress * progress * (3.0 - 2.0 * progress);
+                let dim = (1.0 - eased) * 0.55;
+                for row in area.y..area.bottom() {
+                    for col in area.x..area.right() {
+                        if let Some(cell) = frame.buffer_mut().cell_mut((col, row)) {
+                            cell.set_fg(dim_color(cell.fg, dim));
+                        }
+                    }
+                }
+            }
+        }
+        let resize_handle = Rect::new(area.x, area.y, 1, area.height);
+        hits.push((resize_handle, Action::ResizePanel));
         let motion = self.editor_motion_value(std::time::Instant::now());
         let full_editor = self.editor_focus && self.active == Tab::Files;
         let editor_area = if self.active == Tab::Files
@@ -2028,13 +2148,11 @@ impl RightPanel {
             );
         }
         let mobile = self.mobile_drawer.get();
-        let inner = if full_editor {
-            editor_area
-        } else if mobile {
+        let inner = if full_editor || mobile {
             editor_area
         } else {
             Rect::new(
-                editor_area.x + 1,
+                editor_area.x,
                 editor_area.y,
                 editor_area.width.saturating_sub(1),
                 editor_area.height,
@@ -2294,20 +2412,22 @@ impl RightPanel {
                         ],
                     ),
                 ];
+                let content_width = body.width as usize;
                 for (section, fields) in sections {
                     if !lines.is_empty() {
-                        lines.push(ratatui::text::Line::default());
+                        // A single quiet divider separates groups without wasting the
+                        // several rows required by a box around every group.
+                        lines.push(Line::styled(
+                            "─".repeat(content_width),
+                            theme.fg(theme.hairline),
+                        ));
                     }
-                    let bordered = body.width >= 28;
-                    let card_start = lines.len();
-                    let width = if bordered {
-                        body.width.saturating_sub(4) as usize
-                    } else {
-                        body.width as usize
-                    };
-                    let content_width = width.saturating_sub(2);
-                    let title = layout::clip(&section, width.saturating_sub(2));
-                    lines.push(ratatui::text::Line::styled(title, theme.fg(theme.rose)));
+                    lines.push(ratatui::text::Line::styled(
+                        layout::clip(&section, content_width),
+                        theme
+                            .fg(theme.rose)
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    ));
                     for (label, value) in fields {
                         let begin = lines.len();
                         let bar_value = if label == i18n::tr("right.context", "上下文估算") {
@@ -2319,18 +2439,18 @@ impl RightPanel {
                         };
                         if let Some((percent, amount)) = bar_value {
                             let caption =
-                                format!("{label}  {percent}% · {} Token", format_tokens(amount));
+                                format!("{label} · {percent}% · {} Token", format_tokens(amount));
                             lines.push(ratatui::text::Line::styled(
                                 layout::clip(&caption, content_width),
                                 theme.fg(theme.text_dim),
                             ));
                             gauge_rows.push((lines.len(), percent));
-                            lines.push(ratatui::text::Line::styled(
+                            lines.push(Line::styled(
                                 " ".repeat(content_width),
                                 theme.fg(theme.sage),
                             ));
                         } else {
-                            let content = format!("{label}  {value}");
+                            let content = format!("{label} · {value}");
                             let (wrapped, _) =
                                 chat::draft_lines(&content, content.len(), content_width.max(1));
                             lines.extend(wrapped.into_iter().map(|line| {
@@ -2344,28 +2464,6 @@ impl RightPanel {
                             id_rows = (begin, lines.len());
                         }
                     }
-                    if bordered {
-                        let content_end = lines.len();
-                        lines.insert(
-                            card_start,
-                            ratatui::text::Line::styled(
-                                format!("╭{}╮", "─".repeat(body.width.saturating_sub(2) as usize)),
-                                theme.fg(theme.hairline),
-                            ),
-                        );
-                        for line in &mut lines[card_start + 1..content_end + 1] {
-                            let text = line.to_string();
-                            *line =
-                                ratatui::text::Line::from(format!("│ {text:<content_width$} │"));
-                        }
-                        lines.insert(
-                            content_end + 1,
-                            ratatui::text::Line::styled(
-                                format!("╰{}╯", "─".repeat(body.width.saturating_sub(2) as usize)),
-                                theme.fg(theme.hairline),
-                            ),
-                        );
-                    }
                 }
                 let action_height = body.height.min(1);
                 let body_content_height = body.height.saturating_sub(action_height);
@@ -2375,6 +2473,15 @@ impl RightPanel {
                 self.info_max.set(max);
                 let offset = self.info_scroll.get().min(max);
                 self.info_scroll.set(offset);
+                if page_transition_active {
+                    for row in info.y..info.bottom() {
+                        for col in info.x..info.right() {
+                            if let Some(cell) = frame.buffer_mut().cell_mut((col, row)) {
+                                cell.set_fg(dim_color(cell.fg, 0.16));
+                            }
+                        }
+                    }
+                }
                 frame.render_widget(
                     Paragraph::new(lines.clone()).scroll((offset.min(u16::MAX as usize) as u16, 0)),
                     info,
@@ -2446,6 +2553,30 @@ impl RightPanel {
                             rect,
                         );
                         hits.insert(0, (rect, Action::Tab(*tab)));
+                    }
+                    if body.width < 28 {
+                        let second_row_y = row.y.saturating_sub(1);
+                        let tight_row = Rect::new(body.x, second_row_y, body.width, 1);
+                        for (index, (tab, icon, _label)) in tabs.iter().enumerate() {
+                            let left =
+                                tight_row.x + tight_row.width * index as u16 / tabs.len() as u16;
+                            let right = tight_row.x
+                                + tight_row.width * (index as u16 + 1) / tabs.len() as u16;
+                            let rect = Rect::new(left, tight_row.y, right.saturating_sub(left), 1);
+                            let label = match tab {
+                                Tab::Files => i18n::tr("right.files", "文件"),
+                                Tab::Terminal => i18n::tr("right.terminal", "终端"),
+                                _ => i18n::tr("right.session_title", "侧聊"),
+                            };
+                            let icon_text = format!("{icon} {label}");
+                            frame.render_widget(
+                                Paragraph::new(layout::clip(&icon_text, rect.width as usize))
+                                    .alignment(ratatui::layout::Alignment::Center)
+                                    .style(theme.fg(theme.text_dim)),
+                                rect,
+                            );
+                            hits.insert(0, (rect, Action::Tab(*tab)));
+                        }
                     }
                 }
             }
@@ -2851,6 +2982,15 @@ impl RightPanel {
         }
     }
 }
+fn dim_color(color: ratatui::style::Color, amount: f64) -> ratatui::style::Color {
+    let amount = amount.clamp(0.0, 1.0);
+    let ratatui::style::Color::Rgb(r, g, b) = color else {
+        return color;
+    };
+    let channel = |value: u8| (f64::from(value) * (1.0 - amount)).round() as u8;
+    ratatui::style::Color::Rgb(channel(r), channel(g), channel(b))
+}
+
 fn format_tokens(value: u64) -> String {
     let raw = value.to_string();
     let mut out = String::with_capacity(raw.len() + raw.len() / 3);
@@ -2937,6 +3077,10 @@ mod tests {
         panel
             .editor_transition_at
             .set(Some(std::time::Instant::now()));
+        assert!(panel.motion_active(std::time::Instant::now()));
+        panel.reduce_motion = false;
+        panel.open(Tab::Info, &runtime, Path::new("/tmp"));
+        panel.open(Tab::Chat, &runtime, Path::new("/tmp"));
         assert!(panel.motion_active(std::time::Instant::now()));
         panel.reduce_motion = true;
         assert!(!panel.motion_active(std::time::Instant::now()));
@@ -4072,6 +4216,27 @@ mod tests {
         assert_eq!(format_tokens(999), "999");
         assert_eq!(format_tokens(1_000), "1,000");
         assert_eq!(format_tokens(u64::MAX), "18,446,744,073,709,551,615");
+    }
+
+    #[test]
+    fn right_panel_resize_updates_width_and_clamps_to_supported_bounds() {
+        let mut panel = RightPanel::default();
+        panel.resize_to(50);
+        assert_eq!(panel.width(), 50);
+        panel.resize_to(12);
+        assert_eq!(panel.width(), 28);
+        panel.resize_to(120);
+        assert_eq!(panel.width(), 80);
+        let (canvas, panel_area) =
+            regions_with_width(Rect::new(0, 0, 160, 40), false, panel.width());
+        assert_eq!(canvas.width + panel_area.unwrap().width, 160);
+        assert_eq!(panel_area.unwrap().width, 80);
+        let now = std::time::Instant::now();
+        panel.reduce_motion = false;
+        panel.page_transition_at.set(Some(now));
+        assert!(panel.motion_active(now));
+        panel.reduce_motion = true;
+        assert!(!panel.motion_active(now));
     }
 
     #[test]

@@ -99,6 +99,13 @@ pub struct RunCancelled {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunRecoveryAcknowledged {
+    pub request_id: String,
+    pub replacement_request_id: String,
+    pub side_effects_verified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserInput {
     pub text: String,
 }
@@ -510,6 +517,7 @@ pub enum KnownPayload {
     RunCompleted(RunCompleted),
     RunFailed(RunFailed),
     RunCancelled(RunCancelled),
+    RunRecoveryAcknowledged(RunRecoveryAcknowledged),
     UserInput(UserInput),
     AssistantDelta(AssistantDelta),
     AssistantMessageCompleted(AssistantMessageCompleted),
@@ -572,6 +580,7 @@ impl KnownPayload {
             Self::RunCompleted(_) => "run.completed",
             Self::RunFailed(_) => "run.failed",
             Self::RunCancelled(_) => "run.cancelled",
+            Self::RunRecoveryAcknowledged(_) => "run.recovery.acknowledged",
             Self::UserInput(_) => "user.input",
             Self::AssistantDelta(_) => "assistant.delta",
             Self::AssistantMessageCompleted(_) => "assistant.message.completed",
@@ -619,7 +628,10 @@ impl KnownPayload {
     #[must_use]
     pub fn default_actor(&self) -> Actor {
         match self {
-            Self::UserInput(_) | Self::ApprovalResolved(_) | Self::InputProvided(_) => Actor::User,
+            Self::UserInput(_)
+            | Self::ApprovalResolved(_)
+            | Self::InputProvided(_)
+            | Self::RunRecoveryAcknowledged(_) => Actor::User,
             Self::AssistantDelta(_)
             | Self::AssistantMessageCompleted(_)
             | Self::AssistantReasoning(_)
@@ -662,6 +674,7 @@ impl KnownPayload {
             Self::RunCompleted(v) => serde_json::to_value(v),
             Self::RunFailed(v) => serde_json::to_value(v),
             Self::RunCancelled(v) => serde_json::to_value(v),
+            Self::RunRecoveryAcknowledged(v) => serde_json::to_value(v),
             Self::UserInput(v) => serde_json::to_value(v),
             Self::AssistantDelta(v) => serde_json::to_value(v),
             Self::AssistantMessageCompleted(v) => serde_json::to_value(v),
@@ -725,6 +738,7 @@ impl KnownPayload {
             "run.completed" => Self::RunCompleted(from_value(value)?),
             "run.failed" => Self::RunFailed(from_value(value)?),
             "run.cancelled" => Self::RunCancelled(from_value(value)?),
+            "run.recovery.acknowledged" => Self::RunRecoveryAcknowledged(from_value(value)?),
             "user.input" => Self::UserInput(from_value(value)?),
             "assistant.delta" => Self::AssistantDelta(from_value(value)?),
             "assistant.message.completed" => Self::AssistantMessageCompleted(from_value(value)?),
@@ -779,6 +793,20 @@ fn from_value<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T> {
 #[cfg(test)]
 mod harness_tests {
     use super::*;
+
+    #[test]
+    fn run_recovery_acknowledgment_roundtrips_as_known_event() {
+        let payload = KnownPayload::RunRecoveryAcknowledged(RunRecoveryAcknowledged {
+            request_id: "req_interrupted".to_owned(),
+            replacement_request_id: "req_new".to_owned(),
+            side_effects_verified: false,
+        });
+        assert_eq!(payload.event_type(), "run.recovery.acknowledged");
+        assert_eq!(
+            KnownPayload::from_type(payload.event_type(), &payload.to_value().unwrap()).unwrap(),
+            Some(payload)
+        );
+    }
 
     #[test]
     fn harness_events_roundtrip_and_unknown_remains_unknown() {

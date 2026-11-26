@@ -29,6 +29,18 @@ CREATE TABLE IF NOT EXISTS runs (
     FOREIGN KEY (session_id) REFERENCES sessions(id)
 );
 
+CREATE TABLE IF NOT EXISTS run_requests (
+    session_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    run_id TEXT,
+    status TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, request_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(id)
+);
+
 CREATE TABLE IF NOT EXISTS events (
     session_id TEXT NOT NULL,
     sequence INTEGER NOT NULL,
@@ -184,6 +196,11 @@ END;
 CREATE TABLE IF NOT EXISTS onboarding (
     surface TEXT PRIMARY KEY,
     version INTEGER NOT NULL CHECK (version >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS tui_editor_workspaces (
+    workspace TEXT PRIMARY KEY NOT NULL,
+    state TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tui_preferences (

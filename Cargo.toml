@@ -60,6 +60,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.28"
 dirs = "6"
+fs4 = "1.1"
 ratatui = "0.29"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -73,7 +74,7 @@ tower-http = { version = "0.6", features = ["cors", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "2", features = ["json"] }
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 unicode-width = "0.2"
 walkdir = "2"
 

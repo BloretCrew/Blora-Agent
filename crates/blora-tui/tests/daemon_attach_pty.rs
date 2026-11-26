@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
+
+use blora_runtime::Runtime;
+use blora_storage::{CreateSession, SqliteStore};
+use blora_types::Mode;
+use portable_pty::{CommandBuilder, PtySize};
+use std::io::{Read, Write};
+use std::process::{Child, Command};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+struct DaemonChild(Child);
+
+impl Drop for DaemonChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+#[ignore = "requires cargo build -p blora-cli; starts daemon on-demand and runs the viewer in a PTY"]
+fn explicit_attach_starts_daemon_on_demand() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap()
+        .join("blora");
+    let pair = portable_pty::native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut command = CommandBuilder::new(&binary);
+    command.arg("--home");
+    command.arg(&home);
+    command.arg("--workspace");
+    command.arg(&workspace);
+    command.arg("daemon");
+    command.arg("attach");
+    command.env("TERM", "xterm-256color");
+    let mut viewer = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(size) = reader.read(&mut buffer) {
+            if size == 0 || tx.send(buffer[..size].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut parser = vt100::Parser::new(24, 100, 0);
+    let wait_for = |needle: &str, parser: &mut vt100::Parser| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) {
+                parser.process(&bytes);
+            }
+            if parser.screen().contents().contains(needle) {
+                return;
+            }
+        }
+        panic!("missing {needle:?}: {}", parser.screen().contents());
+    };
+    wait_for("Blora daemon viewer", &mut parser);
+    assert!(home.join("daemon.json").is_file());
+    writer.write_all(b"c").unwrap();
+    writer.write_all(b"lifecycle viewer session").unwrap();
+    writer.write_all(b"\r").unwrap();
+    writer.flush().unwrap();
+    wait_for("lifecycle viewer session", &mut parser);
+    let discovery: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.join("daemon.json")).unwrap()).unwrap();
+    let endpoint = discovery["endpoint"].as_str().unwrap();
+    let token = std::fs::read_to_string(home.join("daemon.control")).unwrap();
+    let sessions: serde_json::Value = ureq::get(&format!("http://{endpoint}/api/sessions"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let session_id = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["title"] == "lifecycle viewer session")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    ureq::post(&format!(
+        "http://{endpoint}/api/sessions/{session_id}/archive"
+    ))
+    .set("Authorization", &format!("Bearer {token}"))
+    .send_json(serde_json::json!({}))
+    .unwrap();
+    writer.write_all(b"R").unwrap();
+    writer.flush().unwrap();
+    wait_for("archived", &mut parser);
+    writer.write_all(b"u").unwrap();
+    writer.flush().unwrap();
+    wait_for("已恢复会话", &mut parser);
+    writer.write_all(b"f").unwrap();
+    writer.flush().unwrap();
+    wait_for("已 fork 并选中新会话", &mut parser);
+    let sessions: serde_json::Value = ureq::get(&format!("http://{endpoint}/api/sessions"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert!(sessions.as_array().unwrap().len() >= 2);
+    writer.write_all(b"q").unwrap();
+    writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = viewer.try_wait().unwrap() {
+            assert!(status.success(), "viewer exited unsuccessfully: {status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "viewer did not exit");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let status = Command::new(&binary)
+        .arg("--home")
+        .arg(&home)
+        .arg("daemon")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "on-demand daemon should remain running after viewer exits: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let stopped = Command::new(&binary)
+        .arg("--home")
+        .arg(&home)
+        .arg("daemon")
+        .arg("stop")
+        .output()
+        .unwrap();
+    assert!(
+        stopped.status.success(),
+        "stop auto-started daemon: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert!(!home.join("daemon.json").exists());
+}
+
+#[test]
+#[ignore = "requires cargo build -p blora-cli; verifies interrupted recovery through the viewer in a PTY"]
+fn viewer_requires_history_review_before_ack_and_replacement_run() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let session_id = {
+        let runtime = Runtime::new(SqliteStore::open(home.join("state.sqlite")).unwrap());
+        let session = runtime
+            .create_session(CreateSession {
+                title: Some("interrupted-recovery-pty".to_owned()),
+                workspace_path: workspace.display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        runtime
+            .reserve_run_request(&session, "req_interrupted_pty", "prompt-hash")
+            .unwrap();
+        session.to_string()
+    };
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap()
+        .join("blora");
+    let daemon = Command::new(&binary)
+        .arg("--home")
+        .arg(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["daemon", "start", "--bind", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut daemon = DaemonChild(daemon);
+    let discovery = home.join("daemon.json");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !discovery.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not publish discovery"
+        );
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "daemon exited before ready"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&discovery).unwrap()).unwrap();
+    let endpoint = record["endpoint"].as_str().unwrap();
+    let token = std::fs::read_to_string(home.join("daemon.control")).unwrap();
+    let recovered: serde_json::Value = ureq::get(&format!(
+        "http://{endpoint}/api/sessions/{session_id}/runs/req_interrupted_pty"
+    ))
+    .set("Authorization", &format!("Bearer {token}"))
+    .call()
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(recovered["status"], "interrupted");
+
+    let pair = portable_pty::native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut command = CommandBuilder::new(&binary);
+    command.arg("--home");
+    command.arg(&home);
+    command.env("TERM", "xterm-256color");
+    let mut viewer = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(size) = reader.read(&mut buffer) {
+            if size == 0 || tx.send(buffer[..size].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut parser = vt100::Parser::new(24, 100, 0);
+    let wait_for = |needle: &str, parser: &mut vt100::Parser| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) {
+                parser.process(&bytes);
+            }
+            if parser.screen().contents().contains(needle) {
+                return;
+            }
+        }
+        panic!("missing {needle:?}: {}", parser.screen().contents());
+    };
+    wait_for("Blora daemon viewer", &mut parser);
+    writer.write_all(b"\r").unwrap();
+    writer.flush().unwrap();
+    wait_for("interrupted run", &mut parser);
+    writer.write_all(b"!").unwrap();
+    writer.flush().unwrap();
+    wait_for("请先按 h", &mut parser);
+    writer.write_all(b"h").unwrap();
+    writer.flush().unwrap();
+    wait_for("canonical history", &mut parser);
+    writer.write_all(b"!").unwrap();
+    writer.flush().unwrap();
+    wait_for("人工核对确认已写入", &mut parser);
+    writer.write_all(b"p").unwrap();
+    writer.write_all(b"reviewed replacement run").unwrap();
+    writer.write_all(b"\r").unwrap();
+    writer.flush().unwrap();
+    wait_for("succeeded", &mut parser);
+
+    let old_status: serde_json::Value = ureq::get(&format!(
+        "http://{endpoint}/api/sessions/{session_id}/runs/req_interrupted_pty"
+    ))
+    .set("Authorization", &format!("Bearer {token}"))
+    .call()
+    .unwrap()
+    .into_json()
+    .unwrap();
+    let replacement_id = old_status["recovery_replacement_request_id"]
+        .as_str()
+        .expect("the recovery event binds a replacement request ID");
+    let replacement: serde_json::Value = ureq::get(&format!(
+        "http://{endpoint}/api/sessions/{session_id}/runs/{replacement_id}"
+    ))
+    .set("Authorization", &format!("Bearer {token}"))
+    .call()
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(replacement["status"], "succeeded");
+    let history: serde_json::Value = ureq::get(&format!(
+        "http://{endpoint}/api/sessions/{session_id}/events/history?after=0&limit=200"
+    ))
+    .set("Authorization", &format!("Bearer {token}"))
+    .call()
+    .unwrap()
+    .into_json()
+    .unwrap();
+    let audit = history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["type"] == "run.recovery.acknowledged")
+        .expect("canonical recovery audit event");
+    assert_eq!(audit["payload"]["request_id"], "req_interrupted_pty");
+    assert_eq!(audit["payload"]["replacement_request_id"], replacement_id);
+    assert_eq!(audit["payload"]["side_effects_verified"], false);
+
+    writer.write_all(b"q").unwrap();
+    writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = viewer.try_wait().unwrap() {
+            assert!(status.success(), "viewer exited unsuccessfully: {status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "viewer did not exit");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    ureq::post(&format!("http://{endpoint}/daemon/stop"))
+        .set("X-Blora-Daemon-Control", &token)
+        .send_json(serde_json::json!({"stop_running":false}))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while daemon.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "daemon did not stop");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+#[ignore = "requires cargo build -p blora-cli; runs the default daemon-attached viewer in a PTY"]
+fn default_entry_attaches_to_existing_daemon_and_runs_a_session() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap()
+        .join("blora");
+
+    let daemon = Command::new(&binary)
+        .arg("--home")
+        .arg(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["daemon", "start", "--bind", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut daemon = DaemonChild(daemon);
+    let stderr = daemon.0.stderr.take().unwrap();
+    let stderr_text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let captured = stderr_text.clone();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stderr);
+        let mut text = String::new();
+        let _ = reader.read_to_string(&mut text);
+        *captured.lock().unwrap() = text;
+    });
+    let discovery = home.join("daemon.json");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !discovery.exists() {
+        assert!(Instant::now() < deadline, "daemon did not start");
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            panic!(
+                "daemon exited during startup: {status}; {}",
+                stderr_text.lock().unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&discovery).unwrap()).unwrap();
+    let endpoint = record["endpoint"].as_str().unwrap();
+    let token = std::fs::read_to_string(home.join("daemon.control")).unwrap();
+    let created: serde_json::Value = ureq::post(&format!("http://{endpoint}/api/sessions"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .send_json(serde_json::json!({
+            "title":"default-viewer-pty",
+            "workspace":workspace.display().to_string()
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let session_id = created["id"].as_str().unwrap();
+
+    let pair = portable_pty::native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut command = CommandBuilder::new(&binary);
+    command.arg("--home");
+    command.arg(&home);
+    command.env("TERM", "xterm-256color");
+    let mut viewer = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(size) = reader.read(&mut buffer) {
+            if size == 0 || tx.send(buffer[..size].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut parser = vt100::Parser::new(24, 100, 0);
+    let wait_for = |needle: &str, parser: &mut vt100::Parser| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) {
+                parser.process(&bytes);
+            }
+            if parser.screen().contents().contains(needle) {
+                return;
+            }
+        }
+        panic!("missing {needle:?}: {}", parser.screen().contents());
+    };
+    wait_for("Blora daemon viewer", &mut parser);
+    send_to_pty(&mut writer, b"\r");
+    wait_for("SSE cursor", &mut parser);
+    send_to_pty(&mut writer, b"p");
+    send_to_pty(&mut writer, b"default viewer run");
+    send_to_pty(&mut writer, b"\r");
+    wait_for("succeeded", &mut parser);
+    let transcript = ureq::get(&format!("http://{endpoint}/api/sessions/{session_id}"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .unwrap()
+        .into_json::<serde_json::Value>()
+        .unwrap();
+    assert!(
+        transcript["transcript"]
+            .to_string()
+            .contains("default viewer run")
+    );
+    send_to_pty(&mut writer, b"q");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = viewer.try_wait().unwrap() {
+            assert!(status.success(), "viewer exited unsuccessfully: {status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "viewer did not exit");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    ureq::post(&format!("http://{endpoint}/daemon/stop"))
+        .set("X-Blora-Daemon-Control", &token)
+        .send_json(serde_json::json!({"stop_running":false}))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while daemon.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "daemon did not stop");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn send_to_pty(writer: &mut Box<dyn Write + Send>, bytes: &[u8]) {
+    writer.write_all(bytes).unwrap();
+    writer.flush().unwrap();
+}

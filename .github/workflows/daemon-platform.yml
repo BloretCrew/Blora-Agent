@@ -1,0 +1,93 @@
+name: Daemon platform checks
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/daemon-platform.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'docs/architecture/**'
+      - 'docs/decisions/**'
+      - 'docs/protocols/**'
+      - 'scripts/**'
+      - 'web/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/daemon-platform.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'docs/architecture/**'
+      - 'docs/decisions/**'
+      - 'docs/protocols/**'
+      - 'scripts/**'
+      - 'web/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  daemon-platform:
+    name: Daemon-related tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run daemon and client package tests
+        run: cargo test --locked -p blora-cli -p blora-server -p blora-storage -p blora-runtime -p blora-tui
+      - name: Build CLI for PTY integration
+        if: runner.os == 'macOS'
+        run: cargo build --locked -p blora-cli
+      - name: Exercise Unix background daemon lifecycle
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p blora-cli --test daemon_background -- --nocapture
+      - name: Exercise Unix PTY daemon attachment
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p blora-tui --test daemon_attach_pty -- --ignored
+      - name: Smoke-test Unix background daemon CLI lifecycle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          home="$(mktemp -d)"
+          cleanup() {
+            target/debug/blora --home "$home" daemon stop --stop-running >/dev/null 2>&1 || true
+            rm -rf "$home"
+          }
+          trap cleanup EXIT
+          target/debug/blora --home "$home" daemon start --background --bind 127.0.0.1:0
+          target/debug/blora --home "$home" daemon status
+          target/debug/blora --home "$home" daemon stop
+          test ! -e "$home/daemon.json"
+          target/debug/blora --home "$home" session list >/dev/null
+      - name: Verify Windows daemon remains fail-closed
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test --locked -p blora-cli daemon_lock_fails_closed_without_creating_credentials_without_windows_acl
+          if ($LASTEXITCODE -ne 0) { throw "Windows ACL fail-closed lock test failed" }
+          cargo test --locked -p blora-cli daemon_credentials_fail_closed_without_windows_acl
+          if ($LASTEXITCODE -ne 0) { throw "Windows ACL fail-closed permission test failed" }
+          $home = Join-Path $env:TEMP "blora-daemon-ci-$([guid]::NewGuid().ToString('N'))"
+          try {
+            $output = cargo run --locked -p blora-cli -- --home $home daemon start --background 2>&1 | Out-String
+            $exitCode = $LASTEXITCODE
+            if ($exitCode -eq 0) { throw "Windows background daemon unexpectedly started" }
+            if ($output -notmatch 'background daemon start is currently supported on Unix only') {
+              throw "Expected exact Unix-only rejection; exit=$exitCode output=$output"
+            }
+            if (Test-Path (Join-Path $home 'daemon.json')) { throw "Unsupported start created daemon.json" }
+            if (Test-Path (Join-Path $home 'daemon.control')) { throw "Unsupported start created daemon.control" }
+            if (Test-Path $home) { throw "Unsupported start unexpectedly created its home directory" }
+          } finally {
+            if (Test-Path $home) { Remove-Item -Recurse -Force $home }
+          }

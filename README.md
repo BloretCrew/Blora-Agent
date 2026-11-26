@@ -30,15 +30,24 @@
 
 ```bash
 cargo test --workspace
-cargo run -p blora-cli --                  # TUI
+cargo run -p blora-cli --                  # 有 daemon 时附着有限 viewer；否则为旧本地 TUI
 cargo run -p blora-cli -- --web            # Web UI，默认 http://127.0.0.1:8787
 cargo run -p blora-cli -- web              # 同上
+cargo run -p blora-cli -- daemon start      # 前台启动 loopback daemon
+cargo run -p blora-cli -- daemon start --background  # Unix 后台启动；Windows 暂不支持
+cargo run -p blora-cli -- daemon status     # 检查运行中 daemon
+cargo run -p blora-cli -- daemon attach     # daemon 不在时自动后台启动（Unix），session viewer（列表/搜索/新建会话/摘要/SSE/lease/run/审批/input/steer；按 u 查询 request，按 f 只读浏览 session workspace 与预览文本文件；按 g 查看 Git 状态/变更/diff/log，c 输入提交说明后 y 二次确认本地 commit；s 选择 push/pull 后 y 再次确认，n 取消保留变更；设置未迁移）
+cargo run -p blora-cli -- daemon stop      # 有运行工作时拒绝
+cargo run -p blora-cli -- daemon stop --stop-running  # 显式取消运行后停服
+cargo run -p blora-cli -- session run-status --session ses_… --request req_… # daemon 停止后只读查询；interrupted 时先人工核对副作用
 cargo run -p blora-cli -- session create --workspace .
 cargo run -p blora-cli -- run --session ses_… --mock --yes "list files"
 cargo run -p blora-cli -- task create --session ses_… --title scan --prompt "list files" --cron "0 * * * *" --mock --yes
 cargo run -p blora-cli -- task pump
 cargo run -p blora-cli -- acp
 ```
+
+Daemon 仅绑定 loopback，但同一用户下能读取 daemon home 中 `daemon.control` 的进程仍可调用其普通 API（默认位于 `~/.blora/daemon.control`，可由 `$BLORA_HOME` 或 `--home` 改变）；loopback 不提供同用户进程隔离。不要将 daemon 端口转发到 LAN。Windows daemon ACL 尚未实现，启动会安全拒绝。
 
 ## 0.1.0 测试版
 
@@ -77,7 +86,7 @@ cargo run -p blora-cli -- run --session ses_… --yes "fix the failing test"
 - 结束超时进程用 `taskkill /T /F`。`BLORA_EXEC=pty` 在 Windows 上退回普通 shell，因为没有 Unix 的 `script`。
 - `BLORA_EXEC=bwrap` 只在 Linux 上可用。Docker 隔离仍然调用本机 `docker`。
 - Hook 可以是 `.exe`、`.cmd`、`.bat`、`.ps1`。没有扩展名的脚本只在 POSIX shell 下按 shebang 运行。
-- 数据目录默认是 `%USERPROFILE%\.blora`。Unix 上该目录权限为 `0700`；Windows 沿用用户配置目录自己的访问控制。
+- 数据目录默认是 `%USERPROFILE%\.blora`。Unix 上该目录权限为 `0700`；Windows daemon 的专用 ACL 尚未实现，因此 daemon start 会安全拒绝启动；现有 TUI/Web 使用 Windows 用户目录默认 ACL。
 
 ## 仓库结构
 

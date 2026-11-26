@@ -9811,13 +9811,28 @@ mod tests {
         dialog: &AddProviderDialog,
         pointer: Option<(u16, u16)>,
     ) -> (Vec<String>, HitMap) {
+        render_add_provider_with_hits_at_tick(area, dialog, pointer, 0)
+    }
+
+    fn render_add_provider_with_hits_at_tick(
+        area: Rect,
+        dialog: &AddProviderDialog,
+        pointer: Option<(u16, u16)>,
+        tick: u64,
+    ) -> (Vec<String>, HitMap) {
         let backend = TestBackend::new(area.width, area.height);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut hits = HitMap::default();
         terminal
             .draw(|frame| {
-                hits =
-                    render_add_provider_dialog(frame, area, dialog, pointer, &Theme::current(), 0);
+                hits = render_add_provider_dialog(
+                    frame,
+                    area,
+                    dialog,
+                    pointer,
+                    &Theme::current(),
+                    tick,
+                );
             })
             .unwrap();
         let mut lines = Vec::new();
@@ -9937,7 +9952,8 @@ mod tests {
         let (first, _) = render_add_provider_with_hits(Rect::new(0, 0, 80, 24), &dialog, None);
         let mut next = None;
         for tick in 1..40 {
-            let (lines, _) = render_add_provider_with_hits(Rect::new(0, 0, 80, 24), &dialog, None);
+            let (lines, _) =
+                render_add_provider_with_hits_at_tick(Rect::new(0, 0, 80, 24), &dialog, None, tick);
             if lines != first {
                 next = Some(lines);
                 break;

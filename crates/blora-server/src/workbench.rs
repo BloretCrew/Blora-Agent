@@ -5,9 +5,11 @@ use super::*;
 use blora_catalog::SavedProvider;
 use blora_types::HarnessKind;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 static PROVIDER_LOCK: Mutex<()> = Mutex::new(());
 static GIT_LOCK: Mutex<()> = Mutex::new(());
+static WORKSPACE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -62,6 +64,130 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/sessions/{id}/actions", post(actions))
         .route("/api/sessions/{id}/extensions", get(extensions))
         .route("/api/sessions/{id}/diagnostics", get(diagnostics))
+}
+
+fn workspace_file_target(workspace: &FsPath, relative: &str) -> Result<PathBuf, ApiError> {
+    let root = workspace
+        .canonicalize()
+        .map_err(|_| ApiError::forbidden())?;
+    let requested = FsPath::new(relative);
+    if relative.is_empty()
+        || requested.is_absolute()
+        || requested
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        || requested
+            .components()
+            .any(|component| component.as_os_str() == ".git")
+    {
+        return Err(ApiError::forbidden());
+    }
+    let parent = requested.parent().unwrap_or_else(|| FsPath::new("."));
+    let parent = root
+        .join(parent)
+        .canonicalize()
+        .map_err(|_| ApiError::forbidden())?;
+    if !parent.starts_with(&root) || !parent.is_dir() {
+        return Err(ApiError::forbidden());
+    }
+    let name = requested.file_name().ok_or_else(ApiError::forbidden)?;
+    let target = parent.join(name);
+    match std::fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(ApiError::forbidden());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(ApiError::forbidden()),
+    }
+    Ok(target)
+}
+
+#[derive(Deserialize)]
+pub(super) struct WorkspaceWriteBody {
+    session: String,
+    path: String,
+    contents: String,
+    expected_revision: String,
+}
+
+pub(super) async fn write_workspace_file(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Json(body): Json<WorkspaceWriteBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.contents.len() > 2 * 1024 * 1024 {
+        return Err(ApiError("workspace file exceeds 2 MiB limit".to_owned()));
+    }
+    let (session_id, workspace) = session(&state, &headers, &body.session)?;
+    idle(&state, &session_id)?;
+    let target = workspace_file_target(&workspace, &body.path)?;
+    let _write_lock = WORKSPACE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (current_revision, existing_permissions) = match std::fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(ApiError::forbidden());
+        }
+        Ok(metadata) => {
+            let current = std::fs::read(&target).map_err(|_| ApiError::forbidden())?;
+            (
+                format!("{:x}", Sha256::digest(&current)),
+                Some(metadata.permissions()),
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ("absent".to_owned(), None),
+        Err(_) => return Err(ApiError::forbidden()),
+    };
+    if body.expected_revision != current_revision {
+        return Err(ApiError::conflict(
+            "workspace file changed since it was read",
+        ));
+    }
+
+    let temporary = target
+        .parent()
+        .ok_or_else(ApiError::forbidden)?
+        .join(format!(
+            ".blora-write-{}.tmp",
+            blora_types::SessionId::generate()
+        ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|_| ApiError("cannot create temporary workspace file".to_owned()))?;
+    if let Some(permissions) = existing_permissions {
+        if let Err(error) = file.set_permissions(permissions) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(ApiError(format!(
+                "cannot preserve workspace file permissions: {error}"
+            )));
+        }
+    }
+    use std::io::Write;
+    if let Err(error) = file
+        .write_all(body.contents.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ApiError(format!("cannot write workspace file: {error}")));
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&temporary, &target) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ApiError(format!("cannot replace workspace file: {error}")));
+    }
+    Ok(Json(json!({
+        "path": body.path,
+        "revision": format!("{:x}", Sha256::digest(body.contents.as_bytes())),
+        "written": true,
+    })))
 }
 
 pub(super) fn bounded_path(state: &AppState, requested: &str) -> Result<PathBuf, ApiError> {

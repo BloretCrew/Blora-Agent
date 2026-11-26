@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix="blora-mobile-tui-") as home:
             send(b"\x1b[B")
             send(b"\x1b[D")
             send(b"\x1b")
-            send(b"/settings\r", "自动批准")
+            send(b"/settings\r", "权限模式")
             send(b"\t")
             send(b"\x1b")
             send(b"/help\r", "[session]")

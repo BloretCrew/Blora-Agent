@@ -174,7 +174,13 @@ pub fn fetch_catalog() -> Result<Vec<CatalogEntry>> {
     {
         return Ok(cached.clone());
     }
-    let body: serde_json::Value = ureq::get(MODELS_DEV_URL)
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout_read(std::time::Duration::from_secs(10))
+        .timeout_write(std::time::Duration::from_secs(5))
+        .build();
+    let body: serde_json::Value = agent
+        .get(MODELS_DEV_URL)
         .call()
         .map_err(|err| BloraError::provider(err.to_string()))?
         .into_json()
@@ -212,7 +218,11 @@ pub fn context_limit(model: &str) -> Option<u64> {
     cached_catalog()
         .iter()
         .find_map(|entry| from_list(&entry.models))
-        .or_else(|| load_saved().iter().find_map(|saved| from_list(&saved.models)))
+        .or_else(|| {
+            load_saved()
+                .iter()
+                .find_map(|saved| from_list(&saved.models))
+        })
         .or_else(|| family_context(bare))
 }
 

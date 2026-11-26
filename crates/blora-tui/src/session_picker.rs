@@ -354,6 +354,16 @@ mod tests {
     }
 
     #[test]
+    fn runtime_backend_rejects_daemon_opaque_cursor() {
+        let runtime = blora_runtime::Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let cursor = SearchCursor::Opaque("daemon-cursor".to_owned());
+        assert!(
+            SessionPickerBackend::session_search_page(&runtime, "needle", 20, Some(&cursor),)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn staged_results_preserve_selection_and_ignore_old_queries() {
         let store = SqliteStore::open_in_memory().unwrap();
         let a = store
@@ -400,6 +410,104 @@ mod tests {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum SearchCursor {
+    Runtime { at: String, rowid: i64 },
+    Opaque(String),
+}
+
+pub trait SessionPickerBackend {
+    fn session_message_previews(
+        &self,
+        session_ids: &[SessionId],
+    ) -> Result<Vec<(SessionId, u64, Option<String>)>, String>;
+
+    fn session_search_page(
+        &self,
+        query: &str,
+        limit: usize,
+        cursor: Option<&SearchCursor>,
+    ) -> Result<(Vec<blora_storage::SearchMatch>, Option<SearchCursor>), String>;
+}
+
+impl SessionPickerBackend for blora_runtime::Runtime {
+    fn session_message_previews(
+        &self,
+        session_ids: &[SessionId],
+    ) -> Result<Vec<(SessionId, u64, Option<String>)>, String> {
+        blora_runtime::Runtime::session_message_previews(self, session_ids)
+            .map_err(|error| error.to_string())
+    }
+
+    fn session_search_page(
+        &self,
+        query: &str,
+        limit: usize,
+        cursor: Option<&SearchCursor>,
+    ) -> Result<(Vec<blora_storage::SearchMatch>, Option<SearchCursor>), String> {
+        let runtime_cursor = match cursor {
+            Some(SearchCursor::Runtime { at, rowid }) => Some((at.clone(), *rowid)),
+            Some(SearchCursor::Opaque(_)) => {
+                return Err("opaque daemon cursor cannot be used with local Runtime".to_owned());
+            }
+            None => None,
+        };
+        let (hits, next) = blora_runtime::Runtime::session_search_page(
+            self,
+            query,
+            limit,
+            runtime_cursor.as_ref(),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((
+            hits,
+            next.map(|(at, rowid)| SearchCursor::Runtime { at, rowid }),
+        ))
+    }
+}
+
+impl SessionPickerBackend for crate::daemon_client::DaemonClient {
+    fn session_message_previews(
+        &self,
+        session_ids: &[SessionId],
+    ) -> Result<Vec<(SessionId, u64, Option<String>)>, String> {
+        let ids = session_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        crate::daemon_client::DaemonClient::session_previews(self, &ids)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|item| {
+                Ok((
+                    SessionId::parse(item.id).map_err(|error| error.to_string())?,
+                    item.last_sequence,
+                    item.preview,
+                ))
+            })
+            .collect()
+    }
+
+    fn session_search_page(
+        &self,
+        query: &str,
+        limit: usize,
+        cursor: Option<&SearchCursor>,
+    ) -> Result<(Vec<blora_storage::SearchMatch>, Option<SearchCursor>), String> {
+        let opaque = match cursor {
+            Some(SearchCursor::Opaque(value)) => Some(value.as_str()),
+            Some(SearchCursor::Runtime { .. }) => {
+                return Err("local Runtime cursor cannot be used with daemon".to_owned());
+            }
+            None => None,
+        };
+        let page =
+            crate::daemon_client::DaemonClient::search_sessions_page(self, query, limit, opaque)
+                .map_err(|error| error.to_string())?;
+        Ok((page.hits, page.next_cursor.map(SearchCursor::Opaque)))
+    }
+}
+
 pub struct Request {
     generation: u64,
     query: Option<String>,
@@ -413,8 +521,8 @@ pub enum Update {
     Previews(u64, Vec<(SessionId, u64, Option<String>)>),
 }
 
-pub fn work(
-    runtime: &blora_runtime::Runtime,
+pub fn work<B: SessionPickerBackend + ?Sized>(
+    runtime: &B,
     request: Request,
     epoch: &std::sync::atomic::AtomicU64,
     tx: std::sync::mpsc::SyncSender<Update>,
@@ -455,7 +563,7 @@ pub fn work(
     let Some(query) = request.query else {
         return;
     };
-    let mut cursor = None;
+    let mut cursor: Option<SearchCursor> = None;
     while current() {
         match runtime.session_search_page(&query, 20, cursor.as_ref()) {
             Ok((hits, next)) => {

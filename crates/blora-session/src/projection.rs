@@ -130,6 +130,9 @@ pub struct SessionProjection {
     pub last_sequence: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Total cached input tokens reported by usage events.
+    #[serde(default)]
+    pub cached_tokens: u64,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -529,8 +532,9 @@ pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) ->
             }
         }
         KnownPayload::UsageRecorded(usage) => {
-            projection.input_tokens += usage.input_tokens;
-            projection.output_tokens += usage.output_tokens;
+            projection.input_tokens = projection.input_tokens.saturating_add(usage.input_tokens);
+            projection.output_tokens = projection.output_tokens.saturating_add(usage.output_tokens);
+            projection.cached_tokens = projection.cached_tokens.saturating_add(usage.cached_tokens);
         }
         KnownPayload::TaskCreated(task) => {
             projection.tasks.push(TaskView {
@@ -760,7 +764,10 @@ pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) ->
         }
         KnownPayload::SkillChanged(changed) => {
             projection.transcript.push(TranscriptItem::System {
-                summary: format!("skill.{}: {} ({})", changed.action, changed.name, changed.scope),
+                summary: format!(
+                    "skill.{}: {} ({})",
+                    changed.action, changed.name, changed.scope
+                ),
                 event_id: event.event_id.clone(),
             });
         }
@@ -943,11 +950,45 @@ fn run_mut<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blora_events::{NewEvent, RunCreated, SessionCreated, UserInput};
+    use blora_events::{NewEvent, RunCreated, SessionCreated, UsageRecorded, UserInput};
     use blora_types::Mode;
 
     fn envelope(session: &SessionId, sequence: u64, payload: KnownPayload) -> EventEnvelope {
         EventEnvelope::stamped(NewEvent::new(session.clone(), payload), sequence).unwrap()
+    }
+
+    #[test]
+    fn usage_projection_accumulates_cached_tokens() {
+        let id = SessionId::generate();
+        let mut projection = SessionProjection::new();
+        let mut created = envelope(
+            &id,
+            1,
+            KnownPayload::SessionCreated(SessionCreated {
+                title: None,
+                workspace_path: "/tmp".into(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            }),
+        );
+        projection.apply(&created).unwrap();
+        for (sequence, (input, output, cached)) in
+            [(100, 25, 80), (50, 10, 40)].into_iter().enumerate()
+        {
+            created = envelope(
+                &id,
+                sequence as u64 + 2,
+                KnownPayload::UsageRecorded(UsageRecorded {
+                    input_tokens: input,
+                    output_tokens: output,
+                    cached_tokens: cached,
+                }),
+            );
+            projection.apply(&created).unwrap();
+        }
+        assert_eq!(projection.input_tokens, 150);
+        assert_eq!(projection.output_tokens, 35);
+        assert_eq!(projection.cached_tokens, 120);
     }
 
     #[test]

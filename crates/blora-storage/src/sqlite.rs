@@ -25,7 +25,17 @@ pub struct CreateSession {
     pub parent_session_id: Option<SessionId>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRequestRecord {
+    pub session_id: SessionId,
+    pub request_id: String,
+    pub prompt_hash: String,
+    pub run_id: Option<String>,
+    pub status: String,
+    pub accepted_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 pub struct MemoryRecord {
     pub workspace_path: String,
     pub key: String,
@@ -90,6 +100,7 @@ pub struct SessionSummary {
 pub struct SqliteStore {
     conn: Mutex<Connection>,
     clock: SystemClock,
+    _owner_lock: Option<std::fs::File>,
 }
 
 impl SqliteStore {
@@ -103,6 +114,42 @@ impl SqliteStore {
         Self::from_connection(conn)
     }
 
+    pub fn open_shared(path: impl AsRef<Path>, owner_lock_path: impl AsRef<Path>) -> Result<Self> {
+        let owner_lock_path = owner_lock_path.as_ref();
+        if let Some(parent) = owner_lock_path.parent() {
+            std::fs::create_dir_all(parent).map_err(BloraError::storage)?;
+            restrict_home(parent);
+        }
+        match std::fs::symlink_metadata(owner_lock_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                return Err(BloraError::storage(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Runtime owner lock must be a regular non-symlink file",
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(BloraError::storage(error)),
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o700);
+        }
+        let owner_lock = options.open(owner_lock_path).map_err(BloraError::storage)?;
+        restrict_home(owner_lock_path);
+        use fs4::FileExt;
+        FileExt::try_lock_shared(&owner_lock).map_err(|error| {
+            let error: std::io::Error = error.into();
+            BloraError::storage(error)
+        })?;
+        let mut store = Self::open(path)?;
+        store._owner_lock = Some(owner_lock);
+        Ok(store)
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(BloraError::storage)?;
         Self::from_connection(conn)
@@ -111,6 +158,7 @@ impl SqliteStore {
     fn from_connection(conn: Connection) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
              PRAGMA foreign_keys=ON;
              PRAGMA busy_timeout=5000;",
         )
@@ -202,14 +250,139 @@ impl SqliteStore {
             params![now],
         )
         .map_err(BloraError::storage)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (14, ?1)",
+            params![now],
+        )
+        .map_err(BloraError::storage)?;
         Ok(Self {
             conn: Mutex::new(conn),
             clock: SystemClock,
+            _owner_lock: None,
         })
     }
 
     /// Current storage schema version written by this build.
-    pub const STORE_VERSION: u32 = 13;
+    pub const STORE_VERSION: u32 = 14;
+
+    pub fn recover_interrupted_run_requests(&self) -> Result<usize> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE run_requests SET status = 'interrupted', updated_at = ?1 WHERE status = 'running'",
+            params![Utc::now().to_rfc3339()],
+        )
+        .map_err(BloraError::storage)
+    }
+
+    pub fn reserve_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        prompt_hash: &str,
+    ) -> Result<bool> {
+        let conn = self.lock();
+        let now = Utc::now();
+        let cutoff = (now - chrono::Duration::hours(24)).to_rfc3339();
+        conn.execute(
+            "DELETE FROM run_requests WHERE status IN ('succeeded','failed','cancelled') AND updated_at < ?1",
+            params![cutoff],
+        )
+        .map_err(BloraError::storage)?;
+        let now = now.to_rfc3339();
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO run_requests (session_id, request_id, prompt_hash, status, accepted_at, updated_at) VALUES (?1, ?2, ?3, 'running', ?4, ?4)",
+                params![session_id.as_str(), request_id, prompt_hash, now],
+            )
+            .map_err(BloraError::storage)?;
+        Ok(inserted == 1)
+    }
+
+    pub fn list_run_requests(&self, session_id: &SessionId) -> Result<Vec<RunRequestRecord>> {
+        let conn = self.lock();
+        let mut statement = conn
+            .prepare("SELECT request_id, prompt_hash, run_id, status, accepted_at, updated_at FROM run_requests WHERE session_id = ?1 ORDER BY accepted_at")
+            .map_err(BloraError::storage)?;
+        let rows = statement
+            .query_map(params![session_id.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(BloraError::storage)?;
+        let mut records = Vec::new();
+        for row in rows {
+            let (request_id, prompt_hash, run_id, status, accepted_at, updated_at) =
+                row.map_err(BloraError::storage)?;
+            records.push(RunRequestRecord {
+                session_id: session_id.clone(),
+                request_id,
+                prompt_hash,
+                run_id,
+                status,
+                accepted_at: DateTime::parse_from_rfc3339(&accepted_at)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+                updated_at: DateTime::parse_from_rfc3339(&updated_at)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+            });
+        }
+        Ok(records)
+    }
+
+    pub fn get_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+    ) -> Result<Option<RunRequestRecord>> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT prompt_hash, run_id, status, accepted_at, updated_at FROM run_requests WHERE session_id = ?1 AND request_id = ?2",
+                params![session_id.as_str(), request_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?)),
+            )
+            .optional()
+            .map_err(BloraError::storage)?;
+        row.map(|(prompt_hash, run_id, status, accepted_at, updated_at)| {
+            Ok(RunRequestRecord {
+                session_id: session_id.clone(),
+                request_id: request_id.to_owned(),
+                prompt_hash,
+                run_id,
+                status,
+                accepted_at: DateTime::parse_from_rfc3339(&accepted_at)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+                updated_at: DateTime::parse_from_rfc3339(&updated_at)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+            })
+        })
+        .transpose()
+    }
+
+    pub fn finish_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        run_id: Option<&str>,
+        status: &str,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE run_requests SET run_id = COALESCE(?3, run_id), status = ?4, updated_at = ?5 WHERE session_id = ?1 AND request_id = ?2",
+            params![session_id.as_str(), request_id, run_id, status, Utc::now().to_rfc3339()],
+        )
+        .map_err(BloraError::storage)?;
+        Ok(())
+    }
 
     pub fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()> {
         let conn = self.lock();
@@ -330,33 +503,49 @@ impl SqliteStore {
         session_id: &SessionId,
         after: u64,
     ) -> Result<Vec<EventEnvelope>> {
+        self.load_events_after_limit(session_id, after, usize::MAX)
+    }
+
+    pub fn load_events_after_limit(
+        &self,
+        session_id: &SessionId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
                 "SELECT event_id, schema_version, session_id, run_id, turn_id, parent_event_id,
                         causation_id, sequence, timestamp, actor, visibility, event_type, payload, metadata
-                 FROM events WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence ASC",
+                 FROM events WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence ASC LIMIT ?3",
             )
             .map_err(BloraError::storage)?;
         let rows = stmt
-            .query_map(params![session_id.as_str(), after as i64], |row| {
-                Ok(EventRow {
-                    event_id: row.get(0)?,
-                    schema_version: row.get(1)?,
-                    session_id: row.get(2)?,
-                    run_id: row.get(3)?,
-                    turn_id: row.get(4)?,
-                    parent_event_id: row.get(5)?,
-                    causation_id: row.get(6)?,
-                    sequence: row.get(7)?,
-                    timestamp: row.get(8)?,
-                    actor: row.get(9)?,
-                    visibility: row.get(10)?,
-                    event_type: row.get(11)?,
-                    payload: row.get(12)?,
-                    metadata: row.get(13)?,
-                })
-            })
+            .query_map(
+                params![
+                    session_id.as_str(),
+                    after as i64,
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok(EventRow {
+                        event_id: row.get(0)?,
+                        schema_version: row.get(1)?,
+                        session_id: row.get(2)?,
+                        run_id: row.get(3)?,
+                        turn_id: row.get(4)?,
+                        parent_event_id: row.get(5)?,
+                        causation_id: row.get(6)?,
+                        sequence: row.get(7)?,
+                        timestamp: row.get(8)?,
+                        actor: row.get(9)?,
+                        visibility: row.get(10)?,
+                        event_type: row.get(11)?,
+                        payload: row.get(12)?,
+                        metadata: row.get(13)?,
+                    })
+                },
+            )
             .map_err(BloraError::storage)?;
         let mut events = Vec::new();
         for row in rows {
@@ -1329,6 +1518,59 @@ mod tests {
     use blora_session::TranscriptItem;
 
     #[test]
+    fn file_store_uses_wal_and_full_synchronous_durability() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("state.sqlite")).unwrap();
+        let connection = store.conn.lock().unwrap();
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        let synchronous: i64 = connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(synchronous, 2, "FULL synchronous mode is required");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_runtime_store_rejects_symlinked_owner_lock() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.lock");
+        std::fs::write(&target, "do not lock target").unwrap();
+        let lock_path = dir.path().join("daemon.lock");
+        symlink(&target, &lock_path).unwrap();
+        let result = SqliteStore::open_shared(dir.path().join("state.sqlite"), &lock_path);
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(target).unwrap(),
+            "do not lock target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_runtime_store_blocks_exclusive_daemon_lock_until_drop() {
+        use fs4::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite");
+        let lock_path = dir.path().join("daemon.lock");
+        let store = SqliteStore::open_shared(&db, &lock_path).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(matches!(
+            FileExt::try_lock(&file),
+            Err(fs4::TryLockError::WouldBlock)
+        ));
+        drop(store);
+        assert!(FileExt::try_lock(&file).is_ok());
+    }
+
+    #[test]
     fn session_list_uses_latest_title_event_even_with_stale_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.sqlite");
@@ -1386,6 +1628,74 @@ mod tests {
                 .title
                 .as_deref(),
             Some("手动标题")
+        );
+    }
+
+    #[test]
+    fn run_request_ledger_survives_restart_and_marks_running_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let session_id = {
+            let store = SqliteStore::open(&path).unwrap();
+            let session_id = store
+                .create_session(CreateSession {
+                    title: Some("ledger".to_owned()),
+                    workspace_path: dir.path().display().to_string(),
+                    mode: Mode::Code,
+                    parent_session_id: None,
+                })
+                .unwrap();
+            assert!(
+                store
+                    .reserve_run_request(&session_id, "request-a", "hash-a")
+                    .unwrap()
+            );
+            assert!(
+                !store
+                    .reserve_run_request(&session_id, "request-a", "hash-a")
+                    .unwrap()
+            );
+            store
+                .finish_run_request(&session_id, "request-a", Some("run_test"), "succeeded")
+                .unwrap();
+            assert!(
+                store
+                    .reserve_run_request(&session_id, "request-b", "hash-b")
+                    .unwrap()
+            );
+            session_id
+        };
+        let reopened = SqliteStore::open(&path).unwrap();
+        assert_eq!(reopened.recover_interrupted_run_requests().unwrap(), 1);
+        let completed = reopened
+            .get_run_request(&session_id, "request-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed.status, "succeeded");
+        assert_eq!(completed.run_id.as_deref(), Some("run_test"));
+        reopened
+            .lock()
+            .execute(
+                "UPDATE run_requests SET updated_at = ?1 WHERE session_id = ?2 AND request_id = ?3",
+                params![
+                    (Utc::now() - chrono::Duration::hours(25)).to_rfc3339(),
+                    session_id.as_str(),
+                    "request-a"
+                ],
+            )
+            .unwrap();
+        assert!(
+            reopened
+                .reserve_run_request(&session_id, "request-a", "hash-a")
+                .unwrap()
+        );
+        assert_eq!(
+            reopened
+                .get_run_request(&session_id, "request-b")
+                .unwrap()
+                .unwrap()
+                .status,
+            "interrupted"
         );
     }
 

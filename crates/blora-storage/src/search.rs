@@ -9,7 +9,7 @@
 use blora_events::EventEnvelope;
 use blora_types::{BloraError, Result, SessionId};
 use rusqlite::{Connection, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::sqlite::SqliteStore;
 
@@ -23,7 +23,7 @@ const CREATE: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING ft
 )";
 
 /// One matching message.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchMatch {
     pub session_id: String,
     pub title: Option<String>,

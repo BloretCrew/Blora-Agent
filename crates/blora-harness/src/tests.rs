@@ -360,9 +360,13 @@ mod unix {
     use std::time::{Duration, Instant};
 
     fn script(dir: &Path, name: &str, content: &str) -> PathBuf {
+        static NEXT_SCRIPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_SCRIPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{content}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let temporary = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), id));
+        std::fs::write(&temporary, format!("#!/bin/sh\n{content}\n")).unwrap();
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&temporary, &path).unwrap();
         path
     }
 
@@ -469,7 +473,7 @@ esac"#,
             let path = script(
                 dir.path(),
                 "fake",
-                &format!("printf '%s' \"$(printf 'x%.0s' {{1..1100000}})\""),
+                "printf '%s' \"$(printf 'x%.0s' {1..1100000})\"",
             );
             let mut req = request(kind, PermissionMode::Yolo);
             req.cwd = dir.path().into();

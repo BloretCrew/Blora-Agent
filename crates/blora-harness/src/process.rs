@@ -23,14 +23,25 @@ pub(crate) fn execute(
     let kill = crate::detect_in_executable("kill").ok_or_else(|| {
         HarnessError::Process("kill executable required for process-group cleanup".into())
     })?;
-    let child = Command::new(path)
-        .args(args)
-        .current_dir(&request.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()?;
+    let mut spawn_attempts = 0;
+    let child = loop {
+        match Command::new(path)
+            .args(args)
+            .current_dir(&request.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(error) if error.raw_os_error() == Some(26) && spawn_attempts < 5 => {
+                spawn_attempts += 1;
+                std::thread::sleep(Duration::from_millis(10 * spawn_attempts));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
     let mut guard = ProcessGuard { child, kill };
     let mut stdout = guard.child.stdout.take().expect("piped stdout");
     let mut stderr = guard.child.stderr.take().expect("piped stderr");

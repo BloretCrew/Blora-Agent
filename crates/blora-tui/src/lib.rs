@@ -5,6 +5,8 @@
 
 mod conversation;
 mod crewrouter;
+pub mod daemon_client;
+pub mod daemon_ui;
 mod dialogs;
 mod i18n;
 mod markdown;
