@@ -17,7 +17,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use serde_json::Value;
 
-use crate::daemon_client::{ClientLease, DaemonClient, DaemonClientError, EventStreamMessage};
+use crate::daemon_client::{
+    ClientLease, DaemonClient, DaemonClientError, EventStreamMessage, SessionSnapshot,
+    SessionTranscriptDetails,
+};
 
 struct TerminalGuard;
 
@@ -243,19 +246,19 @@ fn run_request_notice(status: &crate::daemon_client::RunRequestStatus) -> String
 }
 
 fn restore_snapshot_recovery_state(
-    snapshot: &Value,
+    snapshot: &SessionSnapshot,
     recovery_required: &mut bool,
     recovery_confirmed: &mut bool,
     interrupted_request_id: &mut Option<String>,
     confirmed_replacement_id: &mut Option<String>,
     recovery_history_reviewed: &mut bool,
 ) {
-    if snapshot["run_status"].as_str() == Some("interrupted")
-        && let Some(request_id) = snapshot["interrupted_request_id"].as_str()
+    if snapshot.run_status.as_deref() == Some("interrupted")
+        && let Some(request_id) = snapshot.interrupted_request_id.as_deref()
     {
         restore_interrupted_request(
             request_id,
-            snapshot["recovery_replacement_request_id"].as_str(),
+            snapshot.recovery_replacement_request_id.as_deref(),
             recovery_required,
             recovery_confirmed,
             interrupted_request_id,
@@ -265,25 +268,22 @@ fn restore_snapshot_recovery_state(
     }
 }
 
-fn interrupted_run_notice(snapshot: &Value) -> Option<&'static str> {
-    (snapshot["run_status"].as_str() == Some("interrupted")).then_some(
+fn interrupted_run_notice(snapshot: &SessionSnapshot) -> Option<&'static str> {
+    (snapshot.run_status.as_deref() == Some("interrupted")).then_some(
         "此 session 有 interrupted run；副作用结果未知且不会自动恢复。检查历史/工具详情及工作区后，再决定是否以新请求重新运行。",
     )
 }
 
-fn session_is_busy(snapshot: &Value) -> bool {
-    snapshot["run_status"].as_str().is_none_or(|status| {
-        matches!(
-            status,
-            "queued"
-                | "running"
-                | "waiting_approval"
-                | "waiting_input"
-                | "waiting_task"
-                | "compacting"
-                | "paused"
-        )
-    })
+fn session_is_busy(snapshot: &SessionSnapshot) -> bool {
+    !matches!(
+        snapshot.run_status.as_deref(),
+        None | Some("idle" | "succeeded" | "failed" | "cancelled" | "interrupted")
+    )
+}
+
+fn pending_input_fields(input: Option<&Value>) -> Option<(&str, &str)> {
+    let input = input?;
+    Some((input["request_id"].as_str()?, input["question"].as_str()?))
 }
 
 fn created_session_index(sessions: &[Value], created_id: &str) -> Option<usize> {
@@ -292,27 +292,18 @@ fn created_session_index(sessions: &[Value], created_id: &str) -> Option<usize> 
         .position(|session| session["id"].as_str() == Some(created_id))
 }
 
-fn projection_lines(snapshot: &Value) -> Vec<String> {
-    snapshot["transcript"]
-        .as_array()
-        .into_iter()
-        .flatten()
+fn projection_lines(snapshot: &SessionSnapshot) -> Vec<String> {
+    snapshot
+        .transcript
+        .iter()
         .map(|item| {
-            let kind = item["kind"].as_str().unwrap_or("item");
-            let text = item["text"].as_str().unwrap_or("");
-            match item["details"]["type"].as_str() {
-                Some("tools") => {
-                    let calls = item["details"]["calls"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|call| {
-                            Some(format!(
-                                "{} ({})",
-                                call["name"].as_str()?,
-                                call["status"].as_str()?
-                            ))
-                        })
+            let kind = item.kind.as_str();
+            let text = item.text.as_str();
+            match item.details.as_ref() {
+                Some(SessionTranscriptDetails::Tools { calls }) => {
+                    let calls = calls
+                        .iter()
+                        .map(|call| format!("{} ({})", call.name, call.status))
                         .collect::<Vec<_>>();
                     if calls.is_empty() {
                         format!("{kind}: {text}")
@@ -320,21 +311,14 @@ fn projection_lines(snapshot: &Value) -> Vec<String> {
                         format!("{kind}: {} · {text}", calls.join(", "))
                     }
                 }
-                Some("question") => {
-                    let options = item["details"]["options"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(serde_json::Value::as_str)
-                        .collect::<Vec<_>>();
-                    let status = item["details"]["status"].as_str().unwrap_or("unknown");
+                Some(SessionTranscriptDetails::Question { options, status }) => {
                     if options.is_empty() {
                         format!("{kind} ({status}): {text}")
                     } else {
                         format!("{kind} ({status}; {}): {text}", options.join(" / "))
                     }
                 }
-                _ => format!("{kind}: {text}"),
+                None => format!("{kind}: {text}"),
             }
         })
         .collect()
@@ -589,13 +573,16 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     match client.event_page(session_id, *cursor, 200) {
                         Ok(page) => {
                             for item in &page.events {
-                                let sequence = item["sequence"].as_u64().unwrap_or(0);
+                                let sequence = item.sequence;
                                 if sequence <= *cursor {
                                     continue;
                                 }
                                 *cursor = sequence;
                                 replayed += 1;
-                                transcript_lines.push(event_display_line(sequence, item));
+                                transcript_lines.push(event_display_line(
+                                    sequence,
+                                    &serde_json::json!({"type":item.event_type,"payload":item.payload}),
+                                ));
                             }
                             if !page.has_more || page.next_after == page.after {
                                 break;
@@ -1453,7 +1440,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     if old_id == &session_id {
                         match client.show_session(&session_id) {
                             Ok(snapshot) => {
-                                let sequence = snapshot["last_sequence"].as_u64().unwrap_or(0);
+                                let sequence = snapshot.last_sequence;
                                 transcript_lines = projection_lines(&snapshot);
                                 event_cursor = Some((session_id.clone(), sequence, Instant::now()));
                                 event_stream = Some((
@@ -1529,7 +1516,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         lease = Some((session_id.clone(), new_lease, Instant::now()));
                         message = match client.show_session(&session_id) {
                             Ok(snapshot) => {
-                                let sequence = snapshot["last_sequence"].as_u64().unwrap_or(0);
+                                let sequence = snapshot.last_sequence;
                                 transcript_lines = projection_lines(&snapshot);
                                 event_cursor = Some((session_id.clone(), sequence, Instant::now()));
                                 event_stream = Some((
@@ -1725,23 +1712,22 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 loop {
                     match client.event_page(session_id, cursor_state.1, 200) {
                         Ok(page) => {
-                            if let Some(first) = page
-                                .events
-                                .first()
-                                .and_then(|event| event["sequence"].as_u64())
+                            if let Some(first) = page.events.first().map(|event| event.sequence)
+                                && first != cursor_state.1.saturating_add(1)
                             {
-                                if first != cursor_state.1.saturating_add(1) {
-                                    gap = true;
-                                }
+                                gap = true;
                             }
                             for item in &page.events {
-                                let sequence = item["sequence"].as_u64().unwrap_or(0);
+                                let sequence = item.sequence;
                                 if sequence <= cursor_state.1 {
                                     continue;
                                 }
                                 cursor_state.1 = sequence;
                                 loaded += 1;
-                                transcript_lines.push(event_display_line(sequence, item));
+                                transcript_lines.push(event_display_line(
+                                    sequence,
+                                    &serde_json::json!({"type":item.event_type,"payload":item.payload}),
+                                ));
                             }
                             if !page.has_more || page.next_after == page.after {
                                 break;
@@ -1812,15 +1798,12 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 let (session_id, _, _) = lease.as_ref().unwrap();
                 match client.show_session(session_id) {
                     Ok(snapshot) => {
-                        if let Some(input) = snapshot
-                            .get("pending_input")
-                            .filter(|value| !value.is_null())
+                        if let Some((request_id, question)) =
+                            pending_input_fields(snapshot.pending_input.as_ref())
                         {
-                            pending_answer = input["request_id"].as_str().map(str::to_owned);
-                            message = format!(
-                                "用户问题：{}；输入回答后按 Enter（空回答关闭）。",
-                                input["question"].as_str().unwrap_or("question")
-                            );
+                            pending_answer = Some(request_id.to_owned());
+                            message =
+                                format!("用户问题：{question}；输入回答后按 Enter（空回答关闭）。");
                             prompt.clear();
                             input_mode = true;
                         } else {
@@ -1871,17 +1854,13 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 let (session_id, _, _) = lease.as_ref().unwrap();
                 match client.show_session(session_id) {
                     Ok(snapshot) => {
-                        if let Some(input) = snapshot
-                            .get("pending_input")
-                            .filter(|value| !value.is_null())
+                        if let Some((request_id, question)) =
+                            pending_input_fields(snapshot.pending_input.as_ref())
                         {
-                            pending_answer = input["request_id"].as_str().map(str::to_owned);
+                            pending_answer = Some(request_id.to_owned());
                             prompt.clear();
-                            input_mode = pending_answer.is_some();
-                            message = format!(
-                                "问题：{}。输入答案并按 Enter；留空可关闭。",
-                                input["question"].as_str().unwrap_or("question")
-                            );
+                            input_mode = true;
+                            message = format!("问题：{question}。输入答案并按 Enter；留空可关闭。");
                         } else {
                             message = "当前 session 没有等待回答的问题。".to_owned();
                         }
@@ -1921,6 +1900,32 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_snapshot(value: Value) -> SessionSnapshot {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn session_snapshot_and_pending_input_fail_closed_on_malformed_fields() {
+        assert!(pending_input_fields(None).is_none());
+        assert!(pending_input_fields(Some(&serde_json::json!({"request_id":"ask_1"}))).is_none());
+        assert_eq!(
+            pending_input_fields(Some(&serde_json::json!({
+                "request_id":"ask_1",
+                "question":"Ship it?"
+            }))),
+            Some(("ask_1", "Ship it?"))
+        );
+        assert!(
+            serde_json::from_value::<SessionSnapshot>(serde_json::json!({
+                "id":"ses_test",
+                "workspace_path":"/workspace",
+                "mode":"code",
+                "last_sequence":0
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn daemon_document_editing_preserves_utf8_cursor_boundaries() {
@@ -1966,7 +1971,14 @@ mod tests {
 
     #[test]
     fn transcript_projection_shows_safe_tool_and_question_details() {
-        let snapshot = serde_json::json!({
+        let snapshot = decode_snapshot(serde_json::json!({
+            "id":"ses_test",
+            "title":"test",
+            "workspace_path":"/workspace",
+            "mode":"code",
+            "status":"active",
+            "last_sequence":2,
+            "run_status":"idle",
             "transcript": [
                 {
                     "kind": "tools",
@@ -1982,7 +1994,7 @@ mod tests {
                     "details": {"type":"question","options":["Yes","No"],"status":"pending"}
                 }
             ]
-        });
+        }));
         let lines = projection_lines(&snapshot);
         assert_eq!(
             lines[0],
@@ -2010,11 +2022,17 @@ mod tests {
 
     #[test]
     fn recovery_state_is_restored_from_session_snapshot_after_viewer_restart() {
-        let snapshot = serde_json::json!({
+        let snapshot = decode_snapshot(serde_json::json!({
+            "id":"ses_test",
+            "title":"test",
+            "workspace_path":"/workspace",
+            "mode":"code",
+            "status":"active",
+            "last_sequence":0,
             "run_status":"interrupted",
             "interrupted_request_id":"req_interrupted",
             "recovery_replacement_request_id":"req_replacement"
-        });
+        }));
         let mut required = false;
         let mut confirmed = false;
         let mut interrupted_id = None;
@@ -2041,10 +2059,16 @@ mod tests {
         let mut replacement_id = None;
         let mut history_reviewed = true;
         restore_snapshot_recovery_state(
-            &serde_json::json!({
+            &decode_snapshot(serde_json::json!({
+                "id":"ses_test",
+                "title":"test",
+                "workspace_path":"/workspace",
+                "mode":"code",
+                "status":"active",
+                "last_sequence":0,
                 "run_status":"interrupted",
                 "interrupted_request_id":"req_unreviewed"
-            }),
+            })),
             &mut required,
             &mut confirmed,
             &mut interrupted_id,
@@ -2113,11 +2137,30 @@ mod tests {
 
     #[test]
     fn interrupted_run_notice_warns_about_unknown_side_effects() {
-        let notice = interrupted_run_notice(&serde_json::json!({"run_status":"interrupted"}))
-            .expect("interrupted run notice");
+        let notice = interrupted_run_notice(&decode_snapshot(serde_json::json!({
+            "id":"ses_test",
+            "title":"test",
+            "workspace_path":"/workspace",
+            "mode":"code",
+            "status":"active",
+            "last_sequence":0,
+            "run_status":"interrupted"
+        })))
+        .expect("interrupted run notice");
         assert!(notice.contains("副作用结果未知"));
         assert!(notice.contains("不会自动恢复"));
-        assert!(interrupted_run_notice(&serde_json::json!({"run_status":"completed"})).is_none());
+        assert!(
+            interrupted_run_notice(&decode_snapshot(serde_json::json!({
+                "id":"ses_test",
+                "title":"test",
+                "workspace_path":"/workspace",
+                "mode":"code",
+                "status":"active",
+                "last_sequence":0,
+                "run_status":"succeeded"
+            })))
+            .is_none()
+        );
     }
 
     #[test]
@@ -2136,14 +2179,60 @@ mod tests {
 
     #[test]
     fn unknown_session_status_is_treated_as_busy_for_switching() {
-        assert!(!session_is_busy(&serde_json::json!({"run_status":"idle"})));
-        assert!(session_is_busy(
-            &serde_json::json!({"run_status":"running"})
-        ));
-        assert!(session_is_busy(
-            &serde_json::json!({"run_status":"waiting_approval"})
-        ));
-        assert!(session_is_busy(&serde_json::json!({})));
+        let make = |status: Option<&str>| {
+            let mut value = serde_json::json!({
+                "id":"ses_test",
+                "title":"test",
+                "workspace_path":"/workspace",
+                "mode":"code",
+                "status":"active",
+                "last_sequence":0
+            });
+            if let Some(status) = status {
+                value["run_status"] = serde_json::json!(status);
+            }
+            decode_snapshot(value)
+        };
+        assert!(!session_is_busy(&make(Some("idle"))));
+        assert!(session_is_busy(&make(Some("running"))));
+        assert!(session_is_busy(&make(Some("waiting_approval"))));
+        assert!(!session_is_busy(&make(None)));
+        assert!(session_is_busy(&make(Some("future_unknown_status"))));
+    }
+
+    #[test]
+    fn malformed_session_snapshot_is_rejected_by_typed_decoder() {
+        let missing_lifecycle_status = serde_json::json!({
+            "id":"ses_test",
+            "title":"test",
+            "workspace_path":"/workspace",
+            "mode":"code",
+            "last_sequence":0,
+            "run_status":"idle"
+        });
+        assert!(serde_json::from_value::<SessionSnapshot>(missing_lifecycle_status).is_err());
+
+        let missing_workspace = serde_json::json!({
+            "id":"ses_test",
+            "title":"test",
+            "mode":"code",
+            "status":"active",
+            "last_sequence":0,
+            "run_status":"idle"
+        });
+        assert!(serde_json::from_value::<SessionSnapshot>(missing_workspace).is_err());
+
+        let malformed_transcript = serde_json::json!({
+            "id":"ses_test",
+            "title":"test",
+            "workspace_path":"/workspace",
+            "mode":"code",
+            "status":"active",
+            "last_sequence":1,
+            "run_status":"idle",
+            "transcript":[{"text":"message"}]
+        });
+        assert!(serde_json::from_value::<SessionSnapshot>(malformed_transcript).is_err());
     }
 
     #[test]

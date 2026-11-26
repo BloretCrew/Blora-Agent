@@ -107,8 +107,62 @@ pub struct ClientLease {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct SessionSnapshot {
+    pub id: String,
+    pub title: Option<String>,
+    pub workspace_path: String,
+    pub mode: String,
+    pub status: String,
+    pub last_sequence: u64,
+    pub run_status: Option<String>,
+    #[serde(default)]
+    pub interrupted_request_id: Option<String>,
+    #[serde(default)]
+    pub recovery_replacement_request_id: Option<String>,
+    #[serde(default)]
+    pub transcript: Vec<SessionTranscriptItem>,
+    #[serde(default)]
+    pub pending_input: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionTranscriptItem {
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub details: Option<SessionTranscriptDetails>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionTranscriptDetails {
+    Tools {
+        calls: Vec<SessionToolCall>,
+    },
+    Question {
+        options: Vec<String>,
+        status: String,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionToolCall {
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DaemonEvent {
+    pub sequence: u64,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct EventPage {
-    pub events: Vec<Value>,
+    pub events: Vec<DaemonEvent>,
     pub after: u64,
     pub next_after: u64,
     pub has_more: bool,
@@ -426,7 +480,7 @@ impl DaemonClient {
             .map_err(|error| DaemonClientError::Decode(error.to_string()))
     }
 
-    pub fn show_session(&self, session_id: &str) -> Result<Value, DaemonClientError> {
+    pub fn show_session(&self, session_id: &str) -> Result<SessionSnapshot, DaemonClientError> {
         self.get_json(&format!("/api/sessions/{session_id}"))
     }
 
@@ -866,6 +920,32 @@ mod tests {
         bytes.resize(body_start + content_length, 0);
         stream.read_exact(&mut bytes[body_start..]).unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn event_history_rejects_missing_sequence_or_event_type() {
+        assert!(
+            serde_json::from_value::<DaemonEvent>(serde_json::json!({
+                "type":"message.created",
+                "payload":{}
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<DaemonEvent>(serde_json::json!({
+                "sequence":4,
+                "payload":{}
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<DaemonEvent>(serde_json::json!({
+                "sequence":4,
+                "type":"message.created",
+                "payload":{}
+            }))
+            .is_ok()
+        );
     }
 
     #[test]
