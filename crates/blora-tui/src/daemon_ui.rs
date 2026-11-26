@@ -199,7 +199,19 @@ fn event_display_line(sequence: u64, event: &Value) -> String {
     let kind = event["type"].as_str().unwrap_or("event");
     if kind == "run.recovery.acknowledged" {
         return format!(
-            "[{sequence}] 人工恢复确认：{} → {}（side_effects_verified={}）",
+            "[{sequence}] 用户声明已检查 history={} tools={} workspace={} external_systems={}；request {} → {}（side_effects_verified={}；该声明不证明副作用安全）",
+            event["payload"]["history_reviewed"]
+                .as_bool()
+                .unwrap_or(false),
+            event["payload"]["tool_evidence_reviewed"]
+                .as_bool()
+                .unwrap_or(false),
+            event["payload"]["workspace_reviewed"]
+                .as_bool()
+                .unwrap_or(false),
+            event["payload"]["external_systems_reviewed"]
+                .as_bool()
+                .unwrap_or(false),
             event["payload"]["request_id"].as_str().unwrap_or("unknown"),
             event["payload"]["replacement_request_id"]
                 .as_str()
@@ -366,6 +378,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     let mut recovery_required = false;
     let mut recovery_confirmed = false;
     let mut recovery_history_reviewed = false;
+    let mut recovery_checklist_pending = false;
     let mut interrupted_request_id: Option<String> = None;
     let mut confirmed_replacement_id: Option<String> = None;
     let mut pending_answer: Option<String> = None;
@@ -703,6 +716,57 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             _ => continue,
         };
         if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if recovery_checklist_pending {
+            match key.code {
+                KeyCode::Char('y') => {
+                    recovery_checklist_pending = false;
+                    let Some((session_id, active, _)) = lease.as_ref() else {
+                        message = "session lease 已失效，未写入恢复核对清单。".to_owned();
+                        continue;
+                    };
+                    let Some(interrupted_request_id) = interrupted_request_id.as_deref() else {
+                        message = "缺少 interrupted request ID，无法记录恢复确认。".to_owned();
+                        continue;
+                    };
+                    let replacement_request_id = blora_types::SessionId::generate().to_string();
+                    match client.acknowledge_interrupted_run(
+                        session_id,
+                        interrupted_request_id,
+                        &active.client_id,
+                        &replacement_request_id,
+                        true,
+                        true,
+                        true,
+                        true,
+                    ) {
+                        Ok(response)
+                            if response["acknowledged"] == true
+                                && response["side_effects_verified"] == false
+                                && response["history_reviewed"] == true
+                                && response["tool_evidence_reviewed"] == true
+                                && response["workspace_reviewed"] == true
+                                && response["external_systems_reviewed"] == true =>
+                        {
+                            recovery_confirmed = true;
+                            confirmed_replacement_id = Some(replacement_request_id);
+                            message = "已记录你声明检查过的 history/tools/workspace/external systems。该记录不证明副作用安全；下一次 run 使用新 request ID。".to_owned();
+                        }
+                        Ok(_) => {
+                            message = "daemon 未返回完整核对回执；仍禁止提交新 run。".to_owned();
+                        }
+                        Err(error) => {
+                            message = format!("恢复核对清单未持久化，仍禁止提交新 run：{error}");
+                        }
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Esc => {
+                    recovery_checklist_pending = false;
+                    message = "已取消恢复核对确认；不会提交 replacement run。".to_owned();
+                }
+                _ => message = "按 y 确认四类已检查项，或按 n/Esc 取消。".to_owned(),
+            }
             continue;
         }
         if let Some(document) = file_document.as_mut() {
@@ -1687,36 +1751,12 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                             .to_owned();
                     continue;
                 }
-                let Some((session_id, active, _)) = lease.as_ref() else {
-                    continue;
-                };
-                let Some(interrupted_request_id) = interrupted_request_id.as_deref() else {
+                if interrupted_request_id.is_none() {
                     message = "缺少 interrupted request ID，无法记录恢复确认。".to_owned();
                     continue;
-                };
-                let replacement_request_id = blora_types::SessionId::generate().to_string();
-                match client.acknowledge_interrupted_run(
-                    session_id,
-                    interrupted_request_id,
-                    &active.client_id,
-                    &replacement_request_id,
-                ) {
-                    Ok(response)
-                        if response["acknowledged"] == true
-                            && response["side_effects_verified"] == false =>
-                    {
-                        recovery_confirmed = true;
-                        confirmed_replacement_id = Some(replacement_request_id);
-                        message = "人工核对确认已写入 session 历史；确认不证明外部副作用安全，下一次 run 将使用新 request ID。".to_owned();
-                    }
-                    Ok(_) => {
-                        message =
-                            "daemon 未返回有效的恢复确认凭据；不会允许提交新 run。".to_owned();
-                    }
-                    Err(error) => {
-                        message = format!("无法持久记录恢复确认，仍禁止提交新 run：{error}");
-                    }
                 }
+                recovery_checklist_pending = true;
+                message = "请确认已逐项检查：1 canonical history；2 recorded tool evidence（仅事件，不代表副作用）；3 workspace changes；4 affected external systems。按 y 将这些项目作为你的声明写入审计事件，按 n/Esc 取消；这不证明副作用安全。".to_owned();
             }
             KeyCode::Char('h') if lease.is_some() => {
                 let (session_id, _, _) = lease.as_ref().unwrap();
@@ -2032,13 +2072,18 @@ mod tests {
             "payload":{
                 "request_id":"req_interrupted",
                 "replacement_request_id":"req_new",
-                "side_effects_verified":false
+                "side_effects_verified":false,
+                "history_reviewed":true,
+                "tool_evidence_reviewed":true,
+                "workspace_reviewed":true,
+                "external_systems_reviewed":true
             }
         });
-        assert_eq!(
-            event_display_line(42, &event),
-            "[42] 人工恢复确认：req_interrupted → req_new（side_effects_verified=false）"
-        );
+        let line = event_display_line(42, &event);
+        assert!(line.contains("history=true tools=true workspace=true external_systems=true"));
+        assert!(line.contains("req_interrupted → req_new"));
+        assert!(line.contains("side_effects_verified=false"));
+        assert!(line.contains("不证明副作用安全"));
     }
 
     #[test]

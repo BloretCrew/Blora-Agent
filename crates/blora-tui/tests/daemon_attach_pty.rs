@@ -279,7 +279,10 @@ fn viewer_requires_history_review_before_ack_and_replacement_run() {
     wait_for("canonical history", &mut parser);
     writer.write_all(b"!").unwrap();
     writer.flush().unwrap();
-    wait_for("人工核对确认已写入", &mut parser);
+    wait_for("请确认已逐项检查", &mut parser);
+    writer.write_all(b"y").unwrap();
+    writer.flush().unwrap();
+    wait_for("已记录你声明检查过", &mut parser);
     writer.write_all(b"p").unwrap();
     writer.write_all(b"reviewed replacement run").unwrap();
     writer.write_all(b"\r").unwrap();
@@ -323,6 +326,10 @@ fn viewer_requires_history_review_before_ack_and_replacement_run() {
     assert_eq!(audit["payload"]["request_id"], "req_interrupted_pty");
     assert_eq!(audit["payload"]["replacement_request_id"], replacement_id);
     assert_eq!(audit["payload"]["side_effects_verified"], false);
+    assert_eq!(audit["payload"]["history_reviewed"], true);
+    assert_eq!(audit["payload"]["tool_evidence_reviewed"], true);
+    assert_eq!(audit["payload"]["workspace_reviewed"], true);
+    assert_eq!(audit["payload"]["external_systems_reviewed"], true);
 
     writer.write_all(b"q2").unwrap();
     writer.flush().unwrap();

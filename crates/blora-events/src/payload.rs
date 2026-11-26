@@ -103,6 +103,14 @@ pub struct RunRecoveryAcknowledged {
     pub request_id: String,
     pub replacement_request_id: String,
     pub side_effects_verified: bool,
+    #[serde(default)]
+    pub history_reviewed: bool,
+    #[serde(default)]
+    pub tool_evidence_reviewed: bool,
+    #[serde(default)]
+    pub workspace_reviewed: bool,
+    #[serde(default)]
+    pub external_systems_reviewed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -800,6 +808,10 @@ mod harness_tests {
             request_id: "req_interrupted".to_owned(),
             replacement_request_id: "req_new".to_owned(),
             side_effects_verified: false,
+            history_reviewed: true,
+            tool_evidence_reviewed: true,
+            workspace_reviewed: true,
+            external_systems_reviewed: true,
         });
         assert_eq!(payload.event_type(), "run.recovery.acknowledged");
         assert_eq!(

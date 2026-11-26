@@ -12,7 +12,7 @@ GET    /api/sessions/:id
 POST   /api/sessions/:id/run         {"prompt", "permission_mode": "plan|default|acceptEdits|bypassPermissions", ...}
 POST   /api/sessions/:id/runs        asynchronous accepted response with request_id
 GET    /api/sessions/:id/runs/:request_id  durable request status, canonical run_id when known, and interrupted-only recovery_guidance
-POST   /api/sessions/:id/runs/:request_id/recovery-ack  {"client_id","replacement_request_id"}; persist user recovery acknowledgment, never asserts side-effect safety
+POST   /api/sessions/:id/runs/:request_id/recovery-ack  {"client_id","replacement_request_id","history_reviewed","tool_evidence_reviewed","workspace_reviewed","external_systems_reviewed"}; persist explicit user review checklist, never asserts side-effect safety
 GET    /api/sessions/:id/clients     active client lease count
 POST   /api/sessions/:id/clients     register client lease
 POST   /api/sessions/:id/clients/:client_id  renew client lease
@@ -73,7 +73,7 @@ GET    /ws
 
 ### Interrupted run 的人工核对流程
 
-viewer 的 `POST /api/sessions/:id/runs/:request_id/recovery-ack` body 为 `{"client_id":"…","replacement_request_id":"…"}`。服务端要求该 session 存在有效的 client lease、原 request 状态为 `interrupted`、replacement request ID 与原 ID 不同且尚未出现在该 session ledger；确认写为 `run.recovery.acknowledged` canonical event，固定 `side_effects_verified:false`，不记录短期 client ID。相同 ID pair 的重试幂等并返回原 event sequence；同一个 interrupted request 改用不同 replacement ID 会冲突拒绝。该事件仅持久记录用户声明，不是安全批准、外部系统验证或副作用可逆性证明。
+viewer 的 `POST /api/sessions/:id/runs/:request_id/recovery-ack` body 为 `{"client_id":"…","replacement_request_id":"…","history_reviewed":true,"tool_evidence_reviewed":true,"workspace_reviewed":true,"external_systems_reviewed":true}`。四项必须显式为 true；viewer 在完整回放 history 后展示检查清单，用户按 `y` 声明已检查工具证据、workspace 与相关外部系统后才提交。服务端要求该 session 存在有效的 client lease、原 request 状态为 `interrupted`、replacement request ID 与原 ID 不同且尚未出现在该 session ledger；确认写为 `run.recovery.acknowledged` canonical event，持久化四项用户声明并固定 `side_effects_verified:false`，不记录短期 client ID。相同 ID pair 和完全相同 checklist 的重试幂等并返回原 event sequence；不同 replacement ID 或 checklist 会冲突拒绝。该事件仅持久记录用户声明，不是安全批准、外部系统验证或副作用可逆性证明。
 
 本流程仅用于调查，不会恢复或重放原 run：
 

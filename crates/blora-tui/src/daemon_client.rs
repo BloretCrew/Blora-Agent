@@ -353,6 +353,7 @@ impl DaemonClient {
             "sessions.previews",
             "events.history",
             "clients.lease",
+            "runs.recovery_checklist",
         ];
         let missing = required
             .iter()
@@ -726,6 +727,10 @@ impl DaemonClient {
         request_id: &str,
         client_id: &str,
         replacement_request_id: &str,
+        history_reviewed: bool,
+        tool_evidence_reviewed: bool,
+        workspace_reviewed: bool,
+        external_systems_reviewed: bool,
     ) -> Result<Value, DaemonClientError> {
         self.post_json(
             &format!(
@@ -735,6 +740,10 @@ impl DaemonClient {
             &serde_json::json!({
                 "client_id": client_id,
                 "replacement_request_id": replacement_request_id,
+                "history_reviewed": history_reviewed,
+                "tool_evidence_reviewed": tool_evidence_reviewed,
+                "workspace_reviewed": workspace_reviewed,
+                "external_systems_reviewed": external_systems_reviewed,
             }),
         )
     }
@@ -955,7 +964,7 @@ mod tests {
             for (path, body) in [
                 (
                     "GET /health",
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                 ),
                 (
                     "GET /api/sessions",
@@ -1058,7 +1067,7 @@ mod tests {
             for (method_path, response_body) in [
                 (
                     "GET /health",
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                 ),
                 ("GET /api/approvals?session=ses_test", "[]"),
                 (
@@ -1109,7 +1118,7 @@ mod tests {
             for (expected, body, expected_title) in [
                 (
                     "GET /health",
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                     None,
                 ),
                 (
@@ -1197,7 +1206,7 @@ mod tests {
                     }
                 }
                 let body = if path == "GET /health" {
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#
                 } else {
                     r#"{"id":"ses_test","run_status":null}"#
                 };
@@ -1250,7 +1259,7 @@ mod tests {
                 }
                 let body = match path {
                     "GET /health" => {
-                        r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#
+                        r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#
                     }
                     "GET /api/tasks?session=ses_task" => {
                         r#"[{"id":"task_1","title":"Backup","status":"pending","session_id":"ses_task","attempt":0,"cron":null}]"#
@@ -1282,7 +1291,7 @@ mod tests {
             for (expected, body) in [
                 (
                     "GET /health",
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                 ),
                 (
                     "GET /api/workspace?session=ses_work",
@@ -1342,7 +1351,7 @@ mod tests {
             for (path, body) in [
                 (
                     "GET /health",
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                 ),
                 (
                     "PUT /api/workspace/file",
@@ -1391,7 +1400,7 @@ mod tests {
             for (path, body) in [
                 (
                     "GET /health",
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                 ),
                 (
                     "GET /api/sessions/ses_git/git/status",
@@ -1493,7 +1502,7 @@ mod tests {
             for (path, body) in [
                 (
                     "GET /health",
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                 ),
                 (
                     "GET /api/usage?session=ses_usage",
@@ -1570,7 +1579,7 @@ mod tests {
             let responses = [
                 (
                     "GET /health",
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                 ),
                 (
                     "POST /api/sessions/previews",
@@ -1656,7 +1665,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0u8; 2048];
             let _ = stream.read(&mut request).unwrap();
-            let body = r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.search","sessions.previews","events.history","clients.lease"]}"#;
+            let body = r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#;
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
         let error = DaemonClient::connect_with_token(endpoint, None).unwrap_err();
@@ -1675,7 +1684,7 @@ mod tests {
             let mut request = [0u8; 2048];
             let size = stream.read(&mut request).unwrap();
             assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /health HTTP/1.1"));
-            let body = r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#;
+            let body = r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#;
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             for (expected_path, response) in [
                 (
@@ -1856,7 +1865,7 @@ mod tests {
                 let request = String::from_utf8_lossy(&bytes[..size]);
                 assert!(request.starts_with(&format!("GET {expected_path} HTTP/1.1")));
                 let body = if expected_path == "/health" {
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#
                 } else {
                     r#"{"session_id":"ses_test","request_id":"req/part one","run_id":"run_test","status":"interrupted"}"#
                 };
@@ -1892,22 +1901,39 @@ mod tests {
                         serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
                     assert_eq!(body["client_id"], "client_live");
                     assert_eq!(body["replacement_request_id"], "req_new");
+                    assert_eq!(body["history_reviewed"], true);
+                    assert_eq!(body["tool_evidence_reviewed"], true);
+                    assert_eq!(body["workspace_reviewed"], true);
+                    assert_eq!(body["external_systems_reviewed"], true);
                 }
                 let body = if request_index == 0 {
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#
                 } else {
-                    r#"{"acknowledged":true,"side_effects_verified":false,"sequence":42}"#
+                    r#"{"acknowledged":true,"side_effects_verified":false,"sequence":42,"history_reviewed":true,"tool_evidence_reviewed":true,"workspace_reviewed":true,"external_systems_reviewed":true}"#
                 };
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });
         let client = DaemonClient::connect_with_token(endpoint, None).unwrap();
         let receipt = client
-            .acknowledge_interrupted_run("ses_test", "req_old", "client_live", "req_new")
+            .acknowledge_interrupted_run(
+                "ses_test",
+                "req_old",
+                "client_live",
+                "req_new",
+                true,
+                true,
+                true,
+                true,
+            )
             .unwrap();
         assert_eq!(receipt["acknowledged"], true);
         assert_eq!(receipt["side_effects_verified"], false);
         assert_eq!(receipt["sequence"], 42);
+        assert_eq!(receipt["history_reviewed"], true);
+        assert_eq!(receipt["tool_evidence_reviewed"], true);
+        assert_eq!(receipt["workspace_reviewed"], true);
+        assert_eq!(receipt["external_systems_reviewed"], true);
         server.join().unwrap();
     }
 
@@ -1936,7 +1962,7 @@ mod tests {
                     );
                 }
                 let body = if expected_path == "/health" {
-                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#
                 } else if expected_path == "/api/sessions" {
                     "[]"
                 } else {

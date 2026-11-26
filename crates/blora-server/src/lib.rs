@@ -654,7 +654,7 @@ async fn health() -> Json<serde_json::Value> {
         "service": "blora-daemon",
         "protocol_version": 1,
         "status": "ready",
-        "capabilities": ["sessions.read", "sessions.create", "sessions.search", "sessions.previews", "runs.mock", "runs.status", "events.history", "clients.lease", "daemon.atomic_stop", "runs.interrupted"],
+        "capabilities": ["sessions.read", "sessions.create", "sessions.search", "sessions.previews", "runs.mock", "runs.status", "events.history", "clients.lease", "daemon.atomic_stop", "runs.interrupted", "runs.recovery_checklist"],
     }))
 }
 
@@ -1473,6 +1473,10 @@ struct RecordedToolEvidence {
 struct RecoveryAckBody {
     client_id: String,
     replacement_request_id: String,
+    history_reviewed: bool,
+    tool_evidence_reviewed: bool,
+    workspace_reviewed: bool,
+    external_systems_reviewed: bool,
 }
 
 #[derive(Serialize)]
@@ -1480,6 +1484,10 @@ struct RecoveryAckResponse {
     acknowledged: bool,
     side_effects_verified: bool,
     sequence: u64,
+    history_reviewed: bool,
+    tool_evidence_reviewed: bool,
+    workspace_reviewed: bool,
+    external_systems_reviewed: bool,
 }
 
 async fn acknowledge_interrupted_run(
@@ -1497,6 +1505,15 @@ async fn acknowledge_interrupted_run(
         return Err(ApiError(
             "replacement_request_id must be non-empty, at most 250 bytes, and differ from the interrupted request"
                 .to_owned(),
+        ));
+    }
+    if !(body.history_reviewed
+        && body.tool_evidence_reviewed
+        && body.workspace_reviewed
+        && body.external_systems_reviewed)
+    {
+        return Err(ApiError(
+            "all recovery review checklist items must be explicitly confirmed".to_owned(),
         ));
     }
     let _admission = state
@@ -1532,7 +1549,12 @@ async fn acknowledge_interrupted_run(
     if let Some(event) = events.iter().find(|event| {
         event.event_type == "run.recovery.acknowledged" && event.payload["request_id"] == request_id
     }) {
-        if event.payload["replacement_request_id"] != body.replacement_request_id {
+        if event.payload["replacement_request_id"] != body.replacement_request_id
+            || event.payload["history_reviewed"] != body.history_reviewed
+            || event.payload["tool_evidence_reviewed"] != body.tool_evidence_reviewed
+            || event.payload["workspace_reviewed"] != body.workspace_reviewed
+            || event.payload["external_systems_reviewed"] != body.external_systems_reviewed
+        {
             return Err(ApiError(
                 "interrupted request already has a different recovery acknowledgment".to_owned(),
             ));
@@ -1541,6 +1563,10 @@ async fn acknowledge_interrupted_run(
             acknowledged: true,
             side_effects_verified: false,
             sequence: event.sequence,
+            history_reviewed: body.history_reviewed,
+            tool_evidence_reviewed: body.tool_evidence_reviewed,
+            workspace_reviewed: body.workspace_reviewed,
+            external_systems_reviewed: body.external_systems_reviewed,
         }));
     }
     if events.iter().any(|event| {
@@ -1577,6 +1603,10 @@ async fn acknowledge_interrupted_run(
                     request_id,
                     replacement_request_id: body.replacement_request_id,
                     side_effects_verified: false,
+                    history_reviewed: body.history_reviewed,
+                    tool_evidence_reviewed: body.tool_evidence_reviewed,
+                    workspace_reviewed: body.workspace_reviewed,
+                    external_systems_reviewed: body.external_systems_reviewed,
                 },
             ),
         )
@@ -1589,6 +1619,10 @@ async fn acknowledge_interrupted_run(
         acknowledged: true,
         side_effects_verified: false,
         sequence,
+        history_reviewed: body.history_reviewed,
+        tool_evidence_reviewed: body.tool_evidence_reviewed,
+        workspace_reviewed: body.workspace_reviewed,
+        external_systems_reviewed: body.external_systems_reviewed,
     }))
 }
 
@@ -4839,7 +4873,11 @@ mod tests {
                 "",
                 Some(serde_json::json!({
                     "client_id": client_id,
-                    "replacement_request_id":"req_replacement"
+                    "replacement_request_id":"req_replacement",
+                    "history_reviewed":true,
+                    "tool_evidence_reviewed":true,
+                    "workspace_reviewed":true,
+                    "external_systems_reviewed":true
                 })),
                 "",
             )
@@ -4853,13 +4891,39 @@ mod tests {
                 expires_at: std::time::Instant::now() + CLIENT_LEASE_TTL,
             },
         );
+        let (partial_status, _, partial_body) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_interrupted/recovery-ack"),
+                "",
+                Some(serde_json::json!({
+                    "client_id":client_id,
+                    "replacement_request_id":"req_replacement",
+                    "history_reviewed":true,
+                    "tool_evidence_reviewed":true,
+                    "workspace_reviewed":true,
+                    "external_systems_reviewed":false
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(partial_status, 400, "{partial_body}");
+        assert!(partial_body.contains("all recovery review checklist items"));
+        assert_eq!(
+            h.state.runtime.last_sequence(&session_id).unwrap(),
+            started_sequence
+        );
+
         let (long_id_status, _, _) = h
             .request(
                 &format!("/api/sessions/{session_id}/runs/req_interrupted/recovery-ack"),
                 "",
                 Some(serde_json::json!({
                     "client_id": client_id,
-                    "replacement_request_id":"x".repeat(251)
+                    "replacement_request_id":"x".repeat(251),
+                    "history_reviewed":true,
+                    "tool_evidence_reviewed":true,
+                    "workspace_reviewed":true,
+                    "external_systems_reviewed":true
                 })),
                 "",
             )
@@ -4879,7 +4943,11 @@ mod tests {
                 "",
                 Some(serde_json::json!({
                     "client_id": client_id,
-                    "replacement_request_id":"req_replacement"
+                    "replacement_request_id":"req_replacement",
+                    "history_reviewed":true,
+                    "tool_evidence_reviewed":true,
+                    "workspace_reviewed":true,
+                    "external_systems_reviewed":true
                 })),
                 "",
             )
@@ -4889,6 +4957,10 @@ mod tests {
         assert_eq!(receipt["acknowledged"], true);
         assert_eq!(receipt["side_effects_verified"], false);
         assert_eq!(receipt["sequence"], started_sequence + 1);
+        assert_eq!(receipt["history_reviewed"], true);
+        assert_eq!(receipt["tool_evidence_reviewed"], true);
+        assert_eq!(receipt["workspace_reviewed"], true);
+        assert_eq!(receipt["external_systems_reviewed"], true);
         let events = h.state.runtime.events(&session_id).unwrap();
         let event = events.last().unwrap();
         assert_eq!(event.event_type, "run.recovery.acknowledged");
@@ -4896,7 +4968,11 @@ mod tests {
         assert_eq!(event.payload["request_id"], "req_interrupted");
         assert_eq!(event.payload["replacement_request_id"], "req_replacement");
         assert_eq!(event.payload["side_effects_verified"], false);
-        assert_eq!(event.payload.as_object().unwrap().len(), 3);
+        assert_eq!(event.payload["history_reviewed"], true);
+        assert_eq!(event.payload["tool_evidence_reviewed"], true);
+        assert_eq!(event.payload["workspace_reviewed"], true);
+        assert_eq!(event.payload["external_systems_reviewed"], true);
+        assert_eq!(event.payload.as_object().unwrap().len(), 7);
         assert!(
             event.metadata.is_empty(),
             "lease client ID must not enter canonical audit history"
@@ -4994,7 +5070,11 @@ mod tests {
                 "",
                 Some(serde_json::json!({
                     "client_id": client_id,
-                    "replacement_request_id":"req_replacement"
+                    "replacement_request_id":"req_replacement",
+                    "history_reviewed":true,
+                    "tool_evidence_reviewed":true,
+                    "workspace_reviewed":true,
+                    "external_systems_reviewed":true
                 })),
                 "",
             )
@@ -5007,7 +5087,11 @@ mod tests {
                 "",
                 Some(serde_json::json!({
                     "client_id": client_id,
-                    "replacement_request_id":"req_replacement"
+                    "replacement_request_id":"req_replacement",
+                    "history_reviewed":true,
+                    "tool_evidence_reviewed":true,
+                    "workspace_reviewed":true,
+                    "external_systems_reviewed":true
                 })),
                 "",
             )
@@ -5019,6 +5103,22 @@ mod tests {
             h.state.runtime.last_sequence(&session_id).unwrap(),
             receipt["sequence"]
         );
+        let (changed_checklist_status, _, changed_checklist_body) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_interrupted/recovery-ack"),
+                "",
+                Some(serde_json::json!({
+                    "client_id": client_id,
+                    "replacement_request_id":"req_replacement",
+                    "history_reviewed":true,
+                    "tool_evidence_reviewed":true,
+                    "workspace_reviewed":true,
+                    "external_systems_reviewed":false
+                })),
+                "",
+            )
+            .await;
+        assert_eq!(changed_checklist_status, 400, "{changed_checklist_body}");
 
         let (conflict_status, _, _) = h
             .request(
@@ -5026,7 +5126,11 @@ mod tests {
                 "",
                 Some(serde_json::json!({
                     "client_id": client_id,
-                    "replacement_request_id":"req_other"
+                    "replacement_request_id":"req_other",
+                    "history_reviewed":true,
+                    "tool_evidence_reviewed":true,
+                    "workspace_reviewed":true,
+                    "external_systems_reviewed":true
                 })),
                 "",
             )
@@ -5053,7 +5157,11 @@ mod tests {
                 "",
                 Some(serde_json::json!({
                     "client_id": client_id,
-                    "replacement_request_id":"req_shared_replacement"
+                    "replacement_request_id":"req_shared_replacement",
+                    "history_reviewed":true,
+                    "tool_evidence_reviewed":true,
+                    "workspace_reviewed":true,
+                    "external_systems_reviewed":true
                 })),
                 "",
             )
@@ -5066,7 +5174,11 @@ mod tests {
                 "",
                 Some(serde_json::json!({
                     "client_id": client_id,
-                    "replacement_request_id":"req_shared_replacement"
+                    "replacement_request_id":"req_shared_replacement",
+                    "history_reviewed":true,
+                    "tool_evidence_reviewed":true,
+                    "workspace_reviewed":true,
+                    "external_systems_reviewed":true
                 })),
                 "",
             )
