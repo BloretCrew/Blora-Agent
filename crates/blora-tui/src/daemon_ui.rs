@@ -18,9 +18,61 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use serde_json::Value;
 
 use crate::daemon_client::{
-    ClientLease, DaemonClient, DaemonClientError, EventStreamMessage, SessionSnapshot,
-    SessionTranscriptDetails,
+    ClientLease, DaemonClient, DaemonClientError, DaemonSessionSummary, EventStreamMessage,
+    SessionSnapshot, SessionTranscriptDetails,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViewerSessionRow {
+    id: String,
+    title: Option<String>,
+    status: String,
+    run_status: Option<String>,
+    last_sequence: u64,
+    preview: Option<String>,
+    search_context: Option<String>,
+}
+
+impl ViewerSessionRow {
+    fn from_summary(summary: DaemonSessionSummary) -> Self {
+        Self {
+            id: summary.id,
+            title: summary.title,
+            status: summary.status,
+            run_status: None,
+            last_sequence: summary.last_sequence,
+            preview: None,
+            search_context: None,
+        }
+    }
+
+    fn from_search_hit(hit: blora_storage::SearchMatch) -> Self {
+        Self {
+            id: hit.session_id,
+            title: hit.title,
+            status: "active".to_owned(),
+            run_status: None,
+            last_sequence: 0,
+            preview: None,
+            search_context: Some(format!("{}: {}", hit.kind, hit.snippet)),
+        }
+    }
+
+    fn displayed_status(&self) -> &str {
+        if self.status == "archived" {
+            "archived"
+        } else {
+            self.run_status.as_deref().unwrap_or("idle")
+        }
+    }
+
+    fn displayed_preview(&self) -> &str {
+        self.search_context
+            .as_deref()
+            .or(self.preview.as_deref())
+            .unwrap_or("")
+    }
+}
 
 struct TerminalGuard;
 
@@ -39,37 +91,16 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn session_list_status(session: &Value) -> &str {
-    if session["status"].as_str() == Some("archived") {
-        "archived"
-    } else {
-        session["run_status"].as_str().unwrap_or("idle")
-    }
-}
-
-fn search_rows(hits: Vec<blora_storage::SearchMatch>) -> Vec<Value> {
+fn search_rows(hits: Vec<blora_storage::SearchMatch>) -> Vec<ViewerSessionRow> {
     hits.into_iter()
-        .map(|hit| {
-            serde_json::json!({
-                "id": hit.session_id,
-                "title": hit.title,
-                "run_status": null,
-                "snippet": hit.snippet,
-                "kind": hit.kind,
-                "at": hit.at,
-            })
-        })
+        .map(ViewerSessionRow::from_search_hit)
         .collect()
 }
 
-fn hydrate_previews(client: &DaemonClient, sessions: &mut [Value]) {
+fn hydrate_previews(client: &DaemonClient, sessions: &mut [ViewerSessionRow]) {
     let ids = sessions
         .iter()
-        .filter_map(|session| {
-            session["id"]
-                .as_str()
-                .and_then(|id| blora_types::SessionId::parse(id).ok())
-        })
+        .filter_map(|session| blora_types::SessionId::parse(&session.id).ok())
         .take(50)
         .collect::<Vec<_>>();
     if let Ok(previews) =
@@ -78,13 +109,22 @@ fn hydrate_previews(client: &DaemonClient, sessions: &mut [Value]) {
         for (id, sequence, preview) in previews {
             if let Some(session) = sessions
                 .iter_mut()
-                .find(|session| session["id"].as_str() == Some(id.as_str()))
+                .find(|session| session.id == id.as_str())
             {
-                session["preview"] = serde_json::json!(preview);
-                session["last_sequence"] = serde_json::json!(sequence);
+                session.preview = preview;
+                session.last_sequence = sequence;
             }
         }
     }
+}
+
+fn list_sessions(client: &DaemonClient) -> Result<Vec<ViewerSessionRow>, DaemonClientError> {
+    client.list_session_summaries().map(|sessions| {
+        sessions
+            .into_iter()
+            .map(ViewerSessionRow::from_summary)
+            .collect()
+    })
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -387,10 +427,8 @@ fn pending_input_fields(input: Option<&Value>) -> Option<(&str, &str)> {
     Some((input["request_id"].as_str()?, input["question"].as_str()?))
 }
 
-fn created_session_index(sessions: &[Value], created_id: &str) -> Option<usize> {
-    sessions
-        .iter()
-        .position(|session| session["id"].as_str() == Some(created_id))
+fn created_session_index(sessions: &[ViewerSessionRow], created_id: &str) -> Option<usize> {
+    sessions.iter().position(|session| session.id == created_id)
 }
 
 fn projection_lines(snapshot: &SessionSnapshot) -> Vec<String> {
@@ -431,7 +469,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     let mut selected = 0usize;
     let mut message =
         "连接到本机 daemon。当前为精简附着界面；可浏览会话 workspace 文件和 Git 状态。".to_owned();
-    let mut sessions = client.list_sessions()?;
+    let mut sessions = list_sessions(&client)?;
     hydrate_previews(&client, &mut sessions);
     let mut lease: Option<(String, ClientLease, Instant)> = None;
     let mut input_mode = false;
@@ -528,17 +566,13 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     .iter()
                     .enumerate()
                     .map(|(index, session)| {
-                        let id = session["id"].as_str().unwrap_or("?");
-                        let title = session["title"].as_str().unwrap_or("(无标题)");
-                        let status = session_list_status(session);
-                        let snippet = session["snippet"]
-                            .as_str()
-                            .or_else(|| session["preview"].as_str())
-                            .unwrap_or("");
+                        let title = session.title.as_deref().unwrap_or("(无标题)");
+                        let status = session.displayed_status();
+                        let snippet = session.displayed_preview();
                         let line = if snippet.is_empty() {
-                            format!("{title}  {status}  {id}")
+                            format!("{title}  {status}  {}", session.id)
                         } else {
-                            format!("{title}  {snippet}  {id}")
+                            format!("{title}  {snippet}  {}", session.id)
                         };
                         ListItem::new(line).style(if index == selected {
                             Style::default().fg(Color::Black).bg(Color::Cyan)
@@ -550,8 +584,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             };
             let selected_session_archived = sessions
                 .get(selected)
-                .and_then(|session| session["status"].as_str())
-                == Some("archived");
+                .is_some_and(|session| session.status == "archived");
             let title = if file_document.is_some() {
                 "Workspace editor · Ctrl+S save · Esc back · dirty edits are local until saved"
             } else if git_sync_mode == 2 {
@@ -750,7 +783,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                             }
                         }
                         pending_request = None;
-                        if let Ok(mut current) = client.list_sessions() {
+                        if let Ok(mut current) = list_sessions(&client) {
                             hydrate_previews(&client, &mut current);
                             sessions = current;
                         }
@@ -1229,7 +1262,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     search_mode = false;
                     search_query.clear();
                     search_cursor = None;
-                    if let Ok(current) = client.list_sessions() {
+                    if let Ok(current) = list_sessions(&client) {
                         sessions = current;
                     }
                     message = "已退出会话搜索。".to_owned();
@@ -1299,7 +1332,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     match client.create_session(title) {
                         Ok(created) => {
                             let created_id = created["id"].as_str().map(str::to_owned);
-                            match (created_id, client.list_sessions()) {
+                            match (created_id, list_sessions(&client)) {
                                 (None, _) => {
                                     message = "会话已创建，但 daemon 响应缺少有效 session ID；保留当前选择。".to_owned();
                                 }
@@ -1512,14 +1545,11 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             KeyCode::Up if selected > 0 => selected -= 1,
             KeyCode::Down if selected + 1 < sessions.len() => selected += 1,
             KeyCode::Char('f') if lease.is_none() && !sessions.is_empty() => {
-                let Some(source_id) = sessions[selected]["id"].as_str().map(str::to_owned) else {
-                    message = "daemon 返回了无效的 source session ID。".to_owned();
-                    continue;
-                };
+                let source_id = sessions[selected].id.clone();
                 match client.fork_session(&source_id) {
                     Ok(forked) => {
                         let forked_id = forked["id"].as_str().map(str::to_owned);
-                        match (forked_id, client.list_sessions()) {
+                        match (forked_id, list_sessions(&client)) {
                             (Some(forked_id), Ok(mut current)) => {
                                 hydrate_previews(&client, &mut current);
                                 if let Some(forked_index) =
@@ -1550,16 +1580,13 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 }
             }
             KeyCode::Char('u') if lease.is_none() && !sessions.is_empty() => {
-                if sessions[selected]["status"].as_str() != Some("archived") {
+                if sessions[selected].status != "archived" {
                     message = "当前 session 未归档，无需恢复。".to_owned();
                     continue;
                 }
-                let Some(session_id) = sessions[selected]["id"].as_str().map(str::to_owned) else {
-                    message = "daemon 返回了无效的 session ID。".to_owned();
-                    continue;
-                };
+                let session_id = sessions[selected].id.clone();
                 match client.resume_session(&session_id) {
-                    Ok(_) => match client.list_sessions() {
+                    Ok(_) => match list_sessions(&client) {
                         Ok(mut current) => {
                             hydrate_previews(&client, &mut current);
                             if let Some(index) = created_session_index(&current, &session_id) {
@@ -1613,7 +1640,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     Err(error) => message = format!("读取下一搜索页失败：{error}"),
                 }
             }
-            KeyCode::Char('R') => match client.list_sessions() {
+            KeyCode::Char('R') => match list_sessions(&client) {
                 Ok(mut current) => {
                     hydrate_previews(&client, &mut current);
                     sessions = current;
@@ -1624,10 +1651,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 Err(error) => message = format!("刷新失败：{error}"),
             },
             KeyCode::Enter if !sessions.is_empty() => {
-                let Some(session_id) = sessions[selected]["id"].as_str().map(str::to_owned) else {
-                    message = "daemon 返回了无效的 session id。".to_owned();
-                    continue;
-                };
+                let session_id = sessions[selected].id.clone();
                 if let Some((old_id, old_lease, _)) = lease.as_ref() {
                     if old_id == &session_id {
                         match client.show_session(&session_id) {
@@ -2154,19 +2178,35 @@ mod tests {
     }
 
     #[test]
-    fn archived_session_lifecycle_status_is_visible_in_list_status() {
-        assert_eq!(
-            session_list_status(&serde_json::json!({
-                "status":"archived",
-                "run_status":"completed"
-            })),
-            "archived"
-        );
-        assert_eq!(
-            session_list_status(&serde_json::json!({"status":"active","run_status":"completed"})),
-            "completed"
-        );
-        assert_eq!(session_list_status(&serde_json::json!({})), "idle");
+    fn typed_session_rows_preserve_lifecycle_preview_and_search_context() {
+        let mut row = ViewerSessionRow::from_summary(DaemonSessionSummary {
+            id: "ses_typed".to_owned(),
+            title: Some("typed session".to_owned()),
+            workspace_path: "/workspace/project".to_owned(),
+            mode: "code".to_owned(),
+            status: "archived".to_owned(),
+            updated_at: "2026-11-26T01:00:00Z".to_owned(),
+            last_sequence: 12,
+        });
+        assert_eq!(row.displayed_status(), "archived");
+        row.run_status = Some("completed".to_owned());
+        row.preview = Some("last assistant preview".to_owned());
+        assert_eq!(row.displayed_preview(), "last assistant preview");
+        row.status = "active".to_owned();
+        assert_eq!(row.displayed_status(), "completed");
+
+        let search_rows = search_rows(vec![blora_storage::SearchMatch {
+            session_id: "ses_search".to_owned(),
+            title: Some("matched session".to_owned()),
+            kind: "user".to_owned(),
+            at: "2026-11-26T01:00:00Z".to_owned(),
+            snippet: "matching text".to_owned(),
+        }]);
+        let [search_row] = search_rows.as_slice() else {
+            panic!("one search hit produces one typed row");
+        };
+        assert_eq!(search_row.id, "ses_search");
+        assert_eq!(search_row.displayed_preview(), "user: matching text");
     }
 
     #[test]
@@ -2458,8 +2498,24 @@ mod tests {
     #[test]
     fn created_session_selection_never_falls_back_to_an_unrelated_session() {
         let sessions = vec![
-            serde_json::json!({"id":"ses_old"}),
-            serde_json::json!({"id":"ses_created"}),
+            ViewerSessionRow {
+                id: "ses_old".to_owned(),
+                title: None,
+                status: "active".to_owned(),
+                run_status: None,
+                last_sequence: 0,
+                preview: None,
+                search_context: None,
+            },
+            ViewerSessionRow {
+                id: "ses_created".to_owned(),
+                title: None,
+                status: "active".to_owned(),
+                run_status: None,
+                last_sequence: 0,
+                preview: None,
+                search_context: None,
+            },
         ];
         assert_eq!(created_session_index(&sessions, "ses_created"), Some(1));
         assert_eq!(created_session_index(&sessions, "ses_missing"), None);
