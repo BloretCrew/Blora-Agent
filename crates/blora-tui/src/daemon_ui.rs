@@ -20,7 +20,6 @@ use serde_json::Value;
 use crate::daemon_client::{
     ClientLease, DaemonClient, DaemonClientError, EventStreamMessage, SessionSnapshot,
 };
-use crate::session_snapshot_view::SessionDisplaySnapshot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ViewerSessionRow {
@@ -469,7 +468,7 @@ fn created_session_index(sessions: &[ViewerSessionRow], created_id: &str) -> Opt
 }
 
 fn projection_lines(snapshot: &SessionSnapshot) -> Vec<String> {
-    SessionDisplaySnapshot::from_daemon(snapshot).transcript_lines()
+    crate::session_snapshot_view::transcript_text_lines(snapshot)
 }
 
 pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error::Error>> {

@@ -31,6 +31,10 @@ pub enum DisplayTranscriptItem {
     System(String),
 }
 
+pub fn transcript_text_lines(snapshot: &SessionSnapshot) -> Vec<String> {
+    SessionDisplaySnapshot::from_daemon(snapshot).transcript_lines()
+}
+
 impl SessionDisplaySnapshot {
     pub fn from_daemon(snapshot: &SessionSnapshot) -> Self {
         let transcript = snapshot
