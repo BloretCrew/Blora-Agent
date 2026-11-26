@@ -84,6 +84,71 @@ fn hydrate_previews(client: &DaemonClient, sessions: &mut [Value]) {
     }
 }
 
+struct DaemonFilePreview {
+    path: String,
+    lines: Vec<String>,
+    contents: String,
+    revision: String,
+}
+
+struct DaemonDocument {
+    path: String,
+    contents: String,
+    original: String,
+    revision: String,
+    cursor: usize,
+}
+
+impl DaemonDocument {
+    fn dirty(&self) -> bool {
+        self.contents != self.original
+    }
+
+    fn move_cursor_left(&mut self) {
+        self.cursor = self.contents[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+    }
+
+    fn move_cursor_right(&mut self) {
+        self.cursor += self.contents[self.cursor..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8);
+    }
+
+    fn insert(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.contents.insert_str(self.cursor, &normalized);
+        self.cursor += normalized.len();
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let start = self.contents[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        self.contents.replace_range(start..self.cursor, "");
+        self.cursor = start;
+    }
+
+    fn delete(&mut self) {
+        if self.cursor == self.contents.len() {
+            return;
+        }
+        let end = self.cursor
+            + self.contents[self.cursor..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+        self.contents.replace_range(self.cursor..end, "");
+    }
+}
+
 fn workspace_entry_names(response: &Value) -> Vec<String> {
     response["entries"]
         .as_array()
@@ -308,7 +373,8 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     let mut workspace_path = String::new();
     let mut workspace_entries: Vec<String> = Vec::new();
     let mut workspace_selection = 0usize;
-    let mut file_preview: Option<(String, Vec<String>)> = None;
+    let mut file_preview: Option<DaemonFilePreview> = None;
+    let mut file_document: Option<DaemonDocument> = None;
     let mut git_view: Option<Vec<String>> = None;
     let mut git_changed_files: Vec<String> = Vec::new();
     let mut git_commit_mode = 0u8;
@@ -326,11 +392,28 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 .split(frame.area());
             let items = if let Some(lines) = &git_view {
                 lines.iter().cloned().map(ListItem::new).collect::<Vec<_>>()
+            } else if let Some(document) = &file_document {
+                document
+                    .contents
+                    .split('\n')
+                    .enumerate()
+                    .map(|(index, line)| {
+                        let text = if index == document.contents[..document.cursor].matches('\n').count() {
+                            format!("{line}  ◀")
+                        } else {
+                            line.to_owned()
+                        };
+                        ListItem::new(text)
+                    })
+                    .collect::<Vec<_>>()
             } else if file_browser {
-                if let Some((path, lines)) = &file_preview {
-                    std::iter::once(ListItem::new(format!("{path}  [Esc 返回]")))
-                        .chain(lines.iter().cloned().map(ListItem::new))
-                        .collect::<Vec<_>>()
+                if let Some(preview) = &file_preview {
+                    std::iter::once(ListItem::new(format!(
+                        "{}  [e 编辑 · Enter 返回]",
+                        preview.path
+                    )))
+                    .chain(preview.lines.iter().cloned().map(ListItem::new))
+                    .collect::<Vec<_>>()
                 } else {
                     workspace_entries
                         .iter()
@@ -378,7 +461,9 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 .get(selected)
                 .and_then(|session| session["status"].as_str())
                 == Some("archived");
-            let title = if git_sync_mode == 2 {
+            let title = if file_document.is_some() {
+                "Workspace editor · Ctrl+S save · Esc back · dirty edits are local until saved"
+            } else if git_sync_mode == 2 {
                 "Remote sync confirmation · y execute · n/Esc cancel"
             } else if git_sync_mode == 1 {
                 "Choose remote sync · p pull · u push · Esc cancel"
@@ -590,10 +675,119 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            continue;
+        let key = match event::read()? {
+            Event::Paste(text) if file_document.is_some() => {
+                if let Some(document) = file_document.as_mut() {
+                    if document.contents.len().saturating_add(text.len()) <= 2 * 1024 * 1024 {
+                        document.insert(&text);
+                    } else {
+                        message = "粘贴内容超出 2 MiB 文件上限，未插入。".to_owned();
+                    }
+                }
+                continue;
+            }
+            Event::Key(key) => {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                key
+            }
+            _ => continue,
         };
         if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if let Some(document) = file_document.as_mut() {
+            match key.code {
+                KeyCode::Esc if document.dirty() => {
+                    message =
+                        "草稿尚未保存；Ctrl+S 保存，Ctrl+Q 明确放弃，Esc 保留在编辑器。".to_owned();
+                }
+                KeyCode::Esc => {
+                    file_document = None;
+                    message = "已返回文件预览。".to_owned();
+                }
+                KeyCode::Char('q')
+                    if key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    file_document = None;
+                    message = "已明确放弃未保存文件草稿。".to_owned();
+                }
+                KeyCode::Char('s')
+                    if key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    if !document.dirty() {
+                        message = format!("{} 没有未保存修改。", document.path);
+                        continue;
+                    }
+                    let Some((session_id, _, _)) = lease.as_ref() else {
+                        message = "session lease 已失效，草稿仍保留在当前界面。".to_owned();
+                        continue;
+                    };
+                    match client.write_workspace_file(
+                        session_id,
+                        &document.path,
+                        &document.contents,
+                        &document.revision,
+                    ) {
+                        Ok(receipt) => {
+                            document.revision = receipt["revision"]
+                                .as_str()
+                                .unwrap_or(&document.revision)
+                                .to_owned();
+                            document.original = document.contents.clone();
+                            if let Some(preview) = file_preview.as_mut() {
+                                if preview.path == document.path {
+                                    preview.contents = document.contents.clone();
+                                    preview.revision = document.revision.clone();
+                                    preview.lines = document
+                                        .contents
+                                        .lines()
+                                        .take(200)
+                                        .map(str::to_owned)
+                                        .collect();
+                                }
+                            }
+                            message = format!("已保存 {}。", document.path);
+                        }
+                        Err(error) => {
+                            message = format!(
+                                "保存失败，草稿仍保留；若为 409，请重新读取并手动比较：{error}"
+                            )
+                        }
+                    }
+                }
+                KeyCode::Left => document.move_cursor_left(),
+                KeyCode::Right => document.move_cursor_right(),
+                KeyCode::Home => {
+                    document.cursor = document.contents[..document.cursor]
+                        .rfind('\n')
+                        .map_or(0, |index| index + 1);
+                }
+                KeyCode::End => {
+                    document.cursor += document.contents[document.cursor..]
+                        .find('\n')
+                        .unwrap_or(document.contents.len() - document.cursor);
+                }
+                KeyCode::Backspace => document.backspace(),
+                KeyCode::Delete => document.delete(),
+                KeyCode::Enter => document.insert("\n"),
+                KeyCode::Tab => document.insert("\t"),
+                KeyCode::Char(character)
+                    if !key.modifiers.intersects(
+                        crossterm::event::KeyModifiers::CONTROL
+                            | crossterm::event::KeyModifiers::ALT
+                            | crossterm::event::KeyModifiers::SUPER,
+                    ) =>
+                {
+                    document.insert(&character.to_string());
+                }
+                _ => {}
+            }
             continue;
         }
         if git_view.is_some() && !input_mode {
@@ -702,6 +896,25 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
         }
         if file_browser {
             match key.code {
+                KeyCode::Char('e') if file_preview.is_some() => {
+                    let preview = file_preview.as_ref().unwrap();
+                    if preview.contents.len() > 2 * 1024 * 1024 || preview.contents.contains('\0') {
+                        message = "该文件超过编辑大小限制或包含二进制内容，保持只读。".to_owned();
+                        continue;
+                    }
+                    let cursor = 0;
+                    file_document = Some(DaemonDocument {
+                        path: preview.path.clone(),
+                        contents: preview.contents.clone(),
+                        original: preview.contents.clone(),
+                        revision: preview.revision.clone(),
+                        cursor,
+                    });
+                    message = format!(
+                        "编辑：{}。Ctrl+S 保存；stale revision 会拒绝覆盖。",
+                        preview.path
+                    );
+                }
                 KeyCode::Esc => {
                     if file_preview.is_some() {
                         file_preview = None;
@@ -795,14 +1008,33 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         } else if let Some((session_id, _, _)) = lease.as_ref() {
                             match client.workspace_file(session_id, &path) {
                                 Ok(result) => {
-                                    let contents = result["contents"].as_str().unwrap_or("");
-                                    let lines = contents
-                                        .lines()
-                                        .take(200)
-                                        .map(str::to_owned)
-                                        .collect::<Vec<_>>();
-                                    file_preview = Some((path.clone(), lines));
-                                    message = format!("文件预览：{path}（最多显示前 200 行）");
+                                    let Some(contents) = result["contents"].as_str() else {
+                                        message = "daemon 未返回 UTF-8 文本，文件保持不可编辑。"
+                                            .to_owned();
+                                        continue;
+                                    };
+                                    let Some(revision) = result["revision"].as_str() else {
+                                        message =
+                                            "daemon 未返回文件 revision，拒绝打开可编辑副本。"
+                                                .to_owned();
+                                        continue;
+                                    };
+                                    if contents.len() > 2 * 1024 * 1024 || contents.contains('\0') {
+                                        message =
+                                            "文件超过编辑大小限制或包含二进制内容，保持只读。"
+                                                .to_owned();
+                                        continue;
+                                    }
+                                    let lines =
+                                        contents.lines().take(200).map(str::to_owned).collect();
+                                    file_preview = Some(DaemonFilePreview {
+                                        path: path.clone(),
+                                        lines,
+                                        contents: contents.to_owned(),
+                                        revision: revision.to_owned(),
+                                    });
+                                    message =
+                                        format!("文件预览：{path}（最多显示前 200 行，按 e 编辑）");
                                 }
                                 Err(error) => message = format!("读取文件失败：{error}"),
                             }
@@ -1689,6 +1921,26 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_document_editing_preserves_utf8_cursor_boundaries() {
+        let mut document = DaemonDocument {
+            path: "edit.txt".to_owned(),
+            contents: "a🙂b".to_owned(),
+            original: "a🙂b".to_owned(),
+            revision: "revision".to_owned(),
+            cursor: 1,
+        };
+        document.move_cursor_right();
+        document.insert("中");
+        assert_eq!(document.contents, "a🙂中b");
+        assert_eq!(&document.contents[document.cursor..], "b");
+        document.backspace();
+        assert_eq!(document.contents, "a🙂b");
+        document.delete();
+        assert_eq!(document.contents, "a🙂");
+        assert!(document.dirty());
+    }
 
     #[test]
     fn archived_session_lifecycle_status_is_visible_in_list_status() {

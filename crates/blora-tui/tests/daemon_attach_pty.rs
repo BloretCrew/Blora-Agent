@@ -349,6 +349,8 @@ fn default_entry_attaches_to_existing_daemon_and_runs_a_session() {
     let home = root.path().join("home");
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
+    let edit_file = workspace.join("edit.txt");
+    std::fs::write(&edit_file, "base").unwrap();
     let binary = std::env::current_exe()
         .unwrap()
         .parent()
@@ -444,6 +446,31 @@ fn default_entry_attaches_to_existing_daemon_and_runs_a_session() {
     wait_for("Blora daemon viewer", &mut parser);
     send_to_pty(&mut writer, b"\r");
     wait_for("SSE cursor", &mut parser);
+    send_to_pty(&mut writer, b"f");
+    wait_for("Workspace ·", &mut parser);
+    send_to_pty(&mut writer, b"\r");
+    wait_for("文件预览：edit.txt", &mut parser);
+    send_to_pty(&mut writer, b"e");
+    for _ in 0..4 {
+        send_to_pty(&mut writer, b"\x1b[C");
+    }
+    send_to_pty(&mut writer, b"-saved");
+    send_to_pty(&mut writer, b"\x13");
+    wait_for("已保存 edit.txt", &mut parser);
+    assert_eq!(std::fs::read_to_string(&edit_file).unwrap(), "base-saved");
+    std::fs::write(&edit_file, "external change").unwrap();
+    send_to_pty(&mut writer, b"-draft");
+    send_to_pty(&mut writer, b"\x13");
+    wait_for("草稿仍保留", &mut parser);
+    assert_eq!(
+        std::fs::read_to_string(&edit_file).unwrap(),
+        "external change"
+    );
+    send_to_pty(&mut writer, b"\x11");
+    send_to_pty(&mut writer, b"\r");
+    wait_for("Workspace ·", &mut parser);
+    send_to_pty(&mut writer, b"\x1b");
+    wait_for("Session ·", &mut parser);
     send_to_pty(&mut writer, b"p");
     send_to_pty(&mut writer, b"default viewer run");
     send_to_pty(&mut writer, b"\r");
