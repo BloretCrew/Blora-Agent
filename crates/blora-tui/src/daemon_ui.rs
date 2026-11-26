@@ -26,7 +26,7 @@ use crate::daemon_client::{
 struct ViewerSessionRow {
     id: String,
     title: Option<String>,
-    status: String,
+    status: Option<String>,
     run_status: Option<String>,
     last_sequence: u64,
     preview: Option<String>,
@@ -38,7 +38,7 @@ impl ViewerSessionRow {
         Self {
             id: summary.id,
             title: summary.title,
-            status: summary.status,
+            status: Some(summary.status),
             run_status: None,
             last_sequence: summary.last_sequence,
             preview: None,
@@ -50,7 +50,7 @@ impl ViewerSessionRow {
         Self {
             id: hit.session_id,
             title: hit.title,
-            status: "active".to_owned(),
+            status: None,
             run_status: None,
             last_sequence: 0,
             preview: None,
@@ -59,7 +59,7 @@ impl ViewerSessionRow {
     }
 
     fn displayed_status(&self) -> &str {
-        if self.status == "archived" {
+        if self.status.as_deref() == Some("archived") {
             "archived"
         } else {
             self.run_status.as_deref().unwrap_or("idle")
@@ -584,7 +584,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             };
             let selected_session_archived = sessions
                 .get(selected)
-                .is_some_and(|session| session.status == "archived");
+                .is_some_and(|session| session.status.as_deref() == Some("archived"));
             let title = if file_document.is_some() {
                 "Workspace editor · Ctrl+S save · Esc back · dirty edits are local until saved"
             } else if git_sync_mode == 2 {
@@ -1580,7 +1580,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 }
             }
             KeyCode::Char('u') if lease.is_none() && !sessions.is_empty() => {
-                if sessions[selected].status != "archived" {
+                if sessions[selected].status.as_deref() != Some("archived") {
                     message = "当前 session 未归档，无需恢复。".to_owned();
                     continue;
                 }
@@ -2192,7 +2192,7 @@ mod tests {
         row.run_status = Some("completed".to_owned());
         row.preview = Some("last assistant preview".to_owned());
         assert_eq!(row.displayed_preview(), "last assistant preview");
-        row.status = "active".to_owned();
+        row.status = Some("active".to_owned());
         assert_eq!(row.displayed_status(), "completed");
 
         let search_rows = search_rows(vec![blora_storage::SearchMatch {
@@ -2501,7 +2501,7 @@ mod tests {
             ViewerSessionRow {
                 id: "ses_old".to_owned(),
                 title: None,
-                status: "active".to_owned(),
+                status: Some("active".to_owned()),
                 run_status: None,
                 last_sequence: 0,
                 preview: None,
@@ -2510,7 +2510,7 @@ mod tests {
             ViewerSessionRow {
                 id: "ses_created".to_owned(),
                 title: None,
-                status: "active".to_owned(),
+                status: Some("active".to_owned()),
                 run_status: None,
                 last_sequence: 0,
                 preview: None,
