@@ -1168,13 +1168,6 @@ fn supervise_daemon(
             eprintln!("supervised daemon exited normally; supervisor stopping");
             return Ok(());
         }
-        if max_restarts > 0 && restarts >= max_restarts {
-            return Err(format!(
-                "daemon exited unexpectedly ({status}); restart limit {max_restarts} reached"
-            )
-            .into());
-        }
-
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
         let owner = loop {
             match daemon::acquire_exclusive_home(home) {
@@ -1198,6 +1191,12 @@ fn supervise_daemon(
         }
         drop(owner);
 
+        if max_restarts > 0 && restarts >= max_restarts {
+            return Err(format!(
+                "daemon exited unexpectedly ({status}); restart limit {max_restarts} reached"
+            )
+            .into());
+        }
         restarts = restarts.saturating_add(1);
         let exponent = restarts.saturating_sub(1).min(6);
         let delay = std::time::Duration::from_millis(250u64.saturating_mul(1u64 << exponent))

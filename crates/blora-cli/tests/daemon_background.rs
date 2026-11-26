@@ -392,6 +392,8 @@ fn supervisor_stops_after_configured_restart_limit() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(!home.join("daemon.json").exists());
+    assert!(!home.join("daemon.control").exists());
 }
 
 #[test]
