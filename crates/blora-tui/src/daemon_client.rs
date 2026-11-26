@@ -79,13 +79,10 @@ pub struct RecoveryGuidance {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RecordedToolEvidence {
-    pub name: String,
+    pub sequence: u64,
+    pub tool: Option<String>,
+    pub event: String,
     pub verification_focus: String,
-    pub requested: bool,
-    pub started: bool,
-    pub output_recorded: bool,
-    pub completed: bool,
-    pub failed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

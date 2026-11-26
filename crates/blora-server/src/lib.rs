@@ -1463,13 +1463,10 @@ struct RecoveryGuidance {
 
 #[derive(Serialize)]
 struct RecordedToolEvidence {
-    name: String,
+    sequence: u64,
+    tool: Option<String>,
+    event: &'static str,
     verification_focus: &'static str,
-    requested: bool,
-    started: bool,
-    output_recorded: bool,
-    completed: bool,
-    failed: bool,
 }
 
 #[derive(Deserialize)]
@@ -1623,50 +1620,49 @@ fn recorded_tool_evidence(
     let Some(run_id) = run_id else {
         return Vec::new();
     };
-    let mut tools = std::collections::BTreeMap::<String, RecordedToolEvidence>::new();
     let mut calls = HashMap::<String, String>::new();
+    let mut evidence = Vec::new();
     for event in events.iter().filter(|event| {
         event
             .run_id
             .as_ref()
             .is_some_and(|id| id.as_str() == run_id)
     }) {
-        let requested_tool = event.payload["tool"].as_str();
-        let output_tool = event.payload["call_id"]
-            .as_str()
-            .and_then(|call_id| calls.get(call_id).map(String::as_str));
-        let Some(name) = requested_tool.or(output_tool) else {
-            continue;
+        let event_name = match event.event_type.as_str() {
+            "tool.requested" => "requested",
+            "tool.started" => "started",
+            "tool.output" => "output_recorded",
+            "tool.completed" => "completed",
+            "tool.failed" => "failed",
+            _ => continue,
         };
-        let evidence = tools
-            .entry(name.to_owned())
-            .or_insert_with(|| RecordedToolEvidence {
-                name: name.to_owned(),
-                verification_focus: recovery_verification_focus(name),
-                requested: false,
-                started: false,
-                output_recorded: false,
-                completed: false,
-                failed: false,
+        let tool = event.payload["tool"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| {
+                event.payload["call_id"]
+                    .as_str()
+                    .and_then(|call_id| calls.get(call_id).cloned())
             });
-        match event.event_type.as_str() {
-            "tool.requested" => {
-                evidence.requested = true;
-                if let (Some(call_id), Some(tool)) = (
-                    event.payload["call_id"].as_str(),
-                    event.payload["tool"].as_str(),
-                ) {
-                    calls.insert(call_id.to_owned(), tool.to_owned());
-                }
-            }
-            "tool.started" => evidence.started = true,
-            "tool.output" => evidence.output_recorded = true,
-            "tool.completed" => evidence.completed = true,
-            "tool.failed" => evidence.failed = true,
-            _ => {}
+        if event_name == "requested"
+            && let (Some(call_id), Some(name)) = (
+                event.payload["call_id"].as_str(),
+                event.payload["tool"].as_str(),
+            )
+        {
+            calls.insert(call_id.to_owned(), name.to_owned());
+        }
+        evidence.push(RecordedToolEvidence {
+            sequence: event.sequence,
+            verification_focus: recovery_verification_focus(tool.as_deref().unwrap_or("")),
+            tool,
+            event: event_name,
+        });
+        if evidence.len() >= 80 {
+            break;
         }
     }
-    tools.into_values().take(40).collect()
+    evidence
 }
 
 async fn session_run_status(
@@ -4787,35 +4783,25 @@ mod tests {
             .await;
         assert_eq!(status, 200, "{body}");
         let status: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            status["recovery_guidance"]["recorded_tools"][0]["name"],
-            "write_file"
+        let records = status["recovery_guidance"]["recorded_tools"]
+            .as_array()
+            .unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0]["event"], "requested");
+        assert_eq!(records[1]["event"], "started");
+        assert_eq!(records[2]["event"], "output_recorded");
+        assert!(records.iter().all(|record| record["tool"] == "write_file"));
+        assert!(
+            records[0]["sequence"].as_u64().unwrap() < records[1]["sequence"].as_u64().unwrap()
         );
         assert!(
-            status["recovery_guidance"]["recorded_tools"][0]["verification_focus"]
+            records[1]["sequence"].as_u64().unwrap() < records[2]["sequence"].as_u64().unwrap()
+        );
+        assert!(
+            records[0]["verification_focus"]
                 .as_str()
                 .unwrap()
                 .contains("workspace file")
-        );
-        assert_eq!(
-            status["recovery_guidance"]["recorded_tools"][0]["requested"],
-            true
-        );
-        assert_eq!(
-            status["recovery_guidance"]["recorded_tools"][0]["started"],
-            true
-        );
-        assert_eq!(
-            status["recovery_guidance"]["recorded_tools"][0]["output_recorded"],
-            true
-        );
-        assert_eq!(
-            status["recovery_guidance"]["recorded_tools"][0]["completed"],
-            false
-        );
-        assert_eq!(
-            status["recovery_guidance"]["recorded_tools"][0]["failed"],
-            false
         );
         assert!(!body.contains("secret-path"));
         assert!(!body.contains("secret-args"));
