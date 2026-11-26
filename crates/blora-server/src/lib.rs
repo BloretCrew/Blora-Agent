@@ -4612,6 +4612,98 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_pending_input_remains_visible_but_cannot_be_answered() {
+        let h = OAuthHarness::new(false).await;
+        let (_, _, body) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"question-recovery"})),
+                "",
+            )
+            .await;
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let session_id = SessionId::parse(created["id"].as_str().unwrap()).unwrap();
+        let run_id = RunId::generate();
+        h.state
+            .runtime
+            .reserve_run_request(&session_id, "req_question_interrupted", "prompt-hash")
+            .unwrap();
+        h.state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                blora_events::KnownPayload::RunCreated(blora_events::RunCreated {
+                    mode: Mode::Code,
+                    model: Some("mock".to_owned()),
+                    permission_mode: None,
+                }),
+            )
+            .unwrap();
+        h.state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                blora_events::KnownPayload::InputRequested(blora_events::InputRequested {
+                    request_id: "ask_interrupted".to_owned(),
+                    question: "Continue deployment?".to_owned(),
+                    options: vec!["yes".to_owned(), "no".to_owned()],
+                    call_id: Some("call-question".to_owned()),
+                    questions: Vec::new(),
+                }),
+            )
+            .unwrap();
+        h.state
+            .runtime
+            .finish_run_request(
+                &session_id,
+                "req_question_interrupted",
+                Some(run_id.as_str()),
+                "interrupted",
+            )
+            .unwrap();
+
+        let mut daemon_state = h.state.clone();
+        daemon_state.daemon_mode = true;
+        daemon_state.control_token = Some("question-recovery-token".to_owned());
+        let daemon_harness = OAuthHarness::with_state(daemon_state).await;
+        let route = format!("/api/sessions/{session_id}");
+        let (snapshot_status, _, snapshot_body) = daemon_harness
+            .request(&route, "", None, "question-recovery-token")
+            .await;
+        assert_eq!(snapshot_status, 200, "{snapshot_body}");
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshot_body).unwrap();
+        assert_eq!(snapshot["run_status"], "interrupted");
+        assert_eq!(snapshot["pending_input"]["request_id"], "ask_interrupted");
+
+        let (answer_status, _, answer_body) = daemon_harness
+            .request(
+                &format!("/api/sessions/{session_id}/input"),
+                "",
+                Some(serde_json::json!({
+                    "request_id":"ask_interrupted",
+                    "answer":"yes"
+                })),
+                "question-recovery-token",
+            )
+            .await;
+        assert_eq!(answer_status, 409, "{answer_body}");
+        assert!(answer_body.contains("interrupted question cannot be answered"));
+        assert_eq!(
+            h.state
+                .runtime
+                .show_session(&session_id)
+                .unwrap()
+                .pending_input
+                .unwrap()
+                .request_id,
+            "ask_interrupted"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn interrupted_run_guidance_lists_only_safe_tool_lifecycle_evidence() {
         let h = OAuthHarness::new(false).await;
         let (_, _, body) = h
