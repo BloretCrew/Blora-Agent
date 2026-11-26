@@ -73,6 +73,18 @@ pub struct RecoveryGuidance {
     pub automatic_replay: bool,
     pub checks: Vec<String>,
     pub next_step: String,
+    #[serde(default)]
+    pub recorded_tools: Vec<RecordedToolEvidence>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecordedToolEvidence {
+    pub name: String,
+    pub requested: bool,
+    pub started: bool,
+    pub output_recorded: bool,
+    pub completed: bool,
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

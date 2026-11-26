@@ -1070,6 +1070,22 @@ fn format_daemon_run_request_status(status: &blora_tui::daemon_client::RunReques
                 guidance.checks.join("; "),
                 guidance.next_step
             ));
+            if !guidance.recorded_tools.is_empty() {
+                let tools = guidance
+                    .recorded_tools
+                    .iter()
+                    .map(|tool| {
+                        format!(
+                            "{} [requested={}, started={}, output_recorded={}, completed={}, failed={}]",
+                            tool.name, tool.requested, tool.started, tool.output_recorded, tool.completed, tool.failed
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                output.push_str(&format!(
+                    "\nrecorded tool events (not proof of side effects): {tools}"
+                ));
+            }
         } else {
             output.push_str("\nrecovery guidance: outcome and external side effects are unknown; inspect canonical session history, tools, workspace changes, and affected external systems, then only proceed with a new request_id after explicit user decision.");
         }
@@ -1501,6 +1517,7 @@ mod tests {
                 ],
                 next_step: "only after explicit user review, start a new run with a new request_id"
                     .to_owned(),
+                recorded_tools: Vec::new(),
             }),
         };
         let output = format_daemon_run_request_status(&status);

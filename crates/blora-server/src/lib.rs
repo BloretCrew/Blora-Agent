@@ -1457,6 +1457,18 @@ struct RecoveryGuidance {
     automatic_replay: bool,
     checks: [&'static str; 3],
     next_step: &'static str,
+    #[serde(default)]
+    recorded_tools: Vec<RecordedToolEvidence>,
+}
+
+#[derive(Serialize)]
+struct RecordedToolEvidence {
+    name: String,
+    requested: bool,
+    started: bool,
+    output_recorded: bool,
+    completed: bool,
+    failed: bool,
 }
 
 #[derive(Deserialize)]
@@ -1582,6 +1594,58 @@ async fn acknowledge_interrupted_run(
     }))
 }
 
+fn recorded_tool_evidence(
+    events: &[blora_events::EventEnvelope],
+    run_id: Option<&str>,
+) -> Vec<RecordedToolEvidence> {
+    let Some(run_id) = run_id else {
+        return Vec::new();
+    };
+    let mut tools = std::collections::BTreeMap::<String, RecordedToolEvidence>::new();
+    let mut calls = HashMap::<String, String>::new();
+    for event in events.iter().filter(|event| {
+        event
+            .run_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == run_id)
+    }) {
+        let requested_tool = event.payload["tool"].as_str();
+        let output_tool = event.payload["call_id"]
+            .as_str()
+            .and_then(|call_id| calls.get(call_id).map(String::as_str));
+        let Some(name) = requested_tool.or(output_tool) else {
+            continue;
+        };
+        let evidence = tools
+            .entry(name.to_owned())
+            .or_insert_with(|| RecordedToolEvidence {
+                name: name.to_owned(),
+                requested: false,
+                started: false,
+                output_recorded: false,
+                completed: false,
+                failed: false,
+            });
+        match event.event_type.as_str() {
+            "tool.requested" => {
+                evidence.requested = true;
+                if let (Some(call_id), Some(tool)) = (
+                    event.payload["call_id"].as_str(),
+                    event.payload["tool"].as_str(),
+                ) {
+                    calls.insert(call_id.to_owned(), tool.to_owned());
+                }
+            }
+            "tool.started" => evidence.started = true,
+            "tool.output" => evidence.output_recorded = true,
+            "tool.completed" => evidence.completed = true,
+            "tool.failed" => evidence.failed = true,
+            _ => {}
+        }
+    }
+    tools.into_values().take(40).collect()
+}
+
 async fn session_run_status(
     State(state): State<AppState>,
     headers: HttpHeaderMap,
@@ -1594,11 +1658,9 @@ async fn session_run_status(
         .get_run_request(&session_id, &request_id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found("run request not found"))?;
-    let recovery_replacement_request_id = state
-        .runtime
-        .events(&session_id)
-        .map_err(ApiError::from)?
-        .into_iter()
+    let events = state.runtime.events(&session_id).map_err(ApiError::from)?;
+    let recovery_replacement_request_id = events
+        .iter()
         .rev()
         .find(|event| {
             event.event_type == "run.recovery.acknowledged"
@@ -1618,6 +1680,7 @@ async fn session_run_status(
             "workspace changes and affected external systems",
         ],
         next_step: "only after explicit user review, start a new run with a new request_id",
+        recorded_tools: recorded_tool_evidence(&events, record.run_id.as_deref()),
     });
     Ok(Json(RunStatus {
         session_id: id,
@@ -4526,6 +4589,119 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_run_guidance_lists_only_safe_tool_lifecycle_evidence() {
+        let h = OAuthHarness::new(false).await;
+        let (_, _, body) = h
+            .request(
+                "/api/sessions",
+                "",
+                Some(serde_json::json!({"title":"recovery-tool-evidence"})),
+                "",
+            )
+            .await;
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let session_id = SessionId::parse(created["id"].as_str().unwrap()).unwrap();
+        let run_id = RunId::generate();
+        h.state
+            .runtime
+            .reserve_run_request(&session_id, "req_tool_evidence", "prompt-hash")
+            .unwrap();
+        h.state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                blora_events::KnownPayload::RunCreated(blora_events::RunCreated {
+                    mode: Mode::Code,
+                    model: Some("mock".to_owned()),
+                    permission_mode: None,
+                }),
+            )
+            .unwrap();
+        h.state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                blora_events::KnownPayload::ToolRequested(blora_events::ToolRequested {
+                    tool: "write_file".to_owned(),
+                    arguments: serde_json::json!({"path":"secret-path","content":"secret-args"}),
+                    call_id: Some("call-1".to_owned()),
+                }),
+            )
+            .unwrap();
+        h.state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                blora_events::KnownPayload::ToolStarted(blora_events::ToolStarted {
+                    tool: "write_file".to_owned(),
+                }),
+            )
+            .unwrap();
+        h.state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                blora_events::KnownPayload::ToolOutput(blora_events::ToolOutput {
+                    text: "secret-output".to_owned(),
+                    call_id: Some("call-1".to_owned()),
+                    truncated: false,
+                }),
+            )
+            .unwrap();
+        h.state
+            .runtime
+            .finish_run_request(
+                &session_id,
+                "req_tool_evidence",
+                Some(run_id.as_str()),
+                "interrupted",
+            )
+            .unwrap();
+
+        let (status, _, body) = h
+            .request(
+                &format!("/api/sessions/{session_id}/runs/req_tool_evidence"),
+                "",
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            status["recovery_guidance"]["recorded_tools"][0]["name"],
+            "write_file"
+        );
+        assert_eq!(
+            status["recovery_guidance"]["recorded_tools"][0]["requested"],
+            true
+        );
+        assert_eq!(
+            status["recovery_guidance"]["recorded_tools"][0]["started"],
+            true
+        );
+        assert_eq!(
+            status["recovery_guidance"]["recorded_tools"][0]["output_recorded"],
+            true
+        );
+        assert_eq!(
+            status["recovery_guidance"]["recorded_tools"][0]["completed"],
+            false
+        );
+        assert_eq!(
+            status["recovery_guidance"]["recorded_tools"][0]["failed"],
+            false
+        );
+        assert!(!body.contains("secret-path"));
+        assert!(!body.contains("secret-args"));
+        assert!(!body.contains("secret-output"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn recovery_ack_requires_live_session_lease_and_persists_user_audit_event() {
         let h = OAuthHarness::new(false).await;
         let (status, _, created) = h
@@ -4674,6 +4850,10 @@ mod tests {
         let status: serde_json::Value = serde_json::from_str(&status_body).unwrap();
         assert_eq!(status["recovery_guidance"]["outcome"], "unknown");
         assert_eq!(status["recovery_guidance"]["automatic_replay"], false);
+        assert_eq!(
+            status["recovery_guidance"]["recorded_tools"],
+            serde_json::json!([])
+        );
         assert_eq!(
             status["recovery_guidance"]["checks"]
                 .as_array()

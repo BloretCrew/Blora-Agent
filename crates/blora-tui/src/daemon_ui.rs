@@ -226,9 +226,27 @@ fn run_request_notice(status: &crate::daemon_client::RunRequestStatus) -> String
         );
         if let Some(guidance) = &status.recovery_guidance {
             let checks = guidance.checks.join("; ");
+            let tools = guidance
+                .recorded_tools
+                .iter()
+                .map(|tool| {
+                    format!(
+                        "{} [requested={}, started={}, output_recorded={}, completed={}, failed={}]",
+                        tool.name, tool.requested, tool.started, tool.output_recorded, tool.completed, tool.failed
+                    )
+                })
+                .collect::<Vec<_>>();
             format!(
-                "{base} outcome={}, automatic_replay={}. 检查：{}。{}。不要重试旧 ID，也不要宣称 exactly-once。",
-                guidance.outcome, guidance.automatic_replay, checks, guidance.next_step
+                "{base} outcome={}, automatic_replay={}. 检查：{}。{}。记录的工具事件（不证明副作用）：{}。不要重试旧 ID，也不要宣称 exactly-once。",
+                guidance.outcome,
+                guidance.automatic_replay,
+                checks,
+                guidance.next_step,
+                if tools.is_empty() {
+                    "无/RunId未知".to_owned()
+                } else {
+                    tools.join("; ")
+                }
             )
         } else {
             format!(
@@ -2112,6 +2130,7 @@ mod tests {
                     "workspace changes".to_owned(),
                 ],
                 next_step: "only after user decision, submit a new request ID".to_owned(),
+                recorded_tools: Vec::new(),
             }),
         };
         let notice = run_request_notice(&interrupted);
