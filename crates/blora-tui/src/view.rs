@@ -4827,8 +4827,29 @@ fn push_block(
     message_roles: bool,
     theme: &Theme,
 ) {
+    out.extend(role_block_lines(
+        role,
+        accent,
+        text,
+        width,
+        needle,
+        message_roles,
+        theme,
+    ));
+}
+
+pub(crate) fn role_block_lines(
+    role: &str,
+    accent: ratatui::style::Color,
+    text: &str,
+    width: usize,
+    needle: Option<&str>,
+    message_roles: bool,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     if message_roles {
-        out.push(Line::from(vec![
+        lines.push(Line::from(vec![
             Span::styled("┃ ", theme.fg(accent)),
             Span::styled(
                 role.to_owned(),
@@ -4837,7 +4858,8 @@ fn push_block(
         ]));
     }
     let body_width = width.saturating_sub(2).max(8);
-    out.extend(crate::markdown::render(text, body_width, needle, theme));
+    lines.extend(crate::markdown::render(text, body_width, needle, theme));
+    lines
 }
 
 fn highlight_spans(text: &str, needle: Option<&str>, theme: &Theme) -> Vec<Span<'static>> {

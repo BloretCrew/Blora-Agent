@@ -4,6 +4,8 @@
 //! Read-only, allowlisted display projection for daemon session snapshots.
 
 use crate::daemon_client::{SessionSnapshot, SessionTranscriptDetails};
+use crate::theme::Theme;
+use ratatui::text::{Line, Span};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionDisplaySnapshot {
@@ -84,37 +86,61 @@ impl SessionDisplaySnapshot {
         }
     }
 
+    pub fn transcript_ratatui_lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+        use crate::view::role_block_lines;
+        let mut lines = Vec::new();
+        for item in &self.transcript {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            match item {
+                DisplayTranscriptItem::User(text) => lines.extend(role_block_lines(
+                    "you", theme.rose, text, width, None, true, theme,
+                )),
+                DisplayTranscriptItem::Assistant(text) => lines.extend(role_block_lines(
+                    "Blora", theme.sage, text, width, None, true, theme,
+                )),
+                other => lines.push(Line::from(Span::styled(
+                    format_display_item(other),
+                    theme.dim(),
+                ))),
+            }
+        }
+        lines
+    }
+
     pub fn transcript_lines(&self) -> Vec<String> {
-        self.transcript
-            .iter()
-            .map(|item| match item {
-                DisplayTranscriptItem::User(text) => format!("user: {text}"),
-                DisplayTranscriptItem::Assistant(text) => format!("assistant: {text}"),
-                DisplayTranscriptItem::Tool { text, calls } if calls.is_empty() => {
-                    format!("tools: {text}")
-                }
-                DisplayTranscriptItem::Tool { text, calls } => {
-                    let calls = calls
-                        .iter()
-                        .map(|(name, status)| format!("{name} ({status})"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("tools: {calls} · {text}")
-                }
-                DisplayTranscriptItem::Question {
-                    text,
-                    options,
-                    status,
-                } => {
-                    if options.is_empty() {
-                        format!("question ({status}): {text}")
-                    } else {
-                        format!("question ({status}; {}): {text}", options.join(" / "))
-                    }
-                }
-                DisplayTranscriptItem::System(text) => format!("system: {text}"),
-            })
-            .collect()
+        self.transcript.iter().map(format_display_item).collect()
+    }
+}
+
+fn format_display_item(item: &DisplayTranscriptItem) -> String {
+    match item {
+        DisplayTranscriptItem::User(text) => format!("user: {text}"),
+        DisplayTranscriptItem::Assistant(text) => format!("assistant: {text}"),
+        DisplayTranscriptItem::Tool { text, calls } if calls.is_empty() => {
+            format!("tools: {text}")
+        }
+        DisplayTranscriptItem::Tool { text, calls } => {
+            let calls = calls
+                .iter()
+                .map(|(name, status)| format!("{name} ({status})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("tools: {calls} · {text}")
+        }
+        DisplayTranscriptItem::Question {
+            text,
+            options,
+            status,
+        } => {
+            if options.is_empty() {
+                format!("question ({status}): {text}")
+            } else {
+                format!("question ({status}; {}): {text}", options.join(" / "))
+            }
+        }
+        DisplayTranscriptItem::System(text) => format!("system: {text}"),
     }
 }
 

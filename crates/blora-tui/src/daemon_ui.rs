@@ -467,8 +467,9 @@ fn created_session_index(sessions: &[ViewerSessionRow], created_id: &str) -> Opt
     sessions.iter().position(|session| session.id == created_id)
 }
 
-fn projection_lines(snapshot: &SessionSnapshot) -> Vec<String> {
-    crate::session_snapshot_view::transcript_text_lines(snapshot)
+fn projection_lines(snapshot: &SessionSnapshot, width: usize) -> Vec<ratatui::text::Line<'static>> {
+    crate::session_snapshot_view::SessionDisplaySnapshot::from_daemon(snapshot)
+        .transcript_ratatui_lines(width, &crate::theme::Theme::current())
 }
 
 pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error::Error>> {
@@ -501,7 +502,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     let mut steer_mode = false;
     let mut event_cursor: Option<(String, u64, Instant)> = None;
     let mut event_stream: Option<(String, std::sync::mpsc::Receiver<EventStreamMessage>)> = None;
-    let mut transcript_lines: Vec<String> = Vec::new();
+    let mut transcript_lines: Vec<ratatui::text::Line<'static>> = Vec::new();
     let mut file_browser = false;
     let mut workspace_state = DaemonWorkspaceState {
         version: 1,
@@ -601,7 +602,8 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             } else if lease.is_some() {
                 transcript_lines
                     .iter()
-                    .map(|line| ListItem::new(line.clone()))
+                    .cloned()
+                    .map(ListItem::new)
                     .collect::<Vec<_>>()
             } else {
                 sessions
@@ -741,7 +743,9 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                             let sequence = item["sequence"].as_u64().unwrap_or(0);
                             if sequence > *cursor {
                                 *cursor = sequence;
-                                transcript_lines.push(event_display_line(sequence, &item));
+                                transcript_lines.push(ratatui::text::Line::raw(
+                                    event_display_line(sequence, &item),
+                                ));
                                 if kind != "heartbeat" && kind != "snapshot" {
                                     message = format!("daemon 新事件：{kind}，cursor={sequence}");
                                 }
@@ -773,10 +777,10 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                                 }
                                 *cursor = sequence;
                                 replayed += 1;
-                                transcript_lines.push(event_display_line(
+                                transcript_lines.push(ratatui::text::Line::raw(event_display_line(
                                     sequence,
                                     &serde_json::json!({"type":item.event_type,"payload":item.payload}),
-                                ));
+                                )));
                             }
                             if !page.has_more || page.next_after == page.after {
                                 break;
@@ -844,7 +848,13 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         if let Some((session_id, _, _)) = lease.as_ref()
                             && let Ok(snapshot) = client.show_session(session_id)
                         {
-                            transcript_lines = projection_lines(&snapshot);
+                            transcript_lines = projection_lines(
+                                &snapshot,
+                                terminal
+                                    .size()
+                                    .map(|size| size.width as usize)
+                                    .unwrap_or(80),
+                            );
                         }
                     }
                     Ok(_) => {}
@@ -902,7 +912,13 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                             Ok(snapshot) => {
                                 let sequence = snapshot.last_sequence;
                                 session_mode = Some(snapshot.mode.clone());
-                                transcript_lines = projection_lines(&snapshot);
+                                transcript_lines = projection_lines(
+                                    &snapshot,
+                                    terminal
+                                        .size()
+                                        .map(|size| size.width as usize)
+                                        .unwrap_or(80),
+                                );
                                 event_cursor = Some((session_id.clone(), sequence, Instant::now()));
                                 event_stream = Some((
                                     session_id.clone(),
@@ -1832,7 +1848,13 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                             Ok(snapshot) => {
                                 let sequence = snapshot.last_sequence;
                                 session_mode = Some(snapshot.mode.clone());
-                                transcript_lines = projection_lines(&snapshot);
+                                transcript_lines = projection_lines(
+                                    &snapshot,
+                                    terminal
+                                        .size()
+                                        .map(|size| size.width as usize)
+                                        .unwrap_or(80),
+                                );
                                 event_cursor = Some((session_id.clone(), sequence, Instant::now()));
                                 event_stream = Some((
                                     session_id.clone(),
@@ -1912,7 +1934,13 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                             Ok(snapshot) => {
                                 let sequence = snapshot.last_sequence;
                                 session_mode = Some(snapshot.mode.clone());
-                                transcript_lines = projection_lines(&snapshot);
+                                transcript_lines = projection_lines(
+                                    &snapshot,
+                                    terminal
+                                        .size()
+                                        .map(|size| size.width as usize)
+                                        .unwrap_or(80),
+                                );
                                 event_cursor = Some((session_id.clone(), sequence, Instant::now()));
                                 event_stream = Some((
                                     session_id.clone(),
@@ -2111,10 +2139,10 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                                 }
                                 cursor_state.1 = sequence;
                                 loaded += 1;
-                                transcript_lines.push(event_display_line(
+                                transcript_lines.push(ratatui::text::Line::raw(event_display_line(
                                     sequence,
                                     &serde_json::json!({"type":item.event_type,"payload":item.payload}),
-                                ));
+                                )));
                             }
                             if !page.has_more || page.next_after == page.after {
                                 history_complete = true;
@@ -2422,12 +2450,16 @@ mod tests {
                 }
             ]
         }));
-        let lines = projection_lines(&snapshot);
-        assert_eq!(
-            lines[0],
-            "tools: read_file (completed) · read_file completed"
+        let lines = projection_lines(&snapshot, 80)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(lines.join("\n").contains("read_file (completed)"));
+        assert!(
+            lines
+                .join("\n")
+                .contains("question (pending; Yes / No): Ship it?")
         );
-        assert_eq!(lines[1], "question (pending; Yes / No): Ship it?");
         assert!(lines.iter().all(|line| !line.contains("secret")));
     }
 
