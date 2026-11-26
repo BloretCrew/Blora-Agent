@@ -18,8 +18,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use serde_json::Value;
 
 use crate::daemon_client::{
-    ClientLease, DaemonClient, DaemonClientError, DaemonSessionSummary, EventStreamMessage,
-    SessionSnapshot, SessionTranscriptDetails,
+    ClientLease, DaemonClient, DaemonClientError, DaemonSessionSummary, DaemonUsageActivity,
+    EventStreamMessage, SessionSnapshot, SessionTranscriptDetails,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +127,52 @@ fn list_sessions(client: &DaemonClient) -> Result<Vec<ViewerSessionRow>, DaemonC
             .map(ViewerSessionRow::from_summary)
             .collect()
     })
+}
+
+fn daemon_usage_lines(
+    activity: &DaemonUsageActivity,
+    page: usize,
+    range: usize,
+    width: u16,
+    height: u16,
+    scroll: usize,
+) -> Vec<String> {
+    let summary = crate::usage_stats::summarize(
+        &blora_storage::UsageActivity {
+            samples: activity.samples.clone(),
+            sessions: activity.sessions.clone(),
+        },
+        range,
+        chrono::Utc::now().date_naive(),
+    );
+    let theme = crate::theme::Theme::current();
+    let rendered = if page == 0 {
+        crate::usage_stats::overview(&summary, width as usize, &theme)
+    } else {
+        crate::usage_stats::models(&summary, width as usize, &theme)
+    };
+    let mut lines = rendered
+        .lines
+        .into_iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>();
+    let footer = format!(
+        "{} · {} · ←/→ 切页 · r 切换范围 · Esc 返回",
+        if page == 0 { "总览" } else { "模型" },
+        ["全量", "近 30 天", "近 7 天"][range % 3]
+    );
+    lines.push(String::new());
+    lines.push(footer);
+    if lines.is_empty() {
+        lines.push("暂无用量统计。".to_owned());
+    }
+    let max_start = lines.len().saturating_sub(height.max(1) as usize);
+    let start = scroll.min(max_start);
+    lines
+        .into_iter()
+        .skip(start)
+        .take(height.max(1) as usize)
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -512,6 +558,8 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
     let mut git_commit_message = String::new();
     let mut git_sync_mode = 0u8;
     let mut git_sync_direction: Option<String> = None;
+    let mut usage_view: Option<(DaemonUsageActivity, usize, usize, usize)> = None;
+    let mut usage_cache: Option<(DaemonUsageActivity, Instant)> = None;
     loop {
         if selected >= sessions.len() && !sessions.is_empty() {
             selected = sessions.len() - 1;
@@ -521,7 +569,12 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(5), Constraint::Length(3)])
                 .split(frame.area());
-            let items = if let Some(lines) = &git_view {
+            let items = if let Some((activity, page, range, scroll)) = &usage_view {
+                daemon_usage_lines(activity, *page, *range, chunks[0].width, chunks[0].height, *scroll)
+                    .into_iter()
+                    .map(ListItem::new)
+                    .collect::<Vec<_>>()
+            } else if let Some(lines) = &git_view {
                 lines.iter().cloned().map(ListItem::new).collect::<Vec<_>>()
             } else if let Some(document) = &file_document {
                 document
@@ -587,7 +640,9 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             let selected_session_archived = sessions
                 .get(selected)
                 .is_some_and(|session| session.status.as_deref() == Some("archived"));
-            let title = if file_document.is_some() {
+            let title = if usage_view.is_some() {
+                "Usage activity · ←/→ page · r range · R refresh · ↑/↓ scroll · Esc back"
+            } else if file_document.is_some() {
                 "Workspace editor · Ctrl+S save · Esc back · dirty edits are local until saved"
             } else if git_sync_mode == 2 {
                 "Remote sync confirmation · y execute · n/Esc cancel"
@@ -613,7 +668,13 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 chunks[0],
             );
             frame.render_widget(
-                Paragraph::new(if search_mode {
+                Paragraph::new(if let Some((_, page, range, _)) = usage_view.as_ref() {
+                    format!(
+                        "{} · {}",
+                        if *page == 0 { "总览" } else { "模型" },
+                        ["全量", "近 30 天", "近 7 天"][*range % 3]
+                    )
+                } else if search_mode {
                     format!("Search: {search_query}")
                 } else if input_mode {
                     let action = if git_commit_mode == 1 {
@@ -636,7 +697,9 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     message.clone()
                 })
                 .block(Block::default().borders(Borders::ALL).title(
-                    if search_mode {
+                    if usage_view.is_some() {
+                        "Usage activity"
+                    } else if search_mode {
                         "Session Search"
                     } else if input_mode {
                         "Daemon 操作"
@@ -824,6 +887,38 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
             _ => continue,
         };
         if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if key.code == KeyCode::Char('R') && usage_view.is_some() {
+            match client.usage_activity(100_000) {
+                Ok(activity) => {
+                    usage_cache = Some((activity.clone(), Instant::now()));
+                    if let Some((view_activity, _, _, scroll)) = usage_view.as_mut() {
+                        *view_activity = activity;
+                        *scroll = 0;
+                    }
+                    message = "用量统计已刷新。".to_owned();
+                }
+                Err(error) => message = format!("刷新用量统计失败：{error}"),
+            }
+            continue;
+        }
+        if let Some((_activity, page, range, scroll)) = usage_view.as_mut() {
+            match key.code {
+                KeyCode::Esc => {
+                    usage_view = None;
+                    message = "已关闭用量统计。".to_owned();
+                }
+                KeyCode::Left => *page = page.saturating_sub(1),
+                KeyCode::Right => *page = (*page + 1).min(1),
+                KeyCode::Char('r') => {
+                    *range = (*range + 1) % 3;
+                    *scroll = 0;
+                }
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down => *scroll = (*scroll + 1).min(1_000_000),
+                _ => {}
+            }
             continue;
         }
         if recovery_checklist_pending {
@@ -1611,6 +1706,26 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 prompt.clear();
                 input_mode = true;
             }
+            KeyCode::Char('U') => {
+                if let Some((activity, cached_at)) = usage_cache.as_ref()
+                    && cached_at.elapsed() < Duration::from_secs(30)
+                {
+                    usage_view = Some((activity.clone(), 0, 0, 0));
+                    message = "已打开缓存的用量统计。使用 ←/→ 切页、r 切换范围，R 刷新，Esc 返回。"
+                        .to_owned();
+                } else {
+                    match client.usage_activity(100_000) {
+                        Ok(activity) => {
+                            usage_cache = Some((activity.clone(), Instant::now()));
+                            usage_view = Some((activity, 0, 0, 0));
+                            message =
+                                "用量统计已加载。使用 ←/→ 切页、r 切换范围，R 刷新，Esc 返回。"
+                                    .to_owned();
+                        }
+                        Err(error) => message = format!("加载用量统计失败：{error}"),
+                    }
+                }
+            }
             KeyCode::Char('/') if lease.is_none() => {
                 search_mode = true;
                 search_query.clear();
@@ -1642,16 +1757,24 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                     Err(error) => message = format!("读取下一搜索页失败：{error}"),
                 }
             }
-            KeyCode::Char('R') => match list_sessions(&client) {
-                Ok(mut current) => {
-                    hydrate_previews(&client, &mut current);
-                    sessions = current;
-                    search_cursor = None;
-                    search_query.clear();
-                    message = "会话列表已刷新。".to_owned();
+            KeyCode::Char('R') => {
+                if usage_cache
+                    .as_ref()
+                    .is_some_and(|(_, cached_at)| cached_at.elapsed() >= Duration::from_secs(30))
+                {
+                    usage_cache = None;
                 }
-                Err(error) => message = format!("刷新失败：{error}"),
-            },
+                match list_sessions(&client) {
+                    Ok(mut current) => {
+                        hydrate_previews(&client, &mut current);
+                        sessions = current;
+                        search_cursor = None;
+                        search_query.clear();
+                        message = "会话列表已刷新。".to_owned();
+                    }
+                    Err(error) => message = format!("刷新失败：{error}"),
+                }
+            }
             KeyCode::Enter if !sessions.is_empty() => {
                 let session_id = sessions[selected].id.clone();
                 if let Some((old_id, old_lease, _)) = lease.as_ref() {

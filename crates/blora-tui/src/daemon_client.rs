@@ -539,6 +539,11 @@ impl DaemonClient {
     }
 
     pub fn usage_activity(&self, limit: usize) -> Result<DaemonUsageActivity, DaemonClientError> {
+        if limit == 0 {
+            return Err(DaemonClientError::Decode(
+                "usage activity limit must be at least 1".to_owned(),
+            ));
+        }
         let limit = limit.clamp(1, 100_000);
         let response: Value = self.get_json(&format!("/api/usage/activity?limit={limit}"))?;
         if response["truncated"] == true {

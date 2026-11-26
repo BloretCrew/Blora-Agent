@@ -498,6 +498,13 @@ fn default_entry_attaches_to_existing_daemon_and_runs_a_session() {
         serde_json::from_str(editor_state["state"].as_str().unwrap()).unwrap();
     assert_eq!(editor_state["active"], "edit.txt");
     assert_eq!(editor_state["documents"][0]["path"], "edit.txt");
+    send_to_pty(&mut writer, b"U");
+    wait_for("Usage activity", &mut parser);
+    wait_for("总 token  0", &mut parser);
+    send_to_pty(&mut writer, b"\x1b[C");
+    wait_for("暂无模型用量", &mut parser);
+    send_to_pty(&mut writer, b"\x1b");
+    wait_for("Session ·", &mut parser);
     send_to_pty(&mut writer, b"p");
     send_to_pty(&mut writer, b"default viewer run");
     send_to_pty(&mut writer, b"\r");
