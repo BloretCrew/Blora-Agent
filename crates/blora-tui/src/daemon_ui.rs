@@ -853,17 +853,20 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         "草稿尚未保存；Ctrl+S 保存，Ctrl+Q 明确放弃，Esc 保留在编辑器。".to_owned();
                 }
                 KeyCode::Esc => {
-                    if let Some((session_id, _, _)) = lease.as_ref() {
-                        remember_editor_document(&mut workspace_state, document);
-                        if let Err(error) =
-                            save_daemon_workspace_state(&client, session_id, &workspace_state)
-                        {
-                            message = format!("editor 位置状态未保存：{error}");
-                        } else {
-                            message = "已返回文件预览；位置状态已保存。".to_owned();
-                        }
+                    let Some((session_id, _, _)) = lease.as_ref() else {
+                        message = "session lease 已失效；文件编辑状态无法保存，仍保留在编辑器。"
+                            .to_owned();
+                        continue;
+                    };
+                    remember_editor_document(&mut workspace_state, document);
+                    if let Err(error) =
+                        save_daemon_workspace_state(&client, session_id, &workspace_state)
+                    {
+                        message = format!("editor 位置状态未保存，仍保留在编辑器：{error}");
+                    } else {
+                        file_document = None;
+                        message = "已返回文件预览；位置状态已保存。".to_owned();
                     }
-                    file_document = None;
                 }
                 KeyCode::Char('q')
                     if key
