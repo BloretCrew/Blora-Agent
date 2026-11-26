@@ -35,6 +35,7 @@ cargo run -p blora-cli -- --web            # Web UI，默认 http://127.0.0.1:87
 cargo run -p blora-cli -- web              # 同上
 cargo run -p blora-cli -- daemon start      # 前台启动 loopback daemon
 cargo run -p blora-cli -- daemon start --background  # Unix 后台启动；Windows 暂不支持
+cargo run -p blora-cli -- daemon supervise --max-restarts 5  # 前台监督；异常退出后有限重启
 cargo run -p blora-cli -- daemon status     # 检查运行中 daemon
 cargo run -p blora-cli -- daemon attach     # daemon 不在时自动后台启动（Unix），session viewer（列表/搜索/新建会话/摘要/SSE/lease/run/审批/input/steer；按 u 查询 request，按 f 只读浏览 session workspace 与预览文本文件；按 g 查看 Git 状态/变更/diff/log，c 输入提交说明后 y 二次确认本地 commit；s 选择 push/pull 后 y 再次确认，n 取消保留变更；设置未迁移）
 cargo run -p blora-cli -- daemon stop      # 有运行工作时拒绝

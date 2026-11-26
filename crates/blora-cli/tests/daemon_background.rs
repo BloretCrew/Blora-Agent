@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
 struct DaemonHome {
@@ -164,6 +164,122 @@ fn daemon_startup_recovers_crash_left_request_and_survives_process_sigkill_resta
         assert!(Instant::now() < deadline, "restarted daemon did not stop");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+struct SupervisorChild(Child);
+
+impl Drop for SupervisorChild {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[test]
+fn supervisor_restarts_crashed_daemon_and_stops_after_controlled_stop() {
+    let temp = tempfile::tempdir().expect("temporary root");
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("create workspace");
+    let daemon = DaemonHome {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_blora")),
+        home: home.clone(),
+    };
+    let supervisor = Command::new(&daemon.binary)
+        .arg("--home")
+        .arg(&home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "daemon",
+            "supervise",
+            "--bind",
+            "127.0.0.1:0",
+            "--max-restarts",
+            "1",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn daemon supervisor");
+    let mut supervisor = SupervisorChild(supervisor);
+
+    let read_discovery = || -> Option<(u32, String)> {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(home.join("daemon.json")).ok()?).ok()?;
+        Some((
+            value["pid"].as_u64()? as u32,
+            value["endpoint"].as_str()?.to_owned(),
+        ))
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let first = loop {
+        if let Some((pid, endpoint)) = read_discovery() {
+            if ureq::get(&format!("http://{endpoint}/health"))
+                .call()
+                .is_ok()
+            {
+                break pid;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "supervisor did not start its first daemon"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_ne!(first, supervisor.0.id());
+    let killed = Command::new("kill")
+        .args(["-9", &first.to_string()])
+        .status()
+        .expect("kill supervised daemon child");
+    assert!(killed.success());
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let second = loop {
+        if let Some((pid, endpoint)) = read_discovery()
+            && pid != first
+            && ureq::get(&format!("http://{endpoint}/health"))
+                .call()
+                .is_ok()
+        {
+            break (pid, endpoint);
+        }
+        assert!(
+            supervisor.0.try_wait().unwrap().is_none(),
+            "supervisor exited before restarting daemon"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "supervisor did not restart daemon after SIGKILL"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_ne!(second.0, first);
+    let stopped = daemon.command(&["daemon", "stop"]);
+    assert!(
+        stopped.status.success(),
+        "controlled daemon stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = supervisor.0.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "supervisor should exit after controlled stop: {status}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "supervisor did not exit after controlled stop"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!home.join("daemon.json").exists());
 }
 
 #[test]

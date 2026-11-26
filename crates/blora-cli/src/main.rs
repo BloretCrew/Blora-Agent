@@ -231,6 +231,16 @@ enum DaemonCommands {
     Status,
     /// Attach a limited terminal session viewer to the daemon.
     Attach,
+    /// Supervise a foreground daemon and restart it after unexpected exit.
+    Supervise {
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Maximum automatic restarts; 0 means unlimited with capped backoff.
+        #[arg(long, default_value_t = 5)]
+        max_restarts: u32,
+    },
     /// Stop the discovered daemon and wait for graceful shutdown.
     Stop {
         /// Explicitly cancel active runs before stopping.
@@ -1134,6 +1144,69 @@ fn daemon_shutdown_complete(home: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
+fn supervise_daemon(
+    home: &std::path::Path,
+    workspace: Option<&std::path::Path>,
+    bind: &str,
+    max_restarts: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let address: SocketAddr = bind.parse()?;
+    if !address.ip().is_loopback() {
+        return Err("daemon supervisor only supports loopback addresses".into());
+    }
+    let executable = std::env::current_exe()?;
+    let mut restarts = 0u32;
+    loop {
+        let mut command = std::process::Command::new(&executable);
+        command.arg("--home").arg(home);
+        if let Some(workspace) = workspace {
+            command.arg("--workspace").arg(workspace);
+        }
+        command.args(["daemon", "start", "--bind", bind]);
+        let status = command.status()?;
+        if status.success() {
+            eprintln!("supervised daemon exited normally; supervisor stopping");
+            return Ok(());
+        }
+        if max_restarts > 0 && restarts >= max_restarts {
+            return Err(format!(
+                "daemon exited unexpectedly ({status}); restart limit {max_restarts} reached"
+            )
+            .into());
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
+        let owner = loop {
+            match daemon::acquire_exclusive_home(home) {
+                Ok(owner) => break owner,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("daemon exited but did not release its home lock".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        for stale in ["daemon.json", "daemon.control"] {
+            let path = home.join(stale);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => std::fs::remove_file(path)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        drop(owner);
+
+        restarts = restarts.saturating_add(1);
+        let exponent = restarts.saturating_sub(1).min(6);
+        let delay = std::time::Duration::from_millis(250u64.saturating_mul(1u64 << exponent))
+            .min(std::time::Duration::from_secs(10));
+        eprintln!("daemon exited unexpectedly ({status}); restart {restarts} in {delay:?}");
+        std::thread::sleep(delay);
+    }
+}
+
 fn daemon_command(
     explicit_home: Option<&std::path::Path>,
     explicit_workspace: Option<&std::path::Path>,
@@ -1175,6 +1248,16 @@ fn daemon_command(
             drop(lock);
             Ok(())
         }
+        DaemonCommands::Supervise {
+            bind,
+            workspace,
+            max_restarts,
+        } => supervise_daemon(
+            &home,
+            workspace.as_deref().or(explicit_workspace),
+            &bind,
+            max_restarts,
+        ),
         DaemonCommands::Stop { stop_running } => {
             let Some((endpoint, _pid)) = daemon::read_discovery(&home)? else {
                 return Err("daemon is not running".into());

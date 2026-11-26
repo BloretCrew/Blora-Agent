@@ -63,7 +63,7 @@ GET    /ws
 
 `POST /api/sessions/:id/clients/:client_id/exit` 请求 `{"decision":"stop|continue|cancel"}`。服务端在 run-admission 锁与 client lease 锁下原子检查、释放/保留 lease 并裁定是否取消当前 session 的 run：若 decision=stop 且没有其他有效 lease，则请求 cancel；若有其他客户端则不取消；continue 离开而保留后台工作；cancel 保留并续租当前 lease。最后客户端 UX 必须先询问再调用此端点，禁止以先查询计数再 DELETE/cancel 的两步流程替代。
 
-`POST /daemon/stop` 的 `stop_running:true` 会在 admission 锁内锁存 stopping、取消活动 token、阻止新 run，最多等待 30 秒让活动执行线程清理；仍有 active run 时返回 HTTP 409 并恢复接收新 run，不关闭 daemon。普通 stop 不等待活动 run；CLI `daemon stop` 在服务端接受后最多等待 35 秒，直到 discovery endpoint 不可达且 home lock 可重新获取才报告完成。`blora daemon start` 默认前台运行；Unix 可显式使用 `blora daemon start --background`，Windows 当前不支持后台启动。陈旧 discovery 记录只在 loopback TCP endpoint 不可达时视为 daemon 未运行，不自动删除。取消请求不保证能中断所有外部 provider 或工具副作用，调用方应检查服务端返回并保留可诊断现场。
+`POST /daemon/stop` 的 `stop_running:true` 会在 admission 锁内锁存 stopping、取消活动 token、阻止新 run，最多等待 30 秒让活动执行线程清理；仍有 active run 时返回 HTTP 409 并恢复接收新 run，不关闭 daemon。普通 stop 不等待活动 run；CLI `daemon stop` 在服务端接受后最多等待 35 秒，直到 discovery endpoint 不可达且 home lock 可重新获取才报告完成。`blora daemon start` 默认前台运行；Unix 可显式使用 `blora daemon start --background`，Windows 当前不支持后台启动。`blora daemon supervise` 可选地以前台监督器托管 daemon，异常非零退出且 lock 释放后按 250 ms 起始、上限 10 秒的指数退避重启，默认最多重启五次（0 表示无限）；正常 stop 后监督器退出。这不是系统服务，不保证监督器本身死亡后的重启或开机自启。陈旧 discovery 记录只在 loopback TCP endpoint 不可达时视为 daemon 未运行，不自动删除。取消请求不保证能中断所有外部 provider 或工具副作用，调用方应检查服务端返回并保留可诊断现场。
 
 `GET /api/sessions/search` 限制 `q`≤4096 字节、`limit` 1–50；cursor 为绑定 query 的 opaque base64url token，非法/跨 query cursor 返回 400。搜索结果按当前用户和 session/workspace 可见性再次过滤。`POST /api/sessions/previews` 最多接受 50 个、每个≤200字节的 session id；不存在或不可见的会话不返回预览。
 
