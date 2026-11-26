@@ -710,9 +710,142 @@ pub fn work<B: SessionPickerBackend + ?Sized>(
     }
 }
 
-pub struct CancelOnDrop<'a>(pub &'a std::sync::atomic::AtomicU64);
-impl Drop for CancelOnDrop<'_> {
+pub struct PickerCoordinator {
+    epoch: std::sync::atomic::AtomicU64,
+    tx: std::sync::mpsc::SyncSender<Update>,
+    rx: std::sync::mpsc::Receiver<Update>,
+}
+
+impl Drop for PickerCoordinator {
     fn drop(&mut self) {
-        self.0.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        self.invalidate();
+    }
+}
+
+impl PickerCoordinator {
+    pub fn new(queue_capacity: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(queue_capacity.max(1));
+        Self {
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            tx,
+            rx,
+        }
+    }
+
+    pub fn next_generation(&self) -> u64 {
+        let current = self.epoch.load(std::sync::atomic::Ordering::Relaxed);
+        let next = current.wrapping_add(1).max(1);
+        self.epoch.store(next, std::sync::atomic::Ordering::Relaxed);
+        next
+    }
+
+    pub fn invalidate(&self) {
+        self.epoch
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn drain(&self) -> impl Iterator<Item = Update> + '_ {
+        std::iter::from_fn(|| self.rx.try_recv().ok())
+    }
+
+    pub fn spawn<'scope, B: SessionPickerBackend + ?Sized>(
+        &'scope self,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        backend: &'scope B,
+        request: Request,
+    ) -> std::thread::ScopedJoinHandle<'scope, ()> {
+        let epoch = &self.epoch;
+        let tx = self.tx.clone();
+        scope.spawn(move || work(backend, request, epoch, tx))
+    }
+}
+
+#[cfg(test)]
+mod coordinator_tests {
+    use super::*;
+
+    #[test]
+    fn coordinator_generations_are_monotonic_and_invalidation_cancels_old_work() {
+        let coordinator = PickerCoordinator::new(2);
+        let first = coordinator.next_generation();
+        let second = coordinator.next_generation();
+        assert!(second > first);
+        coordinator.invalidate();
+        assert_eq!(
+            coordinator.epoch.load(std::sync::atomic::Ordering::Relaxed),
+            u64::MAX
+        );
+    }
+
+    struct FakeBackend {
+        sessions: Vec<SessionSummary>,
+    }
+
+    impl SessionPickerBackend for FakeBackend {
+        fn session_summaries(&self) -> Result<Vec<SessionSummary>, String> {
+            Ok(self.sessions.clone())
+        }
+
+        fn session_message_previews(
+            &self,
+            session_ids: &[SessionId],
+        ) -> Result<Vec<(SessionId, u64, Option<String>)>, String> {
+            Ok(session_ids
+                .iter()
+                .cloned()
+                .map(|id| (id, 1, Some("coordinator preview".to_owned())))
+                .collect())
+        }
+
+        fn session_search_page(
+            &self,
+            _query: &str,
+            _limit: usize,
+            _cursor: Option<&SearchCursor>,
+        ) -> Result<(Vec<blora_storage::SearchMatch>, Option<SearchCursor>), String> {
+            Ok((
+                vec![blora_storage::SearchMatch {
+                    session_id: self.sessions[0].id.to_string(),
+                    title: self.sessions[0].title.clone(),
+                    kind: "user".to_owned(),
+                    at: String::new(),
+                    snippet: "needle in message".to_owned(),
+                }],
+                None,
+            ))
+        }
+    }
+
+    #[test]
+    fn coordinator_drives_backend_search_without_owning_ui_state() {
+        let backend = FakeBackend {
+            sessions: vec![SessionSummary {
+                id: SessionId::generate(),
+                title: Some("coordinator session".to_owned()),
+                workspace_path: "/tmp/coordinator".to_owned(),
+                mode: blora_types::Mode::Code,
+                status: blora_types::SessionStatus::Active,
+                updated_at: chrono::Utc::now(),
+                last_sequence: 0,
+                latest_run_status: None,
+            }],
+        };
+        let coordinator = PickerCoordinator::new(2);
+        let generation = coordinator.next_generation();
+        let mut picker = SessionPicker::new(&backend.sessions, None, generation);
+        picker.edit(&backend.sessions, generation);
+        let request = picker.request(&backend.sessions);
+        std::thread::scope(|scope| {
+            let job = coordinator.spawn(scope, &backend, request);
+            job.join().unwrap();
+        });
+        for update in coordinator.drain() {
+            picker.apply(update, &backend.sessions);
+        }
+        assert_eq!(picker.rows.len(), 1);
+        assert_eq!(
+            picker.previews[backend.sessions[0].id.as_str()].1,
+            "coordinator preview"
+        );
     }
 }

@@ -310,8 +310,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     let mut question_dialog: Option<question::QuestionForm> = None;
     let mut session_picker: Option<view::SessionPicker> = None;
     let mut session_generation = 0u64;
-    let session_epoch = std::sync::atomic::AtomicU64::new(0);
-    let (session_tx, session_rx) = std::sync::mpsc::sync_channel::<session_picker::Update>(2);
+    let session_coordinator = session_picker::PickerCoordinator::new(2);
     let (catalog_tx, catalog_rx) =
         std::sync::mpsc::channel::<(Vec<blora_catalog::CatalogEntry>, Option<String>)>();
     let mut catalog_loading = false;
@@ -430,7 +429,6 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     let mut cached: Option<(SessionId, blora_session::SessionProjection)> = None;
     let result = thread::scope(|scope| -> Result<()> {
         let _right_cancel = right_panel.cancel_guard();
-        let _session_cancel = session_picker::CancelOnDrop(&session_epoch);
         let mut session_job: Option<thread::ScopedJoinHandle<'_, ()>> = None;
         let mut git_diff_job: Option<thread::ScopedJoinHandle<'_, ()>> = None;
         let mut job: Option<thread::ScopedJoinHandle<'_, Result<blora_types::RunId>>> = None;
@@ -574,7 +572,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                     }
                 }
             }
-            if let Ok(update) = session_rx.try_recv() {
+            for update in session_coordinator.drain() {
                 if let Some(picker) = session_picker.as_mut() {
                     picker.apply(update, &sessions);
                 }
@@ -583,15 +581,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                 picker.refresh(&sessions);
                 if session_job.is_none() && picker.ready() {
                     let request = picker.request(&sessions);
-                    let tx = session_tx.clone();
-                    let epoch = &session_epoch;
-                    session_job =
-                        Some(scope.spawn(move || {
-                            session_picker::work(picker_backend, request, epoch, tx)
-                        }));
+                    session_job = Some(session_coordinator.spawn(scope, picker_backend, request));
                 }
             } else {
-                session_epoch.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+                session_coordinator.invalidate();
             }
             if let Some(guide) = onboarding.as_mut()
                 && let Some(user) = guide.poll()
@@ -1415,11 +1408,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                 && !picker.minimized
                             {
                                 picker.query.push_str(&text.replace(['\r', '\n'], " "));
-                                session_generation += 1;
-                                session_epoch.store(
-                                    session_generation,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                                session_generation = session_coordinator.next_generation();
                                 picker.edit(&sessions, session_generation);
                             }
                         } else if top_dialog == Some(DialogId::Question) {
@@ -1657,11 +1646,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     _ => false,
                                 };
                                 if edited {
-                                    session_generation += 1;
-                                    session_epoch.store(
-                                        session_generation,
-                                        std::sync::atomic::Ordering::Relaxed,
-                                    );
+                                    session_generation = session_coordinator.next_generation();
                                     picker.edit(&sessions, session_generation);
                                     continue;
                                 }
@@ -1717,11 +1702,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                     && !picker.minimized
                                 {
                                     picker.query.push_str(&text.replace(['\r', '\n'], " "));
-                                    session_generation += 1;
-                                    session_epoch.store(
-                                        session_generation,
-                                        std::sync::atomic::Ordering::Relaxed,
-                                    );
+                                    session_generation = session_coordinator.next_generation();
                                     picker.edit(&sessions, session_generation);
                                 }
                             } else if top_dialog == Some(DialogId::Question) {
@@ -4346,11 +4327,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                                         sidebar.set_drawer(view::MobileDrawer::None);
                                         drawer_animation.set(0.0, Instant::now());
                                     }
-                                    session_generation += 1;
-                                    session_epoch.store(
-                                        session_generation,
-                                        std::sync::atomic::Ordering::Relaxed,
-                                    );
+                                    session_generation = session_coordinator.next_generation();
                                     dialog_stack.activate(DialogId::Session);
                                     session_picker = Some(view::SessionPicker::new(
                                         &sessions,
