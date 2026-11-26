@@ -948,6 +948,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn list_session_summaries_fetches_authenticated_rows() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (path, body) in [
+                (
+                    "GET /health",
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                ),
+                (
+                    "GET /api/sessions",
+                    r#"[{"id":"ses_one","title":"First","workspace_path":"/project/a","mode":"code","status":"active","updated_at":"2026-11-26T00:00:00Z","last_sequence":4},{"id":"ses_two","title":null,"workspace_path":"/project/b","mode":"work","status":"archived","updated_at":"2026-11-26T00:00:01Z","last_sequence":0}]"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request(&mut stream);
+                assert!(
+                    request.starts_with(&format!("{path} HTTP/1.1")),
+                    "{request}"
+                );
+                if path.starts_with("GET /api/") {
+                    assert!(
+                        request
+                            .to_ascii_lowercase()
+                            .contains("authorization: bearer list-token")
+                    );
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let client =
+            DaemonClient::connect_with_token(endpoint, Some("list-token".to_owned())).unwrap();
+        let rows = client.list_session_summaries().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "ses_one");
+        assert_eq!(rows[0].workspace_path, "/project/a");
+        assert_eq!(rows[0].last_sequence, 4);
+        assert_eq!(rows[1].status, "archived");
+        server.join().unwrap();
+    }
+
     fn read_http_request(stream: &mut std::net::TcpStream) -> String {
         use std::io::Read;
         let mut bytes = Vec::new();
