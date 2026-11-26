@@ -238,6 +238,95 @@ mod tests {
     use blora_types::Mode;
 
     #[test]
+    fn runtime_picker_session_backend_returns_runtime_owned_rows() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let session_id = store
+            .create_session(CreateSession {
+                title: Some("runtime-row".to_owned()),
+                workspace_path: "/runtime/workspace".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let runtime = blora_runtime::Runtime::new(store);
+        let rows = SessionPickerBackend::session_summaries(&runtime).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, session_id);
+        assert_eq!(rows[0].workspace_path, "/runtime/workspace");
+    }
+
+    #[test]
+    fn daemon_picker_session_backend_decodes_all_rows_or_fails_as_a_whole() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for body in [
+                r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                r#"[{"id":"ses_picker","title":"picker","workspace_path":"/workspace/picker","mode":"code","status":"active","updated_at":"2026-11-26T01:00:00Z","last_sequence":9}]"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_picker_http_request(&mut stream);
+                if request.starts_with("GET /api/sessions ") {
+                    assert!(
+                        request
+                            .to_ascii_lowercase()
+                            .contains("authorization: bearer picker-token")
+                    );
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let daemon = blora_tui_daemon_client_fixture(endpoint);
+        let rows = SessionPickerBackend::session_summaries(&daemon).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id.as_str(), "ses_picker");
+        assert_eq!(rows[0].workspace_path, "/workspace/picker");
+        assert_eq!(rows[0].mode, blora_types::Mode::Code);
+        assert_eq!(rows[0].status, blora_types::SessionStatus::Active);
+        assert_eq!(rows[0].last_sequence, 9);
+        server.join().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for body in [
+                r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease"]}"#,
+                r#"[{"id":"ses_picker","title":"picker","workspace_path":"/workspace/picker","mode":"future_mode","status":"active","updated_at":"2026-11-26T01:00:00Z","last_sequence":9}]"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _request = read_picker_http_request(&mut stream);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let daemon = blora_tui_daemon_client_fixture(endpoint);
+        assert!(SessionPickerBackend::session_summaries(&daemon).is_err());
+        server.join().unwrap();
+    }
+
+    fn blora_tui_daemon_client_fixture(
+        endpoint: std::net::SocketAddr,
+    ) -> crate::daemon_client::DaemonClient {
+        crate::daemon_client::DaemonClient::connect_with_token(
+            endpoint,
+            Some("picker-token".to_owned()),
+        )
+        .unwrap()
+    }
+
+    fn read_picker_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).unwrap();
+            bytes.push(byte[0]);
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
     fn worker_delivers_real_batches_and_cancels_a_full_queue() {
         let store = SqliteStore::open_in_memory().unwrap();
         let id = store
@@ -417,6 +506,8 @@ pub enum SearchCursor {
 }
 
 pub trait SessionPickerBackend {
+    fn session_summaries(&self) -> Result<Vec<SessionSummary>, String>;
+
     fn session_message_previews(
         &self,
         session_ids: &[SessionId],
@@ -431,6 +522,10 @@ pub trait SessionPickerBackend {
 }
 
 impl SessionPickerBackend for blora_runtime::Runtime {
+    fn session_summaries(&self) -> Result<Vec<SessionSummary>, String> {
+        blora_runtime::Runtime::list_sessions(self).map_err(|error| error.to_string())
+    }
+
     fn session_message_previews(
         &self,
         session_ids: &[SessionId],
@@ -467,6 +562,28 @@ impl SessionPickerBackend for blora_runtime::Runtime {
 }
 
 impl SessionPickerBackend for crate::daemon_client::DaemonClient {
+    fn session_summaries(&self) -> Result<Vec<SessionSummary>, String> {
+        self.list_session_summaries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|summary| {
+                Ok(SessionSummary {
+                    id: SessionId::parse(&summary.id).map_err(|error| error.to_string())?,
+                    title: summary.title,
+                    workspace_path: summary.workspace_path,
+                    mode: blora_types::Mode::parse(&summary.mode)
+                        .map_err(|error| error.to_string())?,
+                    status: blora_types::SessionStatus::parse(&summary.status)
+                        .map_err(|error| error.to_string())?,
+                    updated_at: chrono::DateTime::parse_from_rfc3339(&summary.updated_at)
+                        .map_err(|error| error.to_string())?
+                        .with_timezone(&chrono::Utc),
+                    last_sequence: summary.last_sequence,
+                })
+            })
+            .collect()
+    }
+
     fn session_message_previews(
         &self,
         session_ids: &[SessionId],

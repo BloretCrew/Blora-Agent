@@ -363,7 +363,8 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     {
         guide.error(error.clone());
     }
-    let mut sessions = runtime.list_sessions()?;
+    let mut sessions = session_picker::SessionPickerBackend::session_summaries(runtime)
+        .map_err(blora_types::BloraError::Other)?;
     if sessions.is_empty() {
         let id = runtime.create_session(CreateSession {
             title: None,
@@ -4869,12 +4870,12 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     result
 }
 
-fn refresh_sessions(
-    runtime: &Runtime,
+fn refresh_sessions<B: session_picker::SessionPickerBackend + ?Sized>(
+    backend: &B,
     sessions: &mut Vec<blora_storage::SessionSummary>,
     index: &mut usize,
 ) {
-    if let Ok(list) = runtime.list_sessions() {
+    if let Ok(list) = backend.session_summaries() {
         let selected_id = sessions.get(*index).map(|session| session.id.clone());
         *sessions = list;
         if let Some(selected_id) = selected_id
