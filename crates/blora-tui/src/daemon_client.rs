@@ -37,6 +37,17 @@ pub struct Health {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct DaemonSessionSummary {
+    pub id: String,
+    pub title: Option<String>,
+    pub workspace_path: String,
+    pub mode: String,
+    pub status: String,
+    pub updated_at: String,
+    pub last_sequence: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct SessionPreview {
     pub id: String,
     pub last_sequence: u64,
@@ -371,6 +382,10 @@ impl DaemonClient {
     }
 
     pub fn list_sessions(&self) -> Result<Vec<Value>, DaemonClientError> {
+        self.get_json("/api/sessions")
+    }
+
+    pub fn list_session_summaries(&self) -> Result<Vec<DaemonSessionSummary>, DaemonClientError> {
         self.get_json("/api/sessions")
     }
 
@@ -897,6 +912,29 @@ impl DaemonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_summary_contract_requires_backend_identity_fields() {
+        let valid = serde_json::json!({
+            "id":"ses_test",
+            "title":"test",
+            "workspace_path":"/workspace",
+            "mode":"code",
+            "status":"active",
+            "updated_at":"2026-11-26T00:00:00Z",
+            "last_sequence":7
+        });
+        let summary: DaemonSessionSummary = serde_json::from_value(valid.clone()).unwrap();
+        assert_eq!(summary.id, "ses_test");
+        assert_eq!(summary.last_sequence, 7);
+        for malformed in [
+            serde_json::json!({"id":"ses_test","title":"test","mode":"code","status":"active","updated_at":"now","last_sequence":7}),
+            serde_json::json!({"id":"ses_test","title":"test","workspace_path":"/workspace","mode":"code","updated_at":"now","last_sequence":7}),
+            serde_json::json!({"id":"ses_test","title":"test","workspace_path":"/workspace","mode":"code","status":"active","updated_at":"now","last_sequence":"7"}),
+        ] {
+            assert!(serde_json::from_value::<DaemonSessionSummary>(malformed).is_err());
+        }
+    }
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> String {
         use std::io::Read;
