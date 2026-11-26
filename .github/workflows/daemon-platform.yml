@@ -50,6 +50,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Run daemon and client package tests
         run: cargo test --locked -p blora-cli -p blora-server -p blora-storage -p blora-runtime -p blora-tui
+      - name: Validate macOS LaunchAgent plist
+        if: runner.os == 'macOS'
+        run: plutil -lint contrib/macos/org.bloret-crew.blora-daemon.plist
       - name: Build CLI for PTY integration
         if: runner.os == 'macOS' || runner.os == 'Linux'
         run: cargo build --locked -p blora-cli

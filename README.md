@@ -58,7 +58,15 @@ systemctl --user daemon-reload
 systemctl --user enable --now blora-daemon.service
 ```
 
-该模板是用户自行安装的 Linux 示例；不会自动安装，也不代表 launchd、Windows Service 或开机/断电场景已验证。可用 `systemctl --user status blora-daemon.service` 查看状态，`systemctl --user stop blora-daemon.service` 停止。
+macOS 可选 LaunchAgent plist 位于 `contrib/macos/org.bloret-crew.blora-daemon.plist`。安装前确认 CLI 位于 `~/.cargo/bin/blora`，再手动安装和加载：
+
+```bash
+mkdir -p ~/Library/LaunchAgents
+cp contrib/macos/org.bloret-crew.blora-daemon.plist ~/Library/LaunchAgents/
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/org.bloret-crew.blora-daemon.plist
+```
+
+停止时使用 `cargo run -p blora-cli -- daemon stop`；launchd 将因 supervisor 正常退出而停止该 job。Linux systemd 与 macOS launchd 模板都只是用户自行安装示例，不会自动安装；静态 lint 不等于目标主机上的安装、生命周期或开机验收，也不覆盖 Windows Service 和断电/内核故障。可用 `systemctl --user status blora-daemon.service` 查看 Linux 状态。
 
 Daemon 仅绑定 loopback；home 与 `daemon.control` 通过 Unix 私有权限或 Windows 当前用户 SID 专属 ACL 保护。能以同一用户身份访问该 home 的进程仍可调用普通 API；loopback 不提供同用户进程隔离。不要将 daemon 端口转发到 LAN。Windows ACL 实现已加入，但仍需 Windows runner 实测验收；Windows 后台启动暂不支持。
 
