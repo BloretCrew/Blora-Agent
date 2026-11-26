@@ -36,6 +36,7 @@ cargo run -p blora-cli -- web              # 同上
 cargo run -p blora-cli -- daemon start      # 前台启动 loopback daemon
 cargo run -p blora-cli -- daemon start --background  # Unix 后台启动；Windows 暂不支持
 cargo run -p blora-cli -- daemon supervise --max-restarts 5  # 前台监督；异常退出后有限重启
+# Linux systemd user service template: contrib/systemd/blora-daemon.service
 cargo run -p blora-cli -- daemon status     # 检查运行中 daemon
 cargo run -p blora-cli -- daemon attach     # daemon 不在时自动后台启动（Unix），session viewer（列表/搜索/新建会话/摘要/SSE/lease/run/审批/input/steer；按 u 查询 request，按 f 只读浏览 session workspace 与预览文本文件；按 g 查看 Git 状态/变更/diff/log，c 输入提交说明后 y 二次确认本地 commit；s 选择 push/pull 后 y 再次确认，n 取消保留变更；设置未迁移）
 cargo run -p blora-cli -- daemon stop      # 有运行工作时拒绝
@@ -47,6 +48,17 @@ cargo run -p blora-cli -- task create --session ses_… --title scan --prompt "l
 cargo run -p blora-cli -- task pump
 cargo run -p blora-cli -- acp
 ```
+
+Linux 可选 systemd user service 模板位于 `contrib/systemd/blora-daemon.service`。手动安装前确认 CLI 位于 `~/.cargo/bin/blora`（或调整 unit 的 `PATH`），然后运行：
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp contrib/systemd/blora-daemon.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now blora-daemon.service
+```
+
+该模板是用户自行安装的 Linux 示例；不会自动安装，也不代表 launchd、Windows Service 或开机/断电场景已验证。可用 `systemctl --user status blora-daemon.service` 查看状态，`systemctl --user stop blora-daemon.service` 停止。
 
 Daemon 仅绑定 loopback；home 与 `daemon.control` 通过 Unix 私有权限或 Windows 当前用户 SID 专属 ACL 保护。能以同一用户身份访问该 home 的进程仍可调用普通 API；loopback 不提供同用户进程隔离。不要将 daemon 端口转发到 LAN。Windows ACL 实现已加入，但仍需 Windows runner 实测验收；Windows 后台启动暂不支持。
 
