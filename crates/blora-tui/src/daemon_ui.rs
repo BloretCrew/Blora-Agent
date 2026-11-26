@@ -19,8 +19,8 @@ use serde_json::Value;
 
 use crate::daemon_client::{
     ClientLease, DaemonClient, DaemonClientError, EventStreamMessage, SessionSnapshot,
-    SessionTranscriptDetails,
 };
+use crate::session_snapshot_view::SessionDisplaySnapshot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ViewerSessionRow {
@@ -469,35 +469,7 @@ fn created_session_index(sessions: &[ViewerSessionRow], created_id: &str) -> Opt
 }
 
 fn projection_lines(snapshot: &SessionSnapshot) -> Vec<String> {
-    snapshot
-        .transcript
-        .iter()
-        .map(|item| {
-            let kind = item.kind.as_str();
-            let text = item.text.as_str();
-            match item.details.as_ref() {
-                Some(SessionTranscriptDetails::Tools { calls }) => {
-                    let calls = calls
-                        .iter()
-                        .map(|call| format!("{} ({})", call.name, call.status))
-                        .collect::<Vec<_>>();
-                    if calls.is_empty() {
-                        format!("{kind}: {text}")
-                    } else {
-                        format!("{kind}: {} · {text}", calls.join(", "))
-                    }
-                }
-                Some(SessionTranscriptDetails::Question { options, status }) => {
-                    if options.is_empty() {
-                        format!("{kind} ({status}): {text}")
-                    } else {
-                        format!("{kind} ({status}; {}): {text}", options.join(" / "))
-                    }
-                }
-                None => format!("{kind}: {text}"),
-            }
-        })
-        .collect()
+    SessionDisplaySnapshot::from_daemon(snapshot).transcript_lines()
 }
 
 pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error::Error>> {
@@ -2372,7 +2344,7 @@ mod tests {
             lines[0],
             "tools: read_file (completed) · read_file completed"
         );
-        assert_eq!(lines[1], "question.pending (pending; Yes / No): Ship it?");
+        assert_eq!(lines[1], "question (pending; Yes / No): Ship it?");
         assert!(lines.iter().all(|line| !line.contains("secret")));
     }
 

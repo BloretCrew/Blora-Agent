@@ -17,6 +17,7 @@ mod right_terminal;
 mod selection;
 mod session_mentions;
 mod session_picker;
+pub mod session_snapshot_view;
 mod slash;
 mod theme;
 pub mod usage_backend;
