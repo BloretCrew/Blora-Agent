@@ -18,8 +18,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use serde_json::Value;
 
 use crate::daemon_client::{
-    ClientLease, DaemonClient, DaemonClientError, DaemonSessionSummary, EventStreamMessage,
-    SessionSnapshot, SessionTranscriptDetails,
+    ClientLease, DaemonClient, DaemonClientError, EventStreamMessage, SessionSnapshot,
+    SessionTranscriptDetails,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,18 +34,6 @@ struct ViewerSessionRow {
 }
 
 impl ViewerSessionRow {
-    fn from_summary(summary: DaemonSessionSummary) -> Self {
-        Self {
-            id: summary.id,
-            title: summary.title,
-            status: Some(summary.status),
-            run_status: summary.run_status,
-            last_sequence: summary.last_sequence,
-            preview: None,
-            search_context: None,
-        }
-    }
-
     fn from_search_hit(hit: blora_storage::SearchMatch) -> Self {
         Self {
             id: hit.session_id,
@@ -120,11 +108,19 @@ fn hydrate_previews(client: &DaemonClient, sessions: &mut [ViewerSessionRow]) {
     }
 }
 
-fn list_sessions(client: &DaemonClient) -> Result<Vec<ViewerSessionRow>, DaemonClientError> {
-    client.list_session_summaries().map(|sessions| {
+fn list_sessions(client: &DaemonClient) -> Result<Vec<ViewerSessionRow>, String> {
+    crate::session_picker::SessionPickerBackend::session_summaries(client).map(|sessions| {
         sessions
             .into_iter()
-            .map(ViewerSessionRow::from_summary)
+            .map(|summary| ViewerSessionRow {
+                id: summary.id.to_string(),
+                title: summary.title,
+                status: Some(summary.status.as_str().to_owned()),
+                run_status: summary.latest_run_status,
+                last_sequence: summary.last_sequence,
+                preview: None,
+                search_context: None,
+            })
             .collect()
     })
 }
@@ -2306,16 +2302,15 @@ mod tests {
 
     #[test]
     fn typed_session_rows_preserve_lifecycle_preview_and_search_context() {
-        let mut row = ViewerSessionRow::from_summary(DaemonSessionSummary {
+        let mut row = ViewerSessionRow {
             id: "ses_typed".to_owned(),
             title: Some("typed session".to_owned()),
-            workspace_path: "/workspace/project".to_owned(),
-            mode: "code".to_owned(),
-            status: "archived".to_owned(),
-            updated_at: "2026-11-26T01:00:00Z".to_owned(),
-            last_sequence: 12,
+            status: Some("archived".to_owned()),
             run_status: Some("running".to_owned()),
-        });
+            last_sequence: 12,
+            preview: None,
+            search_context: None,
+        };
         assert_eq!(row.displayed_status(), "archived");
         row.status = Some("active".to_owned());
         assert_eq!(row.displayed_status(), "running");
