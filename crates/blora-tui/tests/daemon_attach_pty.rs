@@ -166,6 +166,16 @@ fn explicit_attach_starts_daemon_on_demand() {
 #[test]
 #[ignore = "requires cargo build -p blora-cli; verifies interrupted recovery through the viewer in a PTY"]
 fn viewer_requires_history_review_before_ack_and_replacement_run() {
+    recovery_pty(false);
+}
+
+#[test]
+#[ignore = "requires cargo build -p blora-cli; verifies interrupted recovery in the main TUI"]
+fn main_daemon_tui_requires_recovery_review() {
+    recovery_pty(true);
+}
+
+fn recovery_pty(main_tui: bool) {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let workspace = root.path().join("workspace");
@@ -240,6 +250,11 @@ fn viewer_requires_history_review_before_ack_and_replacement_run() {
     let mut command = CommandBuilder::new(&binary);
     command.arg("--home");
     command.arg(&home);
+    if main_tui {
+        for arg in ["tui", "--backend", "daemon"] {
+            command.arg(arg);
+        }
+    }
     command.env("TERM", "xterm-256color");
     let mut viewer = pair.slave.spawn_command(command).unwrap();
     drop(pair.slave);
@@ -267,26 +282,42 @@ fn viewer_requires_history_review_before_ack_and_replacement_run() {
         }
         panic!("missing {needle:?}: {}", parser.screen().contents());
     };
-    wait_for("Blora daemon viewer", &mut parser);
-    writer.write_all(b"\r").unwrap();
-    writer.flush().unwrap();
-    wait_for("interrupted run", &mut parser);
-    writer.write_all(b"!").unwrap();
-    writer.flush().unwrap();
-    wait_for("请先按 h", &mut parser);
-    writer.write_all(b"h").unwrap();
-    writer.flush().unwrap();
-    wait_for("canonical history", &mut parser);
-    writer.write_all(b"!").unwrap();
-    writer.flush().unwrap();
-    wait_for("请确认已逐项检查", &mut parser);
-    writer.write_all(b"y").unwrap();
-    writer.flush().unwrap();
-    wait_for("已记录你声明检查过", &mut parser);
-    writer.write_all(b"p").unwrap();
-    writer.write_all(b"reviewed replacement run").unwrap();
-    writer.write_all(b"\r").unwrap();
-    writer.flush().unwrap();
+    if main_tui {
+        wait_for("中断结果未知", &mut parser);
+        send_to_pty(&mut writer, b"/mock\r");
+        wait_for("Mock: true", &mut parser);
+        send_to_pty(&mut writer, b"must not run\r");
+        wait_for("必须先用 /recovery", &mut parser);
+        send_to_pty(&mut writer, &[127; 12]);
+        send_to_pty(&mut writer, b"/recovery confirm\r");
+        wait_for("打开核对清单", &mut parser);
+        send_to_pty(&mut writer, b"/recovery\r");
+        wait_for("/recovery confirm", &mut parser);
+        send_to_pty(&mut writer, b"/recovery confirm\r");
+        wait_for("已记录人工核对声明", &mut parser);
+        send_to_pty(&mut writer, b"reviewed replacement run\r");
+    } else {
+        wait_for("Blora daemon viewer", &mut parser);
+        writer.write_all(b"\r").unwrap();
+        writer.flush().unwrap();
+        wait_for("interrupted run", &mut parser);
+        writer.write_all(b"!").unwrap();
+        writer.flush().unwrap();
+        wait_for("请先按 h", &mut parser);
+        writer.write_all(b"h").unwrap();
+        writer.flush().unwrap();
+        wait_for("canonical history", &mut parser);
+        writer.write_all(b"!").unwrap();
+        writer.flush().unwrap();
+        wait_for("请确认已逐项检查", &mut parser);
+        writer.write_all(b"y").unwrap();
+        writer.flush().unwrap();
+        wait_for("已记录你声明检查过", &mut parser);
+        writer.write_all(b"p").unwrap();
+        writer.write_all(b"reviewed replacement run").unwrap();
+        writer.write_all(b"\r").unwrap();
+        writer.flush().unwrap();
+    }
     wait_for("succeeded", &mut parser);
 
     let old_status: serde_json::Value = ureq::get(&format!(
@@ -331,8 +362,7 @@ fn viewer_requires_history_review_before_ack_and_replacement_run() {
     assert_eq!(audit["payload"]["workspace_reviewed"], true);
     assert_eq!(audit["payload"]["external_systems_reviewed"], true);
 
-    writer.write_all(b"q2").unwrap();
-    writer.flush().unwrap();
+    send_to_pty(&mut writer, if main_tui { b"/quit\r" } else { b"q2" });
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = viewer.try_wait().unwrap() {
@@ -364,7 +394,7 @@ fn default_entry_attaches_to_existing_daemon_and_runs_a_session() {
 }
 
 #[test]
-#[ignore = "requires cargo build -p blora-cli; runs the explicit daemon backend in a PTY"]
+#[ignore = "requires cargo build -p blora-cli; runs the main daemon TUI in a PTY"]
 fn explicit_tui_daemon_backend_runs_a_session() {
     existing_daemon_viewer_uses_session_backend(&["tui", "--backend", "daemon"]);
 }
@@ -471,6 +501,81 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str]) {
         }
         panic!("missing {needle:?}: {}", parser.screen().contents());
     };
+    if !args.is_empty() {
+        wait_for("已附着 daemon 会话", &mut parser);
+        assert!(!parser.screen().contents().contains("Blora daemon viewer"));
+        send_to_pty(&mut writer, b"/mock\r");
+        wait_for("Mock: true", &mut parser);
+        send_to_pty(&mut writer, b"main daemon transcript\r");
+        wait_for("succeeded", &mut parser);
+        let client = blora_tui::daemon_client::DaemonClient::connect_with_token(
+            endpoint.parse().unwrap(),
+            Some(token.clone()),
+        )
+        .unwrap();
+        let snapshot = client.show_session(session_id).unwrap();
+        assert!(
+            snapshot
+                .transcript
+                .iter()
+                .any(|item| item.text.contains("main daemon transcript"))
+        );
+        client
+            .submit_run(session_id, "req_other_client", "other client event", true)
+            .unwrap();
+        wait_for("other client event", &mut parser);
+        send_to_pty(&mut writer, b"/edit edit.txt\r");
+        wait_for("edit.txt", &mut parser);
+        for _ in 0..6 {
+            send_to_pty(&mut writer, b"\x1b[C");
+        }
+        send_to_pty(&mut writer, b"-saved\x13");
+        wait_for("已保存 edit.txt", &mut parser);
+        assert_eq!(std::fs::read_to_string(&edit_file).unwrap(), "base-saved");
+        std::fs::write(&edit_file, "outside change").unwrap();
+        send_to_pty(&mut writer, b"-draft\x13");
+        wait_for("草稿仍保留", &mut parser);
+        assert_eq!(
+            std::fs::read_to_string(&edit_file).unwrap(),
+            "outside change"
+        );
+        for _ in 0..6 {
+            send_to_pty(&mut writer, b"\x7f");
+        }
+        send_to_pty(&mut writer, b"\x1b");
+        std::thread::sleep(Duration::from_millis(150));
+        send_to_pty(&mut writer, b"/new\r");
+        wait_for("已附着 daemon 会话", &mut parser);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let new_id = loop {
+            let sessions = client.list_session_summaries().unwrap();
+            if let Some(new) = sessions.iter().find(|row| row.id != session_id) {
+                break new.id.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "main TUI did not create a daemon session"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        wait_for(&new_id, &mut parser);
+        send_to_pty(&mut writer, b"/quit\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = viewer.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline, "main daemon TUI did not exit");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(client.show_session(&new_id).is_ok());
+        ureq::post(&format!("http://{endpoint}/daemon/stop"))
+            .set("X-Blora-Daemon-Control", &token)
+            .send_json(serde_json::json!({"stop_running":false}))
+            .unwrap();
+        return;
+    }
     wait_for("Blora daemon viewer", &mut parser);
     send_to_pty(&mut writer, b"\r");
     wait_for("SSE cursor", &mut parser);

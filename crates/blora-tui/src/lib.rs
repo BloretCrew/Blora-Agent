@@ -12,6 +12,7 @@ pub mod daemon_ui;
 mod dialogs;
 pub mod display_preferences;
 mod i18n;
+mod main_daemon;
 mod markdown;
 mod onboarding;
 mod question;
@@ -282,7 +283,21 @@ mod input_history_tests {
 }
 
 pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
+    run_main(Some(runtime), None, workspace)
+}
+
+pub fn run_daemon(client: daemon_client::DaemonClient) -> Result<()> {
+    run_main(None, Some(client), Path::new("."))
+}
+
+fn run_main(
+    runtime: Option<&Runtime>,
+    client: Option<daemon_client::DaemonClient>,
+    workspace: &Path,
+) -> Result<()> {
     let _ = i18n::init();
+    let mut daemon_ui = main_daemon::Ui::default();
+    let daemon = client.as_ref().cloned().map(main_daemon::MainDaemon::spawn);
     let passport_url: Option<String> = None;
     let mut passport_browser_opened = false;
     // Legacy dialog chrome remains available to the shared dialog helpers.
@@ -332,11 +347,17 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     let mut passport_username = String::from("you");
     let mut passport_needs_login = true;
     let mut passport_startup_error = None;
-    let mut reduce_motion =
-        display_preferences::DisplayPreferencesBackend::reduce_motion(runtime).unwrap_or(false);
-    let mut message_roles =
-        display_preferences::DisplayPreferencesBackend::message_roles(runtime).unwrap_or(true);
-    if let Ok(users) = runtime.list_users() {
+    let preferences: &dyn display_preferences::DisplayPreferencesBackend =
+        match (runtime, client.as_ref()) {
+            (Some(runtime), None) => runtime,
+            (None, Some(client)) => client,
+            _ => unreachable!("exactly one TUI backend is required"),
+        };
+    let mut reduce_motion = preferences.reduce_motion().unwrap_or(false);
+    let mut message_roles = preferences.message_roles().unwrap_or(true);
+    if let Some(runtime) = runtime
+        && let Ok(users) = runtime.list_users()
+    {
         for user in &users {
             match usable_passport_token(runtime, user) {
                 Ok(Some(token)) => {
@@ -358,13 +379,17 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
             passport_needs_login = true;
         }
     }
-    let onboarding_version = runtime.tui_onboarding_version()?;
-    if onboarding_version < onboarding::VERSION && passport_user_token.is_some() {
-        runtime.complete_tui_onboarding(onboarding::VERSION)?;
-    }
-    let mut onboarding =
+    let mut onboarding = if let Some(runtime) = runtime {
+        let onboarding_version = runtime.tui_onboarding_version()?;
+        if onboarding_version < onboarding::VERSION && passport_user_token.is_some() {
+            runtime.complete_tui_onboarding(onboarding::VERSION)?;
+        }
         onboarding::needs_onboarding(onboarding_version, passport_user_token.is_some())
-            .then(|| onboarding::Onboarding::new(false));
+            .then(|| onboarding::Onboarding::new(false))
+    } else {
+        passport_username = "daemon".to_owned();
+        None
+    };
     if onboarding.is_some() {
         dialog_stack.activate(DialogId::Onboarding);
     }
@@ -373,20 +398,32 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     {
         guide.error(error.clone());
     }
-    let mut sessions = session_picker::SessionPickerBackend::session_summaries(runtime)
+    let picker_backend: &dyn session_picker::SessionPickerBackend = match (runtime, client.as_ref())
+    {
+        (Some(runtime), None) => runtime,
+        (None, Some(client)) => client,
+        _ => unreachable!("exactly one TUI backend is required"),
+    };
+    let mut sessions = picker_backend
+        .session_summaries()
         .map_err(blora_types::BloraError::Other)?;
-    if sessions.is_empty() {
-        let id = runtime.create_session(CreateSession {
-            title: None,
-            workspace_path: workspace.display().to_string(),
-            mode: Mode::Code,
-            parent_session_id: None,
-        })?;
-        sessions = runtime.list_sessions()?;
-        let _ = id;
-    }
     let mut index = 0usize;
-    let picker_backend: &dyn session_picker::SessionPickerBackend = runtime;
+    if let Some(daemon) = &daemon {
+        let command = sessions
+            .iter()
+            .find(|row| row.status != blora_types::SessionStatus::Archived)
+            .map_or(main_daemon::Command::Create(None, Mode::Code), |row| {
+                main_daemon::Command::Select(row.id.clone())
+            });
+        daemon_ui
+            .dispatch(daemon, command)
+            .map_err(blora_types::BloraError::Other)?;
+    } else if let Some(runtime) = runtime
+        && sessions.is_empty()
+    {
+        create_session(runtime, workspace, Mode::Code, None)?;
+        sessions = runtime.list_sessions()?;
+    }
     enable_raw_mode().map_err(blora_types::BloraError::exec)?;
     let mut stdout = stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide)
@@ -402,7 +439,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     let mut history_index: Option<usize> = None;
     let mut history_draft = String::new();
     let mut paste_preview: Option<String> = None;
-    let mut status = if passport_needs_login {
+    let mut status = if daemon.is_some() {
+        "Daemon 主界面 · /sessions 选择 · /new 新建 · /quit 退出".to_owned()
+    } else if passport_needs_login {
         passport_startup_error
             .unwrap_or_else(|| "PassPort 未登录或令牌已过期，请执行 /login".to_owned())
     } else {
@@ -473,7 +512,23 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                     dialog.clamp_catalog_selected();
                 }
             }
-            refresh_sessions_from(picker_backend, &mut sessions, &mut index);
+            if let Some(daemon) = &daemon {
+                if daemon_ui.drain(
+                    daemon,
+                    &mut sessions,
+                    &mut index,
+                    &mut cached,
+                    &mut status,
+                    &mut notice,
+                    &mut right_panel,
+                    &mut sidebar,
+                    &mut context_dialog,
+                ) {
+                    break Ok(());
+                }
+            } else {
+                refresh_sessions_from(picker_backend, &mut sessions, &mut index);
+            }
             if session_job.as_ref().is_some_and(|job| job.is_finished()) {
                 if let Some(job) = session_job.take() {
                     let _ = job.join();
@@ -596,7 +651,8 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
             } else {
                 session_coordinator.invalidate();
             }
-            if let Some(guide) = onboarding.as_mut()
+            if let Some(runtime) = runtime
+                && let Some(guide) = onboarding.as_mut()
                 && let Some(user) = guide.poll()
             {
                 match runtime.upsert_passport_user(
@@ -712,11 +768,26 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                 sidebar.set_drawer(view::MobileDrawer::None);
                 drawer_animation.set(0.0, Instant::now());
             }
-            right_panel.sync(
-                runtime,
-                &active_workspace,
-                ratatui::layout::Rect::new(0, 0, size.width, size.height),
-            );
+            if let Some(runtime) = runtime {
+                right_panel.sync(
+                    runtime,
+                    &active_workspace,
+                    ratatui::layout::Rect::new(0, 0, size.width, size.height),
+                );
+            } else {
+                right_panel.sync_daemon_geometry(ratatui::layout::Rect::new(
+                    0,
+                    0,
+                    size.width,
+                    size.height,
+                ));
+                if right_panel.editor_focus && drawer_available {
+                    sidebar.set_drawer(view::MobileDrawer::Right);
+                    drawer_animation.set(1.0, Instant::now());
+                } else if sidebar.drawer() == view::MobileDrawer::None {
+                    drawer_animation.set(0.0, Instant::now());
+                }
+            }
             if right_panel.file_confirmation_pending() && (size.width < 124 || size.height < 18) {
                 sidebar.set_drawer(view::MobileDrawer::Right);
                 drawer_animation.set(1.0, Instant::now());
@@ -756,7 +827,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                 dialog_stack.sync(&live_dialogs);
             }
             // Keep one projection per selected session and apply only new events.
-            if let Some(id) = session_id.as_ref() {
+            if let Some(runtime) = runtime
+                && let Some(id) = session_id.as_ref()
+            {
                 if cached.as_ref().map(|(cached_id, _)| cached_id) != Some(id) {
                     cached = Some((id.clone(), blora_session::SessionProjection::new()));
                 }
@@ -765,7 +838,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                 {
                     cached = None;
                 }
-            } else {
+            } else if runtime.is_some() {
                 cached = None;
             }
             let projection = cached.as_ref().map(|(_, projection)| projection);
@@ -776,6 +849,17 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                     session_id.as_ref(),
                     &active_workspace,
                 );
+            let pending_question = if daemon.is_some() {
+                pending_question.filter(|pending| {
+                    !daemon_ui.interrupted
+                        && !pending
+                            .questions
+                            .iter()
+                            .any(|question| matches!(question.kind.as_str(), "file" | "folder"))
+                })
+            } else {
+                pending_question
+            };
             let question_opened =
                 question::sync(&mut question_dialog, pending_question, &question_workspace);
             if let Some(form) = question_dialog.as_mut() {
@@ -815,7 +899,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                     model_override.clear();
                 }
             }
-            let pending = right_panel.approvals(runtime, session_id.as_ref());
+            let pending = runtime.map_or_else(
+                || daemon_ui.approvals.clone(),
+                |runtime| right_panel.approvals(runtime, session_id.as_ref()),
+            );
             mentions.sync(&input, input.len(), session_id.as_ref(), &sessions);
             right_panel.sync_mentions(&sessions);
             let slash_hits = slash::matches(&input);
@@ -841,7 +928,10 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                     git_status = info;
                 }
             }
-            if git_header.is_none() && git_header_after.elapsed() >= Duration::from_secs(1) {
+            if let Some(runtime) = runtime
+                && git_header.is_none()
+                && git_header_after.elapsed() >= Duration::from_secs(1)
+            {
                 git_header_after = Instant::now();
                 let workspace = active_workspace.clone();
                 git_header = Some(scope.spawn(move || {
@@ -861,7 +951,8 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                 }
                 git_file_click = None;
             }
-            if let Some(dialog) = git_dialog.as_mut()
+            if let Some(runtime) = runtime
+                && let Some(dialog) = git_dialog.as_mut()
                 && dialog.page == 0
             {
                 let file = view::git_changed_files(&dialog.info.raw)
@@ -933,7 +1024,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
             } else {
                 provider_override.as_str()
             };
-            let running = job.is_some();
+            let running = job.is_some() || daemon_ui.running;
             let mode = projection
                 .and_then(|projection| projection.session.as_ref())
                 .map(|session| session.mode.as_str())
@@ -1028,7 +1119,7 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                             question_dialog: question_dialog.as_ref(),
                             session_picker: session_picker.as_ref(),
                             user_label: &passport_username,
-                            running: job.is_some(),
+                            running,
                             tick,
                             pointer,
                             text_selection,
@@ -1083,7 +1174,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                 if operation != git_sync_id {
                     continue;
                 }
-                if let Some(dialog) = git_dialog.as_mut() {
+                if let Some(runtime) = runtime
+                    && let Some(dialog) = git_dialog.as_mut()
+                {
                     dialog.syncing = false;
                     dialog.feedback = Some(match result {
                         Ok(_) => {
@@ -1111,20 +1204,22 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
                 }
             }
             side_jobs = remaining;
-            if let Some(request) = right_panel.request(
-                permission_mode,
-                if projection.is_some_and(|p| p.harness != blora_types::HarnessKind::Blora) {
-                    ""
-                } else {
-                    &model_override
-                },
-                if projection.is_some_and(|p| p.harness != blora_types::HarnessKind::Blora) {
-                    ""
-                } else {
-                    &provider_override
-                },
-                passport_user_token.clone(),
-            ) {
+            if let Some(runtime) = runtime
+                && let Some(request) = right_panel.request(
+                    permission_mode,
+                    if projection.is_some_and(|p| p.harness != blora_types::HarnessKind::Blora) {
+                        ""
+                    } else {
+                        &model_override
+                    },
+                    if projection.is_some_and(|p| p.harness != blora_types::HarnessKind::Blora) {
+                        ""
+                    } else {
+                        &provider_override
+                    },
+                    passport_user_token.clone(),
+                )
+            {
                 let tx = right_panel.completions();
                 side_jobs.push(scope.spawn(move || {
                     let result = runtime.run(
@@ -1162,6 +1257,31 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
             if event::poll(Duration::from_millis(wait_ms)).map_err(blora_types::BloraError::exec)? {
                 let event = event::read().map_err(blora_types::BloraError::exec)?;
                 let top_dialog = dialog_stack.top();
+                let Some(runtime) = runtime else {
+                    if let Some(daemon) = &daemon {
+                        daemon_ui.event(
+                            daemon,
+                            event,
+                            &hits,
+                            &mut input,
+                            &mut status,
+                            &mut notice,
+                            &mut scroll,
+                            &mut sidebar,
+                            &mut session_picker,
+                            &session_coordinator,
+                            &sessions,
+                            &mut mode_menu,
+                            projection,
+                            &mut question_dialog,
+                            &active_workspace,
+                            &mut permission_mode,
+                            &mut right_panel,
+                            &mut context_dialog,
+                        );
+                    }
+                    continue;
+                };
                 if top_dialog.is_none() && !dialog_visuals.active(Instant::now()) {
                     if let Event::Key(key) = &event {
                         if key.kind == KeyEventKind::Press
@@ -4906,7 +5026,9 @@ pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
         }
     });
 
-    right_panel.persist_editor_workspace(runtime);
+    if let Some(runtime) = runtime {
+        right_panel.persist_editor_workspace(runtime);
+    }
     disable_raw_mode().ok();
     execute!(
         io::stdout(),

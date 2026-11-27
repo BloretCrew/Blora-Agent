@@ -131,7 +131,7 @@ enum Commands {
     Tui {
         #[arg(long)]
         workspace: Option<PathBuf>,
-        /// Backend mode: local runs the full Runtime TUI; daemon opens the daemon-only viewer.
+        /// Backend mode: local opens the Runtime; daemon attaches the main TUI over HTTP.
         #[arg(long, value_parser = ["local", "daemon"], default_value = "local")]
         backend: String,
     },
@@ -487,7 +487,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(Commands::Tui { workspace, backend }) => {
             let home = resolve_home(cli.home.as_deref())?;
             match resolve_tui_backend(&home, &backend)? {
-                TuiBackend::Daemon(client) => blora_tui::daemon_ui::run_daemon_client(client)?,
+                TuiBackend::Daemon(client) => blora_tui::run_daemon(client)?,
                 TuiBackend::Local(runtime) => {
                     let workspace = workspace
                         .or(cli.workspace)
@@ -1306,7 +1306,7 @@ fn format_run_request_status(record: &blora_storage::RunRequestRecord) -> String
 
 fn ensure_local_tui_backend(home: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     if daemon::read_discovery(home)?.is_some() {
-        return Err("the full main TUI cannot yet attach to daemon-owned state; use `blora daemon attach` for the separate session viewer (sessions, run/approval/input, workspace editing, and Git; settings and other main-TUI panels are unsupported)".into());
+        return Err("local TUI cannot open daemon-owned state; use `blora tui --backend daemon` for the main TUI or `blora daemon attach` for the separate viewer".into());
     }
     Ok(())
 }
@@ -1657,7 +1657,11 @@ mod tests {
             Ok(TuiBackend::Daemon(_)) => panic!("local backend unexpectedly selected daemon"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("cannot yet attach"));
+        assert!(
+            error
+                .to_string()
+                .contains("local TUI cannot open daemon-owned state")
+        );
         assert!(!dir.path().join("state.sqlite").exists());
     }
 
@@ -1682,14 +1686,10 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("full main TUI cannot yet attach")
+                .contains("local TUI cannot open daemon-owned state")
         );
         assert!(error.to_string().contains("blora daemon attach"));
-        assert!(
-            error
-                .to_string()
-                .contains("settings and other main-TUI panels are unsupported")
-        );
+        assert!(error.to_string().contains("blora tui --backend daemon"));
         assert!(!dir.path().join("state.sqlite").exists());
     }
 

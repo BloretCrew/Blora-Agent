@@ -66,7 +66,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/sessions/{id}/diagnostics", get(diagnostics))
 }
 
-fn workspace_file_target(workspace: &FsPath, relative: &str) -> Result<PathBuf, ApiError> {
+pub(super) fn workspace_file_target(
+    workspace: &FsPath,
+    relative: &str,
+) -> Result<PathBuf, ApiError> {
     let root = workspace
         .canonicalize()
         .map_err(|_| ApiError::forbidden())?;
@@ -120,6 +123,22 @@ pub(super) async fn write_workspace_file(
         return Err(ApiError("workspace file exceeds 2 MiB limit".to_owned()));
     }
     let (session_id, workspace) = session(&state, &headers, &body.session)?;
+    blocking(move || write_workspace_file_inner(state, session_id, workspace, body)).await
+}
+
+fn write_workspace_file_inner(
+    state: AppState,
+    session_id: SessionId,
+    workspace: PathBuf,
+    body: WorkspaceWriteBody,
+) -> Result<Json<Value>, ApiError> {
+    let _admission = state
+        .run_admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::conflict("daemon is stopping"));
+    }
     idle(&state, &session_id)?;
     let target = workspace_file_target(&workspace, &body.path)?;
     let _write_lock = WORKSPACE_WRITE_LOCK
@@ -130,7 +149,17 @@ pub(super) async fn write_workspace_file(
             return Err(ApiError::forbidden());
         }
         Ok(metadata) => {
-            let current = std::fs::read(&target).map_err(|_| ApiError::forbidden())?;
+            use std::io::Read;
+            const MAX: usize = 2 * 1024 * 1024;
+            let mut current = Vec::new();
+            std::fs::File::open(&target)
+                .and_then(|file| file.take((MAX + 1) as u64).read_to_end(&mut current))
+                .map_err(|_| ApiError::forbidden())?;
+            if current.len() > MAX {
+                return Err(ApiError::conflict(
+                    "workspace file exceeds the editable size limit",
+                ));
+            }
             (
                 format!("{:x}", Sha256::digest(&current)),
                 Some(metadata.permissions()),

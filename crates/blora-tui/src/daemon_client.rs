@@ -537,6 +537,26 @@ impl DaemonClient {
         )
     }
 
+    pub(crate) fn submit_main_run(
+        &self,
+        session_id: &blora_types::SessionId,
+        request_id: &str,
+        prompt: &str,
+        permission: blora_policy::PermissionMode,
+        mock: bool,
+    ) -> Result<RunReceipt, DaemonClientError> {
+        self.post_json(
+            &format!("/api/sessions/{session_id}/runs"),
+            &serde_json::json!({
+                "request_id": request_id,
+                "prompt": prompt,
+                "mock": mock,
+                "permission_mode": permission.as_str(),
+                "confirmed": permission == blora_policy::PermissionMode::Yolo,
+            }),
+        )
+    }
+
     pub fn usage(&self, session_id: Option<&str>) -> Result<DaemonUsage, DaemonClientError> {
         let path = session_id.map_or_else(
             || "/api/usage".to_owned(),
@@ -620,6 +640,26 @@ impl DaemonClient {
 
     pub fn plugins(&self) -> Result<Value, DaemonClientError> {
         self.get_json("/api/plugins")
+    }
+
+    pub(crate) fn session_memories(
+        &self,
+        session_id: &blora_types::SessionId,
+    ) -> Result<Value, DaemonClientError> {
+        self.get_json(&format!("/api/sessions/{session_id}/memory"))
+    }
+
+    pub(crate) fn update_session_memory(
+        &self,
+        session_id: &blora_types::SessionId,
+        action: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!("/api/sessions/{session_id}/memory"),
+            &serde_json::json!({"action":action,"key":key,"value":value}),
+        )
     }
 
     pub fn settings(&self) -> Result<Value, DaemonClientError> {
@@ -722,6 +762,18 @@ impl DaemonClient {
     pub fn workspace_file(&self, session_id: &str, path: &str) -> Result<Value, DaemonClientError> {
         self.get_json(&format!(
             "/api/workspace/file?session={}&path={}",
+            encode_query_component(session_id),
+            encode_query_component(path)
+        ))
+    }
+
+    pub(crate) fn editable_workspace_file(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.get_json(&format!(
+            "/api/workspace/file?session={}&path={}&editable=true",
             encode_query_component(session_id),
             encode_query_component(path)
         ))

@@ -21,6 +21,16 @@ impl DaemonClient {
         if through == 0 {
             return Err(invalid_history("session has no canonical creation event"));
         }
+        self.advance_canonical_projection(session_id, through, &mut projection)?;
+        Ok(projection)
+    }
+
+    pub(crate) fn advance_canonical_projection(
+        &self,
+        session_id: &SessionId,
+        through: u64,
+        projection: &mut SessionProjection,
+    ) -> Result<(), DaemonClientError> {
         while projection.last_sequence < through {
             let after = projection.last_sequence;
             let limit = (through - after).min(PAGE_SIZE as u64) as usize;
@@ -42,7 +52,7 @@ impl DaemonClient {
                 "history did not create the requested session",
             ));
         }
-        Ok(projection)
+        Ok(())
     }
 }
 

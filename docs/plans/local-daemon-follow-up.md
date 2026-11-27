@@ -6,10 +6,18 @@
 
 仍未形成完整产品闭环：daemon 支持 Unix/Linux 前台、显式 `--background` 启动；显式 `blora daemon attach` 在 daemon 缺失时会按需启动 loopback 后台 daemon（真实 PTY 测试覆盖），而默认无 daemon 的 `blora` 入口仍启动旧本地 Runtime 主 TUI；Windows owner-only ACL 已实现但 Windows runner 尚未验收，macOS 生命周期 runner 也待确认，完整主 TUI Runtime 操作未迁移。viewer 覆盖 session list/search/preview、daemon 内 create/fork/resume、snapshot、real/Mock run、approval/input/steer、二次确认的 commit/push/pull、SSE sequence stream 与断线 cursor 重连，并在 resync_required 或手动请求时按 bounded canonical history 分页补放且将事件摘要加入 transcript、按 sequence 去重、lease 心跳及原子最后客户端三选项；主 TUI 的 Git/文件/审批/input/设置/tasks/plugins/memory 等调用仍未迁移，不能 daemon mode 下本地 fallback。Server SSE 已实现 after-sequence replay/live handoff 和尾部序号缺口兜底；detached lifecycle/跨平台服务管理、完整工具副作用恢复与人工安全续跑、远程 LAN/Tailscale/TOTP 都未完成；canonical `tool.requested` 在 interrupted run 中只供人工检查，不允许自动重放，也不代表 exactly-once。Control stop 已是单一原子请求，服务端重查活动 run、按显式 stop_running 取消或拒绝、锁存 stopping 并拒绝新 run；CLI stop 等待 endpoint 不可达且 home lock 已释放后才报告成功。协议文档已说明 Unix 显式后台启动、stale discovery 处理与 interrupted pending approval/input 保留但不恢复的语义。不得称为完整 daemon 多终端产品。
 
+## 主 TUI 的显式 daemon 后端
+
+`blora tui --backend daemon` 已进入与本地后端共用的 `run_main`、`FrameModel` 和绘制路径，不再进入精简 viewer。显式入口要求 daemon 已运行，不打开本地 SQLite 或 Runtime。默认 `blora` 附着路径与 `daemon attach` 保留旧 viewer。
+
+会话列表、搜索、模式、模型路由、续租、运行回执、审批、非文件类问题、退出和恢复确认已通过 HTTP 接入。SSE 只唤醒更新，投影使用连续的 canonical history；提交结果未知时不会自动重试。`/edit <文件>` 使用主右栏多标签编辑器和服务端 UTF-8 读取/带 revision 保存；冲突保留草稿。Git 可通过 `/git` 查看和显式确认变更，`/context` 使用共享用量对话框。
+
+仍未达到与本地主 TUI 的功能等价：右栏终端与侧聊、原版 Git 图形交互、完整文件树与草稿恢复、文件型问题、账号/提供商向导、完整设置交互和插件管理仍未接线；这些路径不能回落本地 Runtime。后文仍保留此前的 viewer 基线记录。
+
 ## 最新进展：事件链路与跨平台启动
 
 - SSE 连接只做一次初始投影，之后按 canonical sequence 增量应用事件；实时通知跳号和未通知的尾部事件均由服务端从 SQLite 补齐。客户端重连游标不受心跳、重同步帧或不连续事件推进。附着界面历史补放拒绝跳过分页缺口。
-- daemon HTTP client 新增保留完整 EventEnvelope 的分页读取与固定高水位投影，验证 session ID、连续序号和页游标。它为复用主 TUI reducer 提供真实事件来源，但主事件循环仍没有接线。
+- daemon HTTP client 新增保留完整 EventEnvelope 的分页读取与固定高水位投影，验证 session ID、连续序号和页游标。它为主 TUI daemon 后端提供真实事件来源；当前显式入口已接线。
 - Windows 增加 detached 后台启动，沿用 loopback 限制和健康握手；修复 Windows control token 读取及 daemon 释放 home 锁前清理 discovery 的竞态。Windows CI 已改为正向 start/status/stop smoke，尚无实际 Windows runner 结果。第 2 项所述 Unix-only 是旧基线；Windows Service 和真实 macOS/Windows 服务管理验收仍未完成。
 
 ## 本轮迁移与性能验证

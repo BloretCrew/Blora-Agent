@@ -497,6 +497,103 @@ impl RightPanel {
     pub fn completions(&self) -> Sender<(SessionId, String)> {
         self.done_tx.clone()
     }
+    pub(crate) fn sync_daemon_geometry(&mut self, area: Rect) {
+        let (_, panel_area) = regions_with_width(area, self.collapsed, self.panel_width.get());
+        self.area.set(panel_area);
+    }
+
+    pub(crate) fn open_daemon_document(&mut self, path: PathBuf, contents: String) -> bool {
+        if self.files.activate_path(&path) {
+            self.active = Tab::Files;
+        } else if self.files.documents.len() >= 64 {
+            return false;
+        } else {
+            self.files.capture_active_document();
+            self.files.active_document = None;
+            self.files.preview_path = Some(path.clone());
+            self.files.preview = None;
+            self.files.editor = Some(editor::Editor::from_text(contents));
+            self.files.scroll = 0;
+            self.files.horizontal = 0;
+            self.files.line_index_dirty.set(true);
+            self.files.register_active_document(path);
+        }
+        if !self.tabs.contains(&Tab::Files) {
+            self.tabs.push(Tab::Files);
+        }
+        self.active = Tab::Files;
+        self.editor_focus = true;
+        self.focused = true;
+        true
+    }
+
+    pub(crate) fn daemon_editor_dirty(&self) -> bool {
+        self.files.any_dirty()
+    }
+
+    pub(crate) fn daemon_document(&self) -> Option<(&Path, &str)> {
+        self.files.preview_path.as_deref().zip(
+            self.files
+                .editor
+                .as_ref()
+                .map(|editor| editor.text.as_str()),
+        )
+    }
+
+    pub(crate) fn save_daemon_document(&mut self, path: &Path, text: String) {
+        if self.files.preview_path.as_deref() == Some(path) {
+            if let Some(editor) = self.files.editor.as_mut() {
+                editor.mark_saved(text);
+            }
+            self.files.capture_active_document();
+        } else if let Some(document) = self
+            .files
+            .documents
+            .iter_mut()
+            .find(|document| document.path == path)
+        {
+            if let Some(editor) = document.editor.as_mut() {
+                editor.mark_saved(text);
+            }
+        }
+    }
+
+    pub(crate) fn hide_daemon_editor(&mut self) {
+        self.active = Tab::Info;
+        self.editor_focus = false;
+        self.focused = false;
+    }
+
+    pub(crate) fn daemon_editor_event(&mut self, event: &Event) -> bool {
+        if self.active != Tab::Files || !self.focused {
+            return false;
+        }
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+        {
+            if key.code == KeyCode::Esc {
+                self.hide_daemon_editor();
+                return true;
+            }
+            if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::CONTROL) {
+                self.files
+                    .cycle_document(key.modifiers.contains(KeyModifiers::SHIFT));
+                return true;
+            }
+        }
+        if let Some(editor) = self.files.editor.as_mut() {
+            match event {
+                Event::Key(key) if key.kind == KeyEventKind::Press => editor.key(*key),
+                Event::Paste(text) => editor.insert(text),
+                _ => return false,
+            }
+            self.files.line_index_dirty.set(true);
+            self.reveal_editor_cursor();
+            return true;
+        }
+        false
+    }
+
     pub fn sync(&mut self, runtime: &Runtime, workspace: &Path, area: Rect) {
         self.flush_editor_workspaces(runtime);
         let drawer_open = self.mobile_drawer.get();

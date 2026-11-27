@@ -2821,6 +2821,8 @@ async fn workspace_snapshot(
 struct FileQuery {
     path: String,
     session: Option<String>,
+    #[serde(default)]
+    editable: bool,
 }
 
 #[derive(Deserialize)]
@@ -2857,10 +2859,30 @@ async fn workspace_file(
     Query(query): Query<FileQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let workspace = workbench::query_workspace(&state, &headers, query.session.as_deref())?;
-    let contents = state
-        .runtime
-        .read_workspace_file(&workspace, &query.path)
-        .map_err(ApiError::from)?;
+    let contents = if query.editable {
+        let target = workbench::workspace_file_target(&workspace, &query.path)?;
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            const MAX: usize = 2 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            std::fs::File::open(target)
+                .and_then(|file| file.take((MAX + 1) as u64).read_to_end(&mut bytes))
+                .map_err(|_| ApiError("cannot read workspace file".to_owned()))?;
+            if bytes.len() > MAX || bytes.contains(&0) {
+                return Err(ApiError(
+                    "editor requires a UTF-8 text file up to 2 MiB".to_owned(),
+                ));
+            }
+            String::from_utf8(bytes).map_err(|_| ApiError("editor requires valid UTF-8".to_owned()))
+        })
+        .await
+        .map_err(|_| ApiError("workspace read failed".to_owned()))??
+    } else {
+        state
+            .runtime
+            .read_workspace_file(&workspace, &query.path)
+            .map_err(ApiError::from)?
+    };
     let revision = format!("{:x}", sha2::Sha256::digest(contents.as_bytes()));
     Ok(Json(serde_json::json!({
         "path": query.path,

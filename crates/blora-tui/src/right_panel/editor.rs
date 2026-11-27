@@ -20,7 +20,7 @@ pub(super) struct Editor {
     path: PathBuf,
     canonical: PathBuf,
     original: Vec<u8>,
-    metadata: fs::Metadata,
+    metadata: Option<fs::Metadata>,
     newline: &'static str,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
@@ -60,15 +60,24 @@ impl Editor {
         }
     }
     pub(super) fn new(path: &Path, bytes: Vec<u8>, metadata: fs::Metadata) -> Result<Self, String> {
-        let text = String::from_utf8(bytes.clone()).map_err(|e| e.to_string())?;
+        let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+        let canonical = path.canonicalize().map_err(|e| e.to_string())?;
+        let mut editor = Self::from_text(text);
+        editor.path = path.into();
+        editor.canonical = canonical;
+        editor.metadata = Some(metadata);
+        Ok(editor)
+    }
+
+    pub(super) fn from_text(text: String) -> Self {
         let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        Ok(Self {
+        Self {
+            original: text.as_bytes().to_vec(),
             text,
             cursor: 0,
-            path: path.into(),
-            canonical: path.canonicalize().map_err(|e| e.to_string())?,
-            original: bytes,
-            metadata,
+            path: PathBuf::new(),
+            canonical: PathBuf::new(),
+            metadata: None,
             newline,
             undo: vec![],
             redo: vec![],
@@ -82,7 +91,10 @@ impl Editor {
             replacement_focused: false,
             search_cursor: 0,
             replacement_cursor: 0,
-        })
+        }
+    }
+    pub(super) fn mark_saved(&mut self, contents: String) {
+        self.original = contents.into_bytes();
     }
     pub(super) fn dirty(&self) -> bool {
         self.text.as_bytes() != self.original
@@ -807,6 +819,10 @@ impl Editor {
         }
     }
     pub(super) fn check(&self, root: &Path) -> Result<(), String> {
+        let original = self
+            .metadata
+            .as_ref()
+            .ok_or("daemon 缓冲区不能使用本地保存")?;
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         let path = self.path.canonicalize().map_err(|e| e.to_string())?;
         if path != self.canonical || !path.starts_with(root) {
@@ -816,12 +832,12 @@ impl Editor {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if metadata.dev() != self.metadata.dev() || metadata.ino() != self.metadata.ino() {
+            if metadata.dev() != original.dev() || metadata.ino() != original.ino() {
                 return Err("文件已被外部替换，未保存".into());
             }
         }
-        if metadata.modified().ok() != self.metadata.modified().ok()
-            || metadata.permissions() != self.metadata.permissions()
+        if metadata.modified().ok() != original.modified().ok()
+            || metadata.permissions() != original.permissions()
             || fs::read(&path).map_err(|e| e.to_string())? != self.original
         {
             return Err("文件已被外部修改，未保存；请保留草稿后重新打开".into());
@@ -838,13 +854,18 @@ impl Editor {
         temp.write_all(self.text.as_bytes())
             .map_err(|e| e.to_string())?;
         temp.as_file()
-            .set_permissions(self.metadata.permissions())
+            .set_permissions(
+                self.metadata
+                    .as_ref()
+                    .ok_or("没有本地文件元数据")?
+                    .permissions(),
+            )
             .map_err(|e| e.to_string())?;
         temp.as_file().sync_all().map_err(|e| e.to_string())?;
         self.check(root)?;
         temp.persist(&self.canonical).map_err(|e| e.to_string())?;
         self.original = self.text.as_bytes().to_vec();
-        self.metadata = fs::metadata(&self.canonical).map_err(|e| e.to_string())?;
+        self.metadata = Some(fs::metadata(&self.canonical).map_err(|e| e.to_string())?);
         Ok(())
     }
 }
