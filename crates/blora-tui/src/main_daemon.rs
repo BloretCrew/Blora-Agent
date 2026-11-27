@@ -10,6 +10,7 @@ use blora_types::{Mode, SessionId};
 
 use crate::approval_backend::{ApprovalBackend, ApprovalSummary};
 use crate::daemon_client::{ClientLease, DaemonClient, DaemonClientError, EventStreamMessage};
+use crate::main_daemon_git as git;
 use crate::session_picker::SessionPickerBackend;
 
 pub(crate) struct ViewUpdate {
@@ -35,7 +36,9 @@ pub(crate) enum Command {
     Review(SessionId),
     Acknowledge(SessionId, String),
     Open(SessionId, String),
+    Browse(SessionId, String),
     Save(SessionId, String, String, String),
+    GitPanel(SessionId, git::Request),
     GitCommit(SessionId, String, Vec<String>),
     GitSync(SessionId, &'static str),
     Usage(SessionId),
@@ -49,8 +52,14 @@ pub(crate) enum Reply {
     ExitRejected(String),
     RecoveryReview(SessionId, String, String),
     Document(SessionId, String, String, String),
+    Directory(
+        SessionId,
+        Result<crate::daemon_client::DirectoryListing, String>,
+    ),
     Saved(SessionId, String, String, String),
     Usage(SessionId, blora_storage::UsageActivity),
+    GitPanel(SessionId, Box<Result<git::Response, String>>),
+    GitIndicator(SessionId, Option<crate::view::GitStatusInfo>),
 }
 
 struct Attached {
@@ -183,7 +192,15 @@ impl Worker {
                 .zip(snapshot.recovery_replacement_request_id),
             events,
         });
-        self.update()
+        self.update()?;
+        if let Some(active) = &self.attached {
+            let id = active.id.clone();
+            self.send(Reply::GitIndicator(
+                id.clone(),
+                git::indicator(&self.client, &id),
+            ));
+        }
+        Ok(())
     }
 
     fn update(&mut self) -> Result<(), String> {
@@ -488,6 +505,20 @@ impl Worker {
                     active.replacement = Some((request, replacement.clone()));
                     self.send(Reply::Status("已记录人工核对声明；副作用结果仍未知".into()));
                 }
+                Command::Browse(id, path) => {
+                    let result = self.active(&id).and_then(|_| {
+                        let rows = self
+                            .client
+                            .workspace_directory(id.as_str(), &path)
+                            .map_err(text)?;
+                        if rows.path != path {
+                            return Err("daemon 返回了不同的目录".into());
+                        }
+                        Ok(rows)
+                    });
+                    self.send(Reply::Directory(id, result));
+                    return Ok(());
+                }
                 Command::Open(id, path) => {
                     self.active(&id)?;
                     let body = self
@@ -519,6 +550,13 @@ impl Worker {
                         .to_owned();
                     self.send(Reply::Saved(id, path, contents, revision));
                 }
+                Command::GitPanel(id, request) => {
+                    let result = self
+                        .active(&id)
+                        .and_then(|_| git::perform(&self.client, &id, request));
+                    self.send(Reply::GitPanel(id, Box::new(result)));
+                    return Ok(());
+                }
                 Command::GitCommit(id, message, files) => {
                     self.active(&id)?;
                     if files.is_empty() {
@@ -529,11 +567,19 @@ impl Worker {
                         .git_commit(id.as_str(), &message, &files)
                         .map_err(text)?;
                     self.send(Reply::Panel(format!("{result:#}")));
+                    self.send(Reply::GitIndicator(
+                        id.clone(),
+                        git::indicator(&self.client, &id),
+                    ));
                 }
                 Command::GitSync(id, direction) => {
                     self.active(&id)?;
                     let result = self.client.git_sync(id.as_str(), direction).map_err(text)?;
                     self.send(Reply::Panel(format!("{result:#}")));
+                    self.send(Reply::GitIndicator(
+                        id.clone(),
+                        git::indicator(&self.client, &id),
+                    ));
                 }
                 Command::Usage(id) => {
                     self.active(&id)?;
@@ -598,13 +644,6 @@ impl Worker {
                             }
                         }
                         "settings" => format!("{}", self.client.settings().map_err(text)?),
-                        "files" => serde_json::to_string_pretty(
-                            &self
-                                .client
-                                .workspace_list(id.as_str(), &args)
-                                .map_err(text)?,
-                        )
-                        .map_err(text)?,
                         "open" if !args.is_empty() => {
                             let file = self
                                 .client
@@ -701,18 +740,36 @@ pub(crate) struct Ui {
     recovery_review: Option<(SessionId, String)>,
     revisions: std::collections::HashMap<String, String>,
     confirmation: Option<Command>,
+    git: git::Ui,
+    browsing: bool,
 }
 
 impl Ui {
+    fn dispatch_git(
+        &mut self,
+        daemon: &MainDaemon,
+        id: SessionId,
+        request: git::Request,
+        dialog: Option<&mut crate::view::GitDialog>,
+    ) -> Result<(), String> {
+        self.git.dispatch(&daemon.commands, id, request, dialog)
+    }
+
     pub fn dispatch(&mut self, daemon: &MainDaemon, command: Command) -> Result<(), String> {
         let switching = matches!(&command, Command::Select(_) | Command::Create(..));
         let exiting = matches!(&command, Command::Exit(..));
+        let browsing = matches!(&command, Command::Browse(..));
+        if browsing && self.browsing {
+            return Err("正在读取目录".into());
+        }
         daemon.commands.try_send(command).map_err(text)?;
         self.switching |= switching;
         self.exiting |= exiting;
+        self.browsing |= browsing;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn drain(
         &mut self,
         daemon: &MainDaemon,
@@ -724,6 +781,8 @@ impl Ui {
         right: &mut crate::right_panel::RightPanel,
         sidebar: &mut crate::view::SidebarState,
         context: &mut Option<crate::view::ContextDialog>,
+        git_dialog: &mut Option<crate::view::GitDialog>,
+        git_status: &mut Option<crate::view::GitStatusInfo>,
     ) -> bool {
         loop {
             match daemon.replies.try_recv() {
@@ -743,6 +802,10 @@ impl Ui {
                             self.recovery_review = None;
                             self.confirmation = None;
                             self.revisions.clear();
+                            self.git = git::Ui::default();
+                            *git_dialog = None;
+                            *git_status = None;
+                            *context = None;
                             *right = crate::right_panel::RightPanel::default();
                             sidebar.set_drawer(crate::view::MobileDrawer::None);
                             *cached = None;
@@ -769,6 +832,16 @@ impl Ui {
                     self.switching = false;
                 }
                 Ok(Reply::Panel(message)) => *notice = Some(message),
+                Ok(Reply::GitPanel(id, result)) => {
+                    if self.active.as_ref() == Some(&id) && !self.switching {
+                        self.git.finish(git_dialog, git_status, *result, status);
+                    }
+                }
+                Ok(Reply::GitIndicator(id, info)) => {
+                    if self.active.as_ref() == Some(&id) && !self.switching {
+                        *git_status = info;
+                    }
+                }
                 Ok(Reply::Usage(id, activity)) => {
                     if self.active.as_ref() == Some(&id) {
                         *context = Some(crate::view::ContextDialog {
@@ -781,9 +854,25 @@ impl Ui {
                         });
                     }
                 }
+                Ok(Reply::Directory(id, result)) => {
+                    self.browsing = false;
+                    if self.active.as_ref() == Some(&id) && !self.switching {
+                        match result {
+                            Ok(listing) => {
+                                let path = listing.path.clone();
+                                right.show_daemon_directory(listing);
+                                sidebar.set_drawer(crate::view::MobileDrawer::Right);
+                                *status = format!(
+                                    "文件 /{path} · ↑/↓ 选择 · Enter 打开 · Backspace 上一级 · Esc 返回"
+                                );
+                            }
+                            Err(error) => *status = error,
+                        }
+                    }
+                }
                 Ok(Reply::Document(id, path, contents, revision)) => {
                     if self.active.as_ref() == Some(&id) && !self.switching {
-                        let known = self.revisions.contains_key(&path);
+                        let known = right.daemon_has_document(std::path::Path::new(&path));
                         if right.open_daemon_document(std::path::PathBuf::from(&path), contents) {
                             if !known {
                                 self.revisions.insert(path.clone(), revision);
@@ -843,6 +932,7 @@ impl Ui {
         permission: &mut blora_policy::PermissionMode,
         right: &mut crate::right_panel::RightPanel,
         context: &mut Option<crate::view::ContextDialog>,
+        git_dialog: &mut Option<crate::view::GitDialog>,
     ) {
         use crate::view::{HintAction, Hit, MODE_OPTIONS, MobileDrawer};
         use crossterm::event::{
@@ -852,26 +942,84 @@ impl Ui {
             return;
         }
         let quit = crate::global_quit(&event);
-        if !quit && !self.switching && right.editor_focus {
-            if let Event::Key(key) = &event
-                && key.kind == KeyEventKind::Press
-                && key.code == KeyCode::Char('s')
-                && key.modifiers.contains(KeyModifiers::CONTROL)
+        if !quit
+            && !self.confirm_exit
+            && !self.switching
+            && question.is_none()
+            && git_dialog.is_some()
+        {
+            let hit = match &event {
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+                    hits.hit(mouse.column, mouse.row)
+                }
+                _ => None,
+            };
+            if let Some(request) =
+                self.git
+                    .event(git_dialog, &event, hit, right.daemon_editor_dirty(), status)
+                && let Some(id) = self.active.clone()
+                && let Err(error) = self.dispatch_git(daemon, id, request, git_dialog.as_mut())
             {
-                if let Some((path, contents)) = right.daemon_document()
-                    && let Some(id) = self.active.clone()
-                    && let Some(path) = path.to_str()
-                    && let Some(revision) = self.revisions.get(path)
-                    && let Err(error) = self.dispatch(
-                        daemon,
-                        Command::Save(id, path.into(), contents.into(), revision.clone()),
-                    )
+                *status = error;
+            }
+            return;
+        }
+        if !quit
+            && !self.switching
+            && question.is_none()
+            && !self.confirm_exit
+            && context.is_none()
+            && picker.is_none()
+            && menu.is_none()
+        {
+            use crate::right_panel::DaemonFileAction;
+            let save_key = matches!(&event, Event::Key(key) if right.editor_focus && key.kind == KeyEventKind::Press && key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL));
+            let file_action = if save_key {
+                Some(DaemonFileAction::Save)
+            } else {
+                right.daemon_file_action(&event)
+            };
+            if let Some(action) = file_action {
+                let command = match action {
+                    DaemonFileAction::Browse(path) => self
+                        .active
+                        .clone()
+                        .zip(path.to_str())
+                        .map(|(id, path)| Command::Browse(id, path.into())),
+                    DaemonFileAction::Open(path) => self
+                        .active
+                        .clone()
+                        .zip(path.to_str())
+                        .map(|(id, path)| Command::Open(id, path.into())),
+                    DaemonFileAction::Save => {
+                        self.active.clone().zip(right.daemon_document()).and_then(
+                            |(id, (path, contents))| {
+                                let path = path.to_str()?;
+                                Some(Command::Save(
+                                    id,
+                                    path.into(),
+                                    contents.into(),
+                                    self.revisions.get(path)?.clone(),
+                                ))
+                            },
+                        )
+                    }
+                    DaemonFileAction::Hide => {
+                        right.hide_daemon_editor();
+                        sidebar.set_drawer(MobileDrawer::None);
+                        *status = "已返回会话".into();
+                        None
+                    }
+                    DaemonFileAction::Handled => None,
+                };
+                if let Some(command) = command
+                    && let Err(error) = self.dispatch(daemon, command)
                 {
                     *status = error;
                 }
                 return;
             }
-            if right.daemon_editor_event(&event) {
+            if right.editor_focus && right.daemon_editor_event(&event) {
                 if !right.editor_focus {
                     sidebar.set_drawer(MobileDrawer::None);
                     *status = "已返回会话".into();
@@ -1083,7 +1231,7 @@ impl Ui {
                 }
                 (_, Some(Hit::GitStatus)) => id
                     .clone()
-                    .map(|id| Command::Query(id, "git".into(), String::new())),
+                    .map(|id| Command::GitPanel(id, git::Request::Open)),
                 (_, Some(Hit::SidebarSettings)) => id
                     .clone()
                     .map(|id| Command::Query(id, "settings".into(), String::new())),
@@ -1158,6 +1306,9 @@ impl Ui {
                         }
                         "new" => Some(Command::Create(id.clone(), Mode::Code)),
                         "context" => id.clone().map(Command::Usage),
+                        "git" if args.is_empty() => id
+                            .clone()
+                            .map(|id| Command::GitPanel(id, git::Request::Open)),
                         "git" if matches!(args, "push" | "pull") => {
                             let direction = if args == "push" { "push" } else { "pull" };
                             self.confirmation =
@@ -1192,6 +1343,7 @@ impl Ui {
                             }
                             None
                         }
+                        "files" => id.clone().map(|id| Command::Browse(id, args.into())),
                         "edit" if !args.is_empty() => {
                             id.clone().map(|id| Command::Open(id, args.into()))
                         }
@@ -1290,6 +1442,16 @@ impl Ui {
                 *status = "有未保存草稿；请保存或撤销修改后再离开".into();
                 return;
             }
+            let command = match command {
+                Command::GitPanel(id, request) => {
+                    if let Err(error) = self.dispatch_git(daemon, id, request, git_dialog.as_mut())
+                    {
+                        *status = error;
+                    }
+                    return;
+                }
+                other => other,
+            };
             let submitting = matches!(command, Command::Submit(..));
             match self.dispatch(daemon, command) {
                 Ok(()) if submitting => {

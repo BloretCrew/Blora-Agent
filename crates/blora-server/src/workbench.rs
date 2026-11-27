@@ -48,6 +48,10 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/api/directories", get(directories))
         .route("/api/projects", get(directories))
+        .route(
+            "/api/sessions/{id}/workspace/directory",
+            get(workspace_directory),
+        )
         .route("/api/sessions/{id}/harness", post(set_harness))
         .route("/api/sessions/{id}/routing", post(set_routing))
         .route(
@@ -64,6 +68,91 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/sessions/{id}/actions", post(actions))
         .route("/api/sessions/{id}/extensions", get(extensions))
         .route("/api/sessions/{id}/diagnostics", get(diagnostics))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceDirectoryQuery {
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(serde::Serialize)]
+struct WorkspaceDirectory {
+    path: String,
+    entries: Vec<WorkspaceDirectoryEntry>,
+}
+
+#[derive(serde::Serialize)]
+struct WorkspaceDirectoryEntry {
+    name: String,
+    directory: bool,
+}
+
+async fn workspace_directory(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<WorkspaceDirectoryQuery>,
+) -> Result<Json<WorkspaceDirectory>, ApiError> {
+    let (_, root) = session(&state, &headers, &id)?;
+    blocking(move || {
+        let entries = read_workspace_directory(&root, FsPath::new(&query.path))?;
+        Ok(Json(WorkspaceDirectory {
+            path: query.path,
+            entries,
+        }))
+    })
+    .await
+}
+
+fn read_workspace_directory(
+    root: &FsPath,
+    path: &FsPath,
+) -> Result<Vec<WorkspaceDirectoryEntry>, ApiError> {
+    if path.components().any(|part| {
+        !matches!(part, Component::Normal(_)) || part.as_os_str().eq_ignore_ascii_case(".git")
+    }) {
+        return Err(ApiError::forbidden());
+    }
+    let mut directory = root.to_path_buf();
+    for part in path.components() {
+        directory.push(part);
+        if !std::fs::symlink_metadata(&directory).is_ok_and(|meta| meta.is_dir()) {
+            return Err(ApiError::forbidden());
+        }
+    }
+    let canonical = directory
+        .canonicalize()
+        .map_err(|_| ApiError::forbidden())?;
+    if canonical != directory {
+        return Err(ApiError::forbidden());
+    }
+    let entries = std::fs::read_dir(canonical).map_err(|err| ApiError(err.to_string()))?;
+    let mut rows = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index >= 4096 {
+            return Err(ApiError("directory exceeds the 4096 entry limit".into()));
+        }
+        let entry = entry.map_err(|err| ApiError(err.to_string()))?;
+        let kind = entry.file_type().map_err(|err| ApiError(err.to_string()))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(".git") || !(kind.is_file() || kind.is_dir()) {
+            continue;
+        }
+        rows.push(WorkspaceDirectoryEntry {
+            name,
+            directory: kind.is_dir(),
+        });
+    }
+    rows.sort_unstable_by(|left, right| {
+        right
+            .directory
+            .cmp(&left.directory)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(rows)
 }
 
 pub(super) fn workspace_file_target(
@@ -750,7 +839,17 @@ async fn git_read(
         let result = match action.as_str() {
             "status" => { let status = state.runtime.git_indicator(&path)?; json!({"branch": status.branch, "added": status.added, "removed": status.removed, "ahead": status.ahead, "behind": status.behind, "stashes": status.stashes, "clean": status.clean}) },
             "diff" if query.file.is_some() => json!({"diff": state.runtime.git_file_diff(&path, query.file.as_deref().unwrap_or_default())?}),
-            "files" | "diff" | "log" => { let info = state.runtime.workspace_info(&path)?; match action.as_str() { "files" => json!({"status": info.git_status, "numstat": info.git_numstat, "files": git_changed_files(&path)?}), "diff" => json!({"diff": info.git_diff}), _ => json!({"log": info.git_log}) } },
+            "panel" => {
+                let status = state.runtime.git_indicator(&path)?;
+                json!({
+                    "branch": status.branch, "added": status.added, "removed": status.removed,
+                    "ahead": status.ahead, "behind": status.behind, "stashes": status.stashes,
+                    "clean": status.clean, "files": git_changed_files(&path)?,
+                    "log": state.runtime.git_log(&path)?,
+                })
+            }
+            "log" => json!({"log": state.runtime.git_log(&path)?}),
+            "files" | "diff" => { let info = state.runtime.workspace_info(&path)?; match action.as_str() { "files" => json!({"status": info.git_status, "numstat": info.git_numstat, "files": git_changed_files(&path)?}), _ => json!({"diff": info.git_diff}) } },
             _ => return Err(ApiError("unknown Git read action".to_owned())),
         };
         Ok(Json(result))

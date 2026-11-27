@@ -329,8 +329,18 @@ pub struct GitStatusInfo {
     pub stashes: usize,
     pub clean: bool,
     pub raw: String,
+    pub files: Option<Vec<GitChangedFile>>,
     pub diff: String,
     pub log: String,
+}
+
+impl GitStatusInfo {
+    pub fn changed_files(&self) -> std::borrow::Cow<'_, [GitChangedFile]> {
+        match &self.files {
+            Some(files) => std::borrow::Cow::Borrowed(files),
+            None => std::borrow::Cow::Owned(git_changed_files(&self.raw)),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -350,6 +360,28 @@ pub struct GitDialog {
     pub feedback: Option<String>,
     pub fullscreen: bool,
     pub minimized: bool,
+}
+
+impl GitDialog {
+    pub fn new(info: GitStatusInfo) -> Self {
+        Self {
+            info,
+            page: 0,
+            selected: 0,
+            message: String::new(),
+            editing_message: false,
+            generating_message: false,
+            syncing: false,
+            excluded_files: Default::default(),
+            diff_path: None,
+            diff_text: String::new(),
+            diff_scroll: 0,
+            scroll: 0,
+            feedback: None,
+            fullscreen: false,
+            minimized: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -5907,7 +5939,7 @@ pub fn git_primary_action(
     info: &GitStatusInfo,
     excluded: &std::collections::HashSet<String>,
 ) -> GitPrimaryAction {
-    let files = git_changed_files(&info.raw);
+    let files = info.changed_files();
     let count = files
         .iter()
         .filter(|file| !excluded.contains(&file.path))
@@ -5991,7 +6023,11 @@ fn render_git_commit_page(
                 .raw
                 .lines()
                 .next()
-                .unwrap_or("当前分支")
+                .unwrap_or(if dialog.info.branch.is_empty() {
+                    "当前分支"
+                } else {
+                    &dialog.info.branch
+                })
                 .trim_start_matches("## ")
         )
     } else {
@@ -6043,7 +6079,7 @@ fn render_git_commit_page(
             .add_modifier(Modifier::BOLD)
     };
     frame.render_widget(Paragraph::new(primary_label).style(primary_style), primary);
-    let files = git_changed_files(&dialog.info.raw);
+    let files = dialog.info.changed_files();
     let selected = files
         .iter()
         .filter(|file| !dialog.excluded_files.contains(&file.path))
@@ -8177,6 +8213,7 @@ mod tests {
                     stashes: 0,
                     clean: true,
                     raw: String::new(),
+                    files: None,
                     diff: String::new(),
                     log: String::new(),
                 },
@@ -8243,6 +8280,7 @@ mod tests {
                 stashes: 0,
                 clean: false,
                 raw: "## main\nM  src/main.rs\n M src/view.rs\n?? notes.txt".into(),
+                files: None,
                 diff: String::new(),
                 log: String::new(),
             },
@@ -8296,7 +8334,7 @@ mod tests {
         for (row, index) in &hits.git_files {
             assert_eq!(hits.hit(row.x, row.y), Some(Hit::GitFile(*index)));
         }
-        let files = git_changed_files(&dialog.info.raw);
+        let files = dialog.info.changed_files();
         assert!(files[0].staged);
         assert!(!files[1].staged);
         let mut with_diff = dialog.clone();
@@ -8338,6 +8376,7 @@ mod tests {
             stashes: 0,
             clean: false,
             raw: "## main\n M src/lib.rs\n?? notes.txt".into(),
+            files: None,
             diff: String::new(),
             log: String::new(),
         };
@@ -8376,6 +8415,7 @@ mod tests {
                 stashes: 0,
                 clean: false,
                 raw: "## main\n M test.rs".into(),
+                files: None,
                 diff: String::new(),
                 log: String::new(),
             },
@@ -8438,6 +8478,7 @@ mod tests {
             stashes: 2,
             clean: true,
             raw: String::new(),
+            files: None,
             diff: String::new(),
             log: String::new(),
         };

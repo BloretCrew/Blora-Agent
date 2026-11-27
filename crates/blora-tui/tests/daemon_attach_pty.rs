@@ -406,6 +406,28 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str]) {
     std::fs::create_dir(&workspace).unwrap();
     let edit_file = workspace.join("edit.txt");
     std::fs::write(&edit_file, "base").unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&workspace)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    if !args.is_empty() {
+        git(&["init"]);
+        git(&["config", "user.name", "PTY Test"]);
+        git(&["config", "user.email", "pty@example.invalid"]);
+        git(&["add", "edit.txt"]);
+        git(&["commit", "-m", "pty git base"]);
+        std::fs::write(workspace.join(".git/info/exclude"), "/.blora/\n").unwrap();
+    }
+
     let binary = std::env::current_exe()
         .unwrap()
         .parent()
@@ -544,6 +566,76 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str]) {
         }
         send_to_pty(&mut writer, b"\x1b");
         std::thread::sleep(Duration::from_millis(150));
+        let nested = workspace.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("nested-file.txt"), "nested file text").unwrap();
+        send_to_pty(&mut writer, b"/files\r");
+        wait_for("nested/", &mut parser);
+        assert!(
+            !parser
+                .screen()
+                .contents()
+                .lines()
+                .any(|line| line.trim().starts_with("› .git/") || line.trim().starts_with(".git/")),
+            "{}",
+            parser.screen().contents()
+        );
+        // .blora is the first directory and nested is the second.
+        send_to_pty(&mut writer, b"\x1b[B");
+        send_to_pty(&mut writer, b"\r");
+        wait_for("nested-file.txt", &mut parser);
+        send_to_pty(&mut writer, b"\r");
+        wait_for("nested file text", &mut parser);
+        send_to_pty(&mut writer, b"\x06file\r");
+        wait_for("1/1 Enter", &mut parser);
+        send_to_pty(&mut writer, b"\x1b");
+        wait_for("^S保存", &mut parser);
+        send_to_pty(&mut writer, b"\x1b[17~");
+        wait_for("文件 /nested", &mut parser);
+        send_to_pty(&mut writer, b"\x7f");
+        wait_for("nested/", &mut parser);
+        send_to_pty(&mut writer, b"\x1b");
+        wait_for("已返回会话", &mut parser);
+        std::fs::remove_file(nested.join("nested-file.txt")).unwrap();
+        std::fs::remove_dir(nested).unwrap();
+        std::fs::write(workspace.join("excluded.txt"), "leave this file out").unwrap();
+        send_to_pty(&mut writer, b"/git\r");
+        wait_for("提交 2 个更改", &mut parser);
+        send_to_pty(&mut writer, b"d");
+        wait_for("outside change", &mut parser);
+        send_to_pty(&mut writer, b"\x1b[C");
+        wait_for("pty git base", &mut parser);
+        send_to_pty(&mut writer, b"\x1b[D");
+        send_to_pty(&mut writer, b"\x1b[B");
+        wait_for("leave this file out", &mut parser);
+        send_to_pty(&mut writer, b" ");
+        wait_for("提交 1 个更改", &mut parser);
+        send_to_pty(&mut writer, b"mselected daemon file\r\r");
+        wait_for("确认操作？y 确认", &mut parser);
+        send_to_pty(&mut writer, b"n");
+        wait_for("未执行 Git 操作", &mut parser);
+        assert_eq!(git(&["log", "-1", "--format=%s"]).trim(), "pty git base");
+        send_to_pty(&mut writer, b"\x1b[D");
+        send_to_pty(&mut writer, b"\x1b[D");
+        send_to_pty(&mut writer, b"\r");
+        wait_for("确认操作？y 确认", &mut parser);
+        send_to_pty(&mut writer, b"y");
+        wait_for("1 file changed", &mut parser);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while git(&["log", "-1", "--format=%s"]).trim() != "selected daemon file" {
+            assert!(
+                Instant::now() < deadline,
+                "confirmed Git commit was not recorded"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            git(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]),
+            "edit.txt\n"
+        );
+        assert_eq!(git(&["status", "--porcelain"]), "?? excluded.txt\n");
+        send_to_pty(&mut writer, b"\x1b");
+        std::thread::sleep(Duration::from_millis(300));
         send_to_pty(&mut writer, b"/new\r");
         wait_for("已附着 daemon 会话", &mut parser);
         let deadline = Instant::now() + Duration::from_secs(10);

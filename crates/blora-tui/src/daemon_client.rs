@@ -261,6 +261,18 @@ fn encode_query_component(value: &str) -> String {
     encoded
 }
 
+#[derive(Deserialize)]
+pub(crate) struct DirectoryListing {
+    pub path: String,
+    pub entries: Vec<DirectoryEntry>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DirectoryEntry {
+    pub name: String,
+    pub directory: bool,
+}
+
 impl DaemonClient {
     pub fn connect_discovered(home: &Path) -> Result<Self, DaemonClientError> {
         let discovery_path = home.join("daemon.json");
@@ -751,6 +763,17 @@ impl DaemonClient {
         ))
     }
 
+    pub(crate) fn workspace_directory(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<DirectoryListing, DaemonClientError> {
+        self.get_json(&format!(
+            "/api/sessions/{session_id}/workspace/directory?path={}",
+            encode_query_component(path)
+        ))
+    }
+
     pub fn workspace_list(&self, session_id: &str, path: &str) -> Result<Value, DaemonClientError> {
         self.get_json(&format!(
             "/api/workspace/list?session={}&path={}",
@@ -818,6 +841,17 @@ impl DaemonClient {
         self.post_json(
             &format!("/api/sessions/{session_id}/git/commit"),
             &serde_json::json!({"confirmed":true,"message":message,"files":files}),
+        )
+    }
+
+    pub(crate) fn git_message(
+        &self,
+        session_id: &str,
+        files: &[String],
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!("/api/sessions/{session_id}/git/message"),
+            &serde_json::json!({"files":files}),
         )
     }
 

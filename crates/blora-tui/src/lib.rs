@@ -13,6 +13,7 @@ mod dialogs;
 pub mod display_preferences;
 mod i18n;
 mod main_daemon;
+mod main_daemon_git;
 mod markdown;
 mod onboarding;
 mod question;
@@ -523,6 +524,8 @@ fn run_main(
                     &mut right_panel,
                     &mut sidebar,
                     &mut context_dialog,
+                    &mut git_dialog,
+                    &mut git_status,
                 ) {
                     break Ok(());
                 }
@@ -916,7 +919,7 @@ fn run_main(
             tick = tick.wrapping_add(1);
             let env_model = std::env::var("BLORA_MODEL").unwrap_or_default();
             let env_provider = std::env::var("BLORA_PROVIDER").unwrap_or_default();
-            if git_status_workspace.as_ref() != Some(&active_workspace) {
+            if runtime.is_some() && git_status_workspace.as_ref() != Some(&active_workspace) {
                 git_status_workspace = Some(active_workspace.clone());
                 git_status = None;
                 git_header_after = Instant::now() - Duration::from_secs(1);
@@ -955,7 +958,9 @@ fn run_main(
                 && let Some(dialog) = git_dialog.as_mut()
                 && dialog.page == 0
             {
-                let file = view::git_changed_files(&dialog.info.raw)
+                let file = dialog
+                    .info
+                    .changed_files()
                     .get(dialog.selected)
                     .map(|file| file.path.clone());
                 if let Some(file) = file {
@@ -998,7 +1003,9 @@ fn run_main(
                 if generation == git_diff_generation
                     && path == active_workspace
                     && let Some(dialog) = git_dialog.as_mut()
-                    && view::git_changed_files(&dialog.info.raw)
+                    && dialog
+                        .info
+                        .changed_files()
                         .get(dialog.selected)
                         .is_some_and(|selected| selected.path == file)
                 {
@@ -1278,6 +1285,7 @@ fn run_main(
                             &mut permission_mode,
                             &mut right_panel,
                             &mut context_dialog,
+                            &mut git_dialog,
                         );
                     }
                     continue;
@@ -2934,7 +2942,7 @@ fn run_main(
                                             },
                                         );
                                     } else {
-                                        let count = view::git_changed_files(&dialog.info.raw).len();
+                                        let count = dialog.info.changed_files().len();
                                         dialog.selected =
                                             (dialog.selected + 1).min(count.saturating_sub(1));
                                         dialog.scroll = dialog.selected.saturating_sub(6);
@@ -4198,23 +4206,7 @@ fn run_main(
                                             git_generation_id = git_generation_id.wrapping_add(1);
                                             git_sync_id = git_sync_id.wrapping_add(1);
                                             dialog_stack.activate(DialogId::Git);
-                                            git_dialog = Some(view::GitDialog {
-                                                info: parsed,
-                                                page: 0,
-                                                selected: 0,
-                                                message: String::new(),
-                                                editing_message: false,
-                                                generating_message: false,
-                                                syncing: false,
-                                                excluded_files: Default::default(),
-                                                diff_path: None,
-                                                diff_text: String::new(),
-                                                diff_scroll: 0,
-                                                scroll: 0,
-                                                feedback: None,
-                                                fullscreen: false,
-                                                minimized: false,
-                                            });
+                                            git_dialog = Some(view::GitDialog::new(parsed));
                                         }
                                         Err(err) => status = err.to_string(),
                                     }
@@ -4328,7 +4320,7 @@ fn run_main(
                                         Some(view::Hit::GitFile(index)) => {
                                             dialog.selected = index;
                                             if let Some(file) =
-                                                view::git_changed_files(&dialog.info.raw).get(index)
+                                                dialog.info.changed_files().get(index)
                                             {
                                                 let now = Instant::now();
                                                 if git_file_double_click(
@@ -7274,7 +7266,7 @@ fn write_rules(workspace: &Path) -> String {
 }
 
 fn toggle_git_file(dialog: &mut view::GitDialog) {
-    let files = view::git_changed_files(&dialog.info.raw);
+    let files = dialog.info.changed_files();
     if let Some(file) = files.get(dialog.selected) {
         if !dialog.excluded_files.remove(&file.path) {
             dialog.excluded_files.insert(file.path.clone());
@@ -7283,13 +7275,10 @@ fn toggle_git_file(dialog: &mut view::GitDialog) {
     }
 }
 
-fn commit_git_dialog(runtime: &Runtime, workspace: &Path, dialog: &mut view::GitDialog) {
-    if dialog.message.trim().is_empty() {
-        dialog.editing_message = true;
-        dialog.feedback = Some("请先输入提交说明".to_owned());
-        return;
-    }
-    let selected: Vec<String> = view::git_changed_files(&dialog.info.raw)
+fn selected_git_paths(dialog: &view::GitDialog) -> Vec<String> {
+    dialog
+        .info
+        .changed_files()
         .iter()
         .filter(|file| !dialog.excluded_files.contains(&file.path))
         .flat_map(|file| {
@@ -7298,7 +7287,16 @@ fn commit_git_dialog(runtime: &Runtime, workspace: &Path, dialog: &mut view::Git
                 .chain(std::iter::once(&file.path))
                 .cloned()
         })
-        .collect();
+        .collect()
+}
+
+fn commit_git_dialog(runtime: &Runtime, workspace: &Path, dialog: &mut view::GitDialog) {
+    if dialog.message.trim().is_empty() {
+        dialog.editing_message = true;
+        dialog.feedback = Some("请先输入提交说明".to_owned());
+        return;
+    }
+    let selected = selected_git_paths(dialog);
     if selected.is_empty() {
         dialog.feedback = Some("请勾选要提交的文件".to_owned());
         return;
@@ -7442,6 +7440,7 @@ mod git_dialog_tests {
                 stashes: 0,
                 clean: false,
                 raw: "## main\n M src/lib.rs\n?? notes.txt".into(),
+                files: None,
                 diff: String::new(),
                 log: String::new(),
             },
@@ -7481,6 +7480,7 @@ fn git_status_from_indicator(info: blora_runtime::GitIndicator) -> view::GitStat
         stashes: info.stashes,
         clean: info.clean,
         raw: String::new(),
+        files: None,
         diff: String::new(),
         log: String::new(),
     }
@@ -7529,6 +7529,7 @@ fn parse_git_status(info: &blora_runtime::WorkspaceInfo) -> view::GitStatusInfo 
         stashes,
         clean,
         raw: info.git_status.clone(),
+        files: None,
         diff: info.git_diff.clone(),
         log: info.git_log.clone(),
     }

@@ -408,6 +408,10 @@ impl Runtime {
         LocalBackend::new(Policy::new(path, true)?).git_file_diff(file)
     }
 
+    pub fn git_log(&self, path: &std::path::Path) -> Result<String> {
+        LocalBackend::new(Policy::new(path, true)?).git_log()
+    }
+
     pub fn workspace_info(&self, path: &std::path::Path) -> Result<WorkspaceInfo> {
         let policy = Policy::new(path, true)?;
         let backend = LocalBackend::new(policy);

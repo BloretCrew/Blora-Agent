@@ -83,6 +83,14 @@ pub(crate) enum Action {
     ResizePanel,
 }
 
+pub(crate) enum DaemonFileAction {
+    Browse(PathBuf),
+    Open(PathBuf),
+    Save,
+    Hide,
+    Handled,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ControlOwner {
     #[default]
@@ -527,6 +535,134 @@ impl RightPanel {
         true
     }
 
+    pub(crate) fn show_daemon_directory(
+        &mut self,
+        listing: crate::daemon_client::DirectoryListing,
+    ) {
+        self.files.capture_active_document();
+        self.files.active_document = None;
+        self.files.editor = None;
+        self.files.preview = None;
+        self.files.preview_path = None;
+        self.files.directory = PathBuf::from(listing.path);
+        self.files.entries = listing
+            .entries
+            .into_iter()
+            .filter_map(|entry| {
+                let name = Path::new(&entry.name);
+                if name.file_name() != Some(name.as_os_str()) || entry.name == ".git" {
+                    return None;
+                }
+                Some(files::FileEntry {
+                    path: self.files.directory.join(name),
+                    directory: entry.directory,
+                })
+            })
+            .collect();
+        self.files.selected = 0;
+        self.files.scroll = 0;
+        self.files.horizontal = 0;
+        self.files.message.clear();
+        if !self.tabs.contains(&Tab::Files) {
+            self.tabs.push(Tab::Files);
+        }
+        self.active = Tab::Files;
+        self.editor_focus = true;
+        self.focused = true;
+    }
+
+    pub(crate) fn daemon_file_action(&mut self, event: &Event) -> Option<DaemonFileAction> {
+        use DaemonFileAction as File;
+        let parent = || self.files.directory.parent().map(Path::to_path_buf);
+        let select = |index: usize| {
+            let entry = self.files.entries.get(index)?;
+            Some(if entry.directory {
+                File::Browse(entry.path.clone())
+            } else {
+                File::Open(entry.path.clone())
+            })
+        };
+        if let Event::Mouse(mouse) = event
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        {
+            let action = self.hits.borrow().iter().find_map(|(rect, action)| {
+                rect.contains((mouse.column, mouse.row).into())
+                    .then(|| action.clone())
+            });
+            return match action {
+                Some(Action::Tab(Tab::Info)) if self.active == Tab::Files => Some(File::Hide),
+                Some(Action::Tab(Tab::Files)) if self.active != Tab::Files => {
+                    Some(File::Browse(self.files.directory.clone()))
+                }
+                Some(Action::File(index)) if self.active == Tab::Files => select(index),
+                Some(Action::Back) if self.active == Tab::Files => {
+                    Some(parent().map_or(File::Hide, File::Browse))
+                }
+                Some(Action::Explorer | Action::Refresh) if self.active == Tab::Files => {
+                    Some(File::Browse(self.files.directory.clone()))
+                }
+                Some(Action::FileSave) if self.active == Tab::Files => Some(File::Save),
+                Some(Action::Close(Tab::Files)) => Some(File::Hide),
+                Some(Action::Document(path)) if self.active == Tab::Files => {
+                    self.files.activate_path(&path);
+                    Some(File::Handled)
+                }
+                Some(Action::DocumentCycle(back)) if self.active == Tab::Files => {
+                    self.files.cycle_document(back);
+                    Some(File::Handled)
+                }
+                Some(Action::CloseDocument(path)) if self.active == Tab::Files => {
+                    if let Some(index) =
+                        self.files.documents.iter().position(|doc| doc.path == path)
+                    {
+                        self.files.close_document(index);
+                    }
+                    Some(File::Handled)
+                }
+                _ => None,
+            };
+        }
+        let Event::Key(key) = event else { return None };
+        if self.active != Tab::Files || !self.focused {
+            return (key.kind == KeyEventKind::Press && key.code == KeyCode::F(6))
+                .then(|| File::Browse(self.files.directory.clone()));
+        }
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        if key.code == KeyCode::F(6) && self.files.preview_path.is_some() {
+            return Some(File::Browse(self.files.directory.clone()));
+        }
+        if self.files.preview_path.is_some() {
+            return None;
+        }
+        Some(match key.code {
+            KeyCode::Esc => File::Hide,
+            KeyCode::Backspace | KeyCode::Left => parent().map_or(File::Hide, File::Browse),
+            KeyCode::Enter | KeyCode::Right => {
+                return select(self.files.selected).or(Some(File::Handled));
+            }
+            KeyCode::Char('r') => File::Browse(self.files.directory.clone()),
+            KeyCode::Up => {
+                self.files.selected = self.files.selected.saturating_sub(1);
+                File::Handled
+            }
+            KeyCode::Down => {
+                self.files.selected =
+                    (self.files.selected + 1).min(self.files.entries.len().saturating_sub(1));
+                File::Handled
+            }
+            _ => File::Handled,
+        })
+    }
+
+    pub(crate) fn daemon_has_document(&self, path: &Path) -> bool {
+        self.files
+            .documents
+            .iter()
+            .any(|document| document.path == path)
+    }
+
     pub(crate) fn daemon_editor_dirty(&self) -> bool {
         self.files.any_dirty()
     }
@@ -564,9 +700,89 @@ impl RightPanel {
         self.focused = false;
     }
 
+    fn file_search_event(&mut self, event: &Event) -> bool {
+        if self.active == Tab::Files && self.files.editor.as_ref().is_some_and(|e| e.search_active)
+        {
+            if let (Some(editor), Event::Key(key)) = (self.files.editor.as_mut(), event) {
+                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    return true;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        editor.search_active = false;
+                        editor.goto_mode = false;
+                        return true;
+                    }
+                    KeyCode::Enter if editor.goto_mode => match editor.search.parse::<usize>() {
+                        Ok(line) if line > 0 => {
+                            editor.goto_line(line);
+                            self.files.scroll = editor.position().0;
+                            editor.search_active = false;
+                            editor.goto_mode = false;
+                        }
+                        _ => self.files.message = "请输入大于 0 的行号".into(),
+                    },
+                    KeyCode::Enter if editor.replace_mode => {
+                        if editor.replacement_focused {
+                            let replacement = editor.replacement.clone();
+                            let count = if key.modifiers.contains(KeyModifiers::CONTROL) {
+                                editor.replace_all(&replacement)
+                            } else {
+                                usize::from(editor.replace_current(&replacement))
+                            };
+                            self.files.message = format!("已替换 {count} 处");
+                            self.files.scroll = editor.position().0;
+                            editor.search_active = true;
+                        } else {
+                            editor.replacement_focused = true;
+                        }
+                    }
+                    KeyCode::Tab if editor.replace_mode => {
+                        editor.replacement_focused = !editor.replacement_focused;
+                    }
+                    KeyCode::Enter => {
+                        let found = editor.find_next(key.modifiers.contains(KeyModifiers::SHIFT));
+                        self.files.message = if found {
+                            String::new()
+                        } else {
+                            "未找到匹配项".into()
+                        };
+                        if found {
+                            self.files.scroll = editor.position().0;
+                        }
+                        editor.search_active = true;
+                    }
+                    KeyCode::Backspace
+                    | KeyCode::Delete
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End => editor.edit_search(key.code, None),
+                    KeyCode::Char(_)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        editor.edit_search(key.code, None)
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(editor), Event::Paste(text)) = (self.files.editor.as_mut(), event) {
+                editor.edit_search(KeyCode::Null, Some(text));
+            }
+            self.reveal_editor_cursor();
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn daemon_editor_event(&mut self, event: &Event) -> bool {
         if self.active != Tab::Files || !self.focused {
             return false;
+        }
+        if self.file_search_event(event) {
+            return true;
         }
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
@@ -1569,77 +1785,7 @@ impl RightPanel {
             }
             return true;
         }
-        if self.active == Tab::Files && self.files.editor.as_ref().is_some_and(|e| e.search_active)
-        {
-            if let (Some(editor), Event::Key(key)) = (self.files.editor.as_mut(), event) {
-                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                    return true;
-                }
-                match key.code {
-                    KeyCode::Esc => {
-                        editor.search_active = false;
-                        editor.goto_mode = false;
-                        return true;
-                    }
-                    KeyCode::Enter if editor.goto_mode => match editor.search.parse::<usize>() {
-                        Ok(line) if line > 0 => {
-                            editor.goto_line(line);
-                            self.files.scroll = editor.position().0;
-                            editor.search_active = false;
-                            editor.goto_mode = false;
-                        }
-                        _ => self.files.message = "请输入大于 0 的行号".into(),
-                    },
-                    KeyCode::Enter if editor.replace_mode => {
-                        if editor.replacement_focused {
-                            let replacement = editor.replacement.clone();
-                            let count = if key.modifiers.contains(KeyModifiers::CONTROL) {
-                                editor.replace_all(&replacement)
-                            } else {
-                                usize::from(editor.replace_current(&replacement))
-                            };
-                            self.files.message = format!("已替换 {count} 处");
-                            self.files.scroll = editor.position().0;
-                            editor.search_active = true;
-                        } else {
-                            editor.replacement_focused = true;
-                        }
-                    }
-                    KeyCode::Tab if editor.replace_mode => {
-                        editor.replacement_focused = !editor.replacement_focused;
-                    }
-                    KeyCode::Enter => {
-                        let found = editor.find_next(key.modifiers.contains(KeyModifiers::SHIFT));
-                        self.files.message = if found {
-                            String::new()
-                        } else {
-                            "未找到匹配项".into()
-                        };
-                        if found {
-                            self.files.scroll = editor.position().0;
-                        }
-                        editor.search_active = true;
-                    }
-                    KeyCode::Backspace
-                    | KeyCode::Delete
-                    | KeyCode::Left
-                    | KeyCode::Right
-                    | KeyCode::Home
-                    | KeyCode::End => editor.edit_search(key.code, None),
-                    KeyCode::Char(_)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                    {
-                        editor.edit_search(key.code, None)
-                    }
-                    _ => {}
-                }
-            }
-            if let (Some(editor), Event::Paste(text)) = (self.files.editor.as_mut(), event) {
-                editor.edit_search(KeyCode::Null, Some(text));
-            }
-            self.reveal_editor_cursor();
+        if self.file_search_event(event) {
             return true;
         }
         if let Event::Key(key) = event {

@@ -6154,7 +6154,7 @@ mod tests {
                 .any(|file| file["path"] == "unselected.txt" && file["status"] == "??")
         );
 
-        for action in ["status", "files", "diff", "log"] {
+        for action in ["status", "files", "diff", "log", "panel"] {
             assert_eq!(
                 h.request(&format!("/api/sessions/{id}/git/{action}"), "", None, "")
                     .await
@@ -6533,6 +6533,35 @@ mod tests {
             .await;
         assert_eq!(file.0, 200, "{}", file.2);
         assert!(file.2.contains("project contents"));
+        std::fs::create_dir(sub.join(".git")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&h.state.workspace, sub.join("linked")).unwrap();
+        let directory = format!("/api/sessions/{id}/workspace/directory");
+        let (status, _, body) = h.request(&directory, "", None, "").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["entries"],
+            serde_json::json!([{"name":"文件.txt", "directory":false}])
+        );
+        for path in ["%2E%2E", "%2F", ".git"] {
+            assert_eq!(
+                h.request(&format!("{directory}?path={path}"), "", None, "")
+                    .await
+                    .0,
+                403,
+                "{path}"
+            );
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            h.request(&format!("{directory}?path=linked"), "", None, "")
+                .await
+                .0,
+            403
+        );
+        std::fs::remove_dir(sub.join(".git")).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(sub.join("linked")).unwrap();
         let outside = h.state.workspace.join("outside-secret.txt");
         std::fs::write(&outside, "must not be exposed").unwrap();
         for path in ["../outside-secret.txt", "%2E%2E%2Foutside-secret.txt"] {
