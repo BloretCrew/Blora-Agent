@@ -19,7 +19,9 @@ pub(super) struct FindState {
     pub(super) open: bool,
     pub(super) replace: bool,
     pub(super) query: String,
+    pub(super) query_cursor: usize,
     pub(super) replacement: String,
+    pub(super) replacement_cursor: usize,
     pub(super) focus: Option<FindFocus>,
     pub(super) matches: Vec<(usize, usize)>,
     pub(super) current: Option<usize>,
@@ -33,6 +35,8 @@ impl FindState {
             self.query.clear();
             self.query.push_str(initial.lines().next().unwrap_or(""));
         }
+        self.query_cursor = self.query.len();
+        self.replacement_cursor = self.replacement.len();
         self.open = true;
         self.replace = false;
         self.focus = Some(FindFocus::Query);
@@ -44,6 +48,8 @@ impl FindState {
             self.query.clear();
             self.query.push_str(initial.lines().next().unwrap_or(""));
         }
+        self.query_cursor = self.query.len();
+        self.replacement_cursor = self.replacement.len();
         self.open = true;
         self.replace = true;
         self.focus = Some(FindFocus::Query);
@@ -58,11 +64,52 @@ impl FindState {
         self.error = None;
     }
 
-    pub(super) fn focus_mut(&mut self) -> Option<&mut String> {
-        match self.focus? {
-            FindFocus::Query => Some(&mut self.query),
-            FindFocus::Replacement => Some(&mut self.replacement),
+    pub(super) fn edit(&mut self, code: crossterm::event::KeyCode, paste: Option<&str>) -> bool {
+        use crossterm::event::KeyCode;
+        let (text, cursor) = match self.focus {
+            Some(FindFocus::Query) => (&mut self.query, &mut self.query_cursor),
+            Some(FindFocus::Replacement) => (&mut self.replacement, &mut self.replacement_cursor),
+            None => return false,
+        };
+        let previous = text[..*cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        let next = *cursor + text[*cursor..].chars().next().map_or(0, char::len_utf8);
+        if let Some(paste) = paste {
+            text.insert_str(*cursor, paste);
+            *cursor += paste.len();
+        } else {
+            match code {
+                KeyCode::Left => {
+                    *cursor = previous;
+                    return false;
+                }
+                KeyCode::Right => {
+                    *cursor = next;
+                    return false;
+                }
+                KeyCode::Home => {
+                    *cursor = 0;
+                    return false;
+                }
+                KeyCode::End => {
+                    *cursor = text.len();
+                    return false;
+                }
+                KeyCode::Backspace if previous < *cursor => {
+                    text.replace_range(previous..*cursor, "");
+                    *cursor = previous;
+                }
+                KeyCode::Delete if next > *cursor => text.replace_range(*cursor..next, ""),
+                KeyCode::Char(ch) => {
+                    text.insert(*cursor, ch);
+                    *cursor += ch.len_utf8();
+                }
+                _ => return false,
+            }
         }
+        true
     }
 
     pub(super) fn toggle_focus(&mut self) {

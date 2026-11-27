@@ -5,6 +5,12 @@ use crate::Runtime;
 use blora_types::Result;
 
 impl Runtime {
+    pub fn tui_editor_workspace(&self, workspace: &str) -> Result<Option<String>> {
+        self.store.tui_editor_workspace(workspace)
+    }
+    pub fn set_tui_editor_workspace(&self, workspace: &str, state: &str) -> Result<()> {
+        self.store.set_tui_editor_workspace(workspace, state)
+    }
     pub fn tui_reduce_motion(&self) -> Result<bool> {
         self.store.tui_reduce_motion()
     }

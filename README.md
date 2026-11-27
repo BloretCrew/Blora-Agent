@@ -85,7 +85,7 @@ cargo run -p blora-cli -- run --session ses_… --yes "fix the failing test"
 - 结束超时进程用 `taskkill /T /F`。`BLORA_EXEC=pty` 在 Windows 上退回普通 shell，因为没有 Unix 的 `script`。
 - `BLORA_EXEC=bwrap` 只在 Linux 上可用。Docker 隔离仍然调用本机 `docker`。
 - Hook 可以是 `.exe`、`.cmd`、`.bat`、`.ps1`。没有扩展名的脚本只在 POSIX shell 下按 shebang 运行。
-- 数据目录默认是 `%USERPROFILE%\.blora`。Unix 上该目录权限为 `0700`；Windows 沿用用户配置目录自己的访问控制。
+- 数据目录默认是 `%USERPROFILE%\.blora`。Unix daemon home 使用 `0700`；Windows daemon home 和 control token 使用当前用户 SID 的受保护 DACL。Windows 后台 daemon 与 ACL 均需 Windows CI runner 实际验收；后台启动不是 Windows Service。
 
 ## 仓库结构
 

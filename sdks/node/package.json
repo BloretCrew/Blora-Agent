@@ -1,7 +1,7 @@
 {
   "name": "@bloret-crew/blora-agent-sdk",
-  "version": "27.0.0-beta",
-  "description": "Node.js/TypeScript SDK for the Blora Agent stdio protocol",
+  "version": "27.0.0-beta.1",
+  "description": "Node.js/TypeScript SDK for Blora Agent workers and gateways",
   "license": "GPL-3.0-or-later",
   "type": "module",
   "main": "index.js",
@@ -9,6 +9,12 @@
   "files": [
     "index.js",
     "index.d.ts",
+    "local.js",
+    "local.d.ts",
+    "embedded.js",
+    "embedded.d.ts",
+    "worker-platform.js",
+    "worker/",
     "README.md",
     "LICENSE"
   ],
@@ -16,7 +22,10 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test"
+    "build:worker": "node scripts/build-worker.js",
+    "prepublishOnly": "node scripts/build-worker.js --check",
+    "test": "node --test",
+    "test:stdio": "node --test test/basic.test.js"
   },
   "repository": {
     "type": "git",

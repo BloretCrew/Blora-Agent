@@ -313,9 +313,20 @@ impl Document {
         self.dirty
     }
 
+    pub(super) fn differs_from_saved(&self) -> bool {
+        self.dirty && content_hash(&self.text) != self.saved_hash
+    }
+
     pub(super) fn mark_saved(&mut self) {
         self.saved_hash = content_hash(&self.text);
         self.dirty = false;
+        self.break_undo_group();
+    }
+
+    /// A daemon save may acknowledge an older draft while the user keeps typing.
+    pub(super) fn mark_saved_text(&mut self, text: &str) {
+        self.saved_hash = content_hash(text);
+        self.dirty = content_hash(&self.text) != self.saved_hash;
         self.break_undo_group();
     }
 
@@ -1088,40 +1099,78 @@ impl Document {
         }
     }
 
-    pub(super) fn move_lines(&mut self, delta: isize) -> bool {
-        if delta == 0 {
-            return false;
+    fn selected_line_range(&self) -> (usize, usize) {
+        self.selection_lines().unwrap_or_else(|| {
+            let line = self.line_of(self.cursor);
+            (line, line)
+        })
+    }
+
+    pub(super) fn delete_lines(&mut self) {
+        let (first, last) = self.selected_line_range();
+        let mut start = self.line_start(first);
+        let end = self.line_end_full(last);
+        if last + 1 == self.line_count() && first > 0 {
+            start = self.line_end(first - 1);
         }
-        let line = self.line_of(self.cursor);
-        let target = line.saturating_add_signed(delta);
-        if target >= self.line_count() {
-            return false;
+        let old = self.text[start..end].to_owned();
+        self.bulk_replace(
+            start,
+            end,
+            &old,
+            String::new(),
+            start,
+            None,
+            first.saturating_sub(1),
+        );
+    }
+
+    pub(super) fn shift_lines(&mut self, down: bool, duplicate: bool) {
+        let (first, last) = self.selected_line_range();
+        if !duplicate && ((!down && first == 0) || (down && last + 1 >= self.line_count())) {
+            return;
         }
-        let current_start = self.line_start(line);
-        let current_end = self.line_end_full(line);
-        let target_start = self.line_start(target);
-        let target_end = self.line_end_full(target);
-        let cursor_in_line = self.cursor - current_start;
-        let current = self.text[current_start..current_end].to_owned();
-        let other = self.text[target_start..target_end].to_owned();
-        let (start, end, new, cursor) = if delta < 0 {
+        let first_byte = self.line_start(first);
+        let block = &self.text[first_byte..self.line_end(last)];
+        let newline = self.newline_style();
+        let (start, end, replacement, offset) = if duplicate {
+            let copy_offset = if down { block.len() + newline.len() } else { 0 };
             (
-                target_start,
-                current_end,
-                format!("{current}{other}"),
-                target_start + cursor_in_line,
+                first_byte,
+                self.line_end(last),
+                format!("{block}{newline}{block}"),
+                copy_offset,
+            )
+        } else if down {
+            let other = self.line_text(last + 1);
+            (
+                first_byte,
+                self.line_end(last + 1),
+                format!("{other}{newline}{block}"),
+                other.len() + newline.len(),
             )
         } else {
+            let other = self.line_text(first - 1);
             (
-                current_start,
-                target_end,
-                format!("{other}{current}"),
-                current_start + other.len() + cursor_in_line,
+                self.line_start(first - 1),
+                self.line_end(last),
+                format!("{block}{newline}{other}"),
+                0,
             )
         };
+        let remap = |byte: usize| start + offset + byte.saturating_sub(first_byte).min(block.len());
+        let cursor = remap(self.cursor);
+        let anchor = self.anchor.map(remap);
         let old = self.text[start..end].to_owned();
-        self.bulk_replace(start, end, &old, new, cursor, None, line.min(target));
-        true
+        self.bulk_replace(
+            start,
+            end,
+            &old,
+            replacement,
+            cursor,
+            anchor,
+            self.line_of(start),
+        );
     }
 
     pub(super) fn word_at(&self, byte: usize) -> Option<(usize, usize)> {

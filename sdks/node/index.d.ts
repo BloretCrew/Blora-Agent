@@ -1,3 +1,11 @@
+export * from "./local.js";
+export * from "./embedded.js";
+import type { DaemonAgent, LocalDaemonOptions, RemoteGatewayOptions } from "./local.js";
+import type { EmbeddedAgent, EmbeddedOptions } from "./embedded.js";
+export function openAgent(options: EmbeddedOptions): Promise<EmbeddedAgent>;
+export function openAgent(options: LocalDaemonOptions | RemoteGatewayOptions): Promise<DaemonAgent>;
+export function openAgent(options: EmbeddedOptions | LocalDaemonOptions | RemoteGatewayOptions): Promise<EmbeddedAgent | DaemonAgent>;
+
 export interface ProviderConfig {
   kind: "mock" | "scripted" | "openai-compatible" | "openai" | "anthropic" | "responses" | "gemini" | "env";
   baseUrl?: string;

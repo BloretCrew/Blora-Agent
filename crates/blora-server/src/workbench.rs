@@ -5,9 +5,11 @@ use super::*;
 use blora_catalog::SavedProvider;
 use blora_types::HarnessKind;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 static PROVIDER_LOCK: Mutex<()> = Mutex::new(());
 static GIT_LOCK: Mutex<()> = Mutex::new(());
+static WORKSPACE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -27,8 +29,29 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/providers", get(providers).post(save_provider))
         .route("/api/providers/catalog", get(catalog))
         .route("/api/providers/{provider}/models", get(models))
+        .route(
+            "/api/crewrouter/connection",
+            get(crewrouter_connection)
+                .post(save_crewrouter_connection)
+                .delete(delete_crewrouter_connection),
+        )
+        .route("/api/crewrouter/instance", get(crewrouter_instance))
+        .route("/api/crewrouter/models", get(crewrouter_models))
+        .route("/api/crewrouter/keys", get(crewrouter_keys))
+        .route(
+            "/api/crewrouter/keys/{id}/models",
+            axum::routing::put(crewrouter_set_key_models),
+        )
+        .route(
+            "/api/crewrouter/keys/{id}/harness-models",
+            axum::routing::put(crewrouter_set_key_harness_model),
+        )
         .route("/api/directories", get(directories))
         .route("/api/projects", get(directories))
+        .route(
+            "/api/sessions/{id}/workspace/directory",
+            get(workspace_directory),
+        )
         .route("/api/sessions/{id}/harness", post(set_harness))
         .route("/api/sessions/{id}/routing", post(set_routing))
         .route(
@@ -45,6 +68,244 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/sessions/{id}/actions", post(actions))
         .route("/api/sessions/{id}/extensions", get(extensions))
         .route("/api/sessions/{id}/diagnostics", get(diagnostics))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceDirectoryQuery {
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(serde::Serialize)]
+struct WorkspaceDirectory {
+    path: String,
+    entries: Vec<WorkspaceDirectoryEntry>,
+}
+
+#[derive(serde::Serialize)]
+struct WorkspaceDirectoryEntry {
+    name: String,
+    directory: bool,
+}
+
+async fn workspace_directory(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<WorkspaceDirectoryQuery>,
+) -> Result<Json<WorkspaceDirectory>, ApiError> {
+    let (_, root) = session(&state, &headers, &id)?;
+    blocking(move || {
+        let entries = read_workspace_directory(&root, FsPath::new(&query.path))?;
+        Ok(Json(WorkspaceDirectory {
+            path: query.path,
+            entries,
+        }))
+    })
+    .await
+}
+
+fn read_workspace_directory(
+    root: &FsPath,
+    path: &FsPath,
+) -> Result<Vec<WorkspaceDirectoryEntry>, ApiError> {
+    if path.components().any(|part| {
+        !matches!(part, Component::Normal(_)) || part.as_os_str().eq_ignore_ascii_case(".git")
+    }) {
+        return Err(ApiError::forbidden());
+    }
+    let mut directory = root.to_path_buf();
+    for part in path.components() {
+        directory.push(part);
+        if !std::fs::symlink_metadata(&directory).is_ok_and(|meta| meta.is_dir()) {
+            return Err(ApiError::forbidden());
+        }
+    }
+    let canonical = directory
+        .canonicalize()
+        .map_err(|_| ApiError::forbidden())?;
+    if canonical != directory {
+        return Err(ApiError::forbidden());
+    }
+    let entries = std::fs::read_dir(canonical).map_err(|err| ApiError(err.to_string()))?;
+    let mut rows = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index >= 4096 {
+            return Err(ApiError("directory exceeds the 4096 entry limit".into()));
+        }
+        let entry = entry.map_err(|err| ApiError(err.to_string()))?;
+        let kind = entry.file_type().map_err(|err| ApiError(err.to_string()))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(".git") || !(kind.is_file() || kind.is_dir()) {
+            continue;
+        }
+        rows.push(WorkspaceDirectoryEntry {
+            name,
+            directory: kind.is_dir(),
+        });
+    }
+    rows.sort_unstable_by(|left, right| {
+        right
+            .directory
+            .cmp(&left.directory)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(rows)
+}
+
+pub(super) fn workspace_file_target(
+    workspace: &FsPath,
+    relative: &str,
+) -> Result<PathBuf, ApiError> {
+    let root = workspace
+        .canonicalize()
+        .map_err(|_| ApiError::forbidden())?;
+    let requested = FsPath::new(relative);
+    if relative.is_empty()
+        || requested.is_absolute()
+        || requested
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        || requested
+            .components()
+            .any(|component| component.as_os_str() == ".git")
+    {
+        return Err(ApiError::forbidden());
+    }
+    let parent = requested.parent().unwrap_or_else(|| FsPath::new("."));
+    let parent = root
+        .join(parent)
+        .canonicalize()
+        .map_err(|_| ApiError::forbidden())?;
+    if !parent.starts_with(&root) || !parent.is_dir() {
+        return Err(ApiError::forbidden());
+    }
+    let name = requested.file_name().ok_or_else(ApiError::forbidden)?;
+    let target = parent.join(name);
+    match std::fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(ApiError::forbidden());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(ApiError::forbidden()),
+    }
+    Ok(target)
+}
+
+#[derive(Deserialize)]
+pub(super) struct WorkspaceWriteBody {
+    session: String,
+    path: String,
+    contents: String,
+    expected_revision: String,
+}
+
+pub(super) async fn write_workspace_file(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Json(body): Json<WorkspaceWriteBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.contents.len() > 2 * 1024 * 1024 {
+        return Err(ApiError("workspace file exceeds 2 MiB limit".to_owned()));
+    }
+    let (session_id, workspace) = session(&state, &headers, &body.session)?;
+    blocking(move || write_workspace_file_inner(state, session_id, workspace, body)).await
+}
+
+fn write_workspace_file_inner(
+    state: AppState,
+    session_id: SessionId,
+    workspace: PathBuf,
+    body: WorkspaceWriteBody,
+) -> Result<Json<Value>, ApiError> {
+    let _admission = state
+        .run_admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::conflict("daemon is stopping"));
+    }
+    idle(&state, &session_id)?;
+    let target = workspace_file_target(&workspace, &body.path)?;
+    let _write_lock = WORKSPACE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (current_revision, existing_permissions) = match std::fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(ApiError::forbidden());
+        }
+        Ok(metadata) => {
+            use std::io::Read;
+            const MAX: usize = 2 * 1024 * 1024;
+            let mut current = Vec::new();
+            std::fs::File::open(&target)
+                .and_then(|file| file.take((MAX + 1) as u64).read_to_end(&mut current))
+                .map_err(|_| ApiError::forbidden())?;
+            if current.len() > MAX {
+                return Err(ApiError::conflict(
+                    "workspace file exceeds the editable size limit",
+                ));
+            }
+            (
+                format!("{:x}", Sha256::digest(&current)),
+                Some(metadata.permissions()),
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ("absent".to_owned(), None),
+        Err(_) => return Err(ApiError::forbidden()),
+    };
+    if body.expected_revision != current_revision {
+        return Err(ApiError::conflict(
+            "workspace file changed since it was read",
+        ));
+    }
+
+    let temporary = target
+        .parent()
+        .ok_or_else(ApiError::forbidden)?
+        .join(format!(
+            ".blora-write-{}.tmp",
+            blora_types::SessionId::generate()
+        ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|_| ApiError("cannot create temporary workspace file".to_owned()))?;
+    if let Some(permissions) = existing_permissions {
+        if let Err(error) = file.set_permissions(permissions) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(ApiError(format!(
+                "cannot preserve workspace file permissions: {error}"
+            )));
+        }
+    }
+    use std::io::Write;
+    if let Err(error) = file
+        .write_all(body.contents.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ApiError(format!("cannot write workspace file: {error}")));
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&temporary, &target) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ApiError(format!("cannot replace workspace file: {error}")));
+    }
+    Ok(Json(json!({
+        "path": body.path,
+        "revision": format!("{:x}", Sha256::digest(body.contents.as_bytes())),
+        "written": true,
+    })))
 }
 
 pub(super) fn bounded_path(state: &AppState, requested: &str) -> Result<PathBuf, ApiError> {
@@ -74,11 +335,8 @@ pub(super) fn bounded_path(state: &AppState, requested: &str) -> Result<PathBuf,
 }
 
 pub(super) fn session_workspace(state: &AppState, id: &SessionId) -> Result<PathBuf, ApiError> {
-    let projection = state.runtime.show_session(id)?;
-    let session = projection
-        .session
-        .ok_or_else(|| ApiError("session missing".to_owned()))?;
-    bounded_path(state, &session.workspace_path)
+    let workspace = state.runtime.session_workspace_path(id)?;
+    bounded_path(state, &workspace)
 }
 
 fn session(
@@ -297,6 +555,211 @@ async fn save_provider(
     .await
 }
 
+async fn crewrouter_connection(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    current_user(&state, &headers)?;
+    if state.require_auth {
+        return Err(ApiError::forbidden());
+    }
+    let connection = blora_crewrouter::load_connection()
+        .map_err(|_| ApiError("CrewRouter 配置读取失败".into()))?;
+    Ok(Json(
+        json!({"connected": connection.is_some(), "base_url": connection.as_ref().map(|c| &c.base_url), "has_api_key": connection.as_ref().is_some_and(|c| !c.api_key.is_empty()), "key_id": connection.and_then(|c| c.key_id)}),
+    ))
+}
+#[derive(Deserialize)]
+struct CrewRouterConnectionBody {
+    base_url: String,
+    api_key: String,
+    #[serde(default)]
+    key_id: Option<String>,
+}
+async fn save_crewrouter_connection(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Json(body): Json<CrewRouterConnectionBody>,
+) -> Result<Json<Value>, ApiError> {
+    current_user(&state, &headers)?;
+    if body.api_key.trim().is_empty() {
+        let saved = blora_crewrouter::load_connection()
+            .map_err(|_| ApiError("CrewRouter 配置读取失败".into()))?
+            .ok_or_else(|| ApiError("首次连接必须提供 API Key".into()))?;
+        if saved.base_url != body.base_url.trim().trim_end_matches('/') {
+            return Err(ApiError("更换实例地址时必须重新提供 API Key".into()));
+        }
+        let client = blora_crewrouter::Client::new(saved.clone());
+        return blocking(move || {
+            client.validate_instance().map_err(|e| ApiError(e.to_string()))?;
+            Ok(Json(json!({"connected": true, "base_url": saved.base_url, "has_api_key": true, "key_id": saved.key_id})))
+        }).await;
+    }
+    let mut connection = blora_crewrouter::Connection::new(&body.base_url, &body.api_key)
+        .map_err(|_| ApiError("CrewRouter 地址或 API Key 无效".into()))?;
+    let previous = blora_crewrouter::load_connection()
+        .map_err(|_| ApiError("CrewRouter 配置读取失败".into()))?;
+    connection.key_id = body.key_id.or_else(|| {
+        previous
+            .filter(|saved| {
+                saved.base_url == connection.base_url && saved.api_key == connection.api_key
+            })
+            .and_then(|saved| saved.key_id)
+    });
+    let client = blora_crewrouter::Client::new(connection.clone());
+    blocking(move || {
+        client.validate_instance().map_err(|e| ApiError(e.to_string()))?;
+        client.list_models().map_err(|e| ApiError(e.to_string()))?;
+        let keys = client.list_keys().map_err(|error| ApiError(format!("连接验证需要读取本人 Key（keys.read 和 keys.secret）：{error}")))?;
+        let key = keys.iter().find(|key| key.is_owner && key.key_value.as_deref() == Some(connection.api_key.as_str())).ok_or_else(|| ApiError("无法将所提供的 API Key 安全关联到本人 Key；请授予 keys.secret 并使用本人 Key 连接".into()))?;
+        connection.key_id = Some(key.id.clone());
+        blora_crewrouter::save_connection(&connection)
+            .map_err(|_| ApiError("无法安全保存 CrewRouter 配置".into()))?;
+        Ok(Json(json!({"connected": true, "base_url": connection.base_url, "has_api_key": true, "key_id": connection.key_id})))
+    }).await
+}
+async fn delete_crewrouter_connection(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    current_user(&state, &headers)?;
+    blocking(|| {
+        blora_crewrouter::remove_connection()
+            .map_err(|_| ApiError("无法删除 CrewRouter 配置".into()))?;
+        Ok(Json(json!({"connected": false})))
+    })
+    .await
+}
+async fn crewrouter_client(
+    state: &AppState,
+    headers: &HttpHeaderMap,
+) -> Result<blora_crewrouter::Client, ApiError> {
+    current_user(state, headers)?;
+    let connection = blora_crewrouter::load_connection()
+        .map_err(|_| ApiError("CrewRouter 配置读取失败".into()))?
+        .ok_or_else(|| ApiError("尚未连接 CrewRouter".into()))?;
+    Ok(blora_crewrouter::Client::new(connection))
+}
+async fn crewrouter_instance(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let client = crewrouter_client(&state, &headers).await?;
+    blocking(move || {
+        client
+            .validate_instance()
+            .map(Json)
+            .map_err(|e| ApiError(e.to_string()))
+    })
+    .await
+}
+async fn crewrouter_models(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let client = crewrouter_client(&state, &headers).await?;
+    let q = query.get("q").cloned().unwrap_or_default();
+    let page = query.get("page").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let result = blocking(move || {
+        client
+            .model_library_page(&q, page, 50)
+            .map_err(|e| ApiError(e.to_string()))
+    })
+    .await?;
+    Ok(Json(
+        json!({"models": result.models, "page": result.page, "has_more": result.has_more}),
+    ))
+}
+async fn crewrouter_keys(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let client = crewrouter_client(&state, &headers).await?;
+    let keys = blocking(move || client.list_keys().map_err(|e| ApiError(e.to_string()))).await?;
+    Ok(Json(
+        json!({"keys": keys.into_iter().map(|k| json!({"id": k.id, "name": k.name, "is_owner": k.is_owner, "is_co_key": k.is_co_key, "model_ids": k.model_ids, "current_model_id": k.current_model_id, "model_queue": k.model_queue, "harness_models": k.harness_models})).collect::<Vec<_>>()}),
+    ))
+}
+#[derive(Deserialize)]
+struct CrewRouterQueueBody {
+    models: Vec<String>,
+}
+async fn crewrouter_set_key_harness_model(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<CrewRouterHarnessBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _owner = current_user(&state, &headers)?;
+    let client = crewrouter_client(&state, &headers).await?;
+    if body.harness != "deepseek_harness" || body.model_id.trim().is_empty() {
+        return Err(ApiError(
+            "仅接受有效的 deepseek_harness 专属模型绑定".into(),
+        ));
+    }
+    let client_for_check = client.clone();
+    let api_key = client.connection().api_key.clone();
+    let id_for_check = id.clone();
+    let key = blocking(move || {
+        client_for_check
+            .list_keys()
+            .map_err(|e| ApiError(e.to_string()))?
+            .into_iter()
+            .find(|key| key.id == id_for_check && key.is_owner)
+            .ok_or_else(ApiError::forbidden)
+    })
+    .await?;
+    let harness_binding =
+        key.key_value.is_none() && client.connection().key_id.as_deref() == Some(id.as_str());
+    if key.key_value.as_deref() != Some(api_key.as_str()) && !harness_binding {
+        return Err(ApiError::forbidden());
+    }
+    let key_id = id.clone();
+    let model_id = body.model_id.clone();
+    let harness = body.harness.clone();
+    blocking(move || {
+        client
+            .set_harness_model(&key_id, &harness, Some(&model_id))
+            .map_err(|e| ApiError(e.to_string()))
+    })
+    .await?;
+    Ok(Json(
+        json!({"updated":true,"harness":body.harness,"model_id":body.model_id}),
+    ))
+}
+#[derive(Deserialize)]
+struct CrewRouterHarnessBody {
+    harness: String,
+    model_id: String,
+}
+async fn crewrouter_set_key_models(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<CrewRouterQueueBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _owner = current_user(&state, &headers)?;
+    let client = crewrouter_client(&state, &headers).await?;
+    if body.models.is_empty()
+        || body.models.len() > 10
+        || body.models.iter().any(|m| m.trim().is_empty())
+    {
+        return Err(ApiError("模型队列需包含 1–10 个有效模型 ID".into()));
+    }
+    let models = body.models;
+    let response_models = models.clone();
+    blocking(move || {
+        client
+            .set_key_models(&id, &models)
+            .map_err(|e| ApiError(e.to_string()))
+    })
+    .await?;
+    Ok(Json(
+        json!({"updated": true, "model_queue": response_models}),
+    ))
+}
+
 #[derive(Default, Deserialize)]
 struct DirectoryQuery {
     #[serde(default = "dot")]
@@ -376,7 +839,17 @@ async fn git_read(
         let result = match action.as_str() {
             "status" => { let status = state.runtime.git_indicator(&path)?; json!({"branch": status.branch, "added": status.added, "removed": status.removed, "ahead": status.ahead, "behind": status.behind, "stashes": status.stashes, "clean": status.clean}) },
             "diff" if query.file.is_some() => json!({"diff": state.runtime.git_file_diff(&path, query.file.as_deref().unwrap_or_default())?}),
-            "files" | "diff" | "log" => { let info = state.runtime.workspace_info(&path)?; match action.as_str() { "files" => json!({"status": info.git_status, "numstat": info.git_numstat, "files": git_changed_files(&path)?}), "diff" => json!({"diff": info.git_diff}), _ => json!({"log": info.git_log}) } },
+            "panel" => {
+                let status = state.runtime.git_indicator(&path)?;
+                json!({
+                    "branch": status.branch, "added": status.added, "removed": status.removed,
+                    "ahead": status.ahead, "behind": status.behind, "stashes": status.stashes,
+                    "clean": status.clean, "files": git_changed_files(&path)?,
+                    "log": state.runtime.git_log(&path)?,
+                })
+            }
+            "log" => json!({"log": state.runtime.git_log(&path)?}),
+            "files" | "diff" => { let info = state.runtime.workspace_info(&path)?; match action.as_str() { "files" => json!({"status": info.git_status, "numstat": info.git_numstat, "files": git_changed_files(&path)?}), _ => json!({"diff": info.git_diff}) } },
             _ => return Err(ApiError("unknown Git read action".to_owned())),
         };
         Ok(Json(result))
@@ -871,6 +1344,20 @@ mod tests {
         )
         .unwrap();
         assert!(validate_write_target(root.path(), ".blora/memory.md").is_err());
+    }
+
+    #[test]
+    fn crewrouter_model_switch_requires_authenticated_user_without_admin_context() {
+        let base = "async fn crewrouter_set_key_models";
+        let source = include_str!("workbench.rs");
+        let start = source.find(base).unwrap();
+        let body = &source[start
+            ..source[start..]
+                .find("#[derive(Default, Deserialize)]")
+                .map(|i| start + i)
+                .unwrap_or(source.len())];
+        assert!(body.contains("let _owner = current_user(&state, &headers)?"));
+        assert!(body.contains("set_key_models(&id, &models)"));
     }
 
     #[test]

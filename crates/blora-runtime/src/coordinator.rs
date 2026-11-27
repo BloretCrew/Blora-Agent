@@ -685,6 +685,14 @@ impl Runtime {
         self.store.usage_activity()
     }
 
+    pub fn usage_activity_for_user(
+        &self,
+        user_id: Option<&str>,
+        limit: usize,
+    ) -> Result<blora_storage::UsageActivity> {
+        self.store.usage_activity_for_user(user_id, limit)
+    }
+
     /// Queue a user message to be delivered at the next safe point of a running
     /// session (between model turns). Safe to call from another thread.
     pub fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()> {
@@ -703,6 +711,10 @@ impl Runtime {
 
     pub fn git_file_diff(&self, path: &std::path::Path, file: &str) -> Result<String> {
         LocalBackend::new(Policy::new(path, true)?).git_file_diff(file)
+    }
+
+    pub fn git_log(&self, path: &std::path::Path) -> Result<String> {
+        LocalBackend::new(Policy::new(path, true)?).git_log()
     }
 
     pub fn workspace_info(&self, path: &std::path::Path) -> Result<WorkspaceInfo> {
@@ -962,6 +974,10 @@ impl Runtime {
         LocalBackend::new(policy).read_file(path)
     }
 
+    pub fn session_workspace_path(&self, session_id: &SessionId) -> Result<String> {
+        self.store.session_workspace_path(session_id)
+    }
+
     pub fn show_session(&self, session_id: &SessionId) -> Result<SessionProjection> {
         self.store.load_projection(session_id)
     }
@@ -970,8 +986,57 @@ impl Runtime {
         self.store.load_projection(session_id)
     }
 
+    pub fn recover_interrupted_run_requests(&self) -> Result<usize> {
+        self.store.recover_interrupted_run_requests()
+    }
+
+    pub fn reserve_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        prompt_hash: &str,
+    ) -> Result<bool> {
+        self.store
+            .reserve_run_request(session_id, request_id, prompt_hash)
+    }
+
+    pub fn list_run_requests(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<blora_storage::RunRequestRecord>> {
+        self.store.list_run_requests(session_id)
+    }
+
+    pub fn get_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+    ) -> Result<Option<blora_storage::RunRequestRecord>> {
+        self.store.get_run_request(session_id, request_id)
+    }
+
+    pub fn finish_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        run_id: Option<&str>,
+        status: &str,
+    ) -> Result<()> {
+        self.store
+            .finish_run_request(session_id, request_id, run_id, status)
+    }
+
     pub fn events(&self, session_id: &SessionId) -> Result<Vec<EventEnvelope>> {
         self.store.load_events(session_id)
+    }
+
+    pub fn events_after_limit(
+        &self,
+        session_id: &SessionId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>> {
+        self.store.load_events_after_limit(session_id, after, limit)
     }
 
     pub fn fork_session(&self, source: &SessionId) -> Result<SessionId> {
@@ -3293,6 +3358,16 @@ impl Runtime {
         }
         let stored = self.store.append(event)?;
         self.notify(&stored);
+        #[cfg(test)]
+        if std::env::var("BLORA_TEST_KILL_AFTER_EVENT").as_deref() == Ok(stored.event_type.as_str())
+        {
+            if let Some(path) = std::env::var_os("BLORA_TEST_KILL_READY_FILE") {
+                let _ = std::fs::write(path, b"ready");
+            }
+            loop {
+                std::thread::park();
+            }
+        }
         Ok(())
     }
 
@@ -3704,6 +3779,7 @@ fn truncate_title(title: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blora_events::NewEvent;
     use blora_model::MockProvider;
     use blora_session::TranscriptItem;
     use blora_storage::SqliteStore;
@@ -3742,6 +3818,422 @@ mod tests {
             "修复登录问题"
         );
         assert_eq!(derive_session_title("   "), "");
+    }
+
+    #[test]
+    fn real_write_file_execution_records_output_and_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let database = dir.path().join("state.sqlite");
+        let runtime = Runtime::new(SqliteStore::open(&database).unwrap());
+        let session_id = session(&runtime, Mode::Code, workspace.to_str().unwrap());
+        runtime
+            .reserve_run_request(&session_id, "real-tool-complete", "prompt-hash")
+            .unwrap();
+        Recorder::install(
+            &runtime,
+            vec![
+                tool_reply(
+                    "write-call-real",
+                    "write_file",
+                    r#"{"path":"created.txt","contents":"written by runtime"}"#,
+                ),
+                text_reply("File written.", "stop"),
+            ],
+            None,
+        );
+        let run_id = runtime
+            .run_foreground(
+                &session_id,
+                "write created.txt",
+                &CancelToken::new(),
+                &yolo(),
+            )
+            .unwrap();
+        runtime
+            .finish_run_request(
+                &session_id,
+                "real-tool-complete",
+                Some(run_id.as_str()),
+                "succeeded",
+            )
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("created.txt")).unwrap(),
+            "written by runtime"
+        );
+        let projection = runtime.show_session(&session_id).unwrap();
+        assert!(projection.transcript.iter().any(|item| matches!(
+            item,
+            TranscriptItem::Tool { name, status, output, .. }
+                if name == "write_file" && status == "completed" && output.is_some()
+        )));
+        let record = runtime
+            .get_run_request(&session_id, "real-tool-complete")
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, "succeeded");
+        assert_eq!(record.run_id.as_deref(), Some(run_id.as_str()));
+    }
+
+    #[test]
+    fn restart_marks_requested_tool_interrupted_without_replaying_side_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("state.sqlite");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let target = workspace.join("must-not-exist.txt");
+        let session_id;
+        let run_id = RunId::generate();
+        {
+            let runtime = Runtime::new(SqliteStore::open(&database).unwrap());
+            session_id = runtime
+                .create_session(CreateSession {
+                    title: Some("crash-after-tool-request".to_owned()),
+                    workspace_path: workspace.display().to_string(),
+                    mode: Mode::Code,
+                    parent_session_id: None,
+                })
+                .unwrap();
+            runtime
+                .reserve_run_request(&session_id, "tool-crash-request", "prompt-hash")
+                .unwrap();
+            runtime
+                .append_event(
+                    &session_id,
+                    Some(&run_id),
+                    KnownPayload::RunCreated(RunCreated {
+                        mode: Mode::Code,
+                        model: None,
+                        permission_mode: None,
+                    }),
+                )
+                .unwrap();
+            runtime
+                .append_event(
+                    &session_id,
+                    Some(&run_id),
+                    KnownPayload::ToolRequested(ToolRequested {
+                        tool: "write_file".to_owned(),
+                        arguments: json!({"path":target,"content":"side effect"}),
+                        call_id: Some("write-call-1".to_owned()),
+                    }),
+                )
+                .unwrap();
+            assert!(!target.exists());
+        }
+
+        let recovered = Runtime::new(SqliteStore::open(&database).unwrap());
+        assert_eq!(recovered.recover_interrupted_run_requests().unwrap(), 1);
+        let request = recovered
+            .get_run_request(&session_id, "tool-crash-request")
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.status, "interrupted");
+        assert_eq!(request.run_id, None);
+        let projection = recovered.show_session(&session_id).unwrap();
+        assert!(projection.runs.iter().any(|run| run.id == run_id));
+        assert!(projection.transcript.iter().any(|item| matches!(
+            item,
+            TranscriptItem::Tool { name, status, .. }
+                if name == "write_file" && status == "requested"
+        )));
+        assert!(!target.exists(), "restart must not replay write_file");
+    }
+
+    #[test]
+    fn restart_after_tool_side_effect_before_completion_keeps_effect_and_never_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("state.sqlite");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let target = workspace.join("effect-already-applied.txt");
+        let session_id;
+        let run_id = RunId::generate();
+        let sequence_before_restart;
+        {
+            let runtime = Runtime::new(SqliteStore::open(&database).unwrap());
+            session_id = runtime
+                .create_session(CreateSession {
+                    title: Some("crash-after-tool-effect".to_owned()),
+                    workspace_path: workspace.display().to_string(),
+                    mode: Mode::Code,
+                    parent_session_id: None,
+                })
+                .unwrap();
+            runtime
+                .reserve_run_request(&session_id, "effect-before-complete", "prompt-hash")
+                .unwrap();
+            runtime
+                .append_event(
+                    &session_id,
+                    Some(&run_id),
+                    KnownPayload::RunCreated(RunCreated {
+                        mode: Mode::Code,
+                        model: None,
+                        permission_mode: None,
+                    }),
+                )
+                .unwrap();
+            runtime
+                .append_event(
+                    &session_id,
+                    Some(&run_id),
+                    KnownPayload::ToolRequested(ToolRequested {
+                        tool: "write_file".to_owned(),
+                        arguments: json!({"path":target,"content":"side effect"}),
+                        call_id: Some("write-call-2".to_owned()),
+                    }),
+                )
+                .unwrap();
+            std::fs::write(&target, "side effect").unwrap();
+            sequence_before_restart = runtime.last_sequence(&session_id).unwrap();
+        }
+
+        let recovered = Runtime::new(SqliteStore::open(&database).unwrap());
+        assert_eq!(recovered.recover_interrupted_run_requests().unwrap(), 1);
+        let record = recovered
+            .get_run_request(&session_id, "effect-before-complete")
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, "interrupted");
+        assert_eq!(record.run_id, None);
+        let projection = recovered.show_session(&session_id).unwrap();
+        assert!(projection.transcript.iter().any(|item| matches!(
+            item,
+            TranscriptItem::Tool { name, status, .. }
+                if name == "write_file" && status == "requested"
+        )));
+        assert_eq!(
+            recovered.last_sequence(&session_id).unwrap(),
+            sequence_before_restart
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "side effect");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_crash_at_each_run_and_tool_event_is_interrupted_without_replay() {
+        if std::env::var_os("BLORA_TEST_KILL_AFTER_EVENT").is_some() {
+            let database = std::path::PathBuf::from(
+                std::env::var_os("BLORA_TEST_CRASH_DATABASE").expect("child test database"),
+            );
+            let session_value =
+                std::env::var("BLORA_TEST_CRASH_SESSION").expect("child test session");
+            let session_id = SessionId::parse(session_value.as_str()).unwrap();
+            let runtime = Runtime::new(SqliteStore::open(database).unwrap());
+            Recorder::install(
+                &runtime,
+                vec![
+                    tool_reply(
+                        "process-crash-write-call",
+                        "write_file",
+                        r#"{"path":"process-crash.txt","contents":"written before crash"}"#,
+                    ),
+                    text_reply("done", "stop"),
+                ],
+                None,
+            );
+            let _ = runtime.run_foreground(
+                &session_id,
+                "write process-crash.txt",
+                &CancelToken::new(),
+                &yolo(),
+            );
+            panic!("test crash failpoint was not reached");
+        }
+
+        for (crash_after, expected_tool_status, side_effect_exists) in [
+            ("run.created", None, false),
+            ("tool.requested", Some("requested"), false),
+            ("tool.started", Some("running"), false),
+            ("tool.output", Some("running"), true),
+            ("tool.completed", Some("completed"), true),
+            ("run.completed", Some("completed"), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("state.sqlite");
+            let workspace = dir.path().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            let target = workspace.join("process-crash.txt");
+            let runtime = Runtime::new(SqliteStore::open(&database).unwrap());
+            let session_id = session(&runtime, Mode::Code, workspace.to_str().unwrap());
+            runtime
+                .reserve_run_request(&session_id, "process-crash-request", "prompt-hash")
+                .unwrap();
+            drop(runtime);
+
+            let ready = dir.path().join("kill-ready");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("coordinator::tests::process_crash_at_each_run_and_tool_event_is_interrupted_without_replay")
+                .arg("--nocapture")
+                .env("BLORA_TEST_KILL_AFTER_EVENT", crash_after)
+                .env("BLORA_TEST_KILL_READY_FILE", &ready)
+                .env("BLORA_TEST_CRASH_DATABASE", &database)
+                .env("BLORA_TEST_CRASH_SESSION", session_id.as_str())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ready.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "child did not reach {crash_after} before timeout"
+                );
+                if let Some(status) = child.try_wait().unwrap() {
+                    panic!("child exited before failpoint {crash_after}: {status}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            let status = child.wait().unwrap();
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                status.signal(),
+                Some(9),
+                "child must receive SIGKILL at {crash_after}"
+            );
+            assert_eq!(
+                target.exists(),
+                side_effect_exists,
+                "failpoint {crash_after}"
+            );
+
+            let recovered = Runtime::new(SqliteStore::open(&database).unwrap());
+            assert_eq!(recovered.recover_interrupted_run_requests().unwrap(), 1);
+            let request = recovered
+                .get_run_request(&session_id, "process-crash-request")
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.status, "interrupted");
+            assert_eq!(request.run_id, None);
+            let projection = recovered.show_session(&session_id).unwrap();
+            let tools = projection
+                .transcript
+                .iter()
+                .filter_map(|item| match item {
+                    TranscriptItem::Tool { name, status, .. } => {
+                        Some((name.as_str(), status.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            match expected_tool_status {
+                Some(expected) => assert!(tools.contains(&("write_file", expected)), "{tools:?}"),
+                None => assert!(tools.is_empty(), "{tools:?}"),
+            }
+            assert_eq!(
+                std::fs::read_to_string(&target).ok().as_deref(),
+                side_effect_exists.then_some("written before crash")
+            );
+        }
+    }
+
+    #[test]
+    fn restart_after_tool_output_or_completion_never_replays_the_tool() {
+        for crash_after_completion in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("state.sqlite");
+            let workspace = dir.path().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            let target = workspace.join("side-effect.txt");
+            let session_id;
+            let run_id = RunId::generate();
+            let request_id = if crash_after_completion {
+                "after-tool-completed"
+            } else {
+                "after-tool-output"
+            };
+            let sequence_before_restart;
+            {
+                let runtime = Runtime::new(SqliteStore::open(&database).unwrap());
+                session_id = runtime
+                    .create_session(CreateSession {
+                        title: Some("crash-after-tool-output".to_owned()),
+                        workspace_path: workspace.display().to_string(),
+                        mode: Mode::Code,
+                        parent_session_id: None,
+                    })
+                    .unwrap();
+                runtime
+                    .reserve_run_request(&session_id, request_id, "prompt-hash")
+                    .unwrap();
+                runtime
+                    .append_event(
+                        &session_id,
+                        Some(&run_id),
+                        KnownPayload::RunCreated(RunCreated {
+                            mode: Mode::Code,
+                            model: None,
+                            permission_mode: None,
+                        }),
+                    )
+                    .unwrap();
+                runtime
+                    .append_event(
+                        &session_id,
+                        Some(&run_id),
+                        KnownPayload::ToolRequested(ToolRequested {
+                            tool: "write_file".to_owned(),
+                            arguments: json!({"path":target,"content":"already written"}),
+                            call_id: Some("write-call-output".to_owned()),
+                        }),
+                    )
+                    .unwrap();
+                std::fs::write(&target, "already written").unwrap();
+                runtime
+                    .append_event(
+                        &session_id,
+                        Some(&run_id),
+                        KnownPayload::ToolOutput(ToolOutput {
+                            text: "write complete".to_owned(),
+                            call_id: Some("write-call-output".to_owned()),
+                            truncated: false,
+                            attachments: Vec::new(),
+                            metadata: Value::Null,
+                        }),
+                    )
+                    .unwrap();
+                if crash_after_completion {
+                    let mut event = NewEvent::new(
+                        session_id.clone(),
+                        KnownPayload::ToolCompleted(ToolCompleted {
+                            tool: "write_file".to_owned(),
+                            ok: true,
+                        }),
+                    )
+                    .with_run(run_id.clone());
+                    event
+                        .metadata
+                        .insert("external_call_id".to_owned(), json!("write-call-output"));
+                    SqliteStore::open(&database).unwrap().append(event).unwrap();
+                }
+                sequence_before_restart = runtime.last_sequence(&session_id).unwrap();
+            }
+
+            let recovered = Runtime::new(SqliteStore::open(&database).unwrap());
+            assert_eq!(recovered.recover_interrupted_run_requests().unwrap(), 1);
+            let record = recovered
+                .get_run_request(&session_id, request_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.status, "interrupted");
+            assert_eq!(record.run_id, None);
+            assert_eq!(
+                recovered.last_sequence(&session_id).unwrap(),
+                sequence_before_restart
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "already written");
+            let projection = recovered.show_session(&session_id).unwrap();
+            assert!(projection.transcript.iter().any(|item| matches!(
+                item,
+                TranscriptItem::Tool { name, status, .. }
+                    if name == "write_file"
+                        && status == if crash_after_completion { "completed" } else { "running" }
+            )));
+        }
     }
 
     #[test]

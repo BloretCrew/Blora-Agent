@@ -156,7 +156,6 @@ impl Runtime {
     }
 
     /// Search every session visible in the TUI, including the current session.
-    #[allow(clippy::type_complexity)]
     pub fn session_search_page(
         &self,
         query: &str,
@@ -165,6 +164,17 @@ impl Runtime {
     ) -> Result<blora_storage::SearchPage> {
         self.store
             .search_transcripts_page(query, limit, None, None, cursor)
+    }
+
+    pub fn session_search_page_for_user(
+        &self,
+        query: &str,
+        limit: usize,
+        user_id: Option<&str>,
+        cursor: Option<&(String, i64)>,
+    ) -> Result<blora_storage::SearchPage> {
+        self.store
+            .search_transcripts_page(query, limit, None, user_id, cursor)
     }
 
     /// Batch latest message previews with canonical last-event sequences.

@@ -3,6 +3,15 @@
 
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { DaemonAgent } from "./local.js";
+import { EmbeddedAgent } from "./embedded.js";
+
+export { DaemonAgent, DaemonError } from "./local.js";
+export { EmbeddedAgent, EmbeddedError } from "./embedded.js";
+export async function openAgent(options) {
+  if (options?.mode === "embedded") return EmbeddedAgent.start(options);
+  return DaemonAgent.connect(options);
+}
 
 const END = Symbol("end");
 

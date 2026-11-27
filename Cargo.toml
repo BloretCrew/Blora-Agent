@@ -15,9 +15,11 @@ members = [
     "crates/blora-imagine",
     "crates/blora-web",
     "crates/blora-catalog",
+    "crates/blora-crewrouter",
     "crates/blora-model",
     "crates/blora-ptc",
     "crates/blora-runtime",
+    "crates/blora-agent-worker",
     "crates/blora-harness",
     "crates/blora-lsp",
     "crates/blora-tui",
@@ -54,6 +56,7 @@ blora-tools = { path = "crates/blora-tools" }
 blora-imagine = { path = "crates/blora-imagine" }
 blora-web = { path = "crates/blora-web" }
 blora-catalog = { path = "crates/blora-catalog" }
+blora-crewrouter = { path = "crates/blora-crewrouter" }
 blora-model = { path = "crates/blora-model" }
 blora-ptc = { path = "crates/blora-ptc" }
 blora-runtime = { path = "crates/blora-runtime" }
@@ -71,6 +74,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.28"
 dirs = "6"
+fs4 = "1"
 globset = "0.4"
 ignore = "0.4"
 ratatui = "0.29"
@@ -87,7 +91,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tungstenite = "0.29"
 ureq = { version = "2", features = ["json"] }
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 unicode-width = "0.2"
 url = "2"
 walkdir = "2"

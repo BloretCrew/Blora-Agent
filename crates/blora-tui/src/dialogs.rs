@@ -52,8 +52,15 @@ impl DialogStack {
     }
 }
 
-pub const TRANSITION_DURATION: std::time::Duration = std::time::Duration::from_millis(120);
-pub const ANIMATION_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+pub const TRANSITION_DURATION: std::time::Duration = std::time::Duration::from_millis(240);
+/// Animation polls run at roughly 60 fps so the fade reads as motion, not steps.
+pub const ANIMATION_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// Smootherstep easing: zero velocity and acceleration at both ends, fastest in
+/// the middle. Symmetric around 0.5, so reversing a fade never jumps.
+fn ease(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
 
 #[derive(Debug)]
 pub struct VisualDialog {
@@ -70,7 +77,7 @@ impl VisualDialog {
         let t = (now.saturating_duration_since(self.started).as_secs_f64()
             / TRANSITION_DURATION.as_secs_f64())
         .clamp(0.0, 1.0);
-        self.from + (self.target - self.from) * t * t * (3.0 - 2.0 * t)
+        self.from + (self.target - self.from) * ease(t)
     }
 
     pub fn live(&self) -> bool {
@@ -164,6 +171,41 @@ mod tests {
             visuals.layers[0].weight(start - Duration::from_millis(1)),
             0.0
         );
+    }
+
+    #[test]
+    fn easing_curve_is_symmetric_monotonic_and_soft_at_both_ends() {
+        use super::ease;
+        assert_eq!(ease(0.0), 0.0);
+        assert_eq!(ease(1.0), 1.0);
+        assert_eq!(ease(0.5), 0.5);
+        let mut previous = 0.0;
+        for step in 0..=100 {
+            let t = f64::from(step) / 100.0;
+            let value = ease(t);
+            assert!(value >= previous, "curve must not reverse at {t}");
+            previous = value;
+            assert!(
+                (value + ease(1.0 - t) - 1.0).abs() < 1e-9,
+                "symmetric at {t}"
+            );
+        }
+        // Smoothstep would pass through 0.2/0.8; smootherstep trails and leads them.
+        assert!(ease(0.2) < 0.2);
+        assert!(ease(0.8) > 0.8);
+        // Small steps near the ends move less than the same step in the middle.
+        let start_step = ease(0.1) - ease(0.0);
+        let middle_step = ease(0.55) - ease(0.45);
+        assert!(start_step < middle_step);
+    }
+
+    #[test]
+    fn transition_pacing_covers_at_least_fourteen_sixty_hertz_frames() {
+        use super::{ANIMATION_FRAME, TRANSITION_DURATION};
+        assert!(TRANSITION_DURATION >= std::time::Duration::from_millis(240));
+        assert!(ANIMATION_FRAME <= std::time::Duration::from_millis(16));
+        let frames = TRANSITION_DURATION.as_millis() / ANIMATION_FRAME.as_millis();
+        assert!(frames >= 14, "only {frames} animation frames");
     }
 
     #[test]

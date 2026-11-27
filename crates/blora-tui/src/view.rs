@@ -7,7 +7,7 @@ use std::path::Path;
 
 use blora_policy::PermissionMode;
 use blora_session::{SessionProjection, TranscriptItem};
-use blora_storage::{ApprovalRecord, SessionSummary};
+use blora_storage::SessionSummary;
 use blora_types::Mode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
@@ -66,13 +66,27 @@ pub enum ProviderPane {
     Models,
 }
 
+#[derive(Clone, Debug)]
+pub struct RoutingConfirmation {
+    pub model_id: String,
+    pub queue: Vec<String>,
+    pub key_name: String,
+    pub key_id: String,
+    pub harness: Option<String>,
+}
+
 /// Model-provider switch dialog shown via `/provider` with no arguments.
 #[derive(Clone, Debug)]
 pub struct ProviderDialog {
     pub options: Vec<ProviderOption>,
     pub selected: usize,
+    pub search: String,
+    pub search_cursor: usize,
+    pub loading: bool,
+    pub error: Option<String>,
     pub pane: ProviderPane,
     pub model_selected: usize,
+    pub confirmation: Option<RoutingConfirmation>,
     pub fullscreen: bool,
     pub minimized: bool,
 }
@@ -116,10 +130,14 @@ pub struct AddProviderDialog {
     pub custom_id: String,
     pub custom_base: String,
     pub api_key: String,
+    pub device_code: Option<blora_crewrouter::DeviceCode>,
+    pub oauth_waiting: bool,
     pub format: blora_catalog::MessageFormat,
     pub preview_models: Vec<blora_catalog::CatalogModel>,
     pub resolved_base: String,
     pub error: Option<String>,
+    /// True while the remote provider catalog is being fetched.
+    pub loading: bool,
     pub fullscreen: bool,
     pub minimized: bool,
 }
@@ -304,8 +322,18 @@ pub struct GitStatusInfo {
     pub stashes: usize,
     pub clean: bool,
     pub raw: String,
+    pub files: Option<Vec<GitChangedFile>>,
     pub diff: String,
     pub log: String,
+}
+
+impl GitStatusInfo {
+    pub fn changed_files(&self) -> std::borrow::Cow<'_, [GitChangedFile]> {
+        match &self.files {
+            Some(files) => std::borrow::Cow::Borrowed(files),
+            None => std::borrow::Cow::Owned(git_changed_files(&self.raw)),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -325,6 +353,28 @@ pub struct GitDialog {
     pub feedback: Option<String>,
     pub fullscreen: bool,
     pub minimized: bool,
+}
+
+impl GitDialog {
+    pub fn new(info: GitStatusInfo) -> Self {
+        Self {
+            info,
+            page: 0,
+            selected: 0,
+            message: String::new(),
+            editing_message: false,
+            generating_message: false,
+            syncing: false,
+            excluded_files: Default::default(),
+            diff_path: None,
+            diff_text: String::new(),
+            diff_scroll: 0,
+            scroll: 0,
+            feedback: None,
+            fullscreen: false,
+            minimized: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -529,6 +579,7 @@ fn permission_description(mode: PermissionMode) -> String {
 
 #[derive(Clone)]
 pub struct FrameModel<'a> {
+    pub suppress_cursor: bool,
     pub dialog_stack: &'a [DialogId],
     pub workspace: &'a Path,
     pub sessions: &'a [SessionSummary],
@@ -538,7 +589,7 @@ pub struct FrameModel<'a> {
     pub mobile_drawer: MobileDrawer,
     pub drawer_progress: f64,
     pub projection: Option<&'a SessionProjection>,
-    pub pending: &'a [ApprovalRecord],
+    pub pending: &'a [crate::approval_backend::ApprovalSummary],
     pub input: &'a str,
     pub status: &'a str,
     pub notice: Option<&'a str>,
@@ -642,6 +693,7 @@ pub enum Hit {
     ProviderModelRow(usize),
     /// A row in the add-provider catalog list.
     AddProviderRow(usize),
+    AddProviderFormat(i8),
     /// A scheme row inside the theme picker.
     ThemeRow(usize),
     /// Auto / light / dark section tab (`0` auto, `1` light, `2` dark).
@@ -737,6 +789,8 @@ pub struct HitMap {
     pub tool_detail_rows: Vec<(Rect, usize)>,
     /// Catalog rows of the add-provider wizard.
     pub add_provider_rows: Vec<(Rect, usize)>,
+    /// Format-cycle arrows of the add-provider review step.
+    pub add_provider_formats: Vec<(Rect, i8)>,
     /// Scheme rows of the theme picker.
     pub theme_rows: Vec<(Rect, usize)>,
     /// Auto / light / dark section tabs.
@@ -885,6 +939,11 @@ impl HitMap {
         for (rect, idx) in &self.provider_rows {
             if contains(*rect, col, row) {
                 return Some(Hit::ProviderRow(*idx));
+            }
+        }
+        for (rect, delta) in &self.add_provider_formats {
+            if contains(*rect, col, row) {
+                return Some(Hit::AddProviderFormat(*delta));
             }
         }
         for (rect, idx) in &self.add_provider_rows {
@@ -1076,6 +1135,9 @@ pub struct SidebarState {
     active: Option<String>,
     workspace: Option<String>,
     height: u16,
+    pub(crate) notice_scroll: std::cell::Cell<usize>,
+    pub(crate) notice_max: std::cell::Cell<usize>,
+    notice_body: std::cell::RefCell<String>,
     drawer: std::cell::Cell<MobileDrawer>,
     drawer_progress: std::cell::Cell<f64>,
 }
@@ -1090,6 +1152,9 @@ impl Clone for SidebarState {
             active: self.active.clone(),
             workspace: self.workspace.clone(),
             height: self.height,
+            notice_scroll: self.notice_scroll.clone(),
+            notice_max: self.notice_max.clone(),
+            notice_body: self.notice_body.clone(),
             drawer: std::cell::Cell::new(self.drawer.get()),
             drawer_progress: std::cell::Cell::new(self.drawer_progress.get()),
         }
@@ -1561,13 +1626,18 @@ pub fn draw(
     let show_slash = slash::is_open(model.input);
     let mention_height = model.mentions.map_or(0, |mentions| mentions.height());
     let show_notice = !show_slash && mention_height == 0 && model.notice.is_some();
+    if model.notice.is_none() {
+        model.sidebar.notice_body.borrow_mut().clear();
+        model.sidebar.notice_scroll.set(0);
+        model.sidebar.notice_max.set(0);
+    }
     let show_paste = !show_slash && mention_height == 0 && model.paste_preview.is_some();
     let extra = if show_slash {
         u16::try_from(model.slash_hits.len().clamp(1, slash::MAX_VISIBLE)).unwrap_or(1)
     } else if mention_height > 0 {
         mention_height
     } else if show_notice {
-        u16::try_from(model.notice.map(line_count).unwrap_or(1).clamp(1, 12)).unwrap_or(1)
+        u16::try_from((model.notice.map(line_count).unwrap_or(1) + 1).clamp(2, 12)).unwrap_or(2)
     } else if show_paste {
         u16::try_from(model.paste_preview.map(line_count).unwrap_or(1).clamp(1, 6)).unwrap_or(1)
     } else {
@@ -1584,9 +1654,15 @@ pub fn draw(
         6
     };
     let keep_approval = show_approval && !tiny;
-    let minimum_overlay = u16::from(show_slash || mention_height > 0);
+    let minimum_overlay = u16::from(show_slash || mention_height > 0 || show_notice);
     let extra = if tiny {
-        minimum_overlay.min(1)
+        if show_notice {
+            extra
+                .min(area.height.saturating_sub(5))
+                .max(minimum_overlay)
+        } else {
+            minimum_overlay.min(1)
+        }
     } else {
         extra
             .min(area.height.saturating_sub(
@@ -1703,7 +1779,7 @@ pub fn draw(
         } else if let Some(mentions) = model.mentions.filter(|_| mention_height > 0) {
             crate::conversation::render_mentions(frame, inset(rect), mentions, &theme);
         } else if let Some(body) = model.notice {
-            render_notice(frame, rect, body, &theme);
+            render_scrollable_notice(frame, rect, body, &theme, model.sidebar);
         } else if let Some(body) = model.paste_preview {
             render_notice(frame, rect, body, &theme);
         }
@@ -1729,9 +1805,16 @@ pub fn draw(
                 width,
                 terminal_area.height,
             );
+            frame.render_widget(ratatui::widgets::Clear, panel_area);
+            frame.render_widget(Block::default().style(theme.base()), panel_area);
             panel.set_mobile_area(Some(panel_area));
             panel.draw(frame, model, panel_area);
-            let close = Rect::new(panel_area.x, panel_area.y, 1, 1);
+            let close = Rect::new(
+                panel_area.x.min(terminal_area.right().saturating_sub(1)),
+                panel_area.y,
+                1,
+                1,
+            );
             frame.render_widget(Paragraph::new("×").style(theme.fg(theme.rose)), close);
             hits.mobile_drawer_close = Some(close);
             hits.mobile_drawer_actions = panel.mobile_hits();
@@ -1835,6 +1918,7 @@ pub fn draw_animated(
     let mut hits = if let Some(model) = model {
         let mut base = model.clone();
         base.dialog_stack = &[];
+        base.suppress_cursor |= !visuals.layers.is_empty();
         draw(frame, &base, transcript_cache)
     } else {
         frame.render_widget(Block::default().style(theme.base()), area);
@@ -1844,9 +1928,19 @@ pub fn draw_animated(
         );
         HitMap::default()
     };
-    let depth: f64 = visuals.layers.iter().map(|layer| layer.weight(now)).sum();
-    dim_region(frame.buffer_mut(), area, depth, &theme);
     let count = visuals.layers.len();
+    if model.as_ref().is_some_and(|model| model.suppress_cursor) && count == 0 {
+        frame.set_cursor_position((area.x, area.y));
+    }
+    let depth: f64 = visuals
+        .layers
+        .iter()
+        .map(|layer| ease_backdrop_weight(layer.weight(now)))
+        .sum();
+    // Ease each modal's contribution before combining stack depth. This keeps a
+    // single fully-open modal at its established dim level, while the whole
+    // background changes continuously with a nonlinear curve.
+    dim_region(frame.buffer_mut(), area, depth, &theme);
     for index in 0..count {
         let above: f64 = visuals.layers[index + 1..]
             .iter()
@@ -1882,7 +1976,8 @@ pub fn draw_animated(
                 retheme_layer(&mut layer, old, theme);
             }
             let rect = layer.area;
-            let retain = (0.72_f64.powf(above) * (0.35 + 0.65 * visual.weight(now))).max(0.35);
+            let weight = visual.weight(now).clamp(0.0, 1.0);
+            let retain = (0.72_f64.powf(above.max(0.0)) * (0.35 + 0.65 * weight)).max(0.35);
             blend_region(&mut layer, rect, retain, &theme);
             copy_region(&layer, frame.buffer_mut());
         }
@@ -2473,8 +2568,10 @@ fn render_layer(
     } else if id == DialogId::AddProvider
         && let Some(dialog) = model.add_provider_dialog
     {
-        let dialog_hits = render_add_provider_dialog(frame, area, dialog, model.pointer, &theme);
+        let dialog_hits =
+            render_add_provider_dialog(frame, area, dialog, model.pointer, &theme, model.tick);
         hits.add_provider_rows = dialog_hits.add_provider_rows;
+        hits.add_provider_formats = dialog_hits.add_provider_formats;
         hits.traffic_lights = dialog_hits.traffic_lights;
         hits.modal_area = dialog_hits.modal_area;
     } else if id == DialogId::Theme
@@ -3000,13 +3097,21 @@ fn color_rgb(color: Color, fallback: Color) -> (u8, u8, u8) {
     }
 }
 
+fn ease_backdrop_weight(weight: f64) -> f64 {
+    let t = weight.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn dialog_backdrop_retain(depth: f64) -> f64 {
+    0.72_f64.powf(depth.max(0.0)).max(0.35)
+}
+
 fn dim_region(buffer: &mut ratatui::buffer::Buffer, area: Rect, depth: f64, theme: &Theme) {
-    if depth == 0.0 {
+    if depth <= 0.0 {
         return;
     }
     // Compute from the freshly rendered layer to keep redraws and closing reversible.
-    let retain = 0.72_f64.powf(depth.max(0.0)).max(0.35);
-    blend_region(buffer, area, retain, theme);
+    blend_region(buffer, area, dialog_backdrop_retain(depth), theme);
 }
 
 fn blend_region(buffer: &mut ratatui::buffer::Buffer, area: Rect, retain: f64, theme: &Theme) {
@@ -4806,8 +4911,29 @@ fn push_block(
     message_roles: bool,
     theme: &Theme,
 ) {
+    out.extend(role_block_lines(
+        role,
+        accent,
+        text,
+        width,
+        needle,
+        message_roles,
+        theme,
+    ));
+}
+
+pub(crate) fn role_block_lines(
+    role: &str,
+    accent: ratatui::style::Color,
+    text: &str,
+    width: usize,
+    needle: Option<&str>,
+    message_roles: bool,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     if message_roles {
-        out.push(Line::from(vec![
+        lines.push(Line::from(vec![
             Span::styled("┃ ", theme.fg(accent)),
             Span::styled(
                 role.to_owned(),
@@ -4816,7 +4942,8 @@ fn push_block(
         ]));
     }
     let body_width = width.saturating_sub(2).max(8);
-    out.extend(crate::markdown::render(text, body_width, needle, theme));
+    lines.extend(crate::markdown::render(text, body_width, needle, theme));
+    lines
 }
 
 fn highlight_spans(text: &str, needle: Option<&str>, theme: &Theme) -> Vec<Span<'static>> {
@@ -5016,6 +5143,57 @@ pub(crate) fn render_notice(frame: &mut Frame<'_>, area: Rect, body: &str, theme
     );
 }
 
+fn render_scrollable_notice(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    body: &str,
+    theme: &Theme,
+    state: &SidebarState,
+) {
+    if *state.notice_body.borrow() != body {
+        *state.notice_body.borrow_mut() = body.to_owned();
+        state.notice_scroll.set(0);
+    }
+    let inner = inset(area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut lines = Vec::new();
+    for line in body.lines() {
+        let mut current = String::new();
+        let mut width = 0;
+        for ch in line.chars() {
+            let cells = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if width + cells > inner.width as usize && !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                width = 0;
+            }
+            current.push(ch);
+            width += cells;
+        }
+        lines.push(current);
+    }
+    let capacity = inner.height.saturating_sub(1) as usize;
+    let max = lines.len().saturating_sub(capacity);
+    state.notice_max.set(max);
+    let offset = state.notice_scroll.get().min(max);
+    state.notice_scroll.set(offset);
+    let visible = lines
+        .iter()
+        .skip(offset)
+        .take(capacity)
+        .map(|line| Line::styled(line.clone(), theme.dim()))
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        Paragraph::new(visible).style(Style::default().bg(theme.bg_raised)),
+        Rect::new(inner.x, inner.y, inner.width, capacity as u16),
+    );
+    frame.render_widget(
+        Paragraph::new(format!("{}/{} PgUp/PgDn · Esc", offset + 1, max + 1)).style(theme.dim()),
+        Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+    );
+}
+
 /// PassPort login dialog, centered like the modal dialogs of the reference
 /// harness: rounded frame on a cleared background, mac-style traffic lights,
 /// dim body rows, and a bottom key hint (`esc = …`). Pure overlay: closing it
@@ -5143,7 +5321,75 @@ fn render_provider_dialog(
         return hits;
     }
     let inner = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
-    let (left_title, right_title, left, divider, right, hint_row) = if inner.width < 60 {
+    if let Some(confirm) = &dialog.confirmation {
+        let [message, queue, choices] = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Min(2),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "更新 CrewRouter Key「{}」的{}模型绑定？",
+                confirm.key_name,
+                if confirm.harness.is_some() {
+                    "DeepSeek Harness 专属"
+                } else {
+                    "默认"
+                }
+            ))
+            .style(theme.rose_bold()),
+            message,
+        );
+        frame.render_widget(
+            Paragraph::new(if confirm.harness.is_some() {
+                format!("模型 {} · 专属绑定不改变默认回退队列。", confirm.model_id)
+            } else {
+                format!(
+                    "模型 {} · 生效队列：{}\n复用该 Key 的其他客户端也会受到影响。",
+                    confirm.model_id,
+                    confirm.queue.join(" → ")
+                )
+            })
+            .style(theme.base()),
+            queue,
+        );
+        frame.render_widget(
+            Paragraph::new("Enter 确认更新 · Esc 取消".to_owned()).style(theme.mute()),
+            choices,
+        );
+        return hits;
+    }
+    let show_filter = !dialog.search.is_empty() || dialog.loading || dialog.error.is_some();
+    let [filter, body] = Layout::vertical([
+        Constraint::Length(if show_filter { 1 } else { 0 }),
+        Constraint::Min(1),
+    ])
+    .areas(inner);
+    if show_filter {
+        let filter_text = dialog
+            .error
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "筛选：{}{}",
+                    dialog.search,
+                    if dialog.loading { " 读取中…" } else { "" }
+                )
+            });
+        frame.render_widget(
+            Paragraph::new(ellipsize(&filter_text, filter.width as usize)).style(theme.fg(
+                if dialog.error.is_some() {
+                    theme.rust
+                } else {
+                    theme.text_dim
+                },
+            )),
+            filter,
+        );
+    }
+    let (left_title, right_title, left, divider, right, hint_row) = if body.width < 60 {
         let [left_title, left, right_title, right, hint_row] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
@@ -5151,7 +5397,7 @@ fn render_provider_dialog(
             Constraint::Min(1),
             Constraint::Length(1),
         ])
-        .areas(inner);
+        .areas(body);
         (
             left_title,
             right_title,
@@ -5166,7 +5412,7 @@ fn render_provider_dialog(
             Constraint::Min(0),
             Constraint::Length(1),
         ])
-        .areas(inner);
+        .areas(body);
         let columns = [
             Constraint::Percentage(42),
             Constraint::Length(1),
@@ -5187,6 +5433,12 @@ fn render_provider_dialog(
                 theme.dim()
             }),
             rect,
+        );
+    }
+    if !dialog.search.is_empty() && dialog.pane == ProviderPane::Providers {
+        frame.render_widget(
+            Paragraph::new(format!("筛选：{}", dialog.search)).style(theme.fg(theme.text_dim)),
+            hint_row,
         );
     }
     frame.render_widget(
@@ -5739,7 +5991,7 @@ pub fn git_primary_action(
     info: &GitStatusInfo,
     excluded: &std::collections::HashSet<String>,
 ) -> GitPrimaryAction {
-    let files = git_changed_files(&info.raw);
+    let files = info.changed_files();
     let count = files
         .iter()
         .filter(|file| !excluded.contains(&file.path))
@@ -5823,7 +6075,11 @@ fn render_git_commit_page(
                 .raw
                 .lines()
                 .next()
-                .unwrap_or("当前分支")
+                .unwrap_or(if dialog.info.branch.is_empty() {
+                    "当前分支"
+                } else {
+                    &dialog.info.branch
+                })
                 .trim_start_matches("## ")
         )
     } else {
@@ -5875,7 +6131,7 @@ fn render_git_commit_page(
             .add_modifier(Modifier::BOLD)
     };
     frame.render_widget(Paragraph::new(primary_label).style(primary_style), primary);
-    let files = git_changed_files(&dialog.info.raw);
+    let files = dialog.info.changed_files();
     let selected = files
         .iter()
         .filter(|file| !dialog.excluded_files.contains(&file.path))
@@ -6112,12 +6368,14 @@ fn render_add_provider_dialog(
     dialog: &AddProviderDialog,
     pointer: Option<(u16, u16)>,
     theme: &Theme,
+    tick: u64,
 ) -> HitMap {
     let mut hits = HitMap::default();
-    let compact_height = 18;
+    let crewrouter_setup = dialog.custom_id.eq_ignore_ascii_case("crewrouter");
+    let compact_height = if crewrouter_setup { 12 } else { 18 };
     let Some(frame_y) = dialog_outer(
         area,
-        64,
+        if crewrouter_setup { 58 } else { 64 },
         compact_height,
         dialog.fullscreen,
         dialog.minimized,
@@ -6125,6 +6383,11 @@ fn render_add_provider_dialog(
         return hits;
     };
     let title = match dialog.step {
+        AddProviderStep::Catalog if crewrouter_setup => "连接 CrewRouter · 专属设置".to_owned(),
+        AddProviderStep::CustomId if crewrouter_setup => "连接 CrewRouter · 连接说明".to_owned(),
+        AddProviderStep::CustomBase if crewrouter_setup => "连接 CrewRouter · 实例地址".to_owned(),
+        AddProviderStep::ApiKey if crewrouter_setup => "连接 CrewRouter · API Key".to_owned(),
+        AddProviderStep::Review if crewrouter_setup => "连接 CrewRouter · 确认".to_owned(),
         AddProviderStep::Catalog => {
             i18n::tr("dialog.add_provider.catalog", "添加供应商 · 选择来源")
         }
@@ -6155,8 +6418,15 @@ fn render_add_provider_dialog(
             let total = filtered.len().saturating_add(1);
             let [filter_row, list_body] =
                 Layout::vertical([Constraint::Length(1), Constraint::Min(2)]).areas(body);
-            let filter_shown = if dialog.filter.is_empty() {
+            let loading_suffix = if dialog.loading {
+                format!("  {} 正在加载供应商列表…", spinner(tick))
+            } else {
+                String::new()
+            };
+            let filter_shown = if dialog.filter.is_empty() && !dialog.loading {
                 "▏".to_owned()
+            } else if dialog.filter.is_empty() {
+                String::new()
             } else {
                 format!("{}▏", dialog.filter)
             };
@@ -6164,6 +6434,7 @@ fn render_add_provider_dialog(
                 Paragraph::new(Line::from(vec![
                     Span::styled(" 筛选  ", theme.mute()),
                     Span::styled(filter_shown, theme.fg(theme.text)),
+                    Span::styled(loading_suffix, theme.fg(theme.sage)),
                 ]))
                 .style(theme.base()),
                 filter_row,
@@ -6222,6 +6493,9 @@ fn render_add_provider_dialog(
                 frame.render_widget(Paragraph::new(line).style(theme.base()), rect);
             }
         }
+        AddProviderStep::CustomId if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
+            frame.render_widget(Paragraph::new("CrewRouter 专属连接向导\n\n下一步填写服务实例的根地址（如 https://router.example.com），不附加 /v1。\n\n继续后会单独输入 API Key；已连接时保留字段为空即可重新验证或更新模型库。\n远程服务必须使用 HTTPS。".to_owned()).style(theme.base()), body);
+        }
         AddProviderStep::CustomId => {
             paint_prompt_block(
                 frame,
@@ -6230,6 +6504,26 @@ fn render_add_provider_dialog(
                 &dialog.custom_id,
                 "crewrouter",
                 "小写字母、数字、连字符或下划线",
+                theme,
+            );
+        }
+        AddProviderStep::CustomBase if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
+            let existing = blora_crewrouter::load_connection().ok().flatten();
+            let url = if dialog.custom_base.is_empty() {
+                existing
+                    .as_ref()
+                    .map(|connection| connection.base_url.as_str())
+                    .unwrap_or("")
+            } else {
+                dialog.custom_base.as_str()
+            };
+            paint_prompt_block(
+                frame,
+                body,
+                "CrewRouter 实例根 URL",
+                url,
+                "https://router.example.com",
+                "只填服务根地址；不要添加 /v1。远端必须 HTTPS。",
                 theme,
             );
         }
@@ -6257,6 +6551,26 @@ fn render_add_provider_dialog(
                 theme,
             );
         }
+        AddProviderStep::ApiKey if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
+            if let Some(device) = dialog.device_code.as_ref() {
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "CrewRouter OAuth 设备码登录\n\n请访问：{}\n\n在浏览器输入设备码：{}\n\n{}",
+                        device.verification_uri,
+                        device.user_code,
+                        if dialog.oauth_waiting {
+                            "等待浏览器完成授权…（Esc 取消）"
+                        } else {
+                            "提交授权后回到此处，Enter 轮询状态"
+                        }
+                    ))
+                    .style(theme.base()),
+                    body,
+                );
+            } else {
+                frame.render_widget(Paragraph::new("CrewRouter 连接方式\n\nEnter：使用 OAuth 设备码登录（推荐）\n\nTab：改用 API Key 直接连接".to_owned()).style(theme.base()), body);
+            }
+        }
         AddProviderStep::ApiKey => {
             let masked: String = dialog.api_key.chars().map(|_| '•').collect();
             paint_prompt_block(
@@ -6265,7 +6579,11 @@ fn render_add_provider_dialog(
                 "API key",
                 &masked,
                 "",
-                "只保存在本机 ~/.config/blora/providers.json",
+                if dialog.custom_id.eq_ignore_ascii_case("crewrouter") {
+                    "只保存在本机 CrewRouter 配置文件（Unix 0600）"
+                } else {
+                    "只保存在本机 ~/.config/blora/providers.json"
+                },
                 theme,
             );
         }
@@ -6276,7 +6594,20 @@ fn render_add_provider_dialog(
                 Constraint::Min(2),
             ])
             .areas(body);
-            hits.add_provider_rows.push((format_row, 0));
+            // Only the ← / → glyphs cycle the format. The whole row used to be
+            // one hit target, so hovering anywhere on it cycled the format on
+            // every mouse move and fired a model fetch each time.
+            let label_width = dialog.format.label().width() as u16;
+            let left_arrow = Rect::new(format_row.x.saturating_add(7), format_row.y, 2, 1);
+            let right_arrow = Rect::new(
+                format_row.x.saturating_add(9).saturating_add(label_width),
+                format_row.y,
+                2,
+                1,
+            )
+            .intersection(format_row);
+            hits.add_provider_formats.push((left_arrow, -1));
+            hits.add_provider_formats.push((right_arrow, 1));
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(" 格式  ", theme.mute()),
@@ -6698,7 +7029,9 @@ fn render_composer(
     frame.render_widget(Paragraph::new(line).style(theme.base()), info);
 
     let cursor_x = prompt.x.saturating_add(2).saturating_add(cursor_col);
-    if cursor_x < prompt.x.saturating_add(prompt.width)
+    if !model.suppress_cursor
+        && model.dialog_stack.is_empty()
+        && cursor_x < prompt.x.saturating_add(prompt.width)
         && !model.right_panel.is_some_and(|panel| panel.focused)
     {
         frame.set_cursor_position(Position::new(cursor_x, prompt.y));
@@ -7169,6 +7502,7 @@ mod tests {
         assert!(projection.pending_input.is_some());
         let mut model = FrameModel {
             dialog_stack: &[],
+            suppress_cursor: false,
             workspace: Path::new("/tmp"),
             sessions: &[],
             index: 0,
@@ -7313,6 +7647,7 @@ mod tests {
             let stack = [DialogId::Question];
             let model = FrameModel {
                 dialog_stack: &stack,
+                suppress_cursor: true,
                 workspace: &dir,
                 sessions: &[],
                 index: 0,
@@ -7395,6 +7730,7 @@ mod tests {
     #[test]
     fn harness_mobile_hits_disabled_gray_and_controls() {
         let mut model = FrameModel {
+            suppress_cursor: false,
             dialog_stack: &[],
             workspace: Path::new("/tmp"),
             sessions: &[],
@@ -7558,6 +7894,7 @@ mod tests {
     #[test]
     fn permission_window_rendering_and_hits_at_mobile_sizes() {
         let mut model = FrameModel {
+            suppress_cursor: false,
             dialog_stack: &[],
             workspace: Path::new("/tmp"),
             sessions: &[],
@@ -7928,6 +8265,7 @@ mod tests {
                     stashes: 0,
                     clean: true,
                     raw: String::new(),
+                    files: None,
                     diff: String::new(),
                     log: String::new(),
                 },
@@ -7994,6 +8332,7 @@ mod tests {
                 stashes: 0,
                 clean: false,
                 raw: "## main\nM  src/main.rs\n M src/view.rs\n?? notes.txt".into(),
+                files: None,
                 diff: String::new(),
                 log: String::new(),
             },
@@ -8047,7 +8386,7 @@ mod tests {
         for (row, index) in &hits.git_files {
             assert_eq!(hits.hit(row.x, row.y), Some(Hit::GitFile(*index)));
         }
-        let files = git_changed_files(&dialog.info.raw);
+        let files = dialog.info.changed_files();
         assert!(files[0].staged);
         assert!(!files[1].staged);
         let mut with_diff = dialog.clone();
@@ -8089,6 +8428,7 @@ mod tests {
             stashes: 0,
             clean: false,
             raw: "## main\n M src/lib.rs\n?? notes.txt".into(),
+            files: None,
             diff: String::new(),
             log: String::new(),
         };
@@ -8127,6 +8467,7 @@ mod tests {
                 stashes: 0,
                 clean: false,
                 raw: "## main\n M test.rs".into(),
+                files: None,
                 diff: String::new(),
                 log: String::new(),
             },
@@ -8189,6 +8530,7 @@ mod tests {
             stashes: 2,
             clean: true,
             raw: String::new(),
+            files: None,
             diff: String::new(),
             log: String::new(),
         };
@@ -8319,6 +8661,7 @@ mod tests {
         sidebar: &'a SidebarState,
     ) -> FrameModel<'a> {
         FrameModel {
+            suppress_cursor: false,
             dialog_stack: &[],
             workspace: Path::new("/tmp"),
             sessions,
@@ -8468,6 +8811,36 @@ mod tests {
     }
 
     #[test]
+    fn tiny_notice_wraps_and_scrolls_to_last_line() {
+        let sidebar = SidebarState::default();
+        let mut model = sidebar_model(&[], &sidebar);
+        model.notice = Some(
+            "[session]\n中文很长的命令输出需要换行并且保持完整\nsecond\nthird\nLAST_NOTICE_LINE",
+        );
+        let (_, hits) = sidebar_frame(24, 10, &model);
+        assert!(hits.notice && hits.overlay.is_some());
+        assert!(sidebar.notice_max.get() > 0);
+        sidebar.notice_scroll.set(sidebar.notice_max.get());
+        let (terminal, _) = sidebar_frame(24, 10, &model);
+        assert!(frame_text(&terminal).contains("LAST_NOTICE_LINE"));
+        model.notice = Some("new output");
+        let (terminal, _) = sidebar_frame(24, 10, &model);
+        assert_eq!(sidebar.notice_scroll.get(), 0);
+        assert!(frame_text(&terminal).contains("new output"));
+    }
+
+    #[test]
+    fn zero_width_right_drawer_keeps_close_inside_frame() {
+        let sidebar = SidebarState::default();
+        let mut model = sidebar_model(&[], &sidebar);
+        let panel = crate::right_panel::RightPanel::default();
+        model.right_panel = Some(&panel);
+        model.mobile_drawer = MobileDrawer::Right;
+        let (_, hits) = sidebar_frame(24, 10, &model);
+        assert!(hits.mobile_drawer_close.unwrap().right() <= 24);
+    }
+
+    #[test]
     fn right_drawer_is_reachable_at_every_hidden_panel_size() {
         let sidebar = SidebarState::default();
         let mut model = sidebar_model(&[], &sidebar);
@@ -8544,6 +8917,7 @@ mod tests {
     #[test]
     fn tiny_mobile_canvas_keeps_composer_and_actions_inside_terminal() {
         let mut model = FrameModel {
+            suppress_cursor: false,
             dialog_stack: &[],
             workspace: Path::new("/tmp"),
             sessions: &[],
@@ -8747,6 +9121,7 @@ mod tests {
                 status: blora_types::SessionStatus::Active,
                 updated_at: chrono::Utc::now(),
                 last_sequence: 1,
+                latest_run_status: None,
             })
             .collect()
     }
@@ -9455,8 +9830,13 @@ mod tests {
                 },
             ],
             selected: 0,
+            search: String::new(),
+            search_cursor: 0,
+            loading: false,
+            error: None,
             pane: ProviderPane::Providers,
             model_selected: 0,
+            confirmation: None,
             fullscreen: false,
             minimized: false,
         }
@@ -9584,12 +9964,28 @@ mod tests {
         dialog: &AddProviderDialog,
         pointer: Option<(u16, u16)>,
     ) -> (Vec<String>, HitMap) {
+        render_add_provider_with_hits_at_tick(area, dialog, pointer, 0)
+    }
+
+    fn render_add_provider_with_hits_at_tick(
+        area: Rect,
+        dialog: &AddProviderDialog,
+        pointer: Option<(u16, u16)>,
+        tick: u64,
+    ) -> (Vec<String>, HitMap) {
         let backend = TestBackend::new(area.width, area.height);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut hits = HitMap::default();
         terminal
             .draw(|frame| {
-                hits = render_add_provider_dialog(frame, area, dialog, pointer, &Theme::current());
+                hits = render_add_provider_dialog(
+                    frame,
+                    area,
+                    dialog,
+                    pointer,
+                    &Theme::current(),
+                    tick,
+                );
             })
             .unwrap();
         let mut lines = Vec::new();
@@ -9610,6 +10006,43 @@ mod tests {
     }
 
     #[test]
+    fn crewrouter_setup_dialog_stays_compact_across_steps() {
+        let area = Rect::new(0, 0, 100, 30);
+        for step in [
+            AddProviderStep::Catalog,
+            AddProviderStep::CustomId,
+            AddProviderStep::CustomBase,
+            AddProviderStep::ApiKey,
+        ] {
+            let dialog = AddProviderDialog {
+                step,
+                catalog: Vec::new(),
+                selected: 0,
+                filter: String::new(),
+                custom_id: "crewrouter".into(),
+                custom_base: String::new(),
+                api_key: String::new(),
+                device_code: None,
+                oauth_waiting: false,
+                format: blora_catalog::MessageFormat::Openai,
+                preview_models: Vec::new(),
+                resolved_base: String::new(),
+                error: None,
+                loading: false,
+                fullscreen: false,
+                minimized: false,
+            };
+            let (_, hits) = render_add_provider_with_hits(area, &dialog, None);
+            let modal = hits.modal_area.expect("modal frame");
+            assert_eq!(modal.height, 12, "{step:?} height");
+            assert!(
+                modal.width < 64,
+                "CrewRouter dialog should be narrower than generic wizard"
+            );
+        }
+    }
+
+    #[test]
     fn add_provider_lists_custom_first() {
         let dialog = AddProviderDialog {
             step: AddProviderStep::Catalog,
@@ -9626,10 +10059,13 @@ mod tests {
             custom_id: String::new(),
             custom_base: String::new(),
             api_key: String::new(),
+            device_code: None,
+            oauth_waiting: false,
             format: blora_catalog::MessageFormat::Openai,
             preview_models: Vec::new(),
             resolved_base: String::new(),
             error: None,
+            loading: false,
             fullscreen: false,
             minimized: false,
         };
@@ -9644,6 +10080,46 @@ mod tests {
             hits.hit(hits.add_provider_rows[0].0.x, hits.add_provider_rows[0].0.y),
             Some(Hit::AddProviderRow(0))
         );
+    }
+
+    #[test]
+    fn add_provider_loading_shows_animated_spinner() {
+        let dialog = AddProviderDialog {
+            step: AddProviderStep::Catalog,
+            catalog: Vec::new(),
+            selected: 0,
+            filter: String::new(),
+            custom_id: String::new(),
+            custom_base: String::new(),
+            api_key: String::new(),
+            device_code: None,
+            oauth_waiting: false,
+            format: blora_catalog::MessageFormat::Openai,
+            preview_models: Vec::new(),
+            resolved_base: String::new(),
+            error: None,
+            loading: true,
+            fullscreen: false,
+            minimized: false,
+        };
+        let (first, _) = render_add_provider_with_hits(Rect::new(0, 0, 80, 24), &dialog, None);
+        let mut next = None;
+        for tick in 1..40 {
+            let (lines, _) =
+                render_add_provider_with_hits_at_tick(Rect::new(0, 0, 80, 24), &dialog, None, tick);
+            if lines != first {
+                next = Some(lines);
+                break;
+            }
+        }
+        let first_text = first.iter().map(|line| flatten(line)).collect::<String>();
+        let next_text = next
+            .expect("spinner frame should change")
+            .iter()
+            .map(|line| flatten(line))
+            .collect::<String>();
+        assert!(first_text.contains("正在加载供应商列表"));
+        assert_ne!(first_text, next_text);
     }
 
     #[test]
@@ -9677,10 +10153,13 @@ mod tests {
             custom_id: String::new(),
             custom_base: String::new(),
             api_key: String::new(),
+            device_code: None,
+            oauth_waiting: false,
             format: blora_catalog::MessageFormat::Openai,
             preview_models: Vec::new(),
             resolved_base: String::new(),
             error: None,
+            loading: false,
             fullscreen: false,
             minimized: false,
         };
@@ -9708,6 +10187,9 @@ mod tests {
             custom_id: "crewrouter".to_owned(),
             custom_base: "https://router.bloret.net".to_owned(),
             api_key: "sk-test".to_owned(),
+            device_code: None,
+            oauth_waiting: false,
+            loading: false,
             format: blora_catalog::MessageFormat::Openai,
             preview_models: vec![
                 blora_catalog::CatalogModel {
@@ -9732,6 +10214,46 @@ mod tests {
         assert!(joined.contains("fusion"));
         assert!(joined.contains("OpenAIChatCompletions"));
         assert!(joined.contains("enter保存"));
+    }
+
+    #[test]
+    fn add_provider_review_hover_does_not_cycle_format() {
+        let dialog = AddProviderDialog {
+            step: AddProviderStep::Review,
+            catalog: Vec::new(),
+            selected: 0,
+            filter: String::new(),
+            custom_id: "crewrouter".to_owned(),
+            custom_base: "https://router.bloret.net".to_owned(),
+            api_key: "sk-test".to_owned(),
+            device_code: None,
+            oauth_waiting: false,
+            loading: false,
+            format: blora_catalog::MessageFormat::Openai,
+            preview_models: Vec::new(),
+            resolved_base: "https://router.bloret.net/v1".to_owned(),
+            error: None,
+            fullscreen: false,
+            minimized: false,
+        };
+        let (lines, hits) = render_add_provider_with_hits(Rect::new(0, 0, 80, 24), &dialog, None);
+        assert_eq!(hits.add_provider_formats.len(), 2);
+        let (left, left_delta) = hits.add_provider_formats[0];
+        let (right, right_delta) = hits.add_provider_formats[1];
+        assert_eq!((left_delta, right_delta), (-1, 1));
+        assert_eq!(hits.hit(left.x, left.y), Some(Hit::AddProviderFormat(-1)));
+        assert_eq!(hits.hit(right.x, right.y), Some(Hit::AddProviderFormat(1)));
+        // The label between the arrows must not be a hit target: hovering the
+        // row used to cycle the format and refetch models on every move.
+        let label_x = left.x + 2;
+        assert_eq!(hits.hit(label_x, left.y), None);
+        assert!(
+            lines
+                .iter()
+                .map(|line| flatten(line))
+                .any(|line| line.contains("格式") && line.contains("OpenAIChatCompletions")),
+            "format row still renders its label"
+        );
     }
 
     #[test]
@@ -9974,6 +10496,7 @@ mod tests {
     #[test]
     fn mobile_canvas_keeps_controls_visible_and_slash_hits_aligned() {
         let mut model = FrameModel {
+            suppress_cursor: false,
             dialog_stack: &[],
             workspace: Path::new("/tmp"),
             sessions: &[],
@@ -10188,6 +10711,29 @@ mod dialog_layer_tests {
     use super::*;
 
     #[test]
+    fn backdrop_brightness_is_continuous_nonlinear_and_bounded() {
+        assert_eq!(ease_backdrop_weight(0.0), 0.0);
+        assert_eq!(ease_backdrop_weight(0.5), 0.5);
+        assert_eq!(ease_backdrop_weight(1.0), 1.0);
+        assert_eq!(ease_backdrop_weight(-0.1), 0.0);
+        assert_eq!(ease_backdrop_weight(1.1), 1.0);
+        let mut previous = 0.0;
+        for step in 0..=100 {
+            let t = f64::from(step) / 100.0;
+            let eased = ease_backdrop_weight(t);
+            assert!(eased >= previous && eased <= 1.0);
+            assert!((eased + ease_backdrop_weight(1.0 - t) - 1.0).abs() < 1e-9);
+            previous = eased;
+        }
+        assert_eq!(dialog_backdrop_retain(0.0), 1.0);
+        assert_eq!(dialog_backdrop_retain(-1.0), 1.0);
+        let start = dialog_backdrop_retain(0.2);
+        let end = dialog_backdrop_retain(1.0);
+        assert!(1.0 > start && start > end && end >= 0.35);
+        assert_ne!(ease_backdrop_weight(0.2), 0.2);
+    }
+
+    #[test]
     fn fractional_depth_and_window_visibility_are_continuous_and_clipped() {
         for dark in [true, false] {
             let theme = Theme::of(theme::Palette::Coral, dark);
@@ -10366,8 +10912,13 @@ mod dialog_layer_tests {
         let provider = ProviderDialog {
             options: vec![],
             selected: 0,
+            search: String::new(),
+            search_cursor: 0,
+            loading: false,
+            error: None,
             pane: ProviderPane::Providers,
             model_selected: 0,
+            confirmation: None,
             fullscreen: false,
             minimized: false,
         };
@@ -10378,6 +10929,7 @@ mod dialog_layer_tests {
             minimized: false,
         };
         let mut model = FrameModel {
+            suppress_cursor: false,
             dialog_stack: &[],
             workspace: Path::new("/tmp"),
             sessions: &[],
@@ -10435,7 +10987,11 @@ mod dialog_layer_tests {
                 })
                 .unwrap();
             let base = terminal.backend().buffer().clone();
+            // The composer normally owns the cursor; opening any stacked dialog
+            // must hide it instead of letting it jump between page/editor fields.
+            assert!(terminal.backend().buffer().area.width > 0);
             model.dialog_stack = &[DialogId::Provider, DialogId::Settings];
+            model.suppress_cursor = true;
             terminal
                 .draw(|f| {
                     hits = draw(f, &model, &mut cache);

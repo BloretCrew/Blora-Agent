@@ -15,9 +15,10 @@ mod users;
 pub use approvals::ApprovalRecord;
 pub use search::{SearchMatch, SearchPage};
 pub use sqlite::{
-    ArtifactRecord, CreateSession, GoalRecord, MemoryRecord, SessionSpan, SessionSummary,
-    SqliteStore, TeamAttachmentRecord, TeamColumnRecord, TeamLinkRecord, TeamRecord,
-    TeamTaskRecord, UsageActivity, UsageSample, UsageTotals, WorkflowRecord, WorkflowRunRecord,
+    ArtifactRecord, CreateSession, GoalRecord, MemoryRecord, RunRequestRecord, SessionSpan,
+    SessionSummary, SqliteStore, TeamAttachmentRecord, TeamColumnRecord, TeamLinkRecord,
+    TeamRecord, TeamTaskRecord, UsageActivity, UsageSample, UsageTotals, WorkflowRecord,
+    WorkflowRunRecord,
 };
 pub use store::{InMemoryStore, RuntimeStore};
 pub use tasks::{AgentRecord, CreateTask, TaskRecord};

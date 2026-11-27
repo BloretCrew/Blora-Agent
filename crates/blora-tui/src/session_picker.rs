@@ -238,6 +238,96 @@ mod tests {
     use blora_types::Mode;
 
     #[test]
+    fn runtime_picker_session_backend_returns_runtime_owned_rows() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let session_id = store
+            .create_session(CreateSession {
+                title: Some("runtime-row".to_owned()),
+                workspace_path: "/runtime/workspace".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let runtime = blora_runtime::Runtime::new(store);
+        let rows = SessionPickerBackend::session_summaries(&runtime).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, session_id);
+        assert_eq!(rows[0].workspace_path, "/runtime/workspace");
+    }
+
+    #[test]
+    fn daemon_picker_session_backend_decodes_all_rows_or_fails_as_a_whole() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for body in [
+                r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
+                r#"[{"id":"ses_picker","title":"picker","workspace_path":"/workspace/picker","mode":"code","status":"active","updated_at":"2026-11-26T01:00:00Z","last_sequence":9,"run_status":"running"}]"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_picker_http_request(&mut stream);
+                if request.starts_with("GET /api/sessions ") {
+                    assert!(
+                        request
+                            .to_ascii_lowercase()
+                            .contains("authorization: bearer picker-token")
+                    );
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let daemon = blora_tui_daemon_client_fixture(endpoint);
+        let rows = SessionPickerBackend::session_summaries(&daemon).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id.as_str(), "ses_picker");
+        assert_eq!(rows[0].workspace_path, "/workspace/picker");
+        assert_eq!(rows[0].mode, blora_types::Mode::Code);
+        assert_eq!(rows[0].status, blora_types::SessionStatus::Active);
+        assert_eq!(rows[0].last_sequence, 9);
+        assert_eq!(rows[0].latest_run_status.as_deref(), Some("running"));
+        server.join().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for body in [
+                r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
+                r#"[{"id":"ses_picker","title":"picker","workspace_path":"/workspace/picker","mode":"future_mode","status":"active","updated_at":"2026-11-26T01:00:00Z","last_sequence":9}]"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _request = read_picker_http_request(&mut stream);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let daemon = blora_tui_daemon_client_fixture(endpoint);
+        assert!(SessionPickerBackend::session_summaries(&daemon).is_err());
+        server.join().unwrap();
+    }
+
+    fn blora_tui_daemon_client_fixture(
+        endpoint: std::net::SocketAddr,
+    ) -> crate::daemon_client::DaemonClient {
+        crate::daemon_client::DaemonClient::connect_with_token(
+            endpoint,
+            Some("picker-token".to_owned()),
+        )
+        .unwrap()
+    }
+
+    fn read_picker_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).unwrap();
+            bytes.push(byte[0]);
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
     fn worker_delivers_real_batches_and_cancels_a_full_queue() {
         let store = SqliteStore::open_in_memory().unwrap();
         let id = store
@@ -355,6 +445,16 @@ mod tests {
     }
 
     #[test]
+    fn runtime_backend_rejects_daemon_opaque_cursor() {
+        let runtime = blora_runtime::Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let cursor = SearchCursor::Opaque("daemon-cursor".to_owned());
+        assert!(
+            SessionPickerBackend::session_search_page(&runtime, "needle", 20, Some(&cursor),)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn staged_results_preserve_selection_and_ignore_old_queries() {
         let store = SqliteStore::open_in_memory().unwrap();
         let a = store
@@ -401,6 +501,133 @@ mod tests {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum SearchCursor {
+    Runtime { at: String, rowid: i64 },
+    Opaque(String),
+}
+
+pub trait SessionPickerBackend: Send + Sync {
+    fn session_summaries(&self) -> Result<Vec<SessionSummary>, String>;
+
+    fn session_message_previews(
+        &self,
+        session_ids: &[SessionId],
+    ) -> Result<Vec<(SessionId, u64, Option<String>)>, String>;
+
+    fn session_search_page(
+        &self,
+        query: &str,
+        limit: usize,
+        cursor: Option<&SearchCursor>,
+    ) -> Result<(Vec<blora_storage::SearchMatch>, Option<SearchCursor>), String>;
+}
+
+impl SessionPickerBackend for blora_runtime::Runtime {
+    fn session_summaries(&self) -> Result<Vec<SessionSummary>, String> {
+        blora_runtime::Runtime::list_sessions(self).map_err(|error| error.to_string())
+    }
+
+    fn session_message_previews(
+        &self,
+        session_ids: &[SessionId],
+    ) -> Result<Vec<(SessionId, u64, Option<String>)>, String> {
+        blora_runtime::Runtime::session_message_previews(self, session_ids)
+            .map_err(|error| error.to_string())
+    }
+
+    fn session_search_page(
+        &self,
+        query: &str,
+        limit: usize,
+        cursor: Option<&SearchCursor>,
+    ) -> Result<(Vec<blora_storage::SearchMatch>, Option<SearchCursor>), String> {
+        let runtime_cursor = match cursor {
+            Some(SearchCursor::Runtime { at, rowid }) => Some((at.clone(), *rowid)),
+            Some(SearchCursor::Opaque(_)) => {
+                return Err("opaque daemon cursor cannot be used with local Runtime".to_owned());
+            }
+            None => None,
+        };
+        let (hits, next) = blora_runtime::Runtime::session_search_page(
+            self,
+            query,
+            limit,
+            runtime_cursor.as_ref(),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((
+            hits,
+            next.map(|(at, rowid)| SearchCursor::Runtime { at, rowid }),
+        ))
+    }
+}
+
+impl SessionPickerBackend for crate::daemon_client::DaemonClient {
+    fn session_summaries(&self) -> Result<Vec<SessionSummary>, String> {
+        self.list_session_summaries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|summary| {
+                Ok(SessionSummary {
+                    id: SessionId::parse(&summary.id).map_err(|error| error.to_string())?,
+                    title: summary.title,
+                    workspace_path: summary.workspace_path,
+                    mode: blora_types::Mode::parse(&summary.mode)
+                        .map_err(|error| error.to_string())?,
+                    status: blora_types::SessionStatus::parse(&summary.status)
+                        .map_err(|error| error.to_string())?,
+                    updated_at: chrono::DateTime::parse_from_rfc3339(&summary.updated_at)
+                        .map_err(|error| error.to_string())?
+                        .with_timezone(&chrono::Utc),
+                    last_sequence: summary.last_sequence,
+                    latest_run_status: summary.run_status,
+                })
+            })
+            .collect()
+    }
+
+    fn session_message_previews(
+        &self,
+        session_ids: &[SessionId],
+    ) -> Result<Vec<(SessionId, u64, Option<String>)>, String> {
+        let ids = session_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        crate::daemon_client::DaemonClient::session_previews(self, &ids)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|item| {
+                Ok((
+                    SessionId::parse(item.id).map_err(|error| error.to_string())?,
+                    item.last_sequence,
+                    item.preview,
+                ))
+            })
+            .collect()
+    }
+
+    fn session_search_page(
+        &self,
+        query: &str,
+        limit: usize,
+        cursor: Option<&SearchCursor>,
+    ) -> Result<(Vec<blora_storage::SearchMatch>, Option<SearchCursor>), String> {
+        let opaque = match cursor {
+            Some(SearchCursor::Opaque(value)) => Some(value.as_str()),
+            Some(SearchCursor::Runtime { .. }) => {
+                return Err("local Runtime cursor cannot be used with daemon".to_owned());
+            }
+            None => None,
+        };
+        let page =
+            crate::daemon_client::DaemonClient::search_sessions_page(self, query, limit, opaque)
+                .map_err(|error| error.to_string())?;
+        Ok((page.hits, page.next_cursor.map(SearchCursor::Opaque)))
+    }
+}
+
 pub struct Request {
     generation: u64,
     query: Option<String>,
@@ -414,8 +641,8 @@ pub enum Update {
     Previews(u64, Vec<(SessionId, u64, Option<String>)>),
 }
 
-pub fn work(
-    runtime: &blora_runtime::Runtime,
+pub fn work<B: SessionPickerBackend + ?Sized>(
+    runtime: &B,
     request: Request,
     epoch: &std::sync::atomic::AtomicU64,
     tx: std::sync::mpsc::SyncSender<Update>,
@@ -456,7 +683,7 @@ pub fn work(
     let Some(query) = request.query else {
         return;
     };
-    let mut cursor = None;
+    let mut cursor: Option<SearchCursor> = None;
     while current() {
         match runtime.session_search_page(&query, 20, cursor.as_ref()) {
             Ok((hits, next)) => {
@@ -484,9 +711,142 @@ pub fn work(
     }
 }
 
-pub struct CancelOnDrop<'a>(pub &'a std::sync::atomic::AtomicU64);
-impl Drop for CancelOnDrop<'_> {
+pub struct PickerCoordinator {
+    epoch: std::sync::atomic::AtomicU64,
+    tx: std::sync::mpsc::SyncSender<Update>,
+    rx: std::sync::mpsc::Receiver<Update>,
+}
+
+impl Drop for PickerCoordinator {
     fn drop(&mut self) {
-        self.0.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        self.invalidate();
+    }
+}
+
+impl PickerCoordinator {
+    pub fn new(queue_capacity: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(queue_capacity.max(1));
+        Self {
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            tx,
+            rx,
+        }
+    }
+
+    pub fn next_generation(&self) -> u64 {
+        let current = self.epoch.load(std::sync::atomic::Ordering::Relaxed);
+        let next = current.wrapping_add(1).max(1);
+        self.epoch.store(next, std::sync::atomic::Ordering::Relaxed);
+        next
+    }
+
+    pub fn invalidate(&self) {
+        self.epoch
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn drain(&self) -> impl Iterator<Item = Update> + '_ {
+        std::iter::from_fn(|| self.rx.try_recv().ok())
+    }
+
+    pub fn spawn<'scope, B: SessionPickerBackend + ?Sized>(
+        &'scope self,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        backend: &'scope B,
+        request: Request,
+    ) -> std::thread::ScopedJoinHandle<'scope, ()> {
+        let epoch = &self.epoch;
+        let tx = self.tx.clone();
+        scope.spawn(move || work(backend, request, epoch, tx))
+    }
+}
+
+#[cfg(test)]
+mod coordinator_tests {
+    use super::*;
+
+    #[test]
+    fn coordinator_generations_are_monotonic_and_invalidation_cancels_old_work() {
+        let coordinator = PickerCoordinator::new(2);
+        let first = coordinator.next_generation();
+        let second = coordinator.next_generation();
+        assert!(second > first);
+        coordinator.invalidate();
+        assert_eq!(
+            coordinator.epoch.load(std::sync::atomic::Ordering::Relaxed),
+            u64::MAX
+        );
+    }
+
+    struct FakeBackend {
+        sessions: Vec<SessionSummary>,
+    }
+
+    impl SessionPickerBackend for FakeBackend {
+        fn session_summaries(&self) -> Result<Vec<SessionSummary>, String> {
+            Ok(self.sessions.clone())
+        }
+
+        fn session_message_previews(
+            &self,
+            session_ids: &[SessionId],
+        ) -> Result<Vec<(SessionId, u64, Option<String>)>, String> {
+            Ok(session_ids
+                .iter()
+                .cloned()
+                .map(|id| (id, 1, Some("coordinator preview".to_owned())))
+                .collect())
+        }
+
+        fn session_search_page(
+            &self,
+            _query: &str,
+            _limit: usize,
+            _cursor: Option<&SearchCursor>,
+        ) -> Result<(Vec<blora_storage::SearchMatch>, Option<SearchCursor>), String> {
+            Ok((
+                vec![blora_storage::SearchMatch {
+                    session_id: self.sessions[0].id.to_string(),
+                    title: self.sessions[0].title.clone(),
+                    kind: "user".to_owned(),
+                    at: String::new(),
+                    snippet: "needle in message".to_owned(),
+                }],
+                None,
+            ))
+        }
+    }
+
+    #[test]
+    fn coordinator_drives_backend_search_without_owning_ui_state() {
+        let backend = FakeBackend {
+            sessions: vec![SessionSummary {
+                id: SessionId::generate(),
+                title: Some("coordinator session".to_owned()),
+                workspace_path: "/tmp/coordinator".to_owned(),
+                mode: blora_types::Mode::Code,
+                status: blora_types::SessionStatus::Active,
+                updated_at: chrono::Utc::now(),
+                last_sequence: 0,
+                latest_run_status: None,
+            }],
+        };
+        let coordinator = PickerCoordinator::new(2);
+        let generation = coordinator.next_generation();
+        let mut picker = SessionPicker::new(&backend.sessions, None, generation);
+        picker.edit(&backend.sessions, generation);
+        let request = picker.request(&backend.sessions);
+        std::thread::scope(|scope| {
+            let job = coordinator.spawn(scope, &backend, request);
+            job.join().unwrap();
+        });
+        for update in coordinator.drain() {
+            picker.apply(update, &backend.sessions);
+        }
+        assert_eq!(picker.rows.len(), 1);
+        assert_eq!(
+            picker.previews[backend.sessions[0].id.as_str()].1,
+            "coordinator preview"
+        );
     }
 }

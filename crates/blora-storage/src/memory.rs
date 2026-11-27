@@ -265,6 +265,9 @@ impl RuntimeStore for InMemoryStore {
     fn load_events_after(&self, session_id: &SessionId, after: u64) -> Result<Vec<EventEnvelope>> {
         self.inner.load_events_after(session_id, after)
     }
+    fn load_events_after_limit(&self, session_id: &SessionId, after: u64, limit: usize) -> Result<Vec<EventEnvelope>> {
+        self.inner.load_events_after_limit(session_id, after, limit)
+    }
     fn load_projection(&self, session_id: &SessionId) -> Result<SessionProjection> {
         self.inner.load_projection(session_id)
     }

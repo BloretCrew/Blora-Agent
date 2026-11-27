@@ -1,0 +1,121 @@
+name: SDK package
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish @bloret-crew/blora-agent-sdk after the package checks pass
+        required: true
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/workflows/sdk-package.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'sdks/node/**'
+  push:
+    tags:
+      - 'sdk-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libc6-dev
+          npm run build:worker
+          test -x worker/linux-${{ matrix.arch }}/blora-agent-worker
+        working-directory: sdks/node
+      - run: |
+          cargo test --locked -p blora-agent-worker
+          cargo build --locked -p blora-cli
+          BLORA_BIN="$PWD/target/debug/blora" BLORA_DAEMON_BIN="$PWD/target/debug/blora" npm --prefix sdks/node test
+        if: matrix.arch == 'x64'
+      - run: node --test test/embedded.test.js
+        if: matrix.arch == 'arm64'
+        working-directory: sdks/node
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-worker-${{ matrix.arch }}
+          path: sdks/node/worker/linux-${{ matrix.arch }}/blora-agent-worker
+          if-no-files-found: error
+
+  package:
+    needs: worker
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-worker-x64
+          path: sdks/node/worker/linux-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-worker-arm64
+          path: sdks/node/worker/linux-arm64
+      - run: |
+          chmod 0755 worker/linux-*/blora-agent-worker
+          node scripts/build-worker.js --check
+          npm pack --json > pack.json
+          archive=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync("pack.json"))[0].filename)')
+          tar -tzf "$archive" | grep -Fx package/worker/linux-x64/blora-agent-worker
+          tar -tzf "$archive" | grep -Fx package/worker/linux-arm64/blora-agent-worker
+          consumer=$(mktemp -d)
+          npm install --prefix "$consumer" --offline --ignore-scripts --no-audit --no-fund "$archive"
+          cd "$consumer"
+          node --input-type=module -e '
+            import { openAgent } from "@bloret-crew/blora-agent-sdk";
+            const agent = await openAgent({mode: "embedded", model: "fixture", provider: () => ({text: "ok"})});
+            try {
+              const session = await agent.createSession();
+              const result = await (await session.run("hello")).wait();
+              if (result.finalText !== "ok") throw new Error("unexpected worker result");
+            } finally { await agent.close(); }
+          '
+        working-directory: sdks/node
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blora-agent-sdk
+          path: sdks/node/*.tgz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: blora-agent-sdk
+          path: dist
+      - run: npm publish --tag beta --access public --provenance ./dist/*.tgz
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

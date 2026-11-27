@@ -250,6 +250,7 @@ mod tests {
             status: blora_types::SessionStatus::Active,
             updated_at: chrono::Utc::now(),
             last_sequence: 0,
+            latest_run_status: None,
         }
     }
 

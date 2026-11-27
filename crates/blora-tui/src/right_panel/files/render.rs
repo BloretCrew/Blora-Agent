@@ -13,32 +13,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 
-fn draw_search_field(frame: &mut Frame<'_>, area: Rect, label: &str, value: &str, focused: bool) {
-    use unicode_width::UnicodeWidthStr;
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let theme = Theme::current();
-    let label_width = label.width().min(area.width as usize);
-    let available = (area.width as usize).saturating_sub(label_width + 1);
-    let display = value.replace(['\n', '\r', '\t'], " ");
-    let mut start = display.len();
-    for (byte, _) in display.char_indices().rev() {
-        if display[byte..].width() > available {
-            break;
-        }
-        start = byte;
-    }
-    let visible = &display[start..];
-    frame.render_widget(
-        Paragraph::new(format!("{label}{visible}")).style(theme.fg(theme.rose).bg(theme.hairline)),
-        area,
-    );
-    if focused {
-        let column = (label_width + visible.width()).min(area.width.saturating_sub(1) as usize);
-        frame.set_cursor_position((area.x + column as u16, area.y));
-    }
-}
+use crate::right_panel::document_picker::draw_search_field;
 
 impl RightPanel {
     pub(in crate::right_panel) fn draw_files(
@@ -48,6 +23,7 @@ impl RightPanel {
         mut body: Rect,
         hits: &mut Vec<(Rect, Action)>,
         editor_focus: bool,
+        suppress_cursor: bool,
     ) -> Option<Rect> {
         let theme = Theme::current();
         if body.height == 0 || body.width == 0 {
@@ -313,6 +289,7 @@ impl RightPanel {
                 .max_horizontal
                 .set(max_width.saturating_sub(width as usize));
             let horizontal = files.horizontal.min(files.max_horizontal.get() + 1);
+            editor.set_viewport_rows(content.height as usize);
             editor.ensure_viewport(offset, content.height.max(1) as usize, dark);
             for row in 0..content.height as usize {
                 let index = offset + row;
@@ -349,7 +326,8 @@ impl RightPanel {
                         Rect::new(bar.x, bar.y, bar.width, 1),
                         "行: ",
                         goto,
-                        self.focused && files.pending_leave.is_none(),
+                        goto.len(),
+                        !suppress_cursor && self.focused && files.pending_leave.is_none(),
                     );
                 } else if let Some(view) = find_view.as_ref() {
                     let replacement_row = view.replace && view.focus_replace;
@@ -357,17 +335,21 @@ impl RightPanel {
                         let replacing = row == 1 || (bar.height == 1 && replacement_row);
                         let active = replacing == replacement_row;
                         let label = if replacing { "替: " } else { "找: " };
-                        let value = if replacing {
-                            view.replacement
+                        let (value, cursor) = if replacing {
+                            (view.replacement, view.replacement_cursor)
                         } else {
-                            view.query
+                            (view.query, view.query_cursor)
                         };
                         draw_search_field(
                             frame,
                             Rect::new(bar.x, bar.y + row, bar.width, 1),
                             label,
                             value,
-                            self.focused && active && files.pending_leave.is_none(),
+                            cursor,
+                            !suppress_cursor
+                                && self.focused
+                                && active
+                                && files.pending_leave.is_none(),
                         );
                     }
                 }
@@ -398,7 +380,8 @@ impl RightPanel {
                     )
                 };
             }
-            if self.focused
+            if !suppress_cursor
+                && self.focused
                 && !self.explorer_focused
                 && find_view.is_none()
                 && goto_view.is_none()
@@ -560,13 +543,8 @@ impl RightPanel {
         if files.pending_leave.is_some() {
             frame.render_widget(ratatui::widgets::Clear, content);
             frame.render_widget(
-                Paragraph::new(i18n::tr(
-                    "right.file_unsaved",
-                    "文件有未保存修改。请选择：\n保存后离开 / 放弃修改 / 取消离开",
-                ))
-                .wrap(Wrap { trim: false })
-                .style(theme.fg(theme.rose)),
-                content,
+                Paragraph::new("有未保存修改").style(theme.fg(theme.rose)),
+                Rect::new(content.x, content.y, content.width, content.height.min(1)),
             );
             let labels = [
                 (
@@ -582,11 +560,23 @@ impl RightPanel {
                     Action::FileCancel,
                 ),
             ];
+            if (2..4).contains(&content.height) {
+                let row = Rect::new(content.x, content.bottom() - 1, content.width, 1);
+                let areas = ratatui::layout::Layout::horizontal(
+                    [ratatui::layout::Constraint::Ratio(1, 3); 3],
+                )
+                .split(row);
+                for ((label, action), area) in labels.into_iter().zip(areas.iter().copied()) {
+                    frame.render_widget(Paragraph::new(label).style(theme.fg(theme.rose)), area);
+                    hits.insert(0, (area, action));
+                }
+                return None;
+            }
             for (index, (label, action)) in labels.into_iter().enumerate() {
-                if index + 3 >= content.height as usize {
+                if index + 1 >= content.height as usize {
                     break;
                 }
-                let rect = Rect::new(content.x, content.y + index as u16 + 3, content.width, 1);
+                let rect = Rect::new(content.x, content.y + index as u16 + 1, content.width, 1);
                 frame.render_widget(Paragraph::new(label).style(theme.fg(theme.rose)), rect);
                 hits.insert(0, (rect, action));
             }

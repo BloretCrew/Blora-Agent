@@ -4,9 +4,12 @@
 //! Independent right-hand tools and their project/session ownership.
 
 mod chat;
+mod document_picker;
 mod editor;
 mod files;
 mod layout;
+mod quick_open;
+use document_picker::DocumentPicker;
 mod terminal;
 use files::*;
 use terminal::terminal_style;
@@ -22,6 +25,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, 
 use ratatui::{
     Frame,
     layout::Rect,
+    text::Line,
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 use std::{
@@ -57,6 +61,8 @@ pub(crate) enum Action {
     Restore,
     File(usize),
     Document(PathBuf),
+    PickDocument(usize),
+    SearchOption(u8),
     CloseDocument(PathBuf),
     FileSave,
     CompareKeep,
@@ -73,6 +79,14 @@ pub(crate) enum Action {
     Cancel,
     Bottom,
     ExpandId,
+}
+
+pub(crate) enum DaemonFileAction {
+    Browse(PathBuf),
+    Open(PathBuf),
+    Save,
+    Hide,
+    Handled,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -132,6 +146,11 @@ pub struct RightPanel {
     mobile_drawer: std::cell::Cell<bool>,
     hits: std::cell::RefCell<Vec<(Rect, Action)>>,
     files: Files,
+    page_transition_at: std::cell::Cell<Option<std::time::Instant>>,
+    document_picker: Option<DocumentPicker>,
+    saved_editor_workspace: Option<(PathBuf, String, std::time::Instant)>,
+    pending_editor_workspaces: Vec<(PathBuf, String)>,
+    restored_editor_root: PathBuf,
     pub chat: Option<SideChat>,
     terminal: Option<crate::right_terminal::TerminalPane>,
     terminal_error: String,
@@ -168,6 +187,11 @@ impl Default for RightPanel {
             mobile_drawer: false.into(),
             hits: std::cell::RefCell::new(vec![]),
             files: Files::new(),
+            page_transition_at: None.into(),
+            document_picker: None,
+            saved_editor_workspace: None,
+            pending_editor_workspaces: vec![],
+            restored_editor_root: PathBuf::new(),
             chat: None,
             terminal: None,
             terminal_error: String::new(),
@@ -244,9 +268,15 @@ impl RightPanel {
                 .is_some_and(|area| column == area.x && row >= area.y && row < area.bottom())
     }
     pub(crate) fn motion_active(&self, now: std::time::Instant) -> bool {
-        self.editor_transition_at.get().is_some_and(|at| {
-            now.saturating_duration_since(at) < std::time::Duration::from_millis(240)
-        })
+        !self.reduce_motion
+            && [
+                (self.editor_transition_at.get(), 240),
+                (self.page_transition_at.get(), 180),
+            ]
+            .into_iter()
+            .any(|(start, ms)| {
+                start.is_some_and(|at| now.saturating_duration_since(at).as_millis() < ms)
+            })
     }
     fn editor_motion_value(&self, now: std::time::Instant) -> f64 {
         if self.reduce_motion {
@@ -385,16 +415,16 @@ impl RightPanel {
     }
     pub fn approvals(
         &self,
-        runtime: &Runtime,
+        backend: &dyn crate::approval_backend::ApprovalBackend,
         main: Option<&SessionId>,
-    ) -> Vec<blora_storage::ApprovalRecord> {
+    ) -> Vec<crate::approval_backend::ApprovalSummary> {
         let primary = main
-            .and_then(|id| runtime.pending_approvals(id).ok())
+            .and_then(|id| backend.pending_approvals(id.as_str()).ok())
             .unwrap_or_default();
         let side = self
             .chat
             .as_ref()
-            .and_then(|chat| runtime.pending_approvals(&chat.id).ok())
+            .and_then(|chat| backend.pending_approvals(chat.id.as_str()).ok())
             .unwrap_or_default();
         if !side.is_empty() && (self.chat_focused() || primary.is_empty()) {
             side
@@ -453,22 +483,333 @@ impl RightPanel {
     pub fn completions(&self) -> Sender<(SessionId, String)> {
         self.done_tx.clone()
     }
+    pub(crate) fn sync_daemon_geometry(&mut self, area: Rect) {
+        let (_, panel_area) = regions_with_width(area, self.collapsed, self.preferred_width);
+        self.area.set(panel_area);
+    }
+
+    pub(crate) fn open_daemon_document(&mut self, path: PathBuf, contents: String) -> bool {
+        if self.files.activate_path(&path) {
+            self.active = Tab::Files;
+        } else if self.files.documents.len() >= 64 {
+            return false;
+        } else {
+            self.files.capture_active_document();
+            self.files.active_document = None;
+            self.files.preview_path = Some(path.clone());
+            self.files.preview = None;
+            self.files.editor = Some(editor::Editor::from_daemon(&path, contents));
+            self.files.scroll = 0;
+            self.files.horizontal = 0;
+            self.files.register_active_document(path);
+        }
+        if !self.tabs.contains(&Tab::Files) {
+            self.tabs.push(Tab::Files);
+        }
+        self.active = Tab::Files;
+        self.editor_focus = true;
+        self.focused = true;
+        true
+    }
+
+    pub(crate) fn show_daemon_directory(
+        &mut self,
+        listing: crate::daemon_client::DirectoryListing,
+    ) {
+        self.files.capture_active_document();
+        self.files.active_document = None;
+        self.files.editor = None;
+        self.files.preview = None;
+        self.files.preview_path = None;
+        self.files.directory = PathBuf::from(listing.path);
+        self.files.entries = listing
+            .entries
+            .into_iter()
+            .filter_map(|entry| {
+                let name = Path::new(&entry.name);
+                if name.file_name() != Some(name.as_os_str()) || entry.name == ".git" {
+                    return None;
+                }
+                Some(files::FileEntry {
+                    path: self.files.directory.join(name),
+                    directory: entry.directory,
+                })
+            })
+            .collect();
+        self.files.selected = 0;
+        self.files.scroll = 0;
+        self.files.horizontal = 0;
+        self.files.message.clear();
+        if !self.tabs.contains(&Tab::Files) {
+            self.tabs.push(Tab::Files);
+        }
+        self.active = Tab::Files;
+        self.editor_focus = true;
+        self.focused = true;
+    }
+
+    pub(crate) fn daemon_file_action(&mut self, event: &Event) -> Option<DaemonFileAction> {
+        use DaemonFileAction as File;
+        let parent = || self.files.directory.parent().map(Path::to_path_buf);
+        let select = |index: usize| {
+            let entry = self.files.entries.get(index)?;
+            Some(if entry.directory {
+                File::Browse(entry.path.clone())
+            } else {
+                File::Open(entry.path.clone())
+            })
+        };
+        if let Event::Mouse(mouse) = event
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        {
+            let action = self.hits.borrow().iter().find_map(|(rect, action)| {
+                rect.contains((mouse.column, mouse.row).into())
+                    .then(|| action.clone())
+            });
+            return match action {
+                Some(Action::Tab(Tab::Info)) if self.active == Tab::Files => Some(File::Hide),
+                Some(Action::Tab(Tab::Files)) if self.active != Tab::Files => {
+                    Some(File::Browse(self.files.directory.clone()))
+                }
+                Some(Action::File(index)) if self.active == Tab::Files => select(index),
+                Some(Action::Back) if self.active == Tab::Files => {
+                    Some(parent().map_or(File::Hide, File::Browse))
+                }
+                Some(Action::Explorer | Action::Refresh) if self.active == Tab::Files => {
+                    Some(File::Browse(self.files.directory.clone()))
+                }
+                Some(Action::FileSave) if self.active == Tab::Files => Some(File::Save),
+                Some(Action::Close(Tab::Files)) => Some(File::Hide),
+                Some(Action::Document(path)) if self.active == Tab::Files => {
+                    self.files.activate_path(&path);
+                    Some(File::Handled)
+                }
+                Some(Action::DocumentCycle(back)) if self.active == Tab::Files => {
+                    self.files.cycle_document(back);
+                    Some(File::Handled)
+                }
+                Some(Action::CloseDocument(path)) if self.active == Tab::Files => {
+                    if let Some(index) =
+                        self.files.documents.iter().position(|doc| doc.path == path)
+                    {
+                        self.files.close_document(index);
+                    }
+                    Some(File::Handled)
+                }
+                _ => None,
+            };
+        }
+        let Event::Key(key) = event else { return None };
+        if self.active != Tab::Files || !self.focused {
+            return (key.kind == KeyEventKind::Press && key.code == KeyCode::F(6))
+                .then(|| File::Browse(self.files.directory.clone()));
+        }
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        if key.code == KeyCode::F(6) && self.files.preview_path.is_some() {
+            return Some(File::Browse(self.files.directory.clone()));
+        }
+        if self.files.preview_path.is_some() {
+            return None;
+        }
+        Some(match key.code {
+            KeyCode::Esc => File::Hide,
+            KeyCode::Backspace | KeyCode::Left => parent().map_or(File::Hide, File::Browse),
+            KeyCode::Enter | KeyCode::Right => {
+                return select(self.files.selected).or(Some(File::Handled));
+            }
+            KeyCode::Char('r') => File::Browse(self.files.directory.clone()),
+            KeyCode::Up => {
+                self.files.selected = self.files.selected.saturating_sub(1);
+                File::Handled
+            }
+            KeyCode::Down => {
+                self.files.selected =
+                    (self.files.selected + 1).min(self.files.entries.len().saturating_sub(1));
+                File::Handled
+            }
+            _ => File::Handled,
+        })
+    }
+
+    pub(crate) fn daemon_has_document(&self, path: &Path) -> bool {
+        self.files
+            .documents
+            .iter()
+            .any(|document| document.path == path)
+    }
+
+    pub(crate) fn daemon_editor_dirty(&self) -> bool {
+        self.files.any_dirty()
+    }
+
+    pub(crate) fn daemon_document(&self) -> Option<(&Path, &str)> {
+        self.files
+            .preview_path
+            .as_deref()
+            .zip(self.files.editor.as_ref().map(editor::Editor::text))
+    }
+
+    pub(crate) fn save_daemon_document(&mut self, path: &Path, text: String) {
+        if self.files.preview_path.as_deref() == Some(path) {
+            if let Some(editor) = self.files.editor.as_mut() {
+                editor.mark_daemon_saved(&text);
+            }
+            self.files.capture_active_document();
+        } else if let Some(document) = self
+            .files
+            .documents
+            .iter_mut()
+            .find(|document| document.path == path)
+        {
+            if let Some(editor) = document.editor.as_mut() {
+                editor.mark_daemon_saved(&text);
+            }
+        }
+    }
+
+    pub(crate) fn hide_daemon_editor(&mut self) {
+        self.active = Tab::Info;
+        self.editor_focus = false;
+        self.focused = false;
+    }
+
+    fn file_search_event(&mut self, event: &Event) -> bool {
+        if self.active == Tab::Files
+            && self
+                .files
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.has_find() || editor.goto_is_open())
+        {
+            if let Some(editor) = self.files.editor.as_mut() {
+                let goto_open = editor.goto_is_open();
+                match event {
+                    Event::Paste(text) => {
+                        if goto_open {
+                            editor.goto_paste(text);
+                        } else {
+                            editor.find_paste(text);
+                        }
+                    }
+                    Event::Key(key)
+                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                    {
+                        if goto_open {
+                            if editor.goto_key(*key) == editor::GotoAction::Jump {
+                                self.files.scroll = editor.position().0;
+                            }
+                        } else {
+                            match editor.find_key(*key) {
+                                editor::FindAction::Next | editor::FindAction::Prev => {
+                                    self.files.scroll = editor.position().0;
+                                }
+                                editor::FindAction::Replace => {
+                                    self.files.message = "已替换当前匹配".into();
+                                    self.files.scroll = editor.position().0;
+                                }
+                                editor::FindAction::ReplaceAll => {
+                                    self.files.message = "已替换全部匹配".into();
+                                    self.files.scroll = editor.position().0;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.reveal_editor_cursor();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn daemon_editor_event(&mut self, event: &Event) -> bool {
+        if self.active != Tab::Files || !self.focused {
+            return false;
+        }
+        if self.file_search_event(event) {
+            return true;
+        }
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+        {
+            if key.code == KeyCode::Esc {
+                self.hide_daemon_editor();
+                return true;
+            }
+            if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::CONTROL) {
+                self.files
+                    .cycle_document(key.modifiers.contains(KeyModifiers::SHIFT));
+                return true;
+            }
+        }
+        if let Some(editor) = self.files.editor.as_mut() {
+            match event {
+                Event::Key(key) if key.kind == KeyEventKind::Press => editor.key(*key),
+                Event::Paste(text) => editor.insert(text),
+                _ => return false,
+            }
+            self.reveal_editor_cursor();
+            return true;
+        }
+        false
+    }
+
     pub fn sync(&mut self, runtime: &Runtime, workspace: &Path, area: Rect) {
-        self.mobile_drawer.set(false);
+        self.flush_editor_workspaces(runtime);
+        let drawer_open = self.mobile_drawer.replace(false);
         self.area.set(self.regions(area).1);
-        if self.area.get().is_none() {
+        if self.area.get().is_none() && !drawer_open {
             self.focused = false;
         }
         if self.tabs.contains(&Tab::Files) {
+            if !self.files.root.as_os_str().is_empty()
+                && self.files.root == self.restored_editor_root
+                && !self.files.restoring_workspace()
+            {
+                let state = self.files.workspace_state();
+                let changed = self
+                    .saved_editor_workspace
+                    .as_ref()
+                    .is_none_or(|(root, saved, _)| root != &self.files.root || saved != &state);
+                let due = self.files.root != workspace
+                    || self
+                        .saved_editor_workspace
+                        .as_ref()
+                        .is_none_or(|(_, _, at)| at.elapsed() >= std::time::Duration::from_secs(1));
+                if changed && due {
+                    if runtime
+                        .set_tui_editor_workspace(&editor_workspace_key(&self.files.root), &state)
+                        .is_ok()
+                    {
+                        self.saved_editor_workspace =
+                            Some((self.files.root.clone(), state, std::time::Instant::now()));
+                    }
+                }
+            }
             self.files.sync(workspace);
-            if self.files.preview_path.is_some() && self.files.editor.is_some() {
-                let path = self.files.preview_path.clone().unwrap();
-                self.files.register_active_document(path);
+            if self.files.root != self.restored_editor_root {
+                self.restore_editor_workspace(runtime);
             }
             if matches!(self.files.pending_leave, Some(Leave::Project(_))) {
                 self.active = Tab::Files;
                 self.focused = true;
             }
+        }
+        if self.files.pending_leave.is_some() {
+            self.dismiss_file_overlays();
+        } else if self
+            .document_picker
+            .as_ref()
+            .is_some_and(|picker| picker.root != self.files.root)
+        {
+            self.document_picker = None;
+        }
+        if let Some(picker) = self.document_picker.as_mut() {
+            picker.sync();
         }
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.poll();
@@ -486,6 +827,19 @@ impl RightPanel {
         }
         if let Some(chat) = self.chat.as_mut() {
             let _ = runtime.refresh_projection(&chat.id, &mut chat.projection);
+        }
+    }
+    fn restore_editor_workspace(&mut self, runtime: &Runtime) {
+        self.restored_editor_root = self.files.root.clone();
+        if let Ok(Some(state)) =
+            runtime.tui_editor_workspace(&editor_workspace_key(&self.files.root))
+        {
+            self.saved_editor_workspace = Some((
+                self.files.root.clone(),
+                state.clone(),
+                std::time::Instant::now(),
+            ));
+            self.files.restore_workspace(&state);
         }
     }
     fn open(&mut self, tab: Tab, runtime: &Runtime, workspace: &Path) {
@@ -539,6 +893,9 @@ impl RightPanel {
                 _ => {}
             }
         }
+        if self.active != tab && !self.reduce_motion {
+            self.page_transition_at.set(Some(std::time::Instant::now()));
+        }
         self.active = tab;
         if tab == Tab::Files {
             self.editor_focus = false;
@@ -571,15 +928,22 @@ impl RightPanel {
         if tab == Tab::Info {
             return;
         }
-        if tab == Tab::Files && self.files.dirty() {
-            self.files.pending_leave = Some(Leave::Close);
-            self.active = Tab::Files;
-            self.focused = true;
+        if tab == Tab::Files && !self.guard_file_leave() {
             return;
         }
+        if tab == Tab::Files {
+            self.queue_editor_workspace();
+        }
+        self.finish_close(tab);
+    }
+    fn finish_close(&mut self, tab: Tab) {
         self.tabs.retain(|item| *item != tab);
         match tab {
-            Tab::Files => self.files.close(),
+            Tab::Files => {
+                self.dismiss_file_overlays();
+                self.files.close();
+                self.restored_editor_root.clear();
+            }
             Tab::Terminal => {
                 self.terminal = None;
                 self.terminal_error.clear();
@@ -646,7 +1010,180 @@ impl RightPanel {
             ),
         })
     }
+    fn pick_document(&mut self, index: usize) {
+        let line = self
+            .document_picker
+            .as_ref()
+            .filter(|picker| picker.content_mode)
+            .and_then(|picker| picker.results.get(index))
+            .map(|result| result.line);
+        let path = self
+            .document_picker
+            .as_ref()
+            .and_then(|picker| picker.path(&self.files, index));
+        if let Some(path) = path {
+            if !self.files.activate_path(&path) {
+                self.files.load(path, true);
+                self.files.pending_line = line;
+            } else if let Some(line) = line {
+                if let Some(editor) = &mut self.files.editor {
+                    editor.goto_line(line);
+                }
+                self.files.scroll = line.saturating_sub(1);
+            }
+        }
+    }
+    fn reveal_editor_cursor(&mut self) {
+        let Some(editor) = self.files.editor.as_ref() else {
+            return;
+        };
+        let row = editor.position().0;
+        let page = self
+            .editor_area
+            .get()
+            .map_or(10, |area| area.height as usize)
+            .max(1);
+        if row < self.files.scroll {
+            self.files.scroll = row;
+        }
+        if row >= self.files.scroll + page {
+            self.files.scroll = row + 1 - page;
+        }
+        let column = editor.display_column(editor.cursor());
+        let width = self
+            .editor_area
+            .get()
+            .map_or(24, |area| area.width as usize)
+            .max(1);
+        if column < self.files.horizontal {
+            self.files.horizontal = column;
+        }
+        if column >= self.files.horizontal + width {
+            self.files.horizontal = column + 1 - width;
+        }
+    }
     pub fn event(&mut self, event: &Event, runtime: &Runtime, workspace: &Path) -> bool {
+        if self.active == Tab::Files && self.document_picker.is_some() && self.focused {
+            if let Event::Mouse(mouse) = event {
+                if self
+                    .area
+                    .get()
+                    .is_some_and(|area| area.contains((mouse.column, mouse.row).into()))
+                {
+                    if matches!(
+                        mouse.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    ) {
+                        let picker = self.document_picker.as_mut().unwrap();
+                        let count = picker.matches(&self.files).len();
+                        picker.selected = picker
+                            .selected
+                            .saturating_add_signed(if mouse.kind == MouseEventKind::ScrollUp {
+                                -3
+                            } else {
+                                3
+                            })
+                            .min(count.saturating_sub(1));
+                    }
+                    if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                        let option = self.hits.borrow().iter().find_map(|(area, action)| {
+                            if area.contains((mouse.column, mouse.row).into()) {
+                                if let Action::SearchOption(option) = action {
+                                    return Some(*option);
+                                }
+                            }
+                            None
+                        });
+                        if let Some(option) = option {
+                            let picker = self.document_picker.as_mut().unwrap();
+                            picker.toggle_option(option);
+                            return true;
+                        }
+                        let index = self.hits.borrow().iter().find_map(|(area, action)| {
+                            if area.contains((mouse.column, mouse.row).into()) {
+                                if let Action::PickDocument(index) = action {
+                                    Some(*index)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(index) = index {
+                            self.pick_document(index);
+                            self.document_picker = None;
+                            self.explorer_focused = false;
+                        }
+                    }
+                    return true;
+                }
+            }
+            if let Event::Key(key) = event {
+                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    return true;
+                }
+                let picker = self.document_picker.as_mut().unwrap();
+                let matches = picker.matches(&self.files);
+                match key.code {
+                    KeyCode::F(7) if picker.content_mode => {
+                        picker.toggle_option(2);
+                    }
+                    KeyCode::F(2) if picker.content_mode => {
+                        picker.toggle_option(0);
+                    }
+                    KeyCode::F(3) if picker.content_mode => {
+                        picker.toggle_option(1);
+                    }
+                    KeyCode::Esc => self.document_picker = None,
+                    KeyCode::Enter if picker.content_mode && !picker.searched => {
+                        picker.submit(&self.files)
+                    }
+                    KeyCode::Enter => {
+                        if let Some(&index) = matches.get(picker.selected) {
+                            self.pick_document(index);
+                            self.document_picker = None;
+                            self.explorer_focused = false;
+                        }
+                    }
+                    KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+                    KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        picker.selected = 0
+                    }
+                    KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        picker.selected = matches.len().saturating_sub(1)
+                    }
+                    KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(8),
+                    KeyCode::PageDown => {
+                        picker.selected = (picker.selected + 8).min(matches.len().saturating_sub(1))
+                    }
+                    KeyCode::Down => {
+                        picker.selected = (picker.selected + 1).min(matches.len().saturating_sub(1))
+                    }
+                    KeyCode::Backspace
+                    | KeyCode::Delete
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End => picker.edit_query(key.code, None),
+                    KeyCode::Char(ch)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        picker.edit_query(KeyCode::Char(ch), None);
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+            if let Event::Paste(text) = event {
+                let picker = self.document_picker.as_mut().unwrap();
+                picker.edit_query(KeyCode::Null, Some(text));
+                return true;
+            }
+        }
+
         if self.active == Tab::Files && self.files.comparison.is_some() {
             if let Event::Mouse(mouse) = event {
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -904,6 +1441,7 @@ impl RightPanel {
                         Action::Explorer => self.files.show_explorer(),
                         Action::DocumentCycle(backwards) => self.files.cycle_document(backwards),
                         Action::Focus => self.focused = true,
+                        Action::SearchOption(_) | Action::PickDocument(_) => {}
                         Action::Refresh => self.files.refresh(),
                         Action::Restart => self.restart_terminal(),
                         Action::ExpandId => self.expanded_id = !self.expanded_id,
@@ -1051,6 +1589,29 @@ impl RightPanel {
         if !self.focused || self.area.get().is_none() {
             return false;
         }
+        if self.active == Tab::Files && self.files.pending_leave.is_none() {
+            if let Event::Key(key) = event {
+                if (key.code == KeyCode::F(4)
+                    || matches!(key.code, KeyCode::Char('f' | 'F'))
+                        && key
+                            .modifiers
+                            .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT))
+                    && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                {
+                    self.document_picker = Some(DocumentPicker::search(&self.files));
+                    return true;
+                }
+            }
+            if let Event::Key(key) = event {
+                if key.code == KeyCode::Char('p')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                {
+                    self.document_picker = Some(DocumentPicker::workspace(&self.files));
+                    return true;
+                }
+            }
+        }
         if self.active == Tab::Files && self.files.pending_leave.is_some() {
             if let Event::Key(key) = event {
                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
@@ -1064,50 +1625,7 @@ impl RightPanel {
             }
             return true;
         }
-        if self.active == Tab::Files
-            && self
-                .files
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.has_find() || editor.goto_is_open())
-        {
-            if let Some(editor) = self.files.editor.as_mut() {
-                let goto_open = editor.goto_is_open();
-                match event {
-                    Event::Paste(text) => {
-                        if goto_open {
-                            editor.goto_paste(text);
-                        } else {
-                            editor.find_paste(text);
-                        }
-                    }
-                    Event::Key(key)
-                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                    {
-                        if goto_open {
-                            if editor.goto_key(*key) == editor::GotoAction::Jump {
-                                self.files.scroll = editor.position().0;
-                            }
-                        } else {
-                            match editor.find_key(*key) {
-                                editor::FindAction::Next | editor::FindAction::Prev => {
-                                    self.files.scroll = editor.position().0;
-                                }
-                                editor::FindAction::Replace => {
-                                    self.files.message = "已替换当前匹配".into();
-                                    self.files.scroll = editor.position().0;
-                                }
-                                editor::FindAction::ReplaceAll => {
-                                    self.files.message = "已替换全部匹配".into();
-                                    self.files.scroll = editor.position().0;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        if self.file_search_event(event) {
             return true;
         }
         if let Event::Key(key) = event {
@@ -1204,7 +1722,7 @@ impl RightPanel {
                         self.focused = false;
                         return true;
                     }
-                    KeyCode::Char('q') if self.files.dirty() => {
+                    KeyCode::Char('q') if self.files.any_dirty() => {
                         self.guard_file_leave();
                         return true;
                     }
@@ -1347,37 +1865,7 @@ impl RightPanel {
                         _ => {}
                     }
                     self.files.preview = Some(editor.text().to_owned());
-                    let (row, _) = editor.position();
-                    let page = self
-                        .area
-                        .get()
-                        .map_or(10, |r| r.height.saturating_sub(7) as usize)
-                        .max(1);
-                    if row < self.files.scroll {
-                        self.files.scroll = row;
-                    }
-                    if row >= self.files.scroll + page {
-                        self.files.scroll = row + 1 - page;
-                    }
-                    let column = unicode_width::UnicodeWidthStr::width(
-                        editor.text()[..editor.cursor()]
-                            .rsplit('\n')
-                            .next()
-                            .unwrap_or("")
-                            .replace('\t', "    ")
-                            .as_str(),
-                    );
-                    let width = self
-                        .area
-                        .get()
-                        .map_or(24, |r| r.width.saturating_sub(8) as usize)
-                        .max(1);
-                    if column < self.files.horizontal {
-                        self.files.horizontal = column;
-                    }
-                    if column >= self.files.horizontal + width {
-                        self.files.horizontal = column + 1 - width;
-                    }
+                    self.reveal_editor_cursor();
                 } else {
                     if let Event::Key(key) = event {
                         let page = self
@@ -1582,26 +2070,73 @@ impl RightPanel {
         true
     }
     pub fn guard_file_leave(&mut self) -> bool {
-        if !self.files.dirty() {
+        if !self.files.any_dirty() {
             return true;
         }
         self.files.pending_leave = Some(Leave::Close);
+        self.dismiss_file_overlays();
         self.active = Tab::Files;
         self.focused = true;
         self.collapsed = false;
         false
     }
+    fn dismiss_file_overlays(&mut self) {
+        self.document_picker = None;
+        self.files.dismiss_comparison();
+        self.editor_dragging = false;
+    }
+    pub(crate) fn file_overlay_open(&self) -> bool {
+        self.active == Tab::Files
+            && (self.document_picker.is_some()
+                || self.files.pending_leave.is_some()
+                || self.files.comparison.is_some()
+                || self
+                    .files
+                    .editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.has_find() || editor.goto_is_open()))
+    }
+    pub(crate) fn file_confirmation_pending(&self) -> bool {
+        self.active == Tab::Files && self.files.pending_leave.is_some()
+    }
     fn confirm_file_leave(&mut self, save: bool) {
+        if matches!(
+            self.files.pending_leave,
+            Some(Leave::Close | Leave::Project(_))
+        ) {
+            self.queue_editor_workspace();
+        }
         let Some(leave) = self.files.confirm(save) else {
             return;
         };
         match leave {
             Leave::Back => self.files.back(),
             Leave::Refresh => self.files.refresh(),
-            Leave::Close => self.close(Tab::Files),
+            Leave::Close => self.finish_close(Tab::Files),
             Leave::Project(root) => self.files.sync(&root),
             Leave::CloseDocument(_) => {}
         }
+    }
+    fn queue_editor_workspace(&mut self) {
+        if !self.files.root.as_os_str().is_empty() && !self.files.restoring_workspace() {
+            self.pending_editor_workspaces
+                .retain(|(root, _)| root != &self.files.root);
+            self.pending_editor_workspaces
+                .push((self.files.root.clone(), self.files.workspace_state()));
+        }
+    }
+    fn flush_editor_workspaces(&mut self, runtime: &Runtime) {
+        self.pending_editor_workspaces.retain(|(root, state)| {
+            runtime
+                .set_tui_editor_workspace(&editor_workspace_key(root), state)
+                .is_err()
+        });
+    }
+    pub(crate) fn persist_editor_workspace(&mut self, runtime: &Runtime) {
+        if self.tabs.contains(&Tab::Files) {
+            self.queue_editor_workspace();
+        }
+        self.flush_editor_workspaces(runtime);
     }
     pub fn draw(&self, frame: &mut Frame<'_>, model: &FrameModel<'_>, canvas: Rect) {
         let theme = Theme::current();
@@ -1618,6 +2153,9 @@ impl RightPanel {
             return;
         }
         let area = self.area.get().unwrap();
+        if area.is_empty() {
+            return;
+        }
         let motion = self.editor_motion_value(std::time::Instant::now());
         let full_editor = self.editor_focus && self.active == Tab::Files;
         let editor_area = if self.active == Tab::Files
@@ -1670,17 +2208,20 @@ impl RightPanel {
                 editor_area.height,
             )
         };
-        let tab_inner = if full_editor {
-            Rect::new(inner.x, inner.y, 0, 0)
-        } else if mobile {
-            Rect::new(inner.x, inner.y, 0, 0)
-        } else {
-            inner
-        };
-        let tab_rects = if full_editor || mobile {
+        let tab_rects = if full_editor {
             Vec::new()
+        } else if mobile {
+            layout::tabs(
+                Rect::new(
+                    inner.x + 1,
+                    inner.y,
+                    inner.width.saturating_sub(1),
+                    inner.height,
+                ),
+                self.tabs.len(),
+            )
         } else {
-            layout::tabs(tab_inner, self.tabs.len())
+            layout::tabs(inner, self.tabs.len())
         };
         for (tab, rect) in self.tabs.iter().zip(tab_rects) {
             let selected = *tab == self.active;
@@ -1714,7 +2255,7 @@ impl RightPanel {
                 rect,
             );
             hits.push((rect, Action::Tab(*tab)));
-            if mobile {
+            if mobile && *tab != Tab::Info && rect.width >= 2 {
                 let close = Rect::new(rect.right().saturating_sub(1), rect.y, 1, 1);
                 frame.render_widget(Paragraph::new("×").style(style), close);
                 hits.insert(0, (close, Action::Close(*tab)));
@@ -1743,19 +2284,13 @@ impl RightPanel {
                 Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
             );
         }
-        let body = if full_editor || mobile {
+        let body = if full_editor {
             inner
         } else {
             layout::body(inner)
         };
-        if mobile && body.height > 0 {
-            let title = Rect::new(body.x, body.y, body.width, 1);
-            frame.render_widget(
-                Paragraph::new(format!("{}  ×", self.active.label()))
-                    .style(theme.fg(theme.rose).bg(theme.hairline)),
-                title,
-            );
-            hits.push((title, Action::Collapse));
+        if body.is_empty() {
+            return;
         }
         hits.push((body, Action::Focus));
         match self.active {
@@ -1798,8 +2333,35 @@ impl RightPanel {
                     p.and_then(|p| p.model.clone())
                         .unwrap_or_else(|| unknown.clone())
                 };
+                let input_tokens = p.map(|p| p.input_tokens).unwrap_or(0);
+                let output_tokens = p.map(|p| p.output_tokens).unwrap_or(0);
+                let cached_tokens = p.map(|p| p.cached_tokens).unwrap_or(0);
+                let run_count = p
+                    .map(|projection| projection.runs.len().to_string())
+                    .unwrap_or_else(|| unknown.clone());
+                let cache_percent = (input_tokens > 0 && cached_tokens <= input_tokens)
+                    .then(|| (cached_tokens.saturating_mul(100) / input_tokens).min(100));
+                // A run is the canonical unit of work; tool counts are omitted because
+                // retries and tool event updates do not map cleanly to user-facing steps.
+                let context_window = blora_context::context_window().max(1);
+                // Match the context dialog's documented estimate: cumulative recorded
+                // usage against the configured/default window, not a fabricated live rate.
+                // This estimate is not a provider-reported live context figure.
+                let context_percent = p.map(|_| {
+                    input_tokens
+                        .saturating_add(output_tokens)
+                        .saturating_mul(100)
+                        .checked_div(context_window)
+                        .unwrap_or(0)
+                        .min(100)
+                });
+                let context_metric = context_percent
+                    .map(|percent| format!("{percent}% · {}", i18n::tr("right.estimated", "估算")))
+                    .unwrap_or_else(|| unknown.clone());
+                let total_tokens = input_tokens.saturating_add(output_tokens);
                 let mut lines = Vec::new();
                 let mut id_rows = (0, 0);
+                let mut gauge_rows: Vec<(usize, u64)> = Vec::new();
                 let sections = [
                     (
                         i18n::tr("right.section_session", "会话"),
@@ -1812,11 +2374,15 @@ impl RightPanel {
                             ),
                             (
                                 i18n::tr("right.state", "状态"),
-                                if model.running {
-                                    i18n::tr("right.running", "运行中…")
-                                } else {
-                                    i18n::tr("right.idle", "空闲")
-                                },
+                                format!(
+                                    "{} {}",
+                                    if model.running { "●" } else { "○" },
+                                    if model.running {
+                                        i18n::tr("right.running", "运行中…")
+                                    } else {
+                                        i18n::tr("right.idle", "空闲")
+                                    }
+                                ),
                             ),
                         ],
                     ),
@@ -1825,9 +2391,14 @@ impl RightPanel {
                         vec![
                             (
                                 i18n::tr("right.kernel", "内核"),
-                                harness.display_name().to_owned(),
+                                if external {
+                                    harness.display_name().to_owned()
+                                } else if provider == unknown {
+                                    harness.display_name().to_owned()
+                                } else {
+                                    format!("{} · {provider}", harness.display_name())
+                                },
                             ),
-                            (i18n::tr("right.provider", "供应商"), provider),
                             (i18n::tr("right.model", "模型"), model_name),
                             (
                                 i18n::tr("right.permission", "权限"),
@@ -1847,54 +2418,138 @@ impl RightPanel {
                         vec![
                             (
                                 i18n::tr("right.input_tokens", "累计输入 Token"),
-                                p.map(|p| p.input_tokens).unwrap_or(0).to_string(),
+                                format_tokens(input_tokens),
                             ),
                             (
                                 i18n::tr("right.output_tokens", "累计输出 Token"),
-                                p.map(|p| p.output_tokens).unwrap_or(0).to_string(),
+                                format_tokens(output_tokens),
                             ),
-                            (i18n::tr("right.context", "上下文"), unknown),
+                            (
+                                i18n::tr("right.cache", "缓存命中"),
+                                cache_percent
+                                    .map(|pct| {
+                                        format!("{} Token · {pct}%", format_tokens(cached_tokens))
+                                    })
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "{} Token · {}",
+                                            format_tokens(cached_tokens),
+                                            unknown.clone()
+                                        )
+                                    }),
+                            ),
+                            (
+                                i18n::tr("right.context", "上下文估算"),
+                                context_metric.clone(),
+                            ),
+                            (
+                                i18n::tr("right.context_window", "上下文窗口"),
+                                format_tokens(context_window),
+                            ),
+                        ],
+                    ),
+                    (
+                        i18n::tr("right.section_runtime", "运行状态"),
+                        vec![
+                            (i18n::tr("right.runs", "运行次数"), run_count),
+                            (
+                                i18n::tr("right.total_tokens", "累计 Token"),
+                                format_tokens(total_tokens),
+                            ),
+                            (i18n::tr("right.steps", "工具步骤"), "—".into()),
+                            (i18n::tr("right.speed", "生成速度"), unknown.clone()),
                         ],
                     ),
                 ];
+                let content_width = body.width as usize;
                 for (section, fields) in sections {
                     if !lines.is_empty() {
-                        lines.push(ratatui::text::Line::default());
-                    }
-                    lines.push(ratatui::text::Line::styled(section, theme.fg(theme.rose)));
-                    for (label, value) in fields {
-                        lines.push(ratatui::text::Line::styled(
-                            label.clone(),
-                            theme.fg(theme.text_dim),
+                        // A single quiet divider separates groups without wasting the
+                        // several rows required by a box around every group.
+                        lines.push(Line::styled(
+                            "─".repeat(content_width),
+                            theme.fg(theme.hairline),
                         ));
+                    }
+                    lines.push(ratatui::text::Line::styled(
+                        layout::clip(&section, content_width),
+                        theme
+                            .fg(theme.rose)
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    ));
+                    for (label, value) in fields {
                         let begin = lines.len();
-                        let (wrapped, _) =
-                            chat::draft_lines(&value, value.len(), body.width.max(1) as usize);
-                        lines.extend(
-                            wrapped.into_iter().map(|line| {
-                                ratatui::text::Line::styled(line, theme.fg(theme.text))
-                            }),
-                        );
+                        let bar_value = if label == i18n::tr("right.context", "上下文估算") {
+                            context_percent.map(|percent| (percent, total_tokens))
+                        } else if label == i18n::tr("right.cache", "缓存命中") {
+                            cache_percent.map(|percent| (percent, cached_tokens))
+                        } else {
+                            None
+                        };
+                        if let Some((percent, amount)) = bar_value {
+                            let caption =
+                                format!("{label} · {percent}% · {} Token", format_tokens(amount));
+                            lines.push(ratatui::text::Line::styled(
+                                layout::clip(&caption, content_width),
+                                theme.fg(theme.text_dim),
+                            ));
+                            gauge_rows.push((lines.len(), percent));
+                            lines.push(Line::styled(
+                                " ".repeat(content_width),
+                                theme.fg(theme.sage),
+                            ));
+                        } else {
+                            let content = format!("{label} · {value}");
+                            let (wrapped, _) =
+                                chat::draft_lines(&content, content.len(), content_width.max(1));
+                            lines.extend(wrapped.into_iter().map(|line| {
+                                ratatui::text::Line::styled(
+                                    layout::clip(&line, content_width),
+                                    theme.fg(theme.text),
+                                )
+                            }));
+                        }
                         if label == "ID" {
                             id_rows = (begin, lines.len());
                         }
                     }
                 }
-                let action_height = body.height.min(3);
-                let info = Rect::new(
-                    body.x,
-                    body.y,
-                    body.width,
-                    body.height.saturating_sub(action_height),
-                );
+                let action_height = body.height.min(1);
+                let body_content_height = body.height.saturating_sub(action_height);
+                let body = Rect::new(body.x, body.y, body.width, body_content_height);
+                let info = body;
                 let max = lines.len().saturating_sub(info.height as usize);
                 self.info_max.set(max);
                 let offset = self.info_scroll.get().min(max);
                 self.info_scroll.set(offset);
                 frame.render_widget(
-                    Paragraph::new(lines).scroll((offset.min(u16::MAX as usize) as u16, 0)),
+                    Paragraph::new(lines.clone()).scroll((offset.min(u16::MAX as usize) as u16, 0)),
                     info,
                 );
+                for logical in offset..offset.saturating_add(info.height as usize).min(lines.len())
+                {
+                    hits.insert(
+                        0,
+                        (
+                            Rect::new(info.x, info.y + (logical - offset) as u16, info.width, 1),
+                            Action::Focus,
+                        ),
+                    );
+                }
+                for (logical, percent) in gauge_rows {
+                    if logical >= offset && logical - offset < info.height as usize {
+                        let gauge = ratatui::widgets::Gauge::default()
+                            .ratio(percent as f64 / 100.0)
+                            .gauge_style(theme.fg(theme.sage).bg(theme.hairline))
+                            .style(theme.base());
+                        let x = info.x;
+                        let width = info.width;
+                        frame.render_widget(
+                            gauge,
+                            Rect::new(x, info.y + (logical - offset) as u16, width, 1),
+                        );
+                    }
+                }
                 for row in id_rows.0..id_rows.1 {
                     if row >= offset && row - offset < info.height as usize {
                         hits.insert(
@@ -1906,24 +2561,75 @@ impl RightPanel {
                         );
                     }
                 }
-                for (i, tab) in [Tab::Files, Tab::Terminal, Tab::Chat]
-                    .iter()
-                    .take(action_height as usize)
-                    .enumerate()
-                {
-                    let rect = Rect::new(body.x, info.bottom() + i as u16, body.width, 1);
-                    let label = if *tab == Tab::Chat {
-                        i18n::tr("right.session_title", "侧边对话")
-                    } else {
-                        tab.label()
-                    };
-                    let style = if layout::hovered(rect, model.pointer) {
-                        theme.fg(theme.rose).bg(theme.hairline)
-                    } else {
-                        theme.fg(theme.rose)
-                    };
-                    frame.render_widget(Paragraph::new(format!("[ {label} ]")).style(style), rect);
-                    hits.insert(0, (rect, Action::Tab(*tab)));
+                if action_height > 0 {
+                    let tabs = [
+                        (Tab::Files, "▤", i18n::tr("right.files", "文件")),
+                        (Tab::Terminal, ">_", i18n::tr("right.terminal", "终端")),
+                        (Tab::Chat, "◉", i18n::tr("right.session_title", "侧聊")),
+                    ];
+                    let row = Rect::new(body.x, info.bottom(), body.width, 1);
+                    for (index, (tab, icon, label)) in tabs.iter().enumerate() {
+                        let left = row.x + row.width * index as u16 / tabs.len() as u16;
+                        let right = row.x + row.width * (index as u16 + 1) / tabs.len() as u16;
+                        let rect = Rect::new(left, row.y, right.saturating_sub(left), 1);
+                        if rect.width == 0 {
+                            continue;
+                        }
+                        let selected = self.active == *tab;
+                        let style = if layout::hovered(rect, model.pointer) || selected {
+                            theme
+                                .fg(theme.rose)
+                                .bg(theme.bg_select)
+                                .add_modifier(ratatui::style::Modifier::BOLD)
+                        } else {
+                            theme.fg(theme.text_dim)
+                        };
+                        let selected_mark = if selected { "›" } else { " " };
+                        let text = format!("{selected_mark}{icon} {label}");
+                        frame.render_widget(
+                            Paragraph::new(layout::clip(&text, rect.width as usize))
+                                .alignment(ratatui::layout::Alignment::Center)
+                                .style(style),
+                            rect,
+                        );
+                        hits.insert(0, (rect, Action::Tab(*tab)));
+                    }
+                    if body.width < 28 {
+                        let second_row_y = row.y.saturating_sub(1);
+                        let tight_row = Rect::new(body.x, second_row_y, body.width, 1);
+                        for (index, (tab, icon, _label)) in tabs.iter().enumerate() {
+                            let left =
+                                tight_row.x + tight_row.width * index as u16 / tabs.len() as u16;
+                            let right = tight_row.x
+                                + tight_row.width * (index as u16 + 1) / tabs.len() as u16;
+                            let rect = Rect::new(left, tight_row.y, right.saturating_sub(left), 1);
+                            let label = match tab {
+                                Tab::Files => i18n::tr("right.files", "文件"),
+                                Tab::Terminal => i18n::tr("right.terminal", "终端"),
+                                _ => i18n::tr("right.session_title", "侧聊"),
+                            };
+                            let icon_text = format!("{icon} {label}");
+                            frame.render_widget(
+                                Paragraph::new(layout::clip(&icon_text, rect.width as usize))
+                                    .alignment(ratatui::layout::Alignment::Center)
+                                    .style(theme.fg(theme.text_dim)),
+                                rect,
+                            );
+                            hits.insert(0, (rect, Action::Tab(*tab)));
+                        }
+                    }
+                }
+            }
+            Tab::Files if self.document_picker.is_some() => {
+                self.editor_area.set(None);
+                if let Some(picker) = &self.document_picker {
+                    picker.draw(
+                        frame,
+                        body,
+                        &self.files,
+                        &mut hits,
+                        self.focused && !model.suppress_cursor,
+                    );
                 }
             }
             Tab::Files => {
@@ -1933,6 +2639,7 @@ impl RightPanel {
                     body,
                     &mut hits,
                     self.editor_focus,
+                    model.suppress_cursor,
                 ));
             }
             Tab::Terminal => {
@@ -2016,7 +2723,11 @@ impl RightPanel {
                             }
                         }
                     }
-                    if self.focused && terminal.history_offset() == 0 && !screen.hide_cursor() {
+                    if !model.suppress_cursor
+                        && self.focused
+                        && terminal.history_offset() == 0
+                        && !screen.hide_cursor()
+                    {
                         let (row, col) = screen.cursor_position();
                         if row < content.height && col < content.width {
                             frame.set_cursor_position((content.x + col, content.y + row));
@@ -2266,7 +2977,11 @@ impl RightPanel {
                         &theme,
                         Some(chat.cursor),
                     );
-                    if self.focused && cursor_col + 2 < draft.width && draft.height > 0 {
+                    if !model.suppress_cursor
+                        && self.focused
+                        && cursor_col + 2 < draft.width
+                        && draft.height > 0
+                    {
                         frame.set_cursor_position((draft.x + 2 + cursor_col, draft.y + cursor_row));
                     }
                     let controls = Rect::new(body.x, body.bottom() - 1, body.width, 1);
@@ -2317,7 +3032,50 @@ impl RightPanel {
                 }
             }
         }
+        if let Some(start) = self.page_transition_at.get() {
+            let t = (start.elapsed().as_secs_f64() / 0.18).clamp(0.0, 1.0);
+            if self.reduce_motion || t >= 1.0 {
+                self.page_transition_at.set(None);
+            } else {
+                let dim = (1.0 - t * t * (3.0 - 2.0 * t)) * 0.55;
+                for y in body.y..body.bottom() {
+                    for x in body.x..body.right() {
+                        if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+                            cell.set_fg(dim_color(cell.fg, dim));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
+fn editor_workspace_key(root: &Path) -> String {
+    root.canonicalize()
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn dim_color(color: ratatui::style::Color, amount: f64) -> ratatui::style::Color {
+    let amount = amount.clamp(0.0, 1.0);
+    let ratatui::style::Color::Rgb(r, g, b) = color else {
+        return color;
+    };
+    let channel = |value: u8| (f64::from(value) * (1.0 - amount)).round() as u8;
+    ratatui::style::Color::Rgb(channel(r), channel(g), channel(b))
+}
+
+fn format_tokens(value: u64) -> String {
+    let raw = value.to_string();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    for (index, ch) in raw.chars().enumerate() {
+        if index > 0 && (raw.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests;

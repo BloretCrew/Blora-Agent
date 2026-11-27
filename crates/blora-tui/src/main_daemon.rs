@@ -1,0 +1,1498 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::{Duration, Instant};
+
+use blora_session::SessionProjection;
+use blora_storage::SessionSummary;
+use blora_types::{Mode, SessionId};
+
+use crate::approval_backend::{ApprovalBackend, ApprovalSummary};
+use crate::daemon_client::{ClientLease, DaemonClient, DaemonClientError, EventStreamMessage};
+use crate::main_daemon_git as git;
+use crate::session_picker::SessionPickerBackend;
+
+pub(crate) struct ViewUpdate {
+    pub sessions: Vec<SessionSummary>,
+    pub active: SessionId,
+    pub projection: Option<SessionProjection>,
+    pub approvals: Vec<ApprovalSummary>,
+    pub interrupted: bool,
+    pub recovery_blocked: bool,
+    pub running: bool,
+}
+
+pub(crate) enum Command {
+    Select(SessionId),
+    Create(Option<SessionId>, Mode),
+    Submit(SessionId, String, blora_policy::PermissionMode, bool),
+    Mode(SessionId, Mode),
+    Harness(SessionId, blora_types::HarnessKind),
+    Approval(SessionId, String, bool),
+    Answer(SessionId, String, Option<String>),
+    Exit(&'static str),
+    Query(SessionId, String, String),
+    Review(SessionId),
+    Acknowledge(SessionId, String),
+    Open(SessionId, String),
+    Browse(SessionId, String),
+    Save(SessionId, String, String, String),
+    GitPanel(SessionId, git::Request),
+    GitCommit(SessionId, String, Vec<String>),
+    GitSync(SessionId, &'static str),
+    Usage(SessionId),
+}
+
+pub(crate) enum Reply {
+    View(Box<ViewUpdate>),
+    Status(String),
+    Panel(String),
+    Exited,
+    ExitRejected(String),
+    RecoveryReview(SessionId, String, String),
+    Document(SessionId, String, String, String),
+    Directory(
+        SessionId,
+        Result<crate::daemon_client::DirectoryListing, String>,
+    ),
+    Saved(SessionId, String, String, String),
+    Usage(SessionId, blora_storage::UsageActivity),
+    GitPanel(SessionId, Box<Result<git::Response, String>>),
+    GitIndicator(SessionId, Option<crate::view::GitStatusInfo>),
+}
+
+struct Attached {
+    id: SessionId,
+    lease: ClientLease,
+    renewed: Instant,
+    projection: SessionProjection,
+    interrupted: bool,
+    running: bool,
+    pending_request: Option<String>,
+    recovery: Option<(String, String)>,
+    replacement: Option<(String, String)>,
+    events: Receiver<EventStreamMessage>,
+}
+
+pub(crate) struct MainDaemon {
+    pub commands: SyncSender<Command>,
+    pub replies: Receiver<Reply>,
+}
+
+impl MainDaemon {
+    pub fn spawn(client: DaemonClient) -> Self {
+        let (commands, cmd_rx) = mpsc::sync_channel(16);
+        let (reply_tx, replies) = mpsc::sync_channel(16);
+        std::thread::spawn(move || {
+            let mut worker = Worker {
+                client,
+                tx: reply_tx,
+                attached: None,
+            };
+            let mut checked = Instant::now();
+            loop {
+                match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(command) => {
+                        if !worker.command(command) {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if worker.events_changed() || checked.elapsed() >= Duration::from_secs(1) {
+                    checked = Instant::now();
+                    if let Err(error) = worker.update()
+                        && !worker.send(Reply::Status(error))
+                    {
+                        break;
+                    }
+                }
+            }
+            if let Some(attached) = worker.attached {
+                let _ = worker.client.exit_session(
+                    attached.id.as_str(),
+                    &attached.lease.client_id,
+                    "continue",
+                );
+            }
+        });
+        Self { commands, replies }
+    }
+}
+
+struct Worker {
+    client: DaemonClient,
+    tx: SyncSender<Reply>,
+    attached: Option<Attached>,
+}
+
+impl Worker {
+    fn send(&self, reply: Reply) -> bool {
+        self.tx.send(reply).is_ok()
+    }
+
+    fn events_changed(&mut self) -> bool {
+        let Some(active) = &mut self.attached else {
+            return false;
+        };
+        let mut changed = false;
+        for event in active.events.try_iter().take(128) {
+            changed |= match event {
+                EventStreamMessage::Event(item) => {
+                    item["type"] == "resync_required"
+                        || item["sequence"]
+                            .as_u64()
+                            .is_some_and(|sequence| sequence > active.projection.last_sequence)
+                }
+                EventStreamMessage::Disconnected(_) => true,
+            };
+        }
+        changed
+    }
+
+    fn select(&mut self, id: SessionId) -> Result<(), String> {
+        if self.attached.as_ref().is_some_and(|active| active.id == id) {
+            return self.update();
+        }
+        let snapshot = self.client.show_session(id.as_str()).map_err(text)?;
+        if snapshot.id != id.as_str() {
+            return Err("daemon returned a different session".into());
+        }
+        let lease = self.client.connect_session(id.as_str()).map_err(text)?;
+        if let Some(active) = &self.attached {
+            let release =
+                self.client
+                    .exit_session(active.id.as_str(), &active.lease.client_id, "continue");
+            if !release
+                .as_ref()
+                .is_ok_and(|body| body["exit_cancelled"] == false)
+            {
+                let _ = self
+                    .client
+                    .exit_session(id.as_str(), &lease.client_id, "continue");
+                return Err("daemon did not confirm release of the previous session".into());
+            }
+        }
+        let events = self
+            .client
+            .subscribe_events(id.to_string(), snapshot.last_sequence);
+        self.attached = Some(Attached {
+            id,
+            lease,
+            renewed: Instant::now(),
+            projection: SessionProjection::new(),
+            interrupted: true,
+            running: false,
+            pending_request: None,
+            recovery: None,
+            replacement: snapshot
+                .interrupted_request_id
+                .zip(snapshot.recovery_replacement_request_id),
+            events,
+        });
+        self.update()?;
+        if let Some(active) = &self.attached {
+            let id = active.id.clone();
+            self.send(Reply::GitIndicator(
+                id.clone(),
+                git::indicator(&self.client, &id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn update(&mut self) -> Result<(), String> {
+        let Some(active) = &mut self.attached else {
+            return Ok(());
+        };
+        if active.renewed.elapsed() >= Duration::from_secs((active.lease.lease_seconds / 2).max(1))
+        {
+            active.lease = self
+                .client
+                .heartbeat(active.id.as_str(), &active.lease.client_id)
+                .map_err(text)?;
+            active.renewed = Instant::now();
+        }
+        let sessions = self.client.session_summaries()?;
+        let row = sessions
+            .iter()
+            .find(|row| row.id == active.id)
+            .ok_or("会话已不可访问")?;
+        let interrupted = row.latest_run_status.as_deref() == Some("interrupted");
+        active.interrupted = interrupted;
+        let mut terminal_notice = None;
+        if let Some(request) = &active.pending_request {
+            match self.client.run_status(active.id.as_str(), request) {
+                Ok(status)
+                    if status.session_id == active.id.as_str() && status.request_id == *request =>
+                {
+                    if matches!(
+                        status.status.as_str(),
+                        "succeeded" | "failed" | "cancelled" | "interrupted"
+                    ) {
+                        terminal_notice = Some(format!("Run {request}: {}", status.status));
+                        active.interrupted |= status.status == "interrupted";
+                        active.pending_request = None;
+                        active.replacement = None;
+                        active.recovery = None;
+                    }
+                }
+                Ok(_) => return Err("daemon returned mismatched run status".into()),
+                Err(DaemonClientError::Http { status: 404, .. }) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let approvals =
+            if active.interrupted || row.latest_run_status.as_deref() != Some("waiting_approval") {
+                Vec::new()
+            } else {
+                ApprovalBackend::pending_approvals(&self.client, active.id.as_str())?
+            };
+        let projection = if active.projection.session.is_none()
+            || row.last_sequence != active.projection.last_sequence
+        {
+            if row.last_sequence < active.projection.last_sequence {
+                return Err("daemon 会话历史序号回退；请重新附着".into());
+            }
+            if let Err(error) = self.client.advance_canonical_projection(
+                &active.id,
+                row.last_sequence,
+                &mut active.projection,
+            ) {
+                active.projection = SessionProjection::new();
+                return Err(error.to_string());
+            }
+            Some(active.projection.clone())
+        } else {
+            None
+        };
+        let running = row.latest_run_status.as_deref().is_some_and(|status| {
+            matches!(
+                status,
+                "queued"
+                    | "running"
+                    | "waiting_approval"
+                    | "waiting_input"
+                    | "waiting_task"
+                    | "compacting"
+                    | "paused"
+            )
+        });
+        active.running = running;
+        let update = ViewUpdate {
+            active: active.id.clone(),
+            projection,
+            approvals,
+            interrupted: active.interrupted,
+            recovery_blocked: active.interrupted && active.replacement.is_none(),
+            running,
+            sessions,
+        };
+        if !self.send(Reply::View(Box::new(update))) {
+            return Err("terminal closed".into());
+        }
+        if let Some(notice) = terminal_notice {
+            self.send(Reply::Status(notice));
+        }
+        Ok(())
+    }
+
+    fn active(&self, id: &SessionId) -> Result<&Attached, String> {
+        self.attached
+            .as_ref()
+            .filter(|active| &active.id == id)
+            .ok_or_else(|| "会话已切换或尚未附着".into())
+    }
+
+    fn command(&mut self, command: Command) -> bool {
+        let action = (|| -> Result<(), String> {
+            match command {
+                Command::Exit(decision) => {
+                    if let Some(active) = &self.attached {
+                        match self.client.exit_session(
+                            active.id.as_str(),
+                            &active.lease.client_id,
+                            decision,
+                        ) {
+                            Ok(body) if body["exit_cancelled"] == false => {}
+                            other => {
+                                let reason = other
+                                    .err()
+                                    .map_or_else(|| "daemon 未确认已退出".into(), text);
+                                self.send(Reply::ExitRejected(reason));
+                                return Ok(());
+                            }
+                        }
+                    }
+                    self.attached = None;
+                    self.send(Reply::Exited);
+                }
+                Command::Select(id) => self.select(id)?,
+                Command::Create(id, mode) => {
+                    let workspace = if let Some(id) = id {
+                        self.active(&id)?;
+                        Some(
+                            self.client
+                                .show_session(id.as_str())
+                                .map_err(text)?
+                                .workspace_path,
+                        )
+                    } else {
+                        None
+                    };
+                    let body = self
+                        .client
+                        .create_session_with_options(
+                            None,
+                            workspace.as_deref(),
+                            Some(mode.as_str()),
+                        )
+                        .map_err(text)?;
+                    let id = SessionId::parse(body["id"].as_str().ok_or("daemon 未返回会话 ID")?)
+                        .map_err(text)?;
+                    self.select(id)?;
+                }
+                Command::Submit(id, prompt, permission, mock) => {
+                    let active = self.active(&id)?;
+                    let snapshot = self.client.show_session(id.as_str()).map_err(text)?;
+                    if snapshot.id != id.as_str() {
+                        return Err("daemon returned a different session".into());
+                    }
+                    let replacement = if snapshot.interrupted_request_id.is_some() {
+                        let replacement = active.replacement.as_ref().filter(|(old, next)| {
+                            snapshot.id == id.as_str()
+                                && snapshot.interrupted_request_id.as_ref() == Some(old)
+                                && snapshot.recovery_replacement_request_id.as_ref() == Some(next)
+                        });
+                        let Some((_, next)) = replacement else {
+                            return Err("中断结果未知；请先使用 /recovery 核对历史与副作用".into());
+                        };
+                        Some(next.clone())
+                    } else {
+                        None
+                    };
+                    if active.pending_request.is_some() && !active.running {
+                        return Err("当前提交结果尚未确认，不会发起新请求".into());
+                    }
+                    if active.running {
+                        self.client.steer(id.as_str(), &prompt).map_err(text)?;
+                    } else {
+                        let request =
+                            replacement.unwrap_or_else(|| SessionId::generate().to_string());
+                        self.attached.as_mut().unwrap().pending_request = Some(request.clone());
+                        match self
+                            .client
+                            .submit_main_run(&id, &request, &prompt, permission, mock)
+                        {
+                            Ok(receipt)
+                                if receipt.session_id == id.as_str()
+                                    && receipt.request_id == request
+                                    && receipt.status == "accepted" =>
+                            {
+                                self.attached.as_mut().unwrap().replacement = None;
+                                self.send(Reply::Status(format!("Run {request}: accepted")));
+                            }
+                            Err(
+                                error @ DaemonClientError::Http {
+                                    status: 400..=499, ..
+                                },
+                            ) => {
+                                self.attached.as_mut().unwrap().pending_request = None;
+                                return Err(error.to_string());
+                            }
+                            _ => return Err(format!("Run {request}: 提交结果未知；不会自动重试")),
+                        }
+                    }
+                }
+                Command::Mode(id, mode) => {
+                    self.active(&id)?;
+                    self.client
+                        .set_session_mode(id.as_str(), mode.as_str())
+                        .map_err(text)?;
+                }
+                Command::Harness(id, harness) => {
+                    self.active(&id)?;
+                    self.client
+                        .set_session_harness(id.as_str(), harness.as_str())
+                        .map_err(text)?;
+                }
+                Command::Approval(id, approval, allow) => {
+                    if self.active(&id)?.interrupted {
+                        return Err("中断会话不能处理历史审批".into());
+                    }
+                    ApprovalBackend::resolve_approval(&self.client, &approval, allow)?;
+                }
+                Command::Answer(id, request, answer) => {
+                    if self.active(&id)?.interrupted {
+                        return Err("中断会话不能处理历史问题".into());
+                    }
+                    crate::session_actions::SessionInputBackend::submit_answer(
+                        &self.client,
+                        id.as_str(),
+                        &request,
+                        answer.as_deref(),
+                    )?;
+                }
+                Command::Review(id) => {
+                    let active = self.active(&id)?;
+                    let snapshot = self.client.show_session(id.as_str()).map_err(text)?;
+                    let request = snapshot
+                        .interrupted_request_id
+                        .ok_or("当前没有待核对的中断请求")?;
+                    if snapshot.last_sequence != active.projection.last_sequence
+                        || active.projection.session.is_none()
+                    {
+                        return Err("尚未补齐 canonical history，请等待同步后重试".into());
+                    }
+                    let status = self
+                        .client
+                        .run_status(id.as_str(), &request)
+                        .map_err(text)?;
+                    if status.session_id != id.as_str()
+                        || status.request_id != request
+                        || status.status != "interrupted"
+                    {
+                        return Err("daemon 未确认当前请求仍处于中断状态".into());
+                    }
+                    let mut evidence = String::from(
+                        "中断结果未知，不会重放工具。请检查完整会话历史、已记录工具、工作区变更与相关外部系统。记录不证明副作用发生或未发生。\n",
+                    );
+                    if let Some(guidance) = status.recovery_guidance {
+                        for tool in guidance.recorded_tools {
+                            use std::fmt::Write;
+                            let _ = writeln!(
+                                evidence,
+                                "#{} {} {}：{}",
+                                tool.sequence,
+                                tool.tool.as_deref().unwrap_or("工具"),
+                                tool.event,
+                                tool.verification_focus
+                            );
+                        }
+                    }
+                    self.send(Reply::RecoveryReview(id, request, evidence));
+                }
+                Command::Acknowledge(id, request) => {
+                    self.active(&id)?;
+                    let active = self.attached.as_mut().unwrap();
+                    if !active.interrupted {
+                        return Err("会话已不处于中断状态".into());
+                    }
+                    let (prior, replacement) = active.recovery.get_or_insert_with(|| {
+                        (request.clone(), SessionId::generate().to_string())
+                    });
+                    if prior != &request {
+                        return Err("中断请求已变化，请重新核对".into());
+                    }
+                    let ack = self
+                        .client
+                        .acknowledge_interrupted_run(
+                            id.as_str(),
+                            &request,
+                            &active.lease.client_id,
+                            replacement,
+                            true,
+                            true,
+                            true,
+                            true,
+                        )
+                        .map_err(text)?;
+                    if ack["acknowledged"] != true || ack["side_effects_verified"] != false {
+                        return Err("daemon 未返回有效确认；不能提交新 run".into());
+                    }
+                    active.replacement = Some((request, replacement.clone()));
+                    self.send(Reply::Status("已记录人工核对声明；副作用结果仍未知".into()));
+                }
+                Command::Browse(id, path) => {
+                    let result = self.active(&id).and_then(|_| {
+                        let rows = self
+                            .client
+                            .workspace_directory(id.as_str(), &path)
+                            .map_err(text)?;
+                        if rows.path != path {
+                            return Err("daemon 返回了不同的目录".into());
+                        }
+                        Ok(rows)
+                    });
+                    self.send(Reply::Directory(id, result));
+                    return Ok(());
+                }
+                Command::Open(id, path) => {
+                    self.active(&id)?;
+                    let body = self
+                        .client
+                        .editable_workspace_file(id.as_str(), &path)
+                        .map_err(text)?;
+                    if body["path"] != path {
+                        return Err("daemon returned a different file".into());
+                    }
+                    let contents = body["contents"].as_str().ok_or("缺少文件内容")?.to_owned();
+                    let revision = body["revision"]
+                        .as_str()
+                        .ok_or("缺少文件 revision")?
+                        .to_owned();
+                    self.send(Reply::Document(id, path, contents, revision));
+                }
+                Command::Save(id, path, contents, revision) => {
+                    self.active(&id)?;
+                    let result = self
+                        .client
+                        .write_workspace_file(id.as_str(), &path, &contents, &revision)
+                        .map_err(|error| format!("保存失败，草稿仍保留：{error}"))?;
+                    if result["path"] != path || result["written"] != true {
+                        return Err("daemon 未确认保存，草稿仍保留".into());
+                    }
+                    let revision = result["revision"]
+                        .as_str()
+                        .ok_or("缺少保存后的 revision")?
+                        .to_owned();
+                    self.send(Reply::Saved(id, path, contents, revision));
+                }
+                Command::GitPanel(id, request) => {
+                    let result = self
+                        .active(&id)
+                        .and_then(|_| git::perform(&self.client, &id, request));
+                    self.send(Reply::GitPanel(id, Box::new(result)));
+                    return Ok(());
+                }
+                Command::GitCommit(id, message, files) => {
+                    self.active(&id)?;
+                    if files.is_empty() {
+                        return Err("没有选择提交文件".into());
+                    }
+                    let result = self
+                        .client
+                        .git_commit(id.as_str(), &message, &files)
+                        .map_err(text)?;
+                    self.send(Reply::Panel(format!("{result:#}")));
+                    self.send(Reply::GitIndicator(
+                        id.clone(),
+                        git::indicator(&self.client, &id),
+                    ));
+                }
+                Command::GitSync(id, direction) => {
+                    self.active(&id)?;
+                    let result = self.client.git_sync(id.as_str(), direction).map_err(text)?;
+                    self.send(Reply::Panel(format!("{result:#}")));
+                    self.send(Reply::GitIndicator(
+                        id.clone(),
+                        git::indicator(&self.client, &id),
+                    ));
+                }
+                Command::Usage(id) => {
+                    self.active(&id)?;
+                    let activity = crate::usage_backend::UsageActivityBackend::usage_activity(
+                        &self.client,
+                        100_000,
+                    )?;
+                    self.send(Reply::Usage(id, activity));
+                }
+                Command::Query(id, query, args) => {
+                    self.active(&id)?;
+                    let result = match query.as_str() {
+                        "usage" => {
+                            let usage = self.client.usage(Some(id.as_str())).map_err(text)?;
+                            format!("{usage:?}")
+                        }
+                        "tasks" => format!(
+                            "{:#?}",
+                            self.client.list_tasks(Some(id.as_str())).map_err(text)?
+                        ),
+                        "plugins" => format!("{:#}", self.client.plugins().map_err(text)?),
+                        "memory" | "recall" => {
+                            let result = self.client.session_memories(&id).map_err(text)?;
+                            let rows = result["memories"].as_array().ok_or("缺少记忆列表")?;
+                            let filter = args.to_lowercase();
+                            let lines = rows
+                                .iter()
+                                .filter_map(|row| {
+                                    let (key, value) =
+                                        (row["key"].as_str()?, row["value"].as_str()?);
+                                    (filter.is_empty()
+                                        || key.to_lowercase().contains(&filter)
+                                        || value.to_lowercase().contains(&filter))
+                                    .then(|| format!("{key}: {value}"))
+                                })
+                                .take(100)
+                                .collect::<Vec<_>>();
+                            if lines.is_empty() {
+                                "没有匹配的记忆".into()
+                            } else {
+                                lines.join("\n")
+                            }
+                        }
+                        "remember" => {
+                            let (key, value) = args
+                                .split_once(char::is_whitespace)
+                                .ok_or("用法：/remember <键> <内容>")?;
+                            self.client
+                                .update_session_memory(&id, "remember", key, value.trim())
+                                .map_err(text)?;
+                            "已保存会话工作区记忆".into()
+                        }
+                        "forget" if !args.is_empty() => {
+                            let result = self
+                                .client
+                                .update_session_memory(&id, "forget", &args, "")
+                                .map_err(text)?;
+                            if result["forgotten"] == true {
+                                "已删除记忆".into()
+                            } else {
+                                "未找到该记忆".into()
+                            }
+                        }
+                        "settings" => format!("{}", self.client.settings().map_err(text)?),
+                        "open" if !args.is_empty() => {
+                            let file = self
+                                .client
+                                .workspace_file(id.as_str(), &args)
+                                .map_err(text)?;
+                            file["contents"]
+                                .as_str()
+                                .ok_or("daemon 未返回文件内容")?
+                                .to_owned()
+                        }
+                        "resume" => {
+                            self.client.resume_session(id.as_str()).map_err(text)?;
+                            "会话已恢复".into()
+                        }
+                        "archive" => {
+                            self.client.archive_session(id.as_str()).map_err(text)?;
+                            "会话已归档".into()
+                        }
+                        "fork" => {
+                            let result = self.client.fork_session(id.as_str()).map_err(text)?;
+                            let id = SessionId::parse(
+                                result["id"].as_str().ok_or("daemon 未返回派生会话 ID")?,
+                            )
+                            .map_err(text)?;
+                            self.select(id)?;
+                            return Ok(());
+                        }
+                        "git" => {
+                            let (action, file) = args.split_once(' ').unwrap_or((&args, ""));
+                            let action = if action.is_empty() { "status" } else { action };
+                            if !matches!(action, "status" | "files" | "diff" | "log") {
+                                return Err("用法：/git [status|files|diff [文件]|log]".into());
+                            }
+                            let value = self
+                                .client
+                                .git_read(
+                                    id.as_str(),
+                                    action,
+                                    (!file.is_empty()).then_some(file.trim()),
+                                )
+                                .map_err(text)?;
+                            value[action]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("{value:#}"))
+                        }
+                        "route" => {
+                            let (provider, model) = args
+                                .split_once(' ')
+                                .ok_or("用法：/route <provider> <model>")?;
+                            self.client
+                                .set_session_routing(id.as_str(), provider, model.trim())
+                                .map_err(text)?;
+                            "已更新会话模型路由".into()
+                        }
+                        "task-pause" | "task-resume" | "task-cancel" => {
+                            let tasks = self.client.list_tasks(Some(id.as_str())).map_err(text)?;
+                            if !tasks.iter().any(|task| task.id == args) {
+                                return Err("任务不属于当前会话".into());
+                            }
+                            let result = match query.as_str() {
+                                "task-pause" => self.client.pause_task(&args),
+                                "task-resume" => self.client.resume_task(&args),
+                                _ => self.client.cancel_task(&args),
+                            }
+                            .map_err(text)?;
+                            format!("{result}")
+                        }
+                        _ => return Err(format!("daemon 主界面尚不支持 /{query}；未执行本地操作")),
+                    };
+                    self.send(Reply::Panel(result));
+                }
+            }
+            self.update()
+        })();
+        if let Err(error) = action {
+            return self.send(Reply::Status(error));
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Ui {
+    active: Option<SessionId>,
+    pub approvals: Vec<ApprovalSummary>,
+    pub interrupted: bool,
+    recovery_blocked: bool,
+    pub running: bool,
+    exiting: bool,
+    confirm_exit: bool,
+    switching: bool,
+    mock: bool,
+    recovery_review: Option<(SessionId, String)>,
+    revisions: std::collections::HashMap<String, String>,
+    confirmation: Option<Command>,
+    git: git::Ui,
+    browsing: bool,
+}
+
+impl Ui {
+    fn dispatch_git(
+        &mut self,
+        daemon: &MainDaemon,
+        id: SessionId,
+        request: git::Request,
+        dialog: Option<&mut crate::view::GitDialog>,
+    ) -> Result<(), String> {
+        self.git.dispatch(&daemon.commands, id, request, dialog)
+    }
+
+    pub fn dispatch(&mut self, daemon: &MainDaemon, command: Command) -> Result<(), String> {
+        let switching = matches!(&command, Command::Select(_) | Command::Create(..));
+        let exiting = matches!(&command, Command::Exit(..));
+        let browsing = matches!(&command, Command::Browse(..));
+        if browsing && self.browsing {
+            return Err("正在读取目录".into());
+        }
+        daemon.commands.try_send(command).map_err(text)?;
+        self.switching |= switching;
+        self.exiting |= exiting;
+        self.browsing |= browsing;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drain(
+        &mut self,
+        daemon: &MainDaemon,
+        sessions: &mut Vec<SessionSummary>,
+        index: &mut usize,
+        cached: &mut Option<(SessionId, SessionProjection)>,
+        status: &mut String,
+        notice: &mut Option<String>,
+        right: &mut crate::right_panel::RightPanel,
+        sidebar: &mut crate::view::SidebarState,
+        context: &mut Option<crate::view::ContextDialog>,
+        git_dialog: &mut Option<crate::view::GitDialog>,
+        git_status: &mut Option<crate::view::GitStatusInfo>,
+    ) -> bool {
+        loop {
+            match daemon.replies.try_recv() {
+                Ok(Reply::View(update)) => {
+                    let ViewUpdate {
+                        sessions: list,
+                        active,
+                        projection,
+                        approvals,
+                        interrupted,
+                        recovery_blocked,
+                        running,
+                    } = *update;
+                    if let Some(target) = list.iter().position(|row| row.id == active) {
+                        if self.active.as_ref() != Some(&active) {
+                            self.active = Some(active.clone());
+                            self.recovery_review = None;
+                            self.confirmation = None;
+                            self.revisions.clear();
+                            self.git = git::Ui::default();
+                            *git_dialog = None;
+                            *git_status = None;
+                            *context = None;
+                            *right = crate::right_panel::RightPanel::default();
+                            sidebar.set_drawer(crate::view::MobileDrawer::None);
+                            *cached = None;
+                            *notice = None;
+                            *status = format!("已附着 daemon 会话 {active}");
+                        }
+                        *index = target;
+                        *sessions = list;
+                        if let Some(projection) = projection {
+                            *cached = Some((active, projection));
+                        }
+                        self.approvals = approvals;
+                        if interrupted && !self.interrupted {
+                            *status = "中断结果未知；请使用 /recovery 核对历史与外部副作用".into();
+                        }
+                        self.interrupted = interrupted;
+                        self.recovery_blocked = recovery_blocked;
+                        self.running = running;
+                        self.switching = false;
+                    }
+                }
+                Ok(Reply::Status(message)) => {
+                    *status = message;
+                    self.switching = false;
+                }
+                Ok(Reply::Panel(message)) => *notice = Some(message),
+                Ok(Reply::GitPanel(id, result)) => {
+                    if self.active.as_ref() == Some(&id) && !self.switching {
+                        self.git.finish(git_dialog, git_status, *result, status);
+                    }
+                }
+                Ok(Reply::GitIndicator(id, info)) => {
+                    if self.active.as_ref() == Some(&id) && !self.switching {
+                        *git_status = info;
+                    }
+                }
+                Ok(Reply::Usage(id, activity)) => {
+                    if self.active.as_ref() == Some(&id) {
+                        *context = Some(crate::view::ContextDialog {
+                            scroll: 0,
+                            page: 1,
+                            range: 0,
+                            fullscreen: false,
+                            minimized: false,
+                            activity,
+                        });
+                    }
+                }
+                Ok(Reply::Directory(id, result)) => {
+                    self.browsing = false;
+                    if self.active.as_ref() == Some(&id) && !self.switching {
+                        match result {
+                            Ok(listing) => {
+                                let path = listing.path.clone();
+                                right.show_daemon_directory(listing);
+                                sidebar.set_drawer(crate::view::MobileDrawer::Right);
+                                *status = format!(
+                                    "文件 /{path} · ↑/↓ 选择 · Enter 打开 · Backspace 上一级 · Esc 返回"
+                                );
+                            }
+                            Err(error) => *status = error,
+                        }
+                    }
+                }
+                Ok(Reply::Document(id, path, contents, revision)) => {
+                    if self.active.as_ref() == Some(&id) && !self.switching {
+                        let known = right.daemon_has_document(std::path::Path::new(&path));
+                        if right.open_daemon_document(std::path::PathBuf::from(&path), contents) {
+                            if !known {
+                                self.revisions.insert(path.clone(), revision);
+                            }
+                            sidebar.set_drawer(crate::view::MobileDrawer::Right);
+                            *status =
+                                format!("编辑 {path} · Ctrl+S 保存 · Ctrl+Tab 切换 · Esc 返回");
+                        } else {
+                            *status = "已达到打开文件数量上限".into();
+                        }
+                    }
+                }
+                Ok(Reply::Saved(id, path, contents, revision)) => {
+                    if self.active.as_ref() == Some(&id) {
+                        right.save_daemon_document(std::path::Path::new(&path), contents);
+                        self.revisions.insert(path.clone(), revision);
+                        *status = format!("已保存 {path}");
+                    }
+                }
+                Ok(Reply::RecoveryReview(id, request, evidence)) => {
+                    if self.active.as_ref() == Some(&id) {
+                        self.recovery_review = Some((id, request));
+                        *status =
+                            "核对历史、工具、工作区和外部系统；完成后输入 /recovery confirm".into();
+                        *notice = Some(evidence);
+                    }
+                }
+                Ok(Reply::ExitRejected(message)) => {
+                    self.exiting = false;
+                    *status = message;
+                }
+                Ok(Reply::Exited) => return true,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => return true,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn event(
+        &mut self,
+        daemon: &MainDaemon,
+        event: crossterm::event::Event,
+        hits: &crate::view::HitMap,
+        input: &mut String,
+        status: &mut String,
+        notice: &mut Option<String>,
+        scroll: &mut usize,
+        sidebar: &mut crate::view::SidebarState,
+        picker: &mut Option<crate::session_picker::SessionPicker>,
+        coordinator: &crate::session_picker::PickerCoordinator,
+        sessions: &[SessionSummary],
+        menu: &mut Option<crate::view::ModeMenu>,
+        projection: Option<&SessionProjection>,
+        question: &mut Option<crate::question::QuestionForm>,
+        workspace: &std::path::Path,
+        permission: &mut blora_policy::PermissionMode,
+        right: &mut crate::right_panel::RightPanel,
+        context: &mut Option<crate::view::ContextDialog>,
+        git_dialog: &mut Option<crate::view::GitDialog>,
+    ) {
+        use crate::view::{HintAction, Hit, MODE_OPTIONS, MobileDrawer};
+        use crossterm::event::{
+            Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+        };
+        if self.exiting {
+            return;
+        }
+        let quit = crate::global_quit(&event);
+        if !quit
+            && !self.confirm_exit
+            && !self.switching
+            && question.is_none()
+            && git_dialog.is_some()
+        {
+            let hit = match &event {
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+                    hits.hit(mouse.column, mouse.row)
+                }
+                _ => None,
+            };
+            if let Some(request) =
+                self.git
+                    .event(git_dialog, &event, hit, right.daemon_editor_dirty(), status)
+                && let Some(id) = self.active.clone()
+                && let Err(error) = self.dispatch_git(daemon, id, request, git_dialog.as_mut())
+            {
+                *status = error;
+            }
+            return;
+        }
+        if !quit
+            && !self.switching
+            && question.is_none()
+            && !self.confirm_exit
+            && context.is_none()
+            && picker.is_none()
+            && menu.is_none()
+        {
+            use crate::right_panel::DaemonFileAction;
+            let save_key = matches!(&event, Event::Key(key) if right.editor_focus && key.kind == KeyEventKind::Press && key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL));
+            let file_action = if save_key {
+                Some(DaemonFileAction::Save)
+            } else {
+                right.daemon_file_action(&event)
+            };
+            if let Some(action) = file_action {
+                let command = match action {
+                    DaemonFileAction::Browse(path) => self
+                        .active
+                        .clone()
+                        .zip(path.to_str())
+                        .map(|(id, path)| Command::Browse(id, path.into())),
+                    DaemonFileAction::Open(path) => self
+                        .active
+                        .clone()
+                        .zip(path.to_str())
+                        .map(|(id, path)| Command::Open(id, path.into())),
+                    DaemonFileAction::Save => {
+                        self.active.clone().zip(right.daemon_document()).and_then(
+                            |(id, (path, contents))| {
+                                let path = path.to_str()?;
+                                Some(Command::Save(
+                                    id,
+                                    path.into(),
+                                    contents.into(),
+                                    self.revisions.get(path)?.clone(),
+                                ))
+                            },
+                        )
+                    }
+                    DaemonFileAction::Hide => {
+                        right.hide_daemon_editor();
+                        sidebar.set_drawer(MobileDrawer::None);
+                        *status = "已返回会话".into();
+                        None
+                    }
+                    DaemonFileAction::Handled => None,
+                };
+                if let Some(command) = command
+                    && let Err(error) = self.dispatch(daemon, command)
+                {
+                    *status = error;
+                }
+                return;
+            }
+            if right.editor_focus && right.daemon_editor_event(&event) {
+                if !right.editor_focus {
+                    sidebar.set_drawer(MobileDrawer::None);
+                    *status = "已返回会话".into();
+                }
+                return;
+            }
+        }
+        let hit = match &event {
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+                hits.hit(mouse.column, mouse.row)
+            }
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
+                *scroll = scroll.saturating_add(3);
+                return;
+            }
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
+                *scroll = scroll.saturating_sub(3);
+                return;
+            }
+            _ => None,
+        };
+        let key = match &event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => Some(*key),
+            _ => None,
+        };
+        if self.confirmation.is_some() && !quit {
+            match key.map(|key| key.code) {
+                Some(KeyCode::Char('y')) => {
+                    if let Some(command) = self.confirmation.take()
+                        && let Err(error) = self.dispatch(daemon, command)
+                    {
+                        *status = error;
+                    }
+                }
+                Some(KeyCode::Char('n') | KeyCode::Esc) => {
+                    self.confirmation = None;
+                    *status = "未执行 Git 操作".into();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.confirm_exit {
+            let decision = match key.map(|key| key.code) {
+                Some(KeyCode::Char('1')) => Some("stop"),
+                Some(KeyCode::Char('2')) => Some("continue"),
+                Some(KeyCode::Char('3') | KeyCode::Esc) => {
+                    self.confirm_exit = false;
+                    *status = "已留在会话".into();
+                    None
+                }
+                _ => None,
+            };
+            if let Some(decision) = decision {
+                self.confirm_exit = false;
+                if right.daemon_editor_dirty() {
+                    *status = "有未保存草稿；请保存或撤销修改后再离开".into();
+                    return;
+                }
+                if let Err(error) = self.dispatch(daemon, Command::Exit(decision)) {
+                    *status = error;
+                }
+            }
+            return;
+        }
+        let id = self.active.clone();
+        let code = key.map(|key| key.code);
+        let open_picker = || {
+            crate::session_picker::SessionPicker::new(
+                sessions,
+                id.as_ref(),
+                coordinator.next_generation(),
+            )
+        };
+        let cmd = if quit || matches!(hit, Some(Hit::Hint(HintAction::Quit))) {
+            if self.running || self.switching {
+                self.confirm_exit = true;
+                *status = "退出 daemon：1 取消当前 run · 2 保留后台运行 · 3 留在当前界面".into();
+                None
+            } else {
+                Some(Command::Exit("continue"))
+            }
+        } else if self.switching {
+            return;
+        } else if let (Some(form), Some(id)) = (question.as_mut(), id.as_ref()) {
+            use crate::question::QuestionAction;
+            let action = match hit {
+                Some(Hit::QuestionOption(q, option)) => {
+                    form.click_option(q, option);
+                    QuestionAction::None
+                }
+                Some(Hit::QuestionTab(tab)) => {
+                    form.click_tab(tab);
+                    QuestionAction::None
+                }
+                _ => match &event {
+                    Event::Paste(text) => {
+                        form.paste(text);
+                        QuestionAction::None
+                    }
+                    _ => code.map_or(QuestionAction::None, |code| form.on_key(code, workspace)),
+                },
+            };
+            match action {
+                QuestionAction::None => None,
+                QuestionAction::Dismiss => {
+                    Some(Command::Answer(id.clone(), form.request_id.clone(), None))
+                }
+                QuestionAction::Submit(answer) => Some(Command::Answer(
+                    id.clone(),
+                    form.request_id.clone(),
+                    Some(answer),
+                )),
+            }
+        } else if let Some(dialog) = context.as_mut() {
+            match (code, hit) {
+                (Some(KeyCode::Esc), _) => *context = None,
+                (_, Some(Hit::ContextTab(page))) => dialog.set_page(page),
+                (_, Some(Hit::ContextRange(range))) => dialog.set_range(range),
+                (Some(KeyCode::Left), _) => dialog.cycle_page(-1),
+                (Some(KeyCode::Right), _) => dialog.cycle_page(1),
+                (Some(KeyCode::Char('r')), _) => dialog.cycle_range(),
+                (Some(KeyCode::Up), _) => dialog.scroll = dialog.scroll.saturating_sub(1),
+                (Some(KeyCode::Down), _) => dialog.scroll = dialog.scroll.saturating_add(1),
+                _ => {}
+            }
+            None
+        } else if let Some(open) = picker.as_mut() {
+            let chosen = match (code, hit) {
+                (Some(KeyCode::Enter), _) => Some(open.selected),
+                (_, Some(Hit::SessionPickerRow(row))) => Some(row),
+                (Some(KeyCode::Esc), _) => {
+                    *picker = None;
+                    None
+                }
+                (Some(KeyCode::Up), _) => {
+                    open.move_selection(false);
+                    None
+                }
+                (Some(KeyCode::Down), _) => {
+                    open.move_selection(true);
+                    None
+                }
+                (Some(KeyCode::Backspace), _) => {
+                    open.query.pop();
+                    open.edit(sessions, coordinator.next_generation());
+                    None
+                }
+                (Some(KeyCode::Char(ch)), _)
+                    if key.is_some_and(|key| {
+                        !key.modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    }) =>
+                {
+                    open.query.push(ch);
+                    open.edit(sessions, coordinator.next_generation());
+                    None
+                }
+                _ => None,
+            };
+            if let Some(row) = chosen {
+                let selected = picker
+                    .as_ref()
+                    .and_then(|picker| picker.rows.get(row))
+                    .map(|row| row.id.clone());
+                *picker = None;
+                selected.map(Command::Select)
+            } else {
+                None
+            }
+        } else if let Some(open) = menu.as_mut() {
+            let selected = match (code, hit) {
+                (Some(KeyCode::Enter), _) => Some(open.selected),
+                (_, Some(Hit::ModeRow(row))) => Some(row),
+                (Some(KeyCode::Esc), _) => {
+                    *menu = None;
+                    None
+                }
+                (Some(KeyCode::Up), _) => {
+                    open.selected = open.selected.saturating_sub(1);
+                    None
+                }
+                (Some(KeyCode::Down), _) => {
+                    open.selected = (open.selected + 1).min(MODE_OPTIONS.len() - 1);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(row) = selected {
+                *menu = None;
+                id.clone()
+                    .zip(MODE_OPTIONS.get(row))
+                    .map(|(id, option)| Command::Mode(id, option.mode))
+            } else {
+                None
+            }
+        } else {
+            match (code, hit) {
+                (_, Some(Hit::SidebarSession(row))) => {
+                    sessions.get(row).map(|row| Command::Select(row.id.clone()))
+                }
+                (_, Some(Hit::SessionPicker | Hit::SessionSearch)) => {
+                    *picker = Some(open_picker());
+                    None
+                }
+                (_, Some(Hit::MobileRightToggle)) => {
+                    sidebar.set_drawer(MobileDrawer::Right);
+                    None
+                }
+                (_, Some(Hit::GitStatus)) => id
+                    .clone()
+                    .map(|id| Command::GitPanel(id, git::Request::Open)),
+                (_, Some(Hit::SidebarSettings)) => id
+                    .clone()
+                    .map(|id| Command::Query(id, "settings".into(), String::new())),
+                (_, Some(Hit::MobileLeftToggle)) => {
+                    sidebar.set_drawer(MobileDrawer::Left);
+                    None
+                }
+                (_, Some(Hit::MobileDrawerDismiss | Hit::MobileDrawerClose)) => {
+                    sidebar.set_drawer(MobileDrawer::None);
+                    None
+                }
+                (_, Some(Hit::Hint(HintAction::New))) => {
+                    Some(Command::Create(id.clone(), Mode::Code))
+                }
+                (_, Some(Hit::ContextUsage)) => id.clone().map(Command::Usage),
+                (_, Some(Hit::Mode)) => {
+                    *menu = Some(mode_menu(projection));
+                    None
+                }
+                (_, Some(Hit::Allow | Hit::Deny)) => {
+                    id.clone()
+                        .zip(self.approvals.first())
+                        .map(|(id, approval)| {
+                            Command::Approval(
+                                id,
+                                approval.id.to_string(),
+                                matches!(hits_for_event(hits, &event), Some(Hit::Allow)),
+                            )
+                        })
+                }
+                (Some(KeyCode::Char(ch @ ('y' | 'n'))), _)
+                    if input.is_empty() && !self.approvals.is_empty() =>
+                {
+                    id.clone().map(|id| {
+                        Command::Approval(id, self.approvals[0].id.to_string(), ch == 'y')
+                    })
+                }
+                (Some(KeyCode::PageUp), _) => {
+                    *scroll = scroll.saturating_add(10);
+                    None
+                }
+                (Some(KeyCode::PageDown), _) => {
+                    *scroll = scroll.saturating_sub(10);
+                    None
+                }
+                (Some(KeyCode::Esc), _) => {
+                    *notice = None;
+                    sidebar.set_drawer(MobileDrawer::None);
+                    None
+                }
+                (Some(KeyCode::Enter), _) if input.starts_with('/') => {
+                    let command = std::mem::take(input);
+                    let (name, args) = crate::split_slash(&command);
+                    match name {
+                        "quit" | "exit" => {
+                            if self.running {
+                                self.confirm_exit = true;
+                                *status =
+                                    "退出 daemon：1 取消当前 run · 2 保留后台运行 · 3 留在当前界面"
+                                        .into();
+                                None
+                            } else {
+                                Some(Command::Exit("continue"))
+                            }
+                        }
+                        "sessions" | "session" | "search" => {
+                            let mut open = open_picker();
+                            open.query = args.to_owned();
+                            open.edit(sessions, coordinator.next_generation());
+                            *picker = Some(open);
+                            None
+                        }
+                        "new" => Some(Command::Create(id.clone(), Mode::Code)),
+                        "context" => id.clone().map(Command::Usage),
+                        "git" if args.is_empty() => id
+                            .clone()
+                            .map(|id| Command::GitPanel(id, git::Request::Open)),
+                        "git" if matches!(args, "push" | "pull") => {
+                            let direction = if args == "push" { "push" } else { "pull" };
+                            self.confirmation =
+                                id.clone().map(|id| Command::GitSync(id, direction));
+                            *status =
+                                format!("确认对当前会话工作区执行 Git {direction}？y 确认，n 取消");
+                            None
+                        }
+                        "git" if args.starts_with("commit ") => {
+                            if let Some((message, paths)) = args[7..].split_once(" -- ") {
+                                let files = paths
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|path| !path.is_empty())
+                                    .map(str::to_owned)
+                                    .collect::<Vec<_>>();
+                                if !message.trim().is_empty()
+                                    && !files.is_empty()
+                                    && !right.daemon_editor_dirty()
+                                {
+                                    *notice =
+                                        Some(format!("提交说明：{message}\n{}", files.join("\n")));
+                                    *status = "确认提交列出的文件？y 确认，n 取消".into();
+                                    self.confirmation = id
+                                        .clone()
+                                        .map(|id| Command::GitCommit(id, message.into(), files));
+                                } else {
+                                    *status = "请填写说明和要提交的文件，并先保存草稿".into();
+                                }
+                            } else {
+                                *status = "用法：/git commit <说明> -- <文件1,文件2>".into();
+                            }
+                            None
+                        }
+                        "files" => id.clone().map(|id| Command::Browse(id, args.into())),
+                        "edit" if !args.is_empty() => {
+                            id.clone().map(|id| Command::Open(id, args.into()))
+                        }
+                        "mode" => {
+                            *menu = Some(mode_menu(projection));
+                            None
+                        }
+                        "mock" => {
+                            self.mock = !self.mock;
+                            *status = format!("Mock: {}", self.mock);
+                            None
+                        }
+                        "permission" if args == "plan" || args == "ask" => {
+                            *permission = blora_policy::PermissionMode::parse(args).unwrap();
+                            *status = format!("权限：{}", permission.as_str());
+                            None
+                        }
+                        "harness" => match blora_types::HarnessKind::all()
+                            .into_iter()
+                            .find(|harness| harness.as_str() == args)
+                        {
+                            Some(harness) => id.clone().map(|id| Command::Harness(id, harness)),
+                            None => {
+                                *status = "用法：/harness <内核>".into();
+                                None
+                            }
+                        },
+                        "recovery" if args == "confirm" => {
+                            if let Some((id, request)) = self.recovery_review.clone() {
+                                Some(Command::Acknowledge(id, request))
+                            } else {
+                                *status = "请先用 /recovery 打开核对清单".into();
+                                None
+                            }
+                        }
+                        "recovery" => id.clone().map(Command::Review),
+                        _ => id
+                            .clone()
+                            .map(|id| Command::Query(id, name.to_owned(), args.to_owned())),
+                    }
+                }
+                (Some(KeyCode::Enter), _)
+                | (_, Some(Hit::Hint(HintAction::Send | HintAction::Run)))
+                    if !input.trim().is_empty() =>
+                {
+                    if self.recovery_blocked {
+                        *status = "中断会话必须先用 /recovery 核对历史与外部副作用".into();
+                        None
+                    } else {
+                        id.clone()
+                            .map(|id| Command::Submit(id, input.clone(), *permission, self.mock))
+                    }
+                }
+                (Some(KeyCode::Backspace), _) => {
+                    input.pop();
+                    None
+                }
+                (Some(KeyCode::Char(ch)), _)
+                    if key.is_some_and(|key| {
+                        !key.modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    }) =>
+                {
+                    input.push(ch);
+                    None
+                }
+                _ => {
+                    if let Event::Paste(text) = &event {
+                        input.push_str(text);
+                    }
+                    if matches!(
+                        hits_for_event(hits, &event),
+                        Some(
+                            Hit::MobileRightToggle
+                                | Hit::GitStatus
+                                | Hit::ProviderTarget
+                                | Hit::SidebarSettings
+                        )
+                    ) {
+                        *status = "此面板尚未迁移；不会执行本地操作".into();
+                    }
+                    None
+                }
+            }
+        };
+        if let Some(command) = cmd {
+            if right.daemon_editor_dirty()
+                && matches!(
+                    command,
+                    Command::Select(_)
+                        | Command::Create(..)
+                        | Command::Exit(_)
+                        | Command::Query(_, _, _)
+                )
+            {
+                *status = "有未保存草稿；请保存或撤销修改后再离开".into();
+                return;
+            }
+            let command = match command {
+                Command::GitPanel(id, request) => {
+                    if let Err(error) = self.dispatch_git(daemon, id, request, git_dialog.as_mut())
+                    {
+                        *status = error;
+                    }
+                    return;
+                }
+                other => other,
+            };
+            let submitting = matches!(command, Command::Submit(..));
+            match self.dispatch(daemon, command) {
+                Ok(()) if submitting => {
+                    input.clear();
+                    *scroll = 0;
+                    *notice = None;
+                }
+                Ok(()) => {}
+                Err(error) => *status = error,
+            }
+        }
+    }
+}
+
+fn mode_menu(projection: Option<&SessionProjection>) -> crate::view::ModeMenu {
+    let mode = projection
+        .and_then(|p| p.session.as_ref())
+        .map(|session| session.mode)
+        .unwrap_or_default();
+    let selected = crate::view::MODE_OPTIONS
+        .iter()
+        .position(|option| option.mode == mode)
+        .unwrap_or(0);
+    crate::view::ModeMenu {
+        selected,
+        fullscreen: false,
+        minimized: false,
+    }
+}
+
+fn hits_for_event(
+    hits: &crate::view::HitMap,
+    event: &crossterm::event::Event,
+) -> Option<crate::view::Hit> {
+    if let crossterm::event::Event::Mouse(mouse) = event {
+        hits.hit(mouse.column, mouse.row)
+    } else {
+        None
+    }
+}
+
+fn text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}

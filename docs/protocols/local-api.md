@@ -2,9 +2,32 @@
 
 `blora web` 提供本地 HTTP API。Web UI 只通过这些接口访问 Runtime。
 
+## 远程 SDK 网关 v1
+
+`blora gateway --sdk-only` 使用独占的状态目录和单独的工作区，仅监听 loopback HTTP。部署者应在同机使用受信任的 HTTPS 反向代理，仅转发 `/api/sdk/v1/`、关闭 SSE 缓冲，并限制私网/VPN 访问。所有 SDK 路由（含握手）使用独立网关账号的 `blt_` Bearer token；不接受本地 daemon 控制令牌。TLS 验证服务端并加密链路，令牌认证调用方；会话仍按所有者授权。该部署面不是公网或多租户文件系统隔离方案。
+
+相对于 `/api/sdk/v1` 的路由：
+
+```text
+GET       /health                          service=blora-sdk-gateway, protocol_version=1
+GET, POST /sessions                        列举、创建
+GET       /sessions/:id                    会话快照
+POST      /sessions/:id/runs                {prompt, request_id?, mock?}
+GET       /sessions/:id/runs/:request_id    持久状态
+POST      /sessions/:id/cancel              取消当前活跃运行，不定位历史 Run
+GET       /sessions/:id/events?after=N      带游标 SSE
+GET       /sessions/:id/events/history      分页事件历史
+```
+
+创建会话使用网关配置的工作区和 Code 模式；运行使用原生内核和服务端模型配置。SDK 网关拒绝客户端请求提升权限、选择外部内核或切换工作区。不提供 daemon 管理、审批、租约或工作台 API。运行重启后可变为 `interrupted`，服务端不会自动重放。只读工具策略不等同于操作系统隔离，Runtime 状态和工具输出仍可能落盘。部署细节与客户端示例见 [Node SDK](../../sdks/node/README.md)。
+
+## 本地路由
+
 ```text
 GET    /api/sessions          session summaries: id, title, workspace_path, mode, status, updated_at, last_sequence
 GET    /api/sessions?q=       same summary shape; full transcript stays on GET /api/sessions/:id
+GET    /api/sessions/search?q=&limit=&cursor=  paginated transcript hits with opaque query-bound cursor
+POST   /api/sessions/previews {"ids":["ses_…"]} batch latest-message previews and sequence numbers
 POST   /api/sessions
 GET    /api/sessions/:id
 POST   /api/sessions/:id/run         {"prompt", "permission_mode": "plan|default|acceptEdits|bypassPermissions", "attachments": [AttachmentRef], "output_schema": {...}, ...}
@@ -27,6 +50,7 @@ POST   /api/sessions/:id/cancel
 POST   /api/sessions/:id/steer        {"message": "..."} — delivered at the next turn boundary
 POST   /api/sessions/:id/input        {"request_id": "...", "answer": "..." | null} — answer or dismiss the open ask_user question; answer is at most 16000 characters
 GET    /api/workspace/list?path=&session=  one directory inside the session workspace: {"path", "entries"}; directory names end with /
+PUT    /api/workspace/file             bearer-authenticated session-scoped atomic UTF-8 write with expected_revision (max 2 MiB)
 GET    /api/tasks
 POST   /api/tasks
 POST   /api/tasks/:id/cancel
@@ -39,6 +63,8 @@ GET    /api/workspace
 GET    /api/workspace/file?path=
 GET    /api/artifacts
 GET    /api/settings
+GET    /api/tui/preferences          daemon TUI preferences: reduce_motion, message_roles, onboarding_version
+POST   /api/tui/preferences         partial update of those fields; onboarding_version is monotonic
 GET    /api/usage
 GET    /api/plugins
 GET    /api/marketplace
@@ -51,7 +77,36 @@ POST   /api/auth/logout
 GET    /ws
 ```
 
+`GET /api/tui/preferences` 返回当前 daemon Runtime 的 UI 持久偏好：`{"reduce_motion":bool,"message_roles":bool,"onboarding_version":u32}`。默认值分别为 false、true、0。daemon mode 下该接口与 POST 均要求有效 bearer。`POST /api/tui/preferences` 接受任意子集字段并只更新提供的项；`onboarding_version` 通过现有单调递增存储写入，较旧版本不能覆盖较新版本。该状态归 daemon home 所有，不应由附着 viewer 在本地另开 SQLite Runtime 读写。
+
+`POST /api/sessions/:id/clients/:client_id/exit` 请求 `{"decision":"stop|continue|cancel"}`。服务端在 run-admission 锁与 client lease 锁下原子检查、释放/保留 lease 并裁定是否取消当前 session 的 run：若 decision=stop 且没有其他有效 lease，则请求 cancel；若有其他客户端则不取消；continue 离开而保留后台工作；cancel 保留并续租当前 lease。最后客户端 UX 必须先询问再调用此端点，禁止以先查询计数再 DELETE/cancel 的两步流程替代。
+
+`POST /daemon/stop` 的 `stop_running:true` 会在 admission 锁内锁存 stopping、取消活动 token、阻止新 run，最多等待 30 秒让活动执行线程清理；仍有 active run 时返回 HTTP 409 并恢复接收新 run，不关闭 daemon。普通 stop 不等待活动 run；CLI `daemon stop` 在服务端接受后最多等待 35 秒，直到 discovery endpoint 不可达且 home lock 可重新获取才报告完成。`blora daemon start` 默认前台运行；Unix 和 Windows 实现了显式 `blora daemon start --background`；Windows 原生验收待执行。`blora daemon supervise` 可选地以前台监督器托管 daemon，异常非零退出且 lock 释放后按 250 ms 起始、上限 10 秒的指数退避重启，默认最多重启五次（0 表示无限）；每次重启前、即使重启预算已耗尽，也会在获取 exclusive home lock 后清理陈旧 discovery/control 文件；正常 stop 后监督器退出。这不是系统服务，不保证监督器本身死亡后的重启或开机自启。陈旧 discovery 记录只在 loopback TCP endpoint 不可达时视为 daemon 未运行，不自动删除。取消请求不保证能中断所有外部 provider 或工具副作用，调用方应检查服务端返回并保留可诊断现场。
+
+`GET /api/sessions/search` 限制 `q`≤4096 字节、`limit` 1–50；cursor 为绑定 query 的 opaque base64url token，非法/跨 query cursor 返回 400。搜索结果按当前用户和 session/workspace 可见性再次过滤。`POST /api/sessions/previews` 最多接受 50 个、每个≤200字节的 session id；不存在或不可见的会话不返回预览。
+
 事件流使用 SSE。密钥不会出现在 `/api/settings` 中。
+
+异步 run 请求接受后返回 HTTP 202 和 `{session_id,request_id,status:"accepted"}`；request_id 是 session 范围的持久提交幂等键，不是 canonical RunId。相同 session/key/prompt 重试返回同一 accepted receipt；key 已用于不同 prompt 或该 session 正在执行其他 run 时返回 HTTP 409。请求 ledger 保存在 SQLite，prompt 只存 SHA-256 指纹；成功/失败/取消的终态幂等记录至少保留 24 小时（新提交时清理过期终态）；interrupted 记录保留至人工处置/清理；`GET /api/sessions/:id/runs/:request_id` 返回 `running|succeeded|failed|cancelled|interrupted`。daemon 启动时将此前遗留的 `running` 请求转为 `interrupted`，不自动重放。状态与 canonical RunId（若 `run.created` 已落盘）可跨重启查询；请求登记与 canonical `run.created` 之间崩溃时 RunId 为空，不能推断模型/工具是否已开始。daemon mode 的 session DTO 会将关联的历史 run 状态映射为 `interrupted`；若请求登记后、`run.created` 写入前发生崩溃而不存在对应 canonical RunRecord，则最近一条 run request ledger 为 `interrupted` 且 RunId 为空时，session `run_status` 显示 `interrupted`，即使 transcript 中仍有更早的已完成 run；其 canonical projection/history 不改写、RunId 仍未知且不会合成 canonical event。`/daemon/status` 不把 interrupted 项列为仍活动工作；canonical event history 不改写。与 interrupted run 关联的 pending approval/input 保留为待处置状态，不自动批准、回答或继续执行；由于 daemon 重启后没有对应 active run，审批 resolve 和 input answer 返回 HTTP 409，原 pending approval/input 仍保留。canonical event log 中未完成的 `tool.requested` 只供检查，不代表可安全重放；daemon 不会自动重新调用工具，用户须检查外部副作用后自行决定是否发起新 run。当前没有 exactly-once 或工具副作用自动恢复保证。客户端遇到 interrupted 必须展示未知/需用户处置，不得盲目重试有副作用请求。
+
+### Interrupted run 的人工核对流程
+
+viewer 的 `POST /api/sessions/:id/runs/:request_id/recovery-ack` body 为 `{"client_id":"…","replacement_request_id":"…","history_reviewed":true,"tool_evidence_reviewed":true,"workspace_reviewed":true,"external_systems_reviewed":true}`。四项必须显式为 true；viewer 在完整回放 history 后展示检查清单，用户按 `y` 声明已检查工具证据、workspace 与相关外部系统后才提交。服务端要求该 session 存在有效的 client lease、原 request 状态为 `interrupted`、replacement request ID 与原 ID 不同且尚未出现在该 session ledger；确认写为 `run.recovery.acknowledged` canonical event，持久化四项用户声明并固定 `side_effects_verified:false`，不记录短期 client ID。相同 ID pair 和完全相同 checklist 的重试幂等并返回原 event sequence；不同 replacement ID 或 checklist 会冲突拒绝。该事件仅持久记录用户声明，不是安全批准、外部系统验证或副作用可逆性证明。
+
+本流程仅用于调查，不会恢复或重放原 run：
+
+1. 用 `GET /api/sessions/:id/runs/:request_id` 确认 ledger 状态；若非 `interrupted`，按实际状态处理，不要重复提交。
+2. 用 `GET /api/sessions/:id` 检查 `run_status`、`last_sequence`、transcript、pending input/approval 和已有摘要。若响应提供 canonical `run_id`，用 `GET /api/sessions/:id/events/history?after=&limit=` 分页检查该 RunId 的事件；用 `GET /api/sessions/:id/tool-details` 查看已记录的工具请求、完成/失败状态及摘要。工具请求事件只代表请求曾被记录，不证明外部副作用是否完成。
+3. 人工检查会话 workspace 的文件/Git diff，以及工具涉及的外部系统（例如远端服务、数据库或发布平台）；逐项记录哪些副作用已完成、未发生或仍无法确定。没有 canonical RunId，或 ledger 登记与 `run.created` 之间崩溃时，无法仅凭 Blora 状态判断模型/工具是否已经开始；此时必须按“结果未知”处理。
+4. 只有完成上述检查并决定继续后，才由用户显式发起一个新的 run 和新的 `request_id`。不得重用 interrupted 的 request_id 来尝试恢复，也不得把新 run 描述成原 run 的 exactly-once 续跑。pending approval/input 不在重启后自动恢复；对它们的旧回答或批准返回 409，应通过人工处置后重新开始新的 run。
+
+给 Agent/自动化调用方的固定建议：检测到 `interrupted` 时停止后续工具调用和自动重试；明确告知用户结果未知。先按 RunId 检查 canonical history 与 tool-details 的 requested/started/output/completed/failed 状态，再核对 workspace diff 和对应外部系统。若请求登记后没有 RunId，必须说明是否开始执行无法确定。只有用户在看到检查结果后明确选择继续，才生成全新的 request ID 提交新 run；不得复用旧 ID，也不得声称 exactly-once、已安全恢复或副作用已自动回滚。
+
+这套流程是操作指引，不是自动恢复机制，也不保证所有外部副作用都可观测或可逆。CLI 可用 `blora session run-status --session ses_… --request <request_id>` 只读查询状态：若 discovery 指向运行中的 daemon，则先验证 daemon health 后通过带 bearer 的 HTTP status API 查询，不打开第二个 SQLite owner；daemon 不在线时才从本地 ledger 查询。interrupted 的 status 响应额外包含 `recovery_guidance`：`outcome:"unknown"`、`automatic_replay:false`、检查 canonical history/tool details/workspace/external systems 的步骤，以及必须由用户明确决定后再用新 `request_id` 启动的建议。若 ledger 有 RunId，还会列出该 RunId 下最多 40 个按 canonical sequence 排序的 `recorded_tools` 事件记录（工具名、单个 lifecycle 事件、allowlisted `verification_focus` 检查方向）；它们只说明哪些 canonical 事件已记录，不含参数、输出或错误，也不能证明外部副作用是否发生。未知工具使用通用核查提示。无 RunId 时不把早先 run 的工具误归属给该 request。daemon 在线时 CLI 直接呈现 status 响应中的结构化检查项和 next_step；daemon 离线时本地 ledger formatter 提供保守的通用建议。CLI 不输出 prompt hash，也不尝试恢复或重放。viewer 附着 session 后按 `u` 可在线查询当前 session 的 request 状态并呈现这些结构化建议；已确认的 replacement request ID 会由 session snapshot/status API 保留，viewer 重启后可恢复同一 request ID。
+
+`GET /health` 返回 `{service:"blora-daemon",protocol_version:1,status:"ready",capabilities:[...]}`，供本机生命周期管理器检查服务版本、就绪状态和能力。当前 viewer/picker 需要 `sessions.read`、`sessions.create`、`sessions.search`、`sessions.previews`、`events.history`、`clients.lease`；mock run capability 标记为 `runs.mock`，中断状态支持标记为 `runs.interrupted`。审批和 input endpoint 承载真实 run 的权限交互。缺少必要能力的 client 必须拒绝附着并显示兼容性错误。daemon 控制面使用每次启动随机生成的 token：一般 `/api/*` 与 `/ws` 使用 `Authorization: Bearer <token>`，控制端点使用 `X-Blora-Daemon-Control`。token 仅放在用户私有 `daemon.control` 文件，不进入 discovery JSON、canonical event 或日志。`/daemon/status` 与 `/daemon/stop` 拒绝无效 token。`POST /daemon/stop` 请求 `{stop_running:boolean}`；服务端在 run-admission 锁内核验 active runs，默认有工作时以 409 拒绝，明确 `true` 时取消活动运行、锁存 stopping、随后 Axum graceful shutdown 并停止 Runtime pump；锁存后新的同步/异步 run 均被拒绝。该 check/cancel/stop 是服务端原子决策，不依赖客户端 status 快照。
+
+Loopback 地址不构成本机 API 普通 `/api` 的客户端授权边界；daemon token 只能将访问范围约束到同一 Windows SID/Unix 用户，而非同用户进程，因此 daemon 附着客户端不能开放给任意本机进程，更不能把 API 改绑到非 loopback 地址。Windows home/token 已使用当前用户 SID 的受保护 DACL；ACL 和 detached 后台启动已实现但仍待 Windows runner 实测，不等同于 Windows Service。
 
 ## 首次引导与设备授权
 
@@ -76,7 +131,7 @@ GET    /ws
 - `GET /api/harnesses` → `{harnesses:[{id,name,installed,native,provider_selection,imagine,permissions,authentication}]}`。`permissions` 是可请求的 canonical identifier 数组；外部认证为 `external-cli`，模型/配置/认证属于外部 CLI。
 - `POST /api/sessions/:id/harness`，请求 `{harness:"blora|claude-code|codex|grok-build|hermes-agent|openclaw|opencode|qwen-code|deepseek-harness"}` → 完整 SessionJson。运行中或 CLI 未安装拒绝。
 - `POST /api/sessions/:id/routing`，请求 `{provider:"供应商ID",model:"模型ID"}` → SessionJson。model 可省略默认空字符串；运行中及外部内核会话拒绝。
-- SessionJson 新增 `run_status`（string/null）、`harness`、`provider`（string/null）、`model`（string/null）、`external_model`（string/null）、`external_sessions`（`[{harness,external_session_id}]`）。外部内核实际模型以 `external_model` 为准，不能把原生 model 显示为实际模型。`run_status` 严格来自 `projection.runs.last().status`，没有 run 时为 null，不使用会话 status 或临时取消标记代替。值为 `queued|running|waiting_approval|waiting_input|waiting_task|compacting|paused|completed|failed|cancelled`；三种完成态 completed/failed/cancelled 为 terminal，其他非 null 值均视为有未终结 run。
+- SessionJson 提供 `run_status`（string/null）、`harness`、`provider`（string/null）、`model`（string/null）、`external_model`（string/null）、`external_sessions`（`[{harness,external_session_id}]`）。daemon mode 另在当前 session 有 interrupted request 时提供可选 `interrupted_request_id` 与 `recovery_replacement_request_id`，供只读核对和 viewer 重启恢复已审计的 replacement ID；不存在时省略。外部内核实际模型以 `external_model` 为准，不能把原生 model 显示为实际模型。普通 Web 的 `run_status` 来自 `projection.runs.last().status`；daemon mode 对应 ledger RunRecord 的 interrupted 状态覆盖为 `interrupted`，在 request 登记与 `run.created` 间崩溃、无 RunId 时也会按最新 ledger 状态显示 interrupted。值为 `queued|running|waiting_approval|waiting_input|waiting_task|compacting|paused|completed|failed|cancelled|interrupted`；completed/failed/cancelled 是 canonical terminal run states，interrupted 表示结果未知且不代表仍有活动 run。
 - `POST /api/sessions/:id/run` 实际调用 `Runtime::run_foreground`，按会话内核执行；外部 CLI 不走原生 provider factory。既有请求字段保持兼容，新增 `confirmed:boolean`。显式请求 `auto_approve:true` 或 `permission_mode:"bypassPermissions"`（含 yolo 别名）必须同时 `confirmed:true`。同一会话并发 run 拒绝，异常结束释放运行标记。
 - `POST /api/sessions` 的 `workspace` 可为根目录内绝对路径或相对根目录的路径；默认 `.`；必须是存在的目录。项目切换通过创建/选择相应 workspace 的会话完成，不修改历史会话路径。
 
@@ -95,9 +150,13 @@ files 为当前目录下普通文件列表（name 文件名、path 绝对路径�
 
 ### 会话工作区文件
 
-`GET /api/workspace?session=:id` 和 `GET /api/workspace/file?session=:id&path=相对路径` 在读取前调用 ensure_session 和 session_workspace，以选定会话 workspace 为边界，不再固定读取服务启动目录。响应字段保持原样：snapshot 为 `{path,files,git_status,git_diff,git_log,git_branch,entries}`，file 为 `{path,contents}`。本地模式省略 session 仍读取启动根目录；网关模式省略 session 返回 400。越权会话返回 403；文件相对路径经 Runtime 边界检查。
+`GET /api/workspace?session=:id` 和 `GET /api/workspace/file?session=:id&path=相对路径` 在读取前调用 ensure_session 和 session_workspace，以选定会话 workspace 为边界，不再固定读取服务启动目录。snapshot 为 `{path,files,git_status,git_diff,git_log,git_branch,entries}`；file 为 `{path,contents,revision}`，其中 revision 是文件内容的 SHA-256，用于后续并发写入检查。本地模式省略 session 仍读取启动根目录；网关模式省略 session 返回 400。越权会话返回 403；文件相对路径经 Runtime 边界检查。
+
+`PUT /api/workspace/file` 请求 `{session,path,contents,expected_revision}`，session 是必需字段。path 必须是相对 session workspace 的正常路径组件，禁止父目录、绝对路径、符号链接目标和 `.git`；已有目标只允许普通文件。expected_revision 必须等于此前 GET 返回的 SHA-256；创建新文件时使用 `"absent"`。不匹配返回 409，文件未写入。contents 限 2 MiB，服务端写入同目录 0600 唯一临时文件、fsync 后原子 rename；session 运行中拒绝写入。同一 daemon 进程中的此类写入串行执行；revision 不匹配检查可侦测先前完成的外部修改，但不构成跨进程锁，也不阻止在检查后与 rename 前发生的外部写入。
 
 `GET /api/workspace/list?path=相对路径&session=:id` 只列出这一层目录，供提问对话框里的文件夹和文件选择器使用。`path` 为空时按 `.` 处理。响应 `{path, entries}`。目录名以 `/` 结尾。拒绝绝对路径、`..` 和越出工作区的路径。
+
+`GET /api/sessions/:id/tui/editor-workspace` 与 `PUT` 仅通过 bearer-authenticated session 路由读取/保存该 session 的右栏编辑器位置元数据；存储 key 由 session ID 命名，不接受任意 workspace key。PUT body 为 `{state}`；state 必须为 version 1 JSON，≤128 KiB，最多 64 个文档，active/document 路径都必须是相对路径且不含 `..` 或 `.git`。此元数据不保存未写盘草稿或 undo history；本地 `RightPanel` 目前尚未接入这些 endpoint。
 
 ### Git
 
@@ -115,7 +174,7 @@ files 为当前目录下普通文件列表（name 文件名、path 绝对路径�
 
 files 使用 Git porcelain v1 `-z --untracked-files=all` 零字节解析，不从人类可读 status 中切割或解析 quoted path。结构化 `path` 是相对会话 workspace 的目标路径；rename/copy 的 `old_path` 是原路径，否则 null；`status` 为两个原始 XY 状态字符（包含空格，如 `"R "`、`" M"`、`"??"`）。中文、空格、引号、换行保留原值；非 UTF-8 文件名返回 400，不有损转码。子目录工作区会去掉仓库根前缀，跨出该工作区的 rename 返回 403。提交重命名时前端应同时选择 path 与 old_path。
 
-message/commit/sync 在会话运行中拒绝。提交必须非空主题和非空文件列表；路径逐项拒绝绝对路径、`.`、`..`、NUL 及 `.git` 组件；Git 使用 literal pathspec 与 `--only`，未选文件不会加入本次提交。生成主题默认使用会话 provider/model，可携带当前用户有效 PassPort token；没有可用真实模型返回错误。同步必须有 upstream；pull 要求干净工作区且使用 `--ff-only`；push 仅推当前 HEAD 到 upstream，不强推。Runtime 错误输出在 400 纯文本 body 中。
+message/commit/sync 在会话运行中拒绝。提交必须非空主题和非空文件列表；路径逐项拒绝绝对路径、`.`、`..`、NUL 及 `.git` 组件；Git 使用 literal pathspec 与 `--only`，未选文件不会加入本次提交。生成主题默认使用会话 provider/model，可携带当前用户有效 PassPort token；没有可用真实模型返回错误。同步必须有 upstream；pull 要求干净工作区且使用 `--ff-only`；push 仅推当前 HEAD 到 upstream，不强推。交互 client 应先显示并要求用户选择 push/pull，再单独要求明确确认；取消/未确认不得发送请求。Runtime 错误输出在 400 纯文本 body 中。
 
 ### 记忆、上下文、检查点和扩展
 

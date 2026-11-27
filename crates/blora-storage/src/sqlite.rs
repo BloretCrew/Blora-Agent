@@ -26,7 +26,17 @@ pub struct CreateSession {
     pub parent_session_id: Option<SessionId>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRequestRecord {
+    pub session_id: SessionId,
+    pub request_id: String,
+    pub prompt_hash: String,
+    pub run_id: Option<String>,
+    pub status: String,
+    pub accepted_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 pub struct MemoryRecord {
     pub workspace_path: String,
     pub key: String,
@@ -188,11 +198,13 @@ pub struct SessionSummary {
     pub status: SessionStatus,
     pub updated_at: DateTime<Utc>,
     pub last_sequence: u64,
+    pub latest_run_status: Option<String>,
 }
 
 pub struct SqliteStore {
     conn: Mutex<Connection>,
     clock: SystemClock,
+    _owner_lock: Option<std::fs::File>,
 }
 
 impl SqliteStore {
@@ -206,6 +218,42 @@ impl SqliteStore {
         Self::from_connection(conn)
     }
 
+    pub fn open_shared(path: impl AsRef<Path>, owner_lock_path: impl AsRef<Path>) -> Result<Self> {
+        let owner_lock_path = owner_lock_path.as_ref();
+        if let Some(parent) = owner_lock_path.parent() {
+            std::fs::create_dir_all(parent).map_err(BloraError::storage)?;
+            restrict_home(parent);
+        }
+        match std::fs::symlink_metadata(owner_lock_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                return Err(BloraError::storage(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Runtime owner lock must be a regular non-symlink file",
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(BloraError::storage(error)),
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o700);
+        }
+        let owner_lock = options.open(owner_lock_path).map_err(BloraError::storage)?;
+        restrict_home(owner_lock_path);
+        use fs4::FileExt;
+        FileExt::try_lock_shared(&owner_lock).map_err(|error| {
+            let error: std::io::Error = error.into();
+            BloraError::storage(error)
+        })?;
+        let mut store = Self::open(path)?;
+        store._owner_lock = Some(owner_lock);
+        Ok(store)
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(BloraError::storage)?;
         Self::from_connection(conn)
@@ -214,10 +262,14 @@ impl SqliteStore {
     fn from_connection(conn: Connection) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
              PRAGMA foreign_keys=ON;
              PRAGMA busy_timeout=5000;",
         )
         .map_err(BloraError::storage)?;
+        // Run the idempotent schema even when a migration version is already
+        // recorded: local v14 introduced the request ledger, while the remote
+        // schema used v14 for column additions and advanced through v19.
         conn.execute_batch(SCHEMA_SQL)
             .map_err(BloraError::storage)?;
         let now = Utc::now().to_rfc3339();
@@ -356,11 +408,131 @@ impl SqliteStore {
         Ok(Self {
             conn: Mutex::new(conn),
             clock: SystemClock,
+            _owner_lock: None,
         })
     }
 
     /// Current storage schema version written by this build.
     pub const STORE_VERSION: u32 = 19;
+
+    pub fn recover_interrupted_run_requests(&self) -> Result<usize> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE run_requests SET status = 'interrupted', updated_at = ?1 WHERE status = 'running'",
+            params![Utc::now().to_rfc3339()],
+        )
+        .map_err(BloraError::storage)
+    }
+
+    pub fn reserve_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        prompt_hash: &str,
+    ) -> Result<bool> {
+        let conn = self.lock();
+        let now = Utc::now();
+        let cutoff = (now - chrono::Duration::hours(24)).to_rfc3339();
+        conn.execute(
+            "DELETE FROM run_requests WHERE status IN ('succeeded','failed','cancelled') AND updated_at < ?1",
+            params![cutoff],
+        )
+        .map_err(BloraError::storage)?;
+        let now = now.to_rfc3339();
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO run_requests (session_id, request_id, prompt_hash, status, accepted_at, updated_at) VALUES (?1, ?2, ?3, 'running', ?4, ?4)",
+                params![session_id.as_str(), request_id, prompt_hash, now],
+            )
+            .map_err(BloraError::storage)?;
+        Ok(inserted == 1)
+    }
+
+    pub fn list_run_requests(&self, session_id: &SessionId) -> Result<Vec<RunRequestRecord>> {
+        let conn = self.lock();
+        let mut statement = conn
+            .prepare("SELECT request_id, prompt_hash, run_id, status, accepted_at, updated_at FROM run_requests WHERE session_id = ?1 ORDER BY accepted_at")
+            .map_err(BloraError::storage)?;
+        let rows = statement
+            .query_map(params![session_id.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(BloraError::storage)?;
+        let mut records = Vec::new();
+        for row in rows {
+            let (request_id, prompt_hash, run_id, status, accepted_at, updated_at) =
+                row.map_err(BloraError::storage)?;
+            records.push(RunRequestRecord {
+                session_id: session_id.clone(),
+                request_id,
+                prompt_hash,
+                run_id,
+                status,
+                accepted_at: DateTime::parse_from_rfc3339(&accepted_at)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+                updated_at: DateTime::parse_from_rfc3339(&updated_at)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+            });
+        }
+        Ok(records)
+    }
+
+    pub fn get_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+    ) -> Result<Option<RunRequestRecord>> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT prompt_hash, run_id, status, accepted_at, updated_at FROM run_requests WHERE session_id = ?1 AND request_id = ?2",
+                params![session_id.as_str(), request_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?)),
+            )
+            .optional()
+            .map_err(BloraError::storage)?;
+        row.map(|(prompt_hash, run_id, status, accepted_at, updated_at)| {
+            Ok(RunRequestRecord {
+                session_id: session_id.clone(),
+                request_id: request_id.to_owned(),
+                prompt_hash,
+                run_id,
+                status,
+                accepted_at: DateTime::parse_from_rfc3339(&accepted_at)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+                updated_at: DateTime::parse_from_rfc3339(&updated_at)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+            })
+        })
+        .transpose()
+    }
+
+    pub fn finish_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        run_id: Option<&str>,
+        status: &str,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE run_requests SET run_id = COALESCE(?3, run_id), status = ?4, updated_at = ?5 WHERE session_id = ?1 AND request_id = ?2",
+            params![session_id.as_str(), request_id, run_id, status, Utc::now().to_rfc3339()],
+        )
+        .map_err(BloraError::storage)?;
+        Ok(())
+    }
 
     pub fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()> {
         let conn = self.lock();
@@ -471,6 +643,18 @@ impl SqliteStore {
         Ok(envelope)
     }
 
+    pub fn session_workspace_path(&self, session_id: &SessionId) -> Result<String> {
+        self.lock()
+            .query_row(
+                "SELECT workspace_path FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(BloraError::storage)?
+            .ok_or_else(|| BloraError::SessionNotFound(session_id.to_string()))
+    }
+
     pub fn load_events(&self, session_id: &SessionId) -> Result<Vec<EventEnvelope>> {
         self.load_events_after(session_id, 0)
     }
@@ -481,40 +665,57 @@ impl SqliteStore {
         session_id: &SessionId,
         after: u64,
     ) -> Result<Vec<EventEnvelope>> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT event_id, schema_version, session_id, run_id, turn_id, parent_event_id,
-                        causation_id, sequence, timestamp, actor, visibility, event_type, payload, metadata
-                 FROM events WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence ASC",
+        self.load_events_after_limit(session_id, after, usize::MAX)
+    }
+
+    pub fn load_events_after_limit(
+        &self,
+        session_id: &SessionId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>> {
+        let Ok(after) = i64::try_from(after) else {
+            return Ok(Vec::new());
+        };
+        let rows = {
+            let conn = self.lock();
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT event_id, schema_version, session_id, run_id, turn_id, parent_event_id,
+                            causation_id, sequence, timestamp, actor, visibility, event_type, payload, metadata
+                     FROM events WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence ASC LIMIT ?3",
+                )
+                .map_err(BloraError::storage)?;
+            stmt.query_map(
+                params![
+                    session_id.as_str(),
+                    after,
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok(EventRow {
+                        event_id: row.get(0)?,
+                        schema_version: row.get(1)?,
+                        session_id: row.get(2)?,
+                        run_id: row.get(3)?,
+                        turn_id: row.get(4)?,
+                        parent_event_id: row.get(5)?,
+                        causation_id: row.get(6)?,
+                        sequence: row.get(7)?,
+                        timestamp: row.get(8)?,
+                        actor: row.get(9)?,
+                        visibility: row.get(10)?,
+                        event_type: row.get(11)?,
+                        payload: row.get(12)?,
+                        metadata: row.get(13)?,
+                    })
+                },
             )
-            .map_err(BloraError::storage)?;
-        let rows = stmt
-            .query_map(params![session_id.as_str(), after as i64], |row| {
-                Ok(EventRow {
-                    event_id: row.get(0)?,
-                    schema_version: row.get(1)?,
-                    session_id: row.get(2)?,
-                    run_id: row.get(3)?,
-                    turn_id: row.get(4)?,
-                    parent_event_id: row.get(5)?,
-                    causation_id: row.get(6)?,
-                    sequence: row.get(7)?,
-                    timestamp: row.get(8)?,
-                    actor: row.get(9)?,
-                    visibility: row.get(10)?,
-                    event_type: row.get(11)?,
-                    payload: row.get(12)?,
-                    metadata: row.get(13)?,
-                })
-            })
-            .map_err(BloraError::storage)?;
-        let mut events = Vec::new();
-        for row in rows {
-            let row = row.map_err(BloraError::storage)?;
-            events.push(row.into_envelope()?);
-        }
-        Ok(events)
+            .map_err(BloraError::storage)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(BloraError::storage)?
+        };
+        rows.into_iter().map(EventRow::into_envelope).collect()
     }
 
     pub fn load_projection(&self, session_id: &SessionId) -> Result<SessionProjection> {
@@ -546,7 +747,50 @@ impl SqliteStore {
                                   WHERE e.session_id = s.id AND e.event_type = 'session.title.changed'
                                   ORDER BY e.sequence DESC LIMIT 1), s.title),
                         s.workspace_path, s.mode, s.status, s.updated_at,
-                        COALESCE((SELECT MAX(sequence) FROM events e WHERE e.session_id = s.id), 0)
+                        COALESCE((SELECT MAX(sequence) FROM events e WHERE e.session_id = s.id), 0),
+                        CASE
+                            WHEN (SELECT latest.status FROM run_requests latest
+                                  WHERE latest.session_id = s.id
+                                  ORDER BY latest.accepted_at DESC, latest.request_id DESC LIMIT 1) = 'interrupted'
+                              OR EXISTS (
+                                  SELECT 1 FROM run_requests rr
+                                  WHERE rr.session_id = s.id AND rr.status = 'interrupted'
+                                    AND rr.run_id = (SELECT r.id FROM runs r WHERE r.session_id = s.id
+                                                     ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                              ) THEN 'interrupted'
+                            WHEN EXISTS (
+                                SELECT 1 FROM events approval
+                                WHERE approval.session_id = s.id
+                                  AND approval.event_type = 'approval.requested'
+                                  AND approval.run_id = (SELECT r.id FROM runs r WHERE r.session_id = s.id
+                                                         ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM events resolved
+                                      WHERE resolved.session_id = s.id
+                                        AND resolved.run_id = approval.run_id
+                                        AND resolved.event_type = 'approval.resolved'
+                                        AND resolved.sequence > approval.sequence
+                                  )
+                            ) THEN 'waiting_approval'
+                            WHEN EXISTS (
+                                SELECT 1 FROM events requested
+                                WHERE requested.session_id = s.id
+                                  AND requested.event_type = 'input.requested'
+                                  AND requested.run_id = (SELECT r.id FROM runs r WHERE r.session_id = s.id
+                                                          ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM events provided
+                                      WHERE provided.session_id = s.id
+                                        AND provided.run_id = requested.run_id
+                                        AND provided.event_type = 'input.provided'
+                                        AND json_extract(provided.payload, '$.request_id') =
+                                            json_extract(requested.payload, '$.request_id')
+                                        AND provided.sequence > requested.sequence
+                                  )
+                            ) THEN 'waiting_input'
+                            ELSE (SELECT r.status FROM runs r WHERE r.session_id = s.id
+                                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                        END
                  FROM sessions s
                  ORDER BY s.updated_at DESC",
             )
@@ -561,13 +805,22 @@ impl SqliteStore {
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, i64>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })
             .map_err(BloraError::storage)?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, title, workspace_path, mode, status, updated_at, last_sequence) =
-                row.map_err(BloraError::storage)?;
+            let (
+                id,
+                title,
+                workspace_path,
+                mode,
+                status,
+                updated_at,
+                last_sequence,
+                latest_run_status,
+            ) = row.map_err(BloraError::storage)?;
             out.push(SessionSummary {
                 id: SessionId::parse(&id)?,
                 title,
@@ -576,6 +829,7 @@ impl SqliteStore {
                 status: SessionStatus::parse(&status)?,
                 updated_at: parse_time(&updated_at)?,
                 last_sequence: u64::try_from(last_sequence).unwrap_or(0),
+                latest_run_status,
             });
         }
         Ok(out)
@@ -1152,6 +1406,14 @@ impl SqliteStore {
 
     /// Daily usage joined to run models, plus every session’s lifetime.
     pub fn usage_activity(&self) -> Result<UsageActivity> {
+        self.usage_activity_for_user(None, 100_000)
+    }
+
+    pub fn usage_activity_for_user(
+        &self,
+        user_id: Option<&str>,
+        limit: usize,
+    ) -> Result<UsageActivity> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
@@ -1162,22 +1424,28 @@ impl SqliteStore {
                         SUM(u.output_tokens),
                         SUM(u.cached_tokens)
                  FROM provider_usage u
+                 JOIN sessions s ON s.id = u.session_id
                  LEFT JOIN runs r ON r.id = u.run_id
+                 WHERE (?1 IS NULL OR s.user_id = ?1)
                  GROUP BY 1, 2, 3
-                 ORDER BY 1, 2, 3",
+                 ORDER BY 1, 2, 3
+                 LIMIT ?2",
             )
             .map_err(BloraError::storage)?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            })
+            .query_map(
+                params![user_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
             .map_err(BloraError::storage)?;
         let mut samples = Vec::new();
         for row in rows {
@@ -1197,16 +1465,23 @@ impl SqliteStore {
         }
         drop(stmt);
         let mut stmt = conn
-            .prepare("SELECT id, created_at, updated_at FROM sessions ORDER BY created_at")
+            .prepare(
+                "SELECT id, created_at, updated_at FROM sessions
+                 WHERE (?1 IS NULL OR user_id = ?1)
+                 ORDER BY created_at LIMIT ?2",
+            )
             .map_err(BloraError::storage)?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
+            .query_map(
+                params![user_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
             .map_err(BloraError::storage)?;
         let mut sessions = Vec::new();
         for row in rows {
@@ -2707,6 +2982,59 @@ mod tests {
     use blora_session::TranscriptItem;
 
     #[test]
+    fn file_store_uses_wal_and_full_synchronous_durability() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("state.sqlite")).unwrap();
+        let connection = store.conn.lock().unwrap();
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        let synchronous: i64 = connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(synchronous, 2, "FULL synchronous mode is required");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_runtime_store_rejects_symlinked_owner_lock() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.lock");
+        std::fs::write(&target, "do not lock target").unwrap();
+        let lock_path = dir.path().join("daemon.lock");
+        symlink(&target, &lock_path).unwrap();
+        let result = SqliteStore::open_shared(dir.path().join("state.sqlite"), &lock_path);
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(target).unwrap(),
+            "do not lock target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_runtime_store_blocks_exclusive_daemon_lock_until_drop() {
+        use fs4::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite");
+        let lock_path = dir.path().join("daemon.lock");
+        let store = SqliteStore::open_shared(&db, &lock_path).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(matches!(
+            FileExt::try_lock(&file),
+            Err(fs4::TryLockError::WouldBlock)
+        ));
+        drop(store);
+        assert!(FileExt::try_lock(&file).is_ok());
+    }
+
+    #[test]
     fn session_list_uses_latest_title_event_even_with_stale_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.sqlite");
@@ -2751,10 +3079,9 @@ mod tests {
             id
         };
         let store = SqliteStore::open(&path).unwrap();
-        assert_eq!(
-            store.list_sessions().unwrap()[0].title.as_deref(),
-            Some("手动标题")
-        );
+        let summary = store.list_sessions().unwrap().remove(0);
+        assert_eq!(summary.title.as_deref(), Some("手动标题"));
+        assert_eq!(summary.latest_run_status, None);
         assert_eq!(
             store
                 .load_projection(&id)
@@ -2764,6 +3091,345 @@ mod tests {
                 .title
                 .as_deref(),
             Some("手动标题")
+        );
+    }
+
+    #[test]
+    fn session_summaries_include_latest_run_and_interrupted_ledger_status() {
+        use blora_events::{RunCreated, RunStarted};
+        use blora_types::{RunId, TurnId, Visibility};
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let session_id = store
+            .create_session(CreateSession {
+                title: Some("run-status".to_owned()),
+                workspace_path: "/tmp/run-status".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let run_id = RunId::generate();
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::RunCreated(RunCreated {
+                        mode: Mode::Code,
+                        model: None,
+                        permission_mode: None,
+                    }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate()),
+            )
+            .unwrap();
+        let last_sequence = store.last_sequence(&session_id).unwrap();
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::RunStarted(RunStarted { model: None }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate())
+                .with_visibility(Visibility::User),
+            )
+            .unwrap();
+        assert_eq!(last_sequence + 1, store.last_sequence(&session_id).unwrap());
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("running")
+        );
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::InputRequested(blora_events::InputRequested {
+                        request_id: "ask-run-status".to_owned(),
+                        question: "Continue?".to_owned(),
+                        options: Vec::new(),
+                        call_id: None,
+                        questions: Vec::new(),
+                    }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("waiting_input")
+        );
+        let approval_id = blora_types::ApprovalId::generate();
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::ApprovalRequested(blora_events::ApprovalRequested {
+                        approval_id: approval_id.clone(),
+                        capability: "file.write".to_owned(),
+                        summary: "write a file".to_owned(),
+                        policy_version: 1,
+                    }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("waiting_approval")
+        );
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::ApprovalResolved(blora_events::ApprovalResolved {
+                        approval_id,
+                        decision: "allow".to_owned(),
+                    }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("waiting_input")
+        );
+        store
+            .append(
+                NewEvent::new(
+                    session_id.clone(),
+                    KnownPayload::InputProvided(blora_events::InputProvided {
+                        request_id: "ask-run-status".to_owned(),
+                        answer: Some("yes".to_owned()),
+                    }),
+                )
+                .with_run(run_id.clone())
+                .with_turn(TurnId::generate()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("running")
+        );
+        store
+            .reserve_run_request(&session_id, "unassociated-interrupted", "hash")
+            .unwrap();
+        store
+            .finish_run_request(&session_id, "unassociated-interrupted", None, "interrupted")
+            .unwrap();
+        assert_eq!(
+            store.list_sessions().unwrap()[0]
+                .latest_run_status
+                .as_deref(),
+            Some("interrupted")
+        );
+    }
+
+    #[test]
+    fn usage_activity_filters_owner_and_enforces_query_limit_in_sql() {
+        use blora_events::{RunCreated, UsageRecorded};
+        use blora_types::RunId;
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let owner = store.create_user("usage owner").unwrap().0;
+        let other = store.create_user("usage other").unwrap().0;
+        let make_session = |title: &str, owner_id: &str| {
+            let session = store
+                .create_session(CreateSession {
+                    title: Some(title.to_owned()),
+                    workspace_path: format!("/tmp/{title}"),
+                    mode: Mode::Code,
+                    parent_session_id: None,
+                })
+                .unwrap();
+            store.set_session_user(&session, owner_id).unwrap();
+            let run = RunId::generate();
+            store
+                .append(
+                    NewEvent::new(
+                        session.clone(),
+                        KnownPayload::RunCreated(RunCreated {
+                            mode: Mode::Code,
+                            model: Some(title.to_owned()),
+                            permission_mode: None,
+                        }),
+                    )
+                    .with_run(run.clone()),
+                )
+                .unwrap();
+            store
+                .append(
+                    NewEvent::new(
+                        session.clone(),
+                        KnownPayload::UsageRecorded(UsageRecorded {
+                            input_tokens: 3,
+                            output_tokens: 2,
+                            cached_tokens: 1,
+                        }),
+                    )
+                    .with_run(run),
+                )
+                .unwrap();
+            session
+        };
+        let visible = make_session("visible-usage", &owner.id);
+        let _hidden = make_session("hidden-usage", &other.id);
+        let activity = store.usage_activity_for_user(Some(&owner.id), 10).unwrap();
+        assert_eq!(activity.samples.len(), 1);
+        assert_eq!(activity.samples[0].session_id, visible.to_string());
+        assert_eq!(activity.sessions.len(), 1);
+        assert_eq!(activity.sessions[0].id, visible.to_string());
+        let limited = store.usage_activity_for_user(Some(&owner.id), 0).unwrap();
+        assert!(limited.samples.is_empty());
+        assert!(limited.sessions.is_empty());
+    }
+
+    #[test]
+    fn opens_local_v14_database_without_losing_run_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let id = SessionId::generate();
+        {
+            let conn = Connection::open(&path).unwrap();
+            // Local v14 had the ledger, but not the remote permission column.
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations VALUES (14, '2026-01-01T00:00:00+00:00');
+                 CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, title TEXT, workspace_path TEXT NOT NULL,
+                    mode TEXT NOT NULL, status TEXT NOT NULL, parent_session_id TEXT,
+                    user_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE run_requests (
+                    session_id TEXT NOT NULL REFERENCES sessions(id), request_id TEXT NOT NULL,
+                    prompt_hash TEXT NOT NULL, run_id TEXT, status TEXT NOT NULL,
+                    accepted_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    PRIMARY KEY (session_id, request_id)
+                 );",
+            )
+            .unwrap();
+            let stamp = "2026-01-01T00:00:00+00:00";
+            conn.execute(
+                "INSERT INTO sessions VALUES (?1, NULL, '/v14/workspace', 'code', 'active', NULL, NULL, ?2, ?2)",
+                params![id.as_str(), stamp],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO run_requests VALUES (?1, 'old-request', 'hash', NULL, 'running', ?2, ?2)",
+                params![id.as_str(), stamp],
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(&path).unwrap();
+        let conn = store.lock();
+        let (v14_stamp, latest_version) = conn
+            .query_row(
+                "SELECT applied_at, (SELECT MAX(version) FROM schema_migrations)
+                 FROM schema_migrations WHERE version = 14",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(v14_stamp, "2026-01-01T00:00:00+00:00");
+        assert_eq!(latest_version, SqliteStore::STORE_VERSION);
+        let permission: Option<String> = conn
+            .query_row("SELECT permission_mode FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(permission, None);
+        drop(conn);
+
+        assert_eq!(store.session_workspace_path(&id).unwrap(), "/v14/workspace");
+        assert!(
+            !store
+                .reserve_run_request(&id, "old-request", "hash")
+                .unwrap()
+        );
+        assert_eq!(store.recover_interrupted_run_requests().unwrap(), 1);
+        assert_eq!(
+            store.list_run_requests(&id).unwrap()[0].status,
+            "interrupted"
+        );
+    }
+
+    #[test]
+    fn run_request_ledger_survives_restart_and_marks_running_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let session_id = {
+            let store = SqliteStore::open(&path).unwrap();
+            let session_id = store
+                .create_session(CreateSession {
+                    title: Some("ledger".to_owned()),
+                    workspace_path: dir.path().display().to_string(),
+                    mode: Mode::Code,
+                    parent_session_id: None,
+                })
+                .unwrap();
+            assert!(
+                store
+                    .reserve_run_request(&session_id, "request-a", "hash-a")
+                    .unwrap()
+            );
+            assert!(
+                !store
+                    .reserve_run_request(&session_id, "request-a", "hash-a")
+                    .unwrap()
+            );
+            store
+                .finish_run_request(&session_id, "request-a", Some("run_test"), "succeeded")
+                .unwrap();
+            assert!(
+                store
+                    .reserve_run_request(&session_id, "request-b", "hash-b")
+                    .unwrap()
+            );
+            session_id
+        };
+        let reopened = SqliteStore::open(&path).unwrap();
+        assert_eq!(reopened.recover_interrupted_run_requests().unwrap(), 1);
+        let completed = reopened
+            .get_run_request(&session_id, "request-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed.status, "succeeded");
+        assert_eq!(completed.run_id.as_deref(), Some("run_test"));
+        reopened
+            .lock()
+            .execute(
+                "UPDATE run_requests SET updated_at = ?1 WHERE session_id = ?2 AND request_id = ?3",
+                params![
+                    (Utc::now() - chrono::Duration::hours(25)).to_rfc3339(),
+                    session_id.as_str(),
+                    "request-a"
+                ],
+            )
+            .unwrap();
+        assert!(
+            reopened
+                .reserve_run_request(&session_id, "request-a", "hash-a")
+                .unwrap()
+        );
+        assert_eq!(
+            reopened
+                .get_run_request(&session_id, "request-b")
+                .unwrap()
+                .unwrap()
+                .status,
+            "interrupted"
         );
     }
 

@@ -87,6 +87,7 @@ fn embedded_editor_mouse_click_moves_utf8_cursor_and_scrolls() {
     panel.files.preview = Some(text);
     panel.files.max_scroll.set(30);
     let model = FrameModel {
+        suppress_cursor: false,
         dialog_stack: &[],
         workspace: Path::new("/tmp"),
         sessions: &[],
@@ -679,6 +680,7 @@ fn side_mentions_insert_before_send_and_leave_other_tabs_untouched() {
         workspace_path: "/another-project".into(),
         mode: Mode::Code,
         status: blora_types::SessionStatus::Active,
+        latest_run_status: None,
         updated_at: chrono::Utc::now(),
         last_sequence: 0,
     }];
@@ -933,6 +935,7 @@ fn drawn_chat_cursor_tabs_controls_and_info_expand_hit_regions() {
     panel.chat.as_mut().unwrap().insert("中文\n草稿");
     let mut terminal = Terminal::new(TestBackend::new(124, 18)).unwrap();
     let model = FrameModel {
+        suppress_cursor: false,
         dialog_stack: &[],
         workspace: Path::new("/tmp"),
         sessions: &[],
@@ -1018,6 +1021,7 @@ fn drawn_chat_cursor_tabs_controls_and_info_expand_hit_regions() {
     panel.active = Tab::Info;
     panel.tabs = vec![Tab::Info, Tab::Files, Tab::Terminal, Tab::Chat];
     let model = FrameModel {
+        suppress_cursor: false,
         dialog_stack: &[],
         workspace: Path::new("/tmp"),
         sessions: &[],
@@ -1108,4 +1112,222 @@ fn side_markdown_and_system_events_follow_main_transcript() {
     assert!(text.contains("标题"));
     assert!(text.contains("let value = 1;"));
     assert!(text.contains("INTERNAL_ONLY"));
+}
+
+#[test]
+fn final_empty_workspace_is_persisted_without_resurrecting_closed_tabs() {
+    let runtime = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("file");
+    fs::write(&path, "saved").unwrap();
+    let mut panel = RightPanel::default();
+    panel.tabs.push(Tab::Files);
+    panel.files.root = directory.path().into();
+    panel.files.preview_path = Some(path.clone());
+    panel.files.editor =
+        Some(editor::Editor::new(&path, b"saved".to_vec(), fs::metadata(&path).unwrap()).unwrap());
+    panel.files.register_active_document(path);
+    panel.queue_editor_workspace();
+    assert!(panel.files.close_document(0));
+    panel.persist_editor_workspace(&runtime);
+    let key = directory.path().canonicalize().unwrap();
+    let saved = runtime
+        .tui_editor_workspace(&key.to_string_lossy())
+        .unwrap()
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(value["documents"].as_array().unwrap().len(), 0);
+    assert!(panel.pending_editor_workspaces.is_empty());
+}
+#[test]
+fn failed_leave_then_successful_close_keeps_latest_cursor() {
+    let runtime = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("file");
+    fs::write(&path, "original").unwrap();
+    let mut panel = RightPanel::default();
+    panel.tabs.push(Tab::Files);
+    panel.files.root = directory.path().into();
+    panel.files.preview_path = Some(path.clone());
+    panel.files.editor = Some(
+        editor::Editor::new(&path, b"original".to_vec(), fs::metadata(&path).unwrap()).unwrap(),
+    );
+    panel.files.register_active_document(path.clone());
+    panel.files.editor.as_mut().unwrap().insert("draft");
+    fs::write(&path, "external").unwrap();
+    panel.close(Tab::Files);
+    panel.confirm_file_leave(true);
+    assert!(panel.files.pending_leave.is_some());
+    panel.files.cancel_leave();
+    panel.files.editor.as_mut().unwrap().set_cursor(2);
+    panel.queue_editor_workspace();
+    assert_eq!(panel.pending_editor_workspaces.len(), 1);
+    panel.close(Tab::Files);
+    panel.confirm_file_leave(false);
+    panel.persist_editor_workspace(&runtime);
+    let key = directory.path().canonicalize().unwrap();
+    let value: serde_json::Value = serde_json::from_str(
+        &runtime
+            .tui_editor_workspace(&key.to_string_lossy())
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(value["documents"][0]["column"], 2);
+    assert_eq!(fs::read_to_string(path).unwrap(), "external");
+}
+#[test]
+fn manually_opened_file_cancels_remaining_workspace_restore() {
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["old-a", "old-b", "chosen"] {
+        fs::write(directory.path().join(name), name).unwrap();
+    }
+    let mut files = Files::new();
+    files.root = directory.path().into();
+    files.restore_workspace(&serde_json::json!({"version":1,"active":"old-a","documents":[{"path":"old-a"},{"path":"old-b"}]}).to_string());
+    assert!(files.restoring_workspace());
+    files.load(directory.path().join("chosen"), true);
+    assert!(!files.restoring_workspace());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while files.editor.is_none() {
+        files.sync(directory.path());
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(files.editor.as_ref().unwrap().text(), "chosen");
+    assert_eq!(files.documents.len(), 1);
+}
+#[test]
+fn workspace_restore_reopens_tabs_and_cursor_from_current_disk() {
+    let runtime = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        fs::write(directory.path().join(name), "first\n中文 last").unwrap();
+    }
+    let state = serde_json::json!({"version":1,"active":"a","documents":[
+        {"path":"a","row":1,"column":4,"scroll":1},
+        {"path":"missing"},{"path":"../outside"},{"path":"b"}
+    ]})
+    .to_string();
+    let key = directory.path().canonicalize().unwrap();
+    runtime
+        .set_tui_editor_workspace(&key.to_string_lossy(), &state)
+        .unwrap();
+    let mut panel = RightPanel::default();
+    panel.tabs.push(Tab::Files);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        panel.sync(&runtime, directory.path(), Rect::new(0, 0, 160, 40));
+        if !panel.files.restoring_workspace() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(panel.files.documents.len(), 2);
+    assert_eq!(panel.files.preview_path, Some(directory.path().join("a")));
+    assert_eq!(panel.files.editor.as_ref().unwrap().position(), (1, 4));
+    assert_eq!(panel.files.scroll, 1);
+    assert!(!panel.files.any_dirty());
+    panel.close(Tab::Files);
+    panel.persist_editor_workspace(&runtime);
+    let saved = runtime
+        .tui_editor_workspace(&key.to_string_lossy())
+        .unwrap()
+        .unwrap();
+    assert!(saved.contains("a"));
+    assert!(!saved.contains("中文"));
+    fs::write(directory.path().join("a"), "changed on disk").unwrap();
+    panel.tabs.push(Tab::Files);
+    loop {
+        panel.sync(&runtime, directory.path(), Rect::new(0, 0, 160, 40));
+        if !panel.files.restoring_workspace() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(panel.files.documents.len(), 2);
+    assert_eq!(
+        panel.files.editor.as_ref().unwrap().text(),
+        "changed on disk"
+    );
+}
+#[test]
+fn project_switch_dismisses_old_picker_in_the_same_sync() {
+    let runtime = runtime();
+    let old = tempfile::tempdir().unwrap();
+    let next = tempfile::tempdir().unwrap();
+    let mut panel = RightPanel::default();
+    panel.tabs.push(Tab::Files);
+    panel.files.root = old.path().into();
+    panel.document_picker = Some(DocumentPicker::workspace(&panel.files));
+    panel.sync(&runtime, next.path(), Rect::new(0, 0, 160, 40));
+    assert_eq!(panel.files.root, next.path());
+    assert!(panel.document_picker.is_none());
+    panel.document_picker = Some(DocumentPicker::workspace(&panel.files));
+    panel.close(Tab::Files);
+    assert!(panel.document_picker.is_none());
+    assert!(panel.files.root.as_os_str().is_empty());
+}
+#[test]
+fn unsaved_confirmation_dismisses_picker_and_pending_disk_comparison() {
+    let runtime = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let next = tempfile::tempdir().unwrap();
+    let path = directory.path().join("file.rs");
+    fs::write(&path, "original").unwrap();
+    let mut panel = RightPanel::default();
+    panel.tabs.push(Tab::Files);
+    panel.files.root = directory.path().into();
+    panel.files.preview_path = Some(path.clone());
+    panel.files.editor = Some(
+        editor::Editor::new(&path, b"original".to_vec(), fs::metadata(&path).unwrap()).unwrap(),
+    );
+    panel.files.editor.as_mut().unwrap().insert("draft ");
+    panel.files.register_active_document(path);
+    for project_switch in [false, true] {
+        panel.document_picker = Some(DocumentPicker::search(&panel.files));
+        panel.files.compare_disk();
+        let comparison_cancel = panel.files.cancel.clone();
+        if project_switch {
+            panel.sync(&runtime, next.path(), Rect::new(0, 0, 160, 40));
+        } else {
+            panel.close(Tab::Files);
+        }
+        assert!(panel.file_confirmation_pending());
+        assert!(panel.document_picker.is_none());
+        assert!(panel.files.comparison.is_none());
+        assert!(comparison_cancel.is_cancelled());
+        panel.files.sync(directory.path());
+        assert!(panel.files.comparison.is_none());
+        assert!(panel.files.any_dirty());
+        panel.files.cancel_leave();
+    }
+}
+
+#[test]
+fn daemon_save_acknowledges_snapshot_without_losing_later_edits() {
+    let mut panel = RightPanel::default();
+    let path = Path::new("daemon-only/不存在.rs");
+    assert!(panel.open_daemon_document(path.to_path_buf(), "base".into()));
+    let editor = panel.files.editor.as_mut().unwrap();
+    editor.insert("中");
+    editor.insert("🙂");
+    panel.save_daemon_document(path, "中base".into());
+    assert_eq!(panel.daemon_document().unwrap().1, "中🙂base");
+    assert!(panel.daemon_editor_dirty());
+    panel.save_daemon_document(path, "中🙂base".into());
+    assert!(!panel.daemon_editor_dirty());
+}
+
+#[test]
+fn page_transition_obeys_reduce_motion_and_info_tokens_format() {
+    let mut panel = RightPanel::default();
+    let now = std::time::Instant::now();
+    panel.page_transition_at.set(Some(now));
+    assert!(panel.motion_active(now));
+    panel.reduce_motion = true;
+    assert!(!panel.motion_active(now));
+    assert_eq!(format_tokens(u64::MAX), "18,446,744,073,709,551,615");
 }

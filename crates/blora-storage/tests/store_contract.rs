@@ -36,6 +36,76 @@ fn exercise_core_store(store: &dyn RuntimeStore) {
         2
     );
     assert_eq!(store.load_projection(&session_id).unwrap().last_sequence, 2);
+    assert_eq!(
+        store.session_workspace_path(&session_id).unwrap(),
+        "/memory/workspace"
+    );
+    assert_eq!(
+        store.load_events_after_limit(&session_id, 0, 1).unwrap()[0].sequence,
+        1
+    );
+    assert_eq!(
+        store
+            .load_events_after_limit(&session_id, 1, 2)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .load_events_after_limit(&session_id, 0, 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .load_events_after_limit(&session_id, u64::MAX, 1)
+            .unwrap()
+            .is_empty()
+    );
+
+    assert!(
+        store
+            .get_run_request(&session_id, "request")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .reserve_run_request(&session_id, "request", "hash")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .reserve_run_request(&session_id, "request", "different hash")
+            .unwrap()
+    );
+    store
+        .finish_run_request(&session_id, "request", Some("run_test"), "running")
+        .unwrap();
+    assert_eq!(store.recover_interrupted_run_requests().unwrap(), 1);
+    assert_eq!(store.recover_interrupted_run_requests().unwrap(), 0);
+    let records = store.list_run_requests(&session_id).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status, "interrupted");
+    assert_eq!(records[0].run_id.as_deref(), Some("run_test"));
+    assert_eq!(records[0].prompt_hash, "hash");
+    assert_eq!(store.last_sequence(&session_id).unwrap(), 2);
+
+    assert_eq!(
+        store.tui_editor_workspace("/memory/workspace").unwrap(),
+        None
+    );
+    store
+        .set_tui_editor_workspace("/memory/workspace", "state")
+        .unwrap();
+    assert_eq!(
+        store
+            .tui_editor_workspace("/memory/workspace")
+            .unwrap()
+            .as_deref(),
+        Some("state")
+    );
 
     store.queue_steer(&session_id, "first").unwrap();
     store.queue_steer(&session_id, "second").unwrap();

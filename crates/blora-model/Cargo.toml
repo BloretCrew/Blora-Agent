@@ -11,6 +11,7 @@ description = "Provider trait and OpenAI-compatible adapter for Blora Agent."
 blora-auth.workspace = true
 blora-catalog.workspace = true
 blora-content.workspace = true
+blora-crewrouter.workspace = true
 blora-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true

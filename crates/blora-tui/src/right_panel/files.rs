@@ -65,6 +65,10 @@ pub(super) struct Files {
     pub(super) handle: Option<thread::JoinHandle<()>>,
     pub(super) cancel: CancelToken,
     pub(super) scroll: usize,
+    pub(super) pending_line: Option<usize>,
+    restore_queue: VecDeque<(PathBuf, usize, usize, usize, usize)>,
+    restore_position: Option<(usize, usize, usize, usize)>,
+    restore_active: Option<PathBuf>,
 }
 impl Drop for Files {
     fn drop(&mut self) {
@@ -80,6 +84,94 @@ impl Drop for Files {
     }
 }
 impl Files {
+    pub(super) fn workspace_state(&self) -> String {
+        let documents: Vec<_> = self
+            .documents
+            .iter()
+            .enumerate()
+            .take(64)
+            .filter_map(|(index, doc)| {
+                let relative = doc.path.strip_prefix(&self.root).ok()?;
+                let active = self.active_document == Some(index);
+                let editor = if active {
+                    self.editor.as_ref()
+                } else {
+                    doc.editor.as_ref()
+                };
+                let (row, column) = editor.map_or((0, 0), Editor::position);
+                Some(serde_json::json!({
+                    "path": relative, "row": row, "column": column,
+                    "scroll": if active { self.scroll } else { doc.scroll },
+                    "horizontal": if active { self.horizontal } else { doc.horizontal }
+                }))
+            })
+            .collect();
+        serde_json::json!({"version": 1, "documents": documents,
+            "active": self.preview_path.as_ref().and_then(|path| path.strip_prefix(&self.root).ok())
+        })
+        .to_string()
+    }
+    pub(super) fn restore_workspace(&mut self, state: &str) {
+        if !self.documents.is_empty() || state.len() > 128 * 1024 {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(state) else {
+            return;
+        };
+        if value["version"].as_u64() != Some(1) {
+            return;
+        }
+        let safe_path = |value: &serde_json::Value| {
+            let path = Path::new(value.as_str()?);
+            if path.as_os_str().is_empty()
+                || path
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            Some(self.root.join(path))
+        };
+        self.restore_active = safe_path(&value["active"]);
+        if let Some(documents) = value["documents"].as_array() {
+            for document in documents.iter().take(64) {
+                let Some(path) = safe_path(&document["path"]) else {
+                    continue;
+                };
+                if self.restore_queue.iter().any(|entry| entry.0 == path) {
+                    continue;
+                }
+                let number =
+                    |key: &str| document[key].as_u64().unwrap_or(0).min(1_000_000) as usize;
+                self.restore_queue.push_back((
+                    path,
+                    number("row"),
+                    number("column"),
+                    number("scroll"),
+                    number("horizontal"),
+                ));
+            }
+        }
+        self.restore_next_document();
+    }
+    fn restore_next_document(&mut self) {
+        if let Some((path, row, column, scroll, horizontal)) = self.restore_queue.pop_front() {
+            let queue = std::mem::take(&mut self.restore_queue);
+            let active = self.restore_active.take();
+            self.load(path, true);
+            self.restore_queue = queue;
+            self.restore_active = active;
+            self.restore_position = Some((row, column, scroll, horizontal));
+        } else if let Some(path) = self.restore_active.take() {
+            if !self.activate_path(&path) && !self.documents.is_empty() {
+                self.activate_document(0);
+            }
+        }
+    }
+    pub(super) fn restoring_workspace(&self) -> bool {
+        self.restore_position.is_some() || !self.restore_queue.is_empty()
+    }
+
     pub(super) fn cycle_document(&mut self, backwards: bool) {
         if self.documents.is_empty() {
             return;
@@ -126,9 +218,17 @@ impl Files {
             handle,
             cancel: CancelToken::new(),
             scroll: 0,
+            pending_line: None,
+            restore_queue: Default::default(),
+            restore_position: None,
+            restore_active: None,
         }
     }
     pub(super) fn load(&mut self, path: PathBuf, preview: bool) {
+        self.restore_queue.clear();
+        self.restore_position = None;
+        self.restore_active = None;
+        self.pending_line = None;
         self.capture_active_document();
         self.active_document = None;
         self.cancel();
@@ -177,7 +277,18 @@ impl Files {
         work.pending = None;
         work.result = None;
     }
+    pub(super) fn dismiss_comparison(&mut self) {
+        if self.pending_compare {
+            self.cancel();
+        } else {
+            self.comparison = None;
+        }
+    }
     pub(super) fn close(&mut self) {
+        self.pending_line = None;
+        self.restore_queue.clear();
+        self.restore_position = None;
+        self.restore_active = None;
         self.editor = None;
         self.documents.clear();
         self.active_document = None;
@@ -291,22 +402,54 @@ impl Files {
                 }) => {
                     self.preview = Some(preview);
                     self.editor = editor;
+                    if let Some((row, column, scroll, horizontal)) = self.restore_position.take() {
+                        if let Some(editor) = &mut self.editor {
+                            editor.goto_line(row + 1);
+                            let start = editor.cursor();
+                            let line = editor.text()[start..]
+                                .split(['\r', '\n'])
+                                .next()
+                                .unwrap_or("");
+                            let cursor = start
+                                + line
+                                    .char_indices()
+                                    .nth(column)
+                                    .map_or(line.len(), |(byte, _)| byte);
+                            editor.set_cursor(cursor);
+                        }
+                        self.scroll = scroll;
+                        self.horizontal = horizontal;
+                    }
+                    if let Some(line) = self.pending_line.take() {
+                        if let Some(editor) = &mut self.editor {
+                            editor.goto_line(line);
+                        }
+                        self.scroll = line.saturating_sub(1);
+                    }
                     self.message = reason;
                     if let Some(path) = self.preview_path.clone() {
                         self.register_active_document(path);
                     }
                 }
                 Ok(FileData::Preview(text)) => {
+                    self.restore_position = None;
+                    self.pending_line = None;
                     self.preview = Some(text);
                     self.message = String::new();
+                    if let Some(path) = self.preview_path.clone() {
+                        self.register_active_document(path);
+                    }
                 }
                 Err(error) => {
+                    self.restore_position = None;
+                    self.pending_line = None;
                     self.preview = None;
                     self.entries.clear();
                     self.selected = 0;
                     self.message = error;
                 }
             }
+            self.restore_next_document();
         }
     }
     pub(super) fn open(&mut self, index: usize) {
@@ -495,11 +638,24 @@ impl Files {
     pub(super) fn dirty(&self) -> bool {
         self.editor.as_ref().is_some_and(Editor::dirty)
     }
+    pub(super) fn document_dirty(&self, index: usize) -> bool {
+        if self.active_document == Some(index) {
+            self.dirty()
+        } else {
+            self.documents
+                .get(index)
+                .is_some_and(|document| document.editor.as_ref().is_some_and(Editor::dirty))
+        }
+    }
+    pub(super) fn any_dirty(&self) -> bool {
+        self.dirty() || (0..self.documents.len()).any(|index| self.document_dirty(index))
+    }
     pub(super) fn save(&mut self) -> bool {
         if let Some(editor) = &mut self.editor {
             match editor.save(&self.root) {
                 Ok(()) => {
                     self.message = i18n::tr("right.file_saved", "已保存");
+                    self.capture_active_document();
                     return true;
                 }
                 Err(error) => {
@@ -767,8 +923,14 @@ mod editor_tests {
             let mut content = None;
             terminal
                 .draw(|frame| {
-                    content =
-                        panel.draw_files(frame, None, Rect::new(0, 0, width, 18), &mut hits, true);
+                    content = panel.draw_files(
+                        frame,
+                        None,
+                        Rect::new(0, 0, width, 18),
+                        &mut hits,
+                        true,
+                        false,
+                    );
                 })
                 .unwrap();
             let code = content.unwrap();
@@ -794,6 +956,34 @@ mod editor_tests {
                 );
             }
         }
+    }
+    #[test]
+    fn content_result_opens_document_at_matching_line() {
+        let (root, files) = opened(b"original");
+        let path = root.path().join("other.rs");
+        fs::write(&path, "first\nsecond\nneedle here").unwrap();
+        let mut panel = RightPanel::default();
+        panel.files = files;
+        let mut picker = DocumentPicker::search(&panel.files);
+        picker.query = "needle".into();
+        picker.submit(&panel.files);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while picker.search_running() {
+            picker.sync();
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(picker.results.len(), 1);
+        panel.document_picker = Some(picker);
+        panel.pick_document(0);
+        while panel.files.editor.is_none() {
+            panel.files.sync(root.path());
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(panel.files.preview_path, Some(path));
+        assert_eq!(panel.files.editor.as_ref().unwrap().position(), (2, 0));
+        assert_eq!(panel.files.scroll, 2);
     }
     fn opened(text: &[u8]) -> (tempfile::TempDir, Files) {
         let root = tempfile::tempdir().unwrap();

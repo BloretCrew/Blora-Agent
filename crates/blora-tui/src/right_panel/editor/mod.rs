@@ -51,7 +51,9 @@ pub(super) enum GotoAction {
 
 pub(super) struct FindView<'a> {
     pub(super) query: &'a str,
+    pub(super) query_cursor: usize,
     pub(super) replacement: &'a str,
+    pub(super) replacement_cursor: usize,
     pub(super) replace: bool,
     pub(super) focus_replace: bool,
     pub(super) matches: usize,
@@ -73,12 +75,17 @@ struct BracketCache {
     pair: Option<(usize, usize)>,
 }
 
-pub(super) struct Editor {
-    doc: Document,
-    path: PathBuf,
+#[derive(Clone)]
+struct DiskState {
     canonical: PathBuf,
     original: Vec<u8>,
     metadata: fs::Metadata,
+}
+
+pub(super) struct Editor {
+    doc: Document,
+    path: PathBuf,
+    disk: Option<DiskState>,
     find: FindState,
     goto: Option<String>,
     highlight: RefCell<HighlightCache>,
@@ -91,15 +98,32 @@ pub(super) struct Editor {
 impl Editor {
     pub(super) fn new(path: &Path, bytes: Vec<u8>, metadata: fs::Metadata) -> Result<Self, String> {
         let text = String::from_utf8(bytes.clone()).map_err(|error| error.to_string())?;
+        let disk = DiskState {
+            canonical: path.canonicalize().map_err(|error| error.to_string())?,
+            original: bytes,
+            metadata,
+        };
+        Ok(Self::from_source(path, text, Some(disk)))
+    }
+
+    pub(super) fn from_daemon(path: &Path, text: String) -> Self {
+        Self::from_source(path, text, None)
+    }
+
+    pub(super) fn mark_daemon_saved(&mut self, text: &str) {
+        if self.disk.is_none() {
+            self.doc.mark_saved_text(text);
+        }
+    }
+
+    fn from_source(path: &Path, text: String, disk: Option<DiskState>) -> Self {
         let language = highlight::language(path, &text);
         let doc = Document::new(text, language == "Python");
         let highlight = HighlightCache::new(path, doc.text(), Theme::current().is_dark());
         let editor = Self {
             doc,
             path: path.into(),
-            canonical: path.canonicalize().map_err(|error| error.to_string())?,
-            original: bytes,
-            metadata,
+            disk,
             find: FindState::default(),
             goto: None,
             highlight: RefCell::new(highlight),
@@ -109,7 +133,7 @@ impl Editor {
             last_processed: Cell::new(0),
         };
         editor.start_warm();
-        Ok(editor)
+        editor
     }
 
     fn start_warm(&self) {
@@ -195,7 +219,11 @@ impl Editor {
     }
 
     pub(super) fn dirty(&self) -> bool {
-        self.doc.is_dirty()
+        if self.disk.is_none() {
+            self.doc.differs_from_saved()
+        } else {
+            self.doc.is_dirty()
+        }
     }
 
     pub(super) fn position(&self) -> (usize, usize) {
@@ -230,7 +258,6 @@ impl Editor {
         self.doc.move_to_display_position(line, column);
     }
 
-    #[cfg(test)]
     pub(super) fn set_cursor(&mut self, byte: usize) {
         self.doc.set_cursor(byte);
     }
@@ -276,6 +303,10 @@ impl Editor {
                     self.doc.redo();
                 }
                 KeyCode::Char('a') => self.doc.select_all(),
+                KeyCode::Char('f') => self.find_open(false),
+                KeyCode::Char('h') => self.find_open(true),
+                KeyCode::Char('g') => self.goto_open(),
+                KeyCode::Char('k' | 'K') if shift => self.doc.delete_lines(),
                 KeyCode::Left => self.doc.word_left(shift),
                 KeyCode::Right => self.doc.word_right(shift),
                 KeyCode::Home => self.doc.doc_start(shift),
@@ -289,10 +320,10 @@ impl Editor {
         if alt {
             match key.code {
                 KeyCode::Up => {
-                    self.doc.move_lines(-1);
+                    self.doc.shift_lines(false, shift);
                 }
                 KeyCode::Down => {
-                    self.doc.move_lines(1);
+                    self.doc.shift_lines(true, shift);
                 }
                 _ => {}
             }
@@ -300,6 +331,7 @@ impl Editor {
         }
         let rows = self.viewport_rows.get();
         match key.code {
+            KeyCode::F(3) => self.find_step(!shift),
             KeyCode::Up => self.doc.up(shift),
             KeyCode::Down => self.doc.down(shift),
             KeyCode::Left => self.doc.left(shift),
@@ -414,9 +446,7 @@ impl Editor {
         let clone = Self {
             doc: self.doc.clone(),
             path: self.path.clone(),
-            canonical: self.canonical.clone(),
-            original: self.original.clone(),
-            metadata: self.metadata.clone(),
+            disk: self.disk.clone(),
             find: self.find.clone(),
             goto: self.goto.clone(),
             highlight: RefCell::new(HighlightCache::new(&self.path, self.doc.text(), dark)),
@@ -430,25 +460,26 @@ impl Editor {
     }
 
     pub(super) fn check(&self, root: &Path) -> Result<(), String> {
+        let disk = self.disk.as_ref().ok_or("守护进程文件不能在本地保存")?;
         let root = root.canonicalize().map_err(|error| error.to_string())?;
         let path = self
             .path
             .canonicalize()
             .map_err(|error| error.to_string())?;
-        if path != self.canonical || !path.starts_with(&root) {
+        if path != disk.canonical || !path.starts_with(&root) {
             return Err("路径已改变或超出项目边界，未保存".into());
         }
         let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if metadata.dev() != self.metadata.dev() || metadata.ino() != self.metadata.ino() {
+            if metadata.dev() != disk.metadata.dev() || metadata.ino() != disk.metadata.ino() {
                 return Err("文件已被外部替换，未保存".into());
             }
         }
-        if metadata.modified().ok() != self.metadata.modified().ok()
-            || metadata.permissions() != self.metadata.permissions()
-            || fs::read(&path).map_err(|error| error.to_string())? != self.original
+        if metadata.modified().ok() != disk.metadata.modified().ok()
+            || metadata.permissions() != disk.metadata.permissions()
+            || fs::read(&path).map_err(|error| error.to_string())? != disk.original
         {
             return Err("文件已被外部修改，未保存；请保留草稿后重新打开".into());
         }
@@ -487,7 +518,9 @@ impl Editor {
     pub(super) fn find_view(&self) -> Option<FindView<'_>> {
         self.find.open.then(|| FindView {
             query: &self.find.query,
+            query_cursor: self.find.query_cursor,
             replacement: &self.find.replacement,
+            replacement_cursor: self.find.replacement_cursor,
             replace: self.find.replace,
             focus_replace: self.find.focus == Some(FindFocus::Replacement),
             matches: self.find.matches.len(),
@@ -498,6 +531,7 @@ impl Editor {
     }
 
     pub(super) fn find_open(&mut self, replace: bool) {
+        self.goto = None;
         let initial = self.doc.selected_text().unwrap_or("").to_owned();
         if replace {
             self.find.open_replace(&initial);
@@ -539,11 +573,14 @@ impl Editor {
                 self.find.toggle_focus();
                 FindAction::Handled
             }
-            KeyCode::Enter if control && alt => {
+            KeyCode::Enter
+                if (control && alt)
+                    || (control && self.find.focus == Some(FindFocus::Replacement)) =>
+            {
                 self.replace_all_editor();
                 FindAction::ReplaceAll
             }
-            KeyCode::Enter if alt => {
+            KeyCode::Enter if alt || self.find.focus == Some(FindFocus::Replacement) => {
                 self.replace_current_editor();
                 FindAction::Replace
             }
@@ -557,23 +594,27 @@ impl Editor {
                 self.refresh_selection();
                 FindAction::Next
             }
+            KeyCode::F(2) => {
+                self.find_toggle_case();
+                FindAction::Handled
+            }
             KeyCode::F(3) => {
                 self.find.step(!shift);
                 self.refresh_selection();
                 FindAction::Next
             }
-            KeyCode::Backspace => {
-                if let Some(field) = self.find.focus_mut() {
-                    field.pop();
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Char(_)
+                if !control && !alt =>
+            {
+                if self.find.edit(key.code, None) {
+                    self.refresh_find();
                 }
-                self.refresh_find();
-                FindAction::Handled
-            }
-            KeyCode::Char(ch) if !control && !alt => {
-                if let Some(field) = self.find.focus_mut() {
-                    field.push(ch);
-                }
-                self.refresh_find();
                 FindAction::Handled
             }
             _ => FindAction::Handled,
@@ -655,10 +696,9 @@ impl Editor {
 
     pub(super) fn find_paste(&mut self, text: &str) {
         let text = text.replace(['\r', '\n'], " ");
-        if let Some(field) = self.find.focus_mut() {
-            field.push_str(&text);
+        if self.find.edit(KeyCode::Null, Some(&text)) {
+            self.refresh_find();
         }
-        self.refresh_find();
     }
 
     pub(super) fn goto_paste(&mut self, text: &str) {
@@ -698,6 +738,7 @@ impl Editor {
     }
 
     pub(super) fn goto_open(&mut self) {
+        self.find_close();
         self.goto = Some(String::new());
     }
 
@@ -879,53 +920,29 @@ impl Editor {
         pair
     }
 
-    fn check_disk_identity(&self, root: &Path) -> Result<(), String> {
-        let root = root.canonicalize().map_err(|error| error.to_string())?;
-        let path = self
-            .path
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
-        if path != self.canonical || !path.starts_with(root) {
-            return Err("路径已改变或超出项目边界，未保存".into());
-        }
-        let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.dev() != self.metadata.dev() || metadata.ino() != self.metadata.ino() {
-                return Err("文件已被外部替换，未保存".into());
-            }
-        }
-        if metadata.modified().ok() != self.metadata.modified().ok()
-            || metadata.permissions() != self.metadata.permissions()
-            || fs::read(&path).map_err(|error| error.to_string())? != self.original
-        {
-            return Err("文件已被外部修改，未保存；请保留草稿后重新打开".into());
-        }
-        Ok(())
-    }
-
     pub(super) fn save(&mut self, root: &Path) -> Result<(), String> {
         self.check(root)?;
         if !self.doc.is_dirty() {
             return Ok(());
         }
-        let parent = self.canonical.parent().ok_or("文件没有父目录")?;
+        let disk = self.disk.as_ref().ok_or("守护进程文件不能在本地保存")?;
+        let parent = disk.canonical.parent().ok_or("文件没有父目录")?;
         let mut temp =
             tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
         temp.write_all(self.doc.text().as_bytes())
             .map_err(|error| error.to_string())?;
         temp.as_file()
-            .set_permissions(self.metadata.permissions())
+            .set_permissions(disk.metadata.permissions())
             .map_err(|error| error.to_string())?;
         temp.as_file()
             .sync_all()
             .map_err(|error| error.to_string())?;
         self.check(root)?;
-        temp.persist(&self.canonical)
+        temp.persist(&disk.canonical)
             .map_err(|error| error.to_string())?;
-        self.original = self.doc.text().as_bytes().to_vec();
-        self.metadata = fs::metadata(&self.canonical).map_err(|error| error.to_string())?;
+        let disk = self.disk.as_mut().ok_or("守护进程文件不能在本地保存")?;
+        disk.original = self.doc.text().as_bytes().to_vec();
+        disk.metadata = fs::metadata(&disk.canonical).map_err(|error| error.to_string())?;
         self.doc.mark_saved();
         Ok(())
     }

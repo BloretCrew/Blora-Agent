@@ -152,14 +152,14 @@ pub const COMMANDS: &[SlashCommand] = &[
         "model",
         &["m"],
         "[name]",
-        "Open provider/model picker or set the session model override",
+        "Choose Bloret PassPort, CrewRouter, or a configured provider/model",
         "run",
     ),
     cmd(
         "provider",
         &[],
         "[name]",
-        "Show or set the session provider override",
+        "Show or set the session provider; connect CrewRouter in the picker",
         "run",
     ),
     cmd(

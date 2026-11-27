@@ -129,10 +129,41 @@ pub trait RuntimeStore: Send + Sync {
     fn list_users(&self) -> Result<Vec<UserRecord>>;
     fn list_workflows(&self, session_id: &SessionId) -> Result<Vec<WorkflowRecord>>;
     fn load_events(&self, session_id: &SessionId) -> Result<Vec<EventEnvelope>>;
+    fn session_workspace_path(&self, session_id: &SessionId) -> Result<String>;
+    fn usage_activity_for_user(&self, user_id: Option<&str>, limit: usize)
+    -> Result<UsageActivity>;
     fn load_events_after(&self, session_id: &SessionId, after: u64) -> Result<Vec<EventEnvelope>>;
+    fn load_events_after_limit(
+        &self,
+        session_id: &SessionId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>>;
     fn load_projection(&self, session_id: &SessionId) -> Result<SessionProjection>;
     fn mark_agent_delivered(&self, agent_id: &AgentId) -> Result<()>;
     fn onboarding_version(&self, surface: &str) -> Result<u32>;
+    /// Atomically reserve an idempotency key within a session. Returns whether it was new.
+    fn reserve_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        prompt_hash: &str,
+    ) -> Result<bool>;
+    fn get_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+    ) -> Result<Option<RunRequestRecord>>;
+    fn list_run_requests(&self, session_id: &SessionId) -> Result<Vec<RunRequestRecord>>;
+    fn finish_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        run_id: Option<&str>,
+        status: &str,
+    ) -> Result<()>;
+    /// Mark in-flight requests interrupted after acquiring exclusive runtime ownership.
+    fn recover_interrupted_run_requests(&self) -> Result<usize>;
     fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()>;
     fn reschedule_task(
         &self,
@@ -183,6 +214,8 @@ pub trait RuntimeStore: Send + Sync {
         blocked_reason: Option<&str>,
         review_state: Option<&str>,
     ) -> Result<bool>;
+    fn tui_editor_workspace(&self, workspace: &str) -> Result<Option<String>>;
+    fn set_tui_editor_workspace(&self, workspace: &str, state: &str) -> Result<()>;
     fn set_tui_message_roles(&self, enabled: bool) -> Result<()>;
     fn set_tui_reduce_motion(&self, enabled: bool) -> Result<()>;
     fn take_steers(&self, session_id: &SessionId) -> Result<Vec<String>>;
@@ -502,8 +535,26 @@ impl RuntimeStore for SqliteStore {
     fn load_events(&self, session_id: &SessionId) -> Result<Vec<EventEnvelope>> {
         SqliteStore::load_events(self, session_id)
     }
+    fn usage_activity_for_user(
+        &self,
+        user_id: Option<&str>,
+        limit: usize,
+    ) -> Result<UsageActivity> {
+        SqliteStore::usage_activity_for_user(self, user_id, limit)
+    }
+    fn session_workspace_path(&self, session_id: &SessionId) -> Result<String> {
+        SqliteStore::session_workspace_path(self, session_id)
+    }
     fn load_events_after(&self, session_id: &SessionId, after: u64) -> Result<Vec<EventEnvelope>> {
         SqliteStore::load_events_after(self, session_id, after)
+    }
+    fn load_events_after_limit(
+        &self,
+        session_id: &SessionId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>> {
+        SqliteStore::load_events_after_limit(self, session_id, after, limit)
     }
     fn load_projection(&self, session_id: &SessionId) -> Result<SessionProjection> {
         SqliteStore::load_projection(self, session_id)
@@ -513,6 +564,36 @@ impl RuntimeStore for SqliteStore {
     }
     fn onboarding_version(&self, surface: &str) -> Result<u32> {
         SqliteStore::onboarding_version(self, surface)
+    }
+    fn reserve_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        prompt_hash: &str,
+    ) -> Result<bool> {
+        SqliteStore::reserve_run_request(self, session_id, request_id, prompt_hash)
+    }
+    fn get_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+    ) -> Result<Option<RunRequestRecord>> {
+        SqliteStore::get_run_request(self, session_id, request_id)
+    }
+    fn list_run_requests(&self, session_id: &SessionId) -> Result<Vec<RunRequestRecord>> {
+        SqliteStore::list_run_requests(self, session_id)
+    }
+    fn finish_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        run_id: Option<&str>,
+        status: &str,
+    ) -> Result<()> {
+        SqliteStore::finish_run_request(self, session_id, request_id, run_id, status)
+    }
+    fn recover_interrupted_run_requests(&self) -> Result<usize> {
+        SqliteStore::recover_interrupted_run_requests(self)
     }
     fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()> {
         SqliteStore::queue_steer(self, session_id, message)
@@ -598,6 +679,12 @@ impl RuntimeStore for SqliteStore {
             blocked_reason,
             review_state,
         )
+    }
+    fn tui_editor_workspace(&self, workspace: &str) -> Result<Option<String>> {
+        SqliteStore::tui_editor_workspace(self, workspace)
+    }
+    fn set_tui_editor_workspace(&self, workspace: &str, state: &str) -> Result<()> {
+        SqliteStore::set_tui_editor_workspace(self, workspace, state)
     }
     fn set_tui_message_roles(&self, enabled: bool) -> Result<()> {
         SqliteStore::set_tui_message_roles(self, enabled)
@@ -995,8 +1082,26 @@ impl RuntimeStore for InMemoryStore {
     fn load_events(&self, session_id: &SessionId) -> Result<Vec<EventEnvelope>> {
         SqliteStore::load_events(&self.inner, session_id)
     }
+    fn usage_activity_for_user(
+        &self,
+        user_id: Option<&str>,
+        limit: usize,
+    ) -> Result<UsageActivity> {
+        SqliteStore::usage_activity_for_user(&self.inner, user_id, limit)
+    }
+    fn session_workspace_path(&self, session_id: &SessionId) -> Result<String> {
+        SqliteStore::session_workspace_path(&self.inner, session_id)
+    }
     fn load_events_after(&self, session_id: &SessionId, after: u64) -> Result<Vec<EventEnvelope>> {
         SqliteStore::load_events_after(&self.inner, session_id, after)
+    }
+    fn load_events_after_limit(
+        &self,
+        session_id: &SessionId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>> {
+        SqliteStore::load_events_after_limit(&self.inner, session_id, after, limit)
     }
     fn load_projection(&self, session_id: &SessionId) -> Result<SessionProjection> {
         SqliteStore::load_projection(&self.inner, session_id)
@@ -1006,6 +1111,36 @@ impl RuntimeStore for InMemoryStore {
     }
     fn onboarding_version(&self, surface: &str) -> Result<u32> {
         SqliteStore::onboarding_version(&self.inner, surface)
+    }
+    fn reserve_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        prompt_hash: &str,
+    ) -> Result<bool> {
+        SqliteStore::reserve_run_request(&self.inner, session_id, request_id, prompt_hash)
+    }
+    fn get_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+    ) -> Result<Option<RunRequestRecord>> {
+        SqliteStore::get_run_request(&self.inner, session_id, request_id)
+    }
+    fn list_run_requests(&self, session_id: &SessionId) -> Result<Vec<RunRequestRecord>> {
+        SqliteStore::list_run_requests(&self.inner, session_id)
+    }
+    fn finish_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        run_id: Option<&str>,
+        status: &str,
+    ) -> Result<()> {
+        SqliteStore::finish_run_request(&self.inner, session_id, request_id, run_id, status)
+    }
+    fn recover_interrupted_run_requests(&self) -> Result<usize> {
+        SqliteStore::recover_interrupted_run_requests(&self.inner)
     }
     fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()> {
         SqliteStore::queue_steer(&self.inner, session_id, message)
@@ -1091,6 +1226,12 @@ impl RuntimeStore for InMemoryStore {
             blocked_reason,
             review_state,
         )
+    }
+    fn tui_editor_workspace(&self, workspace: &str) -> Result<Option<String>> {
+        SqliteStore::tui_editor_workspace(&self.inner, workspace)
+    }
+    fn set_tui_editor_workspace(&self, workspace: &str, state: &str) -> Result<()> {
+        SqliteStore::set_tui_editor_workspace(&self.inner, workspace, state)
     }
     fn set_tui_message_roles(&self, enabled: bool) -> Result<()> {
         SqliteStore::set_tui_message_roles(&self.inner, enabled)

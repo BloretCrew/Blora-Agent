@@ -225,6 +225,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "blora-agent-worker"
+version = "27.0.0-beta"
+dependencies = [
+ "blora-events",
+ "blora-model",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "blora-auth"
 version = "27.0.0-beta"
 dependencies = [
@@ -272,10 +283,15 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "fs4",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ureq",
+ "uuid",
 ]
 
 [[package]]
@@ -299,6 +315,22 @@ dependencies = [
  "dirs",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "blora-crewrouter"
+version = "27.0.0-beta"
+dependencies = [
+ "base64",
+ "blora-types",
+ "chrono",
+ "dirs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "ureq",
+ "uuid",
 ]
 
 [[package]]
@@ -383,6 +415,7 @@ dependencies = [
  "blora-auth",
  "blora-catalog",
  "blora-content",
+ "blora-crewrouter",
  "blora-types",
  "serde",
  "serde_json",
@@ -476,9 +509,11 @@ name = "blora-server"
 version = "27.0.0-beta"
 dependencies = [
  "axum",
+ "base64",
  "blora-auth",
  "blora-catalog",
  "blora-content",
+ "blora-crewrouter",
  "blora-events",
  "blora-exec",
  "blora-harness",
@@ -491,6 +526,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -521,6 +557,7 @@ dependencies = [
  "blora-session",
  "blora-types",
  "chrono",
+ "fs4",
  "rusqlite",
  "serde",
  "serde_json",
@@ -557,6 +594,7 @@ dependencies = [
  "blora-auth",
  "blora-catalog",
  "blora-context",
+ "blora-crewrouter",
  "blora-events",
  "blora-exec",
  "blora-harness",
@@ -573,9 +611,11 @@ dependencies = [
  "portable-pty",
  "ratatui",
  "regex",
+ "serde",
  "serde_json",
  "syntect",
  "tempfile",
+ "thiserror 2.0.20",
  "unicode-width 0.2.0",
  "ureq",
  "vt100",
@@ -1045,6 +1085,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fs4"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e72ed92b67c146290f88e9c89d60ca163ea417a446f61ffd7b72df3e7f1dfd5"
+dependencies = [
+ "rustix 1.1.4",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -57,13 +57,61 @@ pub(crate) fn render_transcript(
     } else {
         welcome_lines(inner.width as usize, inner.height as usize, theme)
     };
-    let visible = highlight_selection(visible, inner, model.text_selection, theme);
-    frame.render_widget(Paragraph::new(visible).style(theme.base()), inner);
+    render_readonly_lines(
+        frame,
+        inner,
+        &visible,
+        model.scroll,
+        model.text_selection,
+        theme,
+    );
     if show_cached {
         tool_summary_hit_rows(&cache.marks, line_count, inner, model.scroll)
     } else {
         Vec::new()
     }
+}
+
+pub(crate) enum DisplayMessage<'a> {
+    User(&'a str),
+    Assistant(&'a str),
+    Notice(String),
+}
+
+pub(crate) fn display_message_lines<'a>(
+    messages: impl IntoIterator<Item = DisplayMessage<'a>>,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for message in messages {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        match message {
+            DisplayMessage::User(text) => lines.extend(view::role_block_lines(
+                "you", theme.rose, text, width, None, true, theme,
+            )),
+            DisplayMessage::Assistant(text) => lines.extend(view::role_block_lines(
+                "Blora", theme.sage, text, width, None, true, theme,
+            )),
+            DisplayMessage::Notice(text) => lines.push(Line::from(Span::styled(text, theme.dim()))),
+        }
+    }
+    lines
+}
+
+pub(crate) fn render_readonly_lines(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    lines: &[Line<'static>],
+    scroll: usize,
+    selection: Option<crate::selection::Selection>,
+    theme: &Theme,
+) {
+    let visible = transcript_window(lines, None, area.height as usize, scroll);
+    let visible = highlight_selection(visible, area, selection, theme);
+    frame.render_widget(Paragraph::new(visible).style(theme.base()), area);
 }
 
 pub(crate) fn render_composer(
