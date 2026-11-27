@@ -190,8 +190,8 @@ pub struct DaemonEvent {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct EventPage {
-    pub events: Vec<DaemonEvent>,
+pub struct EventPage<E = DaemonEvent> {
+    pub events: Vec<E>,
     pub after: u64,
     pub next_after: u64,
     pub has_more: bool,
@@ -215,10 +215,17 @@ fn deliver_event(
     cursor: &mut u64,
 ) -> EventDelivery {
     let sequence = value["sequence"].as_u64();
+    let next_cursor = match value["type"].as_str() {
+        Some("snapshot") if value["payload"]["cursor_reset"] == true => {
+            value["payload"]["after"].as_u64()
+        }
+        Some("snapshot" | "heartbeat" | "resync_required") => None,
+        _ => sequence.filter(|&sequence| sequence == cursor.saturating_add(1)),
+    };
     match sender.try_send(EventStreamMessage::Event(value)) {
         Ok(()) => {
-            if let Some(sequence) = sequence {
-                *cursor = (*cursor).max(sequence);
+            if let Some(sequence) = next_cursor {
+                *cursor = sequence;
             }
             EventDelivery::Delivered
         }
@@ -867,10 +874,28 @@ impl DaemonClient {
         after: u64,
         limit: usize,
     ) -> Result<EventPage, DaemonClientError> {
+        self.read_event_page(session_id, after, limit)
+    }
+
+    fn read_event_page<E: serde::de::DeserializeOwned>(
+        &self,
+        session_id: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<EventPage<E>, DaemonClientError> {
         let limit = limit.clamp(1, 2_000);
         self.get_json(&format!(
             "/api/sessions/{session_id}/events/history?after={after}&limit={limit}"
         ))
+    }
+
+    pub fn canonical_event_page(
+        &self,
+        session_id: &blora_types::SessionId,
+        after: u64,
+        limit: usize,
+    ) -> Result<EventPage<blora_events::EventEnvelope>, DaemonClientError> {
+        self.read_event_page(session_id.as_str(), after, limit)
     }
 
     pub fn subscribe_events(&self, session_id: String, after: u64) -> Receiver<EventStreamMessage> {
@@ -1929,6 +1954,29 @@ mod tests {
         }
         assert_eq!(received, [4, 5]);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn sse_control_frames_and_gaps_cannot_skip_the_reconnect_cursor() {
+        let (sender, _receiver) = mpsc::sync_channel(8);
+        let mut cursor = 7;
+        for value in [
+            serde_json::json!({"sequence":10,"type":"heartbeat"}),
+            serde_json::json!({"sequence":10,"type":"resync_required"}),
+            serde_json::json!({"sequence":10,"type":"user.input"}),
+        ] {
+            assert!(matches!(
+                deliver_event(&sender, value, &mut cursor),
+                EventDelivery::Delivered
+            ));
+            assert_eq!(cursor, 7);
+        }
+        let reset = serde_json::json!({"sequence":3,"type":"snapshot","payload":{"cursor_reset":true,"after":3}});
+        assert!(matches!(
+            deliver_event(&sender, reset, &mut cursor),
+            EventDelivery::Delivered
+        ));
+        assert_eq!(cursor, 3);
     }
 
     #[test]

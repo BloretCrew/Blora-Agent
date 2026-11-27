@@ -226,7 +226,7 @@ enum DaemonCommands {
     Start {
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: String,
-        /// Detach the daemon into a background process (Unix only).
+        /// Detach the daemon into a background process (Unix and Windows).
         #[arg(long)]
         background: bool,
     },
@@ -1053,10 +1053,10 @@ fn parse_permission(text: &str) -> Result<PermissionMode, String> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct BackgroundDaemonChild(Option<std::process::Child>);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl BackgroundDaemonChild {
     fn terminate(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         let Some(mut child) = self.0.take() else {
@@ -1067,20 +1067,27 @@ impl BackgroundDaemonChild {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for BackgroundDaemonChild {
     fn drop(&mut self) {
         let _ = self.terminate();
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn start_daemon_background(
     home: &std::path::Path,
     workspace: Option<&std::path::Path>,
     bind: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let address: SocketAddr = bind.parse()?;
+    if !address.ip().is_loopback() {
+        return Err("background daemon only supports loopback addresses".into());
+    }
     if daemon::read_discovery(home)?.is_some() {
         return Err("daemon is already running".into());
     }
@@ -1095,8 +1102,14 @@ fn start_daemon_background(
         .arg(bind)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0);
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        command.creation_flags(DETACHED_PROCESS);
+    }
     if let Some(workspace) = workspace {
         command.arg("--workspace").arg(workspace);
     }
@@ -1107,19 +1120,13 @@ fn start_daemon_background(
             child.0.take();
             return Err(format!("background daemon exited during startup: {status}").into());
         }
-        if let Some((endpoint, pid)) = daemon::read_discovery(home)? {
-            let health = ureq::get(&format!("http://{endpoint}/health"))
-                .call()
-                .ok()
-                .and_then(|response| response.into_json::<serde_json::Value>().ok());
-            if let Some(health) = health
-                && health["protocol_version"].as_u64() == Some(1)
-                && health["status"] == "ready"
-            {
-                println!("daemon started in background (pid {pid}) at http://{endpoint}");
-                child.0.take();
-                return Ok(());
-            }
+        if let Some((endpoint, pid)) = daemon::read_discovery(home)?
+            && pid == child.0.as_ref().unwrap().id()
+            && verify_daemon_health(endpoint).is_ok()
+        {
+            println!("daemon started in background (pid {pid}) at http://{endpoint}");
+            child.0.take();
+            return Ok(());
         }
         if std::time::Instant::now() >= deadline {
             return Err("background daemon did not become healthy within 10 seconds".into());
@@ -1128,13 +1135,13 @@ fn start_daemon_background(
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(any(unix, windows)))]
 fn start_daemon_background(
     _home: &std::path::Path,
     _workspace: Option<&std::path::Path>,
     _bind: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    Err("background daemon start is currently supported on Unix only".into())
+    Err("background daemon start requires Unix or Windows".into())
 }
 
 enum TuiBackend {
@@ -1307,7 +1314,9 @@ fn ensure_local_tui_backend(home: &std::path::Path) -> Result<(), Box<dyn std::e
 fn verify_daemon_health(
     endpoint: SocketAddr,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let response = ureq::get(&format!("http://{endpoint}/health")).call()?;
+    let response = ureq::get(&format!("http://{endpoint}/health"))
+        .timeout(std::time::Duration::from_secs(1))
+        .call()?;
     let health: serde_json::Value = response.into_json()?;
     if health["service"] != "blora-daemon" || health["status"] != "ready" {
         return Err("discovered endpoint is not a ready Blora daemon".into());
@@ -1684,14 +1693,14 @@ mod tests {
         assert!(!dir.path().join("state.sqlite").exists());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn background_start_is_explicitly_unsupported_on_windows() {
+    fn background_start_rejects_non_loopback_before_creating_home() {
         let dir = tempfile::tempdir().unwrap();
-        let error = start_daemon_background(dir.path(), None, "127.0.0.1:0").unwrap_err();
-        assert!(error.to_string().contains("supported on Unix only"));
-        assert!(!dir.path().join("daemon.json").exists());
-        assert!(!dir.path().join("daemon.control").exists());
+        let home = dir.path().join("home");
+        let error = start_daemon_background(&home, None, "0.0.0.0:0").unwrap_err();
+        assert!(error.to_string().contains("only supports loopback"));
+        assert!(!home.exists());
     }
 
     #[cfg(unix)]

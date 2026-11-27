@@ -63,7 +63,7 @@ GET    /ws
 
 `POST /api/sessions/:id/clients/:client_id/exit` 请求 `{"decision":"stop|continue|cancel"}`。服务端在 run-admission 锁与 client lease 锁下原子检查、释放/保留 lease 并裁定是否取消当前 session 的 run：若 decision=stop 且没有其他有效 lease，则请求 cancel；若有其他客户端则不取消；continue 离开而保留后台工作；cancel 保留并续租当前 lease。最后客户端 UX 必须先询问再调用此端点，禁止以先查询计数再 DELETE/cancel 的两步流程替代。
 
-`POST /daemon/stop` 的 `stop_running:true` 会在 admission 锁内锁存 stopping、取消活动 token、阻止新 run，最多等待 30 秒让活动执行线程清理；仍有 active run 时返回 HTTP 409 并恢复接收新 run，不关闭 daemon。普通 stop 不等待活动 run；CLI `daemon stop` 在服务端接受后最多等待 35 秒，直到 discovery endpoint 不可达且 home lock 可重新获取才报告完成。`blora daemon start` 默认前台运行；Unix 可显式使用 `blora daemon start --background`，Windows 当前不支持后台启动。`blora daemon supervise` 可选地以前台监督器托管 daemon，异常非零退出且 lock 释放后按 250 ms 起始、上限 10 秒的指数退避重启，默认最多重启五次（0 表示无限）；每次重启前、即使重启预算已耗尽，也会在获取 exclusive home lock 后清理陈旧 discovery/control 文件；正常 stop 后监督器退出。这不是系统服务，不保证监督器本身死亡后的重启或开机自启。陈旧 discovery 记录只在 loopback TCP endpoint 不可达时视为 daemon 未运行，不自动删除。取消请求不保证能中断所有外部 provider 或工具副作用，调用方应检查服务端返回并保留可诊断现场。
+`POST /daemon/stop` 的 `stop_running:true` 会在 admission 锁内锁存 stopping、取消活动 token、阻止新 run，最多等待 30 秒让活动执行线程清理；仍有 active run 时返回 HTTP 409 并恢复接收新 run，不关闭 daemon。普通 stop 不等待活动 run；CLI `daemon stop` 在服务端接受后最多等待 35 秒，直到 discovery endpoint 不可达且 home lock 可重新获取才报告完成。`blora daemon start` 默认前台运行；Unix 和 Windows 实现了显式 `blora daemon start --background`；Windows 原生验收待执行。`blora daemon supervise` 可选地以前台监督器托管 daemon，异常非零退出且 lock 释放后按 250 ms 起始、上限 10 秒的指数退避重启，默认最多重启五次（0 表示无限）；每次重启前、即使重启预算已耗尽，也会在获取 exclusive home lock 后清理陈旧 discovery/control 文件；正常 stop 后监督器退出。这不是系统服务，不保证监督器本身死亡后的重启或开机自启。陈旧 discovery 记录只在 loopback TCP endpoint 不可达时视为 daemon 未运行，不自动删除。取消请求不保证能中断所有外部 provider 或工具副作用，调用方应检查服务端返回并保留可诊断现场。
 
 `GET /api/sessions/search` 限制 `q`≤4096 字节、`limit` 1–50；cursor 为绑定 query 的 opaque base64url token，非法/跨 query cursor 返回 400。搜索结果按当前用户和 session/workspace 可见性再次过滤。`POST /api/sessions/previews` 最多接受 50 个、每个≤200字节的 session id；不存在或不可见的会话不返回预览。
 
@@ -88,7 +88,7 @@ viewer 的 `POST /api/sessions/:id/runs/:request_id/recovery-ack` body 为 `{"cl
 
 `GET /health` 返回 `{service:"blora-daemon",protocol_version:1,status:"ready",capabilities:[...]}`，供本机生命周期管理器检查服务版本、就绪状态和能力。当前 viewer/picker 需要 `sessions.read`、`sessions.create`、`sessions.search`、`sessions.previews`、`events.history`、`clients.lease`；mock run capability 标记为 `runs.mock`，中断状态支持标记为 `runs.interrupted`。审批和 input endpoint 承载真实 run 的权限交互。缺少必要能力的 client 必须拒绝附着并显示兼容性错误。daemon 控制面使用每次启动随机生成的 token：一般 `/api/*` 与 `/ws` 使用 `Authorization: Bearer <token>`，控制端点使用 `X-Blora-Daemon-Control`。token 仅放在用户私有 `daemon.control` 文件，不进入 discovery JSON、canonical event 或日志。`/daemon/status` 与 `/daemon/stop` 拒绝无效 token。`POST /daemon/stop` 请求 `{stop_running:boolean}`；服务端在 run-admission 锁内核验 active runs，默认有工作时以 409 拒绝，明确 `true` 时取消活动运行、锁存 stopping、随后 Axum graceful shutdown 并停止 Runtime pump；锁存后新的同步/异步 run 均被拒绝。该 check/cancel/stop 是服务端原子决策，不依赖客户端 status 快照。
 
-Loopback 地址不构成本机 API 普通 `/api` 的客户端授权边界；daemon token 只能将访问范围约束到同一 Windows SID/Unix 用户，而非同用户进程，因此 daemon 附着客户端不能开放给任意本机进程，更不能把 API 改绑到非 loopback 地址。Windows home/token 已使用当前用户 SID 的受保护 DACL；实现已加入但尚待 Windows runner 实测，Windows 后台 daemon 启动仍不支持。
+Loopback 地址不构成本机 API 普通 `/api` 的客户端授权边界；daemon token 只能将访问范围约束到同一 Windows SID/Unix 用户，而非同用户进程，因此 daemon 附着客户端不能开放给任意本机进程，更不能把 API 改绑到非 loopback 地址。Windows home/token 已使用当前用户 SID 的受保护 DACL；ACL 和 detached 后台启动已实现但仍待 Windows runner 实测，不等同于 Windows Service。
 
 ## 首次引导与设备授权
 

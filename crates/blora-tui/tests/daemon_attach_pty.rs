@@ -545,6 +545,19 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str]) {
             .to_string()
             .contains("default viewer run")
     );
+    let client = blora_tui::daemon_client::DaemonClient::connect_with_token(
+        endpoint.parse().unwrap(),
+        Some(token.clone()),
+    )
+    .unwrap();
+    let typed_id = blora_types::SessionId::parse(session_id).unwrap();
+    let watermark = transcript["last_sequence"].as_u64().unwrap();
+    let projection = client
+        .load_canonical_projection(&typed_id, watermark)
+        .unwrap();
+    assert_eq!(projection.last_sequence, watermark);
+    assert_eq!(projection.session.unwrap().id, typed_id);
+    assert!(projection.runs.last().unwrap().status.is_terminal());
     send_to_pty(&mut writer, b"q2");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

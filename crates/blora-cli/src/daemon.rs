@@ -150,9 +150,9 @@ impl DaemonLock {
 impl Drop for DaemonLock {
     fn drop(&mut self) {
         use fs4::FileExt;
-        let _ = FileExt::unlock(&self._file);
         let _ = std::fs::remove_file(&self.discovery_path);
         let _ = std::fs::remove_file(&self.control_path);
+        let _ = FileExt::unlock(&self._file);
     }
 }
 
@@ -244,7 +244,6 @@ pub fn read_control_token(home: &Path) -> io::Result<String> {
         blora_types::restrict_private_path(home, true)?;
         blora_types::restrict_private_path(&path, false)?;
     }
-    #[cfg(not(windows))]
     std::fs::read_to_string(path)
 }
 

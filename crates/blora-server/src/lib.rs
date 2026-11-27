@@ -2319,7 +2319,31 @@ async fn session_events(
     let (tx, rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
     // Subscribe before the initial snapshot so nothing appended in between is lost.
     let receiver = runtime.subscribe();
+    let shutdown = state.shutdown.as_ref().map(|sender| sender.subscribe());
+    let stream = ReceiverStream::new(rx);
     tokio::task::spawn_blocking(move || {
+        let send_frame = |frame| {
+            if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return false;
+            }
+            match tx.try_send(Ok(frame)) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+                Err(mpsc::error::TrySendError::Full(frame)) => {
+                    if let Some(mut shutdown) = shutdown.clone() {
+                        tokio::runtime::Handle::current().block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = shutdown.wait_for(|stopping| *stopping) => false,
+                                result = tx.send(frame) => result.is_ok(),
+                            }
+                        })
+                    } else {
+                        tx.blocking_send(frame).is_ok()
+                    }
+                }
+            }
+        };
         let make = |sequence: u64, kind: &str, status: Option<&str>, payload: serde_json::Value| {
             Event::default()
                 .json_data(serde_json::json!({
@@ -2330,13 +2354,9 @@ async fn session_events(
                 }))
                 .unwrap_or_else(|_| Event::default())
         };
-        let Ok(projection) = runtime.show_session(&session_id) else {
+        let Ok(mut projection) = runtime.show_session(&session_id) else {
             return;
         };
-        let status = projection
-            .runs
-            .last()
-            .map(|run| run.status.as_str().to_owned());
         let latest_sequence = projection.last_sequence;
         let requested_after = query.after;
         let mut cursor =
@@ -2350,131 +2370,92 @@ async fn session_events(
                 "replaying": true
             })
         });
-        if tx
-            .blocking_send(Ok(make(
-                cursor,
-                "snapshot",
-                status.as_deref(),
-                initial_payload,
-            )))
-            .is_err()
-        {
+        if !send_frame(make(
+            cursor,
+            "snapshot",
+            projection.runs.last().map(|run| run.status.as_str()),
+            initial_payload,
+        )) {
             return;
         }
-        if query.after.is_some() {
-            loop {
-                let Ok(batch) = runtime.events_after_limit(&session_id, cursor, 512) else {
+        let mut send = |cursor: &mut u64, event: blora_events::EventEnvelope| {
+            if event.sequence != *cursor + 1 {
+                return false;
+            }
+            if event.sequence > projection.last_sequence && projection.apply(&event).is_err() {
+                return false;
+            }
+            let payload = if event.event_type == "tool.output" {
+                serde_json::Value::Null
+            } else {
+                event.payload
+            };
+            if !send_frame(make(
+                event.sequence,
+                &event.event_type,
+                projection.runs.last().map(|run| run.status.as_str()),
+                payload,
+            )) {
+                return false;
+            }
+            *cursor = event.sequence;
+            true
+        };
+        let catch_up =
+            |cursor: &mut u64,
+             target: u64,
+             send: &mut dyn FnMut(&mut u64, blora_events::EventEnvelope) -> bool| {
+                while *cursor < target {
+                    let limit = (target - *cursor).min(512) as usize;
+                    let Ok(batch) = runtime.events_after_limit(&session_id, *cursor, limit) else {
+                        return false;
+                    };
+                    if batch.is_empty() || !batch.into_iter().all(|event| send(cursor, event)) {
+                        return false;
+                    }
+                }
+                true
+            };
+        if !catch_up(&mut cursor, latest_sequence, &mut send) {
+            return;
+        }
+        let mut checked = std::time::Instant::now();
+        while !tx.is_closed() && !shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            if checked.elapsed() >= Duration::from_secs(1) {
+                checked = std::time::Instant::now();
+                let Ok(latest) = runtime.last_sequence(&session_id) else {
                     return;
                 };
-                if batch.is_empty() {
-                    let latest = runtime.last_sequence(&session_id).unwrap_or(cursor);
-                    if latest <= cursor {
-                        break;
-                    }
-                    continue;
-                }
-                for event in batch {
-                    if event.sequence <= cursor {
-                        continue;
-                    }
-                    let payload = if event.event_type == "tool.output" {
-                        serde_json::Value::Null
-                    } else {
-                        event.payload
-                    };
-                    if tx
-                        .blocking_send(Ok(make(
-                            event.sequence,
-                            &event.event_type,
-                            status.as_deref(),
-                            payload,
-                        )))
-                        .is_err()
-                    {
+                if latest > cursor {
+                    if !catch_up(&mut cursor, latest, &mut send) {
                         return;
                     }
-                    cursor = event.sequence;
-                }
-                let latest = runtime.last_sequence(&session_id).unwrap_or(cursor);
-                if cursor >= latest {
-                    break;
+                } else if !send_frame(make(
+                    cursor,
+                    "heartbeat",
+                    None,
+                    serde_json::json!({"latest": cursor}),
+                )) {
+                    return;
                 }
             }
-        } else {
-            cursor = latest_sequence;
-        }
-        loop {
-            match receiver.recv_timeout(Duration::from_secs(1)) {
+            match receiver.recv_timeout(Duration::from_secs(1).saturating_sub(checked.elapsed())) {
                 Ok(event) if event.session_id == session_id && event.sequence > cursor => {
-                    let status = runtime
-                        .show_session(&session_id)
-                        .ok()
-                        .and_then(|p| p.runs.last().map(|run| run.status.as_str().to_owned()));
-                    // Small payloads ride along so clients can render deltas without a
-                    // round trip; bulky tool output is fetched on demand instead.
-                    let payload = if event.event_type == "tool.output" {
-                        serde_json::Value::Null
+                    let caught_up = if event.sequence == cursor + 1 {
+                        send(&mut cursor, event)
                     } else {
-                        event.payload
+                        catch_up(&mut cursor, event.sequence, &mut send)
                     };
-                    if tx
-                        .blocking_send(Ok(make(
-                            event.sequence,
-                            &event.event_type,
-                            status.as_deref(),
-                            payload,
-                        )))
-                        .is_err()
-                    {
-                        return;
-                    }
-                    if event.sequence > cursor.saturating_add(1) {
-                        let gap = make(
-                            event.sequence,
-                            "resync_required",
-                            status.as_deref(),
-                            serde_json::json!({"after": cursor}),
-                        );
-                        if tx.blocking_send(Ok(gap)).is_err() {
-                            return;
-                        }
-                    }
-                    cursor = event.sequence;
-                }
-                Ok(_) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if tx.is_closed() {
-                        return;
-                    }
-                    let latest = runtime.last_sequence(&session_id).unwrap_or(cursor);
-                    if latest > cursor {
-                        let gap = make(
-                            latest,
-                            "resync_required",
-                            None,
-                            serde_json::json!({"after": cursor, "latest": latest}),
-                        );
-                        if tx.blocking_send(Ok(gap)).is_err() {
-                            return;
-                        }
-                        cursor = latest;
-                    } else if tx
-                        .blocking_send(Ok(make(
-                            cursor,
-                            "heartbeat",
-                            None,
-                            serde_json::json!({"latest": latest}),
-                        )))
-                        .is_err()
-                    {
+                    if !caught_up {
                         return;
                     }
                 }
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }
         }
     });
-    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 #[derive(Deserialize)]
@@ -4244,6 +4225,28 @@ mod tests {
         let mut state = shutdown_test_state(h.state.runtime.clone(), &h.state.workspace, shutdown);
         state.control_token = Some("stop-route-token".to_owned());
         let daemon_harness = OAuthHarness::with_state(state).await;
+        let url = format!("{}/api/sessions/{session_id}/events", daemon_harness.base);
+        let (ready, ready_rx) = tokio::sync::oneshot::channel();
+        let stream = tokio::task::spawn_blocking(move || {
+            use std::io::{BufRead, BufReader};
+            let response = ureq::get(&url)
+                .timeout(Duration::from_secs(10))
+                .set("Authorization", "Bearer stop-route-token")
+                .call()
+                .unwrap();
+            let mut reader = BufReader::new(response.into_reader());
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            assert!(line.contains("snapshot"));
+            ready.send(()).unwrap();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                line.clear();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
         let (stop_status, stop_body) = daemon_harness
             .control_json_request(
                 "/daemon/stop",
@@ -4257,6 +4260,10 @@ mod tests {
             true
         );
         assert!(*shutdown_rx.borrow());
+        tokio::time::timeout(Duration::from_secs(3), stream)
+            .await
+            .unwrap()
+            .unwrap();
         let (run_status, _, run_body) = daemon_harness
             .request(
                 &format!("/api/sessions/{session_id}/runs"),
@@ -7388,6 +7395,7 @@ mod tests {
             let response = ureq::get(&format!(
                 "{stream_base}/api/sessions/{stream_id}/events?after={start_after}"
             ))
+            .timeout(Duration::from_secs(10))
             .call()
             .unwrap();
             let mut reader = BufReader::new(response.into_reader());
@@ -7414,7 +7422,7 @@ mod tests {
                     history_signalled = true;
                     history_seen_tx.send(()).unwrap();
                 }
-                if sequence == 5 {
+                if sequence == 8 {
                     break;
                 }
             }
@@ -7434,9 +7442,38 @@ mod tests {
                 }),
             )
             .unwrap();
+        let store =
+            blora_storage::SqliteStore::open(h.state.workspace.join("state.sqlite")).unwrap();
+        let session_id = SessionId::parse(&id).unwrap();
+        store
+            .append(blora_events::NewEvent::new(
+                session_id.clone(),
+                blora_events::KnownPayload::UserInput(blora_events::UserInput {
+                    text: "missing-live-notification".to_owned(),
+                }),
+            ))
+            .unwrap();
+        h.state
+            .runtime
+            .append_event(
+                &session_id,
+                None,
+                blora_events::KnownPayload::UserInput(blora_events::UserInput {
+                    text: "notified-after-gap".to_owned(),
+                }),
+            )
+            .unwrap();
+        store
+            .append(blora_events::NewEvent::new(
+                session_id,
+                blora_events::KnownPayload::UserInput(blora_events::UserInput {
+                    text: "missing-tail-notification".to_owned(),
+                }),
+            ))
+            .unwrap();
         let sequences = stream.join().unwrap();
-        assert!(live_started.elapsed() < Duration::from_secs(3));
-        assert_eq!(sequences, vec![2, 3, 4, 5]);
+        assert!(live_started.elapsed() < Duration::from_secs(5));
+        assert_eq!(sequences, vec![2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

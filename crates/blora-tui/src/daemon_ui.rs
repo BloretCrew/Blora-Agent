@@ -783,22 +783,24 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                         Ok(EventStreamMessage::Event(item)) => {
                             let kind = item["type"].as_str().unwrap_or("event");
                             if kind == "resync_required" {
-                                if let Some(after) = item["payload"]["after"].as_u64() {
-                                    *cursor = (*cursor).min(after);
-                                }
                                 needs_replay = true;
+                                break;
+                            }
+                            if matches!(kind, "heartbeat" | "snapshot") {
                                 continue;
                             }
                             let sequence = item["sequence"].as_u64().unwrap_or(0);
+                            if sequence > cursor.saturating_add(1) {
+                                needs_replay = true;
+                                break;
+                            }
                             if sequence > *cursor {
                                 redraw = true;
                                 *cursor = sequence;
                                 transcript_lines.push(ratatui::text::Line::raw(
                                     event_display_line(sequence, &item),
                                 ));
-                                if kind != "heartbeat" && kind != "snapshot" {
-                                    message = format!("daemon 新事件：{kind}，cursor={sequence}");
-                                }
+                                message = format!("daemon 新事件：{kind}，cursor={sequence}");
                             }
                         }
                         Ok(EventStreamMessage::Disconnected(error)) => {
@@ -816,15 +818,18 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 }
             }
             if needs_replay || event_stream.is_none() {
+                event_stream = None;
                 let mut replayed = 0usize;
                 let mut replay_error = None;
-                loop {
+                'replay: loop {
                     match client.event_page(session_id, *cursor, 200) {
                         Ok(page) => {
                             for item in &page.events {
                                 let sequence = item.sequence;
-                                if sequence <= *cursor {
-                                    continue;
+                                if cursor.checked_add(1) != Some(sequence) {
+                                    replay_error =
+                                        Some(format!("历史序号不连续：{cursor} → {sequence}"));
+                                    break 'replay;
                                 }
                                 *cursor = sequence;
                                 replayed += 1;
@@ -833,13 +838,18 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                                     &serde_json::json!({"type":item.event_type,"payload":item.payload}),
                                 )));
                             }
-                            if !page.has_more || page.next_after == page.after {
+                            if page.next_after != *cursor
+                                || (page.has_more && page.events.is_empty())
+                            {
+                                replay_error = Some("历史分页游标不一致".to_owned());
                                 break;
                             }
-                            *cursor = page.next_after;
+                            if !page.has_more {
+                                break;
+                            }
                         }
                         Err(error) => {
-                            replay_error = Some(error);
+                            replay_error = Some(error.to_string());
                             break;
                         }
                     }

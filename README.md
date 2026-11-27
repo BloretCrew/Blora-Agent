@@ -35,11 +35,11 @@ cargo run -p blora-cli -- tui              # 显式请求旧本地完整 TUI；h
 cargo run -p blora-cli -- --web            # Web UI，默认 http://127.0.0.1:8787
 cargo run -p blora-cli -- web              # 同上
 cargo run -p blora-cli -- daemon start      # 前台启动 loopback daemon
-cargo run -p blora-cli -- daemon start --background  # Unix 后台启动；Windows 暂不支持
+cargo run -p blora-cli -- daemon start --background  # 后台启动；Windows 实现待原生验收
 cargo run -p blora-cli -- daemon supervise --max-restarts 5  # 前台监督；异常退出后有限重启
 # Linux systemd user service template: contrib/systemd/blora-daemon.service
 cargo run -p blora-cli -- daemon status     # 检查运行中 daemon
-cargo run -p blora-cli -- daemon attach     # daemon 不在时自动后台启动（Unix），session viewer（列表/搜索/新建会话/摘要/SSE/lease/run/审批/input/steer；按 u 查询 request，按 f 只读浏览 session workspace 与预览文本文件；按 g 查看 Git 状态/变更/diff/log，c 输入提交说明后 y 二次确认本地 commit；s 选择 push/pull 后 y 再次确认，n 取消保留变更；设置未迁移）
+cargo run -p blora-cli -- daemon attach     # daemon 不在时按需后台启动，session viewer（列表/搜索/新建会话/摘要/SSE/lease/run/审批/input/steer；按 u 查询 request，按 f 只读浏览 session workspace 与预览文本文件；按 g 查看 Git 状态/变更/diff/log，c 输入提交说明后 y 二次确认本地 commit；s 选择 push/pull 后 y 再次确认，n 取消保留变更；设置未迁移）
 cargo run -p blora-cli -- daemon stop      # 有运行工作时拒绝
 cargo run -p blora-cli -- daemon stop --stop-running  # 显式取消运行后停服
 cargo run -p blora-cli -- session run-status --session ses_… --request req_… # daemon 停止后只读查询；interrupted 时先人工核对副作用
@@ -69,7 +69,7 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/org.bloret-crew.blora-
 
 停止时使用 `cargo run -p blora-cli -- daemon stop`；launchd 将因 supervisor 正常退出而停止该 job。Linux systemd 与 macOS launchd 模板都只是用户自行安装示例，不会自动安装；静态 lint 不等于目标主机上的安装、生命周期或开机验收，也不覆盖 Windows Service 和断电/内核故障。可用 `systemctl --user status blora-daemon.service` 查看 Linux 状态。
 
-Daemon 仅绑定 loopback；home 与 `daemon.control` 通过 Unix 私有权限或 Windows 当前用户 SID 专属 ACL 保护。能以同一用户身份访问该 home 的进程仍可调用普通 API；loopback 不提供同用户进程隔离。不要将 daemon 端口转发到 LAN。Windows ACL 实现已加入，但仍需 Windows runner 实测验收；Windows 后台启动暂不支持。
+Daemon 仅绑定 loopback；home 与 `daemon.control` 通过 Unix 私有权限或 Windows 当前用户 SID 专属 ACL 保护。能以同一用户身份访问该 home 的进程仍可调用普通 API；loopback 不提供同用户进程隔离。不要将 daemon 端口转发到 LAN。Windows ACL 和后台启动已实现，仍需 Windows runner 实测验收。
 
 ## 0.1.0 测试版
 
@@ -108,7 +108,7 @@ cargo run -p blora-cli -- run --session ses_… --yes "fix the failing test"
 - 结束超时进程用 `taskkill /T /F`。`BLORA_EXEC=pty` 在 Windows 上退回普通 shell，因为没有 Unix 的 `script`。
 - `BLORA_EXEC=bwrap` 只在 Linux 上可用。Docker 隔离仍然调用本机 `docker`。
 - Hook 可以是 `.exe`、`.cmd`、`.bat`、`.ps1`。没有扩展名的脚本只在 POSIX shell 下按 shebang 运行。
-- 数据目录默认是 `%USERPROFILE%\.blora`。Unix daemon home 使用 `0700`；Windows daemon home 和 control token 使用当前用户 SID 的受保护 DACL。Windows 后台 daemon 启动仍不支持；ACL 代码已实现，需 Windows CI runner 实际验收。
+- 数据目录默认是 `%USERPROFILE%\.blora`。Unix daemon home 使用 `0700`；Windows daemon home 和 control token 使用当前用户 SID 的受保护 DACL。Windows 后台 daemon 与 ACL 均需 Windows CI runner 实际验收；后台启动不是 Windows Service。
 
 ## 仓库结构
 

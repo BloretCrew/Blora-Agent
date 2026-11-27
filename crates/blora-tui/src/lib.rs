@@ -7,6 +7,7 @@ pub mod approval_backend;
 mod conversation;
 mod crewrouter;
 pub mod daemon_client;
+mod daemon_projection;
 pub mod daemon_ui;
 mod dialogs;
 pub mod display_preferences;

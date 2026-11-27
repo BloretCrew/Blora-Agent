@@ -9,4 +9,4 @@
 - 投影：客户端可以自己 fold，也可以请求服务端 projection。daemon attach viewer 使用有界 SSE 队列消费事件；断线后用最后成功入队的 sequence 重连，收到 `resync_required` 后按 canonical history 补放并按 sequence 去重。队列拥塞时 reader 断开重连，不推进未成功入队事件的 cursor。主 TUI 尚未切换到 daemon event backend。
 - 未知 type：显示为 generic system 项，不得断开流。
 - 多客户端连接是服务端瞬态租约，不是规范会话事件；客户端应定期续租，正常退出显式释放。租约过期只代表观察窗口离线，不应取消 Agent。最后窗口退出时的取消选择由客户端正常退出流程触发；新客户端应从 snapshot sequence 开始并按事件日志补齐，不能假定 SSE 永不丢事件。
-- Runtime 的有界实时订阅可能丢事件。SSE 每 1 秒比对 SQLite latest canonical sequence 和当前 cursor；发现尾部缺口时发出 `resync_required`（payload 含 `after` / `latest`），即使没有后继实时事件也能发现；无缺口则发 `heartbeat`（payload 含 `latest`）。Cursor 重连流程先 subscribe、按有界页补放 history、追到最新 sequence 后切入实时接收；切换期间落入 bounded live buffer 的事件按 sequence 去重，buffer 丢尾事件由 1 秒 sequence fallback 发现。慢客户端、缓冲溢出仍必须处理 `resync_required` 并重查 history；超过服务器 history 范围时需要显式报告不可补齐。
+- Runtime 的有界实时订阅可能丢事件。SSE 先订阅再读取初始高水位；历史补放到该固定序号后进入实时阶段。遇到跳号时，服务端先从 SQLite 按有界页补齐，再发送后续事件；每 1 秒比较持久化尾序号，即使没有新通知也能补齐丢失的尾部。没有新事件时发送 `heartbeat`（payload 含 `latest`）。无法连续补齐时关闭连接，不宣称已同步。客户端仍兼容旧服务端的 `resync_required` 并能重查 canonical history。
