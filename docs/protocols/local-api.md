@@ -2,6 +2,27 @@
 
 `blora web` 提供本地 HTTP API。Web UI 只通过这些接口访问 Runtime。
 
+## 远程 SDK 网关 v1
+
+`blora gateway --sdk-only` 使用独占的状态目录和单独的工作区，仅监听 loopback HTTP。部署者应在同机使用受信任的 HTTPS 反向代理，仅转发 `/api/sdk/v1/`、关闭 SSE 缓冲，并限制私网/VPN 访问。所有 SDK 路由（含握手）使用独立网关账号的 `blt_` Bearer token；不接受本地 daemon 控制令牌。TLS 验证服务端并加密链路，令牌认证调用方；会话仍按所有者授权。该部署面不是公网或多租户文件系统隔离方案。
+
+相对于 `/api/sdk/v1` 的路由：
+
+```text
+GET       /health                          service=blora-sdk-gateway, protocol_version=1
+GET, POST /sessions                        列举、创建
+GET       /sessions/:id                    会话快照
+POST      /sessions/:id/runs                {prompt, request_id?, mock?}
+GET       /sessions/:id/runs/:request_id    持久状态
+POST      /sessions/:id/cancel              取消当前活跃运行，不定位历史 Run
+GET       /sessions/:id/events?after=N      带游标 SSE
+GET       /sessions/:id/events/history      分页事件历史
+```
+
+创建会话使用网关配置的工作区和 Code 模式；运行使用原生内核和服务端模型配置。SDK 网关拒绝客户端请求提升权限、选择外部内核或切换工作区。不提供 daemon 管理、审批、租约或工作台 API。运行重启后可变为 `interrupted`，服务端不会自动重放。只读工具策略不等同于操作系统隔离，Runtime 状态和工具输出仍可能落盘。部署细节与客户端示例见 [Node SDK](../../sdks/node/README.md)。
+
+## 本地路由
+
 ```text
 GET    /api/sessions          session summaries: id, title, workspace_path, mode, status, updated_at, last_sequence
 GET    /api/sessions?q=       same summary shape; full transcript stays on GET /api/sessions/:id

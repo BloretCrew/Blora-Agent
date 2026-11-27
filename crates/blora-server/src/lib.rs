@@ -3,7 +3,10 @@
 
 //! Local HTTP API. The Web UI only talks to this surface.
 
+mod sdk;
 mod workbench;
+
+pub use sdk::serve_sdk_gateway;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -2004,10 +2007,26 @@ async fn start_session_run(
         permission,
         ..RunOptions::default()
     };
-    let request_id = body
-        .request_id
-        .clone()
-        .unwrap_or_else(|| SessionId::generate().to_string());
+    submit_run(
+        state,
+        session_id,
+        body.prompt,
+        body.request_id,
+        options,
+        false,
+    )
+}
+
+fn submit_run(
+    state: AppState,
+    session_id: SessionId,
+    prompt: String,
+    request_id: Option<String>,
+    options: RunOptions,
+    sdk_native_only: bool,
+) -> Result<(StatusCode, Json<RunAccepted>), ApiError> {
+    let id = session_id.to_string();
+    let request_id = request_id.unwrap_or_else(|| SessionId::generate().to_string());
     let request_key = format!("{id}:{request_id}");
     let _admission = state
         .run_admission
@@ -2021,7 +2040,13 @@ async fn start_session_run(
             "request_id must not be empty or exceed 250 bytes".to_owned(),
         ));
     }
-    let prompt_hash = format!("{:x}", sha2::Sha256::digest(body.prompt.as_bytes()));
+    let mut hasher = sha2::Sha256::new();
+    if sdk_native_only {
+        // Retries with a different execution mode are not equivalent.
+        hasher.update([u8::from(options.mock)]);
+    }
+    hasher.update(prompt.as_bytes());
+    let prompt_hash = format!("{:x}", hasher.finalize());
     if let Some(record) = state
         .runtime
         .get_run_request(&session_id, &request_id)
@@ -2084,8 +2109,6 @@ async fn start_session_run(
     let cancels = state.cancels.clone();
     let request_id_for_task = request_id.clone();
     let id_for_task = id.clone();
-    let options_for_task = options;
-    let prompt_for_task = body.prompt.clone();
     tokio::task::spawn_blocking(move || {
         let _cleanup = CancelMapCleanup {
             map: cancels,
@@ -2127,12 +2150,18 @@ async fn start_session_run(
             }
         });
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.run_foreground(&session_id, &prompt_for_task, &cancel, &options_for_task)
+            if sdk_native_only {
+                // Never dispatch SDK traffic through an external harness.
+                runtime.run(&session_id, &prompt, &cancel, &options)
+            } else {
+                runtime.run_foreground(&session_id, &prompt, &cancel, &options)
+            }
         }));
         let _ = monitor_stop.send(());
         let _ = monitor.join();
         let terminal_status = match outcome {
             Ok(Ok(_)) if cancel.is_cancelled() => "cancelled",
+            Ok(Err(blora_types::BloraError::Cancelled)) => "cancelled",
             Ok(Ok(_)) => "succeeded",
             Ok(Err(error)) => {
                 tracing::warn!(session_id = %session_id, error = %error, "background run failed");

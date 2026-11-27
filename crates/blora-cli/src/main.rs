@@ -159,10 +159,14 @@ enum Commands {
     },
     /// Multi-user gateway (token auth required for /api).
     Gateway {
-        #[arg(long, default_value = "0.0.0.0:8787")]
-        bind: String,
+        /// Bind address (defaults to loopback with --sdk-only).
+        #[arg(long)]
+        bind: Option<String>,
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Serve only SDK v1, behind a trusted HTTPS proxy, with a dedicated home and workspace.
+        #[arg(long)]
+        sdk_only: bool,
     },
     /// Gateway users.
     User {
@@ -408,9 +412,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let workspace = workspace.or(cli.workspace);
             serve_web(cli.home.as_deref(), &bind, workspace, false)
         }
-        Some(Commands::Gateway { bind, workspace }) => {
+        Some(Commands::Gateway {
+            bind,
+            workspace,
+            sdk_only,
+        }) => {
             let workspace = workspace.or(cli.workspace);
-            serve_web(cli.home.as_deref(), &bind, workspace, true)
+            if sdk_only {
+                serve_sdk_gateway(
+                    cli.home.as_deref(),
+                    bind.as_deref().unwrap_or("127.0.0.1:8787"),
+                    workspace,
+                )
+            } else {
+                serve_web(
+                    cli.home.as_deref(),
+                    bind.as_deref().unwrap_or("0.0.0.0:8787"),
+                    workspace,
+                    true,
+                )
+            }
         }
         Some(Commands::Acp) => {
             let runtime = Runtime::new(open_store(cli.home.as_deref())?);
@@ -1510,6 +1531,64 @@ fn daemon_command(
     }
 }
 
+fn serve_sdk_gateway(
+    home: Option<&std::path::Path>,
+    bind: &str,
+    workspace: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let addr: SocketAddr = bind.parse()?;
+    if !addr.ip().is_loopback() {
+        return Err(
+            "SDK gateway requires a loopback bind address (use a trusted HTTPS reverse proxy)"
+                .into(),
+        );
+    }
+    let home = home.ok_or("SDK gateway requires a dedicated --home (or BLORA_HOME)")?;
+    let workspace = workspace
+        .ok_or("SDK gateway requires an explicit isolated --workspace")?
+        .canonicalize()?;
+    if !workspace.is_dir() || workspace.to_str().is_none() {
+        return Err("SDK gateway workspace must be a UTF-8 directory path".into());
+    }
+    std::fs::create_dir_all(home)?;
+    let home = home.canonicalize()?;
+    if home.starts_with(&workspace) || workspace.starts_with(&home) {
+        return Err(
+            "SDK gateway home and workspace must be separate, non-overlapping directories".into(),
+        );
+    }
+    let _owner = daemon::acquire_exclusive_home(&home)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let listener = rt.block_on(async { tokio::net::TcpListener::bind(addr).await })?;
+    let bound_addr = listener.local_addr()?;
+    let runtime = Arc::new(Runtime::new(open_store_daemon_owner(&home)?));
+    println!(
+        "Blora SDK gateway listening on http://{bound_addr} (trusted HTTPS proxy required for remote SDK clients)"
+    );
+    rt.block_on(blora_server::serve_sdk_gateway(
+        runtime,
+        listener,
+        workspace,
+        sdk_shutdown_signal(),
+    ))?;
+    // Dropping Tokio waits for any blocking run workers before releasing the home lock.
+    Ok(())
+}
+
+async fn sdk_shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 fn serve_web(
     home: Option<&std::path::Path>,
     bind: &str,
@@ -2168,6 +2247,75 @@ mod tests {
     fn bare_blora_has_no_subcommand() {
         let cli = Cli::try_parse_from(["blora"]).unwrap();
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn sdk_gateway_cli_is_explicit_loopback_only_and_respects_home_lock() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "--home",
+            "/tmp/sdk-home",
+            "gateway",
+            "--sdk-only",
+            "--workspace",
+            "/tmp/sdk-workspace",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.home.as_deref(),
+            Some(std::path::Path::new("/tmp/sdk-home"))
+        );
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Gateway {
+                sdk_only: true,
+                bind: None,
+                workspace: Some(_)
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["blora", "gateway"]).unwrap().command,
+            Some(Commands::Gateway {
+                sdk_only: false,
+                ..
+            })
+        ));
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        assert!(
+            serve_sdk_gateway(Some(&home), "0.0.0.0:0", Some(workspace.clone()))
+                .unwrap_err()
+                .to_string()
+                .contains("loopback")
+        );
+        assert!(
+            serve_sdk_gateway(None, "127.0.0.1:0", Some(workspace.clone()))
+                .unwrap_err()
+                .to_string()
+                .contains("dedicated --home")
+        );
+        assert!(
+            serve_sdk_gateway(Some(&home), "127.0.0.1:0", None)
+                .unwrap_err()
+                .to_string()
+                .contains("isolated --workspace")
+        );
+        assert!(
+            serve_sdk_gateway(Some(&home), "127.0.0.1:0", Some(temp.path().to_path_buf()))
+                .unwrap_err()
+                .to_string()
+                .contains("non-overlapping")
+        );
+        let _owner = daemon::acquire_exclusive_home(&home).unwrap();
+        assert!(
+            serve_sdk_gateway(Some(&home), "127.0.0.1:0", Some(workspace))
+                .unwrap_err()
+                .to_string()
+                .contains("owns this BLORA_HOME")
+        );
     }
 
     #[test]

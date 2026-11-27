@@ -1,0 +1,35 @@
+{
+  "name": "@bloret-crew/blora-agent-sdk",
+  "version": "27.0.0-beta.1",
+  "description": "Node.js/TypeScript SDK for Blora Agent workers and gateways",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "local.js",
+    "local.d.ts",
+    "embedded.js",
+    "embedded.d.ts",
+    "worker-platform.js",
+    "worker/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build:worker": "node scripts/build-worker.js",
+    "prepublishOnly": "node scripts/build-worker.js --check",
+    "test": "node --test test/local.test.js test/local-daemon.test.js test/remote.test.js test/embedded.test.js",
+    "test:stdio": "node --test test/basic.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BloretCrew/Blora-Agent.git",
+    "directory": "sdks/node"
+  }
+}

@@ -16,6 +16,7 @@ members = [
     "crates/blora-crewrouter",
     "crates/blora-model",
     "crates/blora-runtime",
+    "crates/blora-agent-worker",
     "crates/blora-harness",
     "crates/blora-tui",
     "crates/blora-server",

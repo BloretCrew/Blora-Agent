@@ -225,6 +225,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "blora-agent-worker"
+version = "0.1.0-beta.3"
+dependencies = [
+ "blora-events",
+ "blora-model",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "blora-auth"
 version = "0.1.0-beta.3"
 dependencies = [
