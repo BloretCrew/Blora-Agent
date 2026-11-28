@@ -121,27 +121,14 @@ jobs:
         with:
           name: blora-agent-sdk
           path: dist
-      - name: Verify npm credentials
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error::NPM_TOKEN secret is missing; add it under Settings > Secrets and variables > Actions"
-            exit 1
-          fi
-          if ! whoami=$(npm whoami 2>&1); then
-            echo "::error::npm authentication failed: $(echo "$whoami" | tr '\n' ' ' | cut -c1-400)"
-            exit 1
-          fi
-          echo "authenticated as $whoami"
+      - name: Use npm with trusted publishing support
+        run: npm install --global npm@11
       - name: Publish beta
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           output=$(npm publish --tag beta --access public --provenance ./dist/*.tgz 2>&1)
           status=$?
           echo "$output"
           if [ $status -ne 0 ]; then
-            echo "::error::npm publish failed: $(echo "$output" | grep -m1 -Ei 'E[0-9]{3}|error|not authorized|forbidden' | cut -c1-400)"
+            echo "::error::npm publish failed: $(echo "$output" | grep -m1 -Ei 'E[0-9]{3}|error|not authorized|forbidden|trusted|oidc' | cut -c1-400)"
           fi
           exit $status
