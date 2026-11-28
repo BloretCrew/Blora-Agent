@@ -94,3 +94,30 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" assets/* \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
+
+  npm:
+    name: Publish npm installer
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Verify tag matches installer version
+        run: test "${GITHUB_REF_NAME#v}" = "$(node -p "require('./npm/blora-agent/package.json').version")"
+      - name: Use npm with trusted publishing support
+        run: npm install --global npm@11
+      - name: Publish installer
+        run: |
+          output=$(npm publish ./npm/blora-agent --tag beta --access public --provenance 2>&1)
+          status=$?
+          echo "$output"
+          if [ $status -ne 0 ]; then
+            echo "::error::npm publish failed: $(echo "$output" | grep -m1 -Ei 'E[0-9]{3}|error|not authorized|forbidden|trusted|oidc' | cut -c1-400)"
+          fi
+          exit $status
