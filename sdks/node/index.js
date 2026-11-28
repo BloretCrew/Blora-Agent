@@ -6,14 +6,18 @@ import { createInterface } from "node:readline";
 import { DaemonAgent } from "./local.js";
 import { EmbeddedAgent } from "./embedded.js";
 
+const END = Symbol("end");
+
 export { DaemonAgent, DaemonError } from "./local.js";
 export { EmbeddedAgent, EmbeddedError } from "./embedded.js";
 export async function openAgent(options) {
-  if (options?.mode === "embedded") return EmbeddedAgent.start(options);
-  return DaemonAgent.connect(options);
+  const mode = options?.mode;
+  if (!mode) throw new BloraError('openAgent requires an explicit mode: "managed", "local", "remote", or "embedded"');
+  if (mode === "managed") return Agent.start(options);
+  if (mode === "embedded") return EmbeddedAgent.start(options);
+  if (mode === "local" || mode === "remote") return DaemonAgent.connect(options);
+  throw new BloraError(`unsupported agent mode: ${mode}`);
 }
-
-const END = Symbol("end");
 
 export class BloraError extends Error {
   constructor(message, data) {

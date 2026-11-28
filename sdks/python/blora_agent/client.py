@@ -245,6 +245,11 @@ class Agent:
         except Exception:
             pass
         try:
+            if self._process.stdout is not None:
+                self._process.stdout.close()
+        except Exception:
+            pass
+        try:
             self._process.wait(timeout=6)
         except subprocess.TimeoutExpired:
             self._process.kill()

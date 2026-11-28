@@ -8,9 +8,17 @@ Node.js/TypeScript client for the Blora Agent stdio protocol.
 npm install @bloret-crew/blora-agent-sdk
 ```
 
-The SDK spawns the `blora` binary. Resolve it with `binaryPath`, `BLORA_BIN`,
-or the `blora` command on `PATH` (the `@bloret-crew/blora-agent` installer
-provides it).
+`Agent.start()` runs the full SDK over the local stdio protocol. It currently
+requires a compatible `blora` executable, resolved from `binaryPath`,
+`BLORA_BIN`, or `PATH`; package-managed CLI distribution is not yet available.
+The optional `@bloret-crew/blora-agent` installer provides that executable.
+
+Use `openAgent()` only with an explicit `mode`: `managed` starts a private
+stdio Agent, `local` attaches to an existing local daemon, `remote` connects to
+a configured HTTPS gateway, and `embedded` starts the restricted worker.
+These modes do not share session state or workspace, and there is no automatic
+daemon discovery or fallback through `openAgent()`. Existing
+`DaemonAgent.connect()` and `Agent.start()` APIs remain available.
 
 | Mode | Status and prerequisites | Execution boundary |
 | --- | --- | --- |

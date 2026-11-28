@@ -1,6 +1,16 @@
 # blora-agent-sdk
 
-Python client for the Blora Agent stdio protocol.
+Python client for the Blora Agent stdio protocol and existing local daemon.
+
+The managed stdio client currently needs an installed `blora` executable. Set
+`BLORA_BIN`, pass `binary_path`, or put `blora` on `PATH`. A future package
+release may bundle platform binaries; the current PyPI wheel does not.
+
+Use `open_agent(mode="managed", ...)` for a separate stdio Agent or
+`open_agent(mode="local", endpoint=..., token=...)` to explicitly attach to an
+already-running loopback daemon. These modes use different workspaces and state;
+the SDK never auto-discovers or falls back between them. Closing a local client
+does not stop the daemon.
 
 ```bash
 pip install blora-agent-sdk

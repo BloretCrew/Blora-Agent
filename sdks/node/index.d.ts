@@ -2,9 +2,11 @@ export * from "./local.js";
 export * from "./embedded.js";
 import type { DaemonAgent, LocalDaemonOptions, RemoteGatewayOptions } from "./local.js";
 import type { EmbeddedAgent, EmbeddedOptions } from "./embedded.js";
+export type ManagedAgentOptions = AgentOptions & { mode: "managed" };
+export function openAgent(options: ManagedAgentOptions): Promise<Agent>;
 export function openAgent(options: EmbeddedOptions): Promise<EmbeddedAgent>;
 export function openAgent(options: LocalDaemonOptions | RemoteGatewayOptions): Promise<DaemonAgent>;
-export function openAgent(options: EmbeddedOptions | LocalDaemonOptions | RemoteGatewayOptions): Promise<EmbeddedAgent | DaemonAgent>;
+export function openAgent(options: ManagedAgentOptions | EmbeddedOptions | LocalDaemonOptions | RemoteGatewayOptions): Promise<Agent | EmbeddedAgent | DaemonAgent>;
 
 export interface ProviderConfig {
   kind: "mock" | "scripted" | "openai-compatible" | "openai" | "anthropic" | "responses" | "gemini" | "env";

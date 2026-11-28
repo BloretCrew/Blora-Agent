@@ -11,6 +11,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/sdk-package.yml'
+      - 'sdks/node/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'

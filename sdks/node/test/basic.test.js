@@ -3,9 +3,14 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Agent } from "../index.js";
+import { Agent, openAgent } from "../index.js";
 
 const binaryPath = process.env.BLORA_BIN;
+
+test("openAgent requires an explicit mode", async () => {
+  await assert.rejects(openAgent(), /requires an explicit mode/);
+  await assert.rejects(openAgent({ mode: "automatic" }), /unsupported agent mode/);
+});
 
 test("basic scripted chat", async () => {
   const agent = await Agent.start({
