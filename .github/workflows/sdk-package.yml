@@ -11,11 +11,14 @@ on:
   pull_request:
     paths:
       - '.github/workflows/sdk-package.yml'
+      - '.github/workflows/sdk-cli.yml'
       - 'sdks/node/**'
+      - 'sdks/python/pyproject.toml'
+      - 'scripts/package-sdk-cli.py'
+      - 'scripts/sdk-consumer-smoke.mjs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
-      - 'sdks/node/**'
   push:
     tags:
       - 'sdk-v*'
@@ -24,6 +27,11 @@ permissions:
   contents: read
 
 jobs:
+  cli:
+    uses: ./.github/workflows/sdk-cli.yml
+    with:
+      kind: node
+
   worker:
     strategy:
       matrix:
@@ -35,6 +43,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -82,7 +91,7 @@ jobs:
           tar -tzf "$archive" | grep -Fx package/worker/linux-x64/blora-agent-worker
           tar -tzf "$archive" | grep -Fx package/worker/linux-arm64/blora-agent-worker
           consumer=$(mktemp -d)
-          npm install --prefix "$consumer" --offline --ignore-scripts --no-audit --no-fund "$archive"
+          npm install --prefix "$consumer" --omit=optional --offline --ignore-scripts --no-audit --no-fund "./$archive"
           cd "$consumer"
           node --input-type=module -e '
             import { openAgent } from "@bloret-crew/blora-agent-sdk";
@@ -104,7 +113,7 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish) ||
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v'))
-    needs: package
+    needs: [package, cli]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -122,12 +131,29 @@ jobs:
         with:
           name: blora-agent-sdk
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-node-cli-*
+          path: cli
+          merge-multiple: true
       - name: Use npm with trusted publishing support
         run: npm install --global npm@11
+      - name: Publish matching full CLI packages before the SDK
+        run: |
+          set -euo pipefail
+          for archive in ./cli/*.tgz; do
+            package=$(tar -xOzf "$archive" package/package.json | node -pe '(({name,version}) => `${name}@${version}`)(JSON.parse(require("node:fs").readFileSync(0)))')
+            source=$(tar -xOzf "$archive" package/package.json | node -pe 'JSON.parse(require("node:fs").readFileSync(0)).homepage')
+            if existing=$(npm view "$package" homepage) && test -n "$existing"; then
+              test "$existing" = "$source"
+            else
+              npm publish --tag beta --access public --provenance "$archive"
+            fi
+          done
       - name: Publish beta
         run: |
-          output=$(npm publish --tag beta --access public --provenance ./dist/*.tgz 2>&1)
-          status=$?
+          status=0
+          output=$(npm publish --tag beta --access public --provenance ./dist/*.tgz 2>&1) || status=$?
           echo "$output"
           if [ $status -ne 0 ]; then
             echo "::error::npm publish failed: $(echo "$output" | grep -m1 -Ei 'E[0-9]{3}|error|not authorized|forbidden|trusted|oidc' | cut -c1-400)"

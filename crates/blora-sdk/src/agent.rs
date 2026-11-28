@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use blora_events::EventEnvelope;
 use blora_runtime::{
     ApprovalPolicy, PermissionMode, QuestionPolicy, Runtime, RuntimeConfig, ToolPolicy,
 };
@@ -122,7 +123,7 @@ impl AgentBuilder {
             config.include_workspace_plugins = self.config.include_workspace_plugins;
             config.limits = self.config.limits.clone();
         }
-        config.features.background_processes = false;
+        config.features.background_processes = profile == Profile::Full;
         config.features.auto_title = false;
         config.features.auto_compact = true;
         self.config = config;
@@ -339,14 +340,14 @@ impl AgentBuilder {
             ));
         }
 
-        let (workspace, temp_workspace) = match self.workspace {
-            Some(path) if self.profile == Profile::Web => {
+        let (workspace, temp_workspace) = match (self.workspace, self.profile, &self.storage) {
+            (Some(path), Profile::Web, _) => {
                 return Err(SdkError::Config(format!(
                     "web profile does not accept a workspace path: {}",
                     path.display()
                 )));
             }
-            Some(path) => {
+            (Some(path), _, _) => {
                 if !path.is_dir() {
                     return Err(SdkError::Config(format!(
                         "workspace does not exist: {}",
@@ -355,11 +356,18 @@ impl AgentBuilder {
                 }
                 (path, None)
             }
-            None if self.ephemeral || self.profile == Profile::Web => {
-                let temp = tempfile::tempdir()?;
-                (temp.path().to_path_buf(), Some(temp))
+            (None, Profile::Web, Storage::File(database)) => {
+                let mut directory = database.as_os_str().to_os_string();
+                directory.push(".workspace");
+                let directory = PathBuf::from(directory);
+                std::fs::create_dir_all(&directory)?;
+                (directory.canonicalize()?, None)
             }
-            None => {
+            (None, profile, _) if self.ephemeral || profile == Profile::Web => {
+                let temp = tempfile::tempdir()?;
+                (temp.path().canonicalize()?, Some(temp))
+            }
+            (None, _, _) => {
                 return Err(SdkError::Config(
                     "workspace is required for this profile".to_owned(),
                 ));
@@ -591,6 +599,13 @@ impl Session {
         Ok(self.inner.runtime.last_sequence(&self.id)?)
     }
 
+    pub fn event_page(&self, after_sequence: u64, limit: usize) -> Result<Vec<EventEnvelope>> {
+        Ok(self
+            .inner
+            .runtime
+            .events_after_limit(&self.id, after_sequence, limit)?)
+    }
+
     /// Replay events after `after_sequence`.
     pub fn events_from(&self, after_sequence: u64) -> EventStream {
         EventStream::new(
@@ -630,6 +645,16 @@ impl Session {
     pub fn run_with(&self, request: RunRequest) -> Result<RunHandle> {
         if self.inner.shutdown.load(Ordering::SeqCst) {
             return Err(SdkError::Closed);
+        }
+        if self.inner.web_profile {
+            let workspace = self.inner.runtime.session_workspace_path(&self.id)?;
+            if Path::new(&workspace).canonicalize().ok().as_deref()
+                != Some(self.inner.workspace.as_path())
+            {
+                return Err(SdkError::Unsupported(
+                    "web session is not rooted in this agent workspace".to_owned(),
+                ));
+            }
         }
         self.inner.has_started.store(true, Ordering::SeqCst);
         let config = self.inner.runtime.config();

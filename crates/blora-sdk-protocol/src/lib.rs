@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use blora_model::{Completion, MockProvider, ToolCall};
 use blora_sdk::{
-    Agent, ApprovalPolicy, AttachmentRef, CancelToken, EventEnvelope, Mode, PermissionMode,
-    Profile, ProviderConfig, QuestionPolicy, RunOutcome, RunRequest, SdkError, SearchBackend,
-    SearchConfig, Session, SessionId, Storage, Tool, ToolCallContext, ToolDefinition, ToolError,
-    ToolOutcome,
+    Agent, ApprovalPolicy, AttachmentRef, CancelToken, CompletionRequestSpec, EventEnvelope, Mode,
+    ModelClient, PermissionMode, Profile, ProviderConfig, QuestionPolicy, RunOutcome, RunRequest,
+    SdkError, SearchBackend, SearchConfig, Session, SessionId, Storage, Tool, ToolCallContext,
+    ToolDefinition, ToolError, ToolOutcome,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,6 +52,8 @@ struct Server {
     rpc: RpcHost,
     writer: Arc<Mutex<BufWriter<std::io::Stdout>>>,
     allow_test_provider: bool,
+    manual_approval: bool,
+    manual_input: bool,
 }
 
 struct RunEntry {
@@ -126,6 +128,8 @@ impl Server {
             },
             writer,
             allow_test_provider,
+            manual_approval: false,
+            manual_input: false,
         }
     }
 
@@ -307,6 +311,7 @@ impl Server {
             "session.archive" => self.session_archive(params),
             "session.subscribe" => self.session_subscribe(params),
             "session.unsubscribe" => self.session_unsubscribe(params),
+            "completion.create" => self.completion_create(params),
             "run.start" => self.run_start(params),
             "run.cancel" => self.run_cancel(params),
             "run.steer" => self.run_steer(params),
@@ -320,6 +325,16 @@ impl Server {
     fn initialize(&mut self, params: Value) -> std::result::Result<Value, Value> {
         if self.agent.is_some() {
             return Err(rpc_error(-32014, "invalid_state", "already initialized"));
+        }
+        if params
+            .get("protocolVersion")
+            .is_some_and(|version| version.as_str() != Some(PROTOCOL_VERSION))
+        {
+            return Err(rpc_error(
+                -32013,
+                "protocol_version_unsupported",
+                "unsupported stdio protocol version",
+            ));
         }
         let profile = params
             .get("profile")
@@ -396,9 +411,11 @@ impl Server {
         if let Some(callbacks) = params.get("callbacks") {
             if let Some(approval) = callbacks.get("approval").and_then(Value::as_str) {
                 builder = builder.approval_policy(parse_approval(approval)?);
+                self.manual_approval = approval == "manual";
             }
             if let Some(question) = callbacks.get("question").and_then(Value::as_str) {
                 builder = builder.question_policy(parse_question(question)?);
+                self.manual_input = question == "manual";
             }
         }
         if let Some(tools) = params.get("hostTools").and_then(Value::as_array) {
@@ -417,7 +434,7 @@ impl Server {
         }
         self.agent = Some(builder.build().map_err(sdk_error)?);
         Ok(
-            json!({"serverInfo":{"name":"blora-agent","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION,"eventSchemaVersion":blora_types::SCHEMA_VERSION}),
+            json!({"serverInfo":{"name":"blora-agent","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION,"eventSchemaVersion":blora_types::SCHEMA_VERSION,"capabilities":{"singleTurnCompletion":true,"hostToolCallbacks":true,"manualApproval":true,"hostOwnedSessionStore":false}}),
         )
     }
 
@@ -472,17 +489,126 @@ impl Server {
             .get("afterSequence")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let mut stream = self
-            .agent()?
-            .open_session(&id)
-            .map_err(sdk_error)?
-            .events_from(after);
-        let mut events = Vec::new();
-        while let Some(event) = stream.next_event().map_err(sdk_error)? {
-            events.push(event);
-        }
+        let session = self.agent()?.open_session(&id).map_err(sdk_error)?;
+        let events = if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
+            session
+                .event_page(after, limit.clamp(1, 500) as usize)
+                .map_err(sdk_error)?
+        } else {
+            let mut stream = session.events_from(after);
+            let mut events = Vec::new();
+            while let Some(event) = stream.next_event().map_err(sdk_error)? {
+                events.push(event);
+            }
+            events
+        };
         let next = events.last().map_or(after, |e: &EventEnvelope| e.sequence);
         Ok(json!({"events":events,"nextSequence":next}))
+    }
+
+    fn completion_create(&mut self, params: Value) -> std::result::Result<Value, Value> {
+        let agent = self.agent()?;
+        let provider = agent.runtime().config().provider.clone();
+        let provider: Arc<dyn blora_model::Provider> = match provider {
+            blora_sdk::ProviderSource::Explicit(provider) => provider,
+            blora_sdk::ProviderSource::Chain(mut providers) if providers.len() == 1 => {
+                providers.remove(0)
+            }
+            _ => {
+                return Err(rpc_error(
+                    -32014,
+                    "unsupported",
+                    "completion.create requires one explicit provider",
+                ));
+            }
+        };
+        let model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if model.is_empty() {
+            return Err(rpc_error(-32001, "invalid_config", "model is required"));
+        }
+        let messages = params
+            .get("messages")
+            .and_then(Value::as_array)
+            .ok_or_else(|| rpc_error(-32001, "invalid_config", "messages must be an array"))?;
+        let messages: Vec<blora_model::ChatMessage> =
+            serde_json::from_value(Value::Array(messages.clone()))
+                .map_err(|error| rpc_error(-32001, "invalid_config", &error.to_string()))?;
+        let tools: Vec<blora_model::ToolDeclaration> = params
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| serde_json::from_value(Value::Array(tools.clone())))
+            .transpose()
+            .map_err(|error| rpc_error(-32001, "invalid_config", &error.to_string()))?
+            .unwrap_or_default();
+        let response_format = params
+            .get("responseFormat")
+            .cloned()
+            .filter(|value| !value.is_null())
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| rpc_error(-32001, "invalid_config", &error.to_string()))?;
+        let tool_choice = params
+            .get("toolChoice")
+            .filter(|value| !value.is_null())
+            .map(tool_choice_from_json)
+            .transpose()
+            .map_err(|error| rpc_error(-32001, "invalid_config", &error))?
+            .flatten();
+        let cache_key = params
+            .get("cacheKey")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let capabilities = params
+            .get("capabilities")
+            .cloned()
+            .filter(|value| !value.is_null())
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| rpc_error(-32001, "invalid_config", &error.to_string()))?;
+        let max_output_tokens = params
+            .get("maxOutputTokens")
+            .and_then(Value::as_u64)
+            .map(|value| {
+                u32::try_from(value)
+                    .map_err(|_| rpc_error(-32001, "invalid_config", "maxOutputTokens exceeds u32"))
+            })
+            .transpose()?;
+        let request = CompletionRequestSpec {
+            model: model.to_owned(),
+            messages,
+            tools,
+            max_output_tokens,
+            cache_key,
+            response_format,
+            tool_choice,
+            capabilities,
+        };
+        let cancel = CancelToken::new();
+        let client = ModelClient::new(provider);
+        let mut events = Vec::new();
+        let completion = client
+            .complete(request, &cancel, &mut |event| {
+                events.push(match event {
+                    blora_model::StreamEvent::TextDelta(text) => {
+                        json!({"type":"text_delta","text":text})
+                    }
+                    blora_model::StreamEvent::ReasoningDelta(text) => {
+                        json!({"type":"reasoning_delta","text":text})
+                    }
+                    blora_model::StreamEvent::ReasoningComplete => {
+                        json!({"type":"reasoning_complete"})
+                    }
+                    blora_model::StreamEvent::ToolCall(call) => {
+                        json!({"type":"tool_call","toolCall":call})
+                    }
+                });
+                Ok(())
+            })
+            .map_err(|error| rpc_error(-32000, "provider_error", &error.to_string()))?;
+        Ok(json!({"completion":completion_json(&completion),"events":events}))
     }
 
     fn run_start(&mut self, params: Value) -> std::result::Result<Value, Value> {
@@ -543,6 +669,8 @@ impl Server {
         let runs = self.runs.clone();
         let finished_runs = self.finished_runs.clone();
         let run_key = run_id.clone();
+        let manual_approval = self.manual_approval;
+        let manual_input = self.manual_input;
         std::thread::spawn(move || {
             let mut stream = events;
             let mut cursor = start_sequence;
@@ -553,6 +681,7 @@ impl Server {
                         rpc.write(
                             json!({"jsonrpc":"2.0","method":"event","params":{"event":event}}),
                         );
+                        write_decision(&rpc, &event, manual_approval, manual_input);
                     }
                     Ok(None) => break,
                     Err(_) => {
@@ -563,6 +692,7 @@ impl Server {
                             rpc.write(
                                 json!({"jsonrpc":"2.0","method":"event","params":{"event":event}}),
                             );
+                            write_decision(&rpc, &event, manual_approval, manual_input);
                         }
                         rpc.write(json!({"jsonrpc":"2.0","method":"stream.lagged","params":{"sessionId":event_session.id().to_string(),"lastDeliveredSequence":cursor,"latestSequence":latest}}));
                         break;
@@ -823,6 +953,33 @@ impl Server {
     }
 }
 
+fn tool_choice_from_json(
+    value: &Value,
+) -> std::result::Result<Option<blora_model::ToolChoice>, String> {
+    let Some(value) = value.as_object() else {
+        return Ok(None);
+    };
+    match value
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
+        "auto" => Ok(Some(blora_model::ToolChoice::Auto)),
+        "required" => Ok(Some(blora_model::ToolChoice::Required)),
+        "none" => Ok(Some(blora_model::ToolChoice::None)),
+        "tool" => value
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| Some(blora_model::ToolChoice::Tool(name.to_owned())))
+            .ok_or_else(|| "tool choice name is required".to_owned()),
+        other => Err(format!("unknown tool choice {other}")),
+    }
+}
+
+fn completion_json(completion: &Completion) -> Value {
+    json!({"text":completion.text,"tool_calls":completion.tool_calls,"input_tokens":completion.input_tokens,"output_tokens":completion.output_tokens,"cached_tokens":completion.cached_tokens,"finish_reason":completion.finish_reason})
+}
+
 struct RemoteTool {
     definition: ToolDefinition,
     rpc: RpcHost,
@@ -1026,6 +1183,23 @@ fn parse_search_config(value: &Value) -> std::result::Result<SearchConfig, Value
             .map(str::to_owned),
     })
 }
+fn write_decision(rpc: &RpcHost, event: &EventEnvelope, manual_approval: bool, manual_input: bool) {
+    let params = match event.event_type.as_str() {
+        "approval.requested" if manual_approval => json!({
+            "approvalId": event.payload["approval_id"], "capability": event.payload["capability"],
+            "summary": event.payload["summary"], "policyVersion": event.payload["policy_version"],
+            "sessionId": event.session_id, "runId": event.run_id, "timeoutMs": 300_000,
+        }),
+        "input.requested" if manual_input => json!({
+            "requestId": event.payload["request_id"], "question": event.payload["question"],
+            "options": event.payload["options"], "questions": event.payload.get("questions").cloned().unwrap_or_else(|| json!([])),
+            "sessionId": event.session_id, "runId": event.run_id, "timeoutMs": 300_000,
+        }),
+        _ => return,
+    };
+    rpc.write(json!({"jsonrpc":"2.0", "method":event.event_type, "params":params}));
+}
+
 fn parse_approval(value: &str) -> std::result::Result<ApprovalPolicy, Value> {
     match value {
         "deny" => Ok(ApprovalPolicy::DenyAll),

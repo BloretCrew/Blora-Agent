@@ -254,6 +254,9 @@ fn recovery_pty(main_tui: bool) {
         for arg in ["tui", "--backend", "daemon"] {
             command.arg(arg);
         }
+    } else {
+        command.arg("daemon");
+        command.arg("attach");
     }
     command.env("TERM", "xterm-256color");
     let mut viewer = pair.slave.spawn_command(command).unwrap();
@@ -388,18 +391,24 @@ fn recovery_pty(main_tui: bool) {
 }
 
 #[test]
-#[ignore = "requires cargo build -p blora-cli; runs the default daemon-attached viewer in a PTY"]
+#[ignore = "requires cargo build -p blora-cli; runs the default main daemon TUI in a PTY"]
 fn default_entry_attaches_to_existing_daemon_and_runs_a_session() {
-    existing_daemon_viewer_uses_session_backend(&[]);
+    existing_daemon_viewer_uses_session_backend(&[], true);
 }
 
 #[test]
 #[ignore = "requires cargo build -p blora-cli; runs the main daemon TUI in a PTY"]
 fn explicit_tui_daemon_backend_runs_a_session() {
-    existing_daemon_viewer_uses_session_backend(&["tui", "--backend", "daemon"]);
+    existing_daemon_viewer_uses_session_backend(&["tui", "--backend", "daemon"], true);
 }
 
-fn existing_daemon_viewer_uses_session_backend(args: &[&str]) {
+#[test]
+#[ignore = "requires cargo build -p blora-cli; runs the compatibility viewer in a PTY"]
+fn explicit_daemon_attach_runs_the_compatibility_viewer() {
+    existing_daemon_viewer_uses_session_backend(&["daemon", "attach"], false);
+}
+
+fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool) {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let workspace = root.path().join("workspace");
@@ -419,7 +428,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str]) {
         );
         String::from_utf8(output.stdout).unwrap()
     };
-    if !args.is_empty() {
+    if main_tui {
         git(&["init"]);
         git(&["config", "user.name", "PTY Test"]);
         git(&["config", "user.email", "pty@example.invalid"]);
@@ -523,7 +532,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str]) {
         }
         panic!("missing {needle:?}: {}", parser.screen().contents());
     };
-    if !args.is_empty() {
+    if main_tui {
         wait_for("已附着 daemon 会话", &mut parser);
         assert!(!parser.screen().contents().contains("Blora daemon viewer"));
         send_to_pty(&mut writer, b"/mock\r");

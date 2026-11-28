@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use blora_content::AttachmentRef;
+use blora_content::{AttachmentRef, ModelCapabilities};
 use blora_events::KnownPayload;
+use blora_model::{
+    ChatMessage, Completion, CompletionRequest, Provider, StreamEvent, ToolChoice, ToolDeclaration,
+};
 use blora_runtime::PermissionMode;
 use blora_types::{ApprovalId, BloraError, CancelToken, RunId, RunStatus, SessionId};
 use serde_json::Value;
@@ -14,6 +17,84 @@ use serde_json::Value;
 use crate::agent::AgentInner;
 use crate::error::{Result, SdkError};
 use crate::events::EventStream;
+
+/// Request for exactly one model completion. Tool calls are returned to the
+/// caller and are never dispatched by this API.
+#[derive(Clone, Debug, Default)]
+pub struct CompletionRequestSpec {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolDeclaration>,
+    pub max_output_tokens: Option<u32>,
+    pub cache_key: Option<String>,
+    pub response_format: Option<blora_model::ResponseFormat>,
+    pub tool_choice: Option<ToolChoice>,
+    pub capabilities: Option<ModelCapabilities>,
+}
+
+impl CompletionRequestSpec {
+    #[must_use]
+    pub fn new(model: impl Into<String>, messages: Vec<ChatMessage>) -> Self {
+        Self {
+            model: model.into(),
+            messages,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn tools(mut self, tools: Vec<ToolDeclaration>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    #[must_use]
+    pub fn max_output_tokens(mut self, max: u32) -> Self {
+        self.max_output_tokens = Some(max);
+        self
+    }
+
+    fn into_model_request(self) -> CompletionRequest {
+        let model = self.model;
+        CompletionRequest {
+            model: model.clone(),
+            messages: self.messages,
+            tools: self.tools,
+            max_output_tokens: self.max_output_tokens,
+            cache_key: self.cache_key,
+            response_format: self.response_format,
+            tool_choice: self.tool_choice,
+            capabilities: self
+                .capabilities
+                .unwrap_or_else(|| ModelCapabilities::heuristic(&model)),
+        }
+    }
+}
+
+/// A direct provider client for hosts which own their own agent/tool loop.
+#[derive(Clone)]
+pub struct ModelClient {
+    provider: Arc<dyn Provider>,
+}
+
+impl ModelClient {
+    #[must_use]
+    pub fn new(provider: Arc<dyn Provider>) -> Self {
+        Self { provider }
+    }
+
+    /// Performs one provider request. Any tool calls are returned in the
+    /// completion; this method never dispatches tools or retries the request.
+    pub fn complete(
+        &self,
+        request: CompletionRequestSpec,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(StreamEvent) -> blora_types::Result<()>,
+    ) -> blora_types::Result<Completion> {
+        self.provider
+            .complete(&request.into_model_request(), cancel, on_event)
+    }
+}
 
 /// One prompt submission.
 #[derive(Clone, Debug, Default)]

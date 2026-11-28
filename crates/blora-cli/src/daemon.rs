@@ -16,17 +16,8 @@ struct Discovery {
     pid: u32,
     endpoint: String,
     protocol_version: u32,
-}
-
-struct DaemonFileLock(Option<File>);
-
-impl Drop for DaemonFileLock {
-    fn drop(&mut self) {
-        if let Some(file) = self.0.as_ref() {
-            use fs4::FileExt;
-            let _ = FileExt::unlock(file);
-        }
-    }
+    #[serde(default)]
+    instance_id: Option<uuid::Uuid>,
 }
 
 struct DiscoveryPublishGuard {
@@ -59,46 +50,30 @@ impl Drop for DiscoveryPublishGuard {
 
 #[derive(Debug)]
 pub struct DaemonLock {
-    _file: File,
+    _owner: HomeLockGuard,
     discovery_path: PathBuf,
     control_path: PathBuf,
-    control_token: String,
 }
 
 impl DaemonLock {
+    #[cfg(test)]
     pub fn acquire(home: &Path, endpoint: SocketAddr) -> io::Result<Self> {
-        std::fs::create_dir_all(home)?;
-        restrict_permissions(home)?;
-        let lock_path = home.join("daemon.lock");
-        match std::fs::symlink_metadata(&lock_path) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "daemon lock must be a regular non-symlink file",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)?;
-        restrict_permissions(&lock_path)?;
-        use fs4::FileExt;
-        FileExt::try_lock(&file).map_err(|error| match error {
-            fs4::TryLockError::WouldBlock => io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "daemon already holds the home lock",
-            ),
-            fs4::TryLockError::Error(error) => error,
-        })?;
-        let mut lock_guard = DaemonFileLock(Some(file));
+        Self::publish(
+            acquire_exclusive_home(home)?,
+            home,
+            endpoint,
+            uuid::Uuid::new_v4(),
+            &uuid::Uuid::new_v4().to_string(),
+        )
+    }
 
-        let control_token = uuid::Uuid::new_v4().to_string();
+    pub fn publish(
+        owner: HomeLockGuard,
+        home: &Path,
+        endpoint: SocketAddr,
+        instance_id: uuid::Uuid,
+        control_token: &str,
+    ) -> io::Result<Self> {
         let control_path = home.join("daemon.control");
         let discovery_path = home.join("daemon.json");
         let publish_id = uuid::Uuid::new_v4();
@@ -117,6 +92,7 @@ impl DaemonLock {
             pid: std::process::id(),
             endpoint: endpoint.to_string(),
             protocol_version: PROTOCOL_VERSION,
+            instance_id: Some(instance_id),
         };
         let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
         {
@@ -131,33 +107,30 @@ impl DaemonLock {
         }
         std::fs::rename(&temp_path, &discovery_path)?;
         publish_guard.commit();
-        let file = lock_guard.0.take().expect("daemon lock guard owns file");
         Ok(Self {
-            _file: file,
+            _owner: owner,
             discovery_path,
             control_path,
-            control_token,
         })
-    }
-}
-
-impl DaemonLock {
-    pub fn control_token(&self) -> &str {
-        &self.control_token
     }
 }
 
 impl Drop for DaemonLock {
     fn drop(&mut self) {
-        use fs4::FileExt;
         let _ = std::fs::remove_file(&self.discovery_path);
         let _ = std::fs::remove_file(&self.control_path);
-        let _ = FileExt::unlock(&self._file);
     }
 }
 
+#[derive(Debug)]
 pub struct HomeLockGuard {
     _file: File,
+}
+
+impl Drop for HomeLockGuard {
+    fn drop(&mut self) {
+        let _ = fs4::FileExt::unlock(&self._file);
+    }
 }
 
 pub fn acquire_exclusive_home(home: &Path) -> io::Result<HomeLockGuard> {
@@ -218,7 +191,8 @@ pub fn ensure_home_unlocked(home: &Path) -> io::Result<()> {
     }
 }
 
-pub fn read_control_token(home: &Path) -> io::Result<String> {
+#[cfg(all(test, windows))]
+fn read_control_token(home: &Path) -> io::Result<String> {
     let path = home.join("daemon.control");
     let link_metadata = std::fs::symlink_metadata(&path)?;
     if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
@@ -281,7 +255,12 @@ pub fn read_discovery(home: &Path) -> io::Result<Option<(SocketAddr, u32)>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let record: Discovery = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let record: Discovery = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid daemon discovery: {error}"),
+        )
+    })?;
     if record.protocol_version != PROTOCOL_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -399,6 +378,7 @@ mod tests {
                 pid: 123,
                 endpoint: endpoint.to_string(),
                 protocol_version: PROTOCOL_VERSION,
+                instance_id: None,
             })
             .unwrap(),
         )
@@ -523,7 +503,7 @@ foreach ($path in @($env:BLORA_TEST_HOME, $env:BLORA_TEST_TOKEN)) {
         let first = DaemonLock::acquire(dir.path(), address).unwrap();
         assert_eq!(
             DaemonLock::acquire(dir.path(), address).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
+            io::ErrorKind::WouldBlock
         );
         assert_eq!(
             std::fs::metadata(dir.path().join("daemon.control"))

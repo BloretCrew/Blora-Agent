@@ -36,6 +36,18 @@ jobs:
       - name: Build CLI
         run: cargo build -p blora-cli
       - name: Node SDK
-        run: sh scripts/check-sdk-node.sh
+        run: BLORA_BIN="$PWD/target/debug/blora" sh scripts/check-sdk-node.sh
+      - name: Chromium and browser package smoke
+        run: |
+          set -euo pipefail
+          consumer=$(mktemp -d)
+          archive=$(npm pack ./sdks/node --ignore-scripts --pack-destination "$consumer")
+          cd "$consumer"
+          npm install --no-audit --no-fund "./$archive" esbuild@0.25.11 playwright@1.58.2
+          ./node_modules/.bin/playwright install --with-deps chromium --only-shell
+          printf '%s\n' 'export { BrowserAgent } from "@bloret-crew/blora-agent-sdk/browser";' > browser-entry.js
+          ./node_modules/.bin/esbuild browser-entry.js --bundle --platform=browser --format=esm --outfile=browser.js
+          BLORA_BIN="$GITHUB_WORKSPACE/target/debug/blora" BLORA_BROWSER_PLAYWRIGHT="$PWD/node_modules/playwright/index.mjs" \
+            BLORA_BROWSER_BUNDLE="$PWD/browser.js" node --test "$GITHUB_WORKSPACE/sdks/node/test/application-backend.test.js"
       - name: Python SDK
-        run: sh scripts/check-sdk-python.sh
+        run: BLORA_BIN="$PWD/target/debug/blora" sh scripts/check-sdk-python.sh

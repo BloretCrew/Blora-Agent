@@ -140,9 +140,9 @@ enum Commands {
     Tui {
         #[arg(long)]
         workspace: Option<PathBuf>,
-        /// Backend mode: local opens the Runtime; daemon attaches the main TUI over HTTP.
-        #[arg(long, value_parser = ["local", "daemon"], default_value = "local")]
-        backend: String,
+        /// Explicit backend override. By default, connect to or start the local daemon.
+        #[arg(long, value_parser = ["local", "daemon"])]
+        backend: Option<String>,
     },
     /// Alias for `blora web`.
     #[command(hide = true)]
@@ -243,8 +243,12 @@ enum DaemonCommands {
         #[arg(long)]
         background: bool,
     },
-    /// Show the discovered daemon endpoint and health.
-    Status,
+    /// Show the discovered daemon endpoint, active sessions and interrupted runs.
+    Status {
+        /// Print machine-readable status.
+        #[arg(long)]
+        json: bool,
+    },
     /// Attach a limited terminal session viewer to the daemon.
     Attach,
     /// Supervise a foreground daemon and restart it after unexpected exit.
@@ -400,14 +404,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None if cli.print.is_some() => headless(&cli),
         None => {
             let home = resolve_home(cli.home.as_deref())?;
-            if daemon::read_discovery(&home)?.is_some() {
-                let client = blora_tui::daemon_client::DaemonClient::connect_discovered(&home)?;
-                blora_tui::daemon_ui::run_daemon_client(client)?;
-            } else {
-                let runtime = Runtime::new(open_store(Some(&home))?);
-                let workspace = cli.workspace.unwrap_or(std::env::current_dir()?);
-                blora_tui::run(&runtime, &workspace)?;
-            }
+            blora_tui::run_daemon(ensure_daemon(&home, cli.workspace.as_deref())?)?;
             Ok(())
         }
         Some(Commands::Daemon { command }) => {
@@ -520,12 +517,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         Some(Commands::Tui { workspace, backend }) => {
             let home = resolve_home(cli.home.as_deref())?;
-            match resolve_tui_backend(&home, &backend)? {
+            let workspace = workspace.or(cli.workspace);
+            let backend = match backend.as_deref() {
+                None => TuiBackend::Daemon(ensure_daemon(&home, workspace.as_deref())?),
+                Some(backend) => resolve_tui_backend(&home, backend)?,
+            };
+            match backend {
                 TuiBackend::Daemon(client) => blora_tui::run_daemon(client)?,
                 TuiBackend::Local(runtime) => {
-                    let workspace = workspace
-                        .or(cli.workspace)
-                        .unwrap_or(std::env::current_dir()?);
+                    eprintln!(
+                        "`blora tui --backend local` is deprecated; use `blora` to attach to the daemon."
+                    );
+                    let workspace = workspace.unwrap_or(std::env::current_dir()?);
                     blora_tui::run(&runtime, &workspace)?;
                 }
             }
@@ -1215,6 +1218,36 @@ fn connect_required_daemon(
     )?)
 }
 
+fn ensure_daemon(
+    home: &std::path::Path,
+    workspace: Option<&std::path::Path>,
+) -> Result<blora_tui::daemon_client::DaemonClient, Box<dyn std::error::Error>> {
+    if daemon::read_discovery(home)?.is_none() {
+        let start_result = start_daemon_background(home, workspace, "127.0.0.1:0");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while daemon::read_discovery(home)?.is_none() {
+            match daemon::ensure_home_unlocked(home) {
+                Ok(()) => {
+                    if daemon::read_discovery(home)?.is_some() {
+                        break;
+                    }
+                    start_result?;
+                    return Err("daemon exited before clients could connect".into());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(
+                    "BLORA_HOME is locked, but its daemon did not publish readiness".into(),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    connect_required_daemon(home)
+}
+
 fn daemon_session_query(
     home: &std::path::Path,
     session: Option<&str>,
@@ -1454,29 +1487,31 @@ fn daemon_command(
             if !addr.ip().is_loopback() {
                 return Err("daemon only supports loopback addresses".into());
             }
+            let owner = daemon::acquire_exclusive_home(&home)?;
             let rt = tokio::runtime::Runtime::new()?;
             let listener = rt.block_on(async { tokio::net::TcpListener::bind(addr).await })?;
             let bound_addr = listener.local_addr()?;
-            let lock = daemon::DaemonLock::acquire(&home, bound_addr)?;
-            let control_token = lock.control_token().to_owned();
+            let control_token = uuid::Uuid::new_v4().to_string();
+            let instance_id = uuid::Uuid::new_v4();
             let runtime = Arc::new(Runtime::new(open_store_daemon_owner(&home)?));
             runtime.recover_interrupted_run_requests()?;
             let workspace = explicit_workspace
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or(std::env::current_dir()?);
             let workspace = workspace.canonicalize()?;
+            let lock =
+                daemon::DaemonLock::publish(owner, &home, bound_addr, instance_id, &control_token)?;
             println!("Blora daemon listening on http://{bound_addr}");
-            let shutdown = async {
-                let _ = tokio::signal::ctrl_c().await;
-            };
             rt.block_on(blora_server::serve_with_listener_and_control(
                 runtime,
                 listener,
                 workspace,
                 false,
-                shutdown,
+                sdk_shutdown_signal(),
                 control_token,
+                instance_id.to_string(),
             ))?;
+            drop(rt);
             drop(lock);
             Ok(())
         }
@@ -1491,14 +1526,13 @@ fn daemon_command(
             max_restarts,
         ),
         DaemonCommands::Stop { stop_running } => {
-            let Some((endpoint, _pid)) = daemon::read_discovery(&home)? else {
-                return Err("daemon is not running".into());
-            };
-            let _health = verify_daemon_health(endpoint)?;
-            let control_token = daemon::read_control_token(&home)?;
-            ureq::post(&format!("http://{endpoint}/daemon/stop"))
-                .set("X-Blora-Daemon-Control", &control_token)
-                .send_json(serde_json::json!({"stop_running": stop_running}))?;
+            let client = connect_required_daemon(&home)?;
+            if let Err(error) = client.stop_daemon(stop_running) {
+                if !stop_running {
+                    return Err(format!("{error}; use `blora daemon status` to inspect work or `blora daemon stop --stop-running` to explicitly cancel active runs").into());
+                }
+                return Err(error.into());
+            }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
             while std::time::Instant::now() < deadline {
                 if daemon_shutdown_complete(&home)? {
@@ -1513,37 +1547,41 @@ fn daemon_command(
             )
         }
         DaemonCommands::Attach => {
-            if daemon::read_discovery(&home)?.is_none() {
-                match start_daemon_background(&home, explicit_workspace, "127.0.0.1:0") {
-                    Ok(()) => {}
-                    Err(start_error) => {
-                        let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_secs(2);
-                        loop {
-                            if daemon::read_discovery(&home)?.is_some() {
-                                tracing::debug!(
-                                    "another client started the daemon concurrently: {start_error}"
-                                );
-                                break;
-                            }
-                            if std::time::Instant::now() >= deadline {
-                                return Err(start_error);
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                        }
-                    }
-                }
-            }
-            let client = blora_tui::daemon_client::DaemonClient::connect_discovered(&home)?;
+            let client = ensure_daemon(&home, explicit_workspace)?;
             blora_tui::daemon_ui::run_daemon_client(client)
         }
-        DaemonCommands::Status => {
+        DaemonCommands::Status { json } => {
             let Some((endpoint, pid)) = daemon::read_discovery(&home)? else {
                 println!("daemon is not running");
                 return Err("no daemon discovery record".into());
             };
-            let _health = verify_daemon_health(endpoint)?;
-            println!("daemon is ready (pid {pid}) at http://{endpoint}");
+            let client = connect_required_daemon(&home)?;
+            let mut status = client.daemon_status()?;
+            if json {
+                status["endpoint"] = serde_json::json!(endpoint.to_string());
+                status["pid"] = serde_json::json!(pid);
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!("daemon is ready (pid {pid}) at http://{endpoint}");
+                for session in status["active_sessions"].as_array().into_iter().flatten() {
+                    println!(
+                        "  {}: {}",
+                        session["session_id"].as_str().unwrap_or_default(),
+                        session["status"].as_str().unwrap_or_default()
+                    );
+                }
+                for request in status["interrupted_requests"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    println!(
+                        "  {}: interrupted request {}",
+                        request["session_id"].as_str().unwrap_or_default(),
+                        request["request_id"].as_str().unwrap_or_default()
+                    );
+                }
+            }
             Ok(())
         }
     }
@@ -1973,12 +2011,13 @@ mod tests {
     #[test]
     fn tui_backend_option_parses_local_and_daemon_modes() {
         for (args, expected) in [
-            (vec!["blora", "tui"], "local"),
-            (vec!["blora", "tui", "--backend", "daemon"], "daemon"),
+            (vec!["blora", "tui"], None),
+            (vec!["blora", "tui", "--backend", "local"], Some("local")),
+            (vec!["blora", "tui", "--backend", "daemon"], Some("daemon")),
         ] {
             assert!(matches!(
                 Cli::try_parse_from(args).unwrap().command,
-                Some(Commands::Tui { backend, .. }) if backend == expected
+                Some(Commands::Tui { backend, .. }) if backend.as_deref() == expected
             ));
         }
         assert!(Cli::try_parse_from(["blora", "tui", "--backend", "remote"]).is_err());

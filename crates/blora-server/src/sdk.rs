@@ -231,7 +231,7 @@ async fn sdk_submit_run(
         body.prompt,
         body.request_id,
         options,
-        true,
+        None,
     )
 }
 

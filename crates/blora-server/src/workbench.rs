@@ -403,17 +403,20 @@ async fn harnesses(
 #[derive(Deserialize)]
 struct HarnessBody {
     harness: HarnessKind,
+    expected_sequence: Option<u64>,
 }
 async fn set_harness(
     State(state): State<AppState>,
     headers: HttpHeaderMap,
     Path(id): Path<String>,
     Json(body): Json<HarnessBody>,
-) -> Result<Json<SessionJson>, ApiError> {
+) -> Result<Json<SessionJson>, SessionEditError> {
     let (id, _) = session(&state, &headers, &id)?;
+    let guard = session_edit_guard(&state, &id, body.expected_sequence)?;
     idle(&state, &id)?;
     state.runtime.set_session_harness(&id, body.harness)?;
-    to_json(&state, &id).map(Json)
+    drop(guard);
+    Ok(Json(to_json(&state, &id)?))
 }
 
 #[derive(Deserialize)]
@@ -421,22 +424,25 @@ struct RoutingBody {
     provider: String,
     #[serde(default)]
     model: String,
+    expected_sequence: Option<u64>,
 }
 async fn set_routing(
     State(state): State<AppState>,
     headers: HttpHeaderMap,
     Path(id): Path<String>,
     Json(body): Json<RoutingBody>,
-) -> Result<Json<SessionJson>, ApiError> {
+) -> Result<Json<SessionJson>, SessionEditError> {
     let (id, _) = session(&state, &headers, &id)?;
+    let guard = session_edit_guard(&state, &id, body.expected_sequence)?;
     idle(&state, &id)?;
     if state.runtime.show_session(&id)?.harness != HarnessKind::Blora {
-        return Err(ApiError("external CLI owns model configuration".to_owned()));
+        return Err(ApiError("external CLI owns model configuration".to_owned()).into());
     }
     state
         .runtime
         .set_session_routing(&id, body.provider, body.model)?;
-    to_json(&state, &id).map(Json)
+    drop(guard);
+    Ok(Json(to_json(&state, &id)?))
 }
 
 fn provider_json(provider: &SavedProvider) -> Value {

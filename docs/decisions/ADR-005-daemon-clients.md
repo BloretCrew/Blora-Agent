@@ -20,7 +20,11 @@ Initial implementation is single-user and loopback-only; daemon `start/status/st
 
 ## Consequences
 
+- The main interactive entry now starts or discovers the local daemon; `daemon attach` retains the limited viewer. Explicit local TUI is deprecated and still refuses a daemon-owned home. Legacy Web is separate pending a scoped browser bootstrap and browser acceptance.
+- Discovery is published under the exclusive owner lock after migration and recovery. New records carry an instance ID checked against unauthenticated health before the native client uses the private token; old instance-less v1 records remain compatible. PID is diagnostic only.
 - Multiple clients can observe one Runtime and its sequence-ordered canonical event stream.
 - Connection registrations are leases, not canonical session events.
-- The request ledger persists request status and canonical RunId when known; daemon startup marks leftover `running` requests `interrupted` and never replays them. This is observability/recovery-needed marking, not continuation or exactly-once execution. Provider/tool side effects still require a separate recovery decision.
+- Startup repairs a leftover `running` request from a committed terminal event only when the ledger already identifies that session and canonical RunId; other unfinished entries become `interrupted` and are never replayed. Provider/tool side effects still require a separate recovery decision.
 - TUI transport conversion is incremental and must not claim full support until all required operations are available through the client API.
+
+See the [local API ownership ledger](../protocols/local-api.md#daemon-所有权与迁移台账) and [event replay contract](../protocols/event-stream.md) for supported paths and pending release gates.

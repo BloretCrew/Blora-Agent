@@ -18,62 +18,26 @@
 ## 当前架构事实
 
 - `crates/blora-sdk` 已提供 Rust 宿主可直接调用的进程内 Agent facade；核心运行时包含本地工具、审批、事件流、取消以及内存/SQLite 存储。
-- Node/Python 完整 SDK 通过 `blora sdk --stdio` JSON-RPC 使用完整 Rust runtime，但目前依赖用户提供 CLI（显式路径、`BLORA_BIN` 或 `PATH`）。
+- Node/Python 完整 SDK 通过 `blora sdk --stdio` JSON-RPC 使用完整 Rust runtime，支持版本锁定的 npm CLI 平台包与 Python 平台 wheel，并保留手动提供 CLI 的路径。
 - Node 已有 HTTP/SSE daemon 和 remote gateway client，以及 Linux x64/arm64 的受限 worker。该 worker 没有完整 harness 的文件/shell/SQLite 能力，不能作为完整 SDK 的替代物。
-- Python 已加入本机 daemon client，但托管 stdio 同样仍依赖外部 CLI。
-- 仓库尚无可供浏览器使用的完整后端 API 实现。SDK-only gateway 是受限、只读 Plan 的专用接口，不等同于通用浏览器应用后端。
-- CLI 安装器会在安装时下载对应 Release 二进制；不能因此宣称 SDK 已内含完整 CLI，也不能在没有验证平台、来源校验、安装行为与许可证提供方式时把自动下载描述为已完成。
+- Python 本机 daemon client 与托管 stdio 相互独立。浏览器同源客户端可搭配 Node 应用后端适配器；SDK-only gateway 仍是受限、只读 Plan 的专用接口。
+- SDK 包分发不依赖 CLI 安装器的下载行为。Python sdist 不携带或下载原生 CLI。
 
 ## 已完成
 
-截至 2026-11-28：
+截至 2026-11-29：
 
-- 提交 `221db9a`：Node `openAgent()` 强制显式选择 `managed`、`local`、`remote` 或 `embedded`；原有 Node daemon client 保留。
-- 提交 `221db9a`：Python 新增 `open_agent()` 与本机 daemon 的基础 HTTP/SSE client，覆盖显式 loopback 连接、健康检查、会话创建/打开、run request ID、状态查询/等待和 SSE sequence/history 补放；新增基础测试。
-- 未提交的后续工作区改动（本计划记录，不代表已提交）：新增 Node `@bloret-crew/blora-agent-sdk/browser` 同源 Fetch/SSE 入口、会话/run/取消/状态接口和测试；补了 Python daemon 输入/审批接口与事件 gap recovery、类型 stubs；更新 Node/Python 文档、SDK 包导出及 Node/Python 检查脚本、发布说明。
-- 定向验证曾通过：Node SDK 测试 11 项通过、1 项因 worker 测试环境跳过；Python unittest 4 项通过；browser tests 2 项通过；Python wheel 构建成功并包含 `__init__.pyi` / `local.pyi`。
+- **P0**：从 `HEAD` 导出隔离基线，仅加入涉及的 Rust SDK 改动构建 CLI 和执行 Rust 测试；Node/Python 检查脚本使用该 CLI。原工作树其他改动和已有 worktree 未重置或合并。
+- **P1**：采用精确版本的 npm optional dependencies；校验匹配平台、可执行权限、CLI 版本和 stdio 协议，缺失时保留覆盖项。Linux x64 npm tarball 已完成离线干净安装，验证流式对话、文件/进程工具、审批和 SQLite 恢复。
+- **P2**：采用 `py3-none` 平台 wheel 与无二进制 sdist；Linux x64 wheel 已离线安装并通过真实 CLI smoke。Python daemon 覆盖输入、审批、取消、游标补放、HTTP 错误、限制和类型声明。
+- **P3**：同源浏览器客户端与 Node 应用后端已实现并验证真实 Fetch/SSE 和 Chromium npm 打包产物。适配器负责身份隔离、CSRF、请求幂等、按请求取消、审批拒绝默认值和中断后人工核查。见[浏览器协议](../protocols/browser-sdk.md)。
+- **P4**：修正 Rust 自定义 Store 文档，并加入 stdio 握手、Linux 安装产物与浏览器契约验收。原生发布矩阵覆盖 Linux x64、macOS x64/arm64、Windows x64，使用实际安装后的 SDK；受限 worker 独立保留。
 
-## 未完成工作（按优先级）
+## 发布前待验收
 
-### P0：恢复干净基线并完成当前改动审查
-
-- 当前工作区还包含 SDK 任务之外的未提交 Runtime/CLI/server/storage/TUI 改动，另有未跟踪 `.main-review/`、`.subagent-migration/` worktree 目录。不得覆盖、重置或一并提交；先由维护者确认归属并隔离后，再对 SDK 改动做完整审查。
-- Python `local.py` 最近还经过安全/验证调整，需要重新检查格式、异常路径、SSE 帧行为和测试；尤其需检查连接超时/关闭、HTTP 错误传播、超限响应处理及 server history 分页一致性。
-- 上一次 Node 项目级脚本 `sh scripts/check-sdk-node.sh` 未通过：构建 CLI 被共享工作区 `crates/blora-server` 错误阻断，报告 `future cannot be sent between threads safely`，与 SDK 改动无关。需在干净或隔离环境重跑，不能把它记为 SDK 通过。
-- 修正 Python 检查脚本对新增类型 stub 的 wheel 检查并验证整个 `scripts/check-sdk-python.sh`。现有完整测试曾在设置 `BLORA_BIN` 时通过。
-
-### P1：Node SDK 安装即用的完整 CLI 分发
-
-- 建立独立于现有 restricted worker 的 CLI 平台产物/包。首批目标平台按 CLI Release 矩阵：Linux x64、macOS x64/arm64、Windows x64。
-- 明确平台包选择、版本同步、架构校验、可执行权限、启动参数、资源清理与缺失/不支持平台错误。保留 `binaryPath`、`BLORA_BIN`、PATH 覆盖与现有 `Agent.start()` 语义。
-- 为 SDK 托管完整 CLI 增加安装后消费者 smoke test，验证实际调用 `sdk --stdio`，而不是只验证 restricted worker。
-- 决定是否将完整 CLI 二进制按平台 optional dependency 发布或采用经过校验的延迟下载。若采用下载，需实现 HTTPS 来源固定/摘要或签名验证、失败处理、缓存目录与可重现安装；不能依赖 CLI installer postinstall 而不作明确披露。
-- 核算 npm 包/安装体积、平台支持矩阵和运行时最低版本；确保 GPL-3.0-or-later 对应源码可获得，并在 Release 文档说明。
-- 托管模式只启动 SDK 所属子进程；不得隐式附着已有 daemon。连接已有 daemon 继续走显式 `mode: "local"`。
-
-### P2：Python SDK 安装即用的完整 CLI 分发
-
-- 为 Python 确定可维护的发布格式：按支持平台构建 wheel 并携带对应 CLI，或建立可验证的平台 binary dependency。不要让纯 Python sdist 安装时静默下载并执行未经校验的二进制。
-- 首批验证 Linux/macOS/Windows Python ABI/架构组合；不支持平台明确给出 `binary_path`、`BLORA_BIN` 或 PATH 覆盖方式。
-- 保持 `Agent.start()` 兼容，新托管模式继续复用 stdio 协议，明确 mode，不自动发现或切换本机 daemon。
-- 更新 PyPI build/publish workflow，检查 wheel 内 binary 架构、完整 CLI 启动、协议兼容版本和 GPL 对应源码；同时验证 sdist 行为。
-- Python daemon adapter需补齐稳定的类型声明及 API parity：健康能力协商、session list/create/open/snapshot、run submit/status/wait/cancel、SSE 断线重连与 history gap 补放、审批/input 列表/动作。明确 daemon 缺少能力时 fail closed。
-
-### P3：浏览器端 SDK 与可用后端集成
-
-- 当前 browser-safe 入口是应用后端 client，不是 Blora server。实现与测试后端适配器（可由 Node/Python SDK 托管 stdio Agent 或由 Rust `blora-sdk` 驱动），定义认证、会话创建/读取、run submit、request status、取消、事件 SSE、审批/input 往返协议。
-- 处理运行时并发、会话/用户隔离、run request ID 幂等、SSE sequence/replay、断线恢复、取消语义、审批拒绝默认值及中断 run 的人工核查流程。
-- 加入浏览器 client 的类型声明、真实浏览器/Fetch/SSE contract 测试与打包 smoke；确保 browser 子路径及其依赖树不含 Node 内置模块。
-- 后端必须负责鉴权、CSRF/Origin 校验、workspace/provider/凭据管理和工具授权。浏览器入口不接受本机 daemon control token，不允许跨源重定向，不暴露 shell/文件权限或模型 key。
-- 文档明确 SDK-only gateway 目前采用受限工具策略，不能直接满足完整工具后端；要么实现应用专属后端适配，要么单独评估服务器权限边界，禁止默认把 loopback daemon 当浏览器远端 API。
-
-### P4：Rust SDK 发布与统一验收
-
-- Rust SDK 已是进程内核心；补充独立发布可行性与宿主示例，不重写 Runtime。
-- 核实 `docs/sdk/quickstart-rust.md` 对自定义 Store 接入状态的说明与当前 `AgentBuilder::store` 实际实现一致。
-- 建立跨 SDK conformance：模式必须显式、stdio protocol negotiation、通用 Provider、流式事件、取消、完整工具与审批、SQLite session 重启恢复、本机 daemon 连续事件/补放、interrupted 安全语义、browser backend contract。
-- CI 使用平台矩阵验证 binary 包和安装产物，不只验证 Linux restricted worker。对 npm/PyPI 消费者包进行干净目录安装与真实协议 smoke。
-- 只有当所有目标平台和模式通过之后，才可在 README/Release 文档宣称“安装 SDK 即可运行完整 Agent”。
+- 在 GitHub Actions 确认 macOS x64/arm64、Windows x64 原生 runner 与发布构建通过；这些平台不能用 Linux 本地结果代替。
+- 维护者配置 npm Trusted Publisher，使用与 Rust 版本对应且尚未发布的新版本；确认源码链接可用后再推送发布标签。PyPI 同样需要未发布的版本。发布前不宣称全平台已安装即用。
+- Rust crates.io 独立发布不在本轮进行：先解决工作区内部依赖的版本化与拓扑发布；现可用固定提交的 Git 依赖。
 
 ## 关键文件
 
@@ -92,4 +56,4 @@ python3 -m pip wheel --no-deps --wheel-dir target/python-wheel sdks/python
 cargo test -p blora-sdk -p blora-sdk-protocol -p blora-agent-worker
 ```
 
-上述项目级 Cargo/完整检查必须在干净工作树或已确认的合并基线上执行。浏览器端验收还需真实应用后端 contract 测试；当前没有可直接复用的完整后端实现。
+项目级 Cargo 检查必须在干净工作树或隔离合并基线上执行。浏览器真实后端和打包产物验收由 `SDK conformance` 执行，平台包由 `Full CLI SDK artifacts` 验收。

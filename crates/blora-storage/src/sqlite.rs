@@ -418,7 +418,18 @@ impl SqliteStore {
     pub fn recover_interrupted_run_requests(&self) -> Result<usize> {
         let conn = self.lock();
         conn.execute(
-            "UPDATE run_requests SET status = 'interrupted', updated_at = ?1 WHERE status = 'running'",
+            "UPDATE run_requests AS request
+             SET status = COALESCE((
+                 SELECT CASE event_type
+                     WHEN 'run.completed' THEN 'succeeded'
+                     WHEN 'run.failed' THEN 'failed'
+                     WHEN 'run.cancelled' THEN 'cancelled'
+                 END FROM events
+                 WHERE session_id = request.session_id AND run_id = request.run_id
+                   AND event_type IN ('run.completed', 'run.failed', 'run.cancelled')
+                 ORDER BY sequence DESC LIMIT 1
+             ), 'interrupted'), updated_at = ?1
+             WHERE status = 'running'",
             params![Utc::now().to_rfc3339()],
         )
         .map_err(BloraError::storage)
@@ -3363,6 +3374,57 @@ mod tests {
             store.list_run_requests(&id).unwrap()[0].status,
             "interrupted"
         );
+    }
+
+    #[test]
+    fn recovery_reconciles_only_terminal_events_linked_to_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("state.sqlite");
+        let store = SqliteStore::open(&database).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: dir.path().display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        for (key, payload) in [
+            ("succeeded", KnownPayload::RunCompleted(Default::default())),
+            (
+                "failed",
+                KnownPayload::RunFailed(blora_events::RunFailed {
+                    error: "test".into(),
+                }),
+            ),
+            ("cancelled", KnownPayload::RunCancelled(Default::default())),
+        ] {
+            let run = RunId::generate();
+            store.reserve_run_request(&session, key, "hash").unwrap();
+            store
+                .finish_run_request(&session, key, Some(run.as_str()), "running")
+                .unwrap();
+            store
+                .append(NewEvent::new(session.clone(), payload).with_run(run))
+                .unwrap();
+        }
+        store
+            .reserve_run_request(&session, "unlinked", "hash")
+            .unwrap();
+        drop(store);
+
+        let reopened = SqliteStore::open(&database).unwrap();
+        assert_eq!(reopened.recover_interrupted_run_requests().unwrap(), 4);
+        for request in reopened.list_run_requests(&session).unwrap() {
+            if request.request_id == "unlinked" {
+                assert_eq!(request.status, "interrupted");
+                assert!(request.run_id.is_none());
+            } else {
+                assert_eq!(request.status, request.request_id);
+                assert!(request.run_id.is_some());
+            }
+        }
+        assert_eq!(reopened.recover_interrupted_run_requests().unwrap(), 0);
     }
 
     #[test]

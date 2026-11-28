@@ -3,13 +3,21 @@
 
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from blora_agent import Agent
+from blora_agent import Agent, BloraError, open_agent
 
 BINARY = os.environ.get("BLORA_BIN")
 
 
 class AgentTests(unittest.TestCase):
+    def test_managed_mode_is_explicit_and_spawn_errors_are_sdk_errors(self):
+        with self.assertRaises(TypeError):
+            open_agent()
+        with TemporaryDirectory() as root, self.assertRaisesRegex(BloraError, "CLI could not start"):
+            Agent.start(binary_path=str(Path(root) / "missing"))
+
     def test_scripted_chat(self):
         agent = Agent.start(
             binary_path=BINARY,
@@ -30,6 +38,39 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(outcome["status"], "completed")
             self.assertEqual(outcome["finalText"], "hello from python")
             self.assertEqual(text, "hello from python")
+        finally:
+            agent.close()
+
+    def test_single_completion_returns_tool_calls_without_dispatch(self):
+        agent = Agent.start(
+            binary_path=BINARY,
+            profile="web",
+            provider={
+                "kind": "scripted",
+                "completions": [{
+                    "text": "reviewing",
+                    "tool_calls": [{"id": "call_list", "name": "list_models", "arguments": "{}"}],
+                    "input_tokens": 9,
+                    "output_tokens": 3,
+                    "cached_tokens": 2,
+                    "finish_reason": "tool_calls",
+                }],
+            },
+            tools=[{"name": "list_models", "read_only": True,
+                    "handler": lambda _args: self.fail("completion mode dispatched a tool")}],
+        )
+        try:
+            result = agent.complete({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "list models"}],
+                "tools": [{"name": "list_models", "description": "List models",
+                           "parameters": {"type": "object"}}],
+            })
+            self.assertEqual(result["completion"]["finish_reason"], "tool_calls")
+            self.assertEqual(result["completion"]["tool_calls"][0]["name"], "list_models")
+            self.assertEqual(result["completion"]["input_tokens"], 9)
+            self.assertEqual(result["completion"]["cached_tokens"], 2)
+            self.assertTrue(any(event["type"] == "tool_call" for event in result["events"]))
         finally:
             agent.close()
 

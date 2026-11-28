@@ -2,6 +2,28 @@
 
 `blora web` 提供本地 HTTP API。Web UI 只通过这些接口访问 Runtime。
 
+## Daemon 所有权与迁移台账
+
+`blora` / `blora tui` 按需启动同一 home 的 daemon 并打开主界面；`daemon attach` 是精简 viewer 的兼容入口。`tui --backend daemon` 仍要求已运行的 daemon。`--backend local` 已弃用且拒绝打开 daemon 占用的 home。旧 Web、headless、ACP、SDK gateway 等仍有独立生命周期，不能复用 daemon 正占用的 SQLite；SDK-only gateway 和受限 worker 的认证与部署边界不变。
+
+| 功能 | 实际入口 → 服务端或客户端设施 | 版本、刷新与验收边界 |
+| --- | --- | --- |
+| 会话 | 主 TUI picker、`/new`、`/fork` → `/api/sessions`、`fork`、`search`、`previews`；归档和恢复已有 HTTP 路由，viewer 有恢复入口 | session snapshot / canonical sequence；主 TUI 归档与恢复交互待迁移 |
+| 运行 | 主 TUI composer → `POST …/runs`、`GET …/runs/:request_id`、`steer`；viewer 还调用 `cancel` | 以请求账本核对不确定回执；旧 cancel/steer 未绑定预期 RunId |
+| 审批、回答 | 主 TUI 对话框、viewer、旧 Web → `/api/approvals`、`resolve`、`…/input` | 审批 ID / 问题 ID；旧请求未显式携带预期 RunId，文件型回答的 daemon 上传验收未完成 |
+| 模式、路由、权限 | 主 TUI `/mode`、`/harness`、`/route` 及 Web settings → 会话 `mode`、`harness`、`routing`、`permission`；运行权限也可随提交传入 | canonical mode/harness/routing/permission 事件；旧写入未要求 `expected_sequence` |
+| 偏好、引导 | UI preferences → `/api/tui/preferences`；终端主题及显示是客户端设施 | 引导版本单调递增；其他持久偏好没有 CAS，跨端同步未验收 |
+| 文件 | 主 TUI `/files`、`/edit`、编辑器保存；viewer 文件面板 → session workspace directory / file API | 内容摘要 `expected_revision`，僵旧保存拒绝并保留草稿；没有跨端失效通知或完整草稿恢复 |
+| Git | 主 TUI `/git`、viewer Git 面板、Web workbench → session `git/{action}` | 写操作有确认和 workspace 边界；服务端尚未要求选中文件、HEAD 和索引版本 |
+| 任务 | 旧 TUI Runtime、Web tasks → `/api/tasks`、`pause`、`resume`、`cancel` | task lifecycle canonical events；主 daemon TUI 未完成任务管理迁移 |
+| 插件、记忆 | 旧 TUI Runtime、Web workbench → `extensions`、`actions`、`memory`、`marketplace` | 受 workspace 与现有角色规则约束；主 daemon TUI 未迁移完整编辑，非 canonical 状态需显式重读 |
+| 账户、Provider | 旧 TUI 设置/引导、Web 设置 → `/api/auth/*`、`/api/providers` 等 | 现有账号与 provider 接口不返回密钥；不代表已存在有范围限制的浏览器管理授权 |
+| 工具、PTY、剪贴板 | 工具详情来自 `context` / `tool-details`；剪贴板和呈现本地处理 | daemon workspace 的交互终端不能退回到客户端执行；未授权的服务端 PTY 不开放 |
+
+**现有认证边界。** 原生本机客户端读取 owner 私有的 `daemon.control`；同一 OS 用户内不提供进程隔离。`/daemon/*` 检查控制头，普通 API 检查 bearer。目前两者仍在同一个 loopback listener 并复用同一私有凭据；浏览器引导和具有独立作用域的浏览器/配对设备主体尚未交付。租约为瞬态 session presence，不是授权凭据；目前同一授权范围内以 session ID 和随机 lease ID 查找。不能把现有租约视为独立主体认证。
+
+**后续协议约束。** 新能力应新增协商能力或版本，不替换旧字段语义：独立追踪 ID、幂等键与 canonical `RunId`；变更冲突应返回 `{code, session_id, current_sequence, current_state, run_id?}`，文件追加当前 revision。写入校验与变更必须位于同一协调边界；当现有路径需要嵌套锁，先拿 run-admission，再拿 lease 或 active-run 锁，文件写入在其后获取 write lock。不得在全局锁内等待模型或网络。客户端收到冲突时保留草稿、刷新快照、由用户重新确认；收到提交超时时先用原请求 ID 查账，不能以新键自动重发。
+
 ## 远程 SDK 网关 v1
 
 `blora gateway --sdk-only` 使用独占的状态目录和单独的工作区，仅监听 loopback HTTP。部署者应在同机使用受信任的 HTTPS 反向代理，仅转发 `/api/sdk/v1/`、关闭 SSE 缓冲，并限制私网/VPN 访问。所有 SDK 路由（含握手）使用独立网关账号的 `blt_` Bearer token；不接受本地 daemon 控制令牌。TLS 验证服务端并加密链路，令牌认证调用方；会话仍按所有者授权。该部署面不是公网或多租户文件系统隔离方案。
@@ -31,6 +53,8 @@ POST   /api/sessions/previews {"ids":["ses_…"]} batch latest-message previews 
 POST   /api/sessions
 GET    /api/sessions/:id
 POST   /api/sessions/:id/run         {"prompt", "permission_mode": "plan|default|acceptEdits|bypassPermissions", "attachments": [AttachmentRef], "output_schema": {...}, ...}
+POST   /api/sessions/:id/runs        asynchronous submission with stable request_id and nullable run_id
+GET    /api/sessions/:id/runs/:request_id
 POST   /api/sessions/:id/permission  {"permission_mode": "..."} — persist session-level mode; emits permission.changed/plan.mode.changed
 GET    /api/sessions/:id/goals       goals for the session
 GET    /api/sessions/:id/workflows   workflows for the session
@@ -88,6 +112,8 @@ GET    /ws
 事件流使用 SSE。密钥不会出现在 `/api/settings` 中。
 
 异步 run 请求接受后返回 HTTP 202 和 `{session_id,request_id,status:"accepted"}`；request_id 是 session 范围的持久提交幂等键，不是 canonical RunId。相同 session/key/prompt 重试返回同一 accepted receipt；key 已用于不同 prompt 或该 session 正在执行其他 run 时返回 HTTP 409。请求 ledger 保存在 SQLite，prompt 只存 SHA-256 指纹；成功/失败/取消的终态幂等记录至少保留 24 小时（新提交时清理过期终态）；interrupted 记录保留至人工处置/清理；`GET /api/sessions/:id/runs/:request_id` 返回 `running|succeeded|failed|cancelled|interrupted`。daemon 启动时将此前遗留的 `running` 请求转为 `interrupted`，不自动重放。状态与 canonical RunId（若 `run.created` 已落盘）可跨重启查询；请求登记与 canonical `run.created` 之间崩溃时 RunId 为空，不能推断模型/工具是否已开始。daemon mode 的 session DTO 会将关联的历史 run 状态映射为 `interrupted`；若请求登记后、`run.created` 写入前发生崩溃而不存在对应 canonical RunRecord，则最近一条 run request ledger 为 `interrupted` 且 RunId 为空时，session `run_status` 显示 `interrupted`，即使 transcript 中仍有更早的已完成 run；其 canonical projection/history 不改写、RunId 仍未知且不会合成 canonical event。`/daemon/status` 不把 interrupted 项列为仍活动工作；canonical event history 不改写。与 interrupted run 关联的 pending approval/input 保留为待处置状态，不自动批准、回答或继续执行；由于 daemon 重启后没有对应 active run，审批 resolve 和 input answer 返回 HTTP 409，原 pending approval/input 仍保留。canonical event log 中未完成的 `tool.requested` 只供检查，不代表可安全重放；daemon 不会自动重新调用工具，用户须检查外部副作用后自行决定是否发起新 run。当前没有 exactly-once 或工具副作用自动恢复保证。客户端遇到 interrupted 必须展示未知/需用户处置，不得盲目重试有副作用请求。
+
+`POST …/runs` 的旧 `request_id` 仍兼作幂等键，不是独立的 HTTP 追踪 ID。接受回执增加可空 `run_id`；首次接受通常为 `null`，后续可查询。新本地账本指纹包含操作、认证主体及有效提交字段（例如模型覆盖、权限、模拟模式、worktree、附件与输出 schema），而不是只比较 prompt。旧 prompt-only 账本不能证明其余字段等价，重复提交此类旧键会拒绝，但仍可查状态。SDK-only gateway 保留独立的 v1 重试契约。启动恢复只在账本已绑定相同 session/RunId 且存在持久化 canonical 终态时修正为 `succeeded`、`failed` 或 `cancelled`；无法绑定或缺终态则保持结果不确定，不自动执行。
 
 ### Interrupted run 的人工核对流程
 

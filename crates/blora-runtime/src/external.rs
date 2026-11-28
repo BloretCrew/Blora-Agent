@@ -53,6 +53,17 @@ impl Runtime {
         cancel: &CancelToken,
         options: &RunOptions,
     ) -> Result<RunId> {
+        self.run_foreground_with_id(session_id, RunId::generate(), prompt, cancel, options)
+    }
+
+    pub fn run_foreground_with_id(
+        &self,
+        session_id: &SessionId,
+        run_id: RunId,
+        prompt: &str,
+        cancel: &CancelToken,
+        options: &RunOptions,
+    ) -> Result<RunId> {
         let mut active = self
             .foreground_sessions
             .lock()
@@ -68,11 +79,18 @@ impl Runtime {
         let projection = self.show_session(session_id)?;
         let harness = projection.harness;
         if harness == HarnessKind::Blora {
-            return self.run(session_id, prompt, cancel, options);
+            return self.run_with_id(session_id, run_id, prompt, cancel, options);
         }
-        let first = self.run_external(session_id, prompt, cancel, options, harness)?;
+        let first = self.run_external(session_id, run_id, prompt, cancel, options, harness)?;
         self.drain_external_queue(session_id, cancel, |message| {
-            self.run_external(session_id, message, cancel, options, harness)
+            self.run_external(
+                session_id,
+                RunId::generate(),
+                message,
+                cancel,
+                options,
+                harness,
+            )
         })?;
         Ok(first)
     }
@@ -124,6 +142,7 @@ impl Runtime {
     fn run_external(
         &self,
         session_id: &SessionId,
+        run_id: RunId,
         prompt: &str,
         cancel: &CancelToken,
         options: &RunOptions,
@@ -209,7 +228,6 @@ impl Runtime {
                 true,
             )?;
         }
-        let run_id = RunId::generate();
         let turn_id = TurnId::generate();
         let emit = |payload| self.emit(session_id, Some(&run_id), Some(&turn_id), payload);
         emit(KnownPayload::RunCreated(RunCreated {

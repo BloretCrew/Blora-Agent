@@ -54,6 +54,7 @@ impl Profile {
     pub(crate) fn apply(self, config: &mut RuntimeConfig) {
         match self {
             Self::Full => {
+                config.web_profile_lock = false;
                 config.features = Features::default();
                 config.context.include_rules = true;
                 config.context.include_skills = true;

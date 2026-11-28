@@ -3,6 +3,7 @@
 
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { packagedCli } from "./cli-platform.js";
 import { DaemonAgent } from "./local.js";
 import { EmbeddedAgent } from "./embedded.js";
 
@@ -25,10 +26,6 @@ export class BloraError extends Error {
     this.name = "BloraError";
     this.data = data;
   }
-}
-
-function binaryFrom(options) {
-  return options.binaryPath || process.env.BLORA_BIN || "blora";
 }
 
 function normalizeToolResult(value) {
@@ -131,10 +128,11 @@ export class Session {
     return run;
   }
 
-  async events(afterSequence = 0) {
+  async events(afterSequence = 0, { limit } = {}) {
     const result = await this.agent.request("session.events", {
       sessionId: this.id,
       afterSequence,
+      limit,
     });
     return result.events;
   }
@@ -170,12 +168,29 @@ export class Agent {
     if (options.allowTestProvider || options.provider?.kind === "scripted") {
       command.push("--allow-test-provider");
     }
-    const child = spawn(binaryFrom(options), command, {
+    let packaged;
+    try {
+      if (!options.binaryPath && !process.env.BLORA_BIN) packaged = packagedCli();
+    } catch (error) {
+      throw new BloraError(`Invalid packaged CLI: ${error.message}; set binaryPath or BLORA_BIN to override`);
+    }
+    const binary = options.binaryPath || process.env.BLORA_BIN || packaged?.path || "blora";
+    const child = spawn(binary, command, {
       stdio: ["pipe", "pipe", "inherit"],
     });
     const agent = new Agent(child, options);
-    await agent.initialize();
-    return agent;
+    try {
+      const result = await agent.initialize();
+      if (result.protocolVersion !== "1.0" || result.eventSchemaVersion !== 1
+          || (packaged && result.serverInfo?.version !== packaged.version)) {
+        throw new BloraError("incompatible Blora CLI version, protocol or event schema");
+      }
+      return agent;
+    } catch (error) {
+      if (!agent.closed) child.kill("SIGKILL");
+      await agent.exited;
+      throw error;
+    }
   }
 
   constructor(child, options) {
@@ -201,15 +216,29 @@ export class Agent {
         this.options.onError?.(error);
       }
     });
-    child.on("exit", () => {
+    const finish = (error) => {
       this.closed = true;
       for (const { reject } of this.pending.values()) {
-        reject(new BloraError("blora sdk exited"));
+        reject(error);
       }
       this.pending.clear();
       for (const run of this.runs.values()) run.end();
       for (const subscription of this.subscriptions.values()) subscription.end();
+    };
+    child.on("error", error => finish(new BloraError(error.code === "ENOENT"
+      ? `Blora CLI not found for ${process.platform}-${process.arch}; install the matching CLI package or set binaryPath, BLORA_BIN or PATH`
+      : `Blora CLI could not start: ${error.message}`)));
+    child.stdin.on("error", () => {
+      if (!this.closed && child.pid != null) child.kill();
     });
+    this.exited = new Promise(resolve => child.once("close", () => {
+      finish(new BloraError("blora sdk exited"));
+      resolve();
+    }));
+  }
+
+  async completion(request) {
+    return this.request("completion.create", request);
   }
 
   async initialize() {
@@ -219,7 +248,11 @@ export class Agent {
       persistence: this.options.persistence ?? { kind: "memory" },
       provider: this.options.provider ?? { kind: "mock" },
       workspace: this.options.workspace,
-      callbacks: this.options.callbacks,
+      callbacks: {
+        ...(this.options.onApproval ? { approval: "manual" } : {}),
+        ...(this.options.onQuestion ? { question: "manual" } : {}),
+        ...this.options.callbacks,
+      },
       ...(this.options.search ? { search: this.options.search } : {}),
       ...(this.options.fetch ? { fetch: this.options.fetch } : {}),
       hostTools: (this.options.tools ?? []).map((tool) => ({
@@ -241,7 +274,9 @@ export class Agent {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new BloraError(`request ${method} timed out`));
-      }, this.options.requestTimeoutMs ?? 310000);
+      }, method === "initialize" || method === "agent.shutdown"
+        ? Math.min(10_000, this.options.requestTimeoutMs ?? 10_000)
+        : this.options.requestTimeoutMs ?? 310000);
       this.pending.set(id, {
         resolve: (value) => { clearTimeout(timer); resolve(value); },
         reject: (error) => { clearTimeout(timer); reject(error); },
@@ -281,8 +316,9 @@ export class Agent {
       case "event": {
         const event = params.event;
         for (const subscription of this.subscriptions.values()) {
-          if (subscription.sessionId === event.session_id) subscription.queue.push(event);
+          if (subscription.sessionId === event.session_id) subscription.push(event);
         }
+        if (!event.run_id) break;
         const run = this.runs.get(event.run_id);
         if (run) {
           run.push(event);
@@ -308,11 +344,11 @@ export class Agent {
         break;
       }
       case "approval.requested": {
-        this.enqueueCallback(() => this.handleApproval(params));
+        void this.handleApproval(params).catch(error => this.options.onError?.(error));
         break;
       }
       case "input.requested": {
-        this.enqueueCallback(() => this.handleQuestion(params));
+        void this.handleQuestion(params).catch(error => this.options.onError?.(error));
         break;
       }
       case "host_tool.invoke": {
@@ -343,9 +379,11 @@ export class Agent {
 
   async handleApproval(params) {
     let allow = false;
-    if (typeof this.options.onApproval === "function") {
-      const decision = await this.options.onApproval(params);
+    try {
+      const decision = await this.options.onApproval?.(params);
       allow = decision === true || decision === "allow";
+    } catch (error) {
+      this.options.onError?.(error);
     }
     await this.request("approval.resolve", {
       sessionId: params.sessionId,
@@ -356,8 +394,10 @@ export class Agent {
 
   async handleQuestion(params) {
     let answer = null;
-    if (typeof this.options.onQuestion === "function") {
-      answer = await this.options.onQuestion(params);
+    try {
+      answer = await this.options.onQuestion?.(params);
+    } catch (error) {
+      this.options.onError?.(error);
     }
     await this.request("input.answer", {
       sessionId: params.sessionId,
@@ -437,6 +477,7 @@ export class Agent {
     const subscriptionId = result.subscriptionId;
     const queue = [];
     const waiters = [];
+    let ended = false;
     const subscription = {
       sessionId,
       queue,
@@ -445,9 +486,13 @@ export class Agent {
         if (waiter) waiter(value);
         else queue.push(value);
       },
-      end() { for (const waiter of waiters.splice(0)) waiter(END); },
+      end() {
+        ended = true;
+        for (const waiter of waiters.splice(0)) waiter(END);
+      },
       next() {
         if (queue.length) return Promise.resolve(queue.shift());
+        if (ended) return Promise.resolve(END);
         return new Promise((resolve) => waiters.push(resolve));
       },
     };
@@ -465,14 +510,13 @@ export class Agent {
   }
 
   async close() {
-    if (this.closed) return;
-    await this.request("agent.shutdown", { cancelRunning: true, timeoutMs: 5000 }).catch(() => {});
-    this.child.stdin.end();
-    await new Promise((resolve) => {
-      if (this.child.exitCode !== null) return resolve();
-      this.child.once("exit", resolve);
-      setTimeout(() => this.child.kill(), 6000).unref?.();
-    });
-    this.closed = true;
+    return this.closing ??= (async () => {
+      if (!this.closed) {
+        await this.request("agent.shutdown", { cancelRunning: true, timeoutMs: 5000 }).catch(() => {});
+        this.child.stdin.end();
+      }
+      const timer = setTimeout(() => this.child.kill("SIGKILL"), 6000);
+      try { await this.exited; } finally { clearTimeout(timer); }
+    })();
   }
 }

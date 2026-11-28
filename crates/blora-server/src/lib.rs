@@ -273,7 +273,16 @@ where
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|err| err.to_string())?;
-    serve_inner(runtime, listener, workspace, require_auth, shutdown, None).await
+    serve_inner(
+        runtime,
+        listener,
+        workspace,
+        require_auth,
+        shutdown,
+        None,
+        None,
+    )
+    .await
 }
 
 pub async fn serve_with_listener_and_control<F>(
@@ -283,6 +292,7 @@ pub async fn serve_with_listener_and_control<F>(
     require_auth: bool,
     shutdown: F,
     control_token: String,
+    instance_id: String,
 ) -> Result<(), String>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -294,6 +304,7 @@ where
         require_auth,
         shutdown,
         Some(control_token),
+        Some(instance_id),
     )
     .await
 }
@@ -305,17 +316,12 @@ async fn serve_inner<F>(
     require_auth: bool,
     shutdown: F,
     control_token: Option<String>,
+    instance_id: Option<String>,
 ) -> Result<(), String>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let combined_shutdown = async move {
-        tokio::select! {
-            _ = shutdown => {},
-            _ = async { while shutdown_rx.changed().await.is_ok() { if *shutdown_rx.borrow() { break; } } } => {},
-        }
-    };
     let tick_runtime = runtime.clone();
     let pump = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -355,7 +361,28 @@ where
         "listening on {}",
         listener.local_addr().map_err(|err| err.to_string())?
     );
-    let result = axum::serve(listener, app(state))
+    let signal_state = state.clone();
+    let combined_shutdown = async move {
+        tokio::select! {
+            _ = shutdown => {
+                if signal_state.daemon_mode {
+                    match drain_daemon(&signal_state, true).await {
+                        Ok(()) => {}
+                        Err(error) => {
+                            tracing::error!(message = %error.0, "daemon signal drain did not complete");
+                            if !signal_state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                                return;
+                            }
+                            let _ = shutdown_rx.wait_for(|stopping| *stopping).await;
+                        }
+                    }
+                }
+            },
+            _ = async { let _ = shutdown_rx.wait_for(|stopping| *stopping).await; } => {},
+        }
+    };
+    let router = app_with_instance(state, instance_id);
+    let result = axum::serve(listener, router)
         .with_graceful_shutdown(combined_shutdown)
         .await
         .map_err(|err| err.to_string());
@@ -364,10 +391,15 @@ where
     result
 }
 
+#[cfg(test)]
 fn app(state: AppState) -> Router {
+    app_with_instance(state, None)
+}
+
+fn app_with_instance(state: AppState, instance_id: Option<String>) -> Router {
     Router::new()
         .merge(workbench::routes())
-        .route("/health", get(health))
+        .route("/health", get(move || health(instance_id.clone())))
         .route("/daemon/status", get(daemon_status))
         .route("/daemon/stop", post(daemon_stop))
         .route("/", get(index))
@@ -592,43 +624,54 @@ async fn daemon_status(
     if !daemon_control_authorized(&state, &headers) {
         return Err(ApiError::unauthorized());
     }
-    let _admission = state
-        .run_admission
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let active_runs = state
+    let mut active_runs = state
         .cancels
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .keys()
         .cloned()
         .collect::<Vec<_>>();
-    let waiting = state
-        .runtime
-        .list_sessions()
-        .map_err(ApiError::from)?
-        .into_iter()
-        .filter_map(|summary| {
-            let id = summary.id;
-            let projection = state.runtime.show_session(&id).ok()?;
-            let run = projection.runs.last()?;
-            if run.status.is_terminal() {
-                return None;
+    active_runs.sort();
+    let mut active_sessions = Vec::new();
+    let mut waiting_sessions = Vec::new();
+    let mut interrupted_requests = Vec::new();
+    for session in state.runtime.list_sessions().map_err(ApiError::from)? {
+        let id = session.id.as_str();
+        if active_runs
+            .binary_search_by(|active| active.as_str().cmp(id))
+            .is_ok()
+        {
+            let projection = state
+                .runtime
+                .show_session(&session.id)
+                .map_err(ApiError::from)?;
+            let run = projection
+                .runs
+                .last()
+                .filter(|run| !run.status.is_terminal());
+            let status = run.map_or("starting_or_finalizing", |run| run.status.as_str());
+            if matches!(status, "waiting_approval" | "waiting_input") {
+                waiting_sessions.push(id.to_owned());
             }
-            if state.daemon_mode {
-                let requests = state.runtime.list_run_requests(&id).ok()?;
-                if requests.iter().any(|request| {
-                    request.run_id.as_deref() == Some(run.id.as_str())
-                        && request.status == "interrupted"
-                }) {
-                    return None;
+            active_sessions.push(
+                json!({"session_id": id, "status": status, "run_id": run.map(|run| &run.id)}),
+            );
+        }
+        if state.daemon_mode {
+            for request in state
+                .runtime
+                .list_run_requests(&session.id)
+                .map_err(ApiError::from)?
+            {
+                if request.status == "interrupted" {
+                    interrupted_requests.push(json!({"session_id": id, "request_id": request.request_id, "run_id": request.run_id}));
                 }
             }
-            Some(id.to_string())
-        })
-        .collect::<Vec<_>>();
+        }
+    }
     Ok(Json(
-        serde_json::json!({"active_runs": active_runs, "waiting_sessions": waiting}),
+        json!({"active_runs": active_runs, "waiting_sessions": waiting_sessions,
+        "active_sessions": active_sessions, "interrupted_requests": interrupted_requests}),
     ))
 }
 
@@ -646,11 +689,19 @@ async fn daemon_stop(
     if !daemon_control_authorized(&state, &headers) {
         return Err(ApiError::unauthorized());
     }
+    drain_daemon(&state, body.stop_running).await?;
+    Ok(Json(json!({"stopping": true})))
+}
+
+async fn drain_daemon(state: &AppState, stop_running: bool) -> Result<(), ApiError> {
     {
         let _admission = state
             .run_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ApiError::conflict("daemon is already stopping"));
+        }
         let active = state
             .cancels
             .lock()
@@ -658,13 +709,13 @@ async fn daemon_stop(
             .keys()
             .cloned()
             .collect::<Vec<_>>();
-        if !active.is_empty() && !body.stop_running {
+        if !active.is_empty() && !stop_running {
             return Err(ApiError::conflict(format!(
                 "daemon has active runs: {}",
                 active.join(", ")
             )));
         }
-        if body.stop_running {
+        if stop_running {
             let tokens = state
                 .cancels
                 .lock()
@@ -680,7 +731,7 @@ async fn daemon_stop(
             .stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    if body.stop_running {
+    if stop_running {
         let completed = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let active = state
@@ -710,16 +761,17 @@ async fn daemon_stop(
         }
     }
     if let Some(shutdown) = &state.shutdown {
-        let _ = shutdown.send(true);
+        shutdown.send_replace(true);
     }
-    Ok(Json(serde_json::json!({"stopping": true})))
+    Ok(())
 }
 
-async fn health() -> Json<serde_json::Value> {
+async fn health(instance_id: Option<String>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "service": "blora-daemon",
         "protocol_version": 1,
         "status": "ready",
+        "instance_id": instance_id,
         "capabilities": ["sessions.read", "sessions.create", "sessions.search", "sessions.previews", "runs.mock", "runs.status", "events.history", "clients.lease", "daemon.atomic_stop", "runs.interrupted", "runs.recovery_checklist"],
     }))
 }
@@ -1406,11 +1458,62 @@ async fn create_session(
 #[derive(Deserialize)]
 struct ModeBody {
     mode: String,
+    expected_sequence: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct PermissionBody {
     permission_mode: String,
+    expected_sequence: Option<u64>,
+}
+
+#[derive(Debug)]
+struct SessionEditError(Response);
+
+impl From<ApiError> for SessionEditError {
+    fn from(error: ApiError) -> Self {
+        Self(error.into_response())
+    }
+}
+
+impl From<blora_types::BloraError> for SessionEditError {
+    fn from(error: blora_types::BloraError) -> Self {
+        ApiError::from(error).into()
+    }
+}
+
+impl IntoResponse for SessionEditError {
+    fn into_response(self) -> Response {
+        self.0
+    }
+}
+
+fn session_edit_guard<'a>(
+    state: &'a AppState,
+    id: &SessionId,
+    expected: Option<u64>,
+) -> Result<std::sync::MutexGuard<'a, ()>, SessionEditError> {
+    let guard = state
+        .run_admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::conflict("daemon is stopping").into());
+    }
+    if let Some(expected) = expected {
+        let current = state.runtime.show_session(id)?;
+        if current.last_sequence != expected {
+            let run = current.runs.last().filter(|run| !run.status.is_terminal());
+            return Err(SessionEditError((StatusCode::CONFLICT, Json(json!({
+                "code": "stale_session_sequence",
+                "session_id": id,
+                "current_sequence": current.last_sequence,
+                "current_state": current.session.as_ref().map(|session| session.status.as_str()),
+                "run_id": run.map(|run| &run.id),
+            }))).into_response()));
+        }
+    }
+    Ok(guard)
 }
 
 async fn set_permission(
@@ -1418,11 +1521,15 @@ async fn set_permission(
     headers: HttpHeaderMap,
     Path(id): Path<String>,
     Json(body): Json<PermissionBody>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<Value>, SessionEditError> {
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
     ensure_session(&state, &headers, &session_id)?;
     let mode = PermissionMode::parse(&body.permission_mode)
         .ok_or_else(|| ApiError(format!("unknown permission_mode: {}", body.permission_mode)))?;
+    let _guard = session_edit_guard(&state, &session_id, body.expected_sequence)?;
+    if body.expected_sequence.is_some() {
+        workbench::idle(&state, &session_id)?;
+    }
     state
         .runtime
         .set_permission_mode(&session_id, mode, "user")
@@ -1680,16 +1787,18 @@ async fn set_session_mode(
     headers: HttpHeaderMap,
     Path(id): Path<String>,
     Json(body): Json<ModeBody>,
-) -> Result<Json<SessionJson>, ApiError> {
+) -> Result<Json<SessionJson>, SessionEditError> {
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
     ensure_session(&state, &headers, &session_id)?;
+    let guard = session_edit_guard(&state, &session_id, body.expected_sequence)?;
     workbench::idle(&state, &session_id)?;
     let mode = Mode::parse(&body.mode).map_err(ApiError::from)?;
     state
         .runtime
         .set_session_mode(&session_id, mode)
         .map_err(ApiError::from)?;
-    to_json(&state, &session_id).map(Json)
+    drop(guard);
+    Ok(Json(to_json(&state, &session_id)?))
 }
 
 async fn session_image(
@@ -1884,6 +1993,7 @@ struct RunAccepted {
     session_id: String,
     request_id: String,
     status: String,
+    run_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2399,7 +2509,12 @@ async fn start_session_run(
     if body.prompt.trim().is_empty() {
         return Err(ApiError("prompt is empty".to_owned()));
     }
-    let passport_user_token = current_user(&state, &headers)?.and_then(|user| {
+    let user = current_user(&state, &headers)?;
+    let subject = user
+        .as_ref()
+        .map_or("local", |user| user.id.as_str())
+        .to_owned();
+    let passport_user_token = user.and_then(|user| {
         let token = user
             .passport_app_token
             .filter(|token| !token.trim().is_empty())?;
@@ -2438,6 +2553,8 @@ async fn start_session_run(
         worktree: body.worktree,
         passport_user_token,
         permission,
+        attachments: body.attachments,
+        output_schema: body.output_schema,
         ..RunOptions::default()
     };
     submit_run(
@@ -2446,7 +2563,7 @@ async fn start_session_run(
         body.prompt,
         body.request_id,
         options,
-        false,
+        Some(&subject),
     )
 }
 
@@ -2456,8 +2573,9 @@ fn submit_run(
     prompt: String,
     request_id: Option<String>,
     options: RunOptions,
-    sdk_native_only: bool,
+    subject: Option<&str>,
 ) -> Result<(StatusCode, Json<RunAccepted>), ApiError> {
+    let sdk_native_only = subject.is_none();
     let id = session_id.to_string();
     let request_id = request_id.unwrap_or_else(|| SessionId::generate().to_string());
     let request_key = format!("{id}:{request_id}");
@@ -2474,11 +2592,27 @@ fn submit_run(
         ));
     }
     let mut hasher = sha2::Sha256::new();
-    if sdk_native_only {
-        // Retries with a different execution mode are not equivalent.
+    if let Some(subject) = subject {
+        hasher.update(
+            serde_json::to_vec(&json!({
+                "operation": "local.run.submit",
+                "subject": subject,
+                "prompt": prompt,
+                "mock": options.mock,
+                "interactive": options.interactive,
+                "provider": options.provider,
+                "model": options.model,
+                "permission": options.permission_mode().as_str(),
+                "worktree": options.worktree,
+                "attachments": options.attachments,
+                "output_schema": options.output_schema,
+            }))
+            .map_err(|error| ApiError(error.to_string()))?,
+        );
+    } else {
         hasher.update([u8::from(options.mock)]);
+        hasher.update(prompt.as_bytes());
     }
-    hasher.update(prompt.as_bytes());
     let prompt_hash = format!("{:x}", hasher.finalize());
     if let Some(record) = state
         .runtime
@@ -2487,7 +2621,7 @@ fn submit_run(
     {
         if record.prompt_hash != prompt_hash {
             return Err(ApiError::conflict(
-                "request_id was already used for a different prompt",
+                "request_id was already used with a different request or cannot be verified from the legacy ledger",
             ));
         }
         if record.status == "interrupted" {
@@ -2502,6 +2636,7 @@ fn submit_run(
                 session_id: id,
                 request_id,
                 status,
+                run_id: record.run_id,
             }),
         ));
     }
@@ -2551,6 +2686,8 @@ fn submit_run(
         let monitor_runtime = runtime.clone();
         let monitor_session = session_id.clone();
         let monitor_request_id = request_id_for_task.clone();
+        let execution_id = RunId::generate();
+        let monitor_run = execution_id.clone();
         let (monitor_stop, monitor_stop_rx) = std::sync::mpsc::channel::<()>();
         let monitor = std::thread::spawn(move || {
             loop {
@@ -2558,14 +2695,15 @@ fn submit_run(
                     break;
                 }
                 match receiver.recv_timeout(Duration::from_millis(50)) {
-                    Ok(event) if event.session_id == monitor_session => {
-                        if event.event_type == "run.created"
-                            && let Some(run_id) = event.run_id.as_ref()
-                        {
+                    Ok(event)
+                        if event.session_id == monitor_session
+                            && event.run_id.as_ref() == Some(&monitor_run) =>
+                    {
+                        if event.event_type == "run.created" {
                             let _ = monitor_runtime.finish_run_request(
                                 &monitor_session,
                                 &monitor_request_id,
-                                Some(run_id.as_str()),
+                                Some(monitor_run.as_str()),
                                 "running",
                             );
                         }
@@ -2585,9 +2723,21 @@ fn submit_run(
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if sdk_native_only {
                 // Never dispatch SDK traffic through an external harness.
-                runtime.run(&session_id, &prompt, &cancel, &options)
+                runtime.run_with_id(
+                    &session_id,
+                    execution_id.clone(),
+                    &prompt,
+                    &cancel,
+                    &options,
+                )
             } else {
-                runtime.run_foreground(&session_id, &prompt, &cancel, &options)
+                runtime.run_foreground_with_id(
+                    &session_id,
+                    execution_id.clone(),
+                    &prompt,
+                    &cancel,
+                    &options,
+                )
             }
         }));
         let _ = monitor_stop.send(());
@@ -2605,14 +2755,26 @@ fn submit_run(
                 "failed"
             }
         };
-        let run_id = runtime
+        let run = runtime
             .show_session(&session_id)
             .ok()
-            .and_then(|projection| projection.runs.last().map(|run| run.id.to_string()));
+            .and_then(|projection| {
+                projection
+                    .runs
+                    .into_iter()
+                    .find(|run| run.id == execution_id)
+            });
+        let terminal_status = match run.as_ref().map(|run| run.status) {
+            Some(blora_types::RunStatus::Completed) => "succeeded",
+            Some(blora_types::RunStatus::Failed) => "failed",
+            Some(blora_types::RunStatus::Cancelled) => "cancelled",
+            Some(_) => "interrupted",
+            None => terminal_status,
+        };
         if let Err(error) = runtime.finish_run_request(
             &session_id,
             &request_id_for_task,
-            run_id.as_deref(),
+            run.as_ref().map(|run| run.id.as_str()),
             terminal_status,
         ) {
             tracing::error!(session_id = %session_id, error = %error, "failed to persist terminal run request state");
@@ -2624,6 +2786,7 @@ fn submit_run(
             session_id: id,
             request_id,
             status: "accepted".to_owned(),
+            run_id: None,
         }),
     ))
 }
@@ -4714,6 +4877,7 @@ mod tests {
             false,
             std::future::pending(),
             "control-token".to_owned(),
+            "test-instance".to_owned(),
         )
         .await
         .unwrap_err();
@@ -6625,6 +6789,50 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_mode_rejects_stale_sequence_without_overwriting_the_winner() {
+        let harness = OAuthHarness::new(false).await;
+        let (status, _, body) = harness
+            .request("/api/sessions", "", Some(json!({})), "")
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let initial: Value = serde_json::from_str(&body).unwrap();
+        let id = initial["id"].as_str().unwrap();
+        let sequence = initial["last_sequence"].as_u64().unwrap();
+        let path = format!("/api/sessions/{id}/mode");
+        let first = harness.request(
+            &path,
+            "",
+            Some(json!({"mode":"agent", "expected_sequence":sequence})),
+            "",
+        );
+        let second = harness.request(
+            &path,
+            "",
+            Some(json!({"mode":"work", "expected_sequence":sequence})),
+            "",
+        );
+        let (first, second) = tokio::join!(first, second);
+        let (winner, stale) = if first.0 == 200 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(winner.0, 200, "{}", winner.2);
+        assert_eq!(stale.0, 409, "{}", stale.2);
+        let winner: Value = serde_json::from_str(&winner.2).unwrap();
+        let conflict: Value = serde_json::from_str(&stale.2).unwrap();
+        assert_eq!(conflict["code"], "stale_session_sequence");
+        assert_eq!(conflict["session_id"], id);
+        assert_eq!(conflict["current_sequence"], winner["last_sequence"]);
+        assert_eq!(conflict["current_state"], winner["status"]);
+        let (_, _, body) = harness
+            .request(&format!("/api/sessions/{id}"), "", None, "")
+            .await;
+        let current: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(current["mode"], winner["mode"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_fork_archive_resume_routes_persist_expected_events() {
         let h = OAuthHarness::new(false).await;
         let (status, _, body) = h
@@ -8256,6 +8464,19 @@ mod tests {
             .await;
         assert_eq!(first_status, 202, "{first_body}");
         let first: serde_json::Value = serde_json::from_str(&first_body).unwrap();
+        assert!(first["run_id"].is_null());
+        for (field, value) in [
+            ("worktree", json!(true)),
+            ("model", json!("other-model")),
+            ("permission_mode", json!("plan")),
+        ] {
+            let mut changed = request.clone();
+            changed[field] = value;
+            let (status, _, body) = h
+                .request(&format!("/api/sessions/{id}/runs"), "", Some(changed), "")
+                .await;
+            assert_eq!(status, 409, "{field}: {body}");
+        }
         let (retry_status, _, retry_body) = h
             .request(
                 &format!("/api/sessions/{id}/runs"),

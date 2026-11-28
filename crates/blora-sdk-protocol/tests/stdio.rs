@@ -131,6 +131,25 @@ fn initialize_requires_explicit_provider_kind() {
 }
 
 #[test]
+fn initialize_rejects_unknown_protocol_version() {
+    let mut peer = Peer::start();
+    let response = initialize(
+        &mut peer,
+        json!({"protocolVersion":"2.0","profile":"web","provider":{"kind":"mock"}}),
+    );
+    assert_eq!(
+        response["error"]["data"]["kind"],
+        "protocol_version_unsupported"
+    );
+    let response = initialize(
+        &mut peer,
+        json!({"protocolVersion":"1.0","profile":"web","provider":{"kind":"mock"}}),
+    );
+    assert_eq!(response["result"]["protocolVersion"], "1.0");
+    peer.shutdown();
+}
+
+#[test]
 fn basic_chat_events_and_repeat_run_wait() {
     let mut peer = Peer::start();
     assert!(initialize(&mut peer, json!({
@@ -159,6 +178,75 @@ fn basic_chat_events_and_repeat_run_wait() {
         let response = peer.response(id);
         assert_eq!(response["result"]["status"], "completed", "{response}");
     }
+    peer.shutdown();
+}
+
+#[test]
+fn single_completion_returns_tool_calls_without_running_tools() {
+    let mut peer = Peer::start();
+    initialize(
+        &mut peer,
+        json!({
+            "protocolVersion":"1.0","profile":"web",
+            "provider":{"kind":"scripted","completions":[{
+                "text":"reviewing",
+                "tool_calls":[{"id":"call_list","name":"list_models","arguments":"{}"}],
+                "input_tokens":9,"output_tokens":3,"cached_tokens":2,"finish_reason":"tool_calls"
+            }]},
+            "hostTools":[{"name":"list_models","readOnly":true}]
+        }),
+    );
+    peer.send(json!({"jsonrpc":"2.0","id":2,"method":"completion.create","params":{
+        "model":"test-model",
+        "messages":[{"role":"user","content":"list models"}],
+        "tools":[{"name":"list_models","description":"List models","parameters":{"type":"object"}}]
+    }}));
+    let result = peer.response(2)["result"].clone();
+    assert_eq!(result["completion"]["finish_reason"], "tool_calls");
+    assert_eq!(result["completion"]["tool_calls"][0]["name"], "list_models");
+    assert_eq!(result["completion"]["input_tokens"], 9);
+    assert_eq!(result["completion"]["cached_tokens"], 2);
+    assert!(
+        result["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "tool_call")
+    );
+    peer.shutdown();
+}
+
+#[test]
+fn completion_rejects_invalid_tool_choice_and_approval_decisions_fail_closed() {
+    let mut peer = Peer::start();
+    initialize(
+        &mut peer,
+        json!({
+            "protocolVersion":"1.0","profile":"web",
+            "provider":{"kind":"scripted","completions":[{"text":"ok","finish_reason":"stop"}]}
+        }),
+    );
+    peer.send(
+        json!({"jsonrpc":"2.0","id":2,"method":"completion.create","params":{
+            "model":"test-model",
+            "messages":[{"role":"user","content":"hello"}],
+            "toolChoice":{"kind":"unknown"}
+        }}),
+    );
+    let invalid_choice = peer.response(2);
+    assert_eq!(invalid_choice["error"]["data"]["kind"], "invalid_config");
+
+    peer.send(json!({"jsonrpc":"2.0","id":3,"method":"session.create","params":{}}));
+    let session = peer.response(3)["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    peer.send(
+        json!({"jsonrpc":"2.0","id":4,"method":"approval.resolve","params":{
+            "sessionId":session,"approvalId":"ap_invalid","decision":"perhaps"
+        }}),
+    );
+    assert_eq!(peer.response(4)["error"]["data"]["kind"], "invalid_config");
     peer.shutdown();
 }
 

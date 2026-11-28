@@ -4,7 +4,9 @@
 //! Embeddable Blora Agent SDK.
 //!
 //! The facade runs the existing `blora-runtime` Agent Loop in-process and
-//! deliberately does not depend on the CLI, TUI, or web server.
+//! deliberately does not depend on the CLI, TUI, or web server. Hosts which
+//! own their own tool loop can use [`ModelClient`] for one completion without
+//! dispatching returned tool calls.
 //!
 //! ```no_run
 //! use blora_sdk::{Agent, Profile, ProviderConfig, Storage};
@@ -20,6 +22,10 @@
 //! println!("{:?}: {}", outcome.status, outcome.final_text);
 //! # Ok::<(), blora_sdk::SdkError>(())
 //! ```
+//!
+//! Hosts that need to combine custom tools, manual approvals, and a durable
+//! host-owned store can start from the `host_composition` example. Reopening a
+//! session restores its event history; it does not resume an in-flight run.
 
 mod agent;
 mod error;
@@ -31,6 +37,9 @@ mod run;
 mod tool;
 
 pub use agent::{Agent, AgentBuilder, Session, SessionSpec, Storage};
+pub use blora_model::{
+    ChatMessage, Completion, Provider, StreamEvent, ToolCall, ToolChoice, ToolDeclaration,
+};
 pub use error::{Result, SdkError};
 pub use events::EventStream;
 pub use extensions::{
@@ -38,7 +47,7 @@ pub use extensions::{
 };
 pub use profile::Profile;
 pub use provider::ProviderConfig;
-pub use run::{RunHandle, RunOutcome, RunRequest, Usage};
+pub use run::{CompletionRequestSpec, ModelClient, RunHandle, RunOutcome, RunRequest, Usage};
 pub use tool::{FnTool, Tool, ToolCallContext, ToolDefinition, ToolError, tool};
 
 /// Re-exported canonical types used by SDK consumers.

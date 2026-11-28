@@ -17,12 +17,14 @@ const API_VERSION: u64 = 1;
 struct Discovery {
     endpoint: String,
     protocol_version: u64,
+    instance_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
     base_url: String,
     agent: ureq::Agent,
+    instance_id: Option<String>,
     bearer_token: Option<String>,
     control_token: Option<String>,
 }
@@ -32,6 +34,7 @@ pub struct Health {
     pub service: String,
     pub protocol_version: u64,
     pub status: String,
+    pub instance_id: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
@@ -67,6 +70,7 @@ pub struct RunReceipt {
     pub session_id: String,
     pub request_id: String,
     pub status: String,
+    pub run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -323,14 +327,22 @@ impl DaemonClient {
                 .and_then(|()| blora_types::restrict_private_path(&token_path, false))
                 .map_err(|error| DaemonClientError::Decode(error.to_string()))?;
         }
-        Self::verify_endpoint(endpoint)?;
+        let probe = Self::connect(endpoint)?;
+        if discovery.instance_id.is_some() && discovery.instance_id != probe.instance_id {
+            return Err(DaemonClientError::Decode(
+                "daemon discovery does not match the listening instance".to_owned(),
+            ));
+        }
         let token = std::fs::read_to_string(token_path)
             .map_err(|error| DaemonClientError::Transport(error.to_string()))?;
+        if discovery.instance_id.is_some() {
+            return Ok(Self {
+                bearer_token: Some(token.clone()),
+                control_token: Some(token),
+                ..probe
+            });
+        }
         Self::connect_with_tokens(endpoint, Some(token.clone()), Some(token))
-    }
-
-    fn verify_endpoint(endpoint: SocketAddr) -> Result<(), DaemonClientError> {
-        Self::connect_with_tokens(endpoint, None, None).map(|_| ())
     }
 
     pub fn connect(endpoint: SocketAddr) -> Result<Self, DaemonClientError> {
@@ -352,12 +364,14 @@ impl DaemonClient {
         if !endpoint.ip().is_loopback() {
             return Err(DaemonClientError::NonLoopback);
         }
-        let client = Self {
+        let mut client = Self {
             base_url: format!("http://{endpoint}"),
             agent: ureq::AgentBuilder::new()
+                .redirects(0)
                 .timeout_connect(Duration::from_secs(2))
                 .timeout_read(Duration::from_secs(30))
                 .build(),
+            instance_id: None,
             control_token,
             bearer_token,
         };
@@ -393,6 +407,7 @@ impl DaemonClient {
                 missing.join(", ")
             )));
         }
+        client.instance_id = health.instance_id;
         Ok(client)
     }
 
@@ -414,6 +429,7 @@ impl DaemonClient {
         let request = self
             .agent
             .post(&format!("{}/daemon/stop", self.base_url))
+            .timeout(Duration::from_secs(35))
             .set("X-Blora-Daemon-Control", token);
         self.decode(request.send_json(serde_json::json!({"stop_running":stop_running})))
     }
@@ -447,9 +463,18 @@ impl DaemonClient {
         session_id: &str,
         harness: &str,
     ) -> Result<Value, DaemonClientError> {
+        self.set_session_harness_at(session_id, harness, None)
+    }
+
+    pub(crate) fn set_session_harness_at(
+        &self,
+        session_id: &str,
+        harness: &str,
+        expected_sequence: Option<u64>,
+    ) -> Result<Value, DaemonClientError> {
         self.post_json(
             &format!("/api/sessions/{session_id}/harness"),
-            &serde_json::json!({"harness":harness}),
+            &serde_json::json!({"harness":harness,"expected_sequence":expected_sequence}),
         )
     }
 
@@ -459,9 +484,19 @@ impl DaemonClient {
         provider: &str,
         model: &str,
     ) -> Result<Value, DaemonClientError> {
+        self.set_session_routing_at(session_id, provider, model, None)
+    }
+
+    pub(crate) fn set_session_routing_at(
+        &self,
+        session_id: &str,
+        provider: &str,
+        model: &str,
+        expected_sequence: Option<u64>,
+    ) -> Result<Value, DaemonClientError> {
         self.post_json(
             &format!("/api/sessions/{session_id}/routing"),
-            &serde_json::json!({"provider":provider,"model":model}),
+            &serde_json::json!({"provider":provider,"model":model,"expected_sequence":expected_sequence}),
         )
     }
 
@@ -470,9 +505,18 @@ impl DaemonClient {
         session_id: &str,
         mode: &str,
     ) -> Result<Value, DaemonClientError> {
+        self.set_session_mode_at(session_id, mode, None)
+    }
+
+    pub(crate) fn set_session_mode_at(
+        &self,
+        session_id: &str,
+        mode: &str,
+        expected_sequence: Option<u64>,
+    ) -> Result<Value, DaemonClientError> {
         self.post_json(
             &format!("/api/sessions/{session_id}/mode"),
-            &serde_json::json!({"mode":mode}),
+            &serde_json::json!({"mode":mode,"expected_sequence":expected_sequence}),
         )
     }
 

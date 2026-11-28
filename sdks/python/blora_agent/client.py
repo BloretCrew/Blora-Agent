@@ -9,6 +9,7 @@ import queue
 import shutil
 import subprocess
 import threading
+from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 _END = object()
@@ -22,17 +23,27 @@ class BloraError(Exception):
         self.data = data
 
 
-def _binary_from(options: dict[str, Any]) -> str:
+def _binary_from(options: dict[str, Any]) -> tuple[str, Optional[str]]:
     explicit = options.get("binary_path")
     if explicit:
-        return explicit
+        return explicit, None
     env = os.environ.get("BLORA_BIN")
     if env:
-        return env
+        return env, None
+    package = Path(__file__).with_name("_cli")
+    if package.exists():
+        binary = package / ("blora.exe" if os.name == "nt" else "blora")
+        try:
+            release = json.loads((package / "release.json").read_text(encoding="utf-8"))
+            if not binary.is_file() or not os.access(binary, os.X_OK) or not isinstance(release["version"], str):
+                raise ValueError("missing binary or version")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise BloraError("invalid packaged CLI; set binary_path or BLORA_BIN to override") from error
+        return str(binary), release["version"]
     found = shutil.which("blora")
     if found:
-        return found
-    raise BloraError("blora binary not found; set BLORA_BIN or binary_path")
+        return found, None
+    raise BloraError("Blora CLI not found; install a supported platform wheel or set binary_path, BLORA_BIN or PATH")
 
 
 def _normalize_tool_result(value: Any) -> dict[str, Any]:
@@ -155,24 +166,36 @@ class Agent:
 
     @classmethod
     def start(cls, **options: Any) -> "Agent":
-        binary = _binary_from(options)
+        binary, version = _binary_from(options)
         command = [binary, "sdk", "--stdio"]
         if options.get("allow_test_provider") or (
             isinstance(options.get("provider"), dict)
             and options["provider"].get("kind") == "scripted"
         ):
             command.append("--allow-test-provider")
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=None,
-            text=True,
-            bufsize=1,
-        )
-        agent = cls(process, options)
-        agent._initialize()
-        return agent
+        try:
+            process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                text=True, encoding="utf-8", bufsize=1,
+            )
+        except OSError as error:
+            raise BloraError(f"Blora CLI could not start: {error}") from error
+        try:
+            agent = cls(process, options)
+            result = agent._initialize()
+            if (not isinstance(result, dict) or result.get("protocolVersion") != "1.0"
+                    or result.get("eventSchemaVersion") != 1
+                    or (version is not None and (result.get("serverInfo") or {}).get("version") != version)):
+                raise BloraError("incompatible Blora CLI version, protocol or event schema")
+            return agent
+        except BaseException:
+            process.kill()
+            process.wait()
+            if "agent" in locals():
+                agent._dispatch.put(_END)
+            process.stdin.close()
+            process.stdout.close()
+            raise
 
     def __init__(self, process: subprocess.Popen[str], options: dict[str, Any]) -> None:
         self._process = process
@@ -180,6 +203,7 @@ class Agent:
         self._pending: dict[Any, queue.Queue[Any]] = {}
         self._next_id = 1
         self._lock = threading.Lock()
+        self._exited = False
         self._closed = False
         self._runs: dict[str, Run] = {}
         self._buffered: dict[str, list[dict[str, Any]]] = {}
@@ -225,7 +249,11 @@ class Agent:
                 "persistence": self._options.get("persistence", {"kind": "memory"}),
                 "provider": self._options.get("provider", {"kind": "mock"}),
                 "workspace": self._options.get("workspace"),
-                "callbacks": self._options.get("callbacks"),
+                "callbacks": {
+                    **({"approval": "manual"} if self._options.get("on_approval") else {}),
+                    **({"question": "manual"} if self._options.get("on_question") else {}),
+                    **(self._options.get("callbacks") or {}),
+                },
                 **({"search": self._options["search"]} if self._options.get("search") is not None else {}),
                 **({"fetch": self._options["fetch"]} if self._options.get("fetch") is not None else {}),
                 "hostTools": tools,
@@ -245,18 +273,21 @@ class Agent:
         except Exception:
             pass
         try:
-            if self._process.stdout is not None:
-                self._process.stdout.close()
-        except Exception:
-            pass
-        try:
             self._process.wait(timeout=6)
         except subprocess.TimeoutExpired:
             self._process.kill()
             self._process.wait(timeout=2)
+        if self._process.stdout is not None:
+            self._process.stdout.close()
         self._dispatch.put(_END)
         for subscription in self._subscriptions.values():
             subscription["queue"].put(_END)
+
+    # -- model completion ----------------------------------------------
+
+    def complete(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Perform one provider request without dispatching returned tools."""
+        return self._request("completion.create", request)
 
     # -- sessions ------------------------------------------------------
 
@@ -277,9 +308,9 @@ class Agent:
     # -- transport -----------------------------------------------------
 
     def _request(self, method: str, params: Optional[dict[str, Any]] = None) -> Any:
-        if self._closed:
-            raise BloraError("agent is closed")
         with self._lock:
+            if self._closed or self._exited:
+                raise BloraError("agent is closed or Blora SDK exited")
             request_id = self._next_id
             self._next_id += 1
             waiter: queue.Queue[Any] = queue.Queue()
@@ -292,7 +323,7 @@ class Agent:
                 "params": params or {},
             })
             try:
-                result = waiter.get(timeout=310)
+                result = waiter.get(timeout=10 if method in {"initialize", "agent.shutdown"} else 310)
             except queue.Empty as error:
                 raise BloraError(f"request {method} timed out") from error
         except Exception:
@@ -344,6 +375,20 @@ class Agent:
         self._request("session.archive", {"sessionId": session_id})
 
     def _read_loop(self) -> None:
+        try:
+            self._read_messages()
+        finally:
+            with self._lock:
+                self._exited = True
+                for waiter in self._pending.values():
+                    waiter.put({"__error__": {"message": "Blora SDK exited"}})
+            self._dispatch.put(_END)
+            for run in list(self._runs.values()):
+                run._end()
+            for subscription in list(self._subscriptions.values()):
+                subscription["queue"].put(_END)
+
+    def _read_messages(self) -> None:
         assert self._process.stdout is not None
         for line in self._process.stdout:
             if not line.strip():
@@ -372,11 +417,14 @@ class Agent:
             for subscription in self._subscriptions.values():
                 if subscription["session_id"] == event.get("session_id"):
                     subscription["queue"].put(event)
-            run = self._runs.get(event.get("run_id"))
+            run_id = event.get("run_id")
+            if not run_id:
+                return
+            run = self._runs.get(run_id)
             if run is not None:
                 run._push(event)
             else:
-                self._buffered.setdefault(event.get("run_id"), []).append(event)
+                self._buffered.setdefault(run_id, []).append(event)
         elif method == "run.finished":
             run = self._runs.get(params.get("runId"))
             if run is not None:

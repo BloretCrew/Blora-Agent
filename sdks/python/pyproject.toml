@@ -20,7 +20,12 @@ Repository = "https://github.com/BloretCrew/Blora-Agent"
 
 [tool.hatch.build.targets.wheel]
 packages = ["blora_agent"]
-artifacts = ["blora_agent/py.typed"]
+artifacts = ["blora_agent/py.typed", "blora_agent/*.pyi"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+
+[tool.hatch.build.targets.sdist]
+include = ["/blora_agent", "/hatch_build.py", "/LICENSE", "/README.md", "/pyproject.toml", "/tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

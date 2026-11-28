@@ -407,15 +407,15 @@ impl Worker {
                     }
                 }
                 Command::Mode(id, mode) => {
-                    self.active(&id)?;
+                    let sequence = self.active(&id)?.projection.last_sequence;
                     self.client
-                        .set_session_mode(id.as_str(), mode.as_str())
+                        .set_session_mode_at(id.as_str(), mode.as_str(), Some(sequence))
                         .map_err(text)?;
                 }
                 Command::Harness(id, harness) => {
-                    self.active(&id)?;
+                    let sequence = self.active(&id)?.projection.last_sequence;
                     self.client
-                        .set_session_harness(id.as_str(), harness.as_str())
+                        .set_session_harness_at(id.as_str(), harness.as_str(), Some(sequence))
                         .map_err(text)?;
                 }
                 Command::Approval(id, approval, allow) => {
@@ -694,8 +694,14 @@ impl Worker {
                             let (provider, model) = args
                                 .split_once(' ')
                                 .ok_or("用法：/route <provider> <model>")?;
+                            let sequence = self.active(&id)?.projection.last_sequence;
                             self.client
-                                .set_session_routing(id.as_str(), provider, model.trim())
+                                .set_session_routing_at(
+                                    id.as_str(),
+                                    provider,
+                                    model.trim(),
+                                    Some(sequence),
+                                )
                                 .map_err(text)?;
                             "已更新会话模型路由".into()
                         }

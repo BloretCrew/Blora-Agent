@@ -4,11 +4,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use blora_model::{Completion, MockProvider, ToolCall};
+use blora_model::{Completion, MockProvider, StreamEvent, ToolCall};
 use blora_sdk::{
-    Agent, ApprovalPolicy, KnownPayload, Profile, ProviderConfig, RunStatus, SdkError, Storage,
-    ToolOutcome, tool,
+    Agent, ApprovalPolicy, ChatMessage, CompletionRequestSpec, KnownPayload, ModelClient, Profile,
+    ProviderConfig, RunStatus, SdkError, Storage, ToolDeclaration, ToolOutcome, tool,
 };
+use blora_storage::SqliteStore;
 use serde_json::json;
 
 fn walk(root: &std::path::Path) -> Vec<String> {
@@ -78,6 +79,166 @@ fn basic_chat_completes() {
     let outcome = session.run_blocking("hello").unwrap();
     assert_eq!(outcome.status, RunStatus::Completed);
     assert_eq!(outcome.final_text, "Hello from SDK");
+}
+
+#[test]
+fn model_client_returns_tool_calls_without_dispatching_them() {
+    let provider = mock_with(vec![Completion {
+        text: "checking models".to_owned(),
+        tool_calls: vec![ToolCall {
+            id: "call_list".to_owned(),
+            name: "list_models".to_owned(),
+            arguments: "{}".to_owned(),
+        }],
+        input_tokens: 11,
+        output_tokens: 4,
+        cached_tokens: 2,
+        finish_reason: "tool_calls".to_owned(),
+    }]);
+    let client = ModelClient::new(provider);
+    let mut streamed = Vec::new();
+    let completion = client
+        .complete(
+            CompletionRequestSpec::new(
+                "crewrouter-model",
+                vec![ChatMessage::text("user", "list models")],
+            )
+            .tools(vec![ToolDeclaration {
+                name: "list_models".to_owned(),
+                description: "List available models".to_owned(),
+                parameters: json!({"type":"object"}),
+            }]),
+            &blora_sdk::CancelToken::new(),
+            &mut |event| {
+                streamed.push(event);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    assert_eq!(completion.text, "checking models");
+    assert_eq!(completion.tool_calls.len(), 1);
+    assert_eq!(completion.tool_calls[0].name, "list_models");
+    assert_eq!(completion.input_tokens, 11);
+    assert_eq!(completion.output_tokens, 4);
+    assert_eq!(completion.cached_tokens, 2);
+    assert_eq!(completion.finish_reason, "tool_calls");
+    assert!(
+        streamed.iter().any(
+            |event| matches!(event, StreamEvent::ToolCall(call) if call.name == "list_models")
+        )
+    );
+}
+
+#[test]
+fn persistent_store_reopens_session_and_event_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host-owned.sqlite");
+    let store = Arc::new(SqliteStore::open(&path).unwrap());
+    let agent = Agent::builder()
+        .profile(Profile::web())
+        .provider(ProviderConfig::custom(mock_with(vec![text_completion(
+            "saved history",
+        )])))
+        .store(store.clone())
+        .auto_title(false)
+        .build()
+        .unwrap();
+    let session = agent.create_session().unwrap();
+    let session_id = session.id().clone();
+    assert_eq!(
+        session.run_blocking("persist this").unwrap().final_text,
+        "saved history"
+    );
+    let sequence = session.last_sequence().unwrap();
+    agent.shutdown().unwrap();
+    drop(session);
+    drop(agent);
+    drop(store);
+
+    let reopened_store = Arc::new(SqliteStore::open(&path).unwrap());
+    let reopened = Agent::builder()
+        .profile(Profile::web())
+        .provider(ProviderConfig::mock())
+        .store(reopened_store)
+        .auto_title(false)
+        .build()
+        .unwrap();
+    let resumed = reopened.resume_session(&session_id).unwrap();
+    assert!(resumed.last_sequence().unwrap() >= sequence);
+    let mut stream = resumed.events_from(0);
+    let mut events = Vec::new();
+    while let Some(event) = stream.next_event().unwrap() {
+        events.push(event);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    assert!(resumed.projection().unwrap().transcript.iter().any(
+        |item| matches!(item, blora_sdk::TranscriptItem::Assistant { text, .. } if text == "saved history")
+    ));
+}
+
+#[test]
+fn manual_approval_can_be_observed_and_resolved_by_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tool_calls = calls.clone();
+    let write_tool = tool(
+        "set_value",
+        "Set a value",
+        json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
+        false,
+        move |_ctx, args| {
+            tool_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutcome::text(
+                args["value"].as_str().unwrap_or_default(),
+            ))
+        },
+    );
+    let provider = mock_with(vec![
+        tool_completion("set_value", json!({"value":"approved"})),
+        text_completion("done"),
+    ]);
+    let agent = Agent::builder()
+        .profile(Profile::full())
+        .workspace(dir.path())
+        .storage(Storage::memory())
+        .provider(ProviderConfig::custom(provider))
+        .tool(write_tool)
+        .approval_policy(ApprovalPolicy::Manual {
+            timeout: Some(std::time::Duration::from_secs(2)),
+        })
+        .auto_title(false)
+        .build()
+        .unwrap();
+    let session = agent.create_session().unwrap();
+    let run = session.run("set value").unwrap();
+    let session_id = session.id().clone();
+    let runtime = agent.runtime().clone();
+    let worker = std::thread::spawn(move || run.wait().unwrap());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let approval = loop {
+        let pending = runtime.pending_approvals(&session_id).unwrap();
+        if let Some(approval) = pending.into_iter().next() {
+            break approval;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "approval was not recorded"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(approval.capability, "set_value");
+    assert_eq!(approval.status, "pending");
+    session.resolve_approval(&approval.id, false).unwrap();
+    let outcome = worker.join().unwrap();
+    assert_eq!(outcome.status, RunStatus::Completed);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.pending_approvals(&session_id).unwrap().len(), 0);
 }
 
 #[test]

@@ -10,8 +10,10 @@ is GPL-3.0-or-later; use the stdio sidecar protocol for Node.js and Python.
 blora-sdk = { git = "https://github.com/BloretCrew/Blora-Agent" }
 ```
 
-The first release is a workspace-coupled SDK; its internal crates are not yet
-published independently to crates.io.
+Pin `rev` to a tested commit for deployment. This is a workspace-coupled SDK:
+independent crates.io publication requires versioned internal dependencies and
+publishing them in dependency order, then testing the resolved registry graph
+from a clean consumer project. The Git dependency works without that publication.
 
 ## Web/chat profile
 
@@ -35,10 +37,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The web profile creates a private temporary workspace, defaults to in-memory
+The web profile defaults to a private temporary workspace and in-memory
 SQLite, disables shell/filesystem/process tools and global `~/.blora` discovery,
 and uses `AllowReadOnly` approvals plus dismissed questions. Provider credentials
 must be supplied explicitly; the SDK never silently falls back to a mock provider.
+File-backed web storage uses a sibling `<database>.workspace` directory so a
+reopened session can continue after process exit. Keep the database and workspace
+together, and restrict access to both.
 
 ## Register a host tool
 
@@ -82,7 +87,19 @@ handle cancels the run unless `detach()` was called.
 
 ## Storage and licensing
 
-`Storage::memory()` and `Storage::file(path)` use SQLite. The separate
-`Store` trait describes the first custom-storage seam; custom stores are not yet
-wired into the Agent builder in this release. Rust linking and distribution are
-subject to GPL-3.0-or-later; Node/Python use a process boundary instead.
+`Storage::memory()` and `Storage::file(path)` use SQLite. For a host store,
+`Agent::builder().store(Arc::new(custom_store))` supplies a `Store` directly to
+the runtime and takes precedence over built-in storage. Rust linking and
+distribution are subject to GPL-3.0-or-later; Node/Python use a process boundary.
+
+For a trusted local workspace, use `Profile::full()`, call `workspace(path)`
+and `sqlite(database)`, and install a host `ApprovalPolicy` explicitly. Keep the
+session ID returned by `session.id()` and reuse it with `agent.open_session(&id)`
+after restart. `session.event_page(cursor, 100)` provides bounded replay from
+the canonical event log. Do not automatically rerun prompts after a crash:
+previously requested tools may already have side effects.
+
+See [`host_composition.rs`](../../crates/blora-sdk/examples/host_composition.rs)
+for a complete example of custom storage, tool registration and session replay.
+If the host owns the entire loop, use `ModelClient` for a single provider
+completion and dispatch any returned tools in the host.

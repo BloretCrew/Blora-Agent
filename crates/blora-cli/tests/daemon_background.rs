@@ -28,6 +28,68 @@ impl Drop for DaemonHome {
 }
 
 #[test]
+fn concurrent_interactive_cold_starts_share_one_daemon() {
+    let temp = tempfile::tempdir().unwrap();
+    let daemon = DaemonHome {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_blora")),
+        home: temp.path().join("home"),
+    };
+    let start = |args: &[&str]| {
+        Command::new(&daemon.binary)
+            .arg("--home")
+            .arg(&daemon.home)
+            .arg("--workspace")
+            .arg(temp.path())
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = start(&[]);
+    let second = start(&["daemon", "attach"]);
+    let outputs = [
+        first.wait_with_output().unwrap(),
+        second.wait_with_output().unwrap(),
+    ];
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(
+                |output| String::from_utf8_lossy(&output.stdout).contains("started in background")
+            )
+            .count(),
+        1
+    );
+    for output in outputs {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("background daemon exited"), "{stderr}");
+    }
+    let discovery: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(daemon.home.join("daemon.json")).unwrap()).unwrap();
+    let endpoint = discovery["endpoint"].as_str().unwrap();
+    let health: serde_json::Value = ureq::get(&format!("http://{endpoint}/health"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(discovery["instance_id"], health["instance_id"]);
+    let status = daemon.command(&["daemon", "status", "--json"]);
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["pid"], discovery["pid"]);
+    assert_eq!(status["endpoint"], discovery["endpoint"]);
+    assert!(daemon.home.join("state.sqlite").is_file());
+    assert!(daemon.command(&["daemon", "stop"]).status.success());
+    assert!(daemon.command(&["session", "list"]).status.success());
+}
+
+#[test]
 fn daemon_startup_recovers_crash_left_request_and_survives_process_sigkill_restart() {
     use blora_runtime::Runtime;
     use blora_storage::{CreateSession, SqliteStore};

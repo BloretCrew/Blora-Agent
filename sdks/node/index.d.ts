@@ -37,8 +37,33 @@ export interface ToolDefinition {
   handler?: (args: Record<string, unknown>) => unknown | Promise<unknown>;
 }
 
+export interface CompletionRequest {
+  model: string;
+  messages: Array<Record<string, unknown>>;
+  tools?: Array<Record<string, unknown>>;
+  maxOutputTokens?: number;
+  cacheKey?: string;
+  responseFormat?: { name: string; schema: unknown; strict?: boolean };
+  toolChoice?: { kind: "auto" | "required" | "none" } | { kind: "tool"; name: string };
+  capabilities?: Record<string, unknown>;
+}
+
+export interface CompletionResult {
+  completion: {
+    text: string;
+    tool_calls: Array<{ id: string; name: string; arguments: string }>;
+    input_tokens: number;
+    output_tokens: number;
+    cached_tokens: number;
+    finish_reason: string;
+  };
+  /** Post-completion stream trace; not a live event iterator. */
+  events: Array<Record<string, unknown>>;
+}
+
 export interface AgentOptions {
   binaryPath?: string;
+  requestTimeoutMs?: number;
   profile?: "full" | "web" | "read-only";
   persistence?: { kind: "memory" } | { kind: "file"; path: string };
   provider?: ProviderConfig;
@@ -93,7 +118,7 @@ export class Session {
     outputSchema?: unknown;
     attachments?: unknown[];
   }): Promise<Run>;
-  events(afterSequence?: number): Promise<EventEnvelope[]>;
+  events(afterSequence?: number, options?: { limit?: number }): Promise<EventEnvelope[]>;
   project(): Promise<unknown>;
   resolveApproval(approvalId: string, allow: boolean): Promise<void>;
   answerInput(requestId: string, answer: string | null): Promise<void>;
@@ -111,6 +136,7 @@ export class Agent {
   openSession(sessionId: string): Promise<Session>;
   listSessions(): Promise<unknown[]>;
   request(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  completion(request: CompletionRequest): Promise<CompletionResult>;
   close(): Promise<void>;
 }
 
