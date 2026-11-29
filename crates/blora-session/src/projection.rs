@@ -11,6 +11,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::machine::transition_run;
+mod run_projection;
+use run_projection::{
+    apply_run_transition, run_mut, session_mut, set_run_status, touch_run, touch_session,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -896,80 +900,6 @@ fn find_tool_mut<'a>(
 }
 
 /// Move a non-terminal run to `status` (used for waiting on user input).
-fn set_run_status(
-    projection: &mut SessionProjection,
-    event: &EventEnvelope,
-    status: RunStatus,
-) -> Result<()> {
-    if event.run_id.is_none() {
-        return Ok(());
-    }
-    let run = run_mut(projection, event)?;
-    if !run.status.is_terminal() {
-        run.status = status;
-    }
-    run.updated_at = event.timestamp;
-    Ok(())
-}
-
-fn apply_run_transition(
-    projection: &mut SessionProjection,
-    event: &EventEnvelope,
-    payload: &KnownPayload,
-) -> Result<()> {
-    if event.run_id.is_none() {
-        return Ok(());
-    }
-    let run = run_mut(projection, event)?;
-    if let Some(next) = transition_run(run.status, payload)? {
-        run.status = next;
-        run.updated_at = event.timestamp;
-        if let KnownPayload::RunStarted(started) = payload {
-            if started.model.is_some() {
-                run.model.clone_from(&started.model);
-            }
-            run.turn_id.clone_from(&event.turn_id);
-        }
-    }
-    Ok(())
-}
-
-fn touch_run(projection: &mut SessionProjection, event: &EventEnvelope) -> Result<()> {
-    if event.run_id.is_none() {
-        return Ok(());
-    }
-    let run = run_mut(projection, event)?;
-    run.updated_at = event.timestamp;
-    Ok(())
-}
-
-fn touch_session(projection: &mut SessionProjection, timestamp: DateTime<Utc>) -> Result<()> {
-    session_mut(projection)?.updated_at = timestamp;
-    Ok(())
-}
-
-fn session_mut(projection: &mut SessionProjection) -> Result<&mut SessionRecord> {
-    projection
-        .session
-        .as_mut()
-        .ok_or_else(|| BloraError::event("session event before session.created"))
-}
-
-fn run_mut<'a>(
-    projection: &'a mut SessionProjection,
-    event: &EventEnvelope,
-) -> Result<&'a mut RunRecord> {
-    let run_id = event
-        .run_id
-        .as_ref()
-        .ok_or_else(|| BloraError::event("run-scoped event missing run_id"))?;
-    projection
-        .runs
-        .iter_mut()
-        .find(|run| run.id == *run_id)
-        .ok_or_else(|| BloraError::RunNotFound(run_id.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
