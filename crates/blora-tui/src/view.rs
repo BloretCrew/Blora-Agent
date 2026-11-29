@@ -32,6 +32,7 @@ pub(super) use layers::{
 };
 use layout_helpers::{catalog_window_offset, paint_prompt_block};
 mod overlay;
+mod overlay_layout;
 pub(crate) use overlay::render_notice;
 use overlay::{render_approval, render_rule, render_scrollable_notice, render_slash};
 mod permission_dialog;
@@ -642,15 +643,21 @@ pub fn draw(
     area.width = main_area.right().saturating_sub(area.x);
     frame.render_widget(Block::default().style(theme.base()), terminal_area);
 
-    let show_slash = slash::is_open(model.input);
     let mention_height = model.mentions.map_or(0, |mentions| mentions.height());
-    let show_notice = !show_slash && mention_height == 0 && model.notice.is_some();
+    let overlay_visibility = overlay_layout::OverlayVisibility::new(
+        model.input,
+        mention_height,
+        model.notice,
+        model.paste_preview,
+    );
+    let show_slash = overlay_visibility.show_slash;
+    let show_notice = overlay_visibility.show_notice;
     if model.notice.is_none() {
         model.sidebar.notice_body.borrow_mut().clear();
         model.sidebar.notice_scroll.set(0);
         model.sidebar.notice_max.set(0);
     }
-    let show_paste = !show_slash && mention_height == 0 && model.paste_preview.is_some();
+    let show_paste = overlay_visibility.show_paste;
     let extra = if show_slash {
         u16::try_from(model.slash_hits.len().clamp(1, slash::MAX_VISIBLE)).unwrap_or(1)
     } else if mention_height > 0 {
@@ -674,21 +681,16 @@ pub fn draw(
     };
     let keep_approval = show_approval && !tiny;
     let minimum_overlay = u16::from(show_slash || mention_height > 0 || show_notice);
-    let extra = if tiny {
-        if show_notice {
-            extra
-                .min(area.height.saturating_sub(5))
-                .max(minimum_overlay)
-        } else {
-            minimum_overlay.min(1)
-        }
-    } else {
-        extra
-            .min(area.height.saturating_sub(
-                chrome_height + u16::from(keep_approval) + if compact { 3 } else { 4 },
-            ))
-            .max(minimum_overlay)
-    };
+    let extra = overlay_layout::allocated_height(
+        extra,
+        minimum_overlay,
+        area.height,
+        chrome_height,
+        keep_approval,
+        compact,
+        tiny,
+        show_notice,
+    );
 
     let mut constraints = vec![Constraint::Length(1)]; // header
     if !tiny {
