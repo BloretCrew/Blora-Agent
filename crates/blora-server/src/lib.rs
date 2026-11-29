@@ -5,12 +5,13 @@
 
 mod assets;
 mod sdk;
+mod session_collection;
 mod session_editor_workspace;
 mod session_events;
 mod session_json;
 mod session_runs;
+use session_collection::{create_session, list_sessions, search_session_page, session_previews};
 use session_events::session_event_history;
-use session_json::SessionListItem;
 pub(crate) use session_json::{SessionJson, TaskJson, task_json, to_json};
 use session_runs::session_run_status;
 mod usage_api;
@@ -63,7 +64,7 @@ impl Drop for CancelMapCleanup {
 }
 
 #[derive(Clone)]
-struct AppState {
+pub(crate) struct AppState {
     runtime: Arc<Runtime>,
     workspace: PathBuf,
     cancels: Arc<Mutex<HashMap<String, CancelToken>>>,
@@ -96,13 +97,6 @@ struct DeviceAttempt {
     next_poll: std::time::Instant,
     interval: u64,
     polling: bool,
-}
-
-#[derive(Deserialize)]
-struct CreateBody {
-    title: Option<String>,
-    workspace: Option<String>,
-    mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1101,199 +1095,6 @@ fn cookie_value(headers: &HttpHeaderMap, name: &str) -> Option<String> {
             let (key, value) = part.trim().split_once('=')?;
             (key == name).then(|| value.to_owned())
         })
-}
-
-#[derive(Deserialize)]
-struct SessionListQuery {
-    q: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct SessionSearchQuery {
-    q: String,
-    #[serde(default = "default_session_search_limit")]
-    limit: usize,
-    cursor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SearchCursor {
-    query_hash: String,
-    at: String,
-    rowid: i64,
-}
-
-#[derive(Deserialize)]
-struct SessionPreviewsBody {
-    ids: Vec<String>,
-}
-
-fn default_session_search_limit() -> usize {
-    20
-}
-
-async fn search_session_page(
-    State(state): State<AppState>,
-    headers: HttpHeaderMap,
-    Query(query): Query<SessionSearchQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let user = current_user(&state, &headers)?;
-    if query.q.len() > 4096 {
-        return Err(ApiError("search query is too long".to_owned()));
-    }
-    let query_hash = format!("{:x}", sha2::Sha256::digest(query.q.as_bytes()));
-    if query
-        .cursor
-        .as_ref()
-        .is_some_and(|cursor| cursor.len() > 2048)
-    {
-        return Err(ApiError("search cursor is too long".to_owned()));
-    }
-    let cursor = query
-        .cursor
-        .as_deref()
-        .map(|cursor| {
-            use base64::Engine;
-            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(cursor)
-                .map_err(|_| ApiError("invalid search cursor".to_owned()))?;
-            let cursor: SearchCursor = serde_json::from_slice(&decoded)
-                .map_err(|_| ApiError("invalid search cursor".to_owned()))?;
-            if cursor.query_hash != query_hash {
-                return Err(ApiError("search cursor does not match query".to_owned()));
-            }
-            Ok((cursor.at, cursor.rowid))
-        })
-        .transpose()?;
-    let limit = query.limit.clamp(1, 50);
-    let user_id = user.as_ref().map(|user| user.id.as_str());
-    let (hits, next) = state
-        .runtime
-        .session_search_page_for_user(&query.q, limit, user_id, cursor.as_ref())
-        .map_err(ApiError::from)?;
-    let hits = hits
-        .into_iter()
-        .filter(|hit| {
-            SessionId::parse(&hit.session_id)
-                .ok()
-                .is_some_and(|session_id| ensure_session(&state, &headers, &session_id).is_ok())
-        })
-        .collect::<Vec<_>>();
-    let next_cursor = next.map(|(at, rowid)| {
-        use base64::Engine;
-        let encoded = serde_json::to_vec(&SearchCursor {
-            query_hash,
-            at,
-            rowid,
-        })
-        .unwrap_or_default();
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(encoded)
-    });
-    Ok(Json(
-        serde_json::json!({"hits": hits, "next_cursor": next_cursor}),
-    ))
-}
-
-async fn session_previews(
-    State(state): State<AppState>,
-    headers: HttpHeaderMap,
-    Json(body): Json<SessionPreviewsBody>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    current_user(&state, &headers)?;
-    if body.ids.len() > 50 || body.ids.iter().any(|id| id.len() > 200) {
-        return Err(ApiError(
-            "at most 50 session ids of at most 200 bytes are allowed".to_owned(),
-        ));
-    }
-    let ids = body
-        .ids
-        .iter()
-        .map(SessionId::parse)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(ApiError::from)?;
-    let previews = state
-        .runtime
-        .session_message_previews(&ids)
-        .map_err(ApiError::from)?
-        .into_iter()
-        .filter(|(id, _, _)| ensure_session(&state, &headers, id).is_ok())
-        .map(|(id, last_sequence, preview)| {
-            serde_json::json!({"id": id, "last_sequence": last_sequence, "preview": preview})
-        })
-        .collect::<Vec<_>>();
-    Ok(Json(serde_json::json!({"previews": previews})))
-}
-
-async fn list_sessions(
-    State(state): State<AppState>,
-    headers: HttpHeaderMap,
-    Query(query): Query<SessionListQuery>,
-) -> Result<Json<Vec<SessionListItem>>, ApiError> {
-    let user = current_user(&state, &headers)?;
-    let user_id = user.as_ref().map(|item| item.id.as_str());
-    let sessions = if let Some(q) = query.q.filter(|value| !value.trim().is_empty()) {
-        state
-            .runtime
-            .search_sessions_for_user(&q, user_id)
-            .map_err(ApiError::from)?
-    } else {
-        state
-            .runtime
-            .list_sessions_for_user(user_id)
-            .map_err(ApiError::from)?
-    };
-    let out = sessions
-        .into_iter()
-        .filter(|session| ensure_session(&state, &headers, &session.id).is_ok())
-        .map(|session| SessionListItem {
-            id: session.id.to_string(),
-            title: session.title,
-            workspace_path: session.workspace_path,
-            mode: session.mode.as_str().to_owned(),
-            status: session.status.as_str().to_owned(),
-            updated_at: session.updated_at.to_rfc3339(),
-            last_sequence: session.last_sequence,
-            run_status: state
-                .daemon_mode
-                .then(|| session.latest_run_status.clone())
-                .flatten(),
-        })
-        .collect();
-    Ok(Json(out))
-}
-
-async fn create_session(
-    State(state): State<AppState>,
-    headers: HttpHeaderMap,
-    Json(body): Json<CreateBody>,
-) -> Result<Json<SessionJson>, ApiError> {
-    current_user(&state, &headers)?;
-    let workspace = workbench::bounded_path(&state, body.workspace.as_deref().unwrap_or("."))?
-        .display()
-        .to_string();
-    let mode = body
-        .mode
-        .as_deref()
-        .map(Mode::parse)
-        .transpose()
-        .map_err(ApiError::from)?
-        .unwrap_or(Mode::Code);
-    let id = state
-        .runtime
-        .create_session(CreateSession {
-            title: body.title,
-            workspace_path: workspace,
-            mode,
-            parent_session_id: None,
-        })
-        .map_err(ApiError::from)?;
-    if let Some(user) = current_user(&state, &headers)? {
-        state
-            .runtime
-            .set_session_user(&id, &user.id)
-            .map_err(ApiError::from)?;
-    }
-    to_json(&state, &id).map(Json)
 }
 
 #[derive(Deserialize)]
@@ -3427,7 +3228,7 @@ fn bearer_token(headers: &HttpHeaderMap) -> String {
         .to_owned()
 }
 
-fn current_user(
+pub(crate) fn current_user(
     state: &AppState,
     headers: &HttpHeaderMap,
 ) -> Result<Option<blora_storage::UserRecord>, ApiError> {
@@ -3457,7 +3258,7 @@ fn current_user(
     Ok(None)
 }
 
-fn ensure_session(
+pub(crate) fn ensure_session(
     state: &AppState,
     headers: &HttpHeaderMap,
     session_id: &SessionId,
@@ -3615,7 +3416,7 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, headers: HttpHeaderMap)
     }
 }
 
-struct ApiError(String);
+pub(crate) struct ApiError(String);
 
 impl ApiError {
     fn payload_too_large(message: impl Into<String>) -> Self {
@@ -3630,11 +3431,11 @@ impl ApiError {
         Self(format!("conflict: {}", message.into()))
     }
 
-    fn unauthorized() -> Self {
+    pub(crate) fn unauthorized() -> Self {
         Self("unauthorized".to_owned())
     }
 
-    fn forbidden() -> Self {
+    pub(crate) fn forbidden() -> Self {
         Self("forbidden".to_owned())
     }
 }
