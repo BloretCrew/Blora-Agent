@@ -41,4 +41,4 @@ checkpoint.created
 
 ## 子代理
 
-`delegate` 创建子会话，深度上限 2、并发 3。子代理收到按角色生成的任务说明（research / review / plan 只读，code 可写），说明里写明交付格式：结论在前，附证据路径与命令、改动文件和未决问题。`subagent.spawned` 记录 `depth`，`subagent.completed` 回写子会话的 token 与轮数，结果以 `<subagent>` 包裹返回父会话。`steer_subagent` / `cancel_subagent` 可在运行中干预。
+`delegate` 创建子会话，深度上限 2、并发 3。子代理收到按角色生成的任务说明（research / review / plan 只读，code 可写），说明里写明交付格式：结论在前，附证据路径与命令、改动文件和未决问题。`subagent.spawned` 记录 `depth`，`subagent.completed` 回写子会话的 token 与轮数，结果以 `<subagent>` 包裹返回父会话。`steer_subagent` / `cancel_subagent` 可在运行中干预。 已结束的子代理可通过 `blora agent resume`、`/resume-agent` 或 `POST /api/agents/{id}/resume` 使用原子会话继续工作。
