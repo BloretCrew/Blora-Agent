@@ -55,8 +55,8 @@ pub(super) use question_dialog::render_question_dialog;
 pub(super) use sidebar::{
     MobileDrawer, SidebarState, canvas_regions, render_mobile_drawer, render_sidebar,
 };
-pub(super) use text_helpers::mode_label;
 pub(crate) use text_helpers::sanitize_title;
+pub(super) use text_helpers::{display_model_name, mode_label, pretty_route_id};
 pub(crate) use text_helpers::{spinner, title_label, window_title};
 pub(super) use theme_dialog::{ThemeDialog, ThemeOption, render_theme_dialog};
 pub(super) use tool_dialog::{render_tool_detail_dialog, render_tool_dialog};
@@ -1568,34 +1568,6 @@ pub(super) fn pad_right(text: &str, width: usize) -> String {
         ellipsize(text, width)
     } else {
         format!("{text}{}", " ".repeat(width - w))
-    }
-}
-
-fn pretty_route_id(id: &str) -> String {
-    if id.eq_ignore_ascii_case("blora")
-        || id.eq_ignore_ascii_case("passport")
-        || id.eq_ignore_ascii_case("bloret-passport")
-    {
-        return "Bloret PassPort".to_owned();
-    }
-    blora_catalog::find_saved(id)
-        .map(|saved| saved.name)
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| id.to_owned())
-}
-
-fn display_model_name<'a>(model: &'a str, provider: &str) -> &'a str {
-    if !model.is_empty() {
-        return model;
-    }
-    if provider.eq_ignore_ascii_case("blora")
-        || provider.eq_ignore_ascii_case("passport")
-        || provider.eq_ignore_ascii_case("bloret-passport")
-        || provider.eq_ignore_ascii_case("bloret passport")
-    {
-        "blora"
-    } else {
-        "—"
     }
 }
 
