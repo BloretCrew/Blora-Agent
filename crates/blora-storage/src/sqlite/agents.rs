@@ -214,11 +214,11 @@ impl SqliteStore {
         };
         tx.execute("UPDATE agents SET status=?2, summary=?3, summary_delivered=CASE WHEN ?3 IS NULL THEN summary_delivered ELSE 0 END, cancel_requested=0, updated_at=?4 WHERE id=?1", params![id.as_str(),status,summary,now.to_rfc3339()]).map_err(BloraError::storage)?;
         let session = SessionId::parse(&parent)?;
-        let seq = next_sequence(&tx, &session)?;
+        let seq = crate::sqlite::event_store::next_sequence(&tx, &session)?;
         let envelope = EventEnvelope::from_new(NewEvent::new(session, payload), seq, &self.clock)?;
         envelope.validate()?;
-        insert_event(&tx, &envelope)?;
-        apply_denormalized(&tx, &envelope)?;
+        crate::sqlite::event_store::insert_event(&tx, &envelope)?;
+        crate::sqlite::event_store::apply_denormalized(&tx, &envelope)?;
         crate::search::index_event(&tx, &envelope)?;
         tx.commit().map_err(BloraError::storage)?;
         Ok(true)
