@@ -5,6 +5,7 @@
 
 mod assets;
 mod sdk;
+mod session_editor_workspace;
 mod session_json;
 use session_json::SessionListItem;
 pub(crate) use session_json::{SessionJson, TaskJson, task_json, to_json};
@@ -3510,66 +3511,6 @@ async fn tui_preferences(
     })))
 }
 
-#[derive(Deserialize)]
-struct SessionEditorWorkspaceBody {
-    state: String,
-}
-
-fn validate_editor_workspace_state(state: &str) -> Result<(), ApiError> {
-    if state.len() > 128 * 1024 {
-        return Err(ApiError(
-            "editor workspace state exceeds 128 KiB".to_owned(),
-        ));
-    }
-    let value: serde_json::Value = serde_json::from_str(state)
-        .map_err(|_| ApiError("editor workspace state must be valid JSON".to_owned()))?;
-    if value["version"].as_u64() != Some(1) {
-        return Err(ApiError(
-            "unsupported editor workspace state version".to_owned(),
-        ));
-    }
-    let safe_relative = |value: &serde_json::Value| {
-        let path = std::path::Path::new(value.as_str()?);
-        (!path.as_os_str().is_empty()
-            && !path.is_absolute()
-            && path
-                .components()
-                .all(|component| matches!(component, std::path::Component::Normal(_)))
-            && !path
-                .components()
-                .any(|component| component.as_os_str() == ".git"))
-        .then_some(())
-    };
-    if let Some(active) = value.get("active").filter(|active| !active.is_null())
-        && safe_relative(active).is_none()
-    {
-        return Err(ApiError(
-            "editor workspace active path is invalid".to_owned(),
-        ));
-    }
-    if let Some(documents) = value.get("documents") {
-        let Some(documents) = documents.as_array() else {
-            return Err(ApiError(
-                "editor workspace documents must be an array".to_owned(),
-            ));
-        };
-        if documents.len() > 64 {
-            return Err(ApiError(
-                "editor workspace has more than 64 documents".to_owned(),
-            ));
-        }
-        if documents
-            .iter()
-            .any(|document| safe_relative(&document["path"]).is_none())
-        {
-            return Err(ApiError(
-                "editor workspace document path is invalid".to_owned(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 async fn session_editor_workspace(
     State(state): State<AppState>,
     headers: HttpHeaderMap,
@@ -3583,7 +3524,7 @@ async fn session_editor_workspace(
         .tui_editor_workspace(&key)
         .map_err(ApiError::from)?;
     if let Some(value) = stored.as_deref() {
-        validate_editor_workspace_state(value)?;
+        session_editor_workspace::validate_editor_workspace_state(value)?;
     }
     Ok(Json(serde_json::json!({"state":stored})))
 }
@@ -3592,11 +3533,11 @@ async fn update_session_editor_workspace(
     State(state): State<AppState>,
     headers: HttpHeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<SessionEditorWorkspaceBody>,
+    Json(body): Json<session_editor_workspace::SessionEditorWorkspaceBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = SessionId::parse(&id)?;
     ensure_session(&state, &headers, &id)?;
-    validate_editor_workspace_state(&body.state)?;
+    session_editor_workspace::validate_editor_workspace_state(&body.state)?;
     let key = format!("daemon-session:{}", id.as_str());
     state
         .runtime
