@@ -11,6 +11,41 @@ use serde::{Deserialize, Serialize};
 
 const PROTOCOL_VERSION: u32 = 1;
 
+pub(super) fn format_status(
+    status: &serde_json::Value,
+    endpoint: SocketAddr,
+    pid: u32,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    if json {
+        let mut status = status.clone();
+        status["endpoint"] = serde_json::json!(endpoint.to_string());
+        status["pid"] = serde_json::json!(pid);
+        serde_json::to_string_pretty(&status)
+    } else {
+        let mut output = format!("daemon is ready (pid {pid}) at http://{endpoint}");
+        for session in status["active_sessions"].as_array().into_iter().flatten() {
+            output.push_str(&format!(
+                "\n  {}: {}",
+                session["session_id"].as_str().unwrap_or_default(),
+                session["status"].as_str().unwrap_or_default()
+            ));
+        }
+        for request in status["interrupted_requests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            output.push_str(&format!(
+                "\n  {}: interrupted request {}",
+                request["session_id"].as_str().unwrap_or_default(),
+                request["request_id"].as_str().unwrap_or_default()
+            ));
+        }
+        Ok(output)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Discovery {
     pid: u32,
@@ -517,5 +552,42 @@ foreach ($path in @($env:BLORA_TEST_HOME, $env:BLORA_TEST_TOKEN)) {
         drop(first);
         assert!(read_discovery(dir.path()).unwrap().is_none());
         assert!(!dir.path().join("daemon.control").exists());
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::format_status;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn formats_daemon_status_as_text_and_json() {
+        let endpoint: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        let status = serde_json::json!({
+            "active_sessions": [{"session_id":"ses_one","status":"running"}],
+            "interrupted_requests": [{"session_id":"ses_two","request_id":"req_one"}]
+        });
+        let text = format_status(&status, endpoint, 42, false).unwrap();
+        assert!(text.contains("daemon is ready (pid 42) at http://127.0.0.1:8787"));
+        assert!(text.contains("ses_one: running"));
+        assert!(text.contains("ses_two: interrupted request req_one"));
+
+        let json: serde_json::Value =
+            serde_json::from_str(&format_status(&status, endpoint, 42, true).unwrap()).unwrap();
+        assert_eq!(json["endpoint"], "127.0.0.1:8787");
+        assert_eq!(json["pid"], 42);
+        assert_eq!(json["active_sessions"], status["active_sessions"]);
+    }
+
+    #[test]
+    fn formats_missing_status_lists_as_empty() {
+        let output = format_status(
+            &serde_json::json!({}),
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            false,
+        )
+        .unwrap();
+        assert_eq!(output, "daemon is ready (pid 1) at http://127.0.0.1:0");
     }
 }

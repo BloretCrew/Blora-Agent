@@ -1212,32 +1212,8 @@ fn daemon_command(
                 return Err("no daemon discovery record".into());
             };
             let client = connect_required_daemon(&home)?;
-            let mut status = client.daemon_status()?;
-            if json {
-                status["endpoint"] = serde_json::json!(endpoint.to_string());
-                status["pid"] = serde_json::json!(pid);
-                println!("{}", serde_json::to_string_pretty(&status)?);
-            } else {
-                println!("daemon is ready (pid {pid}) at http://{endpoint}");
-                for session in status["active_sessions"].as_array().into_iter().flatten() {
-                    println!(
-                        "  {}: {}",
-                        session["session_id"].as_str().unwrap_or_default(),
-                        session["status"].as_str().unwrap_or_default()
-                    );
-                }
-                for request in status["interrupted_requests"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                {
-                    println!(
-                        "  {}: interrupted request {}",
-                        request["session_id"].as_str().unwrap_or_default(),
-                        request["request_id"].as_str().unwrap_or_default()
-                    );
-                }
-            }
+            let status = client.daemon_status()?;
+            println!("{}", daemon::format_status(&status, endpoint, pid, json)?);
             Ok(())
         }
     }
