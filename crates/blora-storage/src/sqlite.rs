@@ -22,6 +22,7 @@ mod goals;
 mod memories;
 mod run_requests;
 mod session_tools;
+mod team_records;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
@@ -1291,11 +1292,13 @@ impl SqliteStore {
             )
             .map_err(BloraError::storage)?;
         let rows = stmt
-            .query_map(params![workspace_path], team_row)
+            .query_map(params![workspace_path], team_records::team_row)
             .map_err(BloraError::storage)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row_to_team(row.map_err(BloraError::storage)?)?);
+            out.push(team_records::row_to_team(
+                row.map_err(BloraError::storage)?,
+            )?);
         }
         Ok(out)
     }
@@ -1306,11 +1309,11 @@ impl SqliteStore {
             "SELECT id, workspace_path, name, description, created_at, updated_at
              FROM teams WHERE id = ?1",
             params![id.as_str()],
-            team_row,
+            team_records::team_row,
         )
         .optional()
         .map_err(BloraError::storage)?
-        .map(row_to_team)
+        .map(team_records::row_to_team)
         .transpose()
     }
 
@@ -1362,11 +1365,13 @@ impl SqliteStore {
             )
             .map_err(BloraError::storage)?;
         let rows = stmt
-            .query_map(params![team_id.as_str()], team_task_row)
+            .query_map(params![team_id.as_str()], team_records::team_task_row)
             .map_err(BloraError::storage)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row_to_team_task(row.map_err(BloraError::storage)?)?);
+            out.push(team_records::row_to_team_task(
+                row.map_err(BloraError::storage)?,
+            )?);
         }
         Ok(out)
     }
@@ -1379,11 +1384,11 @@ impl SqliteStore {
                     updated_at, completed_at
              FROM team_tasks WHERE id = ?1",
             params![id.as_str()],
-            team_task_row,
+            team_records::team_task_row,
         )
         .optional()
         .map_err(BloraError::storage)?
-        .map(row_to_team_task)
+        .map(team_records::row_to_team_task)
         .transpose()
     }
 
@@ -2104,108 +2109,6 @@ fn row_to_goal(row: GoalRow) -> Result<GoalRecord> {
         due_at: due_at.map(|value| parse_time(&value)).transpose()?,
         created_at: parse_time(&created_at)?,
         updated_at: parse_time(&updated_at)?,
-    })
-}
-
-type TeamRow = (String, String, String, Option<String>, String, String);
-
-fn team_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-    ))
-}
-
-fn row_to_team(row: TeamRow) -> Result<TeamRecord> {
-    let (id, workspace_path, name, description, created_at, updated_at) = row;
-    Ok(TeamRecord {
-        id: blora_types::TeamId::parse(&id)?,
-        workspace_path,
-        name,
-        description,
-        created_at: parse_time(&created_at)?,
-        updated_at: parse_time(&updated_at)?,
-    })
-}
-
-type TeamTaskRow = (
-    String,
-    String,
-    Option<String>,
-    String,
-    Option<String>,
-    String,
-    i64,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-    String,
-    Option<String>,
-);
-
-fn team_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTaskRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-        row.get(10)?,
-        row.get(11)?,
-        row.get(12)?,
-        row.get(13)?,
-        row.get(14)?,
-    ))
-}
-
-fn row_to_team_task(row: TeamTaskRow) -> Result<TeamTaskRecord> {
-    let (
-        id,
-        team_id,
-        column_id,
-        title,
-        description,
-        status,
-        priority,
-        assignee_agent_id,
-        depends_on_json,
-        blocked_reason,
-        review_state,
-        heartbeat_at,
-        created_at,
-        updated_at,
-        completed_at,
-    ) = row;
-    Ok(TeamTaskRecord {
-        id: blora_types::TeamTaskId::parse(&id)?,
-        team_id: blora_types::TeamId::parse(&team_id)?,
-        column_id,
-        title,
-        description,
-        status,
-        priority,
-        assignee_agent_id: assignee_agent_id
-            .map(|value| AgentId::parse(&value))
-            .transpose()?,
-        depends_on_json,
-        blocked_reason,
-        review_state,
-        heartbeat_at: heartbeat_at.map(|value| parse_time(&value)).transpose()?,
-        created_at: parse_time(&created_at)?,
-        updated_at: parse_time(&updated_at)?,
-        completed_at: completed_at.map(|value| parse_time(&value)).transpose()?,
     })
 }
 
