@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 mod connection;
+mod preferences;
 mod transport;
 mod types;
 use connection::API_VERSION;
@@ -538,48 +539,6 @@ impl DaemonClient {
 
     pub fn tui_preferences(&self) -> Result<TuiPreferences, DaemonClientError> {
         self.get_json("/api/tui/preferences")
-    }
-
-    pub fn session_editor_workspace(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<String>, DaemonClientError> {
-        let response: Value =
-            self.get_json(&format!("/api/sessions/{session_id}/tui/editor-workspace"))?;
-        match response.get("state") {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(state)) => Ok(Some(state.clone())),
-            Some(_) => Err(DaemonClientError::Decode(
-                "session editor workspace state must be a string or null".to_owned(),
-            )),
-        }
-    }
-
-    pub fn update_session_editor_workspace(
-        &self,
-        session_id: &str,
-        state: &str,
-    ) -> Result<Value, DaemonClientError> {
-        self.put_json(
-            &format!("/api/sessions/{session_id}/tui/editor-workspace"),
-            &serde_json::json!({"state":state}),
-        )
-    }
-
-    pub fn update_tui_preferences(
-        &self,
-        reduce_motion: Option<bool>,
-        message_roles: Option<bool>,
-        onboarding_version: Option<u32>,
-    ) -> Result<TuiPreferences, DaemonClientError> {
-        self.post_json(
-            "/api/tui/preferences",
-            &serde_json::json!({
-                "reduce_motion": reduce_motion,
-                "message_roles": message_roles,
-                "onboarding_version": onboarding_version,
-            }),
-        )
     }
 
     pub fn list_tasks(
