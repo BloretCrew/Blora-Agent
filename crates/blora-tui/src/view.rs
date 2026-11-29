@@ -38,8 +38,9 @@ pub(super) use session_picker::render_session_picker;
 mod text_helpers;
 mod tool_dialog;
 mod transcript;
+pub(crate) use crate::git_status::git_primary_action;
+pub(crate) use crate::git_status::{GitChangedFile, GitPrimaryAction};
 pub(super) use dialog_render::{
-    GitChangedFile, GitPrimaryAction, git_changed_files, git_primary_action,
     render_add_provider_dialog, render_git_dialog, render_passport_dialog, render_provider_dialog,
 };
 pub(super) use question_dialog::render_question_dialog;
@@ -399,15 +400,6 @@ pub struct GitStatusInfo {
     pub files: Option<Vec<GitChangedFile>>,
     pub diff: String,
     pub log: String,
-}
-
-impl GitStatusInfo {
-    pub fn changed_files(&self) -> std::borrow::Cow<'_, [GitChangedFile]> {
-        match &self.files {
-            Some(files) => std::borrow::Cow::Borrowed(files),
-            None => std::borrow::Cow::Owned(git_changed_files(&self.raw)),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -2873,20 +2865,6 @@ mod tests {
     }
 
     #[test]
-    fn git_paths_decode_quotes_octal_and_rename_pairs() {
-        let files = git_changed_files(
-            "## main\n D \"node_modules/a file.txt\"\n?? \"\\344\\270\\255\\346\\226\\207.txt\"\nR  \"old -> name.txt\" -> \"new name.txt\"\n?? plain -> name.txt\n?? \"tab\\tquote\\\"slash\\\\.txt\"",
-        );
-        assert_eq!(files[0].path, "node_modules/a file.txt");
-        assert_eq!(files[1].path, "中文.txt");
-        assert_eq!(files[2].original_path.as_deref(), Some("old -> name.txt"));
-        assert_eq!(files[2].path, "new name.txt");
-        assert_eq!(files[3].path, "plain -> name.txt");
-        assert!(files[3].original_path.is_none());
-        assert_eq!(files[4].path, "tab\tquote\"slash\\.txt");
-    }
-
-    #[test]
     fn git_output_page_wraps_and_scrolls_to_last_error_line() {
         for (width, height) in [(110, 30), (48, 18)] {
             let area = Rect::new(0, 0, width, height);
@@ -3056,42 +3034,6 @@ mod tests {
                 .iter()
                 .all(|(_, index)| !dialog.excluded_files.contains(&files[*index].path))
         );
-    }
-
-    #[test]
-    fn git_primary_action_respects_selected_files_and_tracking() {
-        let mut info = GitStatusInfo {
-            branch: "main".into(),
-            added: 0,
-            removed: 0,
-            ahead: 2,
-            behind: 1,
-            stashes: 0,
-            clean: false,
-            raw: "## main\n M src/lib.rs\n?? notes.txt".into(),
-            files: None,
-            diff: String::new(),
-            log: String::new(),
-        };
-        let mut excluded = std::collections::HashSet::new();
-        assert_eq!(
-            git_primary_action(&info, &excluded),
-            GitPrimaryAction::Commit(2)
-        );
-        excluded.insert("src/lib.rs".into());
-        assert_eq!(
-            git_primary_action(&info, &excluded),
-            GitPrimaryAction::Commit(1)
-        );
-        excluded.insert("notes.txt".into());
-        assert_eq!(
-            git_primary_action(&info, &excluded),
-            GitPrimaryAction::Commit(0)
-        );
-        info.raw = "## main".into();
-        assert_eq!(git_primary_action(&info, &excluded), GitPrimaryAction::Pull);
-        info.behind = 0;
-        assert_eq!(git_primary_action(&info, &excluded), GitPrimaryAction::Push);
     }
 
     #[test]

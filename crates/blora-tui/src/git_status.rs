@@ -4,6 +4,9 @@
 //! Git workspace status parsing and presentation data.
 
 use super::*;
+use std::borrow::Cow;
+
+use view::GitStatusInfo;
 
 pub(super) fn git_status_from_indicator(info: blora_runtime::GitIndicator) -> view::GitStatusInfo {
     view::GitStatusInfo {
@@ -165,5 +168,197 @@ mod tests {
         let status = parse_git_status(&info);
         assert!(!status.clean);
         assert_eq!((status.added, status.removed), (16, 3));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GitChangedFile {
+    pub original_path: Option<String>,
+    pub path: String,
+    pub status: String,
+    pub staged: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GitPrimaryAction {
+    Commit(usize),
+    Pull,
+    Push,
+    None,
+}
+
+impl GitStatusInfo {
+    pub(crate) fn changed_files(&self) -> Cow<'_, [GitChangedFile]> {
+        match &self.files {
+            Some(files) => Cow::Borrowed(files),
+            None => Cow::Owned(git_changed_files(&self.raw)),
+        }
+    }
+}
+
+fn decode_git_path(path: &str) -> String {
+    let Some(quoted) = path.strip_prefix('"').and_then(|p| p.strip_suffix('"')) else {
+        return path.to_owned();
+    };
+    let mut bytes = quoted.bytes().peekable();
+    let mut decoded = Vec::new();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            decoded.push(byte);
+            continue;
+        }
+        let Some(escaped) = bytes.next() else { break };
+        if (b'0'..=b'7').contains(&escaped) {
+            let mut value = escaped - b'0';
+            for _ in 0..2 {
+                if let Some(next) = bytes.next_if(|next| (b'0'..=b'7').contains(next)) {
+                    value = value.wrapping_mul(8).wrapping_add(next - b'0');
+                } else {
+                    break;
+                }
+            }
+            decoded.push(value);
+        } else {
+            decoded.push(match escaped {
+                b'a' => 7,
+                b'b' => 8,
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'v' => 11,
+                b'f' => 12,
+                b'r' => b'\r',
+                other => other,
+            });
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+pub(crate) fn git_changed_files(raw: &str) -> Vec<GitChangedFile> {
+    raw.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let status = line.get(..2)?.to_owned();
+            let path = line.get(3..)?.to_owned();
+            if path.is_empty() || status == "!!" {
+                return None;
+            }
+            let (original_path, path) = if status.contains(['R', 'C']) {
+                let mut quoted = false;
+                let mut escaped = false;
+                let split = path.char_indices().find_map(|(index, ch)| {
+                    if escaped {
+                        escaped = false;
+                    } else if quoted && ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        quoted = !quoted;
+                    } else if !quoted && path[index..].starts_with(" -> ") {
+                        return Some(index);
+                    }
+                    None
+                })?;
+                let (old, new) = (&path[..split], &path[split + 4..]);
+                (
+                    status.contains('R').then(|| decode_git_path(old)),
+                    decode_git_path(new),
+                )
+            } else {
+                (None, decode_git_path(&path))
+            };
+            Some(GitChangedFile {
+                original_path,
+                staged: status.as_bytes()[0] != b' ' && status.as_bytes()[0] != b'?',
+                path,
+                status,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn git_primary_action(
+    info: &GitStatusInfo,
+    excluded: &std::collections::HashSet<String>,
+) -> GitPrimaryAction {
+    let files = info.changed_files();
+    let count = files
+        .iter()
+        .filter(|file| !excluded.contains(&file.path))
+        .count();
+    if !files.is_empty() {
+        GitPrimaryAction::Commit(count)
+    } else if info.behind > 0 {
+        GitPrimaryAction::Pull
+    } else if info.ahead > 0 {
+        GitPrimaryAction::Push
+    } else {
+        GitPrimaryAction::None
+    }
+}
+
+#[cfg(test)]
+mod git_status_domain_tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_status_paths_and_quoted_rename_pairs() {
+        let files = git_changed_files(
+            r#"## main
+ D "node_modules/a file.txt"
+?? "\344\270\255\346\226\207.txt"
+R  "old -> name.txt" -> "new name.txt"
+?? plain -> name.txt
+?? "tab\tquote\"slash\\.txt""#,
+        );
+        assert_eq!(files[0].path, "node_modules/a file.txt");
+        assert_eq!(files[1].path, "中文.txt");
+        assert_eq!(files[2].original_path.as_deref(), Some("old -> name.txt"));
+        assert_eq!(files[2].path, "new name.txt");
+        assert_eq!(files[3].path, "plain -> name.txt");
+        assert!(files[3].original_path.is_none());
+        assert_eq!(files[4].path, "tab\tquote\"slash\\.txt");
+    }
+
+    #[test]
+    fn primary_action_counts_selected_files_before_tracking_actions() {
+        let info = GitStatusInfo {
+            branch: "main".into(),
+            added: 0,
+            removed: 0,
+            ahead: 2,
+            behind: 1,
+            stashes: 0,
+            clean: false,
+            raw: "## main\n M src/lib.rs\n?? notes.txt".into(),
+            files: None,
+            diff: String::new(),
+            log: String::new(),
+        };
+        let mut excluded = std::collections::HashSet::new();
+        assert_eq!(
+            git_primary_action(&info, &excluded),
+            GitPrimaryAction::Commit(2)
+        );
+        excluded.insert("src/lib.rs".into());
+        assert_eq!(
+            git_primary_action(&info, &excluded),
+            GitPrimaryAction::Commit(1)
+        );
+        excluded.insert("notes.txt".into());
+        assert_eq!(
+            git_primary_action(&info, &excluded),
+            GitPrimaryAction::Commit(0)
+        );
+        let mut clean = info.clone();
+        clean.raw = "## main".into();
+        assert_eq!(
+            git_primary_action(&clean, &excluded),
+            GitPrimaryAction::Pull
+        );
+        clean.behind = 0;
+        assert_eq!(
+            git_primary_action(&clean, &excluded),
+            GitPrimaryAction::Push
+        );
     }
 }
