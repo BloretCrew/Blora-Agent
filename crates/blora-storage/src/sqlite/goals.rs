@@ -34,11 +34,11 @@ impl SqliteStore {
             "SELECT id, session_id, parent_goal_id, title, description, status, priority,
                     progress, due_at, created_at, updated_at FROM goals WHERE id = ?1",
             params![id.as_str()],
-            goal_row,
+            record_rows::goal_row,
         )
         .optional()
         .map_err(BloraError::storage)?
-        .map(row_to_goal)
+        .map(record_rows::row_to_goal)
         .transpose()
     }
 
@@ -52,11 +52,11 @@ impl SqliteStore {
             )
             .map_err(BloraError::storage)?;
         let rows = stmt
-            .query_map(params![session_id.as_str()], goal_row)
+            .query_map(params![session_id.as_str()], record_rows::goal_row)
             .map_err(BloraError::storage)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row_to_goal(row.map_err(BloraError::storage)?)?);
+            out.push(record_rows::row_to_goal(row.map_err(BloraError::storage)?)?);
         }
         Ok(out)
     }

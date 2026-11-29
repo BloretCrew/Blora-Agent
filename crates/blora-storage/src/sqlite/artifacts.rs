@@ -41,10 +41,12 @@ impl SqliteStore {
                 )
                 .map_err(BloraError::storage)?;
             let rows = stmt
-                .query_map(params![session_id.as_str()], artifact_row)
+                .query_map(params![session_id.as_str()], record_rows::artifact_row)
                 .map_err(BloraError::storage)?;
             for row in rows {
-                out.push(row_to_artifact(row.map_err(BloraError::storage)?)?);
+                out.push(record_rows::row_to_artifact(
+                    row.map_err(BloraError::storage)?,
+                )?);
             }
         } else {
             let mut stmt = conn
@@ -56,10 +58,12 @@ impl SqliteStore {
                 )
                 .map_err(BloraError::storage)?;
             let rows = stmt
-                .query_map([], artifact_row)
+                .query_map([], record_rows::artifact_row)
                 .map_err(BloraError::storage)?;
             for row in rows {
-                out.push(row_to_artifact(row.map_err(BloraError::storage)?)?);
+                out.push(record_rows::row_to_artifact(
+                    row.map_err(BloraError::storage)?,
+                )?);
             }
         }
         Ok(out)
@@ -73,11 +77,11 @@ impl SqliteStore {
                     COALESCE(version, 1), metadata, created_at
              FROM artifacts WHERE id = ?1",
             params![id.as_str()],
-            artifact_row,
+            record_rows::artifact_row,
         )
         .optional()
         .map_err(BloraError::storage)?
-        .map(row_to_artifact)
+        .map(record_rows::row_to_artifact)
         .transpose()
     }
 
