@@ -949,6 +949,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resume_subagent_reuses_child_session_and_completes() {
+        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let workspace = tempfile::tempdir().unwrap();
+        let parent = runtime
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: workspace.path().to_string_lossy().into_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let options = RunOptions {
+            mock: true,
+            auto_approve: true,
+            ..RunOptions::default()
+        };
+        let _ = runtime
+            .spawn_subagent(
+                &parent,
+                "worker",
+                "initial task",
+                &options,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let agent = runtime.list_subagents(&parent).unwrap().remove(0);
+        assert_eq!(agent.status, "completed");
+        let id = agent.id.clone();
+        let child_session = agent.child_session_id.clone();
+        runtime
+            .resume_subagent(&id, "continue task", &options)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let resumed = runtime.get_subagent(&id).unwrap();
+            if resumed.status != "running" {
+                assert_eq!(resumed.status, "completed");
+                assert_eq!(resumed.child_session_id, child_session);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "resume did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn stale_agent_reconciliation_is_idempotent_and_emits_failure() {
         let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
         let parent = runtime

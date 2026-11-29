@@ -1,8 +1,8 @@
 # Blora Agent 本机 daemon 多终端迁移交接摘要
 
-生成日期：2026-11-24  
-工作目录：`/root/work/Blora-Agent`  
-当前分支：`feat/local-daemon-multiclient`  
+生成日期：2026-11-24
+工作目录：`/root/work/Blora-Agent`
+当前分支：`feat/local-daemon-multiclient`
 起始 HEAD：`4308c52f7ddaed07677690e2e963e8cd05c946d2`
 
 ## 用户目标
