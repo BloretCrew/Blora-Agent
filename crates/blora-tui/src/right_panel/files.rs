@@ -917,7 +917,12 @@ mod editor_tests {
                 KeyModifiers::NONE,
             ));
         }
-        for width in [12, 24, 44, 100] {
+        use ratatui::style::Modifier;
+        for (width, theme) in [12, 24, 44, 100].into_iter().flat_map(|width| {
+            [Theme::plain(), Theme::dark(), Theme::light()]
+                .into_iter()
+                .map(move |theme| (width, theme))
+        }) {
             let mut terminal = Terminal::new(TestBackend::new(width, 18)).unwrap();
             let mut hits = vec![];
             let mut content = None;
@@ -930,6 +935,7 @@ mod editor_tests {
                         &mut hits,
                         true,
                         false,
+                        theme,
                     );
                 })
                 .unwrap();
@@ -945,15 +951,21 @@ mod editor_tests {
             let buffer = terminal.backend().buffer();
             assert_eq!(buffer[(code.x, 2)].symbol(), "找");
             assert_eq!(buffer[(code.x, 3)].symbol(), "替");
-            if width >= 44 {
-                assert_ne!(
-                    buffer[(code.x + 7, code.y)].bg,
-                    ratatui::style::Color::Reset
-                );
-                assert_ne!(
-                    buffer[(code.x + 13, code.y)].bg,
-                    ratatui::style::Color::Reset
-                );
+            let first = &buffer[(code.x + 7, code.y)];
+            assert_eq!(first.symbol(), "m");
+            if theme.bg_select == ratatui::style::Color::Reset {
+                assert!(first.modifier.contains(Modifier::REVERSED));
+            } else {
+                assert_eq!(first.bg, theme.amber);
+            }
+            if width >= 24 {
+                let second = &buffer[(code.x + 13, code.y)];
+                assert_eq!(second.symbol(), "m");
+                if theme.bg_select == ratatui::style::Color::Reset {
+                    assert!(second.modifier.contains(Modifier::UNDERLINED));
+                } else {
+                    assert_eq!(second.bg, theme.bg_select);
+                }
             }
         }
     }

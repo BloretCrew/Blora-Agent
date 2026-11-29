@@ -2640,6 +2640,7 @@ impl RightPanel {
                     &mut hits,
                     self.editor_focus,
                     model.suppress_cursor,
+                    theme,
                 ));
             }
             Tab::Terminal => {

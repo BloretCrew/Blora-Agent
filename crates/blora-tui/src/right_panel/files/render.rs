@@ -24,8 +24,8 @@ impl RightPanel {
         hits: &mut Vec<(Rect, Action)>,
         editor_focus: bool,
         suppress_cursor: bool,
+        theme: Theme,
     ) -> Option<Rect> {
-        let theme = Theme::current();
         if body.height == 0 || body.width == 0 {
             return None;
         }

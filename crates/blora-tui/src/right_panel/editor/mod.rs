@@ -847,6 +847,15 @@ impl Editor {
                 overlays.push(render::Overlay { from, to, style });
             }
         }
+        if let Some((start, end)) = self.doc.selection()
+            && let Some((from, to)) = self.column_range(index, start, end)
+        {
+            overlays.push(render::Overlay {
+                from,
+                to,
+                style: Style::default().bg(theme.bg_select),
+            });
+        }
         if self.find.open {
             let line_start = self.doc.line_start(index);
             let line_end = self.doc.line_end(index);
@@ -860,7 +869,13 @@ impl Editor {
                     break;
                 }
                 if let Some((from, to)) = self.column_range(index, *start, *end) {
-                    let style = if current == Some(match_index) {
+                    let style = if theme.bg_select == ratatui::style::Color::Reset {
+                        Style::default().add_modifier(if current == Some(match_index) {
+                            Modifier::REVERSED
+                        } else {
+                            Modifier::UNDERLINED
+                        })
+                    } else if current == Some(match_index) {
                         Style::default().bg(theme.amber).fg(theme.bg)
                     } else {
                         Style::default().bg(theme.bg_select)
@@ -868,15 +883,6 @@ impl Editor {
                     overlays.push(render::Overlay { from, to, style });
                 }
             }
-        }
-        if let Some((start, end)) = self.doc.selection()
-            && let Some((from, to)) = self.column_range(index, start, end)
-        {
-            overlays.push(render::Overlay {
-                from,
-                to,
-                style: Style::default().bg(theme.bg_select),
-            });
         }
         let base = if index == self.doc.line_of(self.doc.cursor()) {
             Style::default().bg(theme.bg_raised)
