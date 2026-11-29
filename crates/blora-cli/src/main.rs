@@ -8,6 +8,7 @@ mod agent_commands;
 mod daemon;
 mod github;
 mod output;
+mod plugin_commands;
 mod session_commands;
 mod task_commands;
 mod user_commands;
@@ -286,7 +287,7 @@ pub(crate) enum UserCommands {
 }
 
 #[derive(Debug, Subcommand)]
-enum PluginCommands {
+pub(crate) enum PluginCommands {
     List,
     Install { name: String },
     Remove { name: String },
@@ -489,23 +490,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Commands::Plugin { command }) => {
             let workspace = cli.workspace.unwrap_or(std::env::current_dir()?);
-            match command {
-                PluginCommands::List => {
-                    let market = blora_runtime::load_index()?;
-                    for plugin in market.plugins {
-                        println!("{}  {}", plugin.name, plugin.description);
-                    }
-                }
-                PluginCommands::Install { name } => {
-                    let path = blora_runtime::install_plugin(&workspace, &name)?;
-                    println!("installed {}", path.display());
-                }
-                PluginCommands::Remove { name } => {
-                    blora_runtime::uninstall_plugin(&workspace, &name)?;
-                    println!("removed {name}");
-                }
-            }
-            Ok(())
+            plugin_commands::dispatch(&workspace, command)
         }
         Some(Commands::Memory { command }) => {
             let runtime = Runtime::new(open_store(cli.home.as_deref())?);
