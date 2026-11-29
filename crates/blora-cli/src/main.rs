@@ -10,6 +10,7 @@ mod github;
 mod memory_commands;
 mod output;
 mod plugin_commands;
+mod run_commands;
 mod session_commands;
 mod task_commands;
 mod user_commands;
@@ -622,32 +623,9 @@ fn dispatch(runtime: Runtime, command: Commands) -> Result<(), Box<dyn std::erro
             model,
             provider,
             worktree,
-        } => {
-            let session_id = SessionId::parse(&session)?;
-            let auto_approve = permission.map_or(yes, PermissionMode::auto_approve);
-            let run_id = runtime.run(
-                &session_id,
-                &prompt,
-                &CancelToken::new(),
-                &RunOptions {
-                    model: model.unwrap_or_default(),
-                    mock,
-                    auto_approve,
-                    interactive: false,
-                    can_ask: false,
-                    max_turns: DEFAULT_MAX_TURNS,
-                    provider: provider.unwrap_or_default(),
-                    read_only: false,
-                    worktree,
-                    passport_user_token: None,
-                    permission,
-                    attachments: Vec::new(),
-                    output_schema: None,
-                },
-            )?;
-            println!("run {run_id}");
-            print_projection(&runtime, &session_id)?;
-        }
+        } => run_commands::dispatch(
+            &runtime, session, prompt, mock, yes, permission, model, provider, worktree,
+        )?,
     }
     Ok(())
 }
