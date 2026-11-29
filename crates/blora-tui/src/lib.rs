@@ -62,7 +62,7 @@ mod run_policy;
 mod selection;
 pub mod session_actions;
 mod session_lifecycle;
-pub(crate) use session_lifecycle::{create_session, refresh_sessions_from};
+pub(crate) use session_lifecycle::{create_session, refresh_sessions_from, select_created_session};
 mod session_mentions;
 mod session_picker;
 pub mod session_snapshot_view;
@@ -1483,11 +1483,7 @@ fn run_main(
                                         &mut sessions,
                                         &mut index,
                                     );
-                                    if let Some(found) =
-                                        sessions.iter().position(|item| item.id == id)
-                                    {
-                                        index = found;
-                                    }
+                                    select_created_session(&sessions, &mut index, &id);
                                     status = format!("session {id}");
                                 }
                                 Err(err) => status = err.to_string(),
@@ -5182,11 +5178,7 @@ fn run_main(
                                                 &mut sessions,
                                                 &mut index,
                                             );
-                                            if let Some(found) =
-                                                sessions.iter().position(|item| item.id == id)
-                                            {
-                                                index = found;
-                                            }
+                                            select_created_session(&sessions, &mut index, &id);
                                             status = format!("session {id}");
                                         }
                                         Err(err) => status = err.to_string(),

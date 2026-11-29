@@ -41,3 +41,47 @@ pub(crate) fn create_session(
         parent_session_id: None,
     })
 }
+
+pub(crate) fn select_created_session(
+    sessions: &[SessionSummary],
+    index: &mut usize,
+    created: &SessionId,
+) {
+    if let Some(found) = sessions.iter().position(|session| &session.id == created) {
+        *index = found;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blora_types::SessionStatus;
+    use chrono::Utc;
+
+    fn summary(id: SessionId) -> SessionSummary {
+        SessionSummary {
+            id,
+            title: None,
+            workspace_path: String::new(),
+            mode: Mode::Code,
+            status: SessionStatus::Active,
+            updated_at: Utc::now(),
+            last_sequence: 0,
+            latest_run_status: None,
+        }
+    }
+
+    #[test]
+    fn created_session_selection_keeps_existing_index_when_refresh_misses_it() {
+        let first = SessionId::generate();
+        let second = SessionId::generate();
+        let sessions = [summary(first), summary(second.clone())];
+        let mut index = 0;
+        select_created_session(&sessions, &mut index, &second);
+        assert_eq!(index, 1);
+
+        let missing = SessionId::generate();
+        select_created_session(&sessions, &mut index, &missing);
+        assert_eq!(index, 1);
+    }
+}
