@@ -2867,35 +2867,8 @@ fn run_main(
                                             )
                                         }
                                         view::CrewNav::Models => {
-                                            let max = d
-                                                .crew_library
-                                                .as_ref()
-                                                .and_then(|l| l.teams.get(d.crew_team_selected))
-                                                .and_then(|t| {
-                                                    t.providers.get(d.crew_provider_selected)
-                                                })
-                                                .map(|p| {
-                                                    p.models
-                                                        .iter()
-                                                        .filter(|m| {
-                                                            d.crew_filter.is_empty()
-                                                                || m.model_id
-                                                                    .to_lowercase()
-                                                                    .contains(
-                                                                        &d.crew_filter
-                                                                            .to_lowercase(),
-                                                                    )
-                                                                || m.name.to_lowercase().contains(
-                                                                    &d.crew_filter.to_lowercase(),
-                                                                )
-                                                                || m.alias.to_lowercase().contains(
-                                                                    &d.crew_filter.to_lowercase(),
-                                                                )
-                                                        })
-                                                        .count()
-                                                        .saturating_sub(1)
-                                                })
-                                                .unwrap_or(0);
+                                            let max =
+                                                d.filtered_crew_models().count().saturating_sub(1);
                                             d.crew_model_selected =
                                                 (d.crew_model_selected + 1).min(max);
                                         }
@@ -3352,35 +3325,14 @@ fn run_main(
                                                 }
                                             }
                                             view::CrewNav::Models => {
-                                                let models = dialog
-                                                    .crew_library
-                                                    .as_ref()
-                                                    .and_then(|l| {
-                                                        l.teams.get(dialog.crew_team_selected)
-                                                    })
-                                                    .and_then(|t| {
-                                                        t.providers
-                                                            .get(dialog.crew_provider_selected)
-                                                    })
-                                                    .map(|p| p.models.as_slice())
-                                                    .unwrap_or(&[]);
-                                                if let Some(model) = models
-                                                    .iter()
-                                                    .filter(|m| {
-                                                        dialog.crew_filter.is_empty()
-                                                            || m.name.to_lowercase().contains(
-                                                                &dialog.crew_filter.to_lowercase(),
-                                                            )
-                                                            || m.model_id.to_lowercase().contains(
-                                                                &dialog.crew_filter.to_lowercase(),
-                                                            )
-                                                            || m.alias.to_lowercase().contains(
-                                                                &dialog.crew_filter.to_lowercase(),
-                                                            )
-                                                    })
+                                                let selectable = dialog
+                                                    .filtered_crew_models()
                                                     .nth(dialog.crew_model_selected)
-                                                {
-                                                    if model.provider_enabled && !model.is_hidden {
+                                                    .map(|model| {
+                                                        model.provider_enabled && !model.is_hidden
+                                                    });
+                                                if let Some(selectable) = selectable {
+                                                    if selectable {
                                                         dialog.model_selected =
                                                             dialog.crew_model_selected;
                                                         dialog.pane = view::ProviderPane::Models;
@@ -6103,27 +6055,13 @@ fn commit_provider_dialog(
     }
     if option.id == "crewrouter" {
         let selected_tree_model = dialog
-            .crew_library
-            .as_ref()
-            .and_then(|l| l.teams.get(dialog.crew_team_selected))
-            .and_then(|t| t.providers.get(dialog.crew_provider_selected))
-            .and_then(|p| {
-                p.models
-                    .iter()
-                    .filter(|m| {
-                        dialog.crew_filter.is_empty()
-                            || m.model_id
-                                .to_lowercase()
-                                .contains(&dialog.crew_filter.to_lowercase())
-                            || m.name
-                                .to_lowercase()
-                                .contains(&dialog.crew_filter.to_lowercase())
-                            || m.alias
-                                .to_lowercase()
-                                .contains(&dialog.crew_filter.to_lowercase())
-                    })
-                    .nth(dialog.crew_model_selected)
-            });
+            .filtered_crew_models()
+            .nth(dialog.crew_model_selected);
+        if selected_tree_model.is_some_and(|model| !model.provider_enabled || model.is_hidden)
+            || (dialog.crew_nav == view::CrewNav::Models && selected_tree_model.is_none())
+        {
+            return Some("没有可用的匹配模型".to_owned());
+        }
         let model_id = selected_tree_model
             .map(|m| m.model_id.clone())
             .or_else(|| {

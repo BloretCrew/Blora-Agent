@@ -111,6 +111,19 @@ pub struct ProviderDialog {
     pub minimized: bool,
 }
 
+pub(super) fn filter_crew_models<'a>(
+    models: &'a [blora_crewrouter::CrewModel],
+    query: &str,
+) -> impl Iterator<Item = &'a blora_crewrouter::CrewModel> {
+    let query = query.trim().to_lowercase();
+    models.iter().filter(move |model| {
+        query.is_empty()
+            || [&model.model_id, &model.name, &model.alias, &model.series]
+                .iter()
+                .any(|field| field.to_lowercase().contains(&query))
+    })
+}
+
 impl ProviderDialog {
     #[must_use]
     pub fn current(&self) -> Option<&ProviderOption> {
@@ -121,6 +134,18 @@ impl ProviderDialog {
     pub fn is_add(&self) -> bool {
         self.current()
             .is_some_and(|option| option.id == blora_catalog::ADD_PROVIDER_ID)
+    }
+
+    pub(super) fn filtered_crew_models(
+        &self,
+    ) -> impl Iterator<Item = &blora_crewrouter::CrewModel> {
+        let models = self
+            .crew_library
+            .as_ref()
+            .and_then(|library| library.teams.get(self.crew_team_selected))
+            .and_then(|team| team.providers.get(self.crew_provider_selected))
+            .map_or(&[][..], |provider| provider.models.as_slice());
+        filter_crew_models(models, &self.crew_filter)
     }
 
     #[must_use]
@@ -5734,19 +5759,7 @@ fn render_crewrouter_tree(
             ma,
         );
     } else {
-        let q = dialog.crew_filter.to_lowercase();
-        let models = provider
-            .models
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| {
-                q.is_empty()
-                    || m.model_id.to_lowercase().contains(&q)
-                    || m.name.to_lowercase().contains(&q)
-                    || m.alias.to_lowercase().contains(&q)
-                    || m.series.to_lowercase().contains(&q)
-            })
-            .collect::<Vec<_>>();
+        let models: Vec<_> = dialog.filtered_crew_models().collect();
         if models.is_empty() {
             frame.render_widget(
                 Paragraph::new("No matching models · type to filter".to_owned())
@@ -5758,14 +5771,14 @@ fn render_crewrouter_tree(
             let start = dialog
                 .crew_model_selected
                 .saturating_sub(cap.saturating_sub(1));
-            for (pos, (idx, m)) in models.iter().enumerate().skip(start).take(cap) {
+            for (pos, m) in models.iter().enumerate().skip(start).take(cap) {
                 let y = ma.y + ((pos - start) * 3) as u16;
                 if y >= ma.bottom() {
                     break;
                 }
                 let r = Rect::new(ma.x, y, ma.width, 3.min(ma.bottom() - y));
-                hits.crew_model_rows.push((r, *idx));
-                let selected = *idx == dialog.crew_model_selected;
+                hits.crew_model_rows.push((r, pos));
+                let selected = pos == dialog.crew_model_selected;
                 let name = if m.alias.is_empty() {
                     &m.name
                 } else {
@@ -11294,6 +11307,20 @@ mod dialog_layer_tests {
         for x in 0..3 {
             assert!(matches!(buffer[(x, 0)].fg, Color::Rgb(..)));
         }
+    }
+
+    #[test]
+    fn crew_model_filter_preserves_visible_order_and_matches_series() {
+        let models: Vec<blora_crewrouter::CrewModel> = serde_json::from_value(serde_json::json!([
+            {"id": "other"}, {"id": "first", "series": "Reasoning"},
+            {"id": "second", "alias": "reasoning fast"}
+        ]))
+        .unwrap();
+        let filtered = filter_crew_models(&models, " ReAsOnInG ")
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(filtered, ["first", "second"]);
+        assert_eq!(filter_crew_models(&models, "missing").count(), 0);
     }
 
     #[test]

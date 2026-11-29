@@ -384,6 +384,39 @@ mod tests {
     }
 
     #[test]
+    fn edited_viewport_rebuilds_multiline_state_and_keeps_final_empty_line() {
+        let path = Path::new("test.rs");
+        let before = "/* comment\nlet item = 1; */\n";
+        let after = "// comment\nlet item = 1;\n";
+        let mut cache = HighlightCache::new(path, before, true);
+        cache.ensure(before, &starts(before), 1, 2, false);
+        let styles = |cache: &HighlightCache| -> Vec<_> {
+            cache
+                .line(1)
+                .unwrap()
+                .segments
+                .iter()
+                .map(|segment| segment.style)
+                .collect()
+        };
+        let comment = styles(&cache);
+        cache.invalidate_from(0);
+        cache.ensure(after, &starts(after), 1, 2, false);
+        let mut fresh = HighlightCache::new(path, after, true);
+        fresh.ensure(after, &starts(after), 1, 2, false);
+        assert_ne!(styles(&cache), comment);
+        assert_eq!(styles(&cache), styles(&fresh));
+        assert!(
+            cache
+                .line(2)
+                .unwrap()
+                .segments
+                .iter()
+                .all(|segment| segment.text.is_empty())
+        );
+    }
+
+    #[test]
     fn second_ensure_does_no_work() {
         let text: String = (0..200).map(|line| format!("let x = {line};\n")).collect();
         let starts = starts(&text);
