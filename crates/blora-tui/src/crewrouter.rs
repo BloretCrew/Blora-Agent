@@ -5,9 +5,103 @@
 
 use crate::view;
 
+pub(super) fn apply_model_library(
+    dialog: &mut view::ProviderDialog,
+    result: Result<blora_crewrouter::ModelLibrary, blora_types::BloraError>,
+) {
+    match result {
+        Ok(library) => {
+            dialog.crew_library = Some(library);
+            dialog.loading = false;
+            dialog.error = None;
+            dialog.crew_team_selected = 0;
+            dialog.crew_provider_selected = 0;
+            dialog.crew_model_selected = 0;
+        }
+        Err(error) => {
+            dialog.loading = false;
+            dialog.error = Some(format!("CrewRouter Team 目录载入失败：{error}"));
+        }
+    }
+}
+
+pub(super) fn apply_provider_models(
+    dialog: &mut view::ProviderDialog,
+    team_index: usize,
+    provider_index: usize,
+    result: Result<Vec<blora_crewrouter::CrewModel>, blora_types::BloraError>,
+) {
+    match result {
+        Ok(models) => {
+            if let Some(provider) = dialog
+                .crew_library
+                .as_mut()
+                .and_then(|library| library.teams.get_mut(team_index))
+                .and_then(|team| team.providers.get_mut(provider_index))
+            {
+                provider.models = models;
+                provider.models_loaded = true;
+            }
+            dialog.loading = false;
+            dialog.error = None;
+        }
+        Err(error) => {
+            dialog.loading = false;
+            dialog.error = Some(error.to_string());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn provider_dialog() -> view::ProviderDialog {
+        view::ProviderDialog {
+            options: Vec::new(),
+            crew_library: None,
+            crew_team_selected: 3,
+            crew_provider_selected: 4,
+            crew_model_selected: 5,
+            crew_nav: view::CrewNav::Models,
+            crew_filter: String::new(),
+            selected: 0,
+            search: String::new(),
+            search_cursor: 0,
+            loading: true,
+            error: None,
+            pane: view::ProviderPane::Models,
+            model_selected: 0,
+            confirmation: None,
+            fullscreen: false,
+            minimized: false,
+        }
+    }
+
+    #[test]
+    fn model_library_result_resets_selection_and_reports_failures() {
+        let mut dialog = provider_dialog();
+        let library = serde_json::from_value(
+            serde_json::json!({"teams":[],"starred_models":[],"total_models":0}),
+        )
+        .unwrap();
+        apply_model_library(&mut dialog, Ok(library));
+        assert!(dialog.crew_library.is_some());
+        assert_eq!(dialog.crew_team_selected, 0);
+        assert_eq!(dialog.crew_provider_selected, 0);
+        assert_eq!(dialog.crew_model_selected, 0);
+        assert!(!dialog.loading);
+        assert!(dialog.error.is_none());
+
+        dialog.loading = true;
+        apply_model_library(
+            &mut dialog,
+            Err(blora_types::BloraError::Other("offline".to_owned())),
+        );
+        assert!(!dialog.loading);
+        assert!(dialog.error.as_deref().unwrap().contains("offline"));
+    }
+
     #[test]
     fn connection_dialog_skips_models_dev_and_starts_at_intro() {
         let dialog = open_connection_dialog();

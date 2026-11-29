@@ -428,21 +428,7 @@ fn run_main(
             if let Ok((generation, result)) = crew_tree_rx.try_recv() {
                 if generation == crew_tree_generation {
                     if let Some(dialog) = provider_dialog.as_mut() {
-                        match result {
-                            Ok(library) => {
-                                dialog.crew_library = Some(library);
-                                dialog.loading = false;
-                                dialog.error = None;
-                                dialog.crew_team_selected = 0;
-                                dialog.crew_provider_selected = 0;
-                                dialog.crew_model_selected = 0;
-                            }
-                            Err(error) => {
-                                dialog.loading = false;
-                                dialog.error =
-                                    Some(format!("CrewRouter Team 目录载入失败：{error}"));
-                            }
-                        }
+                        crewrouter::apply_model_library(dialog, result);
                     }
                 }
             }
@@ -451,25 +437,12 @@ fn run_main(
             {
                 if generation == crew_provider_generation {
                     if let Some(dialog) = provider_dialog.as_mut() {
-                        match result {
-                            Ok(models) => {
-                                if let Some(provider) = dialog
-                                    .crew_library
-                                    .as_mut()
-                                    .and_then(|l| l.teams.get_mut(team_index))
-                                    .and_then(|t| t.providers.get_mut(provider_index))
-                                {
-                                    provider.models = models;
-                                    provider.models_loaded = true;
-                                }
-                                dialog.loading = false;
-                                dialog.error = None
-                            }
-                            Err(error) => {
-                                dialog.loading = false;
-                                dialog.error = Some(error.to_string())
-                            }
-                        }
+                        crewrouter::apply_provider_models(
+                            dialog,
+                            team_index,
+                            provider_index,
+                            result,
+                        );
                     }
                 }
             }
