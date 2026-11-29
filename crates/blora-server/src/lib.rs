@@ -10,6 +10,7 @@ mod session_editor_workspace;
 mod session_events;
 mod session_json;
 mod session_runs;
+pub(crate) use session_collection::CreateBody;
 use session_collection::{create_session, list_sessions, search_session_page, session_previews};
 use session_events::session_event_history;
 pub(crate) use session_json::{SessionJson, TaskJson, task_json, to_json};
