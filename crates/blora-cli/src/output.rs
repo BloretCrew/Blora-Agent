@@ -3,6 +3,103 @@
 
 //! Stable plain-text formatters for daemon session and run status output.
 
+use blora_session::{SessionProjection, TranscriptItem};
+
+pub(super) fn format_projection(projection: &SessionProjection) -> String {
+    let mut lines = Vec::new();
+    if let Some(session) = &projection.session {
+        lines.push(format!(
+            "session {}  mode={}  workspace={}  seq={}",
+            session.id,
+            session.mode.as_str(),
+            session.workspace_path,
+            projection.last_sequence
+        ));
+    }
+    for task in &projection.tasks {
+        lines.push(format!(
+            "  task {}  {}  {}",
+            task.id,
+            task.status.as_str(),
+            task.title
+        ));
+    }
+    for agent in &projection.subagents {
+        lines.push(format!(
+            "  subagent {}  {}  {}",
+            agent.id, agent.role, agent.status
+        ));
+    }
+    for run in &projection.runs {
+        lines.push(format!(
+            "  run {}  status={}  cancel={}",
+            run.id,
+            run.status.as_str(),
+            run.cancel_requested
+        ));
+    }
+    for item in &projection.transcript {
+        match item {
+            TranscriptItem::User { text, .. } => lines.push(format!("  user: {text}")),
+            TranscriptItem::Assistant { text, .. } => lines.push(format!("  assistant: {text}")),
+            TranscriptItem::Tool {
+                name,
+                status,
+                arguments,
+                output,
+                ..
+            } => {
+                lines.push(format!("  tool {name}: {status}"));
+                if let Some(arguments) = arguments {
+                    lines.push(format!("    {arguments}"));
+                }
+                if let Some(output) = output {
+                    lines.extend(output.lines().take(12).map(|line| format!("    {line}")));
+                }
+            }
+            TranscriptItem::System { summary, .. } => lines.push(format!("  system: {summary}")),
+            TranscriptItem::Reasoning { text, .. } => lines.push(format!(
+                "  reasoning: {}",
+                text.lines().next().unwrap_or("")
+            )),
+            TranscriptItem::Question {
+                question,
+                answer,
+                status,
+                ..
+            } => {
+                lines.push(format!("  question [{status}]: {question}"));
+                if let Some(answer) = answer {
+                    lines.push(format!("    answer: {answer}"));
+                }
+            }
+            TranscriptItem::Routing {
+                from_provider,
+                to_provider,
+                from_model,
+                to_model,
+                ..
+            } => lines.push(format!(
+                "  routing: provider {} -> {to_provider}, model {} -> {to_model}",
+                from_provider.as_deref().unwrap_or("-"),
+                from_model.as_deref().unwrap_or("-"),
+            )),
+        }
+    }
+    if !projection.plan.is_empty() {
+        lines.push("  plan:".to_owned());
+        for step in &projection.plan {
+            let mark = match step.status.as_str() {
+                "done" => "x",
+                "in_progress" => ">",
+                _ => " ",
+            };
+            lines.push(format!("    [{mark}] {}", step.title));
+        }
+    }
+    lines.join("\n")
+}
+
 pub(super) fn format_daemon_session_list(
     sessions: &[blora_tui::daemon_client::DaemonSessionSummary],
 ) -> String {
