@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 mod notebook;
 mod services;
+mod text_output;
 
 pub use services::ToolServices;
 
@@ -1012,7 +1013,7 @@ impl ToolRegistry {
                     BloraError::Other("web_fetch is not configured for this agent".to_owned())
                 })?;
                 let page = blora_web::fetch(url, options)?;
-                let body = page_lines(&page.text, arguments);
+                let body = text_output::page_lines(&page.text, arguments);
                 Ok(ToolOutcome::text(format!(
                     "<web_page url=\"{}\" content_type=\"{}\"{}>\\n{body}\\n</web_page>",
                     page.url,
@@ -1059,7 +1060,7 @@ impl ToolRegistry {
                 let text = backend.read_file(required_str(arguments, "path")?)?;
                 let offset = arguments.get("offset").and_then(Value::as_u64);
                 let limit = arguments.get("limit").and_then(Value::as_u64);
-                Ok(slice_lines(&text, offset, limit))
+                Ok(text_output::slice_lines(&text, offset, limit))
             }
             "write_file" => {
                 backend.write_file(
@@ -1256,7 +1257,7 @@ impl ToolRegistry {
                     BloraError::Other("web_fetch is not configured for this agent".to_owned())
                 })?;
                 let page = blora_web::fetch(url, options)?;
-                let body = page_lines(&page.text, arguments);
+                let body = text_output::page_lines(&page.text, arguments);
                 Ok(format!(
                     "<web_page url=\"{}\" content_type=\"{}\"{}>\n{body}\n</web_page>",
                     page.url,
@@ -1276,7 +1277,7 @@ impl ToolRegistry {
                 )?;
                 let resolved = backend.policy().resolve(path)?;
                 let text = blora_web::read_document(&resolved)?;
-                Ok(page_lines(&text, arguments))
+                Ok(text_output::page_lines(&text, arguments))
             }
             "apply_patch" => {
                 let replace_all = arguments
@@ -1297,44 +1298,6 @@ impl ToolRegistry {
 }
 
 /// Apply optional offset/limit to long fetched or extracted text.
-fn page_lines(text: &str, arguments: &Value) -> String {
-    slice_lines(
-        text,
-        arguments.get("offset").and_then(Value::as_u64),
-        arguments.get("limit").and_then(Value::as_u64),
-    )
-}
-
-/// Lines returned by read_file when the caller gives no range.
-const DEFAULT_READ_LINES: u64 = 2_000;
-
-fn slice_lines(text: &str, offset: Option<u64>, limit: Option<u64>) -> String {
-    if offset.is_none() && limit.is_none() {
-        if text.lines().count() as u64 <= DEFAULT_READ_LINES {
-            return text.to_owned();
-        }
-        let mut out = slice_lines(text, Some(1), Some(DEFAULT_READ_LINES));
-        out.push_str(&format!(
-            "\n[file is long; showing lines 1-{DEFAULT_READ_LINES}. Use offset/limit to read further, or search to locate a section.]"
-        ));
-        return out;
-    }
-    let start = offset.unwrap_or(1).max(1) as usize - 1;
-    let take = limit.unwrap_or(u64::MAX) as usize;
-    let total = text.lines().count();
-    let mut out: Vec<String> = text
-        .lines()
-        .enumerate()
-        .skip(start)
-        .take(take)
-        .map(|(index, line)| format!("{:>5}\t{line}", index + 1))
-        .collect();
-    if start + out.len() < total {
-        out.push(format!("… ({} more lines)", total - start - out.len()));
-    }
-    out.join("\n")
-}
-
 fn generate_image(
     backend: &LocalBackend,
     session_id: &str,
@@ -1801,29 +1764,6 @@ mod tests {
             ToolRegistry::execute(&backend, "read_document", &json!({"path": "missing.docx"}))
                 .is_err()
         );
-    }
-
-    #[test]
-    fn slices_lines_with_numbers() {
-        let text = "a\nb\nc\nd";
-        let out = slice_lines(text, Some(2), Some(2));
-        assert!(out.contains("    2\tb"));
-        assert!(out.contains("    3\tc"));
-        assert!(out.contains("1 more lines"));
-        assert_eq!(slice_lines(text, None, None), text);
-    }
-
-    #[test]
-    fn long_files_are_paged_by_default() {
-        let text = (1..=2_500)
-            .map(|n| format!("line {n}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let out = slice_lines(&text, None, None);
-        assert!(out.contains(" 2000\tline 2000"));
-        assert!(!out.contains("line 2001\n"));
-        assert!(out.contains("500 more lines"));
-        assert!(out.contains("Use offset/limit"));
     }
 
     #[test]
