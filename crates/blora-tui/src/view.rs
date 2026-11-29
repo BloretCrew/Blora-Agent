@@ -31,16 +31,17 @@ pub(super) use session_dialogs::{
 };
 mod sidebar;
 pub(super) use session_picker::render_session_picker;
+mod tool_dialog;
 mod transcript;
 pub(super) use dialog_render::{
     GitChangedFile, GitPrimaryAction, git_changed_files, git_primary_action,
     render_add_provider_dialog, render_git_dialog, render_passport_dialog, render_provider_dialog,
-    render_tool_detail_dialog, render_tool_dialog,
 };
 pub(super) use question_dialog::render_question_dialog;
 pub(super) use sidebar::{
     MobileDrawer, SidebarState, canvas_regions, render_mobile_drawer, render_sidebar,
 };
+pub(super) use tool_dialog::{render_tool_detail_dialog, render_tool_dialog};
 #[cfg(test)]
 use transcript::transcript_lines;
 pub(crate) use transcript::{
