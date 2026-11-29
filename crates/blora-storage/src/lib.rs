@@ -10,6 +10,7 @@ mod search;
 mod sqlite;
 mod store;
 mod tasks;
+mod usage_activity;
 mod users;
 
 pub use approvals::ApprovalRecord;
