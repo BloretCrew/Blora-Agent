@@ -72,6 +72,27 @@ pub trait RuntimeStore: Send + Sync {
     fn get_workflow(&self, id: &blora_types::WorkflowId) -> Result<Option<WorkflowRecord>>;
     fn heartbeat_team_task(&self, id: &blora_types::TeamTaskId) -> Result<bool>;
     fn insert_agent(&self, record: &AgentRecord) -> Result<()>;
+    fn try_insert_running_agent(&self, record: &AgentRecord, max: u32) -> Result<bool>;
+    fn list_running_agents(&self) -> Result<Vec<AgentRecord>>;
+    fn agent_for_child_session(&self, child: &SessionId) -> Result<Option<AgentRecord>>;
+    fn request_agent_cancel(&self, id: &AgentId) -> Result<bool>;
+    fn agent_cancel_requested(&self, id: &AgentId) -> Result<bool>;
+    fn list_cancel_requested_agents(&self) -> Result<Vec<AgentRecord>>;
+    fn finish_agent_if_running(
+        &self,
+        id: &AgentId,
+        status: &str,
+        summary: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool>;
+    fn finish_agent_with_event(
+        &self,
+        id: &AgentId,
+        status: &str,
+        summary: Option<&str>,
+        payload: KnownPayload,
+        now: DateTime<Utc>,
+    ) -> Result<bool>;
     fn insert_approval(&self, record: &ApprovalRecord) -> Result<()>;
     fn insert_artifact(
         &self,
@@ -202,6 +223,7 @@ pub trait RuntimeStore: Send + Sync {
     ) -> Result<Vec<(SessionId, u64, Option<String>)>>;
     fn session_parent(&self, session_id: &SessionId) -> Result<Option<SessionId>>;
     fn session_user_id(&self, session_id: &SessionId) -> Result<Option<String>>;
+    fn has_owned_sessions(&self) -> Result<bool>;
     fn set_session_setting(&self, session_id: &SessionId, key: &str, value: &str) -> Result<()>;
     fn set_session_user(&self, session_id: &SessionId, user_id: &str) -> Result<()>;
     fn set_task_attempt(&self, task_id: &TaskId, attempt: u32, now: DateTime<Utc>) -> Result<()>;
@@ -411,6 +433,43 @@ impl RuntimeStore for SqliteStore {
     }
     fn insert_agent(&self, record: &AgentRecord) -> Result<()> {
         SqliteStore::insert_agent(self, record)
+    }
+    fn try_insert_running_agent(&self, record: &AgentRecord, max: u32) -> Result<bool> {
+        SqliteStore::try_insert_running_agent(self, record, max)
+    }
+    fn list_running_agents(&self) -> Result<Vec<AgentRecord>> {
+        SqliteStore::list_running_agents(self)
+    }
+    fn agent_for_child_session(&self, child: &SessionId) -> Result<Option<AgentRecord>> {
+        SqliteStore::agent_for_child_session(self, child)
+    }
+    fn request_agent_cancel(&self, id: &AgentId) -> Result<bool> {
+        SqliteStore::request_agent_cancel(self, id)
+    }
+    fn agent_cancel_requested(&self, id: &AgentId) -> Result<bool> {
+        SqliteStore::agent_cancel_requested(self, id)
+    }
+    fn list_cancel_requested_agents(&self) -> Result<Vec<AgentRecord>> {
+        SqliteStore::list_cancel_requested_agents(self)
+    }
+    fn finish_agent_if_running(
+        &self,
+        id: &AgentId,
+        status: &str,
+        summary: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        SqliteStore::finish_agent_if_running(self, id, status, summary, now)
+    }
+    fn finish_agent_with_event(
+        &self,
+        id: &AgentId,
+        status: &str,
+        summary: Option<&str>,
+        payload: KnownPayload,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        SqliteStore::finish_agent_with_event(self, id, status, summary, payload, now)
     }
     fn insert_approval(&self, record: &ApprovalRecord) -> Result<()> {
         SqliteStore::insert_approval(self, record)
@@ -651,6 +710,9 @@ impl RuntimeStore for SqliteStore {
     }
     fn session_user_id(&self, session_id: &SessionId) -> Result<Option<String>> {
         SqliteStore::session_user_id(self, session_id)
+    }
+    fn has_owned_sessions(&self) -> Result<bool> {
+        SqliteStore::has_owned_sessions(self)
     }
     fn set_session_setting(&self, session_id: &SessionId, key: &str, value: &str) -> Result<()> {
         SqliteStore::set_session_setting(self, session_id, key, value)
@@ -959,6 +1021,43 @@ impl RuntimeStore for InMemoryStore {
     fn insert_agent(&self, record: &AgentRecord) -> Result<()> {
         SqliteStore::insert_agent(&self.inner, record)
     }
+    fn try_insert_running_agent(&self, record: &AgentRecord, max: u32) -> Result<bool> {
+        SqliteStore::try_insert_running_agent(&self.inner, record, max)
+    }
+    fn list_running_agents(&self) -> Result<Vec<AgentRecord>> {
+        SqliteStore::list_running_agents(&self.inner)
+    }
+    fn agent_for_child_session(&self, child: &SessionId) -> Result<Option<AgentRecord>> {
+        SqliteStore::agent_for_child_session(&self.inner, child)
+    }
+    fn request_agent_cancel(&self, id: &AgentId) -> Result<bool> {
+        SqliteStore::request_agent_cancel(&self.inner, id)
+    }
+    fn agent_cancel_requested(&self, id: &AgentId) -> Result<bool> {
+        SqliteStore::agent_cancel_requested(&self.inner, id)
+    }
+    fn list_cancel_requested_agents(&self) -> Result<Vec<AgentRecord>> {
+        SqliteStore::list_cancel_requested_agents(&self.inner)
+    }
+    fn finish_agent_if_running(
+        &self,
+        id: &AgentId,
+        status: &str,
+        summary: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        SqliteStore::finish_agent_if_running(&self.inner, id, status, summary, now)
+    }
+    fn finish_agent_with_event(
+        &self,
+        id: &AgentId,
+        status: &str,
+        summary: Option<&str>,
+        payload: KnownPayload,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        SqliteStore::finish_agent_with_event(&self.inner, id, status, summary, payload, now)
+    }
     fn insert_approval(&self, record: &ApprovalRecord) -> Result<()> {
         SqliteStore::insert_approval(&self.inner, record)
     }
@@ -1198,6 +1297,9 @@ impl RuntimeStore for InMemoryStore {
     }
     fn session_user_id(&self, session_id: &SessionId) -> Result<Option<String>> {
         SqliteStore::session_user_id(&self.inner, session_id)
+    }
+    fn has_owned_sessions(&self) -> Result<bool> {
+        SqliteStore::has_owned_sessions(&self.inner)
     }
     fn set_session_setting(&self, session_id: &SessionId, key: &str, value: &str) -> Result<()> {
         SqliteStore::set_session_setting(&self.inner, session_id, key, value)

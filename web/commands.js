@@ -69,12 +69,18 @@
     {"name": "skills", "aliases": [], "hint": "", "about": "列出工作区技能", "group": "plugins"},
     {"name": "mcp", "aliases": ["mcps"], "hint": "", "about": "查看服务端 MCP 配置", "group": "plugins"},
     {"name": "agents", "aliases": ["subagents"], "hint": "", "about": "查看当前会话子代理", "group": "work"},
+    {"name": "steer-agent", "aliases": ["steer-subagent"], "hint": "<id> <message>", "about": "向运行中的子代理插话", "group": "work"},
+    {"name": "cancel-agent", "aliases": ["stop-agent"], "hint": "<id>", "about": "取消单个子代理", "group": "work"},
     {"name": "git", "aliases": [], "hint": "", "about": "打开 Git 工作台", "group": "git"},
     {"name": "diff", "aliases": [], "hint": "", "about": "查看 Git 差异", "group": "git"},
     {"name": "log", "aliases": [], "hint": "", "about": "查看 Git 日志", "group": "git"},
     {"name": "files", "aliases": ["ls"], "hint": "", "about": "浏览工作区文件", "group": "git"},
     {"name": "read", "aliases": [], "hint": "<path>", "about": "读取工作区文件", "group": "git"},
     {"name": "artifacts", "aliases": [], "hint": "", "about": "查看会话产物", "group": "session"},
+    {"name": "goals", "aliases": [], "hint": "", "about": "列出当前会话目标", "group": "session"},
+    {"name": "workflows", "aliases": [], "hint": "", "about": "列出当前会话工作流", "group": "session"},
+    {"name": "teams", "aliases": [], "hint": "", "about": "列出工作区协作团队", "group": "session"},
+    {"name": "processes", "aliases": ["procs"], "hint": "", "about": "列出后台进程", "group": "work"},
     {"name": "pwd", "aliases": [], "hint": "", "about": "显示工作区路径", "group": "session"},
     {"name": "doctor", "aliases": [], "hint": "", "about": "查看运行环境诊断", "group": "system"},
     {"name": "hooks", "aliases": [], "hint": "", "about": "查看服务端 Hook 配置", "group": "plugins"},
@@ -308,6 +314,19 @@
           await window.navigator.clipboard.writeText(reply.text);
           notice("已复制最后一条助手回复");
         }
+      } else if (name === "steer-agent" || name === "cancel-agent") {
+        const parts = args.trim().split(/\s+/);
+        const agentId = parts[0];
+        if (!agentId) throw new Error(name === "steer-agent" ? "用法：/steer-agent <id> <message>" : "用法：/cancel-agent <id>");
+        if (name === "steer-agent") {
+          const message = parts.slice(1).join(" ").trim();
+          if (!message) throw new Error("用法：/steer-agent <id> <message>");
+          await post(`/api/agents/${encodeURIComponent(agentId)}/steer`, { message });
+          notice(`已向 ${agentId} 排队插话`, "子代理");
+        } else {
+          await post(`/api/agents/${encodeURIComponent(agentId)}/cancel`, {});
+          notice(`已请求取消 ${agentId}`, "子代理");
+        }
       } else if (["task", "cron", "loop"].includes(name)) {
         sessionId();
         let prompt = args;
@@ -374,6 +393,11 @@
         if (name !== "users" && !await confirm(command.about, name === "uninstall" ? `确认卸载插件 ${args}？` : name === "distill" ? "确认从当前会话提炼并保存工作区记忆？" : "确认在当前工作区初始化 .blora/rules.md？")) return true;
         const result = await post(path, { action: name, ...(name === "uninstall" ? { name: args } : {}), confirmed: true });
         notice(typeof result.output === "string" ? result.output : JSON.stringify(result.output ?? result, null, 2), command.about);
+      } else if (["goals", "workflows", "teams", "processes"].includes(name)) {
+        const path = name === "processes" ? "/api/processes" : `/api/sessions/${sessionId()}/${name}`;
+        const result = await bridge.api(path);
+        const rows = Array.isArray(result) ? result : result[name] || result.goals || result.workflows || result.teams || result.processes || [];
+        notice(rows.map((row) => typeof row === "string" ? row : JSON.stringify(row)).join("\n") || `暂无${command.about}`, command.about);
       } else if (name === "checkpoint") {
         if (state.running) throw new Error("运行中不能写入手动检查点");
         const id = state.sessionId;

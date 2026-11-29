@@ -264,6 +264,18 @@ impl SqliteStore {
         Ok(out)
     }
 
+    pub fn has_owned_sessions(&self) -> Result<bool> {
+        let conn = self.lock();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE user_id IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(BloraError::storage)?;
+        Ok(count > 0)
+    }
+
     pub fn session_user_id(&self, session_id: &SessionId) -> Result<Option<String>> {
         let conn = self.lock();
         conn.query_row(

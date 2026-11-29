@@ -46,6 +46,8 @@ pub struct AgentRecord {
     pub budget_turns: u32,
     pub summary: Option<String>,
     pub summary_delivered: bool,
+    pub owner_pid: Option<u32>,
+    pub cancel_requested: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

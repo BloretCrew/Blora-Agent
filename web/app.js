@@ -43,6 +43,8 @@ const SLASH = [
   ["install", "安装市场插件"],
   ["read", "读取工作区文件"],
   ["steer", "向运行中的回合插话"],
+  ["steer-agent", "向运行中的子代理插话"],
+  ["cancel-agent", "取消单个子代理"],
   ["theme", "打开主题设置"],
 ];
 
@@ -1481,11 +1483,44 @@ function renderSubagents(items) {
   subagents.hidden = false;
   subagents.replaceChildren();
   for (const item of items) {
+    const row = document.createElement("div");
+    row.className = "ba-subagent";
     const tag = document.createElement("span");
     tag.className = "blora-tag";
-    tag.dataset.variant = item.status === "completed" ? "success" : "primary";
+    tag.dataset.variant = item.status === "completed" ? "success" : item.status === "failed" || item.status === "cancelled" ? "danger" : "primary";
     tag.textContent = `子代理 ${item.role} · ${item.status}`;
-    subagents.append(tag);
+    row.append(tag);
+    if (item.summary) {
+      const summary = document.createElement("span");
+      summary.className = "ba-subagent__summary";
+      summary.textContent = item.summary;
+      row.append(summary);
+    }
+    if (item.child_session_id) {
+      const open = document.createElement("button");
+      open.type = "button"; open.className = "blora-button"; open.dataset.variant = "ghost"; open.dataset.size = "sm";
+      open.textContent = "打开子会话";
+      open.addEventListener("click", () => { location.hash = `#/session/${encodeURIComponent(item.child_session_id)}`; });
+      row.append(open);
+    }
+    if (item.status === "running" && item.id) {
+      const steer = document.createElement("button");
+      steer.type = "button"; steer.className = "blora-button"; steer.dataset.variant = "ghost"; steer.dataset.size = "sm"; steer.textContent = "插话";
+      steer.addEventListener("click", async () => {
+        const message = window.prompt(`向子代理 ${item.role} 插话`);
+        if (!message || !message.trim()) return;
+        try { await api(`/api/agents/${encodeURIComponent(item.id)}/steer`, { method: "POST", body: JSON.stringify({ message: message.trim() }) }); }
+        catch (error) { showAlert(error.message || String(error)); }
+      });
+      const stop = document.createElement("button");
+      stop.type = "button"; stop.className = "blora-button"; stop.dataset.variant = "ghost"; stop.dataset.size = "sm"; stop.textContent = "取消";
+      stop.addEventListener("click", async () => {
+        try { await api(`/api/agents/${encodeURIComponent(item.id)}/cancel`, { method: "POST", body: "{}" }); }
+        catch (error) { showAlert(error.message || String(error)); }
+      });
+      row.append(steer, stop);
+    }
+    subagents.append(row);
   }
 }
 
@@ -2210,6 +2245,19 @@ async function runSlash(raw) {
   if (name === "install" && rest) {
     await api("/api/marketplace", { method: "POST", body: JSON.stringify({ name: rest }) });
     showNotice(`已安装 ${rest}`, "info", "插件");
+    return;
+  }
+  if (name === "steer-agent") {
+    const [agentId, ...parts] = rest.trim().split(/\s+/);
+    const message = parts.join(" ").trim();
+    if (!agentId || !message) { showAlert("用法：/steer-agent <id> <message>"); return; }
+    await api(`/api/agents/${encodeURIComponent(agentId)}/steer`, { method: "POST", body: JSON.stringify({ message }) });
+    return;
+  }
+  if (name === "cancel-agent") {
+    const agentId = rest.trim().split(/\s+/)[0];
+    if (!agentId) { showAlert("用法：/cancel-agent <id>"); return; }
+    await api(`/api/agents/${encodeURIComponent(agentId)}/cancel`, { method: "POST", body: "{}" });
     return;
   }
   if (!state.sessionId && ["compact", "fork", "cancel", "archive", "resume", "export", "steer"].includes(name)) {
