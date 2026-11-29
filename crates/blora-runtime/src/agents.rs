@@ -619,16 +619,6 @@ impl Runtime {
             .cloned();
         if let Some(token) = local {
             token.cancel();
-            let _ = self.store.finish_agent_with_event(
-                agent_id,
-                "cancelled",
-                Some("cancelled"),
-                KnownPayload::SubagentFailed(SubagentFailed {
-                    agent_id: agent_id.clone(),
-                    error: "cancelled".to_owned(),
-                }),
-                Utc::now(),
-            )?;
             return Ok(());
         }
         if self.store.request_agent_cancel(agent_id)? {
