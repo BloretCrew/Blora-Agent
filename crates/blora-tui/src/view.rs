@@ -10552,11 +10552,7 @@ mod tests {
     }
 
     #[test]
-<<<<<<< ours
     fn add_provider_review_hover_does_not_cycle_format() {
-=======
-    fn add_provider_long_error_wraps_instead_of_clipping() {
->>>>>>> theirs
         let dialog = AddProviderDialog {
             step: AddProviderStep::Review,
             catalog: Vec::new(),
@@ -10565,7 +10561,6 @@ mod tests {
             custom_id: "crewrouter".to_owned(),
             custom_base: "https://router.bloret.net".to_owned(),
             api_key: "sk-test".to_owned(),
-<<<<<<< ours
             auth_mode: CrewAuthMode::Choose,
             cancel_token: None,
             device_code: None,
@@ -10595,7 +10590,24 @@ mod tests {
                 .map(|line| flatten(line))
                 .any(|line| line.contains("格式") && line.contains("OpenAIChatCompletions")),
             "format row still renders its label"
-=======
+        );
+    }
+
+    #[test]
+    fn add_provider_long_error_wraps_instead_of_clipping() {
+        let dialog = AddProviderDialog {
+            step: AddProviderStep::Review,
+            catalog: Vec::new(),
+            selected: 0,
+            filter: String::new(),
+            custom_id: "crewrouter".to_owned(),
+            custom_base: "https://router.bloret.net".to_owned(),
+            api_key: "sk-test".to_owned(),
+            auth_mode: CrewAuthMode::Choose,
+            cancel_token: None,
+            device_code: None,
+            oauth_waiting: false,
+            loading: false,
             format: blora_catalog::MessageFormat::Openai,
             preview_models: Vec::new(),
             resolved_base: "https://router.bloret.net/v1".to_owned(),
@@ -10631,7 +10643,6 @@ mod tests {
         assert!(
             joined.contains("请确认该文件不是只读"),
             "the actionable hint must survive rendering, got {joined}"
->>>>>>> theirs
         );
     }
 
