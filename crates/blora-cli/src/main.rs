@@ -7,6 +7,7 @@ mod acp;
 mod daemon;
 mod github;
 mod output;
+mod task_commands;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,9 +15,9 @@ use std::sync::Arc;
 
 use blora_runtime::{CancelToken, DEFAULT_MAX_TURNS, PermissionMode, RunOptions, Runtime};
 use blora_session::TranscriptItem;
-use blora_storage::{CreateSession, CreateTask, SqliteStore};
-use blora_types::{AgentId, Mode, SessionId, TaskId};
-use chrono::{Duration, Utc};
+use blora_storage::{CreateSession, SqliteStore};
+use blora_types::{AgentId, Mode, SessionId};
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 
 const LICENSE_NOTICE: &str = "\
@@ -634,76 +635,7 @@ fn dispatch(runtime: Runtime, command: Commands) -> Result<(), Box<dyn std::erro
         | Commands::Plugin { .. }
         | Commands::Memory { .. }
         | Commands::Github { .. } => unreachable!(),
-        Commands::Task { command } => match command {
-            TaskCommands::Create {
-                session,
-                title,
-                prompt,
-                r#in,
-                cron,
-                mock,
-                yes,
-            } => {
-                let delay_until = r#in.as_deref().map(parse_delay).transpose()?;
-                let id = runtime.create_task(CreateTask {
-                    session_id: SessionId::parse(&session)?,
-                    title,
-                    prompt,
-                    delay_until,
-                    max_attempts: 3,
-                    auto_approve: yes,
-                    mock,
-                    cron,
-                })?;
-                println!("{id}");
-            }
-            TaskCommands::List { session } => {
-                let session_id = session.as_deref().map(SessionId::parse).transpose()?;
-                for task in runtime.list_tasks(session_id.as_ref())? {
-                    println!(
-                        "{}  {}  {}  attempt={}/{}",
-                        task.id,
-                        task.status.as_str(),
-                        task.title,
-                        task.attempt,
-                        task.max_attempts
-                    );
-                }
-            }
-            TaskCommands::Show { id } => {
-                let task = runtime.get_task(&TaskId::parse(&id)?)?;
-                println!(
-                    "{}  {}  session={}  delay={:?}\n{}",
-                    task.id,
-                    task.status.as_str(),
-                    task.session_id,
-                    task.delay_until,
-                    task.prompt
-                );
-            }
-            TaskCommands::Cancel { id } => {
-                runtime.cancel_task(&TaskId::parse(&id)?)?;
-                println!("cancelled {id}");
-            }
-            TaskCommands::Pause { id } => {
-                runtime.pause_task(&TaskId::parse(&id)?)?;
-                println!("paused {id}");
-            }
-            TaskCommands::Resume { id } => {
-                runtime.resume_task(&TaskId::parse(&id)?)?;
-                println!("resumed {id}");
-            }
-            TaskCommands::Pump => {
-                let finished = runtime.pump()?;
-                if finished.is_empty() {
-                    println!("no due tasks");
-                } else {
-                    for id in finished {
-                        println!("pumped {id}");
-                    }
-                }
-            }
-        },
+        Commands::Task { command } => task_commands::dispatch(&runtime, command)?,
         Commands::Agent { command } => match command {
             AgentCommands::List { session } => {
                 let parent = SessionId::parse(&session)?;
@@ -1572,23 +1504,6 @@ fn serve_web(
 
 fn open_browser(url: &str) {
     blora_runtime::open_url(url);
-}
-
-fn parse_delay(spec: &str) -> Result<chrono::DateTime<Utc>, Box<dyn std::error::Error>> {
-    let amount = spec
-        .trim()
-        .trim_end_matches(|ch: char| ch.is_ascii_alphabetic())
-        .parse::<i64>()?;
-    let duration = if spec.ends_with('s') {
-        Duration::seconds(amount)
-    } else if spec.ends_with('m') {
-        Duration::minutes(amount)
-    } else if spec.ends_with('h') {
-        Duration::hours(amount)
-    } else {
-        return Err("delay must end with s, m, or h".into());
-    };
-    Ok(Utc::now() + duration)
 }
 
 fn backup_state(
