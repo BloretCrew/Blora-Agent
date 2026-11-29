@@ -72,6 +72,27 @@ fn truncate_preview(text: &str, max_bytes: usize) -> String {
     out
 }
 
+pub(crate) fn clip_text(text: &str, max_lines: usize) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        lines.push("…");
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clip_text;
+
+    #[test]
+    fn clipping_preserves_short_text_and_marks_truncated_lines() {
+        assert_eq!(clip_text("one\ntwo", 2), "one\ntwo");
+        assert_eq!(clip_text("one\ntwo\nthree", 2), "one\ntwo\n…");
+        assert_eq!(clip_text("one\ntwo", 0), "…");
+    }
+}
+
 fn read_clipboard_image_preview() -> Option<(String, usize)> {
     let output = std::process::Command::new("xclip")
         .args(["-selection", "clipboard", "-t", "image/png", "-o"])

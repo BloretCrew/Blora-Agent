@@ -5519,19 +5519,10 @@ fn tui_run_options(
     }
 }
 
-fn clip_text(text: &str, max_lines: usize) -> String {
-    let mut lines: Vec<&str> = text.lines().collect();
-    if lines.len() > max_lines {
-        lines.truncate(max_lines);
-        lines.push("…");
-    }
-    lines.join("\n")
-}
-
 fn panel(status: impl Into<String>, body: impl Into<String>) -> SlashOutcome {
     SlashOutcome::Panel {
         status: status.into(),
-        body: clip_text(&body.into(), 40),
+        body: clipboard::clip_text(&body.into(), 40),
     }
 }
 
