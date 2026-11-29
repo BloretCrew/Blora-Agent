@@ -364,31 +364,6 @@ impl OAuthHarness {
     }
 }
 
-#[test]
-fn loopback_host_detection() {
-    for host in [
-        "127.0.0.1",
-        "127.0.0.1:8787",
-        "127.0.0.2:1",
-        "localhost",
-        "LOCALHOST:8787",
-        "[::1]",
-        "[::1]:8787",
-    ] {
-        assert!(host_is_loopback(host), "{host} should be loopback");
-    }
-    for host in [
-        "",
-        "evil.example",
-        "evil.example:8787",
-        "127.0.0.1.evil.example",
-        "0.0.0.0:8787",
-        "[::ffff:127.0.0.1]:8787",
-    ] {
-        assert!(!host_is_loopback(host), "{host} should not be loopback");
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_user_rejects_dns_rebinding_host() {
     let h = OAuthHarness::new(false).await;

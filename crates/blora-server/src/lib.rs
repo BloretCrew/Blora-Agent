@@ -5,6 +5,7 @@
 
 mod assets;
 mod attachments;
+mod auth_policy;
 mod process_api;
 mod sdk;
 mod session_collection;
@@ -20,6 +21,7 @@ pub(crate) use session_json::{SessionJson, TaskJson, task_json, to_json};
 use session_runs::session_run_status;
 mod usage_api;
 mod workbench;
+use auth_policy::{constant_time_eq, daemon_control_authorized};
 use usage_api::{usage, usage_activity};
 
 pub use sdk::serve_sdk_gateway;
@@ -427,27 +429,6 @@ fn app_with_instance(state: AppState, instance_id: Option<String>) -> Router {
         .with_state(state)
 }
 
-/// Whether a `Host` header names the loopback interface.
-///
-/// Single-user mode trusts the local machine. The origin check below compares
-/// `Origin` with `Host`, so a DNS-rebinding page can make both values carry an
-/// attacker domain while the request still lands on `127.0.0.1`. Requiring the
-/// `Host` to be a loopback literal closes that path: a rebound page reaches the
-/// server with `Host: evil.example`, which is rejected before any handler runs.
-fn host_is_loopback(host: &str) -> bool {
-    let host = host.trim();
-    let host = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host.split(':').next().unwrap_or("")
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    host.parse::<std::net::IpAddr>()
-        .is_ok_and(|addr| addr.is_loopback())
-}
-
 async fn gateway_auth(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -460,7 +441,7 @@ async fn gateway_auth(
                 .headers()
                 .get(header::HOST)
                 .and_then(|value| value.to_str().ok())
-                .is_some_and(host_is_loopback)
+                .is_some_and(auth_policy::host_is_loopback)
         {
             return ApiError::forbidden().into_response();
         }
@@ -498,26 +479,6 @@ async fn gateway_auth(
         }
     }
     next.run(request).await
-}
-
-fn constant_time_eq(expected: &str, supplied: &str) -> bool {
-    expected.len() == supplied.len()
-        && expected
-            .bytes()
-            .zip(supplied.bytes())
-            .fold(0u8, |acc, (left, right)| acc | (left ^ right))
-            == 0
-}
-
-fn daemon_control_authorized(state: &AppState, headers: &HttpHeaderMap) -> bool {
-    let Some(expected) = state.control_token.as_deref() else {
-        return false;
-    };
-    let supplied = headers
-        .get("x-blora-daemon-control")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    constant_time_eq(expected, supplied)
 }
 
 async fn daemon_status(
