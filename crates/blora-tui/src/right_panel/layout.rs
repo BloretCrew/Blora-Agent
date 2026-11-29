@@ -2,6 +2,26 @@
 use super::*;
 use unicode_width::UnicodeWidthChar;
 
+pub(super) fn regions(area: Rect, collapsed: bool) -> (Rect, Option<Rect>) {
+    regions_with_width(area, collapsed, 36)
+}
+
+pub(super) fn regions_with_width(
+    area: Rect,
+    collapsed: bool,
+    preferred_width: u16,
+) -> (Rect, Option<Rect>) {
+    if !collapsed && area.width >= 124 && area.height >= 18 {
+        let width = preferred_width.clamp(24, area.width.saturating_sub(88));
+        (
+            Rect::new(area.x, area.y, area.width - width, area.height),
+            Some(Rect::new(area.right() - width, area.y, width, area.height)),
+        )
+    } else {
+        (area, None)
+    }
+}
+
 pub(super) fn clip(text: &str, width: usize) -> String {
     let mut out = String::new();
     let mut used = 0;

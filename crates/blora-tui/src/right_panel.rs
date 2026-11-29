@@ -217,18 +217,7 @@ impl Default for RightPanel {
     }
 }
 pub fn regions(area: Rect, collapsed: bool) -> (Rect, Option<Rect>) {
-    regions_with_width(area, collapsed, 36)
-}
-fn regions_with_width(area: Rect, collapsed: bool, preferred_width: u16) -> (Rect, Option<Rect>) {
-    if !collapsed && area.width >= 124 && area.height >= 18 {
-        let width = preferred_width.clamp(24, area.width.saturating_sub(88));
-        (
-            Rect::new(area.x, area.y, area.width - width, area.height),
-            Some(Rect::new(area.right() - width, area.y, width, area.height)),
-        )
-    } else {
-        (area, None)
-    }
+    layout::regions(area, collapsed)
 }
 impl Drop for RightPanel {
     fn drop(&mut self) {
@@ -251,7 +240,7 @@ impl Drop for CancelGuard {
 }
 impl RightPanel {
     pub(crate) fn regions(&self, area: Rect) -> (Rect, Option<Rect>) {
-        regions_with_width(area, self.collapsed, self.preferred_width)
+        layout::regions_with_width(area, self.collapsed, self.preferred_width)
     }
     pub(crate) fn resize(&mut self, terminal: Rect, column: u16) {
         self.preferred_width = terminal
@@ -302,7 +291,7 @@ impl RightPanel {
         self.hits.borrow().clone()
     }
     pub(crate) fn sync_mobile_area(&mut self, terminal: Rect, drawer_open: bool) {
-        if drawer_open && regions(terminal, false).1.is_none() {
+        if drawer_open && layout::regions(terminal, false).1.is_none() {
             let area = Rect::new(
                 terminal.right().saturating_sub(terminal.width),
                 terminal.y,
@@ -485,7 +474,8 @@ impl RightPanel {
         self.done_tx.clone()
     }
     pub(crate) fn sync_daemon_geometry(&mut self, area: Rect) {
-        let (_, panel_area) = regions_with_width(area, self.collapsed, self.preferred_width);
+        let (_, panel_area) =
+            layout::regions_with_width(area, self.collapsed, self.preferred_width);
         self.area.set(panel_area);
     }
 
