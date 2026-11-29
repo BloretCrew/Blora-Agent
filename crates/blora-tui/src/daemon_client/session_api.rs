@@ -1,11 +1,62 @@
 use super::{
-    DaemonClient, DaemonClientError, DaemonSessionSummary, SessionPreview, SessionSearchPage,
-    SessionSnapshot, encode_query_component,
+    ClientLease, DaemonClient, DaemonClientError, DaemonSessionSummary, SessionPreview,
+    SessionSearchPage, SessionSnapshot, encode_query_component,
 };
 
 use serde_json::Value;
 
 impl DaemonClient {
+    pub fn pending_approvals(&self, session_id: &str) -> Result<Vec<Value>, DaemonClientError> {
+        self.get_json(&format!(
+            "/api/approvals?session={}",
+            encode_query_component(session_id)
+        ))
+    }
+
+    pub fn resolve_approval(
+        &self,
+        approval_id: &str,
+        allow: bool,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!(
+                "/api/approvals/{}/resolve",
+                encode_query_component(approval_id)
+            ),
+            &serde_json::json!({"allow":allow}),
+        )
+    }
+
+    pub fn connect_session(&self, session_id: &str) -> Result<ClientLease, DaemonClientError> {
+        self.post_empty_json(&format!("/api/sessions/{session_id}/clients"))
+    }
+
+    pub fn heartbeat(
+        &self,
+        session_id: &str,
+        client_id: &str,
+    ) -> Result<ClientLease, DaemonClientError> {
+        self.post_empty_json(&format!("/api/sessions/{session_id}/clients/{client_id}"))
+    }
+
+    pub fn exit_session(
+        &self,
+        session_id: &str,
+        client_id: &str,
+        decision: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!("/api/sessions/{session_id}/clients/{client_id}/exit"),
+            &serde_json::json!({"decision":decision}),
+        )
+    }
+
+    pub fn leave(&self, session_id: &str, client_id: &str) -> Result<Value, DaemonClientError> {
+        self.delete_json(&format!(
+            "/api/sessions/{session_id}/clients/{client_id}/leave"
+        ))
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<Value>, DaemonClientError> {
         self.get_json("/api/sessions")
     }
