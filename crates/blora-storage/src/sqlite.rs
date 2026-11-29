@@ -21,6 +21,7 @@ mod attachments;
 mod auxiliary;
 mod goals;
 mod run_requests;
+mod session_tools;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
