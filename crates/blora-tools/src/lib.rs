@@ -606,7 +606,7 @@ impl ToolRegistry {
                     "properties": {
                         "action": {"type": "string", "enum": ["spawn", "list", "send", "wait", "resume", "close", "status"]},
                         "agent_id": {"type": "string"},
-                        "role": {"type": "string", "enum": ["research", "review", "plan", "code", "worker"]},
+                        "role": {"type": "string"},
                         "prompt": {"type": "string"},
                         "message": {"type": "string"},
                         "background": {"type": "boolean"},
@@ -1778,6 +1778,8 @@ mod tests {
         }
         assert!(work.contains(&"schedule_task") && agent.contains(&"schedule_task"));
         assert!(!work.contains(&"skill_manage"));
+        assert!(!work.contains(&"subagent"));
+        assert!(agent.contains(&"subagent"));
         assert!(agent.contains(&"skill_manage") && agent.contains(&"session_search"));
     }
 

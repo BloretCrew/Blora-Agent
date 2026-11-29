@@ -70,7 +70,8 @@
     {"name": "mcp", "aliases": ["mcps"], "hint": "", "about": "查看服务端 MCP 配置", "group": "plugins"},
     {"name": "agents", "aliases": ["subagents"], "hint": "", "about": "查看当前会话子代理", "group": "work"},
     {"name": "steer-agent", "aliases": ["steer-subagent"], "hint": "<id> <message>", "about": "向运行中的子代理插话", "group": "work"},
-    {"name": "cancel-agent", "aliases": ["stop-agent"], "hint": "<id>", "about": "取消单个子代理", "group": "work"},
+    {"name": "cancel-agent", "aliases": ["stop-agent"], "hint": "<id>", "about": "取消单个子代理，不停止父运行", "group": "work"},
+    {"name": "resume-agent", "aliases": ["resume-subagent"], "hint": "<id> <prompt>", "about": "在原子会话中恢复已完成子代理（仅 Agent 模式）", "group": "work"},
     {"name": "git", "aliases": [], "hint": "", "about": "打开 Git 工作台", "group": "git"},
     {"name": "diff", "aliases": [], "hint": "", "about": "查看 Git 差异", "group": "git"},
     {"name": "log", "aliases": [], "hint": "", "about": "查看 Git 日志", "group": "git"},
@@ -314,11 +315,16 @@
           await window.navigator.clipboard.writeText(reply.text);
           notice("已复制最后一条助手回复");
         }
-      } else if (name === "steer-agent" || name === "cancel-agent") {
+      } else if (name === "steer-agent" || name === "cancel-agent" || name === "resume-agent") {
         const parts = args.trim().split(/\s+/);
         const agentId = parts[0];
-        if (!agentId) throw new Error(name === "steer-agent" ? "用法：/steer-agent <id> <message>" : "用法：/cancel-agent <id>");
-        if (name === "steer-agent") {
+        if (!agentId) throw new Error(name === "steer-agent" ? "用法：/steer-agent <id> <message>" : name === "resume-agent" ? "用法：/resume-agent <id> <prompt>" : "用法：/cancel-agent <id>");
+        if (name === "resume-agent") {
+          const prompt = parts.slice(1).join(" ").trim();
+          if (!prompt) throw new Error("用法：/resume-agent <id> <prompt>");
+          await bridge.api(`/api/agents/${encodeURIComponent(agentId)}/resume`, { method: "POST", body: JSON.stringify({ prompt }) });
+          notice(`已提交恢复请求 ${agentId}`, "子代理");
+        } else if (name === "steer-agent") {
           const message = parts.slice(1).join(" ").trim();
           if (!message) throw new Error("用法：/steer-agent <id> <message>");
           await post(`/api/agents/${encodeURIComponent(agentId)}/steer`, { message });

@@ -324,6 +324,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         "Cancel one subagent without stopping the parent",
         "work",
     ),
+    cmd(
+        "resume-agent",
+        &["resume-subagent"],
+        "<id> <prompt>",
+        "Resume a finished subagent in its child session (Agent mode)",
+        "work",
+    ),
     cmd("git", &[], "", "Show git status and branch", "git"),
     cmd("diff", &[], "", "Show git diff --stat", "git"),
     cmd("log", &[], "", "Show recent git log", "git"),

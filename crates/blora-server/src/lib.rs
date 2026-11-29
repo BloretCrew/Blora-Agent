@@ -486,6 +486,7 @@ fn app_with_instance(state: AppState, instance_id: Option<String>) -> Router {
         .route("/api/sessions/{id}/input", post(answer_input))
         .route("/api/agents/{id}/steer", post(steer_agent))
         .route("/api/agents/{id}/cancel", post(cancel_agent))
+        .route("/api/agents/{id}/resume", post(resume_agent))
         .route("/api/usage", get(usage))
         .route("/api/usage/activity", get(usage_activity))
         .route("/api/plugins", get(plugins))
@@ -2337,6 +2338,51 @@ async fn connect_session_client(
         client_id,
         lease_seconds: CLIENT_LEASE_TTL.as_secs(),
     }))
+}
+
+#[derive(Deserialize)]
+struct ResumeAgentBody {
+    prompt: String,
+    #[serde(default)]
+    mock: bool,
+    #[serde(default)]
+    auto_approve: bool,
+    #[serde(default)]
+    confirmed: bool,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn resume_agent(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ResumeAgentBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let agent_id = AgentId::parse(&id).map_err(ApiError::from)?;
+    ensure_agent(&state, &headers, &agent_id)?;
+    if body.auto_approve && !body.confirmed {
+        return Err(ApiError(
+            "confirmed: true is required for bypassPermissions".to_owned(),
+        ));
+    }
+    let options = RunOptions {
+        mock: body.mock,
+        auto_approve: body.auto_approve,
+        interactive: !body.auto_approve,
+        provider: body.provider.unwrap_or_default(),
+        model: body.model.unwrap_or_default(),
+        ..RunOptions::default()
+    };
+    let resumed = state
+        .runtime
+        .resume_subagent(&agent_id, &body.prompt, &options)
+        .map_err(ApiError::from)?;
+    Ok(Json(
+        serde_json::json!({ "agent_id": resumed, "resumed": true }),
+    ))
 }
 
 async fn heartbeat_session_client(

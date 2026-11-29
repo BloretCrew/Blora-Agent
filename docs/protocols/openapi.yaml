@@ -105,6 +105,29 @@ paths:
                 message: { type: string }
       responses:
         "200": { description: Queued }
+  /api/agents/{id}/resume:
+    post:
+      summary: Resume a terminal subagent in its existing child session
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                prompt: { type: string }
+                mock: { type: boolean }
+                auto_approve: { type: boolean }
+                confirmed: { type: boolean }
+                provider: { type: string }
+                model: { type: string }
+      responses:
+        "200": { description: Resume scheduled }
   /api/agents/{id}/cancel:
     post:
       summary: Cancel one subagent without stopping its parent run

@@ -510,19 +510,14 @@ impl Runtime {
             cancel: token.clone(),
             handoff: None,
         };
-        self.subagent_owners
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                agent.child_session_id.clone(),
-                (agent.parent_session_id.clone(), agent.role.clone()),
-            );
-        self.subagent_cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(agent.id.clone(), token);
-        self.store
-            .update_agent(agent_id, "running", None, Utc::now())?;
+        if !self
+            .store
+            .resume_agent_if_terminal(agent_id, std::process::id(), Utc::now())?
+        {
+            return Err(BloraError::Other(format!(
+                "subagent {agent_id} changed state before resume"
+            )));
+        }
         self.subagent_owners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

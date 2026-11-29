@@ -346,6 +346,14 @@ enum SessionCommands {
 
 #[derive(Debug, Subcommand)]
 enum AgentCommands {
+    Resume {
+        id: String,
+        prompt: String,
+        #[arg(long)]
+        mock: bool,
+        #[arg(long)]
+        yes: bool,
+    },
     List {
         #[arg(long)]
         session: String,
@@ -717,6 +725,21 @@ fn dispatch(runtime: Runtime, command: Commands) -> Result<(), Box<dyn std::erro
                 let id = AgentId::parse(&id)?;
                 runtime.cancel_subagent(&id)?;
                 println!("cancel requested for {id}");
+            }
+            AgentCommands::Resume {
+                id,
+                prompt,
+                mock,
+                yes,
+            } => {
+                let agent_id = AgentId::parse(&id)?;
+                let options = RunOptions {
+                    mock,
+                    auto_approve: yes,
+                    ..RunOptions::default()
+                };
+                let resumed = runtime.resume_subagent(&agent_id, &prompt, &options)?;
+                println!("resumed {resumed}");
             }
         },
         Commands::Tui { .. } => {
@@ -2574,6 +2597,43 @@ mod tests {
                 assert_eq!(path.unwrap(), PathBuf::from("/tmp/state.sqlite"));
             }
             other => panic!("expected backup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_resume_command_parses() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "agent",
+            "resume",
+            "agt_x",
+            "continue work",
+            "--mock",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Agent {
+                command:
+                    AgentCommands::Resume {
+                        id, prompt, mock, ..
+                    },
+            }) => {
+                assert_eq!(id, "agt_x");
+                assert_eq!(prompt, "continue work");
+                assert!(mock);
+            }
+            other => panic!("expected agent resume, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_cancel_command_parses() {
+        let cli = Cli::try_parse_from(["blora", "agent", "cancel", "agt_x"]).unwrap();
+        match cli.command {
+            Some(Commands::Agent {
+                command: AgentCommands::Cancel { id },
+            }) => assert_eq!(id, "agt_x"),
+            other => panic!("expected agent cancel, got {other:?}"),
         }
     }
 }

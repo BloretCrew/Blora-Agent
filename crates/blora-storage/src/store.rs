@@ -243,6 +243,12 @@ pub trait RuntimeStore: Send + Sync {
     fn take_steers(&self, session_id: &SessionId) -> Result<Vec<String>>;
     fn tui_message_roles(&self) -> Result<bool>;
     fn tui_reduce_motion(&self) -> Result<bool>;
+    fn resume_agent_if_terminal(
+        &self,
+        id: &AgentId,
+        owner_pid: u32,
+        now: DateTime<Utc>,
+    ) -> Result<bool>;
     fn update_agent(
         &self,
         agent_id: &AgentId,
@@ -762,6 +768,14 @@ impl RuntimeStore for SqliteStore {
     }
     fn tui_reduce_motion(&self) -> Result<bool> {
         SqliteStore::tui_reduce_motion(self)
+    }
+    fn resume_agent_if_terminal(
+        &self,
+        id: &AgentId,
+        owner_pid: u32,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        SqliteStore::resume_agent_if_terminal(self, id, owner_pid, now)
     }
     fn update_agent(
         &self,
@@ -1349,6 +1363,14 @@ impl RuntimeStore for InMemoryStore {
     }
     fn tui_reduce_motion(&self) -> Result<bool> {
         SqliteStore::tui_reduce_motion(&self.inner)
+    }
+    fn resume_agent_if_terminal(
+        &self,
+        id: &AgentId,
+        owner_pid: u32,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.inner.resume_agent_if_terminal(id, owner_pid, now)
     }
     fn update_agent(
         &self,
