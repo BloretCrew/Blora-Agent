@@ -15,7 +15,6 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
-use serde_json::Value;
 
 use crate::daemon_client::{
     ClientLease, DaemonClient, DaemonClientError, EventStreamMessage, SessionSnapshot,
@@ -23,6 +22,7 @@ use crate::daemon_client::{
 mod editor;
 mod recovery;
 mod sessions;
+mod state;
 mod view;
 use editor::{
     DaemonDocument, DaemonFilePreview, DaemonWorkspaceState, remember_editor_document,
@@ -33,6 +33,7 @@ use recovery::{
     recovery_replacement_request_id, restore_interrupted_request, restore_snapshot_recovery_state,
 };
 use sessions::{created_session_index, hydrate_previews, list_sessions, search_rows};
+use state::{exit_released_lease, pending_input_fields, session_is_busy};
 use view::{event_display_line, interrupted_run_notice, run_request_notice};
 
 struct TerminalGuard;
@@ -89,22 +90,6 @@ fn daemon_usage_lines(
         .skip(start)
         .take(height.max(1) as usize)
         .collect()
-}
-
-fn exit_released_lease(result: &Value) -> bool {
-    result["exit_cancelled"] == false
-}
-
-fn session_is_busy(snapshot: &SessionSnapshot) -> bool {
-    !matches!(
-        snapshot.run_status.as_deref(),
-        None | Some("idle" | "succeeded" | "completed" | "failed" | "cancelled" | "interrupted",)
-    )
-}
-
-fn pending_input_fields(input: Option<&Value>) -> Option<(&str, &str)> {
-    let input = input?;
-    Some((input["request_id"].as_str()?, input["question"].as_str()?))
 }
 
 fn projection_lines(snapshot: &SessionSnapshot, width: usize) -> Vec<ratatui::text::Line<'static>> {
@@ -2037,6 +2022,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn decode_snapshot(value: Value) -> SessionSnapshot {
         serde_json::from_value(value).unwrap()
