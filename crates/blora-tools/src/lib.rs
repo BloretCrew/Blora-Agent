@@ -14,10 +14,12 @@ use blora_types::{BloraError, Mode, Result};
 use serde_json::{Value, json};
 
 mod arguments;
+mod image_detail;
 mod notebook;
 mod services;
 mod text_output;
 use arguments::{optional_bool, optional_str, process_key, required_str};
+use image_detail::parse_detail;
 
 pub use services::ToolServices;
 
@@ -1604,14 +1606,6 @@ fn browser_outcome(
             alt: Some("browser screenshot".to_owned()),
         },
     ]))
-}
-
-fn parse_detail(value: &str) -> ImageDetail {
-    match value {
-        "low" => ImageDetail::Low,
-        "high" => ImageDetail::High,
-        _ => ImageDetail::Auto,
-    }
 }
 
 fn media_outcome(
