@@ -4,6 +4,7 @@
 //! Local HTTP API. The Web UI only talks to this surface.
 
 mod assets;
+mod attachments;
 mod process_api;
 mod sdk;
 mod session_collection;
@@ -34,14 +35,16 @@ use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap as HttpHeaderMap;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use blora_auth::PassportConfig;
 use blora_runtime::{CancelToken, PermissionMode, RunOptions, Runtime};
 use blora_session::{TranscriptItem, format_routing_switch, relative_zh};
-use blora_storage::{CreateSession, CreateTask};
+#[cfg(test)]
+use blora_storage::CreateSession;
+use blora_storage::CreateTask;
 use blora_types::{AgentId, ApprovalId, Mode, RunId, SessionId, TaskId, TeamId, TeamTaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -339,12 +342,7 @@ fn app_with_instance(state: AppState, instance_id: Option<String>) -> Router {
         .route("/api/teams/{id}/tasks/{task}/move", post(move_team_task))
         .merge(process_api::routes())
         .route("/api/mcp/servers", get(mcp_servers))
-        .route("/api/sessions/{id}/images/{name}", get(session_image))
-        .route("/api/sessions/{id}/attachments", post(upload_attachment))
-        .route(
-            "/api/sessions/{id}/attachments/{name}",
-            get(session_attachment),
-        )
+        .merge(attachments::routes())
         .route("/api/sessions/{id}/run", post(run_session))
         .route("/api/sessions/{id}/runs", post(start_session_run))
         .route(
@@ -1393,172 +1391,6 @@ async fn set_session_mode(
         .map_err(ApiError::from)?;
     drop(guard);
     Ok(Json(to_json(&state, &session_id)?))
-}
-
-async fn session_image(
-    State(state): State<AppState>,
-    headers: HttpHeaderMap,
-    Path((id, name)): Path<(String, String)>,
-) -> Result<Response, ApiError> {
-    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
-    ensure_session(&state, &headers, &session_id)?;
-    if !image_name_ok(&name) {
-        return Err(ApiError("image not found".to_owned()));
-    }
-    let projection = state
-        .runtime
-        .show_session(&session_id)
-        .map_err(ApiError::from)?;
-    let workspace = projection
-        .session
-        .as_ref()
-        .map(|session| session.workspace_path.clone())
-        .ok_or_else(|| ApiError("image not found".to_owned()))?;
-    let path = FsPath::new(&workspace)
-        .join(".blora")
-        .join("images")
-        .join(session_id.as_str())
-        .join(&name);
-    let path = path
-        .canonicalize()
-        .map_err(|_| ApiError("image not found".to_owned()))?;
-    let workspace = FsPath::new(&workspace)
-        .canonicalize()
-        .map_err(|_| ApiError::forbidden())?;
-    if !path.starts_with(workspace) {
-        return Err(ApiError::forbidden());
-    }
-    let bytes = std::fs::read(&path).map_err(|_| ApiError("image not found".to_owned()))?;
-    let mime = match name.rsplit('.').next() {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        _ => "image/png",
-    };
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("image/png")),
-    );
-    Ok((headers, bytes).into_response())
-}
-
-fn image_name_ok(name: &str) -> bool {
-    let Some((hash, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    matches!(ext, "png" | "jpg" | "jpeg" | "webp")
-        && hash.len() == 64
-        && hash.chars().all(|ch| ch.is_ascii_hexdigit())
-}
-
-#[derive(Deserialize)]
-struct AttachmentBody {
-    #[serde(default)]
-    kind: Option<String>,
-    mime: String,
-    #[serde(default)]
-    name: Option<String>,
-    data: String,
-}
-
-async fn upload_attachment(
-    State(state): State<AppState>,
-    headers: HttpHeaderMap,
-    Path(id): Path<String>,
-    Json(body): Json<AttachmentBody>,
-) -> Result<Json<blora_content::AttachmentRef>, ApiError> {
-    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
-    ensure_session(&state, &headers, &session_id)?;
-    let projection = state
-        .runtime
-        .show_session(&session_id)
-        .map_err(ApiError::from)?;
-    let workspace = projection
-        .session
-        .as_ref()
-        .map(|session| session.workspace_path.clone())
-        .ok_or_else(|| ApiError("session not found".to_owned()))?;
-    let store = blora_exec::AttachmentStore::new(FsPath::new(&workspace));
-    let reference = store
-        .save_base64(
-            session_id.as_str(),
-            body.kind.as_deref().unwrap_or("file"),
-            &body.mime,
-            body.name.as_deref(),
-            &body.data,
-        )
-        .map_err(ApiError::from)?;
-    Ok(Json(reference))
-}
-
-async fn session_attachment(
-    State(state): State<AppState>,
-    headers: HttpHeaderMap,
-    Path((id, name)): Path<(String, String)>,
-) -> Result<Response, ApiError> {
-    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
-    ensure_session(&state, &headers, &session_id)?;
-    if !attachment_name_ok(&name) {
-        return Err(ApiError("attachment not found".to_owned()));
-    }
-    let projection = state
-        .runtime
-        .show_session(&session_id)
-        .map_err(ApiError::from)?;
-    let workspace = projection
-        .session
-        .as_ref()
-        .map(|session| session.workspace_path.clone())
-        .ok_or_else(|| ApiError("attachment not found".to_owned()))?;
-    let path = FsPath::new(&workspace)
-        .join(".blora")
-        .join("attachments")
-        .join(session_id.as_str())
-        .join(&name);
-    let path = path
-        .canonicalize()
-        .map_err(|_| ApiError("attachment not found".to_owned()))?;
-    let workspace = FsPath::new(&workspace)
-        .canonicalize()
-        .map_err(|_| ApiError::forbidden())?;
-    if !path.starts_with(workspace) {
-        return Err(ApiError::forbidden());
-    }
-    let bytes = std::fs::read(&path).map_err(|_| ApiError("attachment not found".to_owned()))?;
-    let mime = attachment_mime(&name);
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/octet-stream")),
-    );
-    Ok((headers, bytes).into_response())
-}
-
-fn attachment_name_ok(name: &str) -> bool {
-    let Some((hash, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    hash.len() == 64
-        && hash.chars().all(|ch| ch.is_ascii_hexdigit())
-        && matches!(
-            ext,
-            "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "pdf" | "mp3" | "wav" | "mp4"
-        )
-}
-
-fn attachment_mime(name: &str) -> &'static str {
-    match name.rsplit('.').next() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        Some("svg") => "image/svg+xml",
-        Some("pdf") => "application/pdf",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("mp4") => "video/mp4",
-        _ => "application/octet-stream",
-    }
 }
 
 async fn show_session(
