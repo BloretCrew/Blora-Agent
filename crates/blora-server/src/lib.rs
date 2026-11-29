@@ -3,6 +3,7 @@
 
 //! Local HTTP API. The Web UI only talks to this surface.
 
+mod assets;
 mod sdk;
 mod workbench;
 
@@ -22,7 +23,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap as HttpHeaderMap;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use blora_auth::PassportConfig;
 use blora_runtime::{CancelToken, PermissionMode, RunOptions, Runtime};
@@ -37,13 +38,6 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::CorsLayer;
 
-const INDEX_HTML: &str = include_str!("../../../web/index.html");
-const APP_JS: &str = include_str!("../../../web/app.js");
-const ONBOARDING_JS: &str = include_str!("../../../web/onboarding.js");
-const IMAGINE_JS: &str = include_str!("../../../web/imagine.js");
-const APP_CSS: &str = include_str!("../../../web/app.css");
-const THINKING_ORBS_ENGINE: &str = include_str!("../../../web/vendor/thinking-orbs.engine.js");
-const THINKING_ORBS_HOST: &str = include_str!("../../../web/thinking-orbs-host.js");
 struct CancelMapCleanup {
     map: Arc<Mutex<HashMap<String, CancelToken>>>,
     id: String,
@@ -402,21 +396,24 @@ fn app_with_instance(state: AppState, instance_id: Option<String>) -> Router {
         .route("/health", get(move || health(instance_id.clone())))
         .route("/daemon/status", get(daemon_status))
         .route("/daemon/stop", post(daemon_stop))
-        .route("/", get(index))
-        .route("/app.js", get(app_js))
-        .route("/imagine.js", get(imagine_js))
-        .route("/app.css", get(app_css))
-        .route("/thinking-orbs-host.js", get(thinking_orbs_host))
-        .route("/vendor/thinking-orbs.engine.js", get(thinking_orbs_engine))
-        .route("/vendor/{*path}", get(vendor_asset))
-        .route("/favicon.svg", get(favicon))
-        .route("/favicon.ico", get(favicon))
+        .route("/", get(assets::index))
+        .route("/app.js", get(assets::app_js))
+        .route("/imagine.js", get(assets::imagine_js))
+        .route("/app.css", get(assets::app_css))
+        .route("/thinking-orbs-host.js", get(assets::thinking_orbs_host))
+        .route(
+            "/vendor/thinking-orbs.engine.js",
+            get(assets::thinking_orbs_engine),
+        )
+        .route("/vendor/{*path}", get(assets::vendor_asset))
+        .route("/favicon.svg", get(assets::favicon))
+        .route("/favicon.ico", get(assets::favicon))
         .route("/auth/start", get(passport_start))
         .route("/api/auth/url", get(passport_url))
         .route("/api/auth/device", get(passport_device))
         .route("/api/auth/device/poll", post(passport_device_poll))
         .route("/api/auth/device/cancel", post(passport_device_cancel))
-        .route("/onboarding.js", get(|| async { js(ONBOARDING_JS) }))
+        .route("/onboarding.js", get(assets::onboarding_js))
         .route("/auth/callback", get(passport_callback))
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/logout", post(auth_logout))
@@ -777,10 +774,6 @@ async fn health(instance_id: Option<String>) -> Json<serde_json::Value> {
         "instance_id": instance_id,
         "capabilities": ["sessions.read", "sessions.create", "sessions.search", "sessions.previews", "runs.mock", "runs.status", "events.history", "clients.lease", "daemon.atomic_stop", "runs.interrupted", "runs.recovery_checklist"],
     }))
-}
-
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
 }
 
 fn passport_config() -> Option<PassportConfig> {
@@ -1196,76 +1189,6 @@ fn cookie_value(headers: &HttpHeaderMap, name: &str) -> Option<String> {
             let (key, value) = part.trim().split_once('=')?;
             (key == name).then(|| value.to_owned())
         })
-}
-
-async fn app_js() -> Response {
-    js(APP_JS)
-}
-
-async fn imagine_js() -> Response {
-    js(IMAGINE_JS)
-}
-
-async fn app_css() -> Response {
-    css(APP_CSS)
-}
-
-async fn thinking_orbs_engine() -> Response {
-    js(THINKING_ORBS_ENGINE)
-}
-
-async fn thinking_orbs_host() -> Response {
-    js(THINKING_ORBS_HOST)
-}
-
-async fn vendor_asset(Path(path): Path<String>) -> Response {
-    let Some(body) = resolve_vendor(&path) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if path.ends_with(".css") {
-        css(body)
-    } else {
-        js(body)
-    }
-}
-
-const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#9f5964"/><text x="16" y="22" text-anchor="middle" font-size="14" font-family="system-ui,sans-serif" fill="#faf7f8">BA</text></svg>"##;
-
-async fn favicon() -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
-    );
-    (headers, FAVICON_SVG).into_response()
-}
-
-mod vendor_assets {
-    include!(concat!(env!("OUT_DIR"), "/vendor_assets.rs"));
-}
-
-fn resolve_vendor(request: &str) -> Option<&'static str> {
-    let request = request.trim_start_matches('/');
-    if request.is_empty() {
-        return None;
-    }
-    let path = FsPath::new(request);
-    if path.components().any(|component| {
-        matches!(
-            component,
-            Component::ParentDir | Component::Prefix(_) | Component::RootDir
-        )
-    }) {
-        return None;
-    }
-    let ext = path.extension()?.to_str()?;
-    if !matches!(ext, "css" | "js") {
-        return None;
-    }
-    let relative = request;
-    vendor_assets::VENDOR_ASSETS
-        .iter()
-        .find_map(|(path, contents)| (*path == relative).then_some(*contents))
 }
 
 #[derive(Deserialize)]
@@ -4476,26 +4399,9 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn css(body: &'static str) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/css; charset=utf-8"),
-    );
-    (headers, body).into_response()
-}
-
-fn js(body: &'static str) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/javascript; charset=utf-8"),
-    );
-    (headers, body).into_response()
-}
-
 #[cfg(test)]
 mod tests {
+    use super::assets::{THINKING_ORBS_ENGINE, THINKING_ORBS_HOST, resolve_vendor};
     use super::*;
 
     #[test]

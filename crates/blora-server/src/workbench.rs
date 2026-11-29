@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use super::*;
+use crate::assets::js;
 use blora_catalog::SavedProvider;
 use blora_types::HarnessKind;
 use serde_json::{Value, json};
