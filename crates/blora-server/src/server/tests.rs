@@ -3481,9 +3481,9 @@ async fn logout_revokes_pending_attempt_and_invalid_token_expiry_cannot_persist(
 
 #[test]
 fn oauth_expiry_rejects_overflow() {
-    assert!(passport_token_expiry(Some(u64::MAX)).is_err());
-    assert!(passport_token_expiry(Some(i64::MAX as u64)).is_err());
-    assert!(passport_token_expiry(None).is_ok_and(|expiry| expiry > chrono::Utc::now()));
+    assert!(auth_api::passport_token_expiry(Some(u64::MAX)).is_err());
+    assert!(auth_api::passport_token_expiry(Some(i64::MAX as u64)).is_err());
+    assert!(auth_api::passport_token_expiry(None).is_ok_and(|expiry| expiry > chrono::Utc::now()));
 }
 
 #[test]
