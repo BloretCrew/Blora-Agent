@@ -11,11 +11,12 @@ mod tests {
     #[test]
     fn connection_dialog_skips_models_dev_and_starts_at_intro() {
         let dialog = open_connection_dialog();
+        assert_eq!(dialog.auth_mode, view::CrewAuthMode::Choose);
         assert_eq!(dialog.custom_id, "crewrouter");
         assert!(dialog.catalog.is_empty());
         assert!(dialog.api_key.is_empty());
         assert_eq!(dialog.step, view::AddProviderStep::Catalog);
-        assert!(dialog.error.as_deref().unwrap().contains("专属连接"));
+        assert!(dialog.error.as_deref().unwrap().contains("选择 OAuth"));
     }
 }
 
@@ -34,12 +35,14 @@ pub fn open_connection_dialog() -> view::AddProviderDialog {
         custom_id: "crewrouter".to_owned(),
         custom_base: String::new(),
         api_key: String::new(),
+        auth_mode: view::CrewAuthMode::Choose,
+        cancel_token: None,
         device_code: None,
         oauth_waiting: false,
         format: blora_catalog::MessageFormat::Openai,
         preview_models: Vec::new(),
         resolved_base: String::new(),
-        error: Some("CrewRouter 专属连接：下一步输入实例 HTTPS URL，再输入 API Key。两个字段分步显示；已连接时可留空后 Enter 重验。".to_owned()),
+        error: Some("CrewRouter 连接：选择 OAuth 设备授权（推荐）或本人 API Key。".to_owned()),
         loading: false,
         fullscreen: false,
         minimized: false,

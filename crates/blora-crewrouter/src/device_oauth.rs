@@ -143,6 +143,15 @@ pub fn poll_device_code(
                 refresh_token: refresh,
                 expires_at: expires,
                 scope,
+                api_key_id: v
+                    .get("api_key_id")
+                    .and_then(Value::as_i64)
+                    .map(|id| id.to_string())
+                    .or_else(|| {
+                        v.get("api_key_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    }),
             }))
         }
         Err(e) => match e.code.as_deref() {

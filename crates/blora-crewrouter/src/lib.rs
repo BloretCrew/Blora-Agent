@@ -40,6 +40,8 @@ pub struct OAuthCredential {
     pub refresh_token: Option<String>,
     pub expires_at: Option<i64>,
     pub scope: String,
+    #[serde(default)]
+    pub api_key_id: Option<String>,
 }
 impl std::fmt::Debug for OAuthCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -80,24 +82,94 @@ impl Connection {
         })
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CrewModel {
     #[serde(alias = "id", alias = "model_id")]
     pub model_id: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
     pub provider_name: String,
+    #[serde(default)]
+    pub team_id: String,
     #[serde(default)]
     pub team_name: String,
     #[serde(default)]
+    pub series: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, alias = "input_price_per_1k_tokens")]
+    pub input_price: Option<f64>,
+    #[serde(default, alias = "output_price_per_1k_tokens")]
+    pub output_price: Option<f64>,
+    #[serde(default)]
+    pub test_ok: Option<bool>,
+    #[serde(default, alias = "test_latency_ms")]
+    pub test_latency_ms: Option<i64>,
+    #[serde(default)]
+    pub test_tokens_per_second: Option<f64>,
+    #[serde(default)]
     pub is_hidden: bool,
+    #[serde(default)]
+    pub is_starred: bool,
+    #[serde(default)]
+    pub provider_enabled: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelPage {
     pub models: Vec<CrewModel>,
     pub page: usize,
     pub has_more: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ModelLibrary {
+    pub teams: Vec<CrewTeam>,
+    pub starred_models: Vec<CrewModel>,
+    pub total_models: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CrewTeam {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub is_personal: bool,
+    pub is_default: bool,
+    pub providers: Vec<CrewProvider>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CrewProvider {
+    pub id: String,
+    pub name: String,
+    pub notes: String,
+    pub enabled: bool,
+    pub hidden: bool,
+    pub model_count: usize,
+    pub visible_model_count: usize,
+    pub tags: Vec<String>,
+    pub models: Vec<CrewModel>,
+    pub models_loaded: bool,
+}
+impl ModelLibrary {
+    pub fn flatten(&self) -> Vec<CrewModel> {
+        let mut output = Vec::new();
+        for team in &self.teams {
+            for provider in &team.providers {
+                output.extend(provider.models.iter().cloned());
+            }
+        }
+        output.sort_by(|a, b| {
+            a.provider_name
+                .to_lowercase()
+                .cmp(&b.provider_name.to_lowercase())
+                .then_with(|| a.team_name.to_lowercase().cmp(&b.team_name.to_lowercase()))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        output
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApiKeyInfo {
@@ -157,16 +229,198 @@ impl Client {
         self.get("/api/instance", false)
     }
     pub fn list_models(&self) -> std::result::Result<Vec<CrewModel>, CrewError> {
-        let value = self.get("/api/user/models", true)?;
+        Ok(self.model_library_tree()?.flatten())
+    }
+    pub fn model_library(&self) -> std::result::Result<Vec<CrewModel>, CrewError> {
+        Ok(self.model_library_tree()?.flatten())
+    }
+    pub fn model_library_tree(&self) -> std::result::Result<ModelLibrary, CrewError> {
+        let value = self.get("/api/user/model-library", true)?;
+        let mut teams = Vec::new();
+        for team in value
+            .get("teams")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let mut providers = Vec::new();
+            for provider in team
+                .get("providers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                providers.push(CrewProvider {
+                    id: scalar_string(
+                        provider
+                            .get("provider_id")
+                            .or_else(|| provider.get("id"))
+                            .unwrap_or(&Value::Null),
+                    )
+                    .unwrap_or_default(),
+                    name: provider
+                        .get("provider_name")
+                        .or_else(|| provider.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("供应商")
+                        .to_owned(),
+                    notes: provider
+                        .get("provider_notes")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    enabled: provider
+                        .get("provider_enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    hidden: provider
+                        .get("is_hidden")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    model_count: provider
+                        .get("model_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize,
+                    visible_model_count: provider
+                        .get("visible_model_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize,
+                    tags: provider
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|tag| {
+                            tag.get("name")
+                                .or_else(|| tag.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .collect(),
+                    models: Vec::new(),
+                    models_loaded: false,
+                });
+            }
+            teams.push(CrewTeam {
+                id: scalar_string(
+                    team.get("team_id")
+                        .or_else(|| team.get("id"))
+                        .unwrap_or(&Value::Null),
+                )
+                .unwrap_or_default(),
+                name: team
+                    .get("team_name")
+                    .or_else(|| team.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Team")
+                    .to_owned(),
+                description: team
+                    .get("team_description")
+                    .or_else(|| team.get("description"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                is_personal: team
+                    .get("is_personal")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                is_default: team
+                    .get("is_default")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                providers,
+            });
+        }
+        let starred_models = value
+            .get("starred_models")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| model_from_library(item, &Value::Null, &Value::Null))
+            .collect();
+        let total_models = value
+            .get("total_models")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                teams
+                    .iter()
+                    .flat_map(|t| t.providers.iter())
+                    .map(|p| p.model_count as u64)
+                    .sum::<u64>()
+                    .into()
+            })
+            .unwrap_or(0) as usize;
+        Ok(ModelLibrary {
+            teams,
+            starred_models,
+            total_models,
+        })
+    }
+    pub fn provider_models_page(
+        &self,
+        team_id: &str,
+        provider_id: &str,
+        page: usize,
+        limit: usize,
+        search: &str,
+    ) -> std::result::Result<ModelPage, CrewError> {
+        let path = format!(
+            "/api/user/team/{}/provider/{}/models?page={}&limit={}&search={}&include_hidden=1",
+            url_encode(team_id),
+            url_encode(provider_id),
+            page.max(1),
+            limit.clamp(1, 50),
+            url_encode(search)
+        );
+        let value = self.get(&path, true)?;
         let rows = value
-            .as_array()
-            .or_else(|| value.get("models").and_then(Value::as_array))
+            .get("models")
+            .and_then(Value::as_array)
+            .or_else(|| value.as_array())
             .cloned()
             .unwrap_or_default();
-        Ok(rows
+        let models = rows
             .iter()
             .filter_map(|item| model_from_library(item, &Value::Null, &Value::Null))
-            .collect())
+            .collect::<Vec<_>>();
+        let has_more = value
+            .pointer("/pagination/has_next")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                value
+                    .pointer("/pagination/has_more")
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false);
+        Ok(ModelPage {
+            models,
+            page: page.max(1),
+            has_more,
+        })
+    }
+    pub fn load_provider_models(
+        &self,
+        team: &CrewTeam,
+        provider: &CrewProvider,
+    ) -> std::result::Result<Vec<CrewModel>, CrewError> {
+        let mut models = Vec::new();
+        let mut page = 1;
+        loop {
+            let response = self.provider_models_page(&team.id, &provider.id, page, 50, "")?;
+            models.extend(response.models.into_iter().map(|mut model| {
+                model.team_id = team.id.clone();
+                model.team_name = team.name.clone();
+                model.provider_id = provider.id.clone();
+                model.provider_name = provider.name.clone();
+                model.provider_enabled = provider.enabled;
+                model
+            }));
+            if !response.has_more || page >= 1000 {
+                break;
+            }
+            page += 1;
+        }
+        Ok(models)
     }
     pub fn model_library_page(
         &self,
@@ -174,10 +428,6 @@ impl Client {
         page: usize,
         limit: usize,
     ) -> std::result::Result<ModelPage, CrewError> {
-        if query.is_empty() && page == 1 {
-            let library = self.get("/api/user/model-library", true)?;
-            return self.models_from_library(&library, page, limit);
-        }
         self.search_models_page(query, page, limit)
     }
     fn models_from_library(
@@ -241,7 +491,7 @@ impl Client {
             has_more,
         })
     }
-    pub fn model_library(&self) -> std::result::Result<Vec<CrewModel>, CrewError> {
+    pub fn all_models(&self) -> std::result::Result<Vec<CrewModel>, CrewError> {
         // `/model-library` returns provider groups with models intentionally unloaded;
         // fetch the flattened searchable model endpoint to populate selectable items.
         let mut models = Vec::new();
@@ -298,6 +548,11 @@ impl Client {
         let has_more = value
             .pointer("/pagination/has_next")
             .and_then(Value::as_bool)
+            .or_else(|| {
+                value
+                    .pointer("/pagination/has_more")
+                    .and_then(Value::as_bool)
+            })
             .unwrap_or(models.len() == limit.clamp(1, 50));
         Ok(ModelPage {
             models,
@@ -461,34 +716,79 @@ impl Client {
     }
 }
 fn model_from_library(item: &Value, provider: &Value, team: &Value) -> Option<CrewModel> {
-    let model_id = item
-        .get("model_id")
-        .or_else(|| item.get("id"))?
-        .as_str()?
+    let model_id = scalar_string(item.get("model_id").or_else(|| item.get("id"))?)?;
+    let str_field = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let price_field = |current: &str, legacy: &str| {
+        item.get(current)
+            .or_else(|| item.get(legacy))
+            .and_then(Value::as_f64)
+    };
+    let bool_field = |key: &str| item.get(key).and_then(Value::as_bool);
+    let provider_name = item
+        .get("provider_name")
+        .or_else(|| provider.get("provider_name"))
+        .or_else(|| provider.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let team_name = item
+        .get("team_name")
+        .or_else(|| team.get("team_name"))
+        .or_else(|| team.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
         .to_owned();
     Some(CrewModel {
         model_id,
         name: item
             .get("name")
+            .or_else(|| item.get("alias"))
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-        provider_name: item
-            .get("provider_name")
-            .or_else(|| provider.get("provider_name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        team_name: item
-            .get("team_name")
-            .or_else(|| team.get("team_name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        alias: str_field("alias"),
+        provider_id: scalar_string(
+            item.get("provider_id")
+                .or_else(|| provider.get("provider_id"))
+                .or_else(|| provider.get("id"))
+                .unwrap_or(&Value::Null),
+        )
+        .unwrap_or_default(),
+        provider_name,
+        team_id: scalar_string(item.get("team_id").unwrap_or(&Value::Null)).unwrap_or_default(),
+        team_name,
+        series: str_field("series"),
+        description: str_field("description"),
+        input_price: price_field("input_price_per_1k_tokens", "input_price"),
+        output_price: price_field("output_price_per_1k_tokens", "output_price"),
+        test_ok: bool_field("test_ok"),
+        test_latency_ms: item
+            .get("test_latency_ms")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                item.get("test_latency_ms")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as i64)
+            }),
+        test_tokens_per_second: item.get("test_tokens_per_second").and_then(Value::as_f64),
         is_hidden: item
             .get("is_hidden")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        is_starred: item
+            .get("is_starred")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        provider_enabled: item
+            .get("provider_enabled")
+            .and_then(Value::as_bool)
+            .or_else(|| provider.get("provider_enabled").and_then(Value::as_bool))
+            .unwrap_or(true),
     })
 }
 fn read_json(reader: impl std::io::Read) -> std::result::Result<Value, CrewError> {
@@ -706,6 +1006,41 @@ mod tests {
             harness_models: vec![],
         };
         assert!(!serde_json::to_string(&api).unwrap().contains(key));
+    }
+    #[test]
+    fn parses_real_model_library_summary_and_numeric_ids() {
+        let response = serde_json::json!({"teams":[{"team_id":7,"team_name":"Personal","team_description":"Default workspace","is_personal":true,"is_default":true,"providers":[{"provider_id":9,"provider_name":"Acme","provider_notes":"note","provider_enabled":true,"is_hidden":false,"model_count":4,"visible_model_count":3,"tags":[]}]}],"starred_models":[]});
+        let mut teams = Vec::new();
+        for t in response["teams"].as_array().unwrap() {
+            let providers = t["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| CrewProvider {
+                    id: scalar_string(&p["provider_id"]).unwrap(),
+                    name: p["provider_name"].as_str().unwrap().into(),
+                    notes: p["provider_notes"].as_str().unwrap().into(),
+                    enabled: p["provider_enabled"].as_bool().unwrap(),
+                    hidden: p["is_hidden"].as_bool().unwrap(),
+                    model_count: p["model_count"].as_u64().unwrap() as usize,
+                    visible_model_count: p["visible_model_count"].as_u64().unwrap() as usize,
+                    tags: vec![],
+                    models: vec![],
+                    models_loaded: false,
+                })
+                .collect();
+            teams.push(CrewTeam {
+                id: scalar_string(&t["team_id"]).unwrap(),
+                name: t["team_name"].as_str().unwrap().into(),
+                description: t["team_description"].as_str().unwrap().into(),
+                is_personal: t["is_personal"].as_bool().unwrap(),
+                is_default: t["is_default"].as_bool().unwrap(),
+                providers,
+            });
+        }
+        assert_eq!(teams[0].id, "7");
+        assert_eq!(teams[0].providers[0].id, "9");
+        assert_eq!(teams[0].providers[0].visible_model_count, 3);
     }
     #[test]
     fn parses_library_search_result_and_pagination() {
