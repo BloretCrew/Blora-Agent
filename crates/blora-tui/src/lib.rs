@@ -60,6 +60,8 @@ mod right_panel;
 mod right_terminal;
 mod selection;
 pub mod session_actions;
+mod session_lifecycle;
+pub(crate) use session_lifecycle::{create_session, refresh_sessions_from};
 mod session_mentions;
 mod session_picker;
 pub mod session_snapshot_view;
@@ -91,7 +93,7 @@ use std::time::{Duration, Instant};
 
 use blora_policy::PermissionMode;
 use blora_runtime::{CancelToken, RunOptions, Runtime};
-use blora_storage::{CreateSession, CreateTask};
+use blora_storage::CreateTask;
 use blora_types::{AgentId, Mode, Result, SessionId, TaskId};
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
@@ -5385,42 +5387,6 @@ fn run_main(
         let _ = io::stdout().flush();
     }
     result
-}
-
-pub(crate) fn refresh_sessions_from<B: session_picker::SessionPickerBackend + ?Sized>(
-    backend: &B,
-    sessions: &mut Vec<blora_storage::SessionSummary>,
-    index: &mut usize,
-) {
-    if let Ok(list) = backend.session_summaries() {
-        let selected_id = sessions.get(*index).map(|session| session.id.clone());
-        *sessions = list;
-        if let Some(selected_id) = selected_id
-            && let Some(selected_index) = sessions
-                .iter()
-                .position(|session| session.id == selected_id)
-        {
-            *index = selected_index;
-        } else if sessions.is_empty() {
-            *index = 0;
-        } else if *index >= sessions.len() {
-            *index = sessions.len() - 1;
-        }
-    }
-}
-
-pub(crate) fn create_session(
-    runtime: &Runtime,
-    workspace: &Path,
-    mode: Mode,
-    title: Option<&str>,
-) -> Result<SessionId> {
-    runtime.create_session(CreateSession {
-        title: title.map(str::to_owned),
-        workspace_path: workspace.display().to_string(),
-        mode,
-        parent_session_id: None,
-    })
 }
 
 #[cfg(test)]
