@@ -1574,32 +1574,6 @@ impl SqliteStore {
         .map_err(BloraError::storage)
     }
 
-    pub fn usage_totals(&self, session_id: Option<&SessionId>) -> Result<UsageTotals> {
-        let conn = self.lock();
-        let (input, output, cached): (i64, i64, i64) = if let Some(session_id) = session_id {
-            conn.query_row(
-                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cached_tokens),0)
-                 FROM provider_usage WHERE session_id = ?1",
-                params![session_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(BloraError::storage)?
-        } else {
-            conn.query_row(
-                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cached_tokens),0)
-                 FROM provider_usage",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(BloraError::storage)?
-        };
-        Ok(UsageTotals {
-            input_tokens: u64::try_from(input).unwrap_or(0),
-            output_tokens: u64::try_from(output).unwrap_or(0),
-            cached_tokens: u64::try_from(cached).unwrap_or(0),
-        })
-    }
-
     pub fn insert_artifact(
         &self,
         id: &blora_types::ArtifactId,
