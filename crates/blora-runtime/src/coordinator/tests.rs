@@ -2798,49 +2798,6 @@ fn retries_transient_provider_errors_then_succeeds() {
 }
 
 #[test]
-fn subscribers_receive_events_and_projection_refreshes_incrementally() {
-    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-    let receiver = runtime.subscribe();
-    let session = session(&runtime, Mode::Code, "/tmp");
-    let mut projection = blora_session::SessionProjection::new();
-    assert!(
-        runtime
-            .refresh_projection(&session, &mut projection)
-            .unwrap()
-    );
-    let before = projection.last_sequence;
-    assert!(
-        !runtime
-            .refresh_projection(&session, &mut projection)
-            .unwrap()
-    );
-    runtime
-        .run_mock(
-            &session,
-            "hello",
-            &CancelToken::new(),
-            &MockRunOptions::default(),
-        )
-        .unwrap();
-    assert!(
-        runtime
-            .refresh_projection(&session, &mut projection)
-            .unwrap()
-    );
-    assert!(projection.last_sequence > before);
-    assert_eq!(
-        projection.last_sequence,
-        runtime.last_sequence(&session).unwrap()
-    );
-    let seen: Vec<_> = receiver.try_iter().collect();
-    assert!(seen.iter().any(|e| e.event_type == "session.created"));
-    assert!(seen.iter().any(|e| e.event_type == "run.completed"));
-    drop(receiver);
-    // A disconnected subscriber must not break later appends.
-    runtime.archive_session(&session).unwrap();
-}
-
-#[test]
 fn exports_and_archives_session() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, "/tmp");

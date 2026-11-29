@@ -36,6 +36,8 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
+#[path = "coordinator_events.rs"]
+mod events;
 #[path = "coordinator_workspace.rs"]
 mod workspace;
 
@@ -404,91 +406,6 @@ impl Runtime {
                 "no model provider is configured for this SDK agent".to_owned(),
             )),
         }
-    }
-
-    /// Receive every event appended by this runtime, across all sessions.
-    #[must_use]
-    pub fn subscribe(&self) -> Receiver<EventEnvelope> {
-        let (tx, rx) = sync_channel(256);
-        self.subscribers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(tx);
-        rx
-    }
-
-    /// Receive only events for one session. The underlying broadcast remains
-    /// lossy; callers that need lossless delivery must use [`Self::events_after`].
-    #[must_use]
-    pub fn subscribe_session(&self, session_id: &SessionId) -> Receiver<EventEnvelope> {
-        let source = self.subscribe();
-        let wanted = session_id.clone();
-        let (tx, rx) = sync_channel(256);
-        std::thread::spawn(move || {
-            while let Ok(event) = source.recv() {
-                if event.session_id != wanted {
-                    continue;
-                }
-                if tx.send(event).is_err() {
-                    break;
-                }
-            }
-        });
-        rx
-    }
-
-    /// Events after `after_sequence` for one session, in order.
-    pub fn events_after(
-        &self,
-        session_id: &SessionId,
-        after_sequence: u64,
-    ) -> Result<Vec<EventEnvelope>> {
-        self.store.load_events_after(session_id, after_sequence)
-    }
-
-    pub(crate) fn notify(&self, event: &EventEnvelope) {
-        let mut subscribers = self
-            .subscribers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        subscribers.retain(|tx| {
-            !matches!(
-                tx.try_send(event.clone()),
-                Err(TrySendError::Disconnected(_))
-            )
-        });
-    }
-
-    /// Highest event sequence stored for the session (0 if none).
-    pub fn last_sequence(&self, session_id: &SessionId) -> Result<u64> {
-        self.store.last_sequence(session_id)
-    }
-
-    /// Bring a cached projection up to date by applying only new events.
-    /// Falls back to a full rebuild when the cache cannot be advanced.
-    /// Returns true when anything changed.
-    pub fn refresh_projection(
-        &self,
-        session_id: &SessionId,
-        projection: &mut SessionProjection,
-    ) -> Result<bool> {
-        if projection.last_sequence == 0 {
-            *projection = self.store.load_projection(session_id)?;
-            return Ok(true);
-        }
-        let fresh = self
-            .store
-            .load_events_after(session_id, projection.last_sequence)?;
-        if fresh.is_empty() {
-            return Ok(false);
-        }
-        for event in &fresh {
-            if projection.apply(event).is_err() {
-                *projection = self.store.load_projection(session_id)?;
-                return Ok(true);
-            }
-        }
-        Ok(true)
     }
 
     pub fn create_session(&self, spec: CreateSession) -> Result<SessionId> {
