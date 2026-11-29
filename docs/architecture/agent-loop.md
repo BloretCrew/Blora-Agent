@@ -9,7 +9,7 @@ Run 状态：`queued`、`running`、`waiting_approval`、`waiting_input`、`wait
 3. 编译消息；估算 token 达阈值则先压缩。
 4. 带重试与回退地调用 Provider，流式写入 `assistant.delta`。
 5. 无工具调用则 `run.completed`，写 checkpoint，触发 `stop` hook。若 `finish_reason` 是输出上限（`length` / `max_tokens`），先自动续写，最多 2 次；续写提示只出现在请求里，不写入事件日志。
-6. 有工具调用则执行整批：只读工具批次并发执行，结果按调用顺序落库；同一批调用连续重复 3 次注入提醒，6 次终止。工具参数不是合法 JSON 对象时不执行，返回解析错误与原始片段，让模型自行纠正。
+6. 有工具调用则执行整批：只读工具批次、同批 `delegate` 和 Agent 模式下同批显式同步的 `subagent` 启动可并发执行，结果按调用顺序落库；配置工具钩子时按顺序执行；同一批调用连续重复 3 次注入提醒，6 次终止。工具参数不是合法 JSON 对象时不执行，返回解析错误与原始片段，让模型自行纠正。
 
 默认回合上限为 40（`RunOptions::default()`、CLI `--max-turns`）。用完时内核再发一次不带工具的收尾请求，让模型说明已完成、未完成和下一步，然后记 `run.failed{maximum model turns reached}`。
 

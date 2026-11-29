@@ -2610,9 +2610,23 @@ impl Runtime {
                     && self.tool_enabled(&call.name)
                     && ToolRegistry::is_read_only(&call.name)
             });
-        let parallel_delegates = calls.len() > 1
+        // Only independent child launches may run ahead of call-order recording.
+        let child_batch = calls.len() > 1
+            && !cancel.is_cancelled()
+            && !options.read_only
+            && mode != Mode::Imagine
             && self.config.hooks_dir().is_none()
-            && calls.iter().all(|call| call.name == "delegate");
+            && calls
+                .iter()
+                .all(|call| self.host_tool(&call.name).is_none() && self.tool_enabled(&call.name));
+        let parallel_delegates = child_batch && calls.iter().all(|call| call.name == "delegate");
+        let parallel_subagents = child_batch
+            && mode == Mode::Agent
+            && calls.iter().all(|call| {
+                call.name == "subagent"
+                    && parse_tool_arguments(&call.arguments)
+                        .is_ok_and(|args| args["action"] == "spawn" && args["background"] == false)
+            });
         let precomputed: Vec<Option<Result<ToolOutcome>>> = if all_read_only {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = calls
@@ -2653,14 +2667,21 @@ impl Runtime {
                     })
                     .collect()
             })
-        } else if parallel_delegates {
+        } else if parallel_delegates || parallel_subagents {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = calls
                     .iter()
                     .map(|call| {
                         Some(scope.spawn(move || {
-                            let arguments: Value = serde_json::from_str(&call.arguments)
-                                .unwrap_or_else(|_| json!({"raw": call.arguments}));
+                            let arguments =
+                                parse_tool_arguments(&call.arguments).map_err(BloraError::Other)?;
+                            if parallel_subagents {
+                                return self
+                                    .subagent_tool(
+                                        session_id, run_id, turn_id, &arguments, options, cancel,
+                                    )
+                                    .map(ToolOutcome::text);
+                            }
                             let role = arguments
                                 .get("role")
                                 .and_then(Value::as_str)
@@ -5018,6 +5039,91 @@ mod tests {
             auto_approve: true,
             ..RunOptions::default()
         }
+    }
+
+    #[test]
+    fn synchronous_subagent_spawns_overlap_and_record_results_in_call_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct ConcurrentChildren {
+            parent_turns: AtomicUsize,
+            children_started: AtomicUsize,
+        }
+        impl Provider for ConcurrentChildren {
+            fn name(&self) -> &str {
+                "mock"
+            }
+
+            fn complete(
+                &self,
+                request: &CompletionRequest,
+                _cancel: &CancelToken,
+                _on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+            ) -> Result<Completion> {
+                let child = request.messages.iter().any(|message| {
+                    message.role == "user"
+                        && message
+                            .content
+                            .as_deref()
+                            .is_some_and(|content| content.contains("child-batch-marker"))
+                });
+                if child {
+                    self.children_started.fetch_add(1, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while self.children_started.load(Ordering::SeqCst) < 2 {
+                        if Instant::now() >= deadline {
+                            return Err(BloraError::Other("children ran sequentially".to_owned()));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return Ok(text_reply("child done", "stop"));
+                }
+                if self.parent_turns.fetch_add(1, Ordering::SeqCst) != 0 {
+                    return Ok(text_reply("parent done", "stop"));
+                }
+                Ok(Completion {
+                    tool_calls: ["first", "second"].map(|id| ToolCall {
+                        id: id.to_owned(),
+                        name: "subagent".to_owned(),
+                        arguments: json!({"action":"spawn", "role":"research", "prompt":"child-batch-marker", "background":false}).to_string(),
+                    }).into(),
+                    finish_reason: "tool_calls".to_owned(),
+                    ..Completion::default()
+                })
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let parent = session(&runtime, Mode::Agent, workspace.path().to_str().unwrap());
+        *runtime.test_provider.lock().unwrap() =
+            Some(std::sync::Arc::new(ConcurrentChildren::default()));
+        runtime
+            .run_foreground(
+                &parent,
+                "run two independent tasks",
+                &CancelToken::new(),
+                &yolo(),
+            )
+            .unwrap();
+        let agents = runtime.list_subagents(&parent).unwrap();
+        assert_eq!(agents.len(), 2);
+        assert!(
+            agents.iter().all(|agent| agent.status == "completed"),
+            "{agents:?}"
+        );
+        let events = runtime.events(&parent).unwrap();
+        let results = events
+            .iter()
+            .filter(|event| {
+                event.event_type == "tool.output"
+                    && matches!(event.payload["call_id"].as_str(), Some("first" | "second"))
+            })
+            .map(|event| event.payload["call_id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(results, ["first", "second"]);
     }
 
     #[test]
