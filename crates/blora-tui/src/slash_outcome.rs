@@ -56,6 +56,7 @@ pub(super) fn apply_slash(
     theme_dialog: &mut Option<view::ThemeDialog>,
     passport_user_token: &mut Option<String>,
     passport_username: &mut String,
+    passport_needs_login: &mut bool,
     onboarding: &mut Option<onboarding::Onboarding>,
 ) -> bool {
     match outcome {
@@ -112,6 +113,7 @@ pub(super) fn apply_slash(
             *status = text;
             *passport_user_token = None;
             *passport_username = "you".to_owned();
+            *passport_needs_login = true;
             false
         }
     }

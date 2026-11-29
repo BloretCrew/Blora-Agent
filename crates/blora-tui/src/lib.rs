@@ -3473,7 +3473,7 @@ fn run_main(
                                     input.clear();
                                     slash_selected = 0;
                                     if let Some(id) = session_id.as_ref() {
-                                        match slash(
+                                        let outcome = slash(
                                             runtime,
                                             runtime,
                                             runtime,
@@ -3491,60 +3491,30 @@ fn run_main(
                                             &mut hide_tools,
                                             &mut model_override,
                                             &mut provider_override,
+                                        );
+                                        if matches!(outcome, SlashOutcome::Quit)
+                                            && !right_panel.guard_file_leave()
+                                        {
+                                            continue;
+                                        }
+                                        if apply_slash(
+                                            &mut dialog_stack,
+                                            &mut settings_dialog,
+                                            outcome,
+                                            &cancel,
+                                            &mut notice,
+                                            &mut status,
+                                            &mut provider_dialog,
+                                            &provider_override,
+                                            &model_override,
+                                            logged_in,
+                                            &mut theme_dialog,
+                                            &mut passport_user_token,
+                                            &mut passport_username,
+                                            &mut passport_needs_login,
+                                            &mut onboarding,
                                         ) {
-                                            SlashOutcome::Quit => {
-                                                if !right_panel.guard_file_leave() {
-                                                    continue;
-                                                }
-                                                cancel.cancel();
-                                                break Ok(());
-                                            }
-                                            SlashOutcome::Status(text) => {
-                                                notice = None;
-                                                status = text;
-                                            }
-                                            SlashOutcome::LoggedOut(text) => {
-                                                notice = None;
-                                                status = text;
-                                                passport_user_token = None;
-                                                passport_needs_login = true;
-                                                passport_username = "you".to_owned();
-                                            }
-                                            SlashOutcome::Panel { status: text, body } => {
-                                                status = text;
-                                                notice = Some(body);
-                                            }
-                                            SlashOutcome::Login => {
-                                                dialog_stack.activate(DialogId::Onboarding);
-                                                onboarding =
-                                                    Some(onboarding::Onboarding::new(true));
-                                            }
-                                            SlashOutcome::Onboarding => {
-                                                dialog_stack.activate(DialogId::Onboarding);
-                                                onboarding =
-                                                    Some(onboarding::Onboarding::new(false));
-                                            }
-                                            SlashOutcome::ProviderDialog => {
-                                                dialog_stack.activate(DialogId::Provider);
-                                                provider_dialog = Some(open_provider_dialog(
-                                                    &provider_override,
-                                                    &model_override,
-                                                    logged_in,
-                                                ));
-                                            }
-                                            SlashOutcome::ThemeDialog => {
-                                                dialog_stack.activate(DialogId::Theme);
-                                                theme_dialog = Some(open_theme_dialog());
-                                            }
-                                            SlashOutcome::SettingsDialog => {
-                                                dialog_stack.activate(DialogId::Settings);
-                                                settings_dialog = Some(view::SettingsDialog {
-                                                    page: 0,
-                                                    selected: 0,
-                                                    fullscreen: false,
-                                                    minimized: false,
-                                                });
-                                            }
+                                            break Ok(());
                                         }
                                     }
                                 } else if !input.trim().is_empty() {
@@ -5133,6 +5103,7 @@ fn run_main(
                                                 &mut theme_dialog,
                                                 &mut passport_user_token,
                                                 &mut passport_username,
+                                                &mut passport_needs_login,
                                                 &mut onboarding,
                                             ) {
                                                 if !right_panel.guard_file_leave() {
@@ -5296,6 +5267,7 @@ fn run_main(
                                                 &mut theme_dialog,
                                                 &mut passport_user_token,
                                                 &mut passport_username,
+                                                &mut passport_needs_login,
                                                 &mut onboarding,
                                             ) {
                                                 if !right_panel.guard_file_leave() {
