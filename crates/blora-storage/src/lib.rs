@@ -12,6 +12,7 @@ mod store;
 mod tasks;
 mod usage_activity;
 mod users;
+mod workflows;
 
 pub use approvals::ApprovalRecord;
 pub use search::{SearchMatch, SearchPage};
