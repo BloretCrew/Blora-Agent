@@ -5,6 +5,82 @@
 
 use super::*;
 
+fn paint_dialog_chrome(frame: &mut Frame<'_>, area: Rect, theme: &Theme) -> Rect {
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .style(theme.base())
+        .border_style(theme.fg(theme.hairline).bg(theme.bg));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+pub(crate) fn paint_dialog_frame(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+    hits: &mut HitMap,
+) -> Rect {
+    hits.modal_area = Some(area);
+    let inner = paint_dialog_chrome(frame, area, theme);
+    let title_row = Rect::new(inner.x, inner.y, inner.width, inner.height.min(1));
+    paint_traffic_title(frame, title_row, title, pointer, theme, hits);
+    inner
+}
+
+fn paint_traffic_title(
+    frame: &mut Frame<'_>,
+    title_row: Rect,
+    title: &str,
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let dot_glyphs: [(&str, &str, Color); 3] = [
+        ("●", "✕", theme.rust),
+        ("●", "−", theme.amber),
+        ("●", "+", theme.sage),
+    ];
+    for (index, _) in dot_glyphs.iter().enumerate() {
+        hits.traffic_lights[index] = Some(Rect {
+            x: title_row.x.saturating_add(1 + (index as u16) * 2),
+            y: title_row.y,
+            width: 2,
+            height: 1,
+        });
+    }
+    let hovered_dot = pointer.and_then(|(col, row)| {
+        hits.traffic_lights
+            .iter()
+            .position(|rect| rect.is_some_and(|rect| contains(rect, col, row)))
+    });
+    let mut title_line = vec![Span::styled(" ", theme.base())];
+    for (index, (dot, symbol, color)) in dot_glyphs.iter().enumerate() {
+        let glyph = if hovered_dot == Some(index) {
+            symbol
+        } else {
+            dot
+        };
+        if index > 0 {
+            title_line.push(Span::styled(" ", theme.base()));
+        }
+        title_line.push(Span::styled((*glyph).to_owned(), theme.fg(*color)));
+    }
+    title_line.push(Span::styled("  ".to_owned(), theme.mute()));
+    title_line.push(Span::styled(title.to_owned(), theme.fg(theme.text_dim)));
+    let title_span_width = 1 + " ● ● ●".width() + "  ".width() + title.width();
+    if title_span_width >= usize::from(title_row.width) {
+        title_line.truncate(6);
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(title_line)).style(theme.base()),
+        title_row,
+    );
+}
+
 pub fn render_passport_dialog(
     frame: &mut Frame<'_>,
     area: Rect,
