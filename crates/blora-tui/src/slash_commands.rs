@@ -3,6 +3,12 @@
 
 //! Slash command execution and formatting.
 
+use super::slash_support::list_skills;
+use super::slash_support::{
+    env_flag, goto_session, list_session_lines, memory_panel, mutate_task, open_session,
+    queue_cron, queue_loop, queue_task, recall_cmd, remember_cmd, select_session, session_status,
+    write_rules,
+};
 use super::*;
 
 pub(super) fn apply_theme(args: &str) -> SlashOutcome {
