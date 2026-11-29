@@ -34,6 +34,7 @@ pub(super) use session_dialogs::{
 };
 mod sidebar;
 pub(super) use session_picker::render_session_picker;
+mod text_helpers;
 mod tool_dialog;
 mod transcript;
 pub(super) use dialog_render::{
@@ -44,6 +45,9 @@ pub(super) use question_dialog::render_question_dialog;
 pub(super) use sidebar::{
     MobileDrawer, SidebarState, canvas_regions, render_mobile_drawer, render_sidebar,
 };
+pub(super) use text_helpers::mode_label;
+pub(crate) use text_helpers::sanitize_title;
+pub(crate) use text_helpers::{spinner, title_label, window_title};
 pub(super) use tool_dialog::{render_tool_detail_dialog, render_tool_dialog};
 #[cfg(test)]
 use transcript::transcript_lines;
@@ -2624,26 +2628,6 @@ fn pretty_route_id(id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 
-pub(crate) fn spinner(tick: u64) -> char {
-    let n = SPINNER.len();
-    if n == 0 {
-        return '✦';
-    }
-    if n == 1 {
-        return SPINNER[0];
-    }
-    let period = 2 * (n - 1);
-    let t = (tick as usize) % period;
-    let index = if t < n { t } else { period - t };
-    SPINNER[index]
-}
-
-fn sanitize_title(text: &str) -> String {
-    text.chars()
-        .filter(|ch| *ch != '\u{1b}' && *ch != '\u{07}' && *ch != '\n' && *ch != '\r')
-        .collect()
-}
-
 fn display_model_name<'a>(model: &'a str, provider: &str) -> &'a str {
     if !model.is_empty() {
         return model;
@@ -2670,48 +2654,6 @@ fn dialog_rect(area: Rect, width: u16, height: u16) -> Option<Rect> {
         width,
         height,
     })
-}
-
-fn mode_label(mode: &str) -> String {
-    let mut chars = mode.trim().chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => "Code".to_owned(),
-    }
-}
-
-/// Terminal window title. While a run is in progress the star spinner
-/// ping-pongs through [`SPINNER`].
-#[must_use]
-pub(crate) fn window_title(running: bool, tick: u64, mode: &str, label: &str) -> String {
-    let mode = mode_label(mode);
-    let label = ellipsize(&sanitize_title(label.trim()), 32);
-    if running {
-        if label.is_empty() {
-            format!("{} Blora {mode}", spinner(tick))
-        } else {
-            format!("{} Blora {mode} · {label}", spinner(tick))
-        }
-    } else if label.is_empty() {
-        format!("Blora {mode}")
-    } else {
-        format!("Blora {mode} · {label}")
-    }
-}
-
-#[must_use]
-pub(crate) fn title_label(
-    projection: Option<&SessionProjection>,
-    session_title: Option<&str>,
-) -> String {
-    projection
-        .and_then(|projection| projection.session.as_ref())
-        .and_then(|session| session.title.as_deref())
-        .or(session_title)
-        .map(str::trim)
-        .filter(|text| !text.is_empty() && *text != "tui")
-        .map(|text| ellipsize(text, 32))
-        .unwrap_or_default()
 }
 
 pub(crate) fn line_count(text: &str) -> usize {
@@ -3922,37 +3864,6 @@ mod tests {
         let git = git_header_rect(inner, context, "↑5 ↓2 ⍟2".width()).unwrap();
         assert_eq!(context.x - git.right(), 2);
         assert!(git_header_rect(Rect::new(2, 0, 15, 1), Rect::new(4, 0, 13, 1), 8).is_none());
-    }
-
-    #[test]
-    fn untitled_session_has_no_header_title() {
-        assert_eq!(title_label(None, None), "");
-        assert_eq!(title_label(None, Some("   ")), "");
-        assert_eq!(title_label(None, Some("已命名会话")), "已命名会话");
-    }
-
-    #[test]
-    fn window_title_cycles_star_while_running() {
-        assert_eq!(window_title(true, 0, "code", "问候"), "✦ Blora Code · 问候");
-        assert_eq!(
-            window_title(true, 19, "code", "问候"),
-            "✽ Blora Code · 问候"
-        );
-        assert_eq!(
-            window_title(true, 20, "code", "问候"),
-            "✼ Blora Code · 问候"
-        );
-        assert_eq!(window_title(false, 0, "code", "问候"), "Blora Code · 问候");
-    }
-
-    #[test]
-    fn spinner_ping_pongs_star_sequence() {
-        assert_eq!(spinner(0), '✦');
-        assert_eq!(spinner(1), '✧');
-        assert_eq!(spinner(19), '✽');
-        assert_eq!(spinner(20), '✼');
-        assert_eq!(spinner(38), '✦');
-        assert_eq!(spinner(39), '✧');
     }
 
     /// Double-width CJK cells leave a placeholder space in the buffer, so
