@@ -11,6 +11,7 @@ use blora_types::{AgentId, BloraError, CancelToken, Mode, Result, SessionId};
 use chrono::Utc;
 use serde_json::Value;
 
+use crate::config::HomeMode;
 use crate::coordinator::{RunOptions, Runtime};
 
 pub const MAX_SUBAGENT_DEPTH: u32 = 2;
@@ -171,7 +172,12 @@ impl Runtime {
             .show_session(parent_session)?
             .session
             .ok_or_else(|| BloraError::SessionNotFound(parent_session.to_string()))?;
-        let role_spec = resolve_role(&parent.workspace_path, &role);
+        let role_spec = resolve_role(
+            &parent.workspace_path,
+            &role,
+            &self.config.home,
+            self.config.inherit_env,
+        );
         let child_session = self.create_session(CreateSession {
             title: Some(format!("subagent:{role}")),
             workspace_path: parent.workspace_path.clone(),
@@ -473,7 +479,12 @@ impl Runtime {
             .show_session(&agent.parent_session_id)?
             .session
             .ok_or_else(|| BloraError::SessionNotFound(agent.parent_session_id.to_string()))?;
-        let role_spec = resolve_role(&parent.workspace_path, &agent.role);
+        let role_spec = resolve_role(
+            &parent.workspace_path,
+            &agent.role,
+            &self.config.home,
+            self.config.inherit_env,
+        );
         let budget = role_spec.budget;
         let read_only = role_spec.read_only;
         let child_options = RunOptions {
@@ -821,7 +832,7 @@ fn normalize_role(role: &str) -> String {
     }
 }
 
-fn resolve_role(workspace: &str, role: &str) -> RoleSpec {
+fn resolve_role(workspace: &str, role: &str, home: &HomeMode, inherit_env: bool) -> RoleSpec {
     let builtin = match role {
         "research" => Some((
             "You are a read-only research subagent. Investigate with read_file, list_dir, glob, search, and git tools. Do not edit files. Back every finding with a path:line reference or the command output it came from.",
@@ -852,11 +863,23 @@ fn resolve_role(workspace: &str, role: &str) -> RoleSpec {
             read_only,
         };
     }
-    let path = std::path::Path::new(workspace)
-        .join(".blora/agents")
-        .join(format!("{role}.md"));
-    if let Ok(text) = std::fs::read_to_string(path) {
-        return parse_role_text(&text);
+    let home = match home {
+        HomeMode::Explicit(path) => Some(path.clone()),
+        HomeMode::EnvironmentDefault if inherit_env => std::env::var_os("BLORA_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|path| path.join(".blora"))),
+        _ => None,
+    };
+    let workspace_roles = std::path::Path::new(workspace).join(".blora/agents");
+    for dir in std::iter::once(workspace_roles).chain(home.map(|path| path.join("agents"))) {
+        for path in [
+            dir.join(format!("{role}.md")),
+            dir.join(role).join("AGENT.md"),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                return parse_role_text(&text);
+            }
+        }
     }
     RoleSpec {
         duty: "You are a subagent working on one self-contained task for a parent agent."
@@ -995,6 +1018,38 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn resume_rejects_running_child_and_empty_prompt() {
+        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let workspace = tempfile::tempdir().unwrap();
+        let parent = runtime
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: workspace.path().to_string_lossy().into_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let options = RunOptions {
+            mock: true,
+            ..RunOptions::default()
+        };
+        let prepared = runtime
+            .prepare_subagent(
+                &parent,
+                "worker",
+                "initial task",
+                &options,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let id = runtime.list_subagents(&parent).unwrap().remove(0).id;
+        assert!(runtime.resume_subagent(&id, "again", &options).is_err());
+        assert!(runtime.resume_subagent(&id, "  ", &options).is_err());
+        assert_eq!(runtime.get_subagent(&id).unwrap().status, "running");
+        drop(prepared);
     }
 
     #[test]
@@ -1144,6 +1199,32 @@ mod tests {
         assert!(role.read_only);
         assert_eq!(role.budget, 5);
         assert_eq!(role.duty, "Inspect reports without edits.");
+    }
+
+    #[test]
+    fn custom_role_directory_precedes_explicit_home_and_respects_disabled_home() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let home_file = home.path().join("agents/custom.md");
+        std::fs::create_dir_all(home_file.parent().unwrap()).unwrap();
+        std::fs::write(&home_file, "home role").unwrap();
+        let workspace_str = workspace.path().to_str().unwrap();
+        let explicit = HomeMode::Explicit(home.path().to_path_buf());
+        assert_eq!(
+            resolve_role(workspace_str, "custom", &explicit, false).duty,
+            "home role"
+        );
+        assert_ne!(
+            resolve_role(workspace_str, "custom", &HomeMode::Disabled, false).duty,
+            "home role"
+        );
+        let local_file = workspace.path().join(".blora/agents/custom/AGENT.md");
+        std::fs::create_dir_all(local_file.parent().unwrap()).unwrap();
+        std::fs::write(local_file, "workspace role").unwrap();
+        assert_eq!(
+            resolve_role(workspace_str, "custom", &explicit, false).duty,
+            "workspace role"
+        );
     }
 
     #[test]
