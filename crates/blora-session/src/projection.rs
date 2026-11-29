@@ -225,57 +225,6 @@ impl SessionProjection {
     }
 }
 
-/// Human-readable routing switch, without the relative timestamp.
-#[must_use]
-pub fn format_routing_switch(
-    from_provider: Option<&str>,
-    to_provider: &str,
-    from_model: Option<&str>,
-    to_model: &str,
-) -> String {
-    let mut parts = Vec::new();
-    match from_provider.filter(|value| !value.is_empty()) {
-        Some(from) if from != to_provider => {
-            parts.push(format!("供应商 {from} 从这里切换为 {to_provider}"));
-        }
-        None => parts.push(format!("供应商切换为 {to_provider}")),
-        Some(_) => {}
-    }
-    match from_model.filter(|value| !value.is_empty()) {
-        Some(from) if from != to_model => {
-            parts.push(format!("模型 {from} 从这里切换为 {to_model}"));
-        }
-        None => parts.push(format!("模型切换为 {to_model}")),
-        Some(_) => {}
-    }
-    if parts.is_empty() {
-        return format!(
-            "供应商 {to_provider}，模型 {to_model}。接下来的消息将使用该供应商与模型进行请求，直到再次切换。"
-        );
-    }
-    format!(
-        "{}。接下来的消息将使用新的供应商与模型进行请求，直到再次切换。",
-        parts.join("，")
-    )
-}
-
-#[must_use]
-pub fn relative_zh(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let secs = (now - then).num_seconds();
-    let secs = if secs < 0 { 0 } else { secs };
-    if secs < 10 {
-        "刚刚".to_owned()
-    } else if secs < 60 {
-        format!("{secs} 秒前")
-    } else if secs < 3600 {
-        format!("{} 分钟前", secs / 60)
-    } else if secs < 86_400 {
-        format!("{} 小时前", secs / 3600)
-    } else {
-        format!("{} 天前", secs / 86_400)
-    }
-}
-
 pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) -> Result<()> {
     event.validate()?;
     let expected = projection.last_sequence + 1;
@@ -835,6 +784,7 @@ pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::format_routing_switch;
     use crate::rebuild;
     use blora_events::{NewEvent, RunCreated, SessionCreated, UsageRecorded, UserInput};
     use blora_types::Mode;
