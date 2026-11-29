@@ -8,6 +8,8 @@ mod daemon_files;
 mod document_picker;
 mod editor;
 mod files;
+mod format;
+use format::format_tokens;
 mod layout;
 mod quick_open;
 use document_picker::DocumentPicker;
@@ -2785,18 +2787,6 @@ fn dim_color(color: ratatui::style::Color, amount: f64) -> ratatui::style::Color
     };
     let channel = |value: u8| (f64::from(value) * (1.0 - amount)).round() as u8;
     ratatui::style::Color::Rgb(channel(r), channel(g), channel(b))
-}
-
-fn format_tokens(value: u64) -> String {
-    let raw = value.to_string();
-    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
-    for (index, ch) in raw.chars().enumerate() {
-        if index > 0 && (raw.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 #[cfg(test)]
