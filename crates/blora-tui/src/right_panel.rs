@@ -2765,7 +2765,7 @@ impl RightPanel {
                 for y in body.y..body.bottom() {
                     for x in body.x..body.right() {
                         if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
-                            cell.set_fg(dim_color(cell.fg, dim));
+                            cell.set_fg(layout::dim_color(cell.fg, dim));
                         }
                     }
                 }
@@ -2778,15 +2778,6 @@ fn editor_workspace_key(root: &Path) -> String {
         .unwrap_or_else(|_| root.to_path_buf())
         .to_string_lossy()
         .into_owned()
-}
-
-fn dim_color(color: ratatui::style::Color, amount: f64) -> ratatui::style::Color {
-    let amount = amount.clamp(0.0, 1.0);
-    let ratatui::style::Color::Rgb(r, g, b) = color else {
-        return color;
-    };
-    let channel = |value: u8| (f64::from(value) * (1.0 - amount)).round() as u8;
-    ratatui::style::Color::Rgb(channel(r), channel(g), channel(b))
 }
 
 #[cfg(test)]

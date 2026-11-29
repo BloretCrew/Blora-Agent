@@ -2,6 +2,15 @@
 use super::*;
 use unicode_width::UnicodeWidthChar;
 
+pub(super) fn dim_color(color: ratatui::style::Color, amount: f64) -> ratatui::style::Color {
+    let amount = amount.clamp(0.0, 1.0);
+    let ratatui::style::Color::Rgb(r, g, b) = color else {
+        return color;
+    };
+    let channel = |value: u8| (f64::from(value) * (1.0 - amount)).round() as u8;
+    ratatui::style::Color::Rgb(channel(r), channel(g), channel(b))
+}
+
 pub(super) fn regions(area: Rect, collapsed: bool) -> (Rect, Option<Rect>) {
     regions_with_width(area, collapsed, 36)
 }
@@ -65,4 +74,20 @@ pub(super) fn body(inner: Rect) -> Rect {
 }
 pub(super) fn hovered(rect: Rect, pointer: Option<(u16, u16)>) -> bool {
     pointer.is_some_and(|p| rect.contains(p.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dim_color;
+    use ratatui::style::Color;
+
+    #[test]
+    fn dims_rgb_channels_and_preserves_non_rgb_colors() {
+        assert_eq!(
+            dim_color(Color::Rgb(100, 50, 0), 0.5),
+            Color::Rgb(50, 25, 0)
+        );
+        assert_eq!(dim_color(Color::Rgb(100, 50, 0), 2.0), Color::Rgb(0, 0, 0));
+        assert_eq!(dim_color(Color::Red, 0.5), Color::Red);
+    }
 }
