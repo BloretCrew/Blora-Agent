@@ -12,6 +12,7 @@ mod session_editor_workspace;
 mod session_events;
 mod session_json;
 mod session_runs;
+mod teams_api;
 pub(crate) use session_collection::CreateBody;
 use session_collection::{create_session, list_sessions, search_session_page, session_previews};
 use session_events::session_event_history;
@@ -45,7 +46,7 @@ use blora_session::{TranscriptItem, format_routing_switch, relative_zh};
 #[cfg(test)]
 use blora_storage::CreateSession;
 use blora_storage::CreateTask;
-use blora_types::{AgentId, ApprovalId, Mode, RunId, SessionId, TaskId, TeamId, TeamTaskId};
+use blora_types::{AgentId, ApprovalId, Mode, RunId, SessionId, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -337,9 +338,7 @@ fn app_with_instance(state: AppState, instance_id: Option<String>) -> Router {
         .route("/api/sessions/{id}/goals", get(session_goals))
         .route("/api/goals/{id}", post(update_goal))
         .route("/api/sessions/{id}/workflows", get(session_workflows))
-        .route("/api/sessions/{id}/teams", get(session_teams))
-        .route("/api/teams/{id}/board", get(team_board))
-        .route("/api/teams/{id}/tasks/{task}/move", post(move_team_task))
+        .merge(teams_api::routes())
         .merge(process_api::routes())
         .route("/api/mcp/servers", get(mcp_servers))
         .merge(attachments::routes())
@@ -1264,86 +1263,6 @@ async fn session_workflows(
                 "run_status": run.as_ref().map(|run| run.status.as_str()),
             })
         }).collect::<Vec<_>>()
-    })))
-}
-
-async fn session_teams(
-    State(state): State<AppState>,
-    headers: HttpHeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
-    ensure_session(&state, &headers, &session_id)?;
-    let workspace = state
-        .runtime
-        .show_session(&session_id)
-        .map_err(ApiError::from)?
-        .session
-        .ok_or_else(|| ApiError("session missing".to_owned()))?
-        .workspace_path;
-    let teams = state
-        .runtime
-        .list_teams(&workspace)
-        .map_err(ApiError::from)?;
-    Ok(Json(json!({
-        "teams": teams.iter().map(|team| json!({
-            "id": team.id,
-            "name": team.name,
-            "description": team.description,
-        })).collect::<Vec<_>>()
-    })))
-}
-
-async fn team_board(
-    State(state): State<AppState>,
-    _headers: HttpHeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let team_id = blora_types::TeamId::parse(&id).map_err(ApiError::from)?;
-    let (columns, tasks) = state.runtime.team_board(&team_id).map_err(ApiError::from)?;
-    Ok(Json(json!({
-        "columns": columns.iter().map(|column| json!({
-            "id": column.id,
-            "name": column.name,
-            "position": column.position,
-            "wip_limit": column.wip_limit,
-        })).collect::<Vec<_>>(),
-        "tasks": tasks.iter().map(|task| json!({
-            "id": task.id,
-            "column_id": task.column_id,
-            "title": task.title,
-            "status": task.status,
-            "priority": task.priority,
-            "assignee": task.assignee_agent_id,
-        })).collect::<Vec<_>>()
-    })))
-}
-
-#[derive(Deserialize)]
-struct MoveTeamTaskRequest {
-    column_id: String,
-}
-
-async fn move_team_task(
-    State(state): State<AppState>,
-    _headers: HttpHeaderMap,
-    Path((id, task)): Path<(String, String)>,
-    Json(body): Json<MoveTeamTaskRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let team_id = TeamId::parse(&id).map_err(ApiError::from)?;
-    let task_id = TeamTaskId::parse(&task).map_err(ApiError::from)?;
-    let task = state
-        .runtime
-        .move_team_task(&team_id, &task_id, &body.column_id)
-        .map_err(ApiError::from)?;
-    Ok(Json(json!({
-        "task": {
-            "id": task.id,
-            "column_id": task.column_id,
-            "title": task.title,
-            "status": task.status,
-            "priority": task.priority,
-        }
     })))
 }
 
