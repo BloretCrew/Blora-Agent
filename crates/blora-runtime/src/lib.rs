@@ -9,6 +9,7 @@ mod catalog;
 mod compact;
 mod config;
 mod coordinator;
+mod coordinator_helpers;
 mod cron;
 mod external;
 mod goals;
