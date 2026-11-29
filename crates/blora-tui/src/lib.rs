@@ -26,7 +26,10 @@ mod main_daemon;
 mod main_daemon_git;
 mod markdown;
 mod onboarding;
+mod project_picker;
 mod provider_dialog;
+pub(crate) use project_picker::project_paths;
+use project_picker::{enter_folder, open_folder_picker, open_project, project_count};
 pub(crate) use provider_dialog::passport_login_required;
 use provider_dialog::{
     commit_owned_provider_dialog, commit_provider_dialog, open_provider_dialog,
@@ -5587,7 +5590,7 @@ fn run_main(
     result
 }
 
-fn refresh_sessions_from<B: session_picker::SessionPickerBackend + ?Sized>(
+pub(crate) fn refresh_sessions_from<B: session_picker::SessionPickerBackend + ?Sized>(
     backend: &B,
     sessions: &mut Vec<blora_storage::SessionSummary>,
     index: &mut usize,
@@ -5609,7 +5612,7 @@ fn refresh_sessions_from<B: session_picker::SessionPickerBackend + ?Sized>(
     }
 }
 
-fn create_session(
+pub(crate) fn create_session(
     runtime: &Runtime,
     workspace: &Path,
     mode: Mode,
@@ -5714,82 +5717,6 @@ fn apply_slash(
             false
         }
     }
-}
-
-fn folder_entries(path: &Path) -> Vec<PathBuf> {
-    let mut entries = vec![PathBuf::from("..")];
-    if let Ok(read_dir) = std::fs::read_dir(path) {
-        let mut children: Vec<_> = read_dir
-            .filter_map(std::result::Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
-        children.sort_by_key(|path| path.file_name().map(|name| name.to_os_string()));
-        entries.extend(children);
-    }
-    entries
-}
-
-fn open_folder_picker(workspace: &Path) -> view::FolderPicker {
-    let path = workspace.to_path_buf();
-    view::FolderPicker {
-        entries: folder_entries(&path),
-        path,
-        selected: 0,
-        scroll: 0,
-        fullscreen: false,
-        minimized: false,
-    }
-}
-
-fn enter_folder(picker: &mut view::FolderPicker, row: usize) {
-    let next = if row == 0 {
-        picker.path.parent().map(Path::to_path_buf)
-    } else {
-        picker.entries.get(row).cloned()
-    };
-    if let Some(next) = next {
-        picker.path = next;
-        picker.entries = folder_entries(&picker.path);
-        picker.selected = 0;
-        picker.scroll = 0;
-    }
-}
-
-fn open_project(
-    runtime: &Runtime,
-    path: &Path,
-    sessions: &mut Vec<blora_storage::SessionSummary>,
-    index: &mut usize,
-    cached: &mut Option<(SessionId, blora_session::SessionProjection)>,
-    status: &mut String,
-) {
-    match create_session(runtime, path, Mode::Code, None) {
-        Ok(id) => {
-            refresh_sessions_from(runtime, sessions, index);
-            *index = sessions
-                .iter()
-                .position(|session| session.id == id)
-                .unwrap_or(0);
-            *cached = None;
-            *status = format!("已打开项目：{}", path.display());
-        }
-        Err(err) => *status = err.to_string(),
-    }
-}
-
-fn project_paths(sessions: &[blora_storage::SessionSummary]) -> Vec<String> {
-    let mut paths: Vec<String> = sessions
-        .iter()
-        .map(|session| session.workspace_path.clone())
-        .collect();
-    paths.sort();
-    paths.dedup();
-    paths
-}
-
-fn project_count(sessions: &[blora_storage::SessionSummary]) -> usize {
-    project_paths(sessions).len()
 }
 
 fn passport_display_name(user: &blora_storage::UserRecord) -> Option<String> {
