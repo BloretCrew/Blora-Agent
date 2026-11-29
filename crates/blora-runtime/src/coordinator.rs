@@ -40,6 +40,8 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 mod events;
 #[path = "coordinator_facade.rs"]
 mod facade;
+#[path = "coordinator_usage.rs"]
+mod usage;
 #[path = "coordinator_workspace.rs"]
 mod workspace;
 
