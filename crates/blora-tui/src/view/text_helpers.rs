@@ -6,6 +6,10 @@
 use super::{SPINNER, ellipsize};
 use blora_session::SessionProjection;
 
+pub(crate) fn line_count(text: &str) -> usize {
+    text.lines().count().max(1)
+}
+
 pub(crate) fn spinner(tick: u64) -> char {
     let n = SPINNER.len();
     if n == 0 {

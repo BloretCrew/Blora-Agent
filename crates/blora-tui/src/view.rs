@@ -55,8 +55,8 @@ pub(super) use question_dialog::render_question_dialog;
 pub(super) use sidebar::{
     MobileDrawer, SidebarState, canvas_regions, render_mobile_drawer, render_sidebar,
 };
-pub(crate) use text_helpers::sanitize_title;
 pub(super) use text_helpers::{display_model_name, mode_label, pretty_route_id};
+pub(crate) use text_helpers::{line_count, sanitize_title};
 pub(crate) use text_helpers::{spinner, title_label, window_title};
 pub(super) use theme_dialog::{ThemeDialog, ThemeOption, render_theme_dialog};
 pub(super) use tool_dialog::{render_tool_detail_dialog, render_tool_dialog};
@@ -1582,10 +1582,6 @@ fn dialog_rect(area: Rect, width: u16, height: u16) -> Option<Rect> {
         width,
         height,
     })
-}
-
-pub(crate) fn line_count(text: &str) -> usize {
-    text.lines().count().max(1)
 }
 
 #[cfg(test)]
