@@ -21,7 +21,12 @@ use blora_events::{EventEnvelope, KnownPayload};
 use blora_model::{ChatMessage, ToolCall};
 use blora_types::{BloraError, Result};
 
+mod budgeting;
 mod text;
+pub use budgeting::{
+    DEFAULT_CONTEXT_WINDOW, compact_threshold_pct, compact_threshold_pct_override, context_window,
+    context_window_for, context_window_for_override, estimate_messages, estimate_tokens,
+};
 pub use text::head_tail;
 
 /// Environment facts captured once per run so they stay stable across turns.
@@ -588,101 +593,6 @@ pub fn layered_system_prompt(workspace: &str, mode: &str) -> String {
         context_prompt(workspace, mode),
         EnvSnapshot::capture(workspace).render()
     )
-}
-
-/// Rough token estimate: 4 chars per token, CJK-heavy text weighted up.
-#[must_use]
-pub fn estimate_tokens(text: &str) -> u64 {
-    let chars = text.chars().count() as u64;
-    let cjk = text
-        .chars()
-        .filter(|ch| matches!(*ch as u32, 0x3000..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF))
-        .count() as u64;
-    let base = chars.div_ceil(4);
-    if cjk * 4 > chars {
-        base + base / 2
-    } else {
-        base
-    }
-}
-
-#[must_use]
-pub fn estimate_messages(messages: &[ChatMessage]) -> u64 {
-    messages
-        .iter()
-        .map(|message| {
-            let mut total = 4 + estimate_tokens(message.content.as_deref().unwrap_or(""));
-            if let Some(calls) = &message.tool_calls {
-                for call in calls {
-                    total += 8 + estimate_tokens(&call.name) + estimate_tokens(&call.arguments);
-                }
-            }
-            total
-        })
-        .sum()
-}
-
-/// Default context window when neither the environment nor the model is known.
-pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
-
-/// Context window used for compaction decisions. Override with `BLORA_CONTEXT_WINDOW`.
-#[must_use]
-pub fn context_window() -> u64 {
-    context_window_for(None)
-}
-
-/// Context window for a run: `BLORA_CONTEXT_WINDOW` wins, then the model's
-/// known window (passed in by the caller), then [`DEFAULT_CONTEXT_WINDOW`].
-#[must_use]
-pub fn context_window_for(model_window: Option<u64>) -> u64 {
-    context_window_for_override(model_window, None, true)
-}
-
-/// Context window with an explicit override and optional environment fallback.
-#[must_use]
-pub fn context_window_for_override(
-    model_window: Option<u64>,
-    override_window: Option<u64>,
-    use_env: bool,
-) -> u64 {
-    override_window
-        .filter(|value| *value > 0)
-        .or_else(|| {
-            use_env
-                .then(|| {
-                    std::env::var("BLORA_CONTEXT_WINDOW")
-                        .ok()
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .filter(|value| *value > 0)
-                })
-                .flatten()
-        })
-        .or(model_window.filter(|value| *value > 0))
-        .unwrap_or(DEFAULT_CONTEXT_WINDOW)
-}
-
-/// Auto-compaction threshold as a percentage of the window (default 85).
-#[must_use]
-pub fn compact_threshold_pct() -> u64 {
-    compact_threshold_pct_override(None, true)
-}
-
-/// Auto-compaction threshold with an explicit override and optional env fallback.
-#[must_use]
-pub fn compact_threshold_pct_override(override_pct: Option<u64>, use_env: bool) -> u64 {
-    override_pct
-        .filter(|value| *value > 0 && *value <= 100)
-        .or_else(|| {
-            use_env
-                .then(|| {
-                    std::env::var("BLORA_COMPACT_PCT")
-                        .ok()
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .filter(|value| *value > 0 && *value <= 100)
-                })
-                .flatten()
-        })
-        .unwrap_or(85)
 }
 
 /// Events after the most recent compaction, plus the summary carried by that event.
