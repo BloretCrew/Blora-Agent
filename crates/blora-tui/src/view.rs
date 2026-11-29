@@ -17,6 +17,7 @@ pub use composer::{fmt_tokens, wrap_text};
 mod dialog_render;
 mod header;
 mod layers;
+mod layout_helpers;
 pub(super) use context_dialog::render_context_dialog;
 pub(super) use header::render_header;
 #[cfg(test)]
@@ -26,6 +27,7 @@ use layers::dialog_backdrop_retain;
 pub(super) use layers::{
     blend_region, copy_region, dim_region, ease_backdrop_weight, retheme_layer, snapshot_region,
 };
+use layout_helpers::{catalog_window_offset, paint_prompt_block};
 mod overlay;
 pub(crate) use overlay::render_notice;
 use overlay::{render_approval, render_rule, render_scrollable_notice, render_slash};
@@ -1536,49 +1538,7 @@ fn paint_traffic_title(
     );
 }
 
-fn catalog_window_offset(selected: usize, visible: usize, total: usize) -> usize {
-    if visible == 0 || total <= visible {
-        return 0;
-    }
-    if selected < visible {
-        0
-    } else {
-        (selected + 1).saturating_sub(visible).min(total - visible)
-    }
-}
-
-fn paint_prompt_block(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    label: &str,
-    value: &str,
-    placeholder: &str,
-    hint: &str,
-    theme: &Theme,
-) {
-    let [input, hint_row] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
-    let (shown, style) = if value.is_empty() {
-        (format!("{placeholder}▏"), theme.mute())
-    } else {
-        (format!("{value}▏"), theme.fg(theme.text))
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(format!(" {label}  "), theme.mute()),
-            Span::styled(shown, style),
-        ]))
-        .style(theme.base()),
-        input,
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(format!(" {hint}"), theme.mute())))
-            .style(theme.base()),
-        hint_row,
-    );
-}
-
-fn ellipsize(text: &str, max: usize) -> String {
+pub(super) fn ellipsize(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
@@ -1602,7 +1562,7 @@ fn ellipsize(text: &str, max: usize) -> String {
     out
 }
 
-fn pad_right(text: &str, width: usize) -> String {
+pub(super) fn pad_right(text: &str, width: usize) -> String {
     let w = text.width();
     if w >= width {
         ellipsize(text, width)
