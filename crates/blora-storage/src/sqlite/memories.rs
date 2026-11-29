@@ -8,26 +8,26 @@ impl SqliteStore {
         value: &str,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO memories (workspace_path, key, value, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(workspace_path, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![workspace_path, key, value, now.to_rfc3339()],
-        )
-        .map_err(BloraError::storage)?;
+        self.lock()
+            .execute(
+                "INSERT INTO memories (workspace_path, key, value, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(workspace_path, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![workspace_path, key, value, now.to_rfc3339()],
+            )
+            .map_err(BloraError::storage)?;
         Ok(())
     }
 
     pub fn list_memories(&self, workspace_path: &str) -> Result<Vec<MemoryRecord>> {
-        let conn = self.lock();
-        let mut stmt = conn
+        let connection = self.lock();
+        let mut statement = connection
             .prepare(
                 "SELECT workspace_path, key, value, updated_at FROM memories
                  WHERE workspace_path = ?1 ORDER BY key ASC",
             )
             .map_err(BloraError::storage)?;
-        let rows = stmt
+        let rows = statement
             .query_map(params![workspace_path], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -37,29 +37,29 @@ impl SqliteStore {
                 ))
             })
             .map_err(BloraError::storage)?;
-        let mut out = Vec::new();
+        let mut memories = Vec::new();
         for row in rows {
             let (workspace_path, key, value, updated_at) = row.map_err(BloraError::storage)?;
-            out.push(MemoryRecord {
+            memories.push(MemoryRecord {
                 workspace_path,
                 key,
                 value,
                 updated_at: parse_time(&updated_at)?,
             });
         }
-        Ok(out)
+        Ok(memories)
     }
 
     pub fn get_memory(&self, workspace_path: &str, key: &str) -> Result<Option<MemoryRecord>> {
         Ok(self
             .list_memories(workspace_path)?
             .into_iter()
-            .find(|item| item.key == key))
+            .find(|memory| memory.key == key))
     }
 
     pub fn delete_memory(&self, workspace_path: &str, key: &str) -> Result<bool> {
-        let conn = self.lock();
-        let changed = conn
+        let changed = self
+            .lock()
             .execute(
                 "DELETE FROM memories WHERE workspace_path = ?1 AND key = ?2",
                 params![workspace_path, key],
@@ -74,25 +74,25 @@ impl SqliteStore {
         key: &str,
         value: &str,
     ) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO session_settings (session_id, key, value, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![session_id.as_str(), key, value, Utc::now().to_rfc3339()],
-        )
-        .map_err(BloraError::storage)?;
+        self.lock()
+            .execute(
+                "INSERT INTO session_settings (session_id, key, value, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![session_id.as_str(), key, value, Utc::now().to_rfc3339()],
+            )
+            .map_err(BloraError::storage)?;
         Ok(())
     }
 
     pub fn get_session_setting(&self, session_id: &SessionId, key: &str) -> Result<Option<String>> {
-        let conn = self.lock();
-        conn.query_row(
-            "SELECT value FROM session_settings WHERE session_id = ?1 AND key = ?2",
-            params![session_id.as_str(), key],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(BloraError::storage)
+        self.lock()
+            .query_row(
+                "SELECT value FROM session_settings WHERE session_id = ?1 AND key = ?2",
+                params![session_id.as_str(), key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(BloraError::storage)
     }
 }

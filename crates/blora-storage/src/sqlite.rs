@@ -18,8 +18,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 mod artifacts;
 mod attachments;
-mod auxiliary;
 mod goals;
+mod memories;
 mod run_requests;
 mod session_tools;
 
