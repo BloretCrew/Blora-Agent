@@ -1158,7 +1158,26 @@ impl Document {
                 0,
             )
         };
-        let remap = |byte: usize| start + offset + byte.saturating_sub(first_byte).min(block.len());
+        let moved_end = offset + block.len();
+        let following = if moved_end < replacement.len() {
+            &replacement[moved_end..]
+        } else {
+            &self.text[end..]
+        };
+        let ending_len = if following.starts_with("\r\n") {
+            2
+        } else {
+            usize::from(following.starts_with('\n'))
+        };
+        let remap = |byte: usize| {
+            let relative = byte.saturating_sub(first_byte);
+            let tail = if relative > block.len() {
+                ending_len
+            } else {
+                0
+            };
+            start + offset + relative.min(block.len()) + tail
+        };
         let cursor = remap(self.cursor);
         let anchor = self.anchor.map(remap);
         let old = self.text[start..end].to_owned();
@@ -1358,6 +1377,39 @@ mod tests {
 
     fn doc(text: &str) -> Document {
         Document::new(text.to_owned(), false)
+    }
+
+    #[test]
+    fn moving_selected_lines_keeps_exclusive_end_and_undo_with_crlf() {
+        let mut document = doc("first\r\n中文\r\nthird\r\nlast");
+        document.anchor = Some(7);
+        document.cursor = 15;
+        document.shift_lines(true, false);
+        assert_eq!(document.text(), "first\r\nthird\r\n中文\r\nlast");
+        assert_eq!(
+            document.selection().map(|(a, b)| &document.text()[a..b]),
+            Some("中文\r\n")
+        );
+        document.shift_lines(false, false);
+        assert_eq!(document.text(), "first\r\n中文\r\nthird\r\nlast");
+        assert!(document.undo());
+        assert_eq!(
+            document.selection().map(|(a, b)| &document.text()[a..b]),
+            Some("中文\r\n")
+        );
+    }
+
+    #[test]
+    fn duplicate_reversed_multiline_selection_stays_on_copy() {
+        let mut document = doc("a\nb\nc\nd");
+        document.cursor = 2;
+        document.anchor = Some(6);
+        document.shift_lines(false, true);
+        assert_eq!(document.text(), "a\nb\nc\nb\nc\nd");
+        assert_eq!((document.cursor, document.anchor), (2, Some(6)));
+        document.shift_lines(false, false);
+        assert_eq!(document.text(), "b\nc\na\nb\nc\nd");
+        assert_eq!((document.cursor, document.anchor), (0, Some(4)));
     }
 
     #[test]
