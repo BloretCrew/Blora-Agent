@@ -38,6 +38,19 @@ pub(super) fn open_add_provider_dialog() -> view::AddProviderDialog {
     }
 }
 
+pub(super) fn apply_catalog_result(
+    dialog: Option<&mut view::AddProviderDialog>,
+    catalog: Vec<blora_catalog::CatalogEntry>,
+    error: Option<String>,
+) {
+    if let Some(dialog) = dialog {
+        dialog.catalog = catalog;
+        dialog.error = error;
+        dialog.loading = false;
+        dialog.clamp_catalog_selected();
+    }
+}
+
 pub(super) enum AddAdvance {
     Stay,
     Saved(blora_catalog::SavedProvider),
@@ -336,4 +349,45 @@ pub(super) fn finish_add_provider(dialog: &view::AddProviderDialog) -> AddAdvanc
         return AddAdvance::Fail(err.to_string());
     }
     AddAdvance::Saved(saved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog_entry(id: &str) -> blora_catalog::CatalogEntry {
+        blora_catalog::CatalogEntry {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            api: None,
+            env: Vec::new(),
+            npm: None,
+            models: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn catalog_result_updates_loading_error_and_selection() {
+        let mut dialog = open_add_provider_dialog();
+        dialog.selected = 10;
+        dialog.loading = true;
+        apply_catalog_result(
+            Some(&mut dialog),
+            vec![catalog_entry("provider")],
+            Some("offline".to_owned()),
+        );
+        assert_eq!(dialog.catalog.len(), 1);
+        assert_eq!(dialog.selected, 1);
+        assert_eq!(dialog.error.as_deref(), Some("offline"));
+        assert!(!dialog.loading);
+
+        dialog.loading = true;
+        apply_catalog_result(Some(&mut dialog), vec![catalog_entry("fresh")], None);
+        assert_eq!(dialog.catalog[0].id, "fresh");
+        assert_eq!(dialog.error, None);
+        assert!(!dialog.loading);
+
+        apply_catalog_result(None, vec![catalog_entry("ignored")], None);
+        assert_eq!(dialog.catalog.len(), 1);
+    }
 }

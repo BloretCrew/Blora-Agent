@@ -338,12 +338,7 @@ fn run_main(
             }
             if let Ok((catalog, error)) = catalog_rx.try_recv() {
                 catalog_loading = false;
-                if let Some(dialog) = add_provider_dialog.as_mut() {
-                    dialog.catalog = catalog;
-                    dialog.error = error;
-                    dialog.loading = false;
-                    dialog.clamp_catalog_selected();
-                }
+                add_provider::apply_catalog_result(add_provider_dialog.as_mut(), catalog, error);
             }
             if let Some(daemon) = &daemon {
                 if daemon_ui.drain(
