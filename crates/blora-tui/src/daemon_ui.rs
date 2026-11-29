@@ -20,7 +20,12 @@ use serde_json::Value;
 use crate::daemon_client::{
     ClientLease, DaemonClient, DaemonClientError, EventStreamMessage, SessionSnapshot,
 };
+mod editor;
 mod view;
+use editor::{
+    DaemonDocument, DaemonFilePreview, DaemonWorkspaceState, remember_editor_document,
+    restored_editor_cursor, save_daemon_workspace_state, workspace_entry_names,
+};
 use view::{event_display_line, interrupted_run_notice, run_request_notice};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,163 +167,6 @@ fn daemon_usage_lines(
         .into_iter()
         .skip(start)
         .take(height.max(1) as usize)
-        .collect()
-}
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-struct DaemonWorkspaceState {
-    version: u32,
-    documents: Vec<DaemonWorkspaceDocument>,
-    active: Option<String>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct DaemonWorkspaceDocument {
-    path: String,
-    cursor: usize,
-}
-
-struct DaemonFilePreview {
-    path: String,
-    lines: Vec<String>,
-    contents: String,
-    revision: String,
-}
-
-struct DaemonDocument {
-    path: String,
-    contents: String,
-    original: String,
-    revision: String,
-    cursor: usize,
-}
-
-impl DaemonDocument {
-    fn dirty(&self) -> bool {
-        self.contents != self.original
-    }
-
-    fn visible_lines(&self, height: usize) -> impl Iterator<Item = (&str, bool)> {
-        let prefix = &self.contents[..self.cursor];
-        let mut breaks = prefix.rmatch_indices('\n');
-        let cursor_line_start = breaks.next().map_or(0, |(offset, _)| offset + 1);
-        let start = height
-            .checked_sub(1)
-            .filter(|&above| above > 0)
-            .map_or(cursor_line_start, |above| {
-                breaks.nth(above - 1).map_or(0, |(offset, _)| offset + 1)
-            });
-        let mut offset = start;
-        self.contents[start..]
-            .split('\n')
-            .take(height)
-            .map(move |line| {
-                let has_cursor = offset == cursor_line_start;
-                offset += line.len() + 1;
-                (line, has_cursor)
-            })
-    }
-
-    fn move_cursor_left(&mut self) {
-        self.cursor = self.contents[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(index, _)| index);
-    }
-
-    fn move_cursor_right(&mut self) {
-        self.cursor += self.contents[self.cursor..]
-            .chars()
-            .next()
-            .map_or(0, char::len_utf8);
-    }
-
-    fn insert(&mut self, text: &str) {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.contents.insert_str(self.cursor, &normalized);
-        self.cursor += normalized.len();
-    }
-
-    fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let start = self.contents[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(index, _)| index);
-        self.contents.replace_range(start..self.cursor, "");
-        self.cursor = start;
-    }
-
-    fn delete(&mut self) {
-        if self.cursor == self.contents.len() {
-            return;
-        }
-        let end = self.cursor
-            + self.contents[self.cursor..]
-                .chars()
-                .next()
-                .map_or(0, char::len_utf8);
-        self.contents.replace_range(self.cursor..end, "");
-    }
-}
-
-fn remember_editor_document(state: &mut DaemonWorkspaceState, document: &DaemonDocument) {
-    state.version = 1;
-    state.active = Some(document.path.clone());
-    if let Some(saved) = state
-        .documents
-        .iter_mut()
-        .find(|saved| saved.path == document.path)
-    {
-        saved.cursor = document.cursor;
-    } else {
-        if state.documents.len() >= 64 {
-            state.documents.remove(0);
-        }
-        state.documents.push(DaemonWorkspaceDocument {
-            path: document.path.clone(),
-            cursor: document.cursor,
-        });
-    }
-}
-
-fn save_daemon_workspace_state(
-    client: &DaemonClient,
-    session_id: &str,
-    state: &DaemonWorkspaceState,
-) -> Result<(), String> {
-    let serialized = serde_json::to_string(state).map_err(|error| error.to_string())?;
-    client
-        .update_session_editor_workspace(session_id, &serialized)
-        .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-fn restored_editor_cursor(state: &DaemonWorkspaceState, path: &str, contents: &str) -> usize {
-    let Some(document) = state
-        .documents
-        .iter()
-        .find(|document| document.path == path)
-    else {
-        return 0;
-    };
-    let mut cursor = document.cursor.min(contents.len());
-    while !contents.is_char_boundary(cursor) {
-        cursor = cursor.saturating_sub(1);
-    }
-    cursor
-}
-
-fn workspace_entry_names(response: &Value) -> Vec<String> {
-    response["entries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|entry| entry.trim_end_matches('/') != ".git")
-        .map(str::to_owned)
         .collect()
 }
 
@@ -2365,53 +2213,6 @@ mod tests {
             }))
             .is_err()
         );
-    }
-
-    #[test]
-    fn daemon_editor_only_builds_viewport_rows_around_the_cursor() {
-        let contents = "first\n\n第三行\nfourth\n";
-        let mut document = DaemonDocument {
-            path: "test.txt".into(),
-            contents: contents.into(),
-            original: contents.into(),
-            revision: String::new(),
-            cursor: contents.find('三').unwrap(),
-        };
-        assert_eq!(
-            document.visible_lines(2).collect::<Vec<_>>(),
-            [("", false), ("第三行", true)]
-        );
-        assert_eq!(document.visible_lines(0).count(), 0);
-        document.cursor = contents.len();
-        assert_eq!(
-            document.visible_lines(2).collect::<Vec<_>>(),
-            [("fourth", false), ("", true)]
-        );
-        document.cursor = 0;
-        assert_eq!(
-            document.visible_lines(2).collect::<Vec<_>>(),
-            [("first", true), ("", false)]
-        );
-    }
-
-    #[test]
-    fn daemon_document_editing_preserves_utf8_cursor_boundaries() {
-        let mut document = DaemonDocument {
-            path: "edit.txt".to_owned(),
-            contents: "a🙂b".to_owned(),
-            original: "a🙂b".to_owned(),
-            revision: "revision".to_owned(),
-            cursor: 1,
-        };
-        document.move_cursor_right();
-        document.insert("中");
-        assert_eq!(document.contents, "a🙂中b");
-        assert_eq!(&document.contents[document.cursor..], "b");
-        document.backspace();
-        assert_eq!(document.contents, "a🙂b");
-        document.delete();
-        assert_eq!(document.contents, "a🙂");
-        assert!(document.dirty());
     }
 
     #[test]
