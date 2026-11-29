@@ -21,10 +21,15 @@ use crate::daemon_client::{
     ClientLease, DaemonClient, DaemonClientError, EventStreamMessage, SessionSnapshot,
 };
 mod editor;
+mod recovery;
 mod view;
 use editor::{
     DaemonDocument, DaemonFilePreview, DaemonWorkspaceState, remember_editor_document,
     restored_editor_cursor, save_daemon_workspace_state, workspace_entry_names,
+};
+use recovery::{
+    can_acknowledge_recovery_review, can_submit_run, recovery_history_is_reviewable,
+    recovery_replacement_request_id, restore_interrupted_request, restore_snapshot_recovery_state,
 };
 use view::{event_display_line, interrupted_run_notice, run_request_notice};
 
@@ -172,65 +177,6 @@ fn daemon_usage_lines(
 
 fn exit_released_lease(result: &Value) -> bool {
     result["exit_cancelled"] == false
-}
-
-fn restore_interrupted_request(
-    request_id: &str,
-    replacement_request_id: Option<&str>,
-    recovery_required: &mut bool,
-    recovery_confirmed: &mut bool,
-    interrupted_request_id: &mut Option<String>,
-    confirmed_replacement_id: &mut Option<String>,
-    recovery_history_reviewed: &mut bool,
-) {
-    *recovery_required = true;
-    *interrupted_request_id = Some(request_id.to_owned());
-    *confirmed_replacement_id = replacement_request_id.map(str::to_owned);
-    *recovery_confirmed = confirmed_replacement_id.is_some();
-    *recovery_history_reviewed = *recovery_confirmed;
-}
-
-fn can_submit_run(recovery_required: bool, recovery_confirmed: bool) -> bool {
-    !recovery_required || recovery_confirmed
-}
-
-fn recovery_replacement_request_id(pending: &mut Option<String>) -> &str {
-    pending.get_or_insert_with(|| blora_types::SessionId::generate().to_string())
-}
-
-fn recovery_history_is_reviewable(complete: bool, gap: bool) -> bool {
-    complete && !gap
-}
-
-fn can_acknowledge_recovery_review(
-    recovery_required: bool,
-    history_reviewed: bool,
-    recovery_confirmed: bool,
-) -> bool {
-    recovery_required && history_reviewed && !recovery_confirmed
-}
-
-fn restore_snapshot_recovery_state(
-    snapshot: &SessionSnapshot,
-    recovery_required: &mut bool,
-    recovery_confirmed: &mut bool,
-    interrupted_request_id: &mut Option<String>,
-    confirmed_replacement_id: &mut Option<String>,
-    recovery_history_reviewed: &mut bool,
-) {
-    if snapshot.run_status.as_deref() == Some("interrupted")
-        && let Some(request_id) = snapshot.interrupted_request_id.as_deref()
-    {
-        restore_interrupted_request(
-            request_id,
-            snapshot.recovery_replacement_request_id.as_deref(),
-            recovery_required,
-            recovery_confirmed,
-            interrupted_request_id,
-            confirmed_replacement_id,
-            recovery_history_reviewed,
-        );
-    }
 }
 
 fn session_is_busy(snapshot: &SessionSnapshot) -> bool {
