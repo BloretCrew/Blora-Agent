@@ -5,12 +5,14 @@
 
 mod machine;
 mod projection;
+mod replay;
 mod tool_summary;
 
 pub use machine::transition_run;
 pub use projection::{
     ApprovalView, ExternalSessionBinding, PendingInput, PlanStepView, RunRecord, SessionProjection,
     SessionRecord, SubagentView, TaskView, TranscriptItem, apply_event, format_routing_switch,
-    rebuild, relative_zh,
+    relative_zh,
 };
+pub use replay::rebuild;
 pub use tool_summary::summarize_tool_run;

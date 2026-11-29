@@ -270,14 +270,6 @@ pub fn relative_zh(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
-pub fn rebuild(events: &[EventEnvelope]) -> Result<SessionProjection> {
-    let mut projection = SessionProjection::new();
-    for event in events {
-        apply_event(&mut projection, event)?;
-    }
-    Ok(projection)
-}
-
 pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) -> Result<()> {
     event.validate()?;
     let expected = projection.last_sequence + 1;
@@ -981,6 +973,7 @@ fn run_mut<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rebuild;
     use blora_events::{NewEvent, RunCreated, SessionCreated, UsageRecorded, UserInput};
     use blora_types::Mode;
 
