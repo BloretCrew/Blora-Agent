@@ -3,6 +3,9 @@
 
 //! Frame layout: open canvas, focused composer, dim chrome.
 
+mod crew_model_filter;
+use crew_model_filter::filter_crew_models;
+
 mod composer;
 mod context_dialog;
 pub(crate) use composer::visible_input;
@@ -157,19 +160,6 @@ pub struct ProviderDialog {
     pub confirmation: Option<RoutingConfirmation>,
     pub fullscreen: bool,
     pub minimized: bool,
-}
-
-pub(super) fn filter_crew_models<'a>(
-    models: &'a [blora_crewrouter::CrewModel],
-    query: &str,
-) -> impl Iterator<Item = &'a blora_crewrouter::CrewModel> {
-    let query = query.trim().to_lowercase();
-    models.iter().filter(move |model| {
-        query.is_empty()
-            || [&model.model_id, &model.name, &model.alias, &model.series]
-                .iter()
-                .any(|field| field.to_lowercase().contains(&query))
-    })
 }
 
 impl ProviderDialog {
@@ -6383,20 +6373,6 @@ mod dialog_layer_tests {
         for x in 0..3 {
             assert!(matches!(buffer[(x, 0)].fg, Color::Rgb(..)));
         }
-    }
-
-    #[test]
-    fn crew_model_filter_preserves_visible_order_and_matches_series() {
-        let models: Vec<blora_crewrouter::CrewModel> = serde_json::from_value(serde_json::json!([
-            {"id": "other"}, {"id": "first", "series": "Reasoning"},
-            {"id": "second", "alias": "reasoning fast"}
-        ]))
-        .unwrap();
-        let filtered = filter_crew_models(&models, " ReAsOnInG ")
-            .map(|model| model.model_id.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(filtered, ["first", "second"]);
-        assert_eq!(filter_crew_models(&models, "missing").count(), 0);
     }
 
     #[test]
