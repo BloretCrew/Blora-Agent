@@ -58,6 +58,7 @@ use provider_dialog::{
 mod question;
 mod right_panel;
 mod right_terminal;
+mod run_policy;
 mod selection;
 pub mod session_actions;
 mod session_lifecycle;
@@ -108,6 +109,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use conversation::browse_input_history;
+use run_policy::tui_run_options;
 
 pub fn run(runtime: &Runtime, workspace: &Path) -> Result<()> {
     run_main(Some(runtime), None, workspace)
@@ -5446,25 +5448,6 @@ fn legacy_permission(enabled: bool) -> PermissionMode {
         PermissionMode::Yolo
     } else {
         PermissionMode::Ask
-    }
-}
-
-fn tui_run_options(
-    permission_mode: PermissionMode,
-    model: &str,
-    provider: &str,
-    passport_user_token: Option<String>,
-) -> RunOptions {
-    RunOptions {
-        mock: blora_model::should_auto_mock(provider, passport_user_token.as_deref()),
-        permission: Some(permission_mode),
-        auto_approve: permission_mode.auto_approve(),
-        interactive: true,
-        can_ask: true,
-        model: model.to_owned(),
-        provider: provider.to_owned(),
-        passport_user_token,
-        ..RunOptions::default()
     }
 }
 
