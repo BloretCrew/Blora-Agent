@@ -15,10 +15,13 @@ pub(super) use composer::{
 };
 pub use composer::{fmt_tokens, wrap_text};
 mod dialog_render;
+mod geometry;
 mod header;
 mod layers;
 mod layout_helpers;
 pub(super) use context_dialog::render_context_dialog;
+pub(super) use geometry::dialog_outer;
+use geometry::{ellipsize, inset, pad_right};
 pub(super) use header::render_header;
 #[cfg(test)]
 use header::{git_header_rect, git_indicator_text, header_item};
@@ -77,7 +80,7 @@ use blora_session::{SessionProjection, TranscriptItem};
 use blora_storage::SessionSummary;
 use blora_types::Mode;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
@@ -89,7 +92,6 @@ use crate::selection::Selection;
 use crate::slash::{self, SlashCommand};
 use crate::theme::{self, Theme};
 
-const PAD: u16 = 2;
 /// Work indicator: ping-pong through this star sequence.
 const SPINNER: &[char] = &[
     '✦', '✧', '✩', '✪', '✫', '✬', '✭', '✮', '✯', '✰', '✴', '✵', '✶', '✷', '✸', '✹', '✺', '✻', '✼',
@@ -1398,94 +1400,6 @@ fn render_layer(
         }
     }
     hits
-}
-
-fn inset(area: Rect) -> Rect {
-    let pad = if area.width >= 60 {
-        PAD
-    } else {
-        area.width.min(2) / 2
-    };
-    Rect {
-        x: area.x.saturating_add(pad),
-        y: area.y,
-        width: area.width.saturating_sub(pad.saturating_mul(2)),
-        height: area.height,
-    }
-}
-
-/// Centered dialog frame. Yellow minimizes to a title bar; green fills the
-/// terminal minus a one-cell margin.
-pub(super) fn dialog_outer(
-    area: Rect,
-    compact_width: u16,
-    compact_height: u16,
-    fullscreen: bool,
-    minimized: bool,
-) -> Option<Rect> {
-    if area.width < 20 || area.height < 3 {
-        return None;
-    }
-    let height = if minimized {
-        3.min(area.height)
-    } else if fullscreen {
-        area.height.saturating_sub(2).max(5).min(area.height)
-    } else {
-        compact_height.min(area.height.saturating_sub(2)).max(5)
-    };
-    let width = if fullscreen {
-        area.width.saturating_sub(2).max(20).min(area.width)
-    } else {
-        compact_width.clamp(24, area.width.saturating_sub(4).max(24))
-    };
-    let [_, frame_x, _] = Layout::horizontal([
-        Constraint::Min(0),
-        Constraint::Length(width.min(area.width)),
-        Constraint::Min(0),
-    ])
-    .flex(Flex::Center)
-    .areas(area);
-    let [_, frame_y, _] = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(height.min(area.height)),
-        Constraint::Min(0),
-    ])
-    .flex(Flex::Center)
-    .areas(frame_x);
-    Some(frame_y)
-}
-
-pub(super) fn ellipsize(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if text.width() <= max {
-        return text.to_owned();
-    }
-    if max <= 1 {
-        return "…".to_owned();
-    }
-    let mut acc = 0usize;
-    let mut out = String::new();
-    for ch in text.chars() {
-        let w = ch.width().unwrap_or(0);
-        if acc + w + 1 > max {
-            break;
-        }
-        out.push(ch);
-        acc += w;
-    }
-    out.push('…');
-    out
-}
-
-pub(super) fn pad_right(text: &str, width: usize) -> String {
-    let w = text.width();
-    if w >= width {
-        ellipsize(text, width)
-    } else {
-        format!("{text}{}", " ".repeat(width - w))
-    }
 }
 
 #[allow(dead_code)]
