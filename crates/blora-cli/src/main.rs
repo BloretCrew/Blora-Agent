@@ -7,6 +7,7 @@ mod acp;
 mod agent_commands;
 mod daemon;
 mod github;
+mod memory_commands;
 mod output;
 mod plugin_commands;
 mod session_commands;
@@ -294,7 +295,7 @@ pub(crate) enum PluginCommands {
 }
 
 #[derive(Debug, Subcommand)]
-enum MemoryCommands {
+pub(crate) enum MemoryCommands {
     Distill { session: String },
 }
 
@@ -494,13 +495,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Commands::Memory { command }) => {
             let runtime = Runtime::new(open_store(cli.home.as_deref())?);
-            match command {
-                MemoryCommands::Distill { session } => {
-                    let count = runtime.distill_memories(&SessionId::parse(&session)?)?;
-                    println!("stored {count} memories");
-                }
-            }
-            Ok(())
+            memory_commands::dispatch(&runtime, command)
         }
         Some(Commands::Github { command }) => match command {
             GithubCommands::Install {
