@@ -225,7 +225,7 @@ async fn sdk_submit_run(
         permission: Some(PermissionMode::Plan),
         ..RunOptions::default()
     };
-    submit_run(
+    session_runs::submit_run(
         state,
         session_id,
         body.prompt,
