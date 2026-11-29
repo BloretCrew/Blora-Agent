@@ -20,6 +20,7 @@ mod host;
 mod isolation;
 mod media;
 mod process;
+mod shell_cwd;
 mod worktree;
 
 pub use attachment::{AttachmentStore, image_mime_for};
@@ -35,6 +36,7 @@ pub use host::{
 };
 pub use isolation::{Isolation, remote_command, remote_host, remote_root};
 pub use process::{ProcessInfo, kill_process, process_infos};
+pub use shell_cwd::{CdTarget, join_cwd, plain_cd_target, shell_cwd_after};
 pub use worktree::WorktreeHandle;
 
 const MAX_FILE_BYTES: usize = 1_000_000;
@@ -1089,94 +1091,6 @@ impl LocalBackend {
             Ok(normalized)
         })
     }
-}
-
-/// Where a bare `cd` goes. `Root` is the workspace, including `cd` and `cd ~`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CdTarget {
-    Root,
-    Path(String),
-}
-
-/// Directory a later shell should start in.
-///
-/// `effective` is the directory this command already started in. A successful
-/// bare `cd` moves from there; every other command stays put. `~` is the
-/// workspace root, not the account home.
-#[must_use]
-pub fn shell_cwd_after(effective: &str, command: &str, success: bool) -> String {
-    if success && let Some(target) = plain_cd_target(command) {
-        return match target {
-            CdTarget::Root => ".".to_owned(),
-            CdTarget::Path(path) => join_cwd(effective, &path),
-        };
-    }
-    effective.to_owned()
-}
-
-/// Join `target` onto `current`. Absolute targets are returned unchanged so
-/// the caller can reject anything outside the workspace.
-#[must_use]
-pub fn join_cwd(current: &str, target: &str) -> String {
-    let target = target.trim();
-    if let Some(rest) = target
-        .strip_prefix("~/")
-        .or_else(|| target.strip_prefix("~\\"))
-    {
-        return rest.trim_start_matches(['/', '\\']).to_owned();
-    }
-    if path_is_absolute(target) {
-        return target.to_owned();
-    }
-    let base = current.trim().trim_end_matches('/');
-    if base.is_empty() || base == "." {
-        target.to_owned()
-    } else {
-        format!("{base}/{target}")
-    }
-}
-
-/// `Some` when `command` is only `cd` plus an optional directory.
-/// Compound commands (`cd x && ls`) return `None` so they are not rewritten.
-#[must_use]
-pub fn plain_cd_target(command: &str) -> Option<CdTarget> {
-    let trimmed = command.trim();
-    let rest = trimmed.strip_prefix("cd")?;
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let rest = rest.trim();
-    if rest.chars().any(|ch| {
-        matches!(
-            ch,
-            '&' | '|' | ';' | '\n' | '`' | '$' | '>' | '<' | '(' | ')'
-        )
-    }) {
-        return None;
-    }
-    let quoted = rest.len() >= 2
-        && ((rest.starts_with('"') && rest.ends_with('"'))
-            || (rest.starts_with('\'') && rest.ends_with('\'')));
-    let target = if quoted {
-        &rest[1..rest.len() - 1]
-    } else {
-        rest
-    };
-    if target.is_empty() || target == "~" || target == "~/" {
-        return Some(CdTarget::Root);
-    }
-    if !quoted && target.split_whitespace().nth(1).is_some() {
-        return None;
-    }
-    if let Some(rest) = target
-        .strip_prefix("~/")
-        .or_else(|| target.strip_prefix("~\\"))
-    {
-        return Some(CdTarget::Path(
-            rest.trim_start_matches(['/', '\\']).to_owned(),
-        ));
-    }
-    Some(CdTarget::Path(target.to_owned()))
 }
 
 fn wrap_cwd(cwd: &str, command: &str) -> String {
