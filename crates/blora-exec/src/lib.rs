@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use blora_policy::Policy;
 use blora_types::{BloraError, CancelToken, Result};
 mod attachment;
+mod git_api;
 mod git_status;
 mod glob;
 mod grep;
@@ -786,47 +787,6 @@ impl LocalBackend {
         self.policy
             .require(self.policy.file_read(), "git_stashes")?;
         self.git(&["stash", "list", "--format=%gd"])
-    }
-
-    /// Header-sized Git snapshot. Three commands, no diff, log, or directory listing.
-    /// Fails when `path` is not a Git work tree so callers can hide the indicator.
-    pub fn git_indicator(&self) -> Result<GitIndicator> {
-        self.policy
-            .require(self.policy.file_read(), "git_indicator")?;
-        let status = self.git_strict(&[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--untracked-files=normal",
-        ])?;
-        // A repository with no commits has no HEAD. Line counts are then zero.
-        let numstat = self
-            .git_strict(&["diff", "--numstat", "HEAD"])
-            .unwrap_or_default();
-        let stashes = self
-            .git_strict(&["stash", "list", "--format=%gd"])
-            .unwrap_or_default();
-        Ok(parse_git_indicator(&status, &numstat, &stashes))
-    }
-
-    /// Like [`Self::git`], but a non-zero exit is an error and empty output stays empty.
-    fn git_strict(&self, args: &[&str]) -> Result<String> {
-        let output = command("git")
-            .args(args)
-            .current_dir(self.policy.workspace())
-            .env("LC_ALL", "C")
-            .output()
-            .map_err(BloraError::exec)?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            let text = err.trim();
-            return Err(BloraError::Exec(if text.is_empty() {
-                "git failed".to_owned()
-            } else {
-                text.to_owned()
-            }));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     pub fn git_sync(&self, pull: bool) -> Result<String> {
