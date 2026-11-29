@@ -10,6 +10,7 @@ mod github;
 mod output;
 mod session_commands;
 mod task_commands;
+mod user_commands;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -279,7 +280,7 @@ enum DaemonCommands {
 }
 
 #[derive(Debug, Subcommand)]
-enum UserCommands {
+pub(crate) enum UserCommands {
     Add { name: String },
     List,
 }
@@ -484,18 +485,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(Commands::Restore { path }) => restore_state(cli.home.as_deref(), &path),
         Some(Commands::User { command }) => {
             let runtime = Runtime::new(open_store(cli.home.as_deref())?);
-            match command {
-                UserCommands::Add { name } => {
-                    let (user, token) = runtime.create_user(&name)?;
-                    println!("{}  token={token}", user.id);
-                }
-                UserCommands::List => {
-                    for user in runtime.list_users()? {
-                        println!("{}  {}", user.id, user.name);
-                    }
-                }
-            }
-            Ok(())
+            user_commands::dispatch(&runtime, command)
         }
         Some(Commands::Plugin { command }) => {
             let workspace = cli.workspace.unwrap_or(std::env::current_dir()?);
