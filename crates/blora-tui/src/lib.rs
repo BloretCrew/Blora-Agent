@@ -29,7 +29,8 @@ pub(crate) use git_dialog::selected_git_paths;
 use git_dialog::{commit_git_dialog, toggle_git_file};
 use git_status::{git_status_from_indicator, parse_git_status};
 use slash_outcome::{
-    apply_slash, change_harness, guard_bypass_transition, passport_display_name, steer_queued,
+    SlashOutcome, apply_slash, change_harness, guard_bypass_transition, panel,
+    passport_display_name, steer_queued,
 };
 mod input_routing;
 mod interaction_state;
@@ -5422,24 +5423,6 @@ pub(crate) fn create_session(
     })
 }
 
-enum SlashOutcome {
-    Status(String),
-    Panel {
-        status: String,
-        body: String,
-    },
-    Login,
-    Onboarding,
-    /// Open the model-provider switch dialog.
-    ProviderDialog,
-    /// Open the color-scheme picker.
-    ThemeDialog,
-    /// Open the settings dialog.
-    SettingsDialog,
-    LoggedOut(String),
-    Quit,
-}
-
 #[cfg(test)]
 mod passport_login_tests {
     use super::passport_login_required;
@@ -5516,13 +5499,6 @@ fn tui_run_options(
         provider: provider.to_owned(),
         passport_user_token,
         ..RunOptions::default()
-    }
-}
-
-fn panel(status: impl Into<String>, body: impl Into<String>) -> SlashOutcome {
-    SlashOutcome::Panel {
-        status: status.into(),
-        body: clipboard::clip_text(&body.into(), 40),
     }
 }
 

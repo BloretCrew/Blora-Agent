@@ -5,6 +5,31 @@
 
 use super::*;
 
+pub(super) enum SlashOutcome {
+    Status(String),
+    Panel {
+        status: String,
+        body: String,
+    },
+    Login,
+    Onboarding,
+    /// Open the model-provider switch dialog.
+    ProviderDialog,
+    /// Open the color-scheme picker.
+    ThemeDialog,
+    /// Open the settings dialog.
+    SettingsDialog,
+    LoggedOut(String),
+    Quit,
+}
+
+pub(super) fn panel(status: impl Into<String>, body: impl Into<String>) -> SlashOutcome {
+    SlashOutcome::Panel {
+        status: status.into(),
+        body: clipboard::clip_text(&body.into(), 40),
+    }
+}
+
 pub(super) fn guard_bypass_transition(
     mode: &mut PermissionMode,
     confirmed: PermissionMode,
