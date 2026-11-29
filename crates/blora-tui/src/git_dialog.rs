@@ -15,6 +15,30 @@ pub(super) fn toggle_git_file(dialog: &mut view::GitDialog) {
     }
 }
 
+pub(super) fn apply_diff_result(dialog: &mut view::GitDialog, result: Result<String>) {
+    dialog.diff_text = match result {
+        Ok(text) if text.is_empty() => "没有代码差异".to_owned(),
+        Ok(text) => text,
+        Err(error) => format!("读取差异失败：{error}"),
+    };
+}
+
+pub(super) fn apply_generated_message(
+    dialog: &mut view::GitDialog,
+    original_message: &str,
+    result: Result<String>,
+) {
+    dialog.generating_message = false;
+    match result {
+        Ok(message) if dialog.message == original_message => {
+            dialog.message = message;
+            dialog.feedback = None;
+        }
+        Ok(_) => dialog.feedback = Some("已保留手动编辑的提交消息".to_owned()),
+        Err(error) => dialog.feedback = Some(error.to_string()),
+    }
+}
+
 pub(super) fn selected_git_paths(dialog: &view::GitDialog) -> Vec<String> {
     dialog
         .info
@@ -67,6 +91,42 @@ mod tests {
     use crate::view;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn async_git_results_update_dialog_without_overwriting_manual_edits() {
+        let mut dialog = view::GitDialog::new(view::GitStatusInfo {
+            branch: "main".to_owned(),
+            added: 0,
+            removed: 0,
+            ahead: 0,
+            behind: 0,
+            stashes: 0,
+            clean: true,
+            raw: String::new(),
+            files: None,
+            diff: String::new(),
+            log: String::new(),
+        });
+        apply_diff_result(&mut dialog, Ok(String::new()));
+        assert_eq!(dialog.diff_text, "没有代码差异");
+        apply_diff_result(
+            &mut dialog,
+            Err(blora_types::BloraError::Other("offline".into())),
+        );
+        assert_eq!(dialog.diff_text, "读取差异失败：offline");
+
+        dialog.generating_message = true;
+        dialog.message = "my edit".to_owned();
+        apply_generated_message(&mut dialog, "original", Ok("generated".to_owned()));
+        assert!(!dialog.generating_message);
+        assert_eq!(dialog.message, "my edit");
+        assert_eq!(dialog.feedback.as_deref(), Some("已保留手动编辑的提交消息"));
+
+        dialog.generating_message = true;
+        apply_generated_message(&mut dialog, "my edit", Ok("generated".to_owned()));
+        assert_eq!(dialog.message, "generated");
+        assert_eq!(dialog.feedback, None);
+    }
 
     #[test]
     fn commit_dialog_handles_real_git_quoted_paths_and_reports_full_failure() {

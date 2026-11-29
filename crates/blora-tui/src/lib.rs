@@ -813,11 +813,7 @@ fn run_main(
                         .get(dialog.selected)
                         .is_some_and(|selected| selected.path == file)
                 {
-                    dialog.diff_text = match result {
-                        Ok(text) if text.is_empty() => "没有代码差异".to_owned(),
-                        Ok(text) => text,
-                        Err(err) => format!("读取差异失败：{err}"),
-                    };
+                    git_dialog::apply_diff_result(dialog, result);
                 }
             }
             let logged_in = passport_user_token.is_some();
@@ -962,15 +958,7 @@ fn run_main(
                 if let Some(dialog) = git_dialog.as_mut()
                     && dialog.generating_message
                 {
-                    dialog.generating_message = false;
-                    match result {
-                        Ok(message) if dialog.message == original_message => {
-                            dialog.message = message;
-                            dialog.feedback = None;
-                        }
-                        Ok(_) => dialog.feedback = Some("已保留手动编辑的提交消息".to_owned()),
-                        Err(error) => dialog.feedback = Some(error.to_string()),
-                    }
+                    git_dialog::apply_generated_message(dialog, &original_message, result);
                 }
             }
             if git_generation
