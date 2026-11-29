@@ -11,20 +11,13 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 
+mod connection;
 mod types;
+use connection::API_VERSION;
 pub use types::{
     DaemonEvent, EventPage, EventStreamMessage, SessionSnapshot, SessionToolCall,
     SessionTranscriptDetails, SessionTranscriptItem,
 };
-
-const API_VERSION: u64 = 1;
-
-#[derive(Deserialize)]
-struct Discovery {
-    endpoint: String,
-    protocol_version: u64,
-    instance_id: Option<String>,
-}
 
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
@@ -217,70 +210,7 @@ pub(crate) struct DirectoryEntry {
 
 impl DaemonClient {
     pub fn connect_discovered(home: &Path) -> Result<Self, DaemonClientError> {
-        let discovery_path = home.join("daemon.json");
-        let metadata = std::fs::symlink_metadata(&discovery_path)
-            .map_err(|error| DaemonClientError::Transport(error.to_string()))?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(DaemonClientError::Decode(
-                "daemon discovery must be a regular non-symlink file".to_owned(),
-            ));
-        }
-        let discovery: Discovery = serde_json::from_slice(
-            &std::fs::read(&discovery_path)
-                .map_err(|error| DaemonClientError::Transport(error.to_string()))?,
-        )
-        .map_err(|error| DaemonClientError::Decode(error.to_string()))?;
-        if discovery.protocol_version != API_VERSION {
-            return Err(DaemonClientError::VersionMismatch {
-                expected: API_VERSION,
-                actual: discovery.protocol_version,
-            });
-        }
-        let endpoint: SocketAddr = discovery.endpoint.parse().map_err(|error| {
-            DaemonClientError::Decode(format!("invalid daemon endpoint: {error}"))
-        })?;
-        if !endpoint.ip().is_loopback() {
-            return Err(DaemonClientError::NonLoopback);
-        }
-        let token_path = home.join("daemon.control");
-        let token_metadata = std::fs::symlink_metadata(&token_path)
-            .map_err(|error| DaemonClientError::Transport(error.to_string()))?;
-        if token_metadata.file_type().is_symlink() || !token_metadata.is_file() {
-            return Err(DaemonClientError::Decode(
-                "daemon control token must be a regular non-symlink file".to_owned(),
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if token_metadata.permissions().mode() & 0o077 != 0 {
-                return Err(DaemonClientError::Decode(
-                    "daemon control token permissions are too broad".to_owned(),
-                ));
-            }
-        }
-        #[cfg(windows)]
-        {
-            blora_types::restrict_private_path(home, true)
-                .and_then(|()| blora_types::restrict_private_path(&token_path, false))
-                .map_err(|error| DaemonClientError::Decode(error.to_string()))?;
-        }
-        let probe = Self::connect(endpoint)?;
-        if discovery.instance_id.is_some() && discovery.instance_id != probe.instance_id {
-            return Err(DaemonClientError::Decode(
-                "daemon discovery does not match the listening instance".to_owned(),
-            ));
-        }
-        let token = std::fs::read_to_string(token_path)
-            .map_err(|error| DaemonClientError::Transport(error.to_string()))?;
-        if discovery.instance_id.is_some() {
-            return Ok(Self {
-                bearer_token: Some(token.clone()),
-                control_token: Some(token),
-                ..probe
-            });
-        }
-        Self::connect_with_tokens(endpoint, Some(token.clone()), Some(token))
+        connection::connect_discovered(home)
     }
 
     pub fn connect(endpoint: SocketAddr) -> Result<Self, DaemonClientError> {
@@ -291,62 +221,7 @@ impl DaemonClient {
         endpoint: SocketAddr,
         bearer_token: Option<String>,
     ) -> Result<Self, DaemonClientError> {
-        Self::connect_with_tokens(endpoint, bearer_token, None)
-    }
-
-    fn connect_with_tokens(
-        endpoint: SocketAddr,
-        bearer_token: Option<String>,
-        control_token: Option<String>,
-    ) -> Result<Self, DaemonClientError> {
-        if !endpoint.ip().is_loopback() {
-            return Err(DaemonClientError::NonLoopback);
-        }
-        let mut client = Self {
-            base_url: format!("http://{endpoint}"),
-            agent: ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout_connect(Duration::from_secs(2))
-                .timeout_read(Duration::from_secs(30))
-                .build(),
-            instance_id: None,
-            control_token,
-            bearer_token,
-        };
-        let health: Health = client.get_json("/health")?;
-        if health.protocol_version != API_VERSION {
-            return Err(DaemonClientError::VersionMismatch {
-                expected: API_VERSION,
-                actual: health.protocol_version,
-            });
-        }
-        if health.service != "blora-daemon" || health.status != "ready" {
-            return Err(DaemonClientError::Decode(
-                "unexpected daemon health response".to_owned(),
-            ));
-        }
-        let required = [
-            "sessions.read",
-            "sessions.create",
-            "sessions.search",
-            "sessions.previews",
-            "events.history",
-            "clients.lease",
-            "runs.recovery_checklist",
-        ];
-        let missing = required
-            .iter()
-            .filter(|capability| !health.capabilities.iter().any(|item| item == **capability))
-            .copied()
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            return Err(DaemonClientError::Decode(format!(
-                "daemon lacks required capabilities: {}",
-                missing.join(", ")
-            )));
-        }
-        client.instance_id = health.instance_id;
-        Ok(client)
+        connection::connect_with_tokens(endpoint, bearer_token, None)
     }
 
     pub fn daemon_status(&self) -> Result<Value, DaemonClientError> {
