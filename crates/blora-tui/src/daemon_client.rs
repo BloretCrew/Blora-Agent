@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 mod connection;
+mod transport;
 mod types;
 use connection::API_VERSION;
 pub use types::{
@@ -930,81 +931,6 @@ impl DaemonClient {
         self.delete_json(&format!(
             "/api/sessions/{session_id}/clients/{client_id}/leave"
         ))
-    }
-
-    fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, DaemonClientError> {
-        let mut request = self.agent.get(&format!("{}{path}", self.base_url));
-        if let Some(token) = &self.bearer_token {
-            request = request.set("Authorization", &format!("Bearer {token}"));
-        }
-        self.decode(request.call())
-    }
-
-    fn post_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-        body: &Value,
-    ) -> Result<T, DaemonClientError> {
-        let mut request = self.agent.post(&format!("{}{path}", self.base_url));
-        if let Some(token) = &self.bearer_token {
-            request = request.set("Authorization", &format!("Bearer {token}"));
-        }
-        self.decode(request.send_json(body))
-    }
-
-    fn put_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-        body: &Value,
-    ) -> Result<T, DaemonClientError> {
-        let mut request = self.agent.put(&format!("{}{path}", self.base_url));
-        if let Some(token) = &self.bearer_token {
-            request = request.set("Authorization", &format!("Bearer {token}"));
-        }
-        self.decode(request.send_json(body))
-    }
-
-    fn post_empty_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-    ) -> Result<T, DaemonClientError> {
-        let mut request = self.agent.post(&format!("{}{path}", self.base_url));
-        if let Some(token) = &self.bearer_token {
-            request = request.set("Authorization", &format!("Bearer {token}"));
-        }
-        self.decode(request.send_string("{}"))
-    }
-
-    fn delete_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-    ) -> Result<T, DaemonClientError> {
-        let mut request = self
-            .agent
-            .request("DELETE", &format!("{}{path}", self.base_url));
-        if let Some(token) = &self.bearer_token {
-            request = request.set("Authorization", &format!("Bearer {token}"));
-        }
-        self.decode(request.call())
-    }
-
-    fn decode<T: for<'de> Deserialize<'de>>(
-        &self,
-        response: Result<ureq::Response, ureq::Error>,
-    ) -> Result<T, DaemonClientError> {
-        let response = match response {
-            Ok(response) => response,
-            Err(ureq::Error::Status(status, response)) => {
-                return Err(DaemonClientError::Http {
-                    status,
-                    message: response.into_string().unwrap_or_default(),
-                });
-            }
-            Err(error) => return Err(DaemonClientError::Transport(error.to_string())),
-        };
-        response
-            .into_json()
-            .map_err(|error| DaemonClientError::Decode(error.to_string()))
     }
 }
 
