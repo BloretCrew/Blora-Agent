@@ -728,101 +728,11 @@ pub struct FrameModel<'a> {
     pub text_selection: Option<Selection>,
 }
 
-/// A clickable region from the last painted frame.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Hit {
-    Transcript,
-    MobileLeftToggle,
-    MobileRightToggle,
-    MobileDrawerDismiss,
-    MobileDrawerClose,
-    MobilePanelTab(crate::right_panel::Tab),
-    MobilePanelClose(crate::right_panel::Tab),
-    MobilePanelAction,
-    SidebarSession(usize),
-    SidebarSettings,
-    SidebarToggle,
-    ToolSummary(Vec<usize>),
-    SideToolSummary(blora_types::SessionId, Vec<usize>),
-    ToolDetailRow(usize),
-    GitStatus,
-    GitTab(usize),
-    GitMessage,
-    GitGenerate,
-    GitPrimary,
-    GitFile(usize),
-    GitRow(usize),
-    GitAction(usize),
-    Composer,
-    Slash(usize),
-    Allow,
-    Deny,
-    PrevSession,
-    NextSession,
-    ProjectPicker,
-    ProjectPickerRow(usize),
-    FolderPickerRow(usize),
-    FolderPickerOpen,
-    SessionPicker,
-    SessionPickerRow(usize),
-    SessionSearch,
-    Mode,
-    ModeRow(usize),
-    CancelRun,
-    ToggleApprove,
-    PermissionRow(usize),
-    Harness,
-    HarnessRow(usize),
-    ContextUsage,
-    ContextTab(usize),
-    ContextRange(usize),
-    ProviderTarget,
-    Hint(HintAction),
-    Notice,
-    /// macOS-style window dots on the login dialog.
-    TrafficClose,
-    TrafficMinimize,
-    TrafficOpenBrowser,
-    /// A provider row inside the provider-switch dialog.
-    ProviderRow(usize),
-    /// A model row in the right pane of the provider-switch dialog.
-    ProviderModelRow(usize),
-    CrewTeamRow(usize),
-    CrewProviderRow(usize),
-    /// A row in the add-provider catalog list.
-    AddProviderRow(usize),
-    AddProviderFormat(i8),
-    /// A scheme row inside the theme picker.
-    ThemeRow(usize),
-    /// Auto / light / dark section tab (`0` auto, `1` light, `2` dark).
-    ThemeTab(usize),
-    SettingsTab(usize),
-    SettingsRow(usize),
-    /// Question title in the horizontal tab row.
-    QuestionTab(usize),
-    /// Option row inside the question dialog: question index, option index.
-    QuestionOption(usize, usize),
-    /// Picker row inside the focused file or folder question.
-    QuestionRow(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HintAction {
-    Send,
-    Commands,
-    SessionNext,
-    New,
-    Quit,
-    Allow,
-    Deny,
-    Close,
-    Complete,
-    Run,
-}
-
 mod hit_map;
 pub use hit_map::HitMap;
 use hit_map::contains;
+mod hit;
+pub use hit::{HintAction, Hit};
 
 pub fn draw(
     frame: &mut Frame<'_>,
