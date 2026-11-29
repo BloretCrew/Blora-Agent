@@ -21,6 +21,9 @@ use blora_events::{EventEnvelope, KnownPayload};
 use blora_model::{ChatMessage, ToolCall};
 use blora_types::{BloraError, Result};
 
+mod text;
+pub use text::head_tail;
+
 /// Environment facts captured once per run so they stay stable across turns.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EnvSnapshot {
@@ -1044,23 +1047,6 @@ pub fn microcompact(messages: &mut [ChatMessage], options: CompileOptions) {
     }
 }
 
-/// Keep the head and tail of a long text with a marker in between.
-#[must_use]
-pub fn head_tail(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_owned();
-    }
-    let head_len = max_chars * 2 / 3;
-    let tail_len = max_chars - head_len;
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
-    format!(
-        "{head}\n\n[... {} chars truncated ...]\n\n{tail}",
-        count - head_len - tail_len
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1419,7 +1405,5 @@ mod tests {
     fn token_estimates_scale_with_text() {
         assert!(estimate_tokens("hello world") <= 4);
         assert!(estimate_tokens("你好世界你好世界") > estimate_tokens("abcdefgh"));
-        assert_eq!(head_tail("abc", 10), "abc");
-        assert!(head_tail(&"y".repeat(100), 30).contains("truncated"));
     }
 }
