@@ -160,13 +160,19 @@ export function createApplicationBackend({ origin, authenticate, dataDirectory, 
       const tenant = await tenantFor(principal);
       if (shutdown.signal.aborted) throw new HttpError(503, "agent backend is closing");
       if (!sessionId) {
-        if (!post) return json(response, 200, (await tenant.agent.listSessions()).map(session => ({ id: session.sessionId, title: session.title })));
+        if (!post) {
+          const sessions = await tenant.agent.listSessions();
+          if (shutdown.signal.aborted) throw new HttpError(503, "agent backend is closing");
+          return json(response, 200, sessions.map(session => ({ id: session.sessionId, title: session.title })));
+        }
         const body = await readJson(request);
         if (Object.keys(body).some(key => key !== "title") || (body.title !== undefined && typeof body.title !== "string")) {
           throw new HttpError(400, "only title is accepted; workspace and permissions are server configured");
         }
         if (shutdown.signal.aborted) throw new HttpError(503, "agent backend is closing");
-        return json(response, 201, { id: (await tenant.agent.createSession({ title: body.title })).id });
+        const created = await tenant.agent.createSession({ title: body.title });
+        if (shutdown.signal.aborted) throw new HttpError(503, "agent backend is closing");
+        return json(response, 201, { id: created.id });
       }
       let session;
       try {
@@ -179,7 +185,11 @@ export function createApplicationBackend({ origin, authenticate, dataDirectory, 
       const keyOf = id => `request:${id}`;
       const sessionKey = `session:${sessionId}`;
       const runs = () => tenant.ledger[sessionKey] ?? {};
-      if (!post && !action) return json(response, 200, snapshotView(sessionId, await session.project()));
+      if (!post && !action) {
+        const projection = await session.project();
+        if (shutdown.signal.aborted) throw new HttpError(503, "agent backend is closing");
+        return json(response, 200, snapshotView(sessionId, projection));
+      }
       if (!post && action === "events" && !requestId) {
         let cursor = Number(url.searchParams.get("after") ?? 0);
         if (!Number.isSafeInteger(cursor) || cursor < 0) throw new HttpError(400, "invalid cursor");
