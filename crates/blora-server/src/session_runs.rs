@@ -53,6 +53,10 @@ pub(super) fn routes() -> Router<AppState> {
             get(session_run_status),
         )
         .route(
+            "/api/sessions/{id}/runs/{request_id}/cancel",
+            post(cancel_run_request),
+        )
+        .route(
             "/api/sessions/{id}/runs/{request_id}/recovery-ack",
             post(acknowledge_interrupted_run),
         )
@@ -110,6 +114,50 @@ pub(super) async fn session_run_status(
         recovery_replacement_request_id,
         recovery_guidance,
     }))
+}
+
+/// Cancel exactly the run admitted under `request_id`.
+///
+/// The ledger check and the active-token lookup happen under the run-admission
+/// lock, so another admitted run cannot replace this request between the state
+/// check and `CancelToken::cancel`. Repeated cancellation of still-active
+/// requests is idempotent; terminal requests return `409 run_not_active`
+/// instead of cancelling whichever run happens to be active now.
+pub(super) async fn cancel_run_request(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path((id, request_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    let _admission = state
+        .run_admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let record = state
+        .runtime
+        .get_run_request(&session_id, &request_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found("run_request_not_found"))?;
+    if record.status != "running" {
+        return Err(ApiError::conflict("run_not_active"));
+    }
+    let token = state
+        .cancels
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&id)
+        .cloned();
+    let Some(token) = token else {
+        return Err(ApiError::conflict("run_not_active"));
+    };
+    token.cancel();
+    Ok(Json(serde_json::json!({
+        "cancelled": true,
+        "session_id": id,
+        "request_id": request_id,
+        "run_id": record.run_id,
+    })))
 }
 
 #[derive(Deserialize)]

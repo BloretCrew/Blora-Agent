@@ -77,6 +77,53 @@ The local bearer has broad authority, including daemon administration; keep it
 inside a trusted backend, never in browser code, logs, or model context. Closing
 this SDK connection does not stop the daemon or cancel runs.
 
+Runs are addressed by the `request_id` used at submission. `DaemonRun.cancel()`
+calls `POST /api/sessions/:id/runs/:request_id/cancel`, which cancels only that
+request's run even after a newer run has started. It requires the daemon
+capability `runs.cancel_by_request`; older daemons reject the call instead of
+falling back to `cancelActiveRun()`. A finished request rejects with HTTP 409
+and error kind `run_not_active`. `cancelActiveRun()` remains for legacy clients
+and still targets whichever run is active now. Cancellation is cooperative: a
+provider request or external tool side effect that already started is not
+guaranteed to be undone.
+
+## Daemon-backed application agent
+
+`@bloret-crew/blora-agent-sdk/daemon-application-agent` adapts a connected
+`DaemonAgent` to the structural Agent accepted by `createApplicationBackend`.
+Construct one adapter per principal; the host decides which daemon connection
+and credentials belong to that principal.
+
+```js
+import { createApplicationBackend } from "@bloret-crew/blora-agent-sdk/application-backend";
+import { createDaemonApplicationAgent } from "@bloret-crew/blora-agent-sdk/daemon-application-agent";
+
+const agents = new Map();
+const backend = createApplicationBackend({
+  origin: "https://app.example.com",
+  dataDirectory: "/srv/private/blora-data",
+  authenticate: async request => (await sessions.fromCookie(request))?.userId ?? null,
+  async createAgent(principal) {
+    if (!agents.has(principal)) {
+      agents.set(principal, await createDaemonApplicationAgent({
+        mode: "local",
+        endpoint: daemonEndpointFor(principal),
+        token: daemonTokenFor(principal),
+      }));
+    }
+    return agents.get(principal);
+  },
+});
+```
+
+The adapter reads canonical event history in pages and maps a lost or
+`interrupted` outcome to a rejected wait so the application ledger records
+`interrupted`; it never replays a run. `ApplicationRun.wait()` reports status,
+RunId and last sequence, not final text or usage. Daemon approvals and questions
+stay on the daemon's native API: they are not translated into the application
+backend's pending-decision callbacks. This reference adapter does not add device
+pairing, revocation or TOTP/2FA.
+
 ## Managed stdio Agent
 
 ```js

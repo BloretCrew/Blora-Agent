@@ -78,9 +78,28 @@ the Agent connection before a terminal outcome, reject the iterator or `wait()`
 so the adapter records `interrupted`.
 
 `ApplicationRun.cancel()` must target its own run ID, including when a newer
-run has started in the same session. The beta.1 Daemon `cancelActiveRun()`
-targets whichever run is active, so it cannot implement this method safely.
-Support for adapting the Daemon requires run-scoped cancellation.
+run has started in the same session. Daemons advertising the
+`runs.cancel_by_request` capability accept
+`POST /api/sessions/:id/runs/:request_id/cancel`, which resolves the target from
+the persisted request ledger under the run-admission lock. A terminal request
+rejects with HTTP 409 and kind `run_not_active`; an unknown request rejects with
+404 and kind `run_request_not_found`. Callers must not fall back to the legacy
+`POST /api/sessions/:id/cancel`, which still cancels whichever run is active now.
+When the capability is absent, run-scoped cancellation is unavailable.
+
+A reference adapter is available from
+`@bloret-crew/blora-agent-sdk/daemon-application-agent`. It wraps one connected
+`DaemonAgent` per principal, pages canonical event history with contiguous
+sequences, and maps a lost or `interrupted` daemon outcome to a rejected wait so
+the application ledger records `interrupted` instead of replaying. It reports
+status, RunId and last sequence in `wait()`, not final text or usage. Daemon
+approvals and questions remain on the daemon's native API because they do not
+carry a RunId; they are not forwarded to `onApproval`/`onQuestion`.
+
+Cancellation is cooperative. It does not guarantee that an already-started
+provider request or external tool side effect is undone. Device pairing,
+revocation, and TOTP/2FA are not part of this contract; do not describe the
+loopback daemon or the SDK gateway as a safely exposed remote service.
 
 Use the supplied `onApproval` and `onQuestion` callbacks for pending decisions
 and include the session ID and run ID in each request. Only an explicit `true`

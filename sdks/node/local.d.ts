@@ -1,3 +1,5 @@
+import type { EventEnvelope } from "./index.js";
+
 export type LocalDaemonOptions = { mode: "local" } & (
   | { home: string; endpoint?: never; token?: never }
   | { endpoint: string; token: string; home?: never }
@@ -40,10 +42,30 @@ export interface DaemonRunStatus {
   recovery_guidance?: unknown;
 }
 
+export interface DaemonEventHistoryPage {
+  events: EventEnvelope[];
+  after: number;
+  next_after: number;
+  has_more: boolean;
+}
+
+export interface DaemonRunCancelResult {
+  cancelled: true;
+  session_id: string;
+  request_id: string;
+  run_id: string | null;
+}
+
 export interface DaemonRun {
   readonly requestId: string;
   status(): Promise<DaemonRunStatus>;
   wait(options?: { timeoutMs?: number }): Promise<DaemonRunStatus>;
+  /**
+   * Cancels only this request's run. Requires the daemon capability
+   * `runs.cancel_by_request`; otherwise the promise rejects without touching
+   * whichever run is active. A terminal request rejects with status 409.
+   */
+  cancel(): Promise<DaemonRunCancelResult>;
 }
 
 export interface DaemonSession {
@@ -51,14 +73,18 @@ export interface DaemonSession {
   snapshot(): Promise<DaemonSessionSnapshot>;
   run(prompt: string, options?: { requestId?: string; mock?: boolean }): Promise<DaemonRun>;
   runByRequestId(requestId: string): DaemonRun;
-  /** Cancels the session's current run, not a specific historical run. */
+  /** Legacy: cancels the session's current run, not a specific historical run. */
   cancelActiveRun(): Promise<{ cancelled: string }>;
+  /** Bounded canonical event history; sequences are contiguous after `after`. */
+  history(options?: { after?: number; limit?: number }): Promise<DaemonEventHistoryPage>;
   /** Session-wide stream. Resume after the last sequence you processed. */
   events(options?: { after?: number }): AsyncIterableIterator<DaemonEvent>;
 }
 
 export class DaemonError extends Error {
   readonly status?: number;
+  /** Stable machine-readable kind when the server error body provides one. */
+  readonly kind?: string;
 }
 
 export class DaemonAgent {
