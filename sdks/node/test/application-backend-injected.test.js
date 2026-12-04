@@ -142,6 +142,7 @@ async function fixture(t, options = {}) {
         const agent = {
           principal, callbacks, closed: false,
           async listSessions() {
+            if (options.listSessions) return options.listSessions(sessions);
             return [...sessions.values()].map(({ id, title }) => ({ sessionId: id, title }));
           },
           async createSession({ title }) {
@@ -342,4 +343,21 @@ test("injected agents close and outstanding host authorization cannot allow an a
     authorization.resolve(true);
   }
   await resolution;
+});
+
+test("injected agent work started before close cannot respond after shutdown", async t => {
+  const listed = deferred();
+  const release = deferred();
+  const server = await fixture(t, {
+    async listSessions() {
+      listed.resolve();
+      await release.promise;
+      return [];
+    },
+  });
+  const listing = server.client("alice").listSessions();
+  await listed.promise;
+  await server.stop();
+  release.resolve();
+  await assert.rejects(listing, { status: 503 });
 });
