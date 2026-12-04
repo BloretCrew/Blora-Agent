@@ -10,11 +10,79 @@ use blora_types::{BloraError, Result};
 use globset::{Glob, GlobMatcher};
 use ignore::WalkBuilder;
 use regex::Regex;
+use walkdir::WalkDir;
 
-use crate::LocalBackend;
+use crate::{LocalBackend, glob_match, relative_slashes, should_skip};
 
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_RESULTS: usize = 2_000;
+const MAX_SEARCH_MATCHES: usize = 80;
+
+impl LocalBackend {
+    pub fn search(&self, pattern: &str, path: Option<&str>) -> Result<String> {
+        self.search_with(pattern, path, None, MAX_SEARCH_MATCHES)
+    }
+
+    /// Regex search over workspace files. `include` is a glob (see
+    /// [`glob_match`]) that narrows which files are scanned; `max` caps the
+    /// number of matching lines returned.
+    pub fn search_with(
+        &self,
+        pattern: &str,
+        path: Option<&str>,
+        include: Option<&str>,
+        max: usize,
+    ) -> Result<String> {
+        self.policy().require(self.policy().search(), "search")?;
+        let root = self.policy().resolve(path.unwrap_or("."))?;
+        let regex = Regex::new(pattern).map_err(BloraError::exec)?;
+        let include = include.map(str::trim).filter(|s| !s.is_empty());
+        let max = max.clamp(1, 1000);
+        let mut matches = Vec::new();
+        let mut files_scanned = 0usize;
+        for entry in WalkDir::new(&root)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(std::result::Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if should_skip(entry.path()) {
+                continue;
+            }
+            let rel_to_root = relative_slashes(entry.path(), &root);
+            if include.is_some_and(|glob| !glob_match(glob, &rel_to_root)) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            files_scanned += 1;
+            for (idx, line) in text.lines().enumerate() {
+                if regex.is_match(line) {
+                    let rel = entry
+                        .path()
+                        .strip_prefix(self.policy().workspace())
+                        .unwrap_or(entry.path());
+                    let shown: String = line.chars().take(400).collect();
+                    matches.push(format!("{}:{}:{shown}", rel.display(), idx + 1));
+                    if matches.len() >= max {
+                        matches.push(format!(
+                            "… truncated at {max} matches; narrow with include (glob) or a tighter pattern …"
+                        ));
+                        return Ok(matches.join("\n"));
+                    }
+                }
+            }
+        }
+        if matches.is_empty() {
+            Ok(format!("no matches ({files_scanned} files scanned)"))
+        } else {
+            Ok(matches.join("\n"))
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputMode {

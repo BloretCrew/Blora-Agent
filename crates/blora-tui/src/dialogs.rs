@@ -22,6 +22,87 @@ pub enum DialogId {
     Question,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DialogPresence {
+    pub project: bool,
+    pub folder: bool,
+    pub session: bool,
+    pub mode: bool,
+    pub git: bool,
+    pub tool_detail: bool,
+    pub tool: bool,
+    pub passport: bool,
+    pub add_provider: bool,
+    pub theme: bool,
+    pub provider: bool,
+    pub context: bool,
+    pub harness: bool,
+    pub permission: bool,
+    pub settings: bool,
+    pub onboarding: bool,
+    pub question: bool,
+}
+
+impl DialogPresence {
+    pub(crate) fn with_question(mut self, present: bool) -> Self {
+        self.question = present;
+        self
+    }
+
+    pub(crate) fn blocks_transcript_selection(self) -> bool {
+        self.project
+            || self.session
+            || self.mode
+            || self.theme
+            || self.add_provider
+            || self.provider
+            || self.context
+            || self.settings
+            || self.tool
+            || self.tool_detail
+            || self.git
+            || self.passport
+    }
+
+    pub(crate) fn blocks_transcript_selection_with_question(self) -> bool {
+        self.blocks_transcript_selection() || self.question
+    }
+}
+
+pub(crate) fn live_dialogs(presence: DialogPresence) -> Vec<DialogId> {
+    [
+        (presence.project, DialogId::Project),
+        (presence.folder, DialogId::Folder),
+        (presence.session, DialogId::Session),
+        (presence.mode, DialogId::Mode),
+        (presence.git, DialogId::Git),
+        (presence.tool_detail, DialogId::ToolDetail),
+        (presence.tool, DialogId::Tool),
+        (presence.passport, DialogId::Passport),
+        (presence.add_provider, DialogId::AddProvider),
+        (presence.theme, DialogId::Theme),
+        (presence.provider, DialogId::Provider),
+        (presence.context, DialogId::Context),
+        (presence.harness, DialogId::Harness),
+        (presence.permission, DialogId::Permission),
+        (presence.settings, DialogId::Settings),
+        (presence.onboarding, DialogId::Onboarding),
+        (presence.question, DialogId::Question),
+    ]
+    .into_iter()
+    .filter_map(|(active, id)| active.then_some(id))
+    .collect()
+}
+
+pub(crate) fn sync_live_dialogs(
+    presence: DialogPresence,
+    stack: &mut DialogStack,
+) -> Vec<DialogId> {
+    let live = live_dialogs(presence);
+    stack.sync(&live);
+    live
+}
+
 /// Dialog order from bottom to top, with one entry per live dialog.
 #[derive(Default, Debug)]
 pub struct DialogStack {
@@ -49,6 +130,48 @@ impl DialogStack {
 
     pub fn as_slice(&self) -> &[DialogId] {
         &self.order
+    }
+}
+
+pub(crate) fn retain_after_session_change(live: &mut Vec<DialogId>) {
+    live.retain(|id| {
+        !matches!(
+            id,
+            DialogId::Git
+                | DialogId::Tool
+                | DialogId::ToolDetail
+                | DialogId::Context
+                | DialogId::Harness
+        )
+    });
+}
+
+#[cfg(test)]
+mod live_dialog_sync_tests {
+    use super::*;
+
+    #[test]
+    fn live_snapshot_sync_preserves_stack_order_and_adds_new_owner() {
+        let mut stack = DialogStack::default();
+        stack.sync(&[DialogId::Settings, DialogId::Git]);
+        stack.activate(DialogId::Settings);
+        let live = sync_live_dialogs(
+            DialogPresence {
+                git: true,
+                settings: true,
+                question: true,
+                ..DialogPresence::default()
+            },
+            &mut stack,
+        );
+        assert_eq!(
+            live,
+            vec![DialogId::Git, DialogId::Settings, DialogId::Question]
+        );
+        assert_eq!(
+            stack.as_slice(),
+            &[DialogId::Git, DialogId::Settings, DialogId::Question]
+        );
     }
 }
 
@@ -149,7 +272,131 @@ impl DialogVisuals {
 
 #[cfg(test)]
 mod tests {
-    use super::{DialogId::*, DialogStack};
+    use super::{
+        DialogId::*, DialogPresence, DialogStack, live_dialogs, retain_after_session_change,
+    };
+
+    #[test]
+    fn live_dialog_registry_preserves_render_stack_order_and_filters_inactive_entries() {
+        assert_eq!(
+            live_dialogs(DialogPresence {
+                project: true,
+                folder: true,
+                session: true,
+                mode: true,
+                git: true,
+                tool_detail: true,
+                tool: true,
+                passport: true,
+                add_provider: true,
+                theme: true,
+                provider: true,
+                context: true,
+                harness: true,
+                permission: true,
+                settings: true,
+                onboarding: true,
+                question: true,
+            }),
+            vec![
+                Project,
+                Folder,
+                Session,
+                Mode,
+                Git,
+                ToolDetail,
+                Tool,
+                Passport,
+                AddProvider,
+                Theme,
+                Provider,
+                Context,
+                Harness,
+                Permission,
+                Settings,
+                Onboarding,
+                Question,
+            ]
+        );
+        assert_eq!(
+            live_dialogs(DialogPresence {
+                folder: true,
+                git: true,
+                passport: true,
+                provider: true,
+                ..DialogPresence::default()
+            }),
+            vec![Folder, Git, Passport, Provider]
+        );
+        assert!(live_dialogs(DialogPresence::default()).is_empty());
+    }
+
+    #[test]
+    fn transcript_selection_blockers_match_main_canvas_dialogs() {
+        assert!(
+            DialogPresence {
+                project: true,
+                ..Default::default()
+            }
+            .blocks_transcript_selection()
+        );
+        assert!(
+            DialogPresence {
+                passport: true,
+                ..Default::default()
+            }
+            .blocks_transcript_selection()
+        );
+        assert!(
+            !DialogPresence {
+                folder: true,
+                ..Default::default()
+            }
+            .blocks_transcript_selection()
+        );
+        assert!(
+            !DialogPresence {
+                permission: true,
+                ..Default::default()
+            }
+            .blocks_transcript_selection()
+        );
+        assert!(
+            !DialogPresence {
+                harness: true,
+                ..Default::default()
+            }
+            .blocks_transcript_selection()
+        );
+        assert!(
+            !DialogPresence {
+                onboarding: true,
+                ..Default::default()
+            }
+            .blocks_transcript_selection()
+        );
+        assert!(
+            !DialogPresence {
+                question: true,
+                ..Default::default()
+            }
+            .blocks_transcript_selection()
+        );
+        assert!(
+            DialogPresence {
+                question: true,
+                ..Default::default()
+            }
+            .blocks_transcript_selection_with_question()
+        );
+    }
+
+    #[test]
+    fn session_change_filters_session_scoped_dialogs_only() {
+        let mut live = vec![Settings, Git, Provider, ToolDetail, Harness, Onboarding];
+        retain_after_session_change(&mut live);
+        assert_eq!(live, vec![Settings, Provider, Onboarding]);
+    }
 
     #[test]
     fn transition_clock_endpoints_and_idle() {

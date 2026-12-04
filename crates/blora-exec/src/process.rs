@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{ChildStdin, Stdio};
+use std::process::ChildStdin;
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +22,9 @@ use blora_types::{BloraError, Result};
 
 use crate::LocalBackend;
 use crate::host::terminate_pid;
+
+#[cfg(windows)]
+type WindowsProcess = Arc<Mutex<Box<dyn process_wrap::std::ChildWrapper>>>;
 
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
@@ -42,6 +47,8 @@ struct ProcessRecord {
     log_path: PathBuf,
     stdin: Option<ChildStdin>,
     exit_code: Option<i32>,
+    #[cfg(windows)]
+    handle: Option<WindowsProcess>,
 }
 
 type SharedRecord = Arc<Mutex<ProcessRecord>>;
@@ -88,15 +95,38 @@ pub fn process_infos() -> Vec<ProcessInfo> {
 pub fn kill_process(key: &str) -> Result<String> {
     let record =
         record_for(key).ok_or_else(|| BloraError::Policy(format!("unknown process: {key}")))?;
-    let pid = record
-        .lock()
-        .map_err(|_| BloraError::Exec("process record is poisoned".to_owned()))?
-        .pid;
+    let (pid, process_handle) = {
+        let record = record
+            .lock()
+            .map_err(|_| BloraError::Exec("process record is poisoned".to_owned()))?;
+        #[cfg(windows)]
+        let handle = record.handle.clone();
+        #[cfg(not(windows))]
+        let handle = ();
+        (record.pid, handle)
+    };
+    #[cfg(windows)]
+    if let Some(handle) = process_handle {
+        handle
+            .lock()
+            .map_err(|_| BloraError::Exec("process handle is poisoned".to_owned()))?
+            .start_kill()
+            .map_err(BloraError::exec)?;
+    } else {
+        terminate_pid(pid).map_err(BloraError::exec)?;
+    }
+    #[cfg(not(windows))]
+    let _ = process_handle;
+    #[cfg(not(windows))]
     let status = terminate_pid(pid).map_err(BloraError::exec)?;
     if let Ok(mut record) = record.lock() {
         record.status = "killed".to_owned();
     }
-    if status.success() {
+    #[cfg(windows)]
+    let killed = true;
+    #[cfg(not(windows))]
+    let killed = status.success();
+    if killed {
         Ok(format!("killed {key} (pid {pid})"))
     } else {
         Err(BloraError::Exec(format!("kill {key} failed")))
@@ -118,65 +148,152 @@ impl LocalBackend {
         }
         let log_dir = self.policy().workspace().join(".blora/processes");
         std::fs::create_dir_all(&log_dir).map_err(BloraError::exec)?;
-        let mut child = self
+        let command_builder = self
             .isolation()
-            .shell_command(self.policy().workspace(), command)?
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(BloraError::exec)?;
-        let pid = child.id();
-        let id = process_key(pid);
-        let log_path = log_dir.join(format!("{id}.log"));
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .map_err(BloraError::exec)?;
-        let log = Arc::new(Mutex::new(file));
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let record = Arc::new(Mutex::new(ProcessRecord {
-            id: id.clone(),
-            pid,
-            command: command.to_owned(),
-            status: "running".to_owned(),
-            log_path: log_path.clone(),
-            stdin,
-            exit_code: None,
-        }));
-        lock_registry().insert(id.clone(), record.clone());
-        if let Some(stdout) = stdout {
-            let log = log.clone();
-            thread::spawn(move || pump(stdout, log, None));
+            .shell_command(self.policy().workspace(), command)?;
+        #[cfg(unix)]
+        let mut command_builder = command_builder;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command_builder.process_group(0);
         }
-        if let Some(stderr) = stderr {
-            let log = log.clone();
-            thread::spawn(move || pump(stderr, log, Some("[stderr] ")));
-        }
-        let waiter = record.clone();
-        thread::spawn(move || {
-            let status = child.wait();
-            if let Ok(mut record) = waiter.lock() {
-                match status {
-                    Ok(code) => {
-                        record.exit_code = code.code();
-                        record.status = if code.success() {
-                            "exited".to_owned()
-                        } else {
-                            format!("exit {}", code.code().unwrap_or(-1))
-                        };
-                    }
-                    Err(err) => record.status = format!("error {err}"),
-                }
+        #[cfg(windows)]
+        {
+            use process_wrap::std::{CommandWrap, JobObject};
+            let mut wrapped = CommandWrap::from(command_builder);
+            wrapped
+                .wrap(process_wrap::std::CreationFlags(
+                    windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(
+                        windows::Win32::System::Threading::CREATE_NO_WINDOW.0,
+                    ),
+                ))
+                .wrap(JobObject);
+            let mut child = wrapped.spawn().map_err(BloraError::exec)?;
+            let pid = child.id();
+            let id = process_key(pid);
+            let log_path = log_dir.join(format!("{id}.log"));
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .map_err(BloraError::exec)?;
+            let log = Arc::new(Mutex::new(file));
+            let stdin = child.stdin().take();
+            let stdout = child.stdout().take();
+            let stderr = child.stderr().take();
+            let handle = Arc::new(Mutex::new(child));
+            let record = Arc::new(Mutex::new(ProcessRecord {
+                id: id.clone(),
+                pid,
+                command: command.to_owned(),
+                status: "running".to_owned(),
+                log_path: log_path.clone(),
+                stdin,
+                exit_code: None,
+                handle: Some(handle.clone()),
+            }));
+            lock_registry().insert(id.clone(), record.clone());
+            if let Some(stdout) = stdout {
+                let log = log.clone();
+                thread::spawn(move || pump(stdout, log, None));
             }
-        });
-        Ok(format!(
-            "started process {id} (pid {pid}); output: {}",
-            log_path.display()
-        ))
+            if let Some(stderr) = stderr {
+                let log = log.clone();
+                thread::spawn(move || pump(stderr, log, Some("[stderr] ")));
+            }
+            let waiter = record.clone();
+            thread::spawn(move || {
+                let status = loop {
+                    let observed = handle
+                        .lock()
+                        .map_err(|_| std::io::Error::other("process handle is poisoned"))
+                        .and_then(|mut child| child.try_wait());
+                    match observed {
+                        Ok(Some(status)) => break Ok(status),
+                        Ok(None) => thread::sleep(Duration::from_millis(50)),
+                        Err(error) => break Err(error),
+                    }
+                };
+                if let Ok(mut record) = waiter.lock() {
+                    match status {
+                        Ok(code) => {
+                            record.exit_code = code.code();
+                            record.status = if code.success() {
+                                "exited".to_owned()
+                            } else {
+                                format!("exit {}", code.code().unwrap_or(-1))
+                            };
+                        }
+                        Err(err) => record.status = format!("error {err}"),
+                    }
+                }
+            });
+            return Ok(format!(
+                "started process {id} (pid {pid}); output: {}",
+                log_path.display()
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            let mut child = command_builder
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(BloraError::exec)?;
+            let pid = child.id();
+            let id = process_key(pid);
+            let log_path = log_dir.join(format!("{id}.log"));
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .map_err(BloraError::exec)?;
+            let log = Arc::new(Mutex::new(file));
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let record = Arc::new(Mutex::new(ProcessRecord {
+                id: id.clone(),
+                pid,
+                command: command.to_owned(),
+                status: "running".to_owned(),
+                log_path: log_path.clone(),
+                stdin,
+                exit_code: None,
+            }));
+            lock_registry().insert(id.clone(), record.clone());
+            if let Some(stdout) = stdout {
+                let log = log.clone();
+                thread::spawn(move || pump(stdout, log, None));
+            }
+            if let Some(stderr) = stderr {
+                let log = log.clone();
+                thread::spawn(move || pump(stderr, log, Some("[stderr] ")));
+            }
+            let waiter = record.clone();
+            thread::spawn(move || {
+                let status = child.wait();
+                if let Ok(mut record) = waiter.lock() {
+                    match status {
+                        Ok(code) => {
+                            record.exit_code = code.code();
+                            record.status = if code.success() {
+                                "exited".to_owned()
+                            } else {
+                                format!("exit {}", code.code().unwrap_or(-1))
+                            };
+                        }
+                        Err(err) => record.status = format!("error {err}"),
+                    }
+                }
+            });
+            Ok(format!(
+                "started process {id} (pid {pid}); output: {}",
+                log_path.display()
+            ))
+        }
     }
 
     pub fn process_list(&self) -> Result<String> {

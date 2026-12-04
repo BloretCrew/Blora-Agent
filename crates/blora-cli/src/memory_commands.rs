@@ -6,7 +6,12 @@
 use blora_runtime::Runtime;
 use blora_types::SessionId;
 
-use crate::MemoryCommands;
+use clap::Subcommand;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum MemoryCommands {
+    Distill { session: String },
+}
 
 pub(super) fn dispatch(
     runtime: &Runtime,

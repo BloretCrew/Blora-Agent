@@ -1,128 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-use blora_content::AttachmentRef;
 use blora_events::{AskedQuestion, EventEnvelope, KnownPayload};
-use blora_types::{
-    AgentId, ApprovalId, BloraError, EventId, HarnessKind, Mode, Result, RunId, RunStatus,
-    SessionId, SessionStatus, TaskId, TaskStatus, TurnId,
-};
+use blora_types::{BloraError, EventId, HarnessKind, Result, RunStatus, SessionStatus, TaskStatus};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::machine::transition_run;
+mod accounting_projection;
+mod conversation_projection;
+mod event_router;
+mod lifecycle_projection;
+mod operation_projection;
 mod run_projection;
+mod session_projection;
+mod tool_projection;
 mod transcript_projection;
-use run_projection::{
-    apply_run_transition, run_mut, session_mut, set_run_status, touch_run, touch_session,
+mod view_types;
+mod work_projection;
+pub use event_router::apply_event;
+pub use view_types::{
+    ApprovalView, ExternalSessionBinding, PendingInput, PlanStepView, RunRecord, SessionRecord,
+    SubagentView, TaskView, TranscriptItem,
 };
-use transcript_projection::{apply_routing, compact_tool_args, find_tool_mut, visible_user_input};
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SessionRecord {
-    pub id: SessionId,
-    pub title: Option<String>,
-    pub workspace_path: String,
-    pub mode: Mode,
-    pub status: SessionStatus,
-    pub parent_session_id: Option<SessionId>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RunRecord {
-    pub id: RunId,
-    pub session_id: SessionId,
-    pub status: RunStatus,
-    pub mode: Mode,
-    pub model: Option<String>,
-    pub turn_id: Option<TurnId>,
-    pub cancel_requested: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum TranscriptItem {
-    User {
-        text: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        attachments: Vec<AttachmentRef>,
-        event_id: EventId,
-    },
-    Assistant {
-        text: String,
-        event_id: EventId,
-    },
-    Tool {
-        name: String,
-        status: String,
-        event_id: EventId,
-        #[serde(default)]
-        arguments: Option<String>,
-        #[serde(default)]
-        output: Option<String>,
-        #[serde(default)]
-        call_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        attachments: Vec<AttachmentRef>,
-    },
-    System {
-        summary: String,
-        event_id: EventId,
-    },
-    Routing {
-        from_provider: Option<String>,
-        to_provider: String,
-        from_model: Option<String>,
-        to_model: String,
-        at: DateTime<Utc>,
-        event_id: EventId,
-    },
-    /// Model reasoning recorded for display; never sent back to a provider.
-    Reasoning {
-        text: String,
-        event_id: EventId,
-    },
-    /// A question the agent asked through `ask_user`, with the answer once given.
-    Question {
-        request_id: String,
-        question: String,
-        #[serde(default)]
-        options: Vec<String>,
-        #[serde(default)]
-        questions: Vec<AskedQuestion>,
-        #[serde(default)]
-        answer: Option<String>,
-        /// `pending`, `answered`, or `dismissed`.
-        status: String,
-        event_id: EventId,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TaskView {
-    pub id: TaskId,
-    pub title: String,
-    pub status: TaskStatus,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SubagentView {
-    pub id: AgentId,
-    pub role: String,
-    pub child_session_id: Option<SessionId>,
-    pub status: String,
-    pub summary: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalView {
-    pub id: ApprovalId,
-    pub summary: String,
-    pub status: String,
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionProjection {
@@ -176,34 +75,6 @@ pub struct SessionProjection {
     open_assistant: String,
 }
 
-/// The question a waiting run needs answered.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PendingInput {
-    pub request_id: String,
-    pub question: String,
-    #[serde(default)]
-    pub options: Vec<String>,
-    /// Structured questions. Older events are synthesized into one entry.
-    #[serde(default)]
-    pub questions: Vec<AskedQuestion>,
-}
-
-/// An explicit external continuation scoped to this session and working directory.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ExternalSessionBinding {
-    pub harness: HarnessKind,
-    pub external_session_id: String,
-    pub cwd: String,
-    pub synced_sequence: u64,
-}
-
-/// One row of the agent's working checklist.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PlanStepView {
-    pub title: String,
-    pub status: String,
-}
-
 impl SessionProjection {
     #[must_use]
     pub fn new() -> Self {
@@ -225,569 +96,16 @@ impl SessionProjection {
     }
 }
 
-pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) -> Result<()> {
-    event.validate()?;
-    let expected = projection.last_sequence + 1;
-    if event.sequence != expected {
-        return Err(BloraError::SequenceMismatch {
-            expected,
-            actual: event.sequence,
-        });
-    }
-    projection.last_sequence = event.sequence;
-
-    let Some(payload) = event.decode_payload()? else {
-        return Ok(());
-    };
-
-    match payload {
-        KnownPayload::SessionCreated(created) => {
-            if projection.session.is_some() {
-                return Err(BloraError::event("session.created emitted twice"));
-            }
-            let record = SessionRecord {
-                id: event.session_id.clone(),
-                title: created.title,
-                workspace_path: created.workspace_path,
-                mode: created.mode,
-                status: SessionStatus::Active,
-                parent_session_id: created.parent_session_id,
-                created_at: event.timestamp,
-                updated_at: event.timestamp,
-            };
-            projection.session = Some(record);
-        }
-        KnownPayload::SessionResumed(_) => touch_session(projection, event.timestamp)?,
-        KnownPayload::SessionTitleChanged(changed) => {
-            let session = session_mut(projection)?;
-            session.title = Some(changed.title);
-            session.updated_at = event.timestamp;
-        }
-        KnownPayload::HarnessChanged(changed) => {
-            projection.harness = changed.harness;
-            projection.external_model = None;
-            touch_session(projection, event.timestamp)?;
-        }
-        KnownPayload::ExternalSessionBound(bound) => {
-            projection
-                .external_sessions
-                .retain(|binding| binding.harness != bound.harness);
-            if !bound.external_session_id.is_empty() {
-                projection.external_sessions.push(ExternalSessionBinding {
-                    harness: bound.harness,
-                    external_session_id: bound.external_session_id,
-                    cwd: bound.cwd,
-                    synced_sequence: bound.synced_sequence,
-                });
-            }
-            touch_session(projection, event.timestamp)?;
-        }
-        KnownPayload::ModeChanged(changed) => {
-            let session = session_mut(projection)?;
-            session.mode = changed.to;
-            session.updated_at = event.timestamp;
-        }
-        KnownPayload::PermissionChanged(changed) => {
-            projection.permission_mode = Some(changed.to.clone());
-            projection.plan_mode = changed.to == "plan";
-        }
-        KnownPayload::PlanModeChanged(changed) => {
-            projection.plan_mode = changed.entered;
-        }
-        KnownPayload::StructuredOutput(output) => {
-            projection.structured_output = Some(output.value);
-            touch_run(projection, event)?;
-        }
-        KnownPayload::SessionForked(forked) => {
-            projection.external_sessions.clear();
-            if let Some(session) = projection.session.as_mut() {
-                session.parent_session_id = Some(forked.source_session_id);
-                session.updated_at = event.timestamp;
-            }
-        }
-        KnownPayload::SessionArchived(_) => {
-            let session = session_mut(projection)?;
-            session.status = SessionStatus::Archived;
-            session.updated_at = event.timestamp;
-        }
-        KnownPayload::RunCreated(created) => {
-            let run_id = event
-                .run_id
-                .clone()
-                .ok_or_else(|| BloraError::event("run.created requires run_id"))?;
-            if created.permission_mode.is_some() {
-                projection
-                    .permission_mode
-                    .clone_from(&created.permission_mode);
-            }
-            projection.runs.push(RunRecord {
-                id: run_id,
-                session_id: event.session_id.clone(),
-                status: RunStatus::Queued,
-                mode: created.mode,
-                model: created.model,
-                turn_id: event.turn_id.clone(),
-                cancel_requested: false,
-                created_at: event.timestamp,
-                updated_at: event.timestamp,
-            });
-        }
-        KnownPayload::RunCancelRequested(_) => {
-            let run = run_mut(projection, event)?;
-            run.cancel_requested = true;
-            run.updated_at = event.timestamp;
-        }
-        KnownPayload::UserInput(input) => {
-            projection.transcript.push(TranscriptItem::User {
-                text: visible_user_input(&input.text).to_owned(),
-                attachments: input.attachments,
-                event_id: event.event_id.clone(),
-            });
-            touch_run(projection, event)?;
-        }
-        KnownPayload::AssistantDelta(delta) => {
-            projection.open_assistant.push_str(&delta.text);
-            touch_run(projection, event)?;
-        }
-        KnownPayload::AssistantMessageCompleted(completed) => {
-            let text = if completed.text.is_empty() {
-                std::mem::take(&mut projection.open_assistant)
-            } else {
-                projection.open_assistant.clear();
-                completed.text
-            };
-            projection.transcript.push(TranscriptItem::Assistant {
-                text,
-                event_id: event.event_id.clone(),
-            });
-            touch_run(projection, event)?;
-        }
-        KnownPayload::ToolRequested(tool) => {
-            let arguments = compact_tool_args(&tool.arguments);
-            if let Some(TranscriptItem::Tool {
-                status,
-                arguments: slot,
-                call_id,
-                event_id,
-                ..
-            }) = find_tool_mut(projection, Some(&tool.tool), tool.call_id.as_deref())
-            {
-                *status = "requested".to_owned();
-                if arguments.is_some() {
-                    *slot = arguments;
-                }
-                if call_id.is_none() {
-                    *call_id = tool.call_id;
-                }
-                *event_id = event.event_id.clone();
-            } else {
-                projection.transcript.push(TranscriptItem::Tool {
-                    name: tool.tool,
-                    status: "requested".to_owned(),
-                    event_id: event.event_id.clone(),
-                    arguments,
-                    output: None,
-                    call_id: tool.call_id,
-                    attachments: Vec::new(),
-                });
-            }
-            touch_run(projection, event)?;
-        }
-        KnownPayload::ToolStarted(tool) => {
-            if let Some(TranscriptItem::Tool { status, .. }) = find_tool_mut(
-                projection,
-                Some(&tool.tool),
-                event
-                    .metadata
-                    .get("external_call_id")
-                    .and_then(|value| value.as_str()),
-            ) {
-                *status = "running".to_owned();
-            }
-            touch_run(projection, event)?;
-        }
-        KnownPayload::ToolOutput(output) => {
-            if let Some(TranscriptItem::Tool {
-                output: slot,
-                status,
-                attachments,
-                ..
-            }) = find_tool_mut(projection, None, output.call_id.as_deref())
-            {
-                *slot = Some(output.text);
-                if !output.attachments.is_empty() {
-                    attachments.clone_from(&output.attachments);
-                }
-                if status == "requested" {
-                    *status = "running".to_owned();
-                }
-            } else {
-                projection.transcript.push(TranscriptItem::Tool {
-                    name: "tool".to_owned(),
-                    status: "output".to_owned(),
-                    event_id: event.event_id.clone(),
-                    arguments: None,
-                    output: Some(output.text),
-                    call_id: output.call_id,
-                    attachments: output.attachments,
-                });
-            }
-            touch_run(projection, event)?;
-        }
-        KnownPayload::ToolCompleted(tool) => {
-            let status = if tool.ok { "completed" } else { "failed" };
-            if let Some(TranscriptItem::Tool {
-                status: slot,
-                event_id,
-                ..
-            }) = find_tool_mut(
-                projection,
-                Some(&tool.tool),
-                event
-                    .metadata
-                    .get("external_call_id")
-                    .and_then(|value| value.as_str()),
-            ) {
-                *slot = status.to_owned();
-                *event_id = event.event_id.clone();
-            } else {
-                projection.transcript.push(TranscriptItem::Tool {
-                    name: tool.tool,
-                    status: status.to_owned(),
-                    event_id: event.event_id.clone(),
-                    arguments: None,
-                    output: None,
-                    call_id: None,
-                    attachments: Vec::new(),
-                });
-            }
-            touch_run(projection, event)?;
-        }
-        KnownPayload::ToolFailed(failed) => {
-            if let Some(TranscriptItem::Tool {
-                status,
-                output,
-                event_id,
-                ..
-            }) = find_tool_mut(projection, Some(&failed.tool), None)
-            {
-                *status = "failed".to_owned();
-                if output.is_none() {
-                    *output = Some(failed.error);
-                }
-                *event_id = event.event_id.clone();
-            } else {
-                projection.transcript.push(TranscriptItem::Tool {
-                    name: failed.tool,
-                    status: "failed".to_owned(),
-                    event_id: event.event_id.clone(),
-                    arguments: None,
-                    output: Some(failed.error),
-                    call_id: None,
-                    attachments: Vec::new(),
-                });
-            }
-            touch_run(projection, event)?;
-        }
-        KnownPayload::ApprovalRequested(requested) => {
-            projection.approvals.push(ApprovalView {
-                id: requested.approval_id,
-                summary: requested.summary.clone(),
-                status: "pending".to_owned(),
-            });
-            projection.transcript.push(TranscriptItem::System {
-                summary: format!("approval required: {}", requested.summary),
-                event_id: event.event_id.clone(),
-            });
-        }
-        KnownPayload::ApprovalResolved(resolved) => {
-            if let Some(view) = projection
-                .approvals
-                .iter_mut()
-                .find(|item| item.id == resolved.approval_id)
-            {
-                view.status = resolved.decision.clone();
-            }
-        }
-        KnownPayload::UsageRecorded(usage) => {
-            projection.input_tokens = projection.input_tokens.saturating_add(usage.input_tokens);
-            projection.output_tokens = projection.output_tokens.saturating_add(usage.output_tokens);
-            projection.cached_tokens = projection.cached_tokens.saturating_add(usage.cached_tokens);
-        }
-        KnownPayload::TaskCreated(task) => {
-            projection.tasks.push(TaskView {
-                id: task.task_id,
-                title: task.title.clone(),
-                status: if task.delay_until.is_some() {
-                    TaskStatus::Scheduled
-                } else {
-                    TaskStatus::Queued
-                },
-            });
-            projection.transcript.push(TranscriptItem::System {
-                summary: format!("task created: {}", task.title),
-                event_id: event.event_id.clone(),
-            });
-        }
-        KnownPayload::TaskStarted(task) => {
-            if let Some(view) = projection
-                .tasks
-                .iter_mut()
-                .find(|item| item.id == task.task_id)
-            {
-                view.status = TaskStatus::Running;
-            }
-        }
-        KnownPayload::TaskCompleted(task) => {
-            if let Some(view) = projection
-                .tasks
-                .iter_mut()
-                .find(|item| item.id == task.task_id)
-            {
-                view.status = TaskStatus::Completed;
-            }
-            projection.transcript.push(TranscriptItem::System {
-                summary: format!(
-                    "task completed: {}",
-                    task.summary.unwrap_or_else(|| task.task_id.to_string())
-                ),
-                event_id: event.event_id.clone(),
-            });
-        }
-        KnownPayload::TaskFailed(task) => {
-            if let Some(view) = projection
-                .tasks
-                .iter_mut()
-                .find(|item| item.id == task.task_id)
-            {
-                view.status = TaskStatus::Failed;
-            }
-            projection.transcript.push(TranscriptItem::System {
-                summary: format!("task failed: {}", task.error),
-                event_id: event.event_id.clone(),
-            });
-        }
-        KnownPayload::TaskWakeup(task) => {
-            projection.transcript.push(TranscriptItem::System {
-                summary: format!("task wakeup {}", task.task_id),
-                event_id: event.event_id.clone(),
-            });
-        }
-        KnownPayload::SubagentSpawned(spawned) => {
-            projection.subagents.push(SubagentView {
-                id: spawned.agent_id,
-                role: spawned.role.clone(),
-                child_session_id: spawned.child_session_id,
-                status: "running".to_owned(),
-                summary: None,
-            });
-            projection.transcript.push(TranscriptItem::System {
-                summary: format!("subagent spawned: {}", spawned.role),
-                event_id: event.event_id.clone(),
-            });
-        }
-        KnownPayload::SubagentCompleted(done) => {
-            if let Some(view) = projection
-                .subagents
-                .iter_mut()
-                .find(|item| item.id == done.agent_id)
-            {
-                view.status = "completed".to_owned();
-                view.summary.clone_from(&done.summary);
-            }
-            projection.transcript.push(TranscriptItem::System {
-                summary: format!(
-                    "subagent completed: {}",
-                    done.summary.unwrap_or_else(|| done.agent_id.to_string())
-                ),
-                event_id: event.event_id.clone(),
-            });
-        }
-        KnownPayload::ModelRequested(requested) => {
-            if HarnessKind::all()
-                .into_iter()
-                .any(|kind| kind != HarnessKind::Blora && kind.as_str() == requested.provider)
-            {
-                projection.external_model = Some(requested.model);
-            } else {
-                projection.provider = Some(requested.provider);
-                projection.model = Some(requested.model);
-            }
-            touch_run(projection, event)?;
-        }
-        KnownPayload::RoutingChanged(changed) => {
-            apply_routing(
-                projection,
-                changed.from_provider,
-                changed.to_provider,
-                changed.from_model,
-                changed.to_model,
-                event.timestamp,
-                event.event_id.clone(),
-            );
-        }
-        KnownPayload::ProviderChanged(changed) => {
-            apply_routing(
-                projection,
-                projection.provider.clone(),
-                changed.provider,
-                projection.model.clone(),
-                changed.model,
-                event.timestamp,
-                event.event_id.clone(),
-            );
-            touch_run(projection, event)?;
-        }
-        KnownPayload::SubagentFailed(failed) => {
-            if let Some(view) = projection
-                .subagents
-                .iter_mut()
-                .find(|item| item.id == failed.agent_id)
-            {
-                view.status = "failed".to_owned();
-                view.summary = Some(failed.error.clone());
-            }
-            projection.transcript.push(TranscriptItem::System {
-                summary: format!("subagent failed: {}", failed.error),
-                event_id: event.event_id.clone(),
-            });
-        }
-        KnownPayload::SessionCwdChanged(changed) => {
-            if projection.shell_cwd.as_deref().unwrap_or(".") != changed.cwd {
-                projection.external_sessions.clear();
-            }
-            projection.shell_cwd = Some(changed.cwd);
-            if event.run_id.is_some() {
-                let run = run_mut(projection, event)?;
-                run.updated_at = event.timestamp;
-            }
-        }
-        KnownPayload::PlanUpdated(plan) => {
-            projection.plan = plan
-                .steps
-                .into_iter()
-                .map(|step| PlanStepView {
-                    title: step.title,
-                    status: step.status,
-                })
-                .collect();
-            projection.plan_note = plan.note;
-            if event.run_id.is_some() {
-                let run = run_mut(projection, event)?;
-                run.updated_at = event.timestamp;
-            }
-        }
-        KnownPayload::AssistantReasoning(reasoning) => {
-            projection.transcript.push(TranscriptItem::Reasoning {
-                text: reasoning.text,
-                event_id: event.event_id.clone(),
-            });
-            if event.run_id.is_some() {
-                touch_run(projection, event)?;
-            }
-        }
-        KnownPayload::InputRequested(request) => {
-            let questions = if request.questions.is_empty() {
-                vec![AskedQuestion::from_legacy(
-                    &request.question,
-                    &request.options,
-                )]
-            } else {
-                request.questions.clone()
-            };
-            projection.pending_input = Some(PendingInput {
-                request_id: request.request_id.clone(),
-                question: request.question.clone(),
-                options: request.options.clone(),
-                questions: questions.clone(),
-            });
-            projection.transcript.push(TranscriptItem::Question {
-                request_id: request.request_id,
-                question: request.question,
-                options: request.options,
-                questions,
-                answer: None,
-                status: "pending".to_owned(),
-                event_id: event.event_id.clone(),
-            });
-            set_run_status(projection, event, RunStatus::WaitingInput)?;
-        }
-        KnownPayload::InputProvided(provided) => {
-            if projection
-                .pending_input
-                .as_ref()
-                .is_some_and(|pending| pending.request_id == provided.request_id)
-            {
-                projection.pending_input = None;
-            }
-            for item in projection.transcript.iter_mut().rev() {
-                if let TranscriptItem::Question {
-                    request_id,
-                    answer,
-                    status,
-                    ..
-                } = item
-                    && *request_id == provided.request_id
-                {
-                    status.clone_from(&if provided.answer.is_some() {
-                        "answered".to_owned()
-                    } else {
-                        "dismissed".to_owned()
-                    });
-                    answer.clone_from(&provided.answer);
-                    break;
-                }
-            }
-            set_run_status(projection, event, RunStatus::Running)?;
-        }
-        KnownPayload::SkillChanged(changed) => {
-            projection.transcript.push(TranscriptItem::System {
-                summary: format!(
-                    "skill.{}: {} ({})",
-                    changed.action, changed.name, changed.scope
-                ),
-                event_id: event.event_id.clone(),
-            });
-        }
-        other => {
-            if matches!(other, KnownPayload::ContextCompactionCompleted(_)) {
-                projection.compaction_count += 1;
-            }
-            if matches!(
-                other,
-                KnownPayload::RunCompleted(_)
-                    | KnownPayload::RunFailed(_)
-                    | KnownPayload::RunCancelled(_)
-            ) {
-                projection.pending_input = None;
-            }
-            apply_run_transition(projection, event, &other)?;
-            if matches!(
-                other,
-                KnownPayload::ContextCompactionCompleted(_) | KnownPayload::CheckpointCreated(_)
-            ) {
-                projection.transcript.push(TranscriptItem::System {
-                    summary: other.event_type().to_owned(),
-                    event_id: event.event_id.clone(),
-                });
-            }
-        }
-    }
-
-    if let Some(session) = projection.session.as_mut() {
-        session.updated_at = event.timestamp;
-    }
-    Ok(())
-}
-
 /// Move a non-terminal run to `status` (used for waiting on user input).
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::presentation::format_routing_switch;
+    use crate::projection::transcript_projection::visible_user_input;
     use crate::rebuild;
     use blora_events::{NewEvent, RunCreated, SessionCreated, UsageRecorded, UserInput};
     use blora_types::Mode;
+    use blora_types::{RunId, SessionId};
 
     fn envelope(session: &SessionId, sequence: u64, payload: KnownPayload) -> EventEnvelope {
         EventEnvelope::stamped(NewEvent::new(session.clone(), payload), sequence).unwrap()
@@ -913,6 +231,70 @@ mod tests {
         let projection = rebuild(&[created, unknown]).unwrap();
         assert_eq!(projection.last_sequence, 2);
         assert!(projection.session.is_some());
+    }
+
+    #[test]
+    fn subagent_progress_cancellation_and_terminal_events_preserve_terminal_state() {
+        use blora_events::{SubagentFailed, SubagentMessage, SubagentSpawned};
+        let id = SessionId::generate();
+        let agent_id = blora_types::AgentId::generate();
+        let child_id = SessionId::generate();
+        let created = envelope(
+            &id,
+            1,
+            KnownPayload::SessionCreated(SessionCreated {
+                title: None,
+                workspace_path: "/tmp/ws".into(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            }),
+        );
+        let spawned = envelope(
+            &id,
+            2,
+            KnownPayload::SubagentSpawned(SubagentSpawned {
+                agent_id: agent_id.clone(),
+                role: "review".into(),
+                child_session_id: Some(child_id.clone()),
+                prompt: None,
+                depth: 1,
+            }),
+        );
+        let progress = envelope(
+            &id,
+            3,
+            KnownPayload::SubagentMessage(SubagentMessage {
+                agent_id: agent_id.clone(),
+                text: "reading files".into(),
+            }),
+        );
+        let failed = envelope(
+            &id,
+            4,
+            KnownPayload::SubagentFailed(SubagentFailed {
+                agent_id: agent_id.clone(),
+                error: "cancelled".into(),
+                status: None,
+            }),
+        );
+        let late_spawn = envelope(
+            &id,
+            5,
+            KnownPayload::SubagentSpawned(SubagentSpawned {
+                agent_id: agent_id.clone(),
+                role: "review".into(),
+                child_session_id: Some(child_id),
+                prompt: None,
+                depth: 1,
+            }),
+        );
+        let projection = rebuild(&[created, spawned, progress, failed, late_spawn]).unwrap();
+        let item = &projection.subagents[0];
+        assert_eq!(item.status, "cancelled");
+        assert_eq!(item.progress, None);
+        assert_eq!(item.summary.as_deref(), Some("cancelled"));
+        assert_eq!(item.depth, 1);
+        assert_eq!(item.duration_ms, Some(0));
     }
 
     #[test]

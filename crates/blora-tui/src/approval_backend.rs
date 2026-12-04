@@ -16,6 +16,55 @@ pub trait ApprovalBackend {
     fn resolve_approval(&self, approval_id: &str, allow: bool) -> Result<(), String>;
 }
 
+pub(super) fn pending_for_frame(
+    backend: Option<&dyn ApprovalBackend>,
+    daemon_pending: &[ApprovalSummary],
+    panel: &crate::right_panel::RightPanel,
+    session: Option<&blora_types::SessionId>,
+) -> Vec<ApprovalSummary> {
+    match backend {
+        Some(backend) => panel.approvals(backend, session),
+        None => daemon_pending.to_vec(),
+    }
+}
+
+pub(super) fn resolve_pointer(
+    backend: &dyn ApprovalBackend,
+    hit: Option<&crate::view::Hit>,
+    pending: &[ApprovalSummary],
+) -> bool {
+    let allow = match hit {
+        Some(crate::view::Hit::Allow | crate::view::Hit::Hint(crate::view::HintAction::Allow)) => {
+            true
+        }
+        Some(crate::view::Hit::Deny | crate::view::Hit::Hint(crate::view::HintAction::Deny)) => {
+            false
+        }
+        _ => return false,
+    };
+    if let Some(first) = pending.first() {
+        let _ = backend.resolve_approval(first.id.as_str(), allow);
+    }
+    true
+}
+
+pub(super) fn dispatch_quick_key(
+    backend: &dyn ApprovalBackend,
+    top: Option<crate::dialogs::DialogId>,
+    key: crossterm::event::KeyCode,
+    input_empty: bool,
+    pending: &[ApprovalSummary],
+) -> bool {
+    if top.is_some() || pending.is_empty() {
+        return false;
+    }
+    let Some(allow) = crate::input_routing::quick_approval_action(key, input_empty) else {
+        return false;
+    };
+    let _ = backend.resolve_approval(pending[0].id.as_str(), allow);
+    true
+}
+
 impl ApprovalBackend for blora_runtime::Runtime {
     fn pending_approvals(&self, session_id: &str) -> Result<Vec<ApprovalSummary>, String> {
         let session_id =
@@ -47,6 +96,88 @@ mod tests {
     use blora_runtime::Runtime;
     use blora_storage::{CreateSession, SqliteStore};
     use blora_types::{ApprovalId, Mode};
+
+    #[test]
+    fn frame_approval_source_uses_daemon_snapshot_without_runtime_backend() {
+        let session_id = blora_types::SessionId::generate();
+        let snapshot = vec![ApprovalSummary {
+            id: ApprovalId::generate(),
+            session_id: session_id.clone(),
+            summary: "daemon approval".to_owned(),
+            status: "pending".to_owned(),
+        }];
+        let panel = crate::right_panel::RightPanel::default();
+        let pending = pending_for_frame(None, &snapshot, &panel, Some(&session_id));
+        assert_eq!(pending, snapshot);
+    }
+
+    #[test]
+    fn frame_approval_source_uses_backend_and_panel_aggregation_when_available() {
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let session_id = runtime
+            .create_session(CreateSession {
+                title: Some("approval frame".to_owned()),
+                workspace_path: "/tmp/approval-frame".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let panel = crate::right_panel::RightPanel::default();
+        let pending = pending_for_frame(Some(&runtime), &[], &panel, Some(&session_id));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pointer_resolution_consumes_allow_and_deny_hits_even_without_pending_rows() {
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        assert!(resolve_pointer(
+            &runtime,
+            Some(&crate::view::Hit::Allow),
+            &[],
+        ));
+        assert!(resolve_pointer(
+            &runtime,
+            Some(&crate::view::Hit::Hint(crate::view::HintAction::Deny)),
+            &[],
+        ));
+        assert!(!resolve_pointer(
+            &runtime,
+            Some(&crate::view::Hit::ProviderTarget),
+            &[],
+        ));
+    }
+
+    #[test]
+    fn quick_key_dispatch_requires_no_modal_and_a_pending_approval() {
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        assert!(!dispatch_quick_key(
+            &runtime,
+            Some(crate::dialogs::DialogId::Git),
+            crossterm::event::KeyCode::Char('y'),
+            true,
+            &[],
+        ));
+        let pending = vec![ApprovalSummary {
+            id: ApprovalId::generate(),
+            session_id: blora_types::SessionId::generate(),
+            summary: "pending".to_owned(),
+            status: "pending".to_owned(),
+        }];
+        assert!(dispatch_quick_key(
+            &runtime,
+            None,
+            crossterm::event::KeyCode::Char('y'),
+            true,
+            &pending,
+        ));
+        assert!(!dispatch_quick_key(
+            &runtime,
+            None,
+            crossterm::event::KeyCode::Char('y'),
+            false,
+            &pending,
+        ));
+    }
 
     #[test]
     fn daemon_approval_backend_decodes_only_matching_session_rows() {

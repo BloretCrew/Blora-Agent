@@ -241,6 +241,10 @@ pub struct Limits {
     pub context_window: Option<u64>,
     pub compact_pct: Option<u64>,
     pub max_tool_result_chars: Option<usize>,
+    /// Maximum simultaneously running subagents across the shared store.
+    pub max_running_subagents: u32,
+    /// Maximum parent-facing characters retained per subagent summary.
+    pub max_subagent_summary_chars: usize,
 }
 
 impl Default for Limits {
@@ -252,6 +256,8 @@ impl Default for Limits {
             context_window: None,
             compact_pct: None,
             max_tool_result_chars: None,
+            max_running_subagents: 8,
+            max_subagent_summary_chars: 6_000,
         }
     }
 }

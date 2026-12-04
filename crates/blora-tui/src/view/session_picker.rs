@@ -235,3 +235,190 @@ pub fn render_session_picker(
     }
     hits
 }
+
+pub(crate) fn render_project_picker(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    picker: &ProjectPicker,
+    sessions: &[SessionSummary],
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+) -> HitMap {
+    let mut hits = HitMap {
+        modal: true,
+        ..HitMap::default()
+    };
+    let mut projects: Vec<String> = sessions
+        .iter()
+        .map(|session| session.workspace_path.clone())
+        .filter(|path| !path.trim().is_empty())
+        .collect();
+    projects.sort();
+    projects.dedup();
+    let visible = projects.len().min(11) as u16 + 1;
+    let menu_width = 72u16.min(area.width.saturating_sub(4));
+    let menu_height = (visible + 4).min(area.height.saturating_sub(2));
+    let Some(menu_area) = dialog_outer(
+        area,
+        menu_width,
+        menu_height,
+        picker.fullscreen,
+        picker.minimized,
+    ) else {
+        return hits;
+    };
+    let mut dialog_hits = HitMap::default();
+    let inner = paint_dialog_frame(
+        frame,
+        menu_area,
+        &i18n::tr("dialog.projects", "项目"),
+        pointer,
+        theme,
+        &mut dialog_hits,
+    );
+    let [_, body, hint_row] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(2),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    hits.traffic_lights = dialog_hits.traffic_lights;
+    hits.modal_area = dialog_hits.modal_area;
+    if picker.minimized {
+        return hits;
+    }
+    let rows = split_n_rows(body, visible);
+    for row_index in 0..visible as usize {
+        if let Some(rect) = rows.get(row_index).copied() {
+            hits.project_picker_rows.push((
+                rect,
+                if row_index == visible as usize - 1 {
+                    projects.len()
+                } else {
+                    row_index
+                },
+            ));
+            if row_index == picker.selected {
+                frame.render_widget(
+                    Block::default().style(Style::default().bg(theme.bg_select)),
+                    rect,
+                );
+            }
+            let marker = if row_index == picker.selected {
+                "❯ "
+            } else {
+                "  "
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(marker, theme.fg(theme.rose)),
+                    Span::styled(
+                        if row_index == visible as usize - 1 {
+                            "+ 打开新项目".to_owned()
+                        } else {
+                            ellipsize(&projects[row_index], 60)
+                        },
+                        theme.fg(if row_index == visible as usize - 1 {
+                            theme.sage
+                        } else {
+                            theme.text
+                        }),
+                    ),
+                ]))
+                .style(theme.base()),
+                rect,
+            );
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            i18n::tr(
+                "hint.select_confirm_close",
+                "↑/↓ 选择 · Enter 确认 · Esc 关闭",
+            ),
+            theme.mute(),
+        )))
+        .style(theme.base()),
+        hint_row,
+    );
+    hits
+}
+
+pub(crate) fn render_folder_picker(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    picker: &FolderPicker,
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+) -> HitMap {
+    let mut hits = HitMap {
+        modal: true,
+        ..HitMap::default()
+    };
+    let Some(modal) = dialog_outer(area, 76, 18, picker.fullscreen, picker.minimized) else {
+        return hits;
+    };
+    let mut dialog_hits = HitMap::default();
+    let inner = paint_dialog_frame(frame, modal, "打开新项目", pointer, theme, &mut dialog_hits);
+    let [_, path_row, body, action, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    hits.traffic_lights = dialog_hits.traffic_lights;
+    hits.modal_area = dialog_hits.modal_area;
+    if picker.minimized {
+        return hits;
+    }
+    frame.render_widget(
+        Paragraph::new(format!("路径：{}", picker.path.display())).style(theme.dim()),
+        path_row,
+    );
+    let visible = usize::from(body.height);
+    let scroll = picker
+        .scroll
+        .min(picker.entries.len().saturating_sub(visible));
+    for (offset, entry) in picker.entries.iter().enumerate().skip(scroll).take(visible) {
+        let rect = Rect::new(body.x, body.y + (offset - scroll) as u16, body.width, 1);
+        hits.folder_picker_rows.push((rect, offset));
+        if offset == picker.selected {
+            frame.render_widget(
+                Block::default().style(Style::default().bg(theme.bg_select)),
+                rect,
+            );
+        }
+        let name = if offset == 0 {
+            "..".to_owned()
+        } else {
+            entry
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{} {name}/",
+                if offset == picker.selected {
+                    "❯"
+                } else {
+                    " "
+                }
+            ))
+            .style(theme.fg(theme.text)),
+            rect,
+        );
+    }
+    hits.folder_picker_open = Some(action);
+    frame.render_widget(
+        Paragraph::new(" + 打开此目录").style(theme.fg(theme.sage)),
+        action,
+    );
+    frame.render_widget(
+        Paragraph::new("↑/↓ 选择 · Enter 进入目录 · O 打开项目 · Esc 返回").style(theme.mute()),
+        hint,
+    );
+    hits
+}

@@ -6,7 +6,7 @@ use crate::coordinator_helpers::clean_generated_title;
 use blora_events::NewEvent;
 use blora_model::MockProvider;
 use blora_session::TranscriptItem;
-use blora_storage::SqliteStore;
+use blora_storage::{CreateTask, SqliteStore};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[test]
@@ -651,6 +651,43 @@ fn mock_run_persists_transcript() {
     assert!(projection.transcript.iter().any(
         |item| matches!(item, TranscriptItem::Assistant { text, .. } if text == "Hello, world.")
     ));
+}
+
+#[test]
+fn imagine_run_with_disabled_tool_records_failure_then_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut config = RuntimeConfig::sdk_default();
+    config.tool_services.image = None;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Imagine, workspace.to_str().unwrap());
+    Recorder::install(&runtime, Vec::new(), None);
+
+    runtime
+        .run(
+            &session,
+            "a quiet mountain lake",
+            &CancelToken::new(),
+            &RunOptions::default(),
+        )
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| event.event_type == "run.created"));
+    assert!(events.iter().any(|event| event.event_type == "run.started"));
+    assert!(events.iter().any(|event| {
+        event.event_type == "tool.failed"
+            && event.payload["tool"] == "generate_image"
+            && event.payload["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("not enabled for this agent"))
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    assert!(!events.iter().any(|event| event.event_type == "run.failed"));
 }
 
 #[test]
@@ -1469,6 +1506,145 @@ fn malformed_tool_arguments_return_a_correctable_error() {
 }
 
 #[test]
+fn custom_role_applies_input_and_output_limits_to_child_requests() {
+    let workspace = tempfile::tempdir().unwrap();
+    let roles = workspace.path().join(".blora/agents");
+    std::fs::create_dir_all(&roles).unwrap();
+    std::fs::write(
+        roles.join("limited.md"),
+        "---\nmax_input_tokens: 1\nmax_output_tokens: 70\n---\nTest role.",
+    )
+    .unwrap();
+    std::fs::write(
+        roles.join("cap.md"),
+        "---\nmax_output_tokens: 70\n---\nTest role.",
+    )
+    .unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let parent = session(&runtime, Mode::Code, workspace.path().to_str().unwrap());
+    let recorder = Recorder::install(&runtime, vec![text_reply("complete", "stop")], None);
+    let limited = runtime
+        .spawn_subagent(
+            &parent,
+            "limited",
+            "reject input",
+            &yolo(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(limited.contains("input exceeds role budget"), "{limited}");
+    assert!(recorder.requests.lock().unwrap().is_empty());
+    runtime
+        .spawn_subagent(
+            &parent,
+            "cap",
+            "send capped request",
+            &yolo(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let requests = recorder.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].max_output_tokens, Some(70));
+}
+
+#[test]
+fn role_tool_policy_rejects_calls_before_execution_and_filters_declarations() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("secret.txt"), "must not be read").unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("forbidden", "read_file", r#"{"path":"secret.txt"}"#),
+            tool_reply("unknown", "not_a_registered_tool", r#"{}"#),
+            text_reply("policy observed", "stop"),
+        ],
+        None,
+    );
+    let options = RunOptions {
+        tool_allowlist: Some(["read_file".to_owned()].into_iter().collect()),
+        tool_denylist: ["read_file".to_owned()].into_iter().collect(),
+        ..yolo()
+    };
+    runtime
+        .run(
+            &session,
+            "attempt denied tools",
+            &CancelToken::new(),
+            &options,
+        )
+        .unwrap();
+
+    let events = runtime.events(&session).unwrap();
+    let failures = events
+        .iter()
+        .filter(|event| event.event_type == "tool.failed")
+        .map(|event| event.payload["error"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 2);
+    assert!(
+        failures
+            .iter()
+            .all(|error| error.contains("not enabled for this agent"))
+    );
+    assert!(events.iter().all(|event| {
+        !matches!(event.event_type.as_str(), "tool.started" | "tool.completed")
+            || !matches!(
+                event.payload["tool"].as_str(),
+                Some("read_file" | "not_a_registered_tool")
+            )
+    }));
+    let requests = recorder.requests.lock().unwrap();
+    assert!(
+        requests[0]
+            .tools
+            .iter()
+            .all(|tool| tool.name != "read_file")
+    );
+}
+
+#[test]
+fn role_tool_policy_is_identical_on_resumed_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("denied", "shell", r#"{"command":"echo escaped"}"#),
+            text_reply("denied as configured", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(
+            &session,
+            "resume with policy",
+            &CancelToken::new(),
+            &RunOptions {
+                tool_denylist: ["shell".to_owned()].into_iter().collect(),
+                ..yolo()
+            },
+        )
+        .unwrap();
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.failed"
+            && event.payload["tool"] == "shell"
+            && event.payload["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("not enabled for this agent"))
+    }));
+    assert!(
+        recorder.requests.lock().unwrap()[0]
+            .tools
+            .iter()
+            .all(|tool| tool.name != "shell")
+    );
+}
+
+#[test]
 fn reasoning_is_recorded_but_not_replayed() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
@@ -2225,11 +2401,9 @@ fn background_subagent_runs_and_reports_status() {
     assert_eq!(agents[0].status, "completed");
     let pending = runtime.pending_subagent_summaries(&session).unwrap();
     assert_eq!(pending.len(), 1);
-    assert!(
-        runtime
-            .pending_subagent_summaries(&session)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        runtime.pending_subagent_summaries(&session).unwrap(),
+        pending
     );
     runtime
         .resume_subagent(&id, "look again", &options)
@@ -2252,6 +2426,18 @@ fn schedule_crud_roundtrip() {
     let run_id = RunId::generate();
     let turn_id = TurnId::generate();
     let options = yolo();
+    let scheduled = runtime
+        .schedule_task_tool(
+            &session,
+            &json!({"prompt":"tool-owned task","delay_seconds":0}),
+            &options,
+        )
+        .unwrap();
+    assert!(scheduled.starts_with("queued "));
+    let tasks = runtime.list_tasks(Some(&session)).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].title, "scheduled");
+    assert!(tasks[0].delay_until.is_none());
     runtime
         .schedule_tool(
             &session,
@@ -2262,8 +2448,13 @@ fn schedule_crud_roundtrip() {
         )
         .unwrap();
     let tasks = runtime.list_tasks(Some(&session)).unwrap();
-    assert_eq!(tasks.len(), 1);
-    let id = tasks[0].id.clone();
+    assert_eq!(tasks.len(), 2);
+    let id = tasks
+        .iter()
+        .find(|task| task.title == "T")
+        .unwrap()
+        .id
+        .clone();
     runtime
         .schedule_tool(
             &session,
@@ -2474,8 +2665,8 @@ fn parses_tool_arguments() {
             .contains("an array")
     );
     assert!(parse_tool_arguments("{oops").is_err());
-    assert!(hit_output_limit("max_tokens") && hit_output_limit("length"));
-    assert!(!hit_output_limit("stop"));
+    assert!(turn_policy::is_output_limit("max_tokens") && turn_policy::is_output_limit("length"));
+    assert!(!turn_policy::is_output_limit("stop"));
 }
 
 #[test]
@@ -2512,7 +2703,7 @@ fn update_plan_tool_emits_plan_updated() {
         .to_string(),
     };
     runtime
-        .dispatch_tool(
+        .dispatch_tool_with_policy(
             &session,
             &run_id,
             &turn_id,
@@ -2566,7 +2757,7 @@ fn shell_cwd_persists_across_calls() {
     let options = RunOptions::default();
     let cancel = CancelToken::new();
     runtime
-        .dispatch_tool(
+        .dispatch_tool_with_policy(
             &session,
             &run_id,
             &turn_id,
@@ -2591,7 +2782,7 @@ fn shell_cwd_persists_across_calls() {
         Some("sub")
     );
     runtime
-        .dispatch_tool(
+        .dispatch_tool_with_policy(
             &session,
             &run_id,
             &turn_id,
@@ -2619,6 +2810,78 @@ fn shell_cwd_persists_across_calls() {
                 if name == "shell"
                     && output.as_deref().is_some_and(|text| text.contains("inside") && text.contains("[cwd sub]"))
         )));
+}
+
+#[test]
+fn git_worktree_session_cwd_uses_canonical_events_and_rejects_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("worktree")).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("mock".to_owned()),
+                permission_mode: Some("yolo".to_owned()),
+            }),
+        )
+        .unwrap();
+    let backend = LocalBackend::new(Policy::new(dir.path(), true).unwrap());
+    let options = RunOptions::default();
+    let cancel = CancelToken::new();
+    let dispatch = |action: &str, arguments: serde_json::Value| {
+        runtime.dispatch_tool_with_policy(
+            &session,
+            &run_id,
+            &turn_id,
+            &backend,
+            &ToolCall {
+                id: format!("call_{action}"),
+                name: "git_worktree".to_owned(),
+                arguments: {
+                    let mut arguments = arguments;
+                    arguments["action"] = json!(action);
+                    arguments.to_string()
+                },
+            },
+            &options,
+            &cancel,
+            Mode::Code,
+            None,
+            &[],
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        )
+    };
+    dispatch("enter", json!({"path": "worktree"})).unwrap();
+    assert_eq!(
+        runtime.show_session(&session).unwrap().shell_cwd.as_deref(),
+        Some("worktree")
+    );
+    dispatch("exit", json!({})).unwrap();
+    assert_eq!(
+        runtime.show_session(&session).unwrap().shell_cwd.as_deref(),
+        Some(".")
+    );
+    assert!(matches!(
+        runtime.worktree_session(
+            &session,
+            &run_id,
+            &turn_id,
+            "enter",
+            &json!({"path": outside.path()}),
+            &backend,
+        ),
+        Err(BloraError::Policy(_))
+    ));
 }
 
 #[test]
@@ -2650,7 +2913,7 @@ fn oversized_tool_output_is_spilled_to_disk() {
         arguments: json!({"path": "big.txt"}).to_string(),
     };
     runtime
-        .dispatch_tool(
+        .dispatch_tool_with_policy(
             &session,
             &run_id,
             &turn_id,

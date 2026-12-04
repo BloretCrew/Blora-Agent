@@ -1,5 +1,112 @@
 use super::*;
 
+impl SqliteStore {
+    pub fn append(&self, new: NewEvent) -> Result<EventEnvelope> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(BloraError::storage)?;
+        let envelope = self.append_in_transaction(&tx, new)?;
+        tx.commit().map_err(BloraError::storage)?;
+        Ok(envelope)
+    }
+
+    pub(super) fn append_in_transaction(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        new: NewEvent,
+    ) -> Result<EventEnvelope> {
+        session_exists(tx, &new.session_id)?;
+        let next = next_sequence(tx, &new.session_id)?;
+        let envelope = EventEnvelope::from_new(new, next, &self.clock)?;
+        envelope.validate()?;
+        insert_event(tx, &envelope)?;
+        apply_denormalized(tx, &envelope)?;
+        crate::search::index_event(tx, &envelope)?;
+        Ok(envelope)
+    }
+
+    pub fn load_events(&self, session_id: &SessionId) -> Result<Vec<EventEnvelope>> {
+        self.load_events_after(session_id, 0)
+    }
+
+    pub fn load_events_after(
+        &self,
+        session_id: &SessionId,
+        after: u64,
+    ) -> Result<Vec<EventEnvelope>> {
+        self.load_events_after_limit(session_id, after, usize::MAX)
+    }
+
+    pub fn load_events_after_limit(
+        &self,
+        session_id: &SessionId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>> {
+        let Ok(after) = i64::try_from(after) else {
+            return Ok(Vec::new());
+        };
+        let rows = {
+            let conn = self.lock();
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT event_id, schema_version, session_id, run_id, turn_id, parent_event_id,
+                            causation_id, sequence, timestamp, actor, visibility, event_type, payload, metadata
+                     FROM events WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence ASC LIMIT ?3",
+                )
+                .map_err(BloraError::storage)?;
+            stmt.query_map(
+                params![
+                    session_id.as_str(),
+                    after,
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok(EventRow {
+                        event_id: row.get(0)?,
+                        schema_version: row.get(1)?,
+                        session_id: row.get(2)?,
+                        run_id: row.get(3)?,
+                        turn_id: row.get(4)?,
+                        parent_event_id: row.get(5)?,
+                        causation_id: row.get(6)?,
+                        sequence: row.get(7)?,
+                        timestamp: row.get(8)?,
+                        actor: row.get(9)?,
+                        visibility: row.get(10)?,
+                        event_type: row.get(11)?,
+                        payload: row.get(12)?,
+                        metadata: row.get(13)?,
+                    })
+                },
+            )
+            .map_err(BloraError::storage)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(BloraError::storage)?
+        };
+        rows.into_iter().map(EventRow::into_envelope).collect()
+    }
+
+    pub fn load_projection(&self, session_id: &SessionId) -> Result<SessionProjection> {
+        let events = self.load_events(session_id)?;
+        if events.is_empty() {
+            return Err(BloraError::SessionNotFound(session_id.to_string()));
+        }
+        rebuild(&events)
+    }
+
+    pub fn last_sequence(&self, session_id: &SessionId) -> Result<u64> {
+        let conn = self.lock();
+        let max: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(BloraError::storage)?;
+        Ok(u64::try_from(max).unwrap_or(0))
+    }
+}
+
 pub(super) struct EventRow {
     pub(super) event_id: String,
     pub(super) schema_version: i64,

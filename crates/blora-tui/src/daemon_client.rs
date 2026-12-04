@@ -3,13 +3,14 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
 
 mod account_api;
+mod agent_api;
 mod connection;
+mod dto;
 mod events_api;
 mod preferences;
 mod run_api;
@@ -17,10 +18,18 @@ mod session_api;
 mod transport;
 mod types;
 mod workspace_api;
+pub use agent_api::{AgentCancelOutcome, AgentCancelResponse, AgentMutationResponse};
 #[cfg(test)]
 use connection::API_VERSION;
+pub(crate) use dto::DirectoryListing;
+pub use dto::{
+    AgentListEntry, AgentListResponse, ClientLease, DaemonSessionSummary, DaemonTask, DaemonUsage,
+    DaemonUsageActivity, Health, RecordedToolEvidence, RecoveryGuidance, RunReceipt,
+    RunRequestStatus, SessionPreview, SessionSearchPage, TuiPreferences,
+};
 #[cfg(test)]
 use events_api::{EventDelivery, deliver_event};
+use transport::encode_query_component;
 pub use types::{
     DaemonEvent, EventPage, EventStreamMessage, SessionSnapshot, SessionToolCall,
     SessionTranscriptDetails, SessionTranscriptItem,
@@ -35,116 +44,6 @@ pub struct DaemonClient {
     control_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct Health {
-    pub service: String,
-    pub protocol_version: u64,
-    pub status: String,
-    pub instance_id: Option<String>,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct DaemonSessionSummary {
-    pub id: String,
-    pub title: Option<String>,
-    pub workspace_path: String,
-    pub mode: String,
-    pub status: String,
-    pub updated_at: String,
-    pub last_sequence: u64,
-    #[serde(default)]
-    pub run_status: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SessionPreview {
-    pub id: String,
-    pub last_sequence: u64,
-    pub preview: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SessionSearchPage {
-    pub hits: Vec<blora_storage::SearchMatch>,
-    pub next_cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RunReceipt {
-    pub session_id: String,
-    pub request_id: String,
-    pub status: String,
-    pub run_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RecoveryGuidance {
-    pub outcome: String,
-    pub automatic_replay: bool,
-    pub checks: Vec<String>,
-    pub next_step: String,
-    #[serde(default)]
-    pub recorded_tools: Vec<RecordedToolEvidence>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RecordedToolEvidence {
-    pub sequence: u64,
-    pub tool: Option<String>,
-    pub event: String,
-    pub verification_focus: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RunRequestStatus {
-    pub session_id: String,
-    pub request_id: String,
-    pub run_id: Option<String>,
-    pub status: String,
-    #[serde(default)]
-    pub recovery_replacement_request_id: Option<String>,
-    #[serde(default)]
-    pub recovery_guidance: Option<RecoveryGuidance>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct TuiPreferences {
-    pub reduce_motion: bool,
-    pub message_roles: bool,
-    pub onboarding_version: u32,
-}
-
-#[derive(Debug, Clone)]
-pub struct DaemonUsageActivity {
-    pub samples: Vec<blora_storage::UsageSample>,
-    pub sessions: Vec<blora_storage::SessionSpan>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct DaemonUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cached_tokens: u64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct DaemonTask {
-    pub id: String,
-    pub title: String,
-    pub status: String,
-    pub session_id: String,
-    pub attempt: u32,
-    pub cron: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ClientLease {
-    pub client_id: String,
-    pub lease_seconds: u64,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonClientError {
     #[error("daemon endpoint must be a loopback socket address")]
@@ -157,31 +56,6 @@ pub enum DaemonClientError {
     Transport(String),
     #[error("daemon returned invalid data: {0}")]
     Decode(String),
-}
-
-fn encode_query_component(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            use std::fmt::Write;
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
-}
-
-#[derive(Deserialize)]
-pub(crate) struct DirectoryListing {
-    pub path: String,
-    pub entries: Vec<DirectoryEntry>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct DirectoryEntry {
-    pub name: String,
-    pub directory: bool,
 }
 
 impl DaemonClient {
@@ -199,35 +73,13 @@ impl DaemonClient {
     ) -> Result<Self, DaemonClientError> {
         connection::connect_with_tokens(endpoint, bearer_token, None)
     }
-
-    pub fn daemon_status(&self) -> Result<Value, DaemonClientError> {
-        let token = self.control_token.as_deref().ok_or_else(|| {
-            DaemonClientError::Decode("daemon control token is unavailable".to_owned())
-        })?;
-        let request = self
-            .agent
-            .get(&format!("{}/daemon/status", self.base_url))
-            .set("X-Blora-Daemon-Control", token);
-        self.decode(request.call())
-    }
-
-    pub fn stop_daemon(&self, stop_running: bool) -> Result<Value, DaemonClientError> {
-        let token = self.control_token.as_deref().ok_or_else(|| {
-            DaemonClientError::Decode("daemon control token is unavailable".to_owned())
-        })?;
-        let request = self
-            .agent
-            .post(&format!("{}/daemon/stop", self.base_url))
-            .timeout(Duration::from_secs(35))
-            .set("X-Blora-Daemon-Control", token);
-        self.decode(request.send_json(serde_json::json!({"stop_running":stop_running})))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
     fn session_editor_workspace_client_uses_session_scoped_authenticated_routes() {
@@ -324,7 +176,7 @@ mod tests {
                     r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#,
                 ),
                 (
-                    "GET /api/sessions",
+                    "GET /api/sessions?include_children=true",
                     r#"[{"id":"ses_one","title":"First","workspace_path":"/project/a","mode":"code","status":"active","updated_at":"2026-11-26T00:00:00Z","last_sequence":4},{"id":"ses_two","title":null,"workspace_path":"/project/b","mode":"work","status":"archived","updated_at":"2026-11-26T00:00:01Z","last_sequence":0}]"#,
                 ),
             ] {

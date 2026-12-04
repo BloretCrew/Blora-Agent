@@ -71,6 +71,21 @@ pub fn selected_text(
     out.join("\n").trim().to_owned()
 }
 
+pub(super) fn finish_transcript_selection(
+    gesture: &mut crate::interaction_state::TranscriptSelection,
+    drawer_open: bool,
+    modal_open: bool,
+    projection: Option<&SessionProjection>,
+    rect: Rect,
+    scroll: usize,
+    hide_tools: bool,
+) -> Option<String> {
+    let selection = gesture.finish_for_layout(drawer_open, modal_open)?;
+    let projection = projection?;
+    let text = selected_text(projection, rect, selection, scroll, hide_tools);
+    (!text.is_empty()).then_some(text)
+}
+
 fn transcript_lines(projection: &SessionProjection, hide_tools: bool) -> Vec<String> {
     projection
         .transcript
@@ -158,5 +173,40 @@ mod tests {
             false,
         );
         assert_eq!(text, "hello\nworld");
+    }
+
+    #[test]
+    fn finish_transcript_selection_applies_layout_gates_before_copy_projection() {
+        let mut gesture = crate::interaction_state::TranscriptSelection::default();
+        gesture.begin((0, 0));
+        gesture.drag((4, 0));
+        assert_eq!(
+            finish_transcript_selection(
+                &mut gesture,
+                false,
+                false,
+                None,
+                Rect::new(0, 0, 20, 4),
+                0,
+                false,
+            ),
+            None
+        );
+        assert_eq!(gesture.current().unwrap().end, (4, 0));
+
+        gesture.begin((1, 1));
+        assert_eq!(
+            finish_transcript_selection(
+                &mut gesture,
+                true,
+                false,
+                None,
+                Rect::new(0, 0, 20, 4),
+                0,
+                false,
+            ),
+            None
+        );
+        assert_eq!(gesture.current().unwrap().start, (1, 1));
     }
 }

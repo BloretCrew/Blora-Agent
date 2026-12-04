@@ -97,4 +97,82 @@ mod tests {
         assert!(wildcard("**", "anything"));
         assert!(!wildcard("a?", "a"));
     }
+
+    #[test]
+    fn backend_globs_within_resolved_root_and_skips_generated_directories() {
+        let workspace = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(blora_policy::Policy::new(workspace.path(), true).unwrap());
+        backend.write_file("src/lib.rs", "library").unwrap();
+        backend.write_file("src/deep/more.rs", "nested").unwrap();
+        backend.write_file("target/skip.rs", "generated").unwrap();
+        backend.write_file("notes/readme.md", "notes").unwrap();
+
+        let recursive = backend.glob("**/*.rs", None).unwrap();
+        assert!(recursive.contains("src/lib.rs"));
+        assert!(recursive.contains("src/deep/more.rs"));
+        assert!(!recursive.contains("target/skip.rs"));
+        assert!(!recursive.contains("notes/readme.md"));
+        assert_eq!(backend.glob("src/*.rs", None).unwrap(), "src/lib.rs");
+        assert_eq!(backend.glob("*.py", None).unwrap(), "no matches");
+        assert!(backend.glob("", None).is_err());
+        assert!(backend.glob("*.rs", Some("../")).is_err());
+    }
+}
+
+use blora_types::{BloraError, Result};
+use walkdir::WalkDir;
+
+use crate::{LocalBackend, MAX_GLOB_MATCHES, relative_slashes};
+
+impl LocalBackend {
+    /// Files under `path` whose relative path matches `pattern`, newest first.
+    pub fn glob(&self, pattern: &str, path: Option<&str>) -> Result<String> {
+        self.policy().require(self.policy().search(), "glob")?;
+        let root = self.policy().resolve(path.unwrap_or("."))?;
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return Err(BloraError::Exec(
+                "glob pattern must not be empty".to_owned(),
+            ));
+        }
+        let mut found: Vec<(std::time::SystemTime, String)> = Vec::new();
+        for entry in WalkDir::new(&root)
+            .into_iter()
+            .filter_map(std::result::Result::ok)
+        {
+            if !entry.file_type().is_file() || crate::should_skip(entry.path()) {
+                continue;
+            }
+            let rel_to_root = relative_slashes(entry.path(), &root);
+            if !glob_match(pattern, &rel_to_root) {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            found.push((
+                modified,
+                relative_slashes(entry.path(), self.policy().workspace()),
+            ));
+        }
+        if found.is_empty() {
+            return Ok("no matches".to_owned());
+        }
+        found.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        let total = found.len();
+        let mut lines = found
+            .into_iter()
+            .take(MAX_GLOB_MATCHES)
+            .map(|(_, path)| path)
+            .collect::<Vec<_>>();
+        if total > MAX_GLOB_MATCHES {
+            lines.push(format!(
+                "… {} more; narrow the pattern or path …",
+                total - MAX_GLOB_MATCHES
+            ));
+        }
+        Ok(lines.join("\n"))
+    }
 }

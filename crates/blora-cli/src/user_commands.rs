@@ -5,7 +5,13 @@
 
 use blora_runtime::Runtime;
 
-use crate::UserCommands;
+use clap::Subcommand;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum UserCommands {
+    Add { name: String },
+    List,
+}
 
 pub(super) fn dispatch(
     runtime: &Runtime,

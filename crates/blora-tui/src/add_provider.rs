@@ -8,12 +8,14 @@ use crate::provider_dialog::open_provider_dialog;
 use crate::view;
 use blora_runtime::Runtime;
 use blora_types::SessionId;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 pub(super) fn open_crewrouter_setup_dialog() -> view::AddProviderDialog {
     crewrouter::open_connection_dialog()
 }
 
-pub(super) fn open_add_provider_dialog() -> view::AddProviderDialog {
+fn open_add_provider_dialog() -> view::AddProviderDialog {
     // The dialog is displayed before fetching the remote provider catalog.
     let catalog = blora_catalog::cached_catalog();
     view::AddProviderDialog {
@@ -38,7 +40,7 @@ pub(super) fn open_add_provider_dialog() -> view::AddProviderDialog {
     }
 }
 
-pub(super) fn apply_catalog_result(
+fn apply_catalog_result(
     dialog: Option<&mut view::AddProviderDialog>,
     catalog: Vec<blora_catalog::CatalogEntry>,
     error: Option<String>,
@@ -51,10 +53,439 @@ pub(super) fn apply_catalog_result(
     }
 }
 
+type CatalogResult = (Vec<blora_catalog::CatalogEntry>, Option<String>);
+
+pub(super) struct CatalogLoad {
+    sender: Sender<CatalogResult>,
+    receiver: Receiver<CatalogResult>,
+    loading: bool,
+}
+
+impl Default for CatalogLoad {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            sender,
+            receiver,
+            loading: false,
+        }
+    }
+}
+
+impl CatalogLoad {
+    pub(super) fn open<'scope>(
+        &mut self,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+    ) -> view::AddProviderDialog {
+        let mut dialog = open_add_provider_dialog();
+        dialog.loading = true;
+        if !self.loading {
+            self.loading = true;
+            let sender = self.sender.clone();
+            scope.spawn(move || {
+                let (catalog, error) = match blora_catalog::fetch_catalog() {
+                    Ok(catalog) => (catalog, None),
+                    Err(error) => (Vec::new(), Some(error.to_string())),
+                };
+                let _ = sender.send((catalog, error));
+            });
+        }
+        dialog
+    }
+
+    pub(super) fn loading(&self) -> bool {
+        self.loading
+    }
+
+    pub(super) fn drain(&mut self, dialog: Option<&mut view::AddProviderDialog>) -> bool {
+        let Ok((catalog, error)) = self.receiver.try_recv() else {
+            return false;
+        };
+        self.loading = false;
+        apply_catalog_result(dialog, catalog, error);
+        true
+    }
+}
+
+type OAuthResult = (
+    usize,
+    blora_types::Result<blora_crewrouter::OAuthCredential>,
+);
+
+pub(super) struct OAuthPoll {
+    sender: Sender<OAuthResult>,
+    receiver: Receiver<OAuthResult>,
+    generation: usize,
+}
+
+impl Default for OAuthPoll {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            sender,
+            receiver,
+            generation: 0,
+        }
+    }
+}
+
+impl OAuthPoll {
+    pub(super) fn cancel(&mut self, dialog: &mut view::AddProviderDialog) -> bool {
+        let Some(token) = dialog.cancel_token.take() else {
+            return false;
+        };
+        token.store(true, Ordering::Relaxed);
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    pub(super) fn start<'scope>(
+        &mut self,
+        dialog: &mut view::AddProviderDialog,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+    ) -> Result<String, String> {
+        let base = if dialog.custom_base.is_empty() {
+            "https://crewrouter.com".to_owned()
+        } else {
+            dialog.custom_base.clone()
+        };
+        let device =
+            blora_crewrouter::request_device_code(&base).map_err(|error| error.to_string())?;
+        let url = device.verification_uri_complete.clone();
+        dialog.custom_base = base.clone();
+        dialog.device_code = Some(device.clone());
+        dialog.oauth_waiting = true;
+        dialog.cancel_token = Some(std::sync::Arc::new(AtomicBool::new(false)));
+        dialog.error = Some("Requesting OAuth device code…".into());
+        self.generation = self.generation.wrapping_add(1);
+        let current = self.generation;
+        let cancel = dialog.cancel_token.as_ref().unwrap().clone();
+        let sender = self.sender.clone();
+        scope.spawn(move || {
+            let result = blora_crewrouter::poll_until_authorized(&base, &device, &cancel)
+                .map_err(|error| blora_types::BloraError::provider(error.to_string()));
+            let _ = sender.send((current, result));
+        });
+        Ok(url)
+    }
+
+    pub(super) fn drain(
+        &self,
+        dialog: Option<&mut view::AddProviderDialog>,
+    ) -> Option<blora_crewrouter::Connection> {
+        let Ok((generation, result)) = self.receiver.try_recv() else {
+            return None;
+        };
+        if generation != self.generation {
+            return None;
+        }
+        let Some(dialog) = dialog else {
+            return None;
+        };
+        match result {
+            Ok(credential) => {
+                if let Some(cancel) = dialog.cancel_token.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                let connection = blora_crewrouter::Connection {
+                    base_url: dialog.custom_base.clone(),
+                    api_key: String::new(),
+                    key_id: None,
+                    oauth: Some(credential),
+                };
+                match blora_crewrouter::save_connection(&connection) {
+                    Ok(()) => {
+                        dialog.oauth_waiting = false;
+                        dialog.auth_mode = view::CrewAuthMode::Choose;
+                        dialog.error = Some(
+                            "OAuth saved securely; authorization is bound to the selected API Key."
+                                .into(),
+                        );
+                        dialog.device_code = None;
+                        Some(connection)
+                    }
+                    Err(error) => {
+                        dialog.error = Some(error.to_string());
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                dialog.oauth_waiting = false;
+                dialog.error = Some(format!("OAuth 轮询失败：{error}"));
+                None
+            }
+        }
+    }
+}
+
+pub(super) fn poll_device_code(dialog: &mut view::AddProviderDialog, localized: bool) {
+    let Some(device) = dialog.device_code.clone() else {
+        return;
+    };
+    match blora_crewrouter::poll_device_code(&dialog.custom_base, &device) {
+        Ok(blora_crewrouter::DevicePoll::Pending) => {
+            dialog.error = Some(if localized {
+                "等待浏览器授权…".into()
+            } else {
+                "Authorization pending…".into()
+            });
+        }
+        Ok(blora_crewrouter::DevicePoll::SlowDown) => {
+            dialog.error = Some(if localized {
+                "请求过快，请稍候再按 Enter。".into()
+            } else {
+                "Please wait before polling again.".into()
+            });
+        }
+        Ok(blora_crewrouter::DevicePoll::Authorized(credential)) => {
+            let connection = blora_crewrouter::Connection {
+                base_url: dialog.custom_base.clone(),
+                api_key: String::new(),
+                key_id: None,
+                oauth: Some(credential),
+            };
+            match blora_crewrouter::save_connection(&connection) {
+                Ok(()) => {
+                    dialog.oauth_waiting = false;
+                    dialog.device_code = None;
+                    dialog.auth_mode = view::CrewAuthMode::Choose;
+                    dialog.error = Some(if localized {
+                        "OAuth saved securely; authorization is bound to the selected API Key."
+                            .into()
+                    } else {
+                        "OAuth authorization saved.".into()
+                    });
+                }
+                Err(error) => dialog.error = Some(error.to_string()),
+            }
+        }
+        Err(error) => {
+            dialog.error = Some(if localized {
+                format!("OAuth 轮询失败：{error}")
+            } else {
+                error.to_string()
+            });
+        }
+    }
+}
+
 pub(super) enum AddAdvance {
     Stay,
     Saved(blora_catalog::SavedProvider),
     Fail(String),
+}
+
+pub(super) struct PointerContext<'a> {
+    pub dialog: &'a mut Option<view::AddProviderDialog>,
+    pub provider_override: &'a mut String,
+    pub model_override: &'a mut String,
+    pub provider_dialog: &'a mut Option<view::ProviderDialog>,
+    pub logged_in: bool,
+    pub runtime: &'a Runtime,
+    pub session_id: Option<&'a SessionId>,
+    pub status: &'a mut String,
+}
+
+pub(super) fn dispatch_pointer(hit: Option<&view::Hit>, context: PointerContext<'_>) -> bool {
+    match hit {
+        Some(view::Hit::AddProviderRow(index)) => {
+            if let Some(dialog) = context.dialog.as_mut()
+                && let Some(result) = submit_catalog_row(dialog, *index)
+            {
+                match result {
+                    AddAdvance::Stay => {}
+                    AddAdvance::Saved(saved) => {
+                        *context.status = accept_saved_provider(
+                            saved,
+                            context.provider_override,
+                            context.model_override,
+                            context.provider_dialog,
+                            context.logged_in,
+                            context.runtime,
+                            context.session_id,
+                        );
+                        *context.dialog = None;
+                    }
+                    AddAdvance::Fail(error) => dialog.error = Some(error),
+                }
+            }
+            true
+        }
+        Some(view::Hit::AddProviderFormat(delta)) => {
+            if let Some(dialog) = context.dialog.as_mut()
+                && cycle_review_format(dialog, *delta)
+            {
+                refresh_add_preview(dialog);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(super) enum KeyOutcome {
+    Stay,
+    Close,
+    OpenBrowser(String),
+    Saved(blora_catalog::SavedProvider),
+}
+
+pub(super) fn handle_key<'scope>(
+    dialog: &mut view::AddProviderDialog,
+    oauth: &mut OAuthPoll,
+    key: crossterm::event::KeyCode,
+    scope: &'scope std::thread::Scope<'scope, '_>,
+) -> KeyOutcome {
+    use crossterm::event::KeyCode;
+    use view::{AddProviderStep, CrewAuthMode};
+
+    let crew = dialog.custom_id == "crewrouter";
+    let crew_auth = crew && dialog.step == AddProviderStep::ApiKey;
+    match key {
+        KeyCode::Esc => {
+            oauth.cancel(dialog);
+            if crew && dialog.auth_mode == CrewAuthMode::OAuthDevice && dialog.oauth_waiting {
+                dialog.oauth_waiting = false;
+                dialog.device_code = None;
+                dialog.auth_mode = CrewAuthMode::Choose;
+                dialog.error = Some("OAuth device authorization cancelled.".into());
+            } else if back_action(dialog) == AddProviderBackAction::Close {
+                return KeyOutcome::Close;
+            }
+        }
+        KeyCode::Up | KeyCode::Down if dialog.step == AddProviderStep::Catalog => {
+            dialog.move_catalog_selection(key == KeyCode::Down);
+        }
+        KeyCode::Left | KeyCode::Right => {
+            if cycle_review_format(dialog, if key == KeyCode::Right { 1 } else { -1 }) {
+                refresh_add_preview(dialog);
+            }
+        }
+        KeyCode::Tab if crew_auth => {
+            oauth.cancel(dialog);
+            select_api_key_auth(dialog);
+        }
+        KeyCode::Enter if crew_auth && dialog.auth_mode == CrewAuthMode::ApiKey => {
+            if dialog.api_key.trim().is_empty() {
+                dialog.error = Some("API Key 不能为空。".into());
+            } else {
+                match crewrouter::connect(&dialog.custom_base, &dialog.api_key) {
+                    crewrouter::ConnectResult::Connected { model_count } => {
+                        if let Ok(Some(connection)) = blora_crewrouter::load_connection() {
+                            return KeyOutcome::Saved(blora_catalog::SavedProvider {
+                                id: "crewrouter".into(),
+                                name: "CrewRouter".into(),
+                                api_key: String::new(),
+                                base_url: connection.base_url,
+                                format: blora_catalog::MessageFormat::Openai,
+                                models: vec![blora_catalog::CatalogModel {
+                                    id: "auto".into(),
+                                    name: format!("Connected · {model_count} available models"),
+                                    context: None,
+                                }],
+                            });
+                        }
+                    }
+                    crewrouter::ConnectResult::Failed(error) => dialog.error = Some(error),
+                }
+            }
+        }
+        KeyCode::Enter
+            if crew_auth
+                && dialog.auth_mode == CrewAuthMode::OAuthDevice
+                && dialog.device_code.is_some()
+                && !dialog.oauth_waiting =>
+        {
+            poll_device_code(dialog, false);
+        }
+        KeyCode::Enter if crew_auth && dialog.auth_mode == CrewAuthMode::Choose => {
+            dialog.auth_mode = CrewAuthMode::OAuthDevice;
+            match oauth.start(dialog, scope) {
+                Ok(url) => return KeyOutcome::OpenBrowser(url),
+                Err(error) => {
+                    dialog.auth_mode = CrewAuthMode::Choose;
+                    dialog.oauth_waiting = false;
+                    dialog.error = Some(format!("CrewRouter OAuth failed: {error}"));
+                }
+            }
+        }
+        KeyCode::Enter => match advance_add_provider(dialog) {
+            AddAdvance::Stay => {}
+            AddAdvance::Saved(saved) => return KeyOutcome::Saved(saved),
+            AddAdvance::Fail(error) => dialog.error = Some(error),
+        },
+        KeyCode::Backspace => {
+            if !edit_crewrouter_api_key(dialog, None) {
+                backspace_text(dialog);
+            }
+        }
+        KeyCode::Char(character) => {
+            if !edit_crewrouter_api_key(dialog, Some(character)) {
+                edit_text(dialog, character);
+            }
+        }
+        _ => {}
+    }
+    KeyOutcome::Stay
+}
+
+pub(super) fn submit_catalog_row(
+    dialog: &mut view::AddProviderDialog,
+    row: usize,
+) -> Option<AddAdvance> {
+    if dialog.step != view::AddProviderStep::Catalog {
+        return None;
+    }
+    dialog.select_catalog_row(row);
+    Some(advance_add_provider(dialog))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AddProviderBackAction {
+    Close,
+    Stay,
+}
+
+pub(super) fn back_action(dialog: &mut view::AddProviderDialog) -> AddProviderBackAction {
+    dialog.oauth_waiting = false;
+    dialog.device_code = None;
+    dialog.auth_mode = view::CrewAuthMode::Choose;
+    dialog.error = None;
+    match dialog.step {
+        view::AddProviderStep::Catalog => AddProviderBackAction::Close,
+        view::AddProviderStep::CustomId if dialog.custom_id == "crewrouter" => {
+            AddProviderBackAction::Close
+        }
+        view::AddProviderStep::CustomId => {
+            dialog.step = view::AddProviderStep::Catalog;
+            AddProviderBackAction::Stay
+        }
+        view::AddProviderStep::CustomBase => {
+            dialog.step = if dialog.custom_id == "crewrouter" || dialog.is_custom() {
+                view::AddProviderStep::CustomId
+            } else {
+                view::AddProviderStep::Catalog
+            };
+            AddProviderBackAction::Stay
+        }
+        view::AddProviderStep::ApiKey if dialog.custom_id == "crewrouter" => {
+            dialog.api_key.clear();
+            AddProviderBackAction::Stay
+        }
+        view::AddProviderStep::ApiKey => {
+            dialog.step = if dialog.needs_base_step() {
+                view::AddProviderStep::CustomBase
+            } else {
+                view::AddProviderStep::Catalog
+            };
+            AddProviderBackAction::Stay
+        }
+        view::AddProviderStep::Review => {
+            dialog.step = view::AddProviderStep::ApiKey;
+            AddProviderBackAction::Stay
+        }
+    }
 }
 
 pub(super) fn add_step_buffer(dialog: &mut view::AddProviderDialog) -> &mut String {
@@ -67,6 +498,71 @@ pub(super) fn add_step_buffer(dialog: &mut view::AddProviderDialog) -> &mut Stri
     }
 }
 
+pub(super) fn edit_text(dialog: &mut view::AddProviderDialog, character: char) -> bool {
+    match dialog.step {
+        view::AddProviderStep::Catalog => dialog.append_catalog_filter(character),
+        view::AddProviderStep::CustomId
+        | view::AddProviderStep::CustomBase
+        | view::AddProviderStep::ApiKey => add_step_buffer(dialog).push(character),
+        view::AddProviderStep::Review => return false,
+    }
+    true
+}
+
+pub(super) fn backspace_text(dialog: &mut view::AddProviderDialog) -> bool {
+    match dialog.step {
+        view::AddProviderStep::Catalog => dialog.backspace_catalog_filter(),
+        view::AddProviderStep::CustomId
+        | view::AddProviderStep::CustomBase
+        | view::AddProviderStep::ApiKey => {
+            add_step_buffer(dialog).pop();
+        }
+        view::AddProviderStep::Review => return false,
+    }
+    true
+}
+
+pub(super) fn paste_text(dialog: &mut view::AddProviderDialog, text: &str) -> bool {
+    if dialog.minimized || dialog.step == view::AddProviderStep::Review {
+        return false;
+    }
+    add_step_buffer(dialog).push_str(text.trim_end_matches(['\r', '\n']));
+    if dialog.step == view::AddProviderStep::Catalog {
+        dialog.clamp_catalog_selected();
+    }
+    true
+}
+
+pub(super) fn edit_crewrouter_api_key(
+    dialog: &mut view::AddProviderDialog,
+    character: Option<char>,
+) -> bool {
+    if dialog.custom_id != "crewrouter"
+        || dialog.step != view::AddProviderStep::ApiKey
+        || dialog.auth_mode != view::CrewAuthMode::ApiKey
+    {
+        return false;
+    }
+    if let Some(character) = character {
+        dialog.api_key.push(character);
+    } else {
+        dialog.api_key.pop();
+    }
+    true
+}
+
+pub(super) fn select_api_key_auth(dialog: &mut view::AddProviderDialog) -> bool {
+    if dialog.custom_id != "crewrouter" || dialog.step != view::AddProviderStep::ApiKey {
+        return false;
+    }
+    dialog.auth_mode = view::CrewAuthMode::ApiKey;
+    dialog.device_code = None;
+    dialog.oauth_waiting = false;
+    dialog.api_key.clear();
+    dialog.error = Some("API Key 方式已选。输入完整 Key 后按 Enter 验证并保存。".into());
+    true
+}
+
 pub(super) fn cycle_format(
     current: blora_catalog::MessageFormat,
     delta: i8,
@@ -75,6 +571,14 @@ pub(super) fn cycle_format(
     let idx = all.iter().position(|item| *item == current).unwrap_or(0) as i8;
     let next = (idx + delta).rem_euclid(all.len() as i8) as usize;
     all[next]
+}
+
+pub(super) fn cycle_review_format(dialog: &mut view::AddProviderDialog, delta: i8) -> bool {
+    if dialog.step != view::AddProviderStep::Review {
+        return false;
+    }
+    dialog.format = cycle_format(dialog.format, delta);
+    true
 }
 
 pub(super) fn accept_saved_provider(
@@ -117,7 +621,7 @@ pub(super) fn accept_saved_provider(
     )
 }
 
-pub(super) fn advance_add_provider(dialog: &mut view::AddProviderDialog) -> AddAdvance {
+fn advance_add_provider(dialog: &mut view::AddProviderDialog) -> AddAdvance {
     dialog.error = None;
     match dialog.step {
         view::AddProviderStep::Catalog if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
@@ -355,6 +859,71 @@ pub(super) fn finish_add_provider(dialog: &view::AddProviderDialog) -> AddAdvanc
 mod tests {
     use super::*;
 
+    #[test]
+    fn wizard_key_keeps_pending_oauth_cancellation_in_the_auth_step() {
+        use crossterm::event::KeyCode;
+        let mut dialog = open_crewrouter_setup_dialog();
+        dialog.step = view::AddProviderStep::ApiKey;
+        dialog.auth_mode = view::CrewAuthMode::OAuthDevice;
+        dialog.oauth_waiting = true;
+        let token = std::sync::Arc::new(AtomicBool::new(false));
+        dialog.cancel_token = Some(token.clone());
+        let mut oauth = OAuthPoll::default();
+        std::thread::scope(|scope| {
+            assert!(matches!(
+                handle_key(&mut dialog, &mut oauth, KeyCode::Esc, scope),
+                KeyOutcome::Stay
+            ));
+            assert!(token.load(Ordering::Relaxed));
+            assert_eq!(dialog.step, view::AddProviderStep::ApiKey);
+            assert_eq!(dialog.auth_mode, view::CrewAuthMode::Choose);
+            assert!(!dialog.oauth_waiting);
+            assert!(matches!(
+                handle_key(&mut dialog, &mut oauth, KeyCode::Tab, scope),
+                KeyOutcome::Stay
+            ));
+            assert_eq!(dialog.auth_mode, view::CrewAuthMode::ApiKey);
+            assert!(matches!(
+                handle_key(&mut dialog, &mut oauth, KeyCode::Enter, scope),
+                KeyOutcome::Stay
+            ));
+            assert_eq!(dialog.error.as_deref(), Some("API Key 不能为空。"));
+        });
+    }
+
+    #[test]
+    fn oauth_cancel_invalidates_only_an_active_worker() {
+        let mut dialog = open_add_provider_dialog();
+        let token = std::sync::Arc::new(AtomicBool::new(false));
+        dialog.cancel_token = Some(token.clone());
+        let mut poll = OAuthPoll::default();
+
+        assert!(poll.cancel(&mut dialog));
+        assert!(token.load(Ordering::Relaxed));
+        assert!(dialog.cancel_token.is_none());
+        assert_eq!(poll.generation, 1);
+        assert!(!poll.cancel(&mut dialog));
+        assert_eq!(poll.generation, 1);
+    }
+
+    #[test]
+    fn stale_oauth_result_does_not_mutate_the_current_dialog() {
+        let poll = OAuthPoll {
+            generation: 2,
+            ..Default::default()
+        };
+        let mut dialog = open_add_provider_dialog();
+        dialog.oauth_waiting = true;
+        dialog.error = Some("current request".to_owned());
+        poll.sender
+            .send((1, Err(blora_types::BloraError::Other("stale".into()))))
+            .unwrap();
+
+        assert!(poll.drain(Some(&mut dialog)).is_none());
+        assert!(dialog.oauth_waiting);
+        assert_eq!(dialog.error.as_deref(), Some("current request"));
+    }
+
     fn catalog_entry(id: &str) -> blora_catalog::CatalogEntry {
         blora_catalog::CatalogEntry {
             id: id.to_owned(),
@@ -389,5 +958,228 @@ mod tests {
 
         apply_catalog_result(None, vec![catalog_entry("ignored")], None);
         assert_eq!(dialog.catalog.len(), 1);
+    }
+
+    #[test]
+    fn catalog_row_submit_selects_and_advances_only_from_catalog_step() {
+        let mut dialog = open_add_provider_dialog();
+        dialog.catalog = vec![catalog_entry("provider")];
+        dialog.selected = 0;
+        assert!(matches!(
+            submit_catalog_row(&mut dialog, 1),
+            Some(AddAdvance::Stay)
+        ));
+        assert_eq!(dialog.selected, 1);
+        assert_eq!(dialog.step, view::AddProviderStep::CustomBase);
+
+        assert!(submit_catalog_row(&mut dialog, 0).is_none());
+        assert_eq!(dialog.selected, 1);
+        assert_eq!(dialog.step, view::AddProviderStep::CustomBase);
+    }
+
+    #[test]
+    fn pointer_dispatch_consumes_add_provider_hits_and_preserves_other_hits() {
+        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut dialog = Some(open_add_provider_dialog());
+        dialog.as_mut().unwrap().step = view::AddProviderStep::Review;
+        let mut provider_override = String::new();
+        let mut model_override = String::new();
+        let mut provider_dialog = None;
+        let mut status = String::new();
+        macro_rules! context {
+            () => {
+                PointerContext {
+                    dialog: &mut dialog,
+                    provider_override: &mut provider_override,
+                    model_override: &mut model_override,
+                    provider_dialog: &mut provider_dialog,
+                    logged_in: false,
+                    runtime: &runtime,
+                    session_id: None,
+                    status: &mut status,
+                }
+            };
+        }
+        assert!(!dispatch_pointer(Some(&view::Hit::Notice), context!()));
+        assert!(dispatch_pointer(
+            Some(&view::Hit::AddProviderFormat(1)),
+            context!()
+        ));
+        assert_eq!(
+            dialog.as_ref().unwrap().format,
+            blora_catalog::MessageFormat::Anthropic
+        );
+        assert!(dispatch_pointer(
+            Some(&view::Hit::AddProviderRow(0)),
+            context!()
+        ));
+        assert_eq!(dialog.as_ref().unwrap().step, view::AddProviderStep::Review);
+    }
+
+    #[test]
+    fn review_format_cycle_is_gated_and_wraps_in_both_directions() {
+        let mut dialog = open_add_provider_dialog();
+        let initial = dialog.format;
+        assert!(!cycle_review_format(&mut dialog, 1));
+        assert_eq!(dialog.format, initial);
+
+        dialog.step = view::AddProviderStep::Review;
+        assert!(cycle_review_format(&mut dialog, -1));
+        assert_eq!(dialog.format, cycle_format(initial, -1));
+        assert!(cycle_review_format(&mut dialog, 1));
+        assert_eq!(dialog.format, initial);
+    }
+
+    #[test]
+    fn text_editing_routes_to_the_active_field_and_respects_api_key_gate() {
+        let mut dialog = open_add_provider_dialog();
+        assert!(edit_text(&mut dialog, 'x'));
+        assert_eq!(dialog.filter, "x");
+        assert!(backspace_text(&mut dialog));
+        assert!(dialog.filter.is_empty());
+
+        for step in [
+            view::AddProviderStep::CustomId,
+            view::AddProviderStep::CustomBase,
+            view::AddProviderStep::ApiKey,
+        ] {
+            dialog.step = step;
+            assert!(edit_text(&mut dialog, 'v'));
+            assert!(backspace_text(&mut dialog));
+        }
+        assert!(dialog.custom_id.is_empty());
+        assert!(dialog.custom_base.is_empty());
+        assert!(dialog.api_key.is_empty());
+
+        dialog.step = view::AddProviderStep::Review;
+        assert!(!edit_text(&mut dialog, 'x'));
+        assert!(!backspace_text(&mut dialog));
+
+        dialog.custom_id = "crewrouter".to_owned();
+        dialog.step = view::AddProviderStep::ApiKey;
+        dialog.auth_mode = view::CrewAuthMode::Choose;
+        assert!(!edit_crewrouter_api_key(&mut dialog, Some('s')));
+        dialog.auth_mode = view::CrewAuthMode::ApiKey;
+        assert!(edit_crewrouter_api_key(&mut dialog, Some('s')));
+        assert_eq!(dialog.api_key, "s");
+        assert!(edit_crewrouter_api_key(&mut dialog, None));
+        assert!(dialog.api_key.is_empty());
+    }
+
+    #[test]
+    fn paste_routes_to_active_field_and_preserves_dialog_gates() {
+        let mut dialog = open_add_provider_dialog();
+        dialog.selected = usize::MAX;
+        assert!(paste_text(&mut dialog, " provider\r\n"));
+        assert_eq!(dialog.filter, " provider");
+        assert_eq!(dialog.selected, dialog.catalog_len().saturating_sub(1));
+
+        dialog.step = view::AddProviderStep::CustomBase;
+        assert!(paste_text(&mut dialog, "https://example.test\n"));
+        assert_eq!(dialog.custom_base, "https://example.test");
+
+        dialog.step = view::AddProviderStep::Review;
+        assert!(!paste_text(&mut dialog, "ignored"));
+        dialog.step = view::AddProviderStep::ApiKey;
+        dialog.minimized = true;
+        assert!(!paste_text(&mut dialog, "ignored"));
+        assert!(dialog.api_key.is_empty());
+    }
+
+    #[test]
+    fn selecting_api_key_auth_clears_oauth_state_and_key_draft() {
+        let mut dialog = open_crewrouter_setup_dialog();
+        dialog.step = view::AddProviderStep::ApiKey;
+        dialog.auth_mode = view::CrewAuthMode::OAuthDevice;
+        dialog.oauth_waiting = true;
+        dialog.device_code = Some(blora_crewrouter::DeviceCode {
+            device_code: "device".to_owned(),
+            user_code: "user".to_owned(),
+            verification_uri: "https://example.test".to_owned(),
+            verification_uri_complete: "https://example.test/user".to_owned(),
+            expires_in: 60,
+            interval: 5,
+        });
+        dialog.api_key = "old".to_owned();
+
+        assert!(select_api_key_auth(&mut dialog));
+        assert_eq!(dialog.auth_mode, view::CrewAuthMode::ApiKey);
+        assert!(!dialog.oauth_waiting);
+        assert!(dialog.device_code.is_none());
+        assert!(dialog.api_key.is_empty());
+        assert!(dialog.error.as_deref().unwrap().contains("API Key"));
+
+        dialog.step = view::AddProviderStep::Review;
+        assert!(!select_api_key_auth(&mut dialog));
+    }
+
+    #[test]
+    fn back_action_returns_to_the_previous_wizard_step_and_clears_transient_auth() {
+        let mut dialog = open_add_provider_dialog();
+        dialog.oauth_waiting = true;
+        dialog.device_code = Some(blora_crewrouter::DeviceCode {
+            device_code: "device".to_owned(),
+            user_code: "user".to_owned(),
+            verification_uri: "https://example.test".to_owned(),
+            verification_uri_complete: "https://example.test/user".to_owned(),
+            expires_in: 60,
+            interval: 5,
+        });
+        dialog.auth_mode = view::CrewAuthMode::OAuthDevice;
+        dialog.error = Some("stale".to_owned());
+        dialog.step = view::AddProviderStep::Review;
+        assert_eq!(back_action(&mut dialog), AddProviderBackAction::Stay);
+        assert_eq!(dialog.step, view::AddProviderStep::ApiKey);
+        assert!(!dialog.oauth_waiting);
+        assert!(dialog.device_code.is_none());
+        assert_eq!(dialog.auth_mode, view::CrewAuthMode::Choose);
+        assert!(dialog.error.is_none());
+
+        dialog.step = view::AddProviderStep::ApiKey;
+        dialog.custom_id = "custom".to_owned();
+        dialog.custom_base = "https://api.example.test".to_owned();
+        assert_eq!(back_action(&mut dialog), AddProviderBackAction::Stay);
+        assert_eq!(dialog.step, view::AddProviderStep::CustomBase);
+        assert_eq!(back_action(&mut dialog), AddProviderBackAction::Stay);
+        assert_eq!(dialog.step, view::AddProviderStep::CustomId);
+        assert_eq!(back_action(&mut dialog), AddProviderBackAction::Stay);
+        assert_eq!(dialog.step, view::AddProviderStep::Catalog);
+        assert_eq!(back_action(&mut dialog), AddProviderBackAction::Close);
+
+        dialog.custom_id = "crewrouter".to_owned();
+        dialog.step = view::AddProviderStep::ApiKey;
+        dialog.api_key = "secret".to_owned();
+        assert_eq!(back_action(&mut dialog), AddProviderBackAction::Stay);
+        assert!(dialog.api_key.is_empty());
+        assert_eq!(dialog.step, view::AddProviderStep::ApiKey);
+    }
+
+    #[test]
+    fn catalog_result_drain_updates_loading_only_when_a_result_arrives() {
+        let mut load = CatalogLoad {
+            loading: true,
+            ..Default::default()
+        };
+        let mut dialog = open_add_provider_dialog();
+
+        assert!(!load.drain(Some(&mut dialog)));
+        assert!(load.loading());
+        std::thread::scope(|scope| assert!(load.open(scope).loading));
+
+        load.sender
+            .send((vec![catalog_entry("fresh")], Some("offline".to_owned())))
+            .unwrap();
+        assert!(load.drain(Some(&mut dialog)));
+        assert!(!load.loading());
+        assert_eq!(dialog.catalog[0].id, "fresh");
+        assert_eq!(dialog.error.as_deref(), Some("offline"));
+
+        load.loading = true;
+        load.sender
+            .send((vec![catalog_entry("ignored")], None))
+            .unwrap();
+        assert!(load.drain(None));
+        assert!(!load.loading());
+        assert_eq!(dialog.catalog[0].id, "fresh");
     }
 }

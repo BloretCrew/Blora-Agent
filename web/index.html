@@ -85,6 +85,10 @@
         <blora-field label="搜索" name="search">
           <input class="blora-input" id="session-search" placeholder="搜索会话" />
         </blora-field>
+        <label class="ba-session-filter">
+          <input type="checkbox" id="show-child-sessions" />
+          <span>显示子会话</span>
+        </label>
         <blora-sidebar-nav id="session-nav" label="会话">
           <blora-sidebar-nav-group id="session-list" label="会话"></blora-sidebar-nav-group>
         </blora-sidebar-nav>
@@ -108,6 +112,7 @@
           <header class="ba-toolbar">
             <div class="ba-toolbar__identity">
               <h1 id="session-title">Blora</h1>
+              <p id="session-breadcrumb" class="ba-toolbar__path ba-toolbar__breadcrumb" hidden></p>
               <p class="ba-toolbar__path" id="session-path"></p>
               <p class="ba-toolbar__path" id="session-usage"></p>
             </div>
@@ -168,7 +173,22 @@
             </div>
             <div class="ba-thread-wrap">
               <div id="session-plan" hidden></div>
-              <div id="subagents" class="ba-subagents" hidden></div>
+              <section id="subagents" class="ba-subagents" aria-labelledby="agents-panel-title" hidden>
+                <details class="ba-agents" id="agents-panel">
+                  <summary class="ba-agents__summary">
+                    <span class="ba-agents__heading">
+                      <span id="agents-panel-title">Agents</span>
+                      <span class="blora-tag" data-variant="neutral" id="agents-count">0 运行 · 0/3</span>
+                    </span>
+                    <span class="ba-agents__hint" id="agents-capacity">直接子代理</span>
+                  </summary>
+                  <div class="ba-agents__body">
+                    <p class="ba-agents__note">子代理与父会话共享工作区，同一工作区一次运行一个可写子代理。</p>
+                    <p class="ba-agents__note" id="agents-live" aria-live="polite" aria-atomic="true"></p>
+                    <div class="ba-agents__list" id="agents-list" role="list"></div>
+                  </div>
+                </details>
+              </section>
               <div id="work-panels" class="ba-work-panels" hidden></div>
               <div id="session-approvals" class="ba-approvals blora-list" hidden></div>
               <div id="session-question" class="ba-question" role="group" aria-label="Blora 提问" hidden></div>

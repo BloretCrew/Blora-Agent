@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -681,6 +681,9 @@ impl Session {
             permission: Some(permission),
             attachments: request.attachments,
             output_schema: request.output_schema,
+            tool_allowlist: None,
+            tool_denylist: BTreeSet::new(),
+            model_token_limits: Default::default(),
         };
 
         let mut active = self

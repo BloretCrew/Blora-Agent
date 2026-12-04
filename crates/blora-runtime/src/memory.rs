@@ -2,12 +2,77 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use blora_session::TranscriptItem;
-use blora_types::{Result, SessionId};
+use blora_types::{BloraError, Result, SessionId};
 use chrono::Utc;
+use serde_json::Value;
 
 use crate::Runtime;
 
 impl Runtime {
+    pub(crate) fn memory_tool(
+        &self,
+        action: &str,
+        workspace: &str,
+        arguments: &Value,
+    ) -> Result<String> {
+        if !self.config.context.include_memory {
+            return Err(BloraError::Policy(
+                "memory tools are disabled for this agent".to_owned(),
+            ));
+        }
+        match action {
+            "remember" => {
+                let key = arguments
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let value = arguments
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if key.is_empty() {
+                    return Err(BloraError::Other("remember needs key".to_owned()));
+                }
+                self.store
+                    .upsert_memory(workspace, key, value, Utc::now())?;
+                self.write_memory_file(workspace)?;
+                Ok(format!("remembered {key}"))
+            }
+            "recall" => {
+                if let Some(key) = arguments.get("key").and_then(Value::as_str) {
+                    Ok(self
+                        .store
+                        .get_memory(workspace, key)?
+                        .map(|row| row.value)
+                        .unwrap_or_else(|| "(missing)".to_owned()))
+                } else {
+                    let rows = self.store.list_memories(workspace)?;
+                    if rows.is_empty() {
+                        Ok("(no memories)".to_owned())
+                    } else {
+                        Ok(rows
+                            .into_iter()
+                            .map(|row| format!("{}={}", row.key, row.value))
+                            .collect::<Vec<_>>()
+                            .join("\n"))
+                    }
+                }
+            }
+            "forget" => {
+                let key = arguments
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.store.delete_memory(workspace, key)?;
+                self.write_memory_file(workspace)?;
+                Ok(format!("forgot {key}"))
+            }
+            _ => Err(BloraError::Other(format!(
+                "unknown memory action: {action}"
+            ))),
+        }
+    }
+
     pub fn list_memories(&self, workspace: &str) -> Result<Vec<blora_storage::MemoryRecord>> {
         self.store.list_memories(workspace)
     }

@@ -5,8 +5,297 @@
 
 use super::*;
 
-pub(super) fn settings_page_len(page: usize) -> usize {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputAction {
+    Move(bool),
+    NextPage,
+    SelectPage(usize),
+    Adjust(bool),
+    SelectRow(usize),
+    Confirm,
+    Cancel,
+}
+
+pub(super) fn open_from_pointer(
+    hit: Option<&view::Hit>,
+    stack: &mut crate::dialogs::DialogStack,
+    dialog: &mut Option<view::SettingsDialog>,
+) -> bool {
+    if !matches!(hit, Some(view::Hit::SidebarSettings)) {
+        return false;
+    }
+    *dialog = Some(view::SettingsDialog {
+        page: 0,
+        selected: 0,
+        fullscreen: false,
+        minimized: false,
+    });
+    stack.activate(crate::dialogs::DialogId::Settings);
+    true
+}
+
+pub(super) enum InputOutcome {
+    Stay,
+    Close,
+    Saved,
+    OpenOnboarding,
+    Adjust { increase: bool },
+}
+
+impl InputAction {
+    pub(super) fn key(key: KeyCode) -> Option<Self> {
+        Some(match key {
+            KeyCode::Up | KeyCode::Down => Self::Move(key == KeyCode::Down),
+            KeyCode::Tab => Self::NextPage,
+            KeyCode::Left | KeyCode::Right => Self::Adjust(key == KeyCode::Right),
+            KeyCode::Enter => Self::Confirm,
+            KeyCode::Esc => Self::Cancel,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn hit(hit: Option<&view::Hit>) -> Option<Self> {
+        Some(match hit? {
+            view::Hit::SettingsTab(index) => Self::SelectPage(*index),
+            view::Hit::SettingsRow(index) => Self::SelectRow(*index),
+            _ => return None,
+        })
+    }
+
+    fn apply(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        let onboarding_row = |row| dialog.page == 0 && row == 4;
+        match self {
+            Self::Move(down) => dialog.move_selection(down, settings_page_len(dialog.page)),
+            Self::NextPage => dialog.next_page(3),
+            Self::SelectPage(page) => dialog.select_page(page, 3),
+            Self::Adjust(_) | Self::Confirm if onboarding_row(dialog.selected) => {
+                return InputOutcome::OpenOnboarding;
+            }
+            Self::SelectRow(row) if onboarding_row(row) => return InputOutcome::OpenOnboarding,
+            Self::SelectRow(row) => {
+                dialog.select_row(row, settings_page_len(dialog.page));
+                return InputOutcome::Adjust { increase: true };
+            }
+            Self::Adjust(increase) => return InputOutcome::Adjust { increase },
+            Self::Confirm => return InputOutcome::Saved,
+            Self::Cancel => return InputOutcome::Close,
+        }
+        InputOutcome::Stay
+    }
+}
+
+pub(super) struct Values<'a> {
+    pub reduce_motion: &'a mut bool,
+    pub message_roles: &'a mut bool,
+    pub permission: &'a mut PermissionMode,
+    pub hide_tools: &'a mut bool,
+    pub model: &'a mut String,
+    pub provider: &'a mut String,
+}
+
+pub(super) fn handle_input(
+    action: InputAction,
+    slot: &mut Option<view::SettingsDialog>,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    values: Values<'_>,
+    status: &mut String,
+) -> bool {
+    let Some(dialog) = slot.as_mut() else {
+        return false;
+    };
+    match action.apply(dialog) {
+        InputOutcome::Stay => {}
+        InputOutcome::Close => *slot = None,
+        InputOutcome::Saved => {
+            *slot = None;
+            *status = "设置已保存".to_owned();
+        }
+        InputOutcome::OpenOnboarding => return true,
+        InputOutcome::Adjust { increase } => {
+            if let Err(error) = apply_settings_row(
+                preferences,
+                values.reduce_motion,
+                values.message_roles,
+                dialog.page,
+                dialog.selected,
+                increase,
+                values.permission,
+                values.hide_tools,
+                values.model,
+                values.provider,
+            ) {
+                *status = format!("保存设置失败：{error}");
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn dispatch_input(
+    action: InputAction,
+    top: Option<crate::dialogs::DialogId>,
+    slot: &mut Option<view::SettingsDialog>,
+    stack: &mut crate::dialogs::DialogStack,
+    onboarding: &mut Option<crate::onboarding::Onboarding>,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    values: Values<'_>,
+    status: &mut String,
+) -> bool {
+    if top != Some(crate::dialogs::DialogId::Settings) || slot.is_none() {
+        return false;
+    }
+    if handle_input(action, slot, preferences, values, status) {
+        stack.activate(crate::dialogs::DialogId::Onboarding);
+        *onboarding = Some(crate::onboarding::Onboarding::new(false));
+    }
+    true
+}
+
+pub(super) fn dispatch_pointer(
+    hit: Option<&view::Hit>,
+    top: Option<crate::dialogs::DialogId>,
+    slot: &mut Option<view::SettingsDialog>,
+    stack: &mut crate::dialogs::DialogStack,
+    onboarding: &mut Option<crate::onboarding::Onboarding>,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    values: Values<'_>,
+    status: &mut String,
+) -> bool {
+    let Some(action) = InputAction::hit(hit) else {
+        return false;
+    };
+    dispatch_input(
+        action,
+        top,
+        slot,
+        stack,
+        onboarding,
+        preferences,
+        values,
+        status,
+    )
+}
+
+fn settings_page_len(page: usize) -> usize {
     if page <= 1 { 5 } else { 4 }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_pointer_open_commits_settings_and_stack_atomically() {
+        let mut stack = crate::dialogs::DialogStack::default();
+        let mut dialog = None;
+        assert!(!open_from_pointer(
+            Some(&view::Hit::ProviderTarget),
+            &mut stack,
+            &mut dialog,
+        ));
+        assert!(dialog.is_none());
+        assert_eq!(stack.top(), None);
+        assert!(open_from_pointer(
+            Some(&view::Hit::SidebarSettings),
+            &mut stack,
+            &mut dialog,
+        ));
+        assert_eq!(stack.top(), Some(crate::dialogs::DialogId::Settings));
+        assert_eq!(dialog.unwrap().selected, 0);
+    }
+
+    #[test]
+    fn onboarding_activation_does_not_change_settings_selection() {
+        let mut dialog = view::SettingsDialog {
+            page: 0,
+            selected: 1,
+            fullscreen: false,
+            minimized: false,
+        };
+        let action = InputAction::hit(Some(&view::Hit::SettingsRow(4))).unwrap();
+        assert!(matches!(
+            action.apply(&mut dialog),
+            InputOutcome::OpenOnboarding
+        ));
+        assert_eq!(dialog.selected, 1);
+        InputAction::SelectRow(3).apply(&mut dialog);
+        assert_eq!(dialog.selected, 3);
+        InputAction::Move(true).apply(&mut dialog);
+        assert!(matches!(
+            InputAction::Confirm.apply(&mut dialog),
+            InputOutcome::OpenOnboarding
+        ));
+        assert!(matches!(
+            InputAction::Adjust(false).apply(&mut dialog),
+            InputOutcome::OpenOnboarding
+        ));
+        InputAction::NextPage.apply(&mut dialog);
+        assert_eq!((dialog.page, dialog.selected), (1, 0));
+        assert!(matches!(
+            InputAction::Confirm.apply(&mut dialog),
+            InputOutcome::Saved
+        ));
+    }
+
+    #[test]
+    fn settings_dispatch_gates_modal_and_commits_onboarding_transition() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut settings = Some(view::SettingsDialog {
+            page: 0,
+            selected: 0,
+            fullscreen: false,
+            minimized: false,
+        });
+        let mut stack = crate::dialogs::DialogStack::default();
+        stack.activate(crate::dialogs::DialogId::Settings);
+        let mut onboarding = None;
+        let mut status = String::new();
+        let mut reduce_motion = false;
+        let mut message_roles = true;
+        let mut permission = PermissionMode::Ask;
+        let mut hide_tools = false;
+        let mut model = String::new();
+        let mut provider = String::new();
+        assert!(!dispatch_input(
+            InputAction::SelectRow(4),
+            Some(crate::dialogs::DialogId::Git),
+            &mut settings,
+            &mut stack,
+            &mut onboarding,
+            &runtime,
+            Values {
+                reduce_motion: &mut reduce_motion,
+                message_roles: &mut message_roles,
+                permission: &mut permission,
+                hide_tools: &mut hide_tools,
+                model: &mut model,
+                provider: &mut provider,
+            },
+            &mut status,
+        ));
+        assert!(onboarding.is_none());
+        assert!(dispatch_input(
+            InputAction::SelectRow(4),
+            Some(crate::dialogs::DialogId::Settings),
+            &mut settings,
+            &mut stack,
+            &mut onboarding,
+            &runtime,
+            Values {
+                reduce_motion: &mut reduce_motion,
+                message_roles: &mut message_roles,
+                permission: &mut permission,
+                hide_tools: &mut hide_tools,
+                model: &mut model,
+                provider: &mut provider,
+            },
+            &mut status,
+        ));
+        assert_eq!(stack.top(), Some(crate::dialogs::DialogId::Onboarding));
+        assert!(onboarding.is_some());
+        assert_eq!(settings.as_ref().unwrap().selected, 0);
+    }
 }
 
 pub(super) fn apply_settings_row(

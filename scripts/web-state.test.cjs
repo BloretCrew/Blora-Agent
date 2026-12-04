@@ -12,7 +12,7 @@ test('late session selection cannot close the current event stream; bypass requi
   const context = vm.createContext({ state, api: async path => ({ id: path.split('/').pop(), permission_mode: null, mode: 'code', run_status: null }),
     hideAlert() {}, setRunning() {}, window: { dispatchEvent() {} }, CustomEvent: function () {},
     title: {}, pathEl: {}, sessionTitle: s => s.id, applyPermission: mode => { state.permission = mode; }, applyRunMode() {},
-    renderUsage() {}, renderPlan() {}, renderQuestion() {}, renderTranscript() {}, renderSubagents() {}, refreshTasks: async () => {}, refreshSessions: async () => {},
+    renderUsage() {}, renderPlan() {}, renderQuestion() {}, renderTranscript() {}, renderSubagents() {}, refreshTasks: async () => {}, refreshWorkPanels: async () => {}, refreshSessions: async () => {}, renderSessionBreadcrumb() {},
     refreshApprovals: () => state.sessionId === 'A' ? delayed.promise : Promise.resolve(), showAlert() {},
     EventSource: function (url) { this.url = url; this.closed = false; this.close = () => { this.closed = true; }; streams.push(this); }, handleSessionEvent() {},
   });
@@ -49,19 +49,32 @@ test('question card answers the session it was shown for, even after switching',
   }
   const host = element('div'); host.hidden = true;
   const state = { sessionId: 'A' };
-  const context = vm.createContext({ state, document: { querySelector: selector => selector === '#session-question' ? host : null, createElement: element },
-    api: (url, options) => { calls.push({ url, body: JSON.parse(options.body) }); return response.promise; }, showAlert() {} });
+  const dialog = { open: () => {
+    const win = { closed: false, close() {}, body: element('div') };
+    return win;
+  } };
+  const questionsOf = pending => pending.questions?.length ? pending.questions : [{
+    kind: 'single', question: pending.question || '', header: null,
+    options: (pending.options || []).map(label => ({ label, description: null, other: false })),
+  }];
+  const answerTitle = question => question.question || '问题';
+  const formatQuestionAnswers = (questions, values) => questions
+    .map((question, index) => `${index + 1}. ${answerTitle(question)}：${values[index]}`).join('\n');
+  const context = vm.createContext({ state, questionWindow: null, questionRequest: null, window: { BloraDialogs: dialog }, document: { querySelector: selector => selector === '#session-question' ? host : null, createElement: element },
+    api: (url, options) => { calls.push({ url, body: JSON.parse(options.body) }); return response.promise; }, showAlert() {}, questionsOf, answerTitle, formatQuestionAnswers, notifyQuestion() {}, enhance() {} });
   vm.runInContext(source.slice(source.indexOf('function renderQuestion('), source.indexOf('\nfunction renderGallery(')), context);
   context.renderQuestion({ pending_input: { request_id: 'ask_A', question: 'Q?', options: ['Yes', 'No'] } });
-  assert.equal(host.hidden, false);
+  assert.ok(nodes.some(node => node.tag === 'button' && node.textContent === 'Yes'));
+  const submit = nodes.find(node => node.tag === 'button' && node.textContent === '提交');
   const yes = nodes.find(node => node.tag === 'button' && node.textContent === 'Yes');
   yes.listeners.click();
-  assert.deepEqual(calls, [{ url: '/api/sessions/A/input', body: { request_id: 'ask_A', answer: 'Yes' } }]);
+  submit.listeners.click();
+  assert.deepEqual(calls, [{ url: '/api/sessions/A/input', body: { request_id: 'ask_A', answer: '1. Q?：Yes' } }]);
   state.sessionId = 'B';
   context.renderQuestion({ pending_input: { request_id: 'ask_B', question: 'Other?', options: [] } });
   response.resolve({}); await new Promise(r => setImmediate(r));
-  assert.equal(host.hidden, false, 'late answer for A does not hide B\'s question');
-  assert.equal(host.dataset.request, 'ask_B');
+  assert.ok(context.questionWindow, 'late answer for A does not clear B\'s question');
+  assert.ok(nodes.some(node => node.textContent === 'Other?'));
   context.renderQuestion({ pending_input: null });
   assert.equal(host.hidden, true);
 });

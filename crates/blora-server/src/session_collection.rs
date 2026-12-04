@@ -7,6 +7,13 @@ use super::*;
 use blora_storage::CreateSession;
 use session_json::{SessionJson, SessionListItem, to_json};
 
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/sessions/search", get(search_session_page))
+        .route("/api/sessions/previews", post(session_previews))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct CreateBody {
     pub(crate) title: Option<String>,
@@ -17,6 +24,8 @@ pub(crate) struct CreateBody {
 #[derive(Deserialize)]
 pub(super) struct SessionListQuery {
     q: Option<String>,
+    #[serde(default)]
+    include_children: bool,
 }
 
 #[derive(Deserialize)]
@@ -141,7 +150,10 @@ pub(super) async fn list_sessions(
     Query(query): Query<SessionListQuery>,
 ) -> Result<Json<Vec<SessionListItem>>, ApiError> {
     let user = current_user(&state, &headers)?;
-    let user_id = user.as_ref().map(|item| item.id.as_str());
+    let user_id = user
+        .as_ref()
+        .filter(|_| !query.include_children)
+        .map(|item| item.id.as_str());
     let sessions = if let Some(q) = query.q.filter(|value| !value.trim().is_empty()) {
         state
             .runtime
@@ -155,9 +167,13 @@ pub(super) async fn list_sessions(
     };
     let out = sessions
         .into_iter()
-        .filter(|session| ensure_session(&state, &headers, &session.id).is_ok())
+        .filter(|session| {
+            (query.include_children || session.parent_session_id.is_none())
+                && ensure_session(&state, &headers, &session.id).is_ok()
+        })
         .map(|session| SessionListItem {
             id: session.id.to_string(),
+            parent_session_id: session.parent_session_id.as_ref().map(ToString::to_string),
             title: session.title,
             workspace_path: session.workspace_path,
             mode: session.mode.as_str().to_owned(),

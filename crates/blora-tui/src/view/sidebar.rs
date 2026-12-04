@@ -42,6 +42,23 @@ impl Clone for SidebarState {
     }
 }
 
+impl SidebarState {
+    pub(crate) fn clear_notice(&self) {
+        self.notice_body.borrow_mut().clear();
+        self.notice_scroll.set(0);
+        self.notice_max.set(0);
+    }
+
+    pub(crate) fn scroll_notice(&self, delta: isize) {
+        self.notice_scroll.set(
+            self.notice_scroll
+                .get()
+                .saturating_add_signed(delta)
+                .min(self.notice_max.get()),
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MobileDrawer {
     #[default]
@@ -107,6 +124,19 @@ impl SidebarState {
     }
     pub fn set_drawer(&self, drawer: MobileDrawer) {
         self.drawer.set(drawer);
+    }
+    pub(crate) fn close_unavailable_drawer(&self, width: u16, height: u16) -> bool {
+        let drawer = self.drawer();
+        let redundant = match drawer {
+            MobileDrawer::Left => width >= 100 && height >= 18,
+            MobileDrawer::Right => width >= 124 && height >= 18,
+            MobileDrawer::None => false,
+        };
+        if !redundant {
+            return false;
+        }
+        self.set_drawer(MobileDrawer::None);
+        true
     }
     pub fn drawer_progress(&self) -> f64 {
         self.drawer_progress.get()
@@ -178,6 +208,25 @@ impl SidebarState {
             };
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawer_closes_only_when_its_layout_threshold_is_crossed() {
+        let sidebar = SidebarState::default();
+        sidebar.set_drawer(MobileDrawer::Left);
+        assert!(!sidebar.close_unavailable_drawer(99, 18));
+        assert!(sidebar.close_unavailable_drawer(100, 18));
+        assert_eq!(sidebar.drawer(), MobileDrawer::None);
+
+        sidebar.set_drawer(MobileDrawer::Right);
+        assert!(!sidebar.close_unavailable_drawer(124, 17));
+        assert!(sidebar.close_unavailable_drawer(124, 18));
+        assert_eq!(sidebar.drawer(), MobileDrawer::None);
     }
 }
 
@@ -422,8 +471,17 @@ pub fn render_mobile_drawer(
         ),
         MobileDrawer::None => return,
     };
-    if progress >= 0.75 {
-        let close = Rect::new(area.x, area.y, 1, 1);
+    if progress >= 0.75 || side == MobileDrawer::Right {
+        let close = Rect::new(
+            if side == MobileDrawer::Right {
+                area.x.min(terminal.right().saturating_sub(1))
+            } else {
+                area.x
+            },
+            area.y,
+            1,
+            1,
+        );
         hits.mobile_drawer_close = Some(close);
         hits.mobile_drawer_dismiss = match side {
             MobileDrawer::Left => Some(Rect::new(

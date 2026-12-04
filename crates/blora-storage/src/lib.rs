@@ -4,6 +4,7 @@
 //! Local SQLite persistence. The event table is the source of truth.
 
 mod approvals;
+mod memory;
 mod onboarding;
 mod preferences;
 mod search;
@@ -15,6 +16,7 @@ mod users;
 mod workflows;
 
 pub use approvals::ApprovalRecord;
+pub use memory::InMemoryStore;
 pub use search::{SearchMatch, SearchPage};
 pub use sqlite::{
     ArtifactRecord, CreateSession, GoalRecord, MemoryRecord, RunRequestRecord, SessionSpan,
@@ -22,6 +24,6 @@ pub use sqlite::{
     TeamRecord, TeamTaskRecord, UsageActivity, UsageSample, UsageTotals, WorkflowRecord,
     WorkflowRunRecord,
 };
-pub use store::{InMemoryStore, RuntimeStore};
-pub use tasks::{AgentRecord, CreateTask, TaskRecord};
+pub use store::RuntimeStore;
+pub use tasks::{AgentAdmission, AgentCancelRequest, AgentRecord, CreateTask, TaskRecord};
 pub use users::UserRecord;

@@ -18,6 +18,9 @@ image.workspace = true
 regex.workspace = true
 sha2.workspace = true
 walkdir.workspace = true
+[target.'cfg(windows)'.dependencies]
+process-wrap.workspace = true
+windows.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

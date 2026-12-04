@@ -13,207 +13,32 @@ use blora_types::{
     Actor, AgentId, ArtifactId, BloraError, Clock, EventId, Mode, Result, RunId, SCHEMA_VERSION,
     SessionId, SessionStatus, SystemClock, TaskId, TaskStatus, TurnId, Visibility,
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
 mod agents;
 mod artifacts;
 mod attachments;
+mod connection;
 mod event_store;
 mod goals;
 mod memories;
 mod record_rows;
+mod records;
 mod run_requests;
 mod schema;
 mod session_tools;
+mod sessions;
 mod tasks;
 mod team_records;
 mod teams;
+mod value;
 
-const SCHEMA_SQL: &str = include_str!("schema.sql");
-
-#[derive(Clone, Debug)]
-pub struct CreateSession {
-    pub title: Option<String>,
-    pub workspace_path: String,
-    pub mode: Mode,
-    pub parent_session_id: Option<SessionId>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunRequestRecord {
-    pub session_id: SessionId,
-    pub request_id: String,
-    pub prompt_hash: String,
-    pub run_id: Option<String>,
-    pub status: String,
-    pub accepted_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-pub struct MemoryRecord {
-    pub workspace_path: String,
-    pub key: String,
-    pub value: String,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ArtifactRecord {
-    pub id: ArtifactId,
-    pub session_id: SessionId,
-    pub kind: String,
-    pub path: Option<String>,
-    pub content: Option<String>,
-    pub title: Option<String>,
-    pub mime: Option<String>,
-    pub size: Option<u64>,
-    pub sha256: Option<String>,
-    pub updated_at: DateTime<Utc>,
-    pub deleted_at: Option<DateTime<Utc>>,
-    pub version: u32,
-    pub metadata: Option<String>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug)]
-pub struct GoalRecord {
-    pub id: blora_types::GoalId,
-    pub session_id: SessionId,
-    pub parent_goal_id: Option<blora_types::GoalId>,
-    pub title: String,
-    pub description: Option<String>,
-    pub status: String,
-    pub priority: i64,
-    pub progress: i64,
-    pub due_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug)]
-pub struct TeamRecord {
-    pub id: blora_types::TeamId,
-    pub workspace_path: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug)]
-pub struct TeamTaskRecord {
-    pub id: blora_types::TeamTaskId,
-    pub team_id: blora_types::TeamId,
-    pub column_id: Option<String>,
-    pub title: String,
-    pub description: Option<String>,
-    pub status: String,
-    pub priority: i64,
-    pub assignee_agent_id: Option<AgentId>,
-    pub depends_on_json: Option<String>,
-    pub blocked_reason: Option<String>,
-    pub review_state: Option<String>,
-    pub heartbeat_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Clone, Debug)]
-pub struct WorkflowRecord {
-    pub id: blora_types::WorkflowId,
-    pub session_id: SessionId,
-    pub name: String,
-    pub definition_json: String,
-    pub status: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug)]
-pub struct WorkflowRunRecord {
-    pub id: blora_types::WorkflowRunId,
-    pub workflow_id: blora_types::WorkflowId,
-    pub status: String,
-    pub current_step: i64,
-    pub state_json: String,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Clone, Debug)]
-pub struct TeamColumnRecord {
-    pub id: String,
-    pub team_id: blora_types::TeamId,
-    pub name: String,
-    pub position: i64,
-    pub wip_limit: Option<i64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct TeamAttachmentRecord {
-    pub id: String,
-    pub name: String,
-    pub mime: String,
-    pub size: i64,
-    pub sha256: String,
-    pub path: String,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug)]
-pub struct TeamLinkRecord {
-    pub id: String,
-    pub kind: String,
-    pub target: String,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct UsageTotals {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cached_tokens: u64,
-}
-
-/// One model’s token totals on one UTC day in one session.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UsageSample {
-    pub day: NaiveDate,
-    pub model: String,
-    pub session_id: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cached_tokens: u64,
-}
-
-/// Session lifetime used for streak and duration stats.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionSpan {
-    pub id: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-/// Recorded usage and session lifetimes for the context-usage pages.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UsageActivity {
-    pub samples: Vec<UsageSample>,
-    pub sessions: Vec<SessionSpan>,
-}
-
-#[derive(Clone, Debug)]
-pub struct SessionSummary {
-    pub id: SessionId,
-    pub title: Option<String>,
-    pub workspace_path: String,
-    pub mode: Mode,
-    pub status: SessionStatus,
-    pub updated_at: DateTime<Utc>,
-    pub last_sequence: u64,
-    pub latest_run_status: Option<String>,
-}
+pub use records::{
+    ArtifactRecord, CreateSession, GoalRecord, MemoryRecord, RunRequestRecord, SessionSpan,
+    SessionSummary, TeamAttachmentRecord, TeamColumnRecord, TeamLinkRecord, TeamRecord,
+    TeamTaskRecord, UsageActivity, UsageSample, UsageTotals, WorkflowRecord, WorkflowRunRecord,
+};
 
 pub struct SqliteStore {
     conn: Mutex<Connection>,
@@ -223,433 +48,74 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(BloraError::storage)?;
-            restrict_home(parent);
-        }
-        let conn = Connection::open(path).map_err(BloraError::storage)?;
-        Self::from_connection(conn)
+        connection::open(path)
     }
 
     pub fn open_shared(path: impl AsRef<Path>, owner_lock_path: impl AsRef<Path>) -> Result<Self> {
-        let owner_lock_path = owner_lock_path.as_ref();
-        if let Some(parent) = owner_lock_path.parent() {
-            std::fs::create_dir_all(parent).map_err(BloraError::storage)?;
-            restrict_home(parent);
-        }
-        match std::fs::symlink_metadata(owner_lock_path) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-                return Err(BloraError::storage(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "Runtime owner lock must be a regular non-symlink file",
-                )));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(BloraError::storage(error)),
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o700);
-        }
-        let owner_lock = options.open(owner_lock_path).map_err(BloraError::storage)?;
-        restrict_home(owner_lock_path);
-        use fs4::FileExt;
-        FileExt::try_lock_shared(&owner_lock).map_err(|error| {
-            let error: std::io::Error = error.into();
-            BloraError::storage(error)
-        })?;
-        let mut store = Self::open(path)?;
-        store._owner_lock = Some(owner_lock);
-        Ok(store)
+        connection::open_shared(path, owner_lock_path)
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory().map_err(BloraError::storage)?;
-        Self::from_connection(conn)
-    }
-
-    fn from_connection(conn: Connection) -> Result<Self> {
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
-             PRAGMA foreign_keys=ON;
-             PRAGMA busy_timeout=5000;",
-        )
-        .map_err(BloraError::storage)?;
-        schema::initialize(&conn)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            clock: SystemClock,
-            _owner_lock: None,
-        })
+        connection::open_in_memory()
     }
 
     /// Current storage schema version written by this build.
-    pub const STORE_VERSION: u32 = 21;
-
-    pub fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO steers (session_id, message, created_at) VALUES (?1, ?2, ?3)",
-            params![session_id.as_str(), message, Utc::now().to_rfc3339()],
-        )
-        .map_err(BloraError::storage)?;
-        Ok(())
-    }
-
-    /// Pop every unconsumed steering message for the session, oldest first.
-    pub fn take_steers(&self, session_id: &SessionId) -> Result<Vec<String>> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().map_err(BloraError::storage)?;
-        let pending: Vec<(i64, String)> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT id, message FROM steers WHERE session_id = ?1 AND consumed_at IS NULL ORDER BY id ASC",
-                )
-                .map_err(BloraError::storage)?;
-            let rows = stmt
-                .query_map(params![session_id.as_str()], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(BloraError::storage)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(BloraError::storage)?);
-            }
-            out
-        };
-        let now = Utc::now().to_rfc3339();
-        for (id, _) in &pending {
-            tx.execute(
-                "UPDATE steers SET consumed_at = ?1 WHERE id = ?2",
-                params![now, id],
-            )
-            .map_err(BloraError::storage)?;
-        }
-        tx.commit().map_err(BloraError::storage)?;
-        Ok(pending.into_iter().map(|(_, message)| message).collect())
-    }
+    pub const STORE_VERSION: u32 = 23;
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
-    pub fn create_session(&self, spec: CreateSession) -> Result<SessionId> {
-        let session_id = SessionId::generate();
-        let now = self.clock.now();
-        let mut conn = self.lock();
-        let tx = conn.transaction().map_err(BloraError::storage)?;
-        tx.execute(
-            "INSERT INTO sessions (id, title, workspace_path, mode, status, parent_session_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                session_id.as_str(),
-                spec.title,
-                spec.workspace_path,
-                spec.mode.as_str(),
-                SessionStatus::Active.as_str(),
-                spec.parent_session_id.as_ref().map(SessionId::as_str),
-                now.to_rfc3339(),
-                now.to_rfc3339(),
-            ],
-        )
-        .map_err(BloraError::storage)?;
-
-        let envelope = EventEnvelope::from_new(
-            NewEvent::new(
-                session_id.clone(),
-                KnownPayload::SessionCreated(SessionCreated {
-                    title: spec.title.clone(),
-                    workspace_path: spec.workspace_path.clone(),
-                    mode: spec.mode,
-                    parent_session_id: spec.parent_session_id.clone(),
-                }),
-            ),
-            1,
-            &self.clock,
-        )?;
-        event_store::insert_event(&tx, &envelope)?;
-        tx.execute(
-            "INSERT INTO workspaces (path, last_session_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?3)
-             ON CONFLICT(path) DO UPDATE SET last_session_id = excluded.last_session_id, updated_at = excluded.updated_at",
-            params![spec.workspace_path, session_id.as_str(), now.to_rfc3339()],
-        )
-        .map_err(BloraError::storage)?;
-        tx.commit().map_err(BloraError::storage)?;
-        Ok(session_id)
-    }
-
-    pub fn append(&self, new: NewEvent) -> Result<EventEnvelope> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().map_err(BloraError::storage)?;
-        event_store::session_exists(&tx, &new.session_id)?;
-        let next = event_store::next_sequence(&tx, &new.session_id)?;
-        let envelope = EventEnvelope::from_new(new, next, &self.clock)?;
-        envelope.validate()?;
-        event_store::insert_event(&tx, &envelope)?;
-        event_store::apply_denormalized(&tx, &envelope)?;
-        crate::search::index_event(&tx, &envelope)?;
-        tx.commit().map_err(BloraError::storage)?;
-        Ok(envelope)
-    }
-
-    pub fn session_workspace_path(&self, session_id: &SessionId) -> Result<String> {
-        self.lock()
-            .query_row(
-                "SELECT workspace_path FROM sessions WHERE id = ?1",
-                params![session_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(BloraError::storage)?
-            .ok_or_else(|| BloraError::SessionNotFound(session_id.to_string()))
-    }
-
-    pub fn load_events(&self, session_id: &SessionId) -> Result<Vec<EventEnvelope>> {
-        self.load_events_after(session_id, 0)
-    }
-
-    /// Events with `sequence > after`, in order. `after = 0` loads everything.
-    pub fn load_events_after(
-        &self,
-        session_id: &SessionId,
-        after: u64,
-    ) -> Result<Vec<EventEnvelope>> {
-        self.load_events_after_limit(session_id, after, usize::MAX)
-    }
-
-    pub fn load_events_after_limit(
-        &self,
-        session_id: &SessionId,
-        after: u64,
-        limit: usize,
-    ) -> Result<Vec<EventEnvelope>> {
-        let Ok(after) = i64::try_from(after) else {
-            return Ok(Vec::new());
-        };
-        let rows = {
-            let conn = self.lock();
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT event_id, schema_version, session_id, run_id, turn_id, parent_event_id,
-                            causation_id, sequence, timestamp, actor, visibility, event_type, payload, metadata
-                     FROM events WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence ASC LIMIT ?3",
-                )
-                .map_err(BloraError::storage)?;
-            stmt.query_map(
-                params![
-                    session_id.as_str(),
-                    after,
-                    i64::try_from(limit).unwrap_or(i64::MAX)
-                ],
-                |row| {
-                    Ok(event_store::EventRow {
-                        event_id: row.get(0)?,
-                        schema_version: row.get(1)?,
-                        session_id: row.get(2)?,
-                        run_id: row.get(3)?,
-                        turn_id: row.get(4)?,
-                        parent_event_id: row.get(5)?,
-                        causation_id: row.get(6)?,
-                        sequence: row.get(7)?,
-                        timestamp: row.get(8)?,
-                        actor: row.get(9)?,
-                        visibility: row.get(10)?,
-                        event_type: row.get(11)?,
-                        payload: row.get(12)?,
-                        metadata: row.get(13)?,
-                    })
-                },
-            )
-            .map_err(BloraError::storage)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(BloraError::storage)?
-        };
-        rows.into_iter()
-            .map(event_store::EventRow::into_envelope)
-            .collect()
-    }
-
-    pub fn load_projection(&self, session_id: &SessionId) -> Result<SessionProjection> {
-        let events = self.load_events(session_id)?;
-        if events.is_empty() {
-            return Err(BloraError::SessionNotFound(session_id.to_string()));
-        }
-        rebuild(&events)
-    }
-
-    pub fn last_sequence(&self, session_id: &SessionId) -> Result<u64> {
-        let conn = self.lock();
-        let max: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE session_id = ?1",
-                params![session_id.as_str()],
-                |row| row.get(0),
-            )
-            .map_err(BloraError::storage)?;
-        Ok(u64::try_from(max).unwrap_or(0))
-    }
-
-    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT s.id,
-                        COALESCE((SELECT json_extract(e.payload, '$.title') FROM events e
-                                  WHERE e.session_id = s.id AND e.event_type = 'session.title.changed'
-                                  ORDER BY e.sequence DESC LIMIT 1), s.title),
-                        s.workspace_path, s.mode, s.status, s.updated_at,
-                        COALESCE((SELECT MAX(sequence) FROM events e WHERE e.session_id = s.id), 0),
-                        CASE
-                            WHEN (SELECT latest.status FROM run_requests latest
-                                  WHERE latest.session_id = s.id
-                                  ORDER BY latest.accepted_at DESC, latest.request_id DESC LIMIT 1) = 'interrupted'
-                              OR EXISTS (
-                                  SELECT 1 FROM run_requests rr
-                                  WHERE rr.session_id = s.id AND rr.status = 'interrupted'
-                                    AND rr.run_id = (SELECT r.id FROM runs r WHERE r.session_id = s.id
-                                                     ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
-                              ) THEN 'interrupted'
-                            WHEN EXISTS (
-                                SELECT 1 FROM events approval
-                                WHERE approval.session_id = s.id
-                                  AND approval.event_type = 'approval.requested'
-                                  AND approval.run_id = (SELECT r.id FROM runs r WHERE r.session_id = s.id
-                                                         ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
-                                  AND NOT EXISTS (
-                                      SELECT 1 FROM events resolved
-                                      WHERE resolved.session_id = s.id
-                                        AND resolved.run_id = approval.run_id
-                                        AND resolved.event_type = 'approval.resolved'
-                                        AND resolved.sequence > approval.sequence
-                                  )
-                            ) THEN 'waiting_approval'
-                            WHEN EXISTS (
-                                SELECT 1 FROM events requested
-                                WHERE requested.session_id = s.id
-                                  AND requested.event_type = 'input.requested'
-                                  AND requested.run_id = (SELECT r.id FROM runs r WHERE r.session_id = s.id
-                                                          ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
-                                  AND NOT EXISTS (
-                                      SELECT 1 FROM events provided
-                                      WHERE provided.session_id = s.id
-                                        AND provided.run_id = requested.run_id
-                                        AND provided.event_type = 'input.provided'
-                                        AND json_extract(provided.payload, '$.request_id') =
-                                            json_extract(requested.payload, '$.request_id')
-                                        AND provided.sequence > requested.sequence
-                                  )
-                            ) THEN 'waiting_input'
-                            ELSE (SELECT r.status FROM runs r WHERE r.session_id = s.id
-                                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
-                        END
-                 FROM sessions s
-                 ORDER BY s.updated_at DESC",
-            )
-            .map_err(BloraError::storage)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                ))
-            })
-            .map_err(BloraError::storage)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (
-                id,
-                title,
-                workspace_path,
-                mode,
-                status,
-                updated_at,
-                last_sequence,
-                latest_run_status,
-            ) = row.map_err(BloraError::storage)?;
-            out.push(SessionSummary {
-                id: SessionId::parse(&id)?,
-                title,
-                workspace_path,
-                mode: Mode::parse(&mode)?,
-                status: SessionStatus::parse(&status)?,
-                updated_at: parse_time(&updated_at)?,
-                last_sequence: u64::try_from(last_sequence).unwrap_or(0),
-                latest_run_status,
-            });
-        }
-        Ok(out)
-    }
-
-    pub fn session_parent(&self, session_id: &SessionId) -> Result<Option<SessionId>> {
-        let conn = self.lock();
-        let parent: Option<Option<String>> = conn
-            .query_row(
-                "SELECT parent_session_id FROM sessions WHERE id = ?1",
-                params![session_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(BloraError::storage)?;
-        match parent.flatten() {
-            Some(id) => Ok(Some(SessionId::parse(&id)?)),
-            None => Ok(None),
-        }
-    }
-
-    pub fn archive_session(&self, session_id: &SessionId, now: DateTime<Utc>) -> Result<()> {
-        let conn = self.lock();
-        let changed = conn
-            .execute(
-                "UPDATE sessions SET status = 'archived', updated_at = ?1 WHERE id = ?2",
-                params![now.to_rfc3339(), session_id.as_str()],
-            )
-            .map_err(BloraError::storage)?;
-        if changed == 0 {
-            return Err(BloraError::SessionNotFound(session_id.to_string()));
-        }
-        Ok(())
-    }
 }
 
-fn restrict_home(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = std::fs::metadata(path) {
-            let mut perms = metadata.permissions();
-            perms.set_mode(0o700);
-            let _ = std::fs::set_permissions(path, perms);
-        }
-    }
-    let _ = path;
-}
-
-pub(super) fn parse_time(value: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(BloraError::storage)
-}
+pub(super) use value::parse_time;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AgentAdmission;
     use blora_events::UserInput;
     use blora_session::TranscriptItem;
+    use std::sync::Arc;
+
+    #[test]
+    fn child_session_creation_commits_owner_and_event_together() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (user, _) = store.create_user("child-session-owner").unwrap();
+        let spec = |parent_session_id| CreateSession {
+            title: None,
+            workspace_path: ".".to_owned(),
+            mode: Mode::Code,
+            parent_session_id,
+        };
+        let parent = store.create_session(spec(None)).unwrap();
+        store.set_session_user(&parent, &user.id).unwrap();
+        store
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_child_event BEFORE INSERT ON events
+             WHEN NEW.event_type = 'session.created'
+             BEGIN SELECT RAISE(ABORT, 'child event rejected'); END;",
+            )
+            .unwrap();
+        assert!(store.create_session(spec(Some(parent.clone()))).is_err());
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+        store
+            .lock()
+            .execute_batch("DROP TRIGGER reject_child_event")
+            .unwrap();
+        let child = store.create_session(spec(Some(parent.clone()))).unwrap();
+        assert_eq!(
+            store.session_user_id(&child).unwrap().as_deref(),
+            Some(user.id.as_str())
+        );
+        assert_eq!(store.session_parent(&child).unwrap(), Some(parent));
+        assert_eq!(
+            store.load_events(&child).unwrap()[0].event_type,
+            "session.created"
+        );
+    }
 
     #[test]
     fn file_store_uses_wal_and_full_synchronous_durability() {
@@ -734,6 +200,7 @@ mod tests {
             depth: 1,
             status: "running".to_owned(),
             budget_turns: 6,
+            workspace_read_only: true,
             summary: None,
             summary_delivered: false,
             owner_pid: Some(std::process::id()),
@@ -743,7 +210,19 @@ mod tests {
         };
         assert!(parent_store.try_insert_running_agent(&record, 1).unwrap());
         let other = SqliteStore::open(&db).unwrap();
+        parent_store
+            .queue_steer(&record.child_session_id, "session input")
+            .unwrap();
+        let message_id = other
+            .queue_agent_steer(&record.id, "attempt input")
+            .unwrap()
+            .unwrap();
+        assert!(message_id > 0);
         assert!(other.request_agent_cancel(&record.id).unwrap());
+        assert_eq!(
+            other.queue_agent_steer(&record.id, "too late").unwrap(),
+            None
+        );
         assert!(parent_store.agent_cancel_requested(&record.id).unwrap());
         assert_eq!(other.list_cancel_requested_agents().unwrap().len(), 1);
         assert!(
@@ -753,6 +232,30 @@ mod tests {
         );
         assert!(!other.request_agent_cancel(&record.id).unwrap());
         assert!(!parent_store.agent_cancel_requested(&record.id).unwrap());
+        assert_eq!(
+            other.queue_agent_steer(&record.id, "terminal").unwrap(),
+            None
+        );
+        assert!(
+            other
+                .resume_agent_if_terminal(&record.id, std::process::id(), Utc::now())
+                .unwrap()
+        );
+        assert_eq!(
+            parent_store.take_steers(&record.child_session_id).unwrap(),
+            ["session input"]
+        );
+        assert!(
+            other
+                .queue_agent_steer(&record.id, "new attempt input")
+                .unwrap()
+                .unwrap()
+                > message_id
+        );
+        assert_eq!(
+            parent_store.take_steers(&record.child_session_id).unwrap(),
+            ["new attempt input"]
+        );
         assert!(
             !parent_store
                 .try_insert_running_agent(
@@ -764,6 +267,94 @@ mod tests {
                     0
                 )
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn summary_delivery_is_atomic_and_claimed_once_across_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agents.sqlite");
+        let first = SqliteStore::open(&db).unwrap();
+        let second = SqliteStore::open(&db).unwrap();
+        let create = |parent_session_id| {
+            first
+                .create_session(CreateSession {
+                    title: None,
+                    workspace_path: ".".to_owned(),
+                    mode: Mode::Code,
+                    parent_session_id,
+                })
+                .unwrap()
+        };
+        let parent = create(None);
+        let now = Utc::now();
+        let agent = AgentRecord {
+            id: AgentId::generate(),
+            parent_session_id: parent.clone(),
+            child_session_id: create(Some(parent.clone())),
+            role: "research".to_owned(),
+            depth: 1,
+            status: "completed".to_owned(),
+            budget_turns: 6,
+            workspace_read_only: true,
+            summary: Some("result".to_owned()),
+            summary_delivered: false,
+            owner_pid: None,
+            cancel_requested: false,
+            created_at: now,
+            updated_at: now,
+        };
+        first.insert_agent(&agent).unwrap();
+        let input = || {
+            NewEvent::new(
+                parent.clone(),
+                KnownPayload::UserInput(UserInput {
+                    text: "subagent result".to_owned(),
+                    attachments: Vec::new(),
+                }),
+            )
+        };
+        first
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_input BEFORE INSERT ON events
+             WHEN NEW.event_type = 'user.input'
+             BEGIN SELECT RAISE(ABORT, 'input rejected'); END;",
+            )
+            .unwrap();
+        assert!(first.deliver_agent_summary(&agent, input()).is_err());
+        assert!(!second.get_agent(&agent.id).unwrap().summary_delivered);
+        first
+            .lock()
+            .execute_batch("DROP TRIGGER reject_input")
+            .unwrap();
+
+        let replacement_time = now + chrono::Duration::seconds(1);
+        first
+            .update_agent(&agent.id, "completed", Some("result"), replacement_time)
+            .unwrap();
+        assert!(
+            second
+                .deliver_agent_summary(&agent, input())
+                .unwrap()
+                .is_none()
+        );
+        let agent = first.get_agent(&agent.id).unwrap();
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| first.deliver_agent_summary(&agent, input()).unwrap());
+            let right = second.deliver_agent_summary(&agent, input()).unwrap();
+            (left.join().unwrap(), right)
+        });
+        assert_ne!(left.is_some(), right.is_some());
+        assert!(second.get_agent(&agent.id).unwrap().summary_delivered);
+        assert_eq!(
+            second
+                .load_events(&parent)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.event_type == "user.input")
+                .count(),
+            1
         );
     }
 
@@ -797,6 +388,7 @@ mod tests {
                 depth: 1,
                 status: "completed".to_owned(),
                 budget_turns: 6,
+                workspace_read_only: true,
                 summary: Some("old summary".to_owned()),
                 summary_delivered: true,
                 owner_pid: None,
@@ -821,6 +413,550 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(store.get_agent(&id).unwrap().owner_pid, Some(4242));
+    }
+
+    #[test]
+    fn concurrent_resume_across_connections_claims_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("state.sqlite");
+        let first = Arc::new(SqliteStore::open(&database).unwrap());
+        let parent = first
+            .create_session(CreateSession {
+                title: Some("parent".to_owned()),
+                workspace_path: dir.path().display().to_string(),
+                mode: Mode::Agent,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let child = first
+            .create_session(CreateSession {
+                title: Some("child".to_owned()),
+                workspace_path: dir.path().display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: Some(parent.clone()),
+            })
+            .unwrap();
+        let now = Utc::now();
+        let id = AgentId::generate();
+        first
+            .insert_agent(&AgentRecord {
+                id: id.clone(),
+                parent_session_id: parent.clone(),
+                child_session_id: child,
+                role: "worker".to_owned(),
+                depth: 1,
+                status: "completed".to_owned(),
+                budget_turns: 6,
+                workspace_read_only: true,
+                summary: Some("old summary".to_owned()),
+                summary_delivered: true,
+                owner_pid: None,
+                cancel_requested: true,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let second = Arc::new(SqliteStore::open(&database).unwrap());
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let worker = |store: Arc<SqliteStore>, owner_pid: u32| {
+            let barrier = barrier.clone();
+            let id = id.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                store
+                    .resume_agent_if_terminal(&id, owner_pid, Utc::now())
+                    .unwrap()
+            })
+        };
+        let left = worker(first.clone(), 4101);
+        let right = worker(second.clone(), 4102);
+        barrier.wait();
+        let outcomes = [left.join().unwrap(), right.join().unwrap()];
+        assert_eq!(outcomes.iter().filter(|admitted| **admitted).count(), 1);
+
+        let resumed = first.get_agent(&id).unwrap();
+        let winner = match resumed.owner_pid {
+            Some(4101) => 4101,
+            Some(4102) => 4102,
+            owner => panic!("unexpected owner after concurrent resume: {owner:?}"),
+        };
+        assert_eq!(resumed.status, "running");
+        assert_eq!(resumed.owner_pid, Some(winner));
+        assert!(!resumed.cancel_requested);
+        assert_eq!(
+            second
+                .load_events(&parent)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.event_type == "subagent.resumed")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn concurrent_cancel_and_completion_commit_one_terminal_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("state.sqlite");
+        let first = Arc::new(SqliteStore::open(&database).unwrap());
+        let parent = first
+            .create_session(CreateSession {
+                title: Some("parent".to_owned()),
+                workspace_path: dir.path().display().to_string(),
+                mode: Mode::Agent,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let child = first
+            .create_session(CreateSession {
+                title: Some("child".to_owned()),
+                workspace_path: dir.path().display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: Some(parent.clone()),
+            })
+            .unwrap();
+        let now = Utc::now();
+        let id = AgentId::generate();
+        assert!(
+            first
+                .try_insert_running_agent(
+                    &AgentRecord {
+                        id: id.clone(),
+                        parent_session_id: parent.clone(),
+                        child_session_id: child,
+                        role: "worker".to_owned(),
+                        depth: 1,
+                        status: "running".to_owned(),
+                        budget_turns: 6,
+                        workspace_read_only: true,
+                        summary: None,
+                        summary_delivered: false,
+                        owner_pid: Some(std::process::id()),
+                        cancel_requested: false,
+                        created_at: now,
+                        updated_at: now,
+                    },
+                    1,
+                )
+                .unwrap()
+        );
+        let second = Arc::new(SqliteStore::open(&database).unwrap());
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let cancel = {
+            let barrier = barrier.clone();
+            let id = id.clone();
+            let first = first.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                first.request_agent_cancel(&id).unwrap()
+            })
+        };
+        let complete = {
+            let barrier = barrier.clone();
+            let id = id.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                second
+                    .finish_agent_with_event(
+                        &id,
+                        "completed",
+                        Some("finished"),
+                        KnownPayload::SubagentCompleted(blora_events::SubagentCompleted {
+                            agent_id: id.clone(),
+                            summary: Some("finished".to_owned()),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            turns: 0,
+                        }),
+                        Utc::now(),
+                        None,
+                    )
+                    .unwrap()
+            })
+        };
+        barrier.wait();
+        let cancel_recorded = cancel.join().unwrap();
+        let completion_recorded = complete.join().unwrap();
+
+        let terminal = first.get_agent(&id).unwrap();
+        assert_eq!(terminal.status, "completed");
+        assert!(!terminal.cancel_requested);
+        assert!(completion_recorded);
+        assert!(!first.request_agent_cancel(&id).unwrap());
+        assert_eq!(
+            first
+                .load_events(&parent)
+                .unwrap()
+                .into_iter()
+                .filter(|event| matches!(
+                    event.event_type.as_str(),
+                    "subagent.completed" | "subagent.failed"
+                ))
+                .count(),
+            1
+        );
+        let _ = cancel_recorded;
+    }
+
+    #[test]
+    fn running_agent_admission_enforces_parent_and_global_caps_atomically() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let first_parent = store
+            .create_session(CreateSession {
+                title: Some("first".to_owned()),
+                workspace_path: ".".to_owned(),
+                mode: Mode::Agent,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let second_parent = store
+            .create_session(CreateSession {
+                title: Some("second".to_owned()),
+                workspace_path: ".".to_owned(),
+                mode: Mode::Agent,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let record = |parent: &SessionId| AgentRecord {
+            id: AgentId::generate(),
+            parent_session_id: parent.clone(),
+            child_session_id: store
+                .create_session(CreateSession {
+                    title: Some("child".to_owned()),
+                    workspace_path: ".".to_owned(),
+                    mode: Mode::Code,
+                    parent_session_id: Some(parent.clone()),
+                })
+                .unwrap(),
+            role: "worker".to_owned(),
+            depth: 1,
+            status: "running".to_owned(),
+            budget_turns: 6,
+            workspace_read_only: true,
+            summary: None,
+            summary_delivered: false,
+            owner_pid: Some(std::process::id()),
+            cancel_requested: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        assert_eq!(
+            store
+                .admit_running_agent(&record(&first_parent), 3, 2)
+                .unwrap(),
+            AgentAdmission::Admitted
+        );
+        assert_eq!(
+            store
+                .admit_running_agent(&record(&second_parent), 3, 2)
+                .unwrap(),
+            AgentAdmission::Admitted
+        );
+        assert_eq!(
+            store
+                .admit_running_agent(&record(&second_parent), 3, 2)
+                .unwrap(),
+            AgentAdmission::GlobalCapacity
+        );
+        assert_eq!(store.list_running_agents().unwrap().len(), 2);
+
+        let failing = record(&first_parent);
+        store
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_spawn BEFORE INSERT ON events
+             WHEN NEW.event_type = 'subagent.spawned'
+             BEGIN SELECT RAISE(ABORT, 'spawn event rejected'); END;",
+            )
+            .unwrap();
+        assert!(store.admit_spawned_agent(&failing, 3, 3, "prompt").is_err());
+        assert!(store.get_agent(&failing.id).is_err());
+        assert_eq!(store.list_running_agents().unwrap().len(), 2);
+        store
+            .lock()
+            .execute_batch("DROP TRIGGER reject_spawn")
+            .unwrap();
+        let (admission, event) = store.admit_spawned_agent(&failing, 3, 3, "prompt").unwrap();
+        assert_eq!(admission, AgentAdmission::Admitted);
+        assert_eq!(event.unwrap().event_type, "subagent.spawned");
+    }
+
+    #[test]
+    fn writable_agents_share_a_workspace_slot_across_sqlite_connections() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("state.sqlite");
+        let first = SqliteStore::open(&db).unwrap();
+        let second = SqliteStore::open(&db).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let record = |workspace: &std::path::Path, parent: Option<SessionId>| {
+            let create = |parent_session_id| {
+                first
+                    .create_session(CreateSession {
+                        title: None,
+                        workspace_path: workspace.display().to_string(),
+                        mode: Mode::Code,
+                        parent_session_id,
+                    })
+                    .unwrap()
+            };
+            let parent = parent.unwrap_or_else(|| create(None));
+            AgentRecord {
+                id: AgentId::generate(),
+                parent_session_id: parent.clone(),
+                child_session_id: create(Some(parent)),
+                role: "code".to_owned(),
+                depth: 1,
+                status: "running".to_owned(),
+                budget_turns: 6,
+                workspace_read_only: false,
+                summary: None,
+                summary_delivered: false,
+                owner_pid: Some(std::process::id()),
+                cancel_requested: false,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            }
+        };
+        let a = record(root.path(), None);
+        let b = record(&root.path().join("."), None);
+        let start = std::sync::Barrier::new(2);
+        let (admission_a, admission_b) = std::thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                start.wait();
+                first.admit_spawned_agent(&a, 3, 10, "a").unwrap().0
+            });
+            start.wait();
+            let admission_b = second.admit_spawned_agent(&b, 3, 10, "b").unwrap().0;
+            (thread.join().unwrap(), admission_b)
+        });
+        let (winner, denied) = if admission_a == AgentAdmission::Admitted {
+            assert_eq!(admission_b, AgentAdmission::WorkspaceBusy);
+            (&a, &b)
+        } else {
+            assert_eq!(admission_a, AgentAdmission::WorkspaceBusy);
+            assert_eq!(admission_b, AgentAdmission::Admitted);
+            (&b, &a)
+        };
+        assert!(second.get_agent(&denied.id).is_err());
+        let mut nested = record(root.path(), Some(winner.child_session_id.clone()));
+        nested.depth = 2;
+        assert_eq!(
+            second.admit_running_agent(&nested, 3, 10).unwrap(),
+            AgentAdmission::WorkspaceBusy
+        );
+        nested.workspace_read_only = true;
+        assert_eq!(
+            second.admit_running_agent(&nested, 3, 10).unwrap(),
+            AgentAdmission::Admitted
+        );
+        assert_eq!(
+            second
+                .admit_running_agent(&record(other.path(), None), 3, 10)
+                .unwrap(),
+            AgentAdmission::Admitted
+        );
+
+        let mut terminal = denied.clone();
+        terminal.status = "completed".to_owned();
+        first.insert_agent(&terminal).unwrap();
+        let resume = || {
+            second
+                .admit_resumed_agent_if_terminal(
+                    &terminal.id,
+                    3,
+                    10,
+                    std::process::id(),
+                    Utc::now(),
+                    false,
+                    None,
+                )
+                .unwrap()
+        };
+        assert_eq!(resume(), AgentAdmission::WorkspaceBusy);
+        assert_eq!(second.get_agent(&terminal.id).unwrap().status, "completed");
+        first
+            .update_agent(&winner.id, "completed", None, Utc::now())
+            .unwrap();
+        second
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_resume BEFORE INSERT ON events
+             WHEN NEW.event_type = 'subagent.resumed'
+             BEGIN SELECT RAISE(ABORT, 'resume event rejected'); END;",
+            )
+            .unwrap();
+        assert!(
+            second
+                .admit_resumed_agent_if_terminal(
+                    &terminal.id,
+                    3,
+                    10,
+                    std::process::id(),
+                    Utc::now(),
+                    false,
+                    None,
+                )
+                .is_err()
+        );
+        assert_eq!(second.get_agent(&terminal.id).unwrap().status, "completed");
+        second
+            .lock()
+            .execute_batch("DROP TRIGGER reject_resume")
+            .unwrap();
+        assert_eq!(resume(), AgentAdmission::Admitted);
+
+        let finish = || {
+            second.finish_agent_with_event(
+                &terminal.id,
+                "failed",
+                Some("failure"),
+                KnownPayload::SubagentFailed(blora_events::SubagentFailed {
+                    agent_id: terminal.id.clone(),
+                    error: "failure".to_owned(),
+                    status: Some("failed".to_owned()),
+                }),
+                Utc::now(),
+                None,
+            )
+        };
+        second
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_finish BEFORE INSERT ON events
+             WHEN NEW.event_type = 'subagent.failed'
+             BEGIN SELECT RAISE(ABORT, 'finish event rejected'); END;",
+            )
+            .unwrap();
+        assert!(finish().is_err());
+        assert_eq!(first.get_agent(&terminal.id).unwrap().status, "running");
+        second
+            .lock()
+            .execute_batch("DROP TRIGGER reject_finish")
+            .unwrap();
+        assert!(finish().unwrap());
+        assert!(!finish().unwrap());
+        let events = first.load_events(&terminal.parent_session_id).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "subagent.resumed")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "subagent.failed")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn migrates_v21_running_agents_as_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let parent = SessionId::generate();
+        let agent = AgentId::generate();
+        let child = SessionId::generate();
+        {
+            let conn = Connection::open(&path).unwrap();
+            let schema = include_str!("schema.sql")
+                .replace("    workspace_read_only INTEGER NOT NULL DEFAULT 0,\n", "");
+            conn.execute_batch(&schema).unwrap();
+            let stamp = Utc::now().to_rfc3339();
+            conn.execute("INSERT INTO schema_migrations VALUES (21, ?1)", [&stamp])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, workspace_path, mode, status, created_at, updated_at)
+                 VALUES (?1, '.', 'code', 'active', ?2, ?2)",
+                params![parent.as_str(), stamp],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agents (id, parent_session_id, child_session_id, role, depth, status,
+                    budget_turns, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'code', 1, 'running', 8, ?4, ?4)",
+                params![agent.as_str(), parent.as_str(), child.as_str(), stamp],
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let mut writer = store.get_agent(&agent).unwrap();
+        assert!(!writer.workspace_read_only);
+        writer.id = AgentId::generate();
+        assert_eq!(
+            store.admit_running_agent(&writer, 3, 8).unwrap(),
+            AgentAdmission::WorkspaceBusy
+        );
+    }
+
+    #[test]
+    fn resumed_agent_admission_cannot_bypass_capacity() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let parent = store
+            .create_session(CreateSession {
+                title: Some("parent".to_owned()),
+                workspace_path: ".".to_owned(),
+                mode: Mode::Agent,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let terminal = AgentRecord {
+            id: AgentId::generate(),
+            parent_session_id: parent.clone(),
+            child_session_id: store
+                .create_session(CreateSession {
+                    title: Some("terminal child".to_owned()),
+                    workspace_path: ".".to_owned(),
+                    mode: Mode::Code,
+                    parent_session_id: Some(parent.clone()),
+                })
+                .unwrap(),
+            role: "worker".to_owned(),
+            depth: 1,
+            status: "completed".to_owned(),
+            budget_turns: 6,
+            workspace_read_only: true,
+            summary: Some("done".to_owned()),
+            summary_delivered: true,
+            owner_pid: None,
+            cancel_requested: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.insert_agent(&terminal).unwrap();
+        let running = AgentRecord {
+            id: AgentId::generate(),
+            child_session_id: store
+                .create_session(CreateSession {
+                    title: Some("running child".to_owned()),
+                    workspace_path: ".".to_owned(),
+                    mode: Mode::Code,
+                    parent_session_id: Some(parent.clone()),
+                })
+                .unwrap(),
+            ..terminal.clone()
+        };
+        assert_eq!(
+            store.admit_running_agent(&running, 3, 1).unwrap(),
+            AgentAdmission::Admitted
+        );
+        assert_eq!(
+            store
+                .admit_resumed_agent_if_terminal(
+                    &terminal.id,
+                    3,
+                    1,
+                    std::process::id(),
+                    Utc::now(),
+                    true,
+                    None,
+                )
+                .unwrap(),
+            AgentAdmission::GlobalCapacity
+        );
+        assert_eq!(store.get_agent(&terminal.id).unwrap().status, "completed");
     }
 
     #[test]

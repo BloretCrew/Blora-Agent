@@ -5,7 +5,101 @@
 
 use crate::theme;
 use crate::view;
+use crossterm::event::KeyCode;
 use std::io::{self, Write};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputAction {
+    MoveScheme(bool),
+    MovePalette(bool),
+    SchemeTab(usize),
+    PreviewPalette(usize),
+    CommitPalette(Option<usize>),
+    Cancel,
+}
+
+impl InputAction {
+    pub(super) fn key(key: KeyCode) -> Option<Self> {
+        Some(match key {
+            KeyCode::Left | KeyCode::Right => Self::MoveScheme(key == KeyCode::Right),
+            KeyCode::Up | KeyCode::Down => Self::MovePalette(key == KeyCode::Down),
+            KeyCode::Enter => Self::CommitPalette(None),
+            KeyCode::Esc => Self::Cancel,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn hit(hit: Option<&view::Hit>, click: bool) -> Option<Self> {
+        Some(match hit? {
+            view::Hit::ThemeTab(index) => Self::SchemeTab(*index),
+            view::Hit::ThemeRow(index) if click => Self::CommitPalette(Some(*index)),
+            view::Hit::ThemeRow(index) => Self::PreviewPalette(*index),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn apply(self, slot: &mut Option<view::ThemeDialog>, status: &mut String) {
+        match self {
+            Self::CommitPalette(index) => {
+                if let Some(mut dialog) = slot.take() {
+                    if let Some(index) = index {
+                        dialog.selected = index;
+                    }
+                    *status = commit_theme_dialog(&dialog);
+                }
+            }
+            Self::Cancel => {
+                if let Some(dialog) = slot.take() {
+                    cancel_theme_dialog(&dialog);
+                    *status = "theme picker cancelled".to_owned();
+                }
+            }
+            preview => {
+                if let Some(dialog) = slot.as_mut() {
+                    match preview {
+                        Self::MoveScheme(right) => dialog.move_scheme(right),
+                        Self::MovePalette(down) => dialog.move_selection(down),
+                        Self::SchemeTab(index) => dialog.select_scheme_tab(index),
+                        Self::PreviewPalette(index) => dialog.select_palette(index),
+                        Self::CommitPalette(_) | Self::Cancel => unreachable!(),
+                    }
+                    preview_theme_dialog(dialog);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn dispatch_key(
+    top: Option<crate::dialogs::DialogId>,
+    key: KeyCode,
+    slot: &mut Option<view::ThemeDialog>,
+    status: &mut String,
+) -> bool {
+    if top != Some(crate::dialogs::DialogId::Theme) || slot.is_none() {
+        return false;
+    }
+    if let Some(action) = InputAction::key(key) {
+        action.apply(slot, status);
+    }
+    true
+}
+
+pub(super) fn dispatch_pointer(
+    top: Option<crate::dialogs::DialogId>,
+    hit: Option<&view::Hit>,
+    click: bool,
+    slot: &mut Option<view::ThemeDialog>,
+    status: &mut String,
+) -> bool {
+    if top != Some(crate::dialogs::DialogId::Theme) || slot.is_none() {
+        return false;
+    }
+    if let Some(action) = InputAction::hit(hit, click) {
+        action.apply(slot, status);
+    }
+    true
+}
 
 pub(super) fn open_theme_dialog() -> view::ThemeDialog {
     let current_palette = theme::palette();
@@ -47,29 +141,7 @@ pub(super) fn open_theme_dialog() -> view::ThemeDialog {
     }
 }
 
-pub(super) fn scheme_from_tab(index: usize) -> theme::Scheme {
-    match index {
-        1 => theme::Scheme::Light,
-        2 => theme::Scheme::Dark,
-        _ => theme::Scheme::Auto,
-    }
-}
-
-pub(super) fn cycle_scheme(current: theme::Scheme, delta: i8) -> theme::Scheme {
-    let tabs = [
-        theme::Scheme::Auto,
-        theme::Scheme::Light,
-        theme::Scheme::Dark,
-    ];
-    let idx = tabs
-        .iter()
-        .position(|scheme| *scheme == current)
-        .unwrap_or(0) as i8;
-    let next = (idx + delta).rem_euclid(3) as usize;
-    tabs[next]
-}
-
-pub(super) fn preview_theme_dialog(dialog: &view::ThemeDialog) {
+fn preview_theme_dialog(dialog: &view::ThemeDialog) {
     let palette = dialog
         .options
         .get(dialog.selected)
@@ -82,7 +154,7 @@ pub(super) fn preview_theme_dialog(dialog: &view::ThemeDialog) {
     write_cursor();
 }
 
-pub(super) fn commit_theme_dialog(dialog: &view::ThemeDialog) -> String {
+fn commit_theme_dialog(dialog: &view::ThemeDialog) -> String {
     preview_theme_dialog(dialog);
     apply_theme_pref(theme::ThemePref {
         palette: dialog
@@ -119,4 +191,68 @@ pub(super) fn apply_theme_pref(pref: theme::ThemePref) -> String {
 pub(super) fn write_cursor() {
     let _ = write!(io::stdout(), "{}", theme::Theme::current().terminal_osc());
     let _ = io::stdout().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_hover_only_previews_while_click_or_enter_commits() {
+        let row = view::Hit::ThemeRow(2);
+        assert_eq!(
+            InputAction::hit(Some(&row), false),
+            Some(InputAction::PreviewPalette(2))
+        );
+        assert_eq!(
+            InputAction::hit(Some(&row), true),
+            Some(InputAction::CommitPalette(Some(2)))
+        );
+        assert_eq!(
+            InputAction::key(KeyCode::Enter),
+            Some(InputAction::CommitPalette(None))
+        );
+        assert_eq!(InputAction::key(KeyCode::Esc), Some(InputAction::Cancel));
+        assert_eq!(InputAction::key(KeyCode::Tab), None);
+    }
+
+    #[test]
+    fn pointer_and_key_dispatch_require_the_top_theme_dialog() {
+        let mut dialog = Some(open_theme_dialog());
+        let mut status = "stable".to_owned();
+        let selected = dialog.as_ref().unwrap().selected;
+        assert!(!dispatch_pointer(
+            Some(crate::dialogs::DialogId::Git),
+            Some(&view::Hit::ThemeRow(2)),
+            false,
+            &mut dialog,
+            &mut status,
+        ));
+        assert_eq!(dialog.as_ref().unwrap().selected, selected);
+        assert!(dispatch_pointer(
+            Some(crate::dialogs::DialogId::Theme),
+            Some(&view::Hit::ThemeRow(2)),
+            false,
+            &mut dialog,
+            &mut status,
+        ));
+        assert_eq!(dialog.as_ref().unwrap().selected, 2);
+        assert!(dispatch_pointer(
+            Some(crate::dialogs::DialogId::Theme),
+            Some(&view::Hit::ThemeRow(1)),
+            true,
+            &mut dialog,
+            &mut status,
+        ));
+        assert!(dialog.is_none());
+
+        let mut dialog = Some(open_theme_dialog());
+        assert!(dispatch_key(
+            Some(crate::dialogs::DialogId::Theme),
+            KeyCode::Esc,
+            &mut dialog,
+            &mut status,
+        ));
+        assert!(dialog.is_none());
+    }
 }

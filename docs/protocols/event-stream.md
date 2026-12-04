@@ -5,6 +5,8 @@
 - 实时：SSE，首次连接发送 `snapshot`（当前 sequence 与 run 状态）；重连可传 `?after=N`，先注册 live subscription，再发送 sequence > N 的 canonical history pages，随后接续 buffered live stream。cursor 模式 snapshot 的 sequence 保持 N、payload 带 replay 起点和 latest sequence，客户端按序去重后继续实时流。每追加一个事件推送 `{sequence,type,status,payload}`；`tool.output` 不随流发送。推送由 Runtime 订阅驱动，history 补放以 SQLite canonical log 为准。
 - Web 客户端按类型增量处理：`assistant.delta` 直接追加到进行中的气泡，`user.input` / `tool.requested` 追加条目，`approval.*` 与 `task.*` 只刷新对应面板，其余事件重新拉取会话。
 - `plan.updated` 覆盖 `projection.plan` / `plan_note`；`run.created.permission_mode` 记入 `projection.permission_mode`。
+- `subagent.resumed` 携带 `agent_id` 和新一轮的 `child_run_id`，在同一个子会话中启动执行。父投影清除上一轮的终态、摘要和进度。历史事件可省略 `child_run_id`。普通进度事件不能把终态改为运行中。
+- 新写入的 `subagent.failed` 携带 `status`，取值为 `failed`、`cancelled` 或 `interrupted`。旧事件缺少该字段时沿用从 `error` 推断状态的规则。
 - 回放：`GET /api/sessions/:id/events/history` 返回 canonical envelope 页。应用游标按 `(session_id, sequence)` 记录，不使用收到的 SSE 心跳或控制帧作为 canonical event。
 - 投影：主 daemon TUI 以会话摘要的固定 `last_sequence` 为高水位，连续补放 canonical history；SSE 主要作为更新信号。精简 viewer 使用有界 SSE 队列与 history 补放。忽略已经应用的序号，遇到跳号、队列溢出或序号回退须以 canonical history 重同步，不把跳过的数据标作已应用。实例更换后完整重建是客户端迁移要求，现有主 TUI 尚未自动重新附着。
 - 未知 type：推进 canonical cursor，保留已知投影，不能断流。

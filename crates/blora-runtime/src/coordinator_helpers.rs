@@ -3,7 +3,6 @@
 
 //! Pure helpers and bounded artifact utilities for run coordination.
 
-use blora_content::ToolOutcome;
 use blora_model::{
     ChatMessage, Completion, CompletionRequest, Provider, StreamEvent, ToolDeclaration,
 };
@@ -38,14 +37,6 @@ pub(super) fn parse_tool_arguments(raw: &str) -> std::result::Result<Value, Stri
             ))
         }
     }
-}
-
-/// True when the provider stopped because the reply hit the output-token limit.
-pub(super) fn hit_output_limit(finish_reason: &str) -> bool {
-    matches!(
-        finish_reason.to_ascii_lowercase().as_str(),
-        "length" | "max_tokens" | "max_output_tokens"
-    )
 }
 
 /// Checklist text for the environment fragment, or `None` when there is no plan
@@ -351,12 +342,3 @@ pub(super) const MAX_LENGTH_CONTINUATIONS: u32 = 2;
 pub(super) const MAX_REASONING_CHARS: usize = 32_000;
 pub(super) const CONTINUE_PROMPT: &str = "[auto-continue] Your previous reply hit the output limit. Continue exactly where it stopped, without repeating earlier text.";
 pub(super) const TURN_LIMIT_PROMPT: &str = "[turn-limit] This run has used its model-turn budget. Do not call any more tools. Reply to the user now with: what was completed, what is still unfinished, and the next concrete step.";
-
-impl super::coordinator::ClonedResult for Option<&Result<ToolOutcome>> {
-    fn cloned_result(self) -> Option<Result<ToolOutcome>> {
-        self.map(|result| match result {
-            Ok(outcome) => Ok(outcome.clone()),
-            Err(err) => Err(BloraError::Other(err.to_string())),
-        })
-    }
-}

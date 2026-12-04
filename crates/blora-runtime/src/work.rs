@@ -41,6 +41,43 @@ const RETRY_BASE_SECS: i64 = 10;
 const RETRY_CAP_SECS: i64 = 900;
 
 impl Runtime {
+    pub(crate) fn schedule_task_tool(
+        &self,
+        session_id: &SessionId,
+        arguments: &Value,
+        options: &RunOptions,
+    ) -> Result<String> {
+        let title = arguments
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("scheduled")
+            .to_owned();
+        let prompt = arguments
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let delay = arguments
+            .get("delay_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let delay_until = (delay > 0).then(|| Utc::now() + Duration::seconds(delay as i64));
+        self.create_task(CreateTask {
+            session_id: session_id.clone(),
+            title,
+            prompt,
+            delay_until,
+            max_attempts: 3,
+            auto_approve: options.auto_approve,
+            mock: options.mock,
+            cron: arguments
+                .get("cron")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
+        .map(|id| format!("queued {id}"))
+    }
+
     pub fn create_task(&self, spec: CreateTask) -> Result<TaskId> {
         if spec.prompt.trim().is_empty() {
             return Err(BloraError::Other(

@@ -3,6 +3,261 @@
 
 //! Slash command catalog and prefix / fuzzy completion.
 
+use crossterm::event::KeyCode;
+
+pub(super) fn move_selection(selected: usize, key: KeyCode, count: usize) -> usize {
+    match key {
+        KeyCode::Up => selected.saturating_sub(1),
+        KeyCode::Down => selected.saturating_add(1).min(count.saturating_sub(1)),
+        _ => selected.min(count.saturating_sub(1)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NavigationAction {
+    Select(usize),
+    Ignore,
+}
+
+pub(super) struct KeyboardInput<'a> {
+    pub input: &'a mut String,
+    pub selected: &'a mut usize,
+}
+
+pub(super) fn dispatch_keyboard(
+    input: KeyboardInput<'_>,
+    commands: &[&SlashCommand],
+    key: KeyCode,
+) -> bool {
+    match key {
+        KeyCode::Up | KeyCode::Down if is_open(input.input) => {
+            *input.selected = move_selection(*input.selected, key, commands.len());
+            true
+        }
+        KeyCode::Tab if is_open(input.input) => {
+            if let CompletionAction::Complete(command) =
+                completion_action(input.input, commands, *input.selected, true)
+            {
+                *input.input = complete(command);
+                *input.selected = 0;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn navigation_action(
+    input: &str,
+    selected: usize,
+    key: KeyCode,
+    count: usize,
+) -> NavigationAction {
+    if !is_open(input) || !matches!(key, KeyCode::Up | KeyCode::Down) {
+        return NavigationAction::Ignore;
+    }
+    NavigationAction::Select(move_selection(selected, key, count))
+}
+
+pub(super) fn clamp_selection(selected: usize, count: usize) -> usize {
+    selected.min(count.saturating_sub(1))
+}
+
+pub(super) fn synchronize_selection(
+    previous_token: &mut String,
+    selected: &mut usize,
+    input: &str,
+    count: usize,
+) {
+    let token = command_token(input).unwrap_or("");
+    if token != previous_token {
+        previous_token.clear();
+        previous_token.push_str(token);
+        *selected = 0;
+    }
+    *selected = clamp_selection(*selected, count);
+}
+
+pub(super) fn selection_from_pointer(index: usize, count: usize) -> usize {
+    index.min(count.saturating_sub(1))
+}
+
+pub(super) fn select_pointer(selected: &mut usize, index: usize, count: usize) {
+    *selected = selection_from_pointer(index, count);
+}
+
+pub(super) fn selected_command<'a>(
+    commands: &[&'a SlashCommand],
+    selected: usize,
+) -> Option<&'a SlashCommand> {
+    commands.get(selected).copied()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CompletionAction<'a> {
+    Complete(&'a SlashCommand),
+    Execute(String),
+    Ignore,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SubmitAction {
+    Execute(String),
+    ContinueAfterCompletion,
+    Ignore,
+}
+
+pub(super) fn submit(
+    input: &mut String,
+    commands: &[&SlashCommand],
+    selected: &mut usize,
+) -> SubmitAction {
+    match completion_action(input, commands, *selected, false) {
+        CompletionAction::Complete(command) => {
+            *input = complete(command);
+            *selected = 0;
+            SubmitAction::ContinueAfterCompletion
+        }
+        CompletionAction::Execute(command) => {
+            input.clear();
+            *selected = 0;
+            SubmitAction::Execute(command)
+        }
+        CompletionAction::Ignore => SubmitAction::Ignore,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PointerAction<'a> {
+    Complete(&'a SlashCommand),
+    Execute(String),
+    Ignore,
+}
+
+pub(super) struct PointerInput<'a> {
+    pub input: &'a mut String,
+    pub selected: &'a mut usize,
+}
+
+pub(super) fn dispatch_pointer<'a>(
+    state: PointerInput<'_>,
+    commands: &[&'a SlashCommand],
+    index: usize,
+    has_session: bool,
+) -> PointerAction<'a> {
+    select_pointer(state.selected, index, commands.len());
+    match pointer_action(commands, index, has_session) {
+        PointerAction::Complete(command) => {
+            *state.input = complete(command);
+            *state.selected = 0;
+            PointerAction::Complete(command)
+        }
+        PointerAction::Execute(command) => {
+            state.input.clear();
+            *state.selected = 0;
+            PointerAction::Execute(command)
+        }
+        PointerAction::Ignore => PointerAction::Ignore,
+    }
+}
+
+pub(super) fn pointer_action<'a>(
+    commands: &[&'a SlashCommand],
+    index: usize,
+    has_session: bool,
+) -> PointerAction<'a> {
+    let Some(command) = commands.get(index).copied() else {
+        return PointerAction::Ignore;
+    };
+    if needs_args(command) {
+        return PointerAction::Complete(command);
+    }
+    if !has_session {
+        return PointerAction::Ignore;
+    }
+    PointerAction::Execute(format!("/{}", command.name))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DismissAction {
+    Ignore,
+    Clear,
+}
+
+pub(super) fn open_action(input: &str, control_p: bool, modal_open: bool) -> bool {
+    control_p && !modal_open && input.is_empty()
+}
+
+pub(super) fn open(input: &mut String, selected: &mut usize) {
+    input.push('/');
+    *selected = 0;
+}
+
+pub(super) fn dismiss_action(input: &str, escape: bool) -> DismissAction {
+    if escape && (is_open(input) || input.starts_with('/')) {
+        DismissAction::Clear
+    } else {
+        DismissAction::Ignore
+    }
+}
+
+pub(super) fn apply_dismiss(
+    action: DismissAction,
+    input: &mut String,
+    paste_preview: &mut Option<String>,
+    selected: &mut usize,
+) -> bool {
+    match action {
+        DismissAction::Ignore => false,
+        DismissAction::Clear => {
+            input.clear();
+            *paste_preview = None;
+            *selected = 0;
+            true
+        }
+    }
+}
+
+pub(super) fn completion_action<'a>(
+    input: &str,
+    commands: &[&'a SlashCommand],
+    selected: usize,
+    tab: bool,
+) -> CompletionAction<'a> {
+    if !input.starts_with('/') {
+        return CompletionAction::Ignore;
+    }
+    let selected_command = selected_command(commands, selected);
+    if tab {
+        return selected_command.map_or(CompletionAction::Ignore, CompletionAction::Complete);
+    }
+    if is_open(input)
+        && let Some(command) = selected_command
+    {
+        if needs_args(command) {
+            return CompletionAction::Complete(command);
+        }
+        return CompletionAction::Execute(format!("/{}", command.name));
+    }
+    CompletionAction::Execute(input.to_owned())
+}
+
+pub(super) fn move_selection_from_scroll(selected: usize, scroll_up: bool, count: usize) -> usize {
+    move_selection(
+        selected,
+        if scroll_up {
+            KeyCode::Up
+        } else {
+            KeyCode::Down
+        },
+        count,
+    )
+}
+
+pub(super) fn scroll_selection(selected: &mut usize, scroll_up: bool, count: usize) {
+    *selected = move_selection_from_scroll(*selected, scroll_up, count);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlashCommand {
     pub name: &'static str,
@@ -306,8 +561,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     cmd(
         "agents",
         &["subagents"],
-        "",
-        "List subagents for this session",
+        "[all]",
+        "Open active or all subagents for this session",
         "work",
     ),
     cmd(
@@ -521,6 +776,264 @@ pub fn keymap_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggestion_selection_clamps_navigation_and_pointer_indices() {
+        assert_eq!(clamp_selection(4, 0), 0);
+        assert_eq!(clamp_selection(4, 3), 2);
+        assert_eq!(move_selection(0, KeyCode::Up, 3), 0);
+        assert_eq!(move_selection(2, KeyCode::Down, 3), 2);
+        assert_eq!(move_selection(8, KeyCode::Down, 0), 0);
+        assert_eq!(move_selection_from_scroll(1, true, 3), 0);
+        assert_eq!(move_selection_from_scroll(1, false, 3), 2);
+        assert_eq!(move_selection_from_scroll(4, false, 0), 0);
+        assert_eq!(selection_from_pointer(7, 3), 2);
+        assert_eq!(selection_from_pointer(7, 0), 0);
+        let mut selected = 1;
+        select_pointer(&mut selected, 7, 3);
+        assert_eq!(selected, 2);
+        scroll_selection(&mut selected, true, 3);
+        assert_eq!(selected, 1);
+        scroll_selection(&mut selected, false, 0);
+        assert_eq!(selected, 0);
+        let commands = [&COMMANDS[0]];
+        assert_eq!(selected_command(&commands, 0), Some(&COMMANDS[0]));
+        assert_eq!(selected_command(&commands, 1), None);
+    }
+
+    #[test]
+    fn dismiss_clears_slash_input_preview_and_selection_only_for_escape() {
+        let mut input = "/help".to_owned();
+        let mut preview = Some("pasted".to_owned());
+        let mut selected = 3;
+        assert_eq!(dismiss_action(&input, false), DismissAction::Ignore);
+        assert_eq!(dismiss_action("ordinary", true), DismissAction::Ignore);
+        assert!(apply_dismiss(
+            dismiss_action(&input, true),
+            &mut input,
+            &mut preview,
+            &mut selected,
+        ));
+        assert!(input.is_empty());
+        assert!(preview.is_none());
+        assert_eq!(selected, 0);
+    }
+
+    #[test]
+    fn opening_requires_control_p_without_modal_and_empty_input() {
+        assert!(open_action("", true, false));
+        assert!(!open_action("", false, false));
+        assert!(!open_action("", true, true));
+        assert!(!open_action("draft", true, false));
+
+        let mut input = String::new();
+        let mut selected = 4;
+        open(&mut input, &mut selected);
+        assert_eq!(input, "/");
+        assert_eq!(selected, 0);
+    }
+
+    #[test]
+    fn navigation_only_claims_vertical_keys_while_suggestions_are_open() {
+        assert_eq!(
+            navigation_action("/", 0, KeyCode::Down, 3),
+            NavigationAction::Select(1)
+        );
+        assert_eq!(
+            navigation_action("draft", 0, KeyCode::Down, 3),
+            NavigationAction::Ignore
+        );
+        assert_eq!(
+            navigation_action("/", 0, KeyCode::Enter, 3),
+            NavigationAction::Ignore
+        );
+    }
+
+    #[test]
+    fn selection_sync_resets_on_token_change_then_clamps_to_results() {
+        let mut previous = "help".to_owned();
+        let mut selected = 2;
+        synchronize_selection(&mut previous, &mut selected, "/help", 3);
+        assert_eq!(selected, 2);
+        synchronize_selection(&mut previous, &mut selected, "/run", 2);
+        assert_eq!(previous, "run");
+        assert_eq!(selected, 0);
+        selected = 4;
+        synchronize_selection(&mut previous, &mut selected, "/run", 2);
+        assert_eq!(selected, 1);
+        synchronize_selection(&mut previous, &mut selected, "draft", 0);
+        assert_eq!(previous, "");
+        assert_eq!(selected, 0);
+    }
+
+    #[test]
+    fn keyboard_dispatch_commits_navigation_and_tab_completion_atomically() {
+        let commands = [&COMMANDS[0]];
+        let mut input = "/he".to_owned();
+        let mut selected = 4;
+        assert!(dispatch_keyboard(
+            KeyboardInput {
+                input: &mut input,
+                selected: &mut selected,
+            },
+            &commands,
+            KeyCode::Down,
+        ));
+        assert_eq!(selected, 0);
+        assert!(dispatch_keyboard(
+            KeyboardInput {
+                input: &mut input,
+                selected: &mut selected,
+            },
+            &commands,
+            KeyCode::Tab,
+        ));
+        assert_eq!(input, "/help ");
+        assert_eq!(selected, 0);
+
+        input = "draft".to_owned();
+        assert!(!dispatch_keyboard(
+            KeyboardInput {
+                input: &mut input,
+                selected: &mut selected,
+            },
+            &commands,
+            KeyCode::Down,
+        ));
+        assert!(!dispatch_keyboard(
+            KeyboardInput {
+                input: &mut input,
+                selected: &mut selected,
+            },
+            &commands,
+            KeyCode::Tab,
+        ));
+        assert_eq!(input, "draft");
+    }
+
+    #[test]
+    fn completion_action_preserves_tab_and_enter_semantics() {
+        let help = [&COMMANDS[0]];
+        assert!(matches!(
+            completion_action("/he", &help, 0, true),
+            CompletionAction::Complete(command) if command.name == "help"
+        ));
+        assert!(matches!(
+            completion_action("/he", &help, 0, false),
+            CompletionAction::Execute(command) if command == "/help"
+        ));
+
+        let read = COMMANDS
+            .iter()
+            .find(|command| command.name == "read")
+            .unwrap();
+        assert!(matches!(
+            completion_action("/rea", &[read], 0, false),
+            CompletionAction::Complete(command) if command.name == "read"
+        ));
+        assert!(matches!(
+            completion_action("plain text", &help, 0, false),
+            CompletionAction::Ignore
+        ));
+    }
+
+    #[test]
+    fn submit_commits_execute_and_completion_input_state() {
+        let quit = COMMANDS
+            .iter()
+            .find(|command| command.name == "quit")
+            .unwrap();
+        let read = COMMANDS
+            .iter()
+            .find(|command| command.name == "read")
+            .unwrap();
+        let mut input = "/qu".to_owned();
+        let mut selected = 0;
+        assert_eq!(
+            submit(&mut input, &[quit], &mut selected),
+            SubmitAction::Execute("/quit".to_owned())
+        );
+        assert!(input.is_empty());
+        assert_eq!(selected, 0);
+
+        input = "/rea".to_owned();
+        selected = 0;
+        assert_eq!(
+            submit(&mut input, &[read], &mut selected),
+            SubmitAction::ContinueAfterCompletion
+        );
+        assert_eq!(input, "/read ");
+        assert_eq!(selected, 0);
+
+        input = "plain".to_owned();
+        assert_eq!(
+            submit(&mut input, &[quit], &mut selected),
+            SubmitAction::Ignore
+        );
+        assert_eq!(input, "plain");
+    }
+
+    #[test]
+    fn pointer_action_preserves_argument_and_session_gates() {
+        let quit = COMMANDS
+            .iter()
+            .find(|command| command.name == "quit")
+            .unwrap();
+        let read = COMMANDS
+            .iter()
+            .find(|command| command.name == "read")
+            .unwrap();
+        assert!(matches!(
+            pointer_action(&[read], 0, false),
+            PointerAction::Complete(command) if command.name == "read"
+        ));
+        assert_eq!(pointer_action(&[quit], 0, false), PointerAction::Ignore);
+        assert_eq!(
+            pointer_action(&[quit], 0, true),
+            PointerAction::Execute("/quit".to_owned())
+        );
+        assert_eq!(pointer_action(&[quit], 1, true), PointerAction::Ignore);
+    }
+
+    #[test]
+    fn pointer_dispatch_commits_selection_and_input_for_each_action() {
+        let quit = COMMANDS
+            .iter()
+            .find(|command| command.name == "quit")
+            .unwrap();
+        let read = COMMANDS
+            .iter()
+            .find(|command| command.name == "read")
+            .unwrap();
+        let mut input = "/re".to_owned();
+        let mut selected = 7;
+        assert!(matches!(
+            dispatch_pointer(
+                PointerInput { input: &mut input, selected: &mut selected },
+                &[read], 0, false,
+            ),
+            PointerAction::Complete(command) if command.name == "read"
+        ));
+        assert_eq!(input, "/read ");
+        assert_eq!(selected, 0);
+
+        input = "/q".to_owned();
+        selected = 7;
+        assert_eq!(
+            dispatch_pointer(
+                PointerInput {
+                    input: &mut input,
+                    selected: &mut selected
+                },
+                &[quit],
+                0,
+                true,
+            ),
+            PointerAction::Execute("/quit".to_owned())
+        );
+        assert!(input.is_empty());
+        assert_eq!(selected, 0);
+    }
 
     #[test]
     fn bare_slash_keeps_catalog_order() {

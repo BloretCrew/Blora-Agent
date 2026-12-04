@@ -3,12 +3,13 @@
 
 //! Slash command execution and formatting.
 
-use super::slash_support::list_skills;
+use super::slash_outcome::steer_queued;
 use super::slash_support::{
     env_flag, goto_session, list_session_lines, memory_panel, mutate_task, open_session,
     queue_cron, queue_loop, queue_task, recall_cmd, remember_cmd, select_session, session_status,
     write_rules,
 };
+use super::slash_support::{list_skills, workspace_key};
 use super::*;
 
 pub(super) fn apply_theme(args: &str) -> SlashOutcome {
@@ -31,26 +32,46 @@ pub(super) fn split_slash(input: &str) -> (&str, &str) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn slash(
-    runtime: &Runtime,
-    approval_backend: &dyn approval_backend::ApprovalBackend,
-    session_usage_backend: &dyn session_usage::SessionUsageBackend,
-    display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
-    reduce_motion: &mut bool,
-    message_roles: &mut bool,
-    command: &str,
-    session_id: &SessionId,
-    permission_mode: &mut PermissionMode,
-    sessions: &mut Vec<blora_storage::SessionSummary>,
-    index: &mut usize,
-    workspace: &Path,
-    cancel: &CancelToken,
-    search: &mut Option<String>,
-    hide_tools: &mut bool,
-    model: &mut String,
-    provider: &mut String,
-) -> SlashOutcome {
+pub(super) struct SlashContext<'a> {
+    pub runtime: &'a Runtime,
+    pub approval_backend: &'a dyn approval_backend::ApprovalBackend,
+    pub session_usage_backend: &'a dyn session_usage::SessionUsageBackend,
+    pub display_preferences: &'a dyn display_preferences::DisplayPreferencesBackend,
+    pub reduce_motion: &'a mut bool,
+    pub message_roles: &'a mut bool,
+    pub command: &'a str,
+    pub session_id: &'a SessionId,
+    pub permission_mode: &'a mut PermissionMode,
+    pub sessions: &'a mut Vec<blora_storage::SessionSummary>,
+    pub index: &'a mut usize,
+    pub workspace: &'a Path,
+    pub cancel: &'a CancelToken,
+    pub search: &'a mut Option<String>,
+    pub hide_tools: &'a mut bool,
+    pub model: &'a mut String,
+    pub provider: &'a mut String,
+}
+
+pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
+    let SlashContext {
+        runtime,
+        approval_backend,
+        session_usage_backend,
+        display_preferences,
+        reduce_motion,
+        message_roles,
+        command,
+        session_id,
+        permission_mode,
+        sessions,
+        index,
+        workspace,
+        cancel,
+        search,
+        hide_tools,
+        model,
+        provider,
+    } = context;
     let (raw, args) = split_slash(command);
     let Some(spec) = slash::resolve(raw) else {
         return SlashOutcome::Status(format!("unknown command /{raw}  try /help"));
@@ -503,24 +524,10 @@ pub(super) fn slash(
                 )
             }
         }
-        "agents" => match runtime.list_subagents(session_id) {
-            Ok(rows) if rows.is_empty() => SlashOutcome::Status("no subagents".to_owned()),
-            Ok(rows) => panel(
-                "agents",
-                rows.into_iter()
-                    .map(|row| {
-                        format!(
-                            "{}  {}  {}  {}",
-                            row.id,
-                            row.role,
-                            row.status,
-                            row.summary.as_deref().unwrap_or("-")
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-            Err(err) => SlashOutcome::Status(err.to_string()),
+        "agents" => match args.trim() {
+            "" | "active" | "running" => SlashOutcome::AgentsPanel { show_all: false },
+            "all" => SlashOutcome::AgentsPanel { show_all: true },
+            _ => SlashOutcome::Status("usage: /agents [all]".to_owned()),
         },
         "steer-agent" => {
             let Some((id, message)) = args.split_once(char::is_whitespace) else {

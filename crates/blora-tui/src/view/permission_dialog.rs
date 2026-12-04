@@ -22,6 +22,12 @@ pub enum PermissionAction {
 }
 
 impl PermissionDialog {
+    pub fn hover(&mut self, index: usize) {
+        if !self.minimized && !self.confirm_bypass && index < PermissionMode::ALL.len() {
+            self.selected = index;
+        }
+    }
+
     pub fn bypass_warning() -> Self {
         let mut dialog = Self::new(PermissionMode::Yolo);
         dialog.confirm_bypass = true;
@@ -154,5 +160,38 @@ mod tests {
             PermissionAction::Close
         );
         assert_eq!(dialog.select(0), PermissionAction::None);
+    }
+
+    #[test]
+    fn mouse_selection_uses_the_same_bypass_confirmation_gate() {
+        let mut dialog = PermissionDialog::new(PermissionMode::Ask);
+        assert_eq!(
+            dialog.select(2),
+            PermissionAction::Apply(PermissionMode::Plan)
+        );
+        let mut bypass = PermissionDialog::new(PermissionMode::Ask);
+        assert_eq!(bypass.select(3), PermissionAction::None);
+        assert!(bypass.confirm_bypass);
+        assert_eq!(
+            bypass.key(crossterm::event::KeyCode::Char('y')),
+            PermissionAction::Apply(PermissionMode::Yolo)
+        );
+    }
+
+    #[test]
+    fn hover_selection_respects_minimize_confirmation_and_bounds() {
+        let mut dialog = PermissionDialog::new(PermissionMode::Ask);
+        dialog.hover(0);
+        assert_eq!(dialog.selected, 0);
+        dialog.minimized = true;
+        dialog.hover(1);
+        assert_eq!(dialog.selected, 0);
+        dialog.minimized = false;
+        dialog.confirm_bypass = true;
+        dialog.hover(1);
+        assert_eq!(dialog.selected, 0);
+        dialog.confirm_bypass = false;
+        dialog.hover(PermissionMode::ALL.len());
+        assert_eq!(dialog.selected, 0);
     }
 }

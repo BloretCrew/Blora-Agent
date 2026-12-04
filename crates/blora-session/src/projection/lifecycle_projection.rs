@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
+use blora_events::{EventEnvelope, KnownPayload};
+use blora_types::Result;
+
+use super::run_projection::apply_run_transition;
+use super::{SessionProjection, TranscriptItem};
+
+pub(super) fn apply_lifecycle_event(
+    projection: &mut SessionProjection,
+    event: &EventEnvelope,
+    payload: &KnownPayload,
+) -> Result<()> {
+    if matches!(payload, KnownPayload::ContextCompactionCompleted(_)) {
+        projection.compaction_count += 1;
+    }
+    if matches!(
+        payload,
+        KnownPayload::RunCompleted(_) | KnownPayload::RunFailed(_) | KnownPayload::RunCancelled(_)
+    ) {
+        projection.pending_input = None;
+    }
+    apply_run_transition(projection, event, payload)?;
+    if matches!(
+        payload,
+        KnownPayload::ContextCompactionCompleted(_) | KnownPayload::CheckpointCreated(_)
+    ) {
+        projection.transcript.push(TranscriptItem::System {
+            summary: payload.event_type().to_owned(),
+            event_id: event.event_id.clone(),
+        });
+    }
+    Ok(())
+}

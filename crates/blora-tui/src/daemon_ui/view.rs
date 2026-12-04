@@ -3,8 +3,272 @@
 
 //! Safe display formatting for daemon event and run status records.
 
-use crate::daemon_client::{RunRequestStatus, SessionSnapshot};
+use super::editor::{DaemonDocument, DaemonFilePreview};
+pub(super) use super::presentation::run_request_notice;
+use super::presentation::{InputState, PageState, input_text, input_title, page_title};
+use super::sessions::ViewerSessionRow;
+use super::state::show_transcript;
+use super::usage_view::{UsageViewState, daemon_usage_lines};
+use crate::daemon_client::SessionSnapshot;
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::{Color, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use serde_json::Value;
+
+pub(super) struct DaemonViewState<'a> {
+    pub selected: usize,
+    pub sessions: &'a [ViewerSessionRow],
+    pub lease_open: bool,
+    pub mode_picker: Option<usize>,
+    pub session_mode: Option<&'a str>,
+    pub usage_view: Option<&'a UsageViewState>,
+    pub git_view: Option<&'a [String]>,
+    pub git_sync_mode: u8,
+    pub git_commit_mode: u8,
+    pub file_document: Option<&'a DaemonDocument>,
+    pub file_browser: bool,
+    pub file_preview: Option<&'a DaemonFilePreview>,
+    pub workspace_entries: &'a [String],
+    pub workspace_selection: usize,
+    pub transcript_lines: &'a [Line<'static>],
+    pub search_mode: bool,
+    pub input_mode: bool,
+    pub creating_session: bool,
+    pub checking_request: bool,
+    pub pending_answer: bool,
+    pub steer_mode: bool,
+    pub mock_run: bool,
+    pub search_query: &'a str,
+    pub prompt: &'a str,
+    pub message: &'a str,
+}
+
+pub(super) fn draw_page(frame: &mut ratatui::Frame<'_>, state: &DaemonViewState<'_>) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(3)])
+        .split(frame.area());
+    let show_transcript = show_transcript(
+        state.lease_open,
+        state.mode_picker.is_some(),
+        state.usage_view.is_some(),
+        state.git_view.is_some(),
+        state.file_document.is_some(),
+        state.file_browser,
+    );
+    let items = if show_transcript {
+        Vec::new()
+    } else if let Some(selected_mode) = state.mode_picker {
+        crate::view::MODE_OPTIONS
+            .iter()
+            .enumerate()
+            .map(|(index, option)| {
+                let marker = if state.session_mode == Some(option.mode.as_str()) {
+                    "●"
+                } else {
+                    "○"
+                };
+                ListItem::new(format!(
+                    "{marker} {} · {}",
+                    option.title, option.description
+                ))
+                .style(if index == selected_mode {
+                    Style::default().fg(Color::Black).bg(Color::Cyan)
+                } else {
+                    Style::default()
+                })
+            })
+            .collect::<Vec<_>>()
+    } else if let Some((activity, page, range, scroll)) = state.usage_view {
+        daemon_usage_lines(
+            activity,
+            *page,
+            *range,
+            chunks[0].width,
+            chunks[0].height,
+            *scroll,
+        )
+        .into_iter()
+        .map(ListItem::new)
+        .collect()
+    } else if let Some(lines) = state.git_view {
+        lines.iter().cloned().map(ListItem::new).collect()
+    } else if let Some(document) = state.file_document {
+        document
+            .visible_lines(chunks[0].height.saturating_sub(2) as usize)
+            .map(|(line, has_cursor)| {
+                if has_cursor {
+                    ListItem::new(format!("{line}  ◀"))
+                } else {
+                    ListItem::new(line)
+                }
+            })
+            .collect()
+    } else if state.file_browser {
+        if let Some(preview) = state.file_preview {
+            std::iter::once(ListItem::new(format!(
+                "{}  [e 编辑 · Enter 返回]",
+                preview.path
+            )))
+            .chain(preview.lines.iter().cloned().map(ListItem::new))
+            .collect()
+        } else {
+            state
+                .workspace_entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    ListItem::new(entry.clone()).style(if index == state.workspace_selection {
+                        Style::default().fg(Color::Black).bg(Color::Cyan)
+                    } else {
+                        Style::default()
+                    })
+                })
+                .collect()
+        }
+    } else {
+        state
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| {
+                let title = session.title.as_deref().unwrap_or("(无标题)");
+                let snippet = session.displayed_preview();
+                let line = if snippet.is_empty() {
+                    format!("{title}  {}  {}", session.displayed_status(), session.id)
+                } else {
+                    format!("{title}  {snippet}  {}", session.id)
+                };
+                ListItem::new(line).style(if index == state.selected {
+                    Style::default().fg(Color::Black).bg(Color::Cyan)
+                } else {
+                    Style::default()
+                })
+            })
+            .collect()
+    };
+    let selected_session_archived = state
+        .sessions
+        .get(state.selected)
+        .is_some_and(|session| session.status.as_deref() == Some("archived"));
+    let title = page_title(&PageState {
+        mode_picker: state.mode_picker.is_some(),
+        usage_view: state.usage_view.is_some(),
+        file_document: state.file_document.is_some(),
+        git_sync_mode: state.git_sync_mode,
+        git_commit_mode: state.git_commit_mode,
+        git_view: state.git_view.is_some(),
+        file_browser: state.file_browser,
+        session_attached: state.lease_open,
+        search_mode: state.search_mode,
+        selected_session_archived,
+    });
+    if show_transcript {
+        let inner = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .inner(chunks[0]);
+        frame.render_widget(
+            Block::default().title(title).borders(Borders::ALL),
+            chunks[0],
+        );
+        crate::conversation::render_readonly_lines(
+            frame,
+            inner,
+            state.transcript_lines,
+            0,
+            None,
+            &crate::theme::Theme::current(),
+        );
+    } else {
+        frame.render_widget(
+            List::new(items).block(Block::default().title(title).borders(Borders::ALL)),
+            chunks[0],
+        );
+    }
+    let input_state = InputState {
+        usage_page: state.usage_view.map(|(_, page, _, _)| *page),
+        usage_range: state.usage_view.map_or(0, |(_, _, range, _)| *range),
+        search_mode: state.search_mode,
+        input_mode: state.input_mode,
+        git_commit_mode: state.git_commit_mode,
+        creating_session: state.creating_session,
+        checking_request: state.checking_request,
+        pending_answer: state.pending_answer,
+        steer_mode: state.steer_mode,
+        mock_run: state.mock_run,
+    };
+    frame.render_widget(
+        Paragraph::new(input_text(
+            &input_state,
+            state.search_query,
+            state.prompt,
+            state.message,
+        ))
+        .block(Block::default().borders(Borders::ALL).title(input_title(
+            state.usage_view.is_some(),
+            state.search_mode,
+            state.input_mode,
+        ))),
+        chunks[1],
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderer_keeps_empty_session_page_drawable() {
+        let backend = ratatui::backend::TestBackend::new(40, 12);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_page(
+                    frame,
+                    &DaemonViewState {
+                        selected: 0,
+                        sessions: &[],
+                        lease_open: false,
+                        mode_picker: None,
+                        session_mode: None,
+                        usage_view: None,
+                        git_view: None,
+                        git_sync_mode: 0,
+                        git_commit_mode: 0,
+                        file_document: None,
+                        file_browser: false,
+                        file_preview: None,
+                        workspace_entries: &[],
+                        workspace_selection: 0,
+                        transcript_lines: &[],
+                        search_mode: false,
+                        input_mode: false,
+                        creating_session: false,
+                        checking_request: false,
+                        pending_answer: false,
+                        steer_mode: false,
+                        mock_run: true,
+                        search_query: "",
+                        prompt: "",
+                        message: "empty",
+                    },
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        assert!(buffer.content().iter().any(|cell| cell.symbol() == "e"));
+    }
+}
+
+pub(super) fn session_projection_lines(
+    snapshot: &SessionSnapshot,
+    width: usize,
+) -> Vec<Line<'static>> {
+    crate::session_snapshot_view::SessionDisplaySnapshot::from_daemon(snapshot)
+        .transcript_ratatui_lines(width, &crate::theme::Theme::current())
+}
 
 pub(super) fn event_display_line(sequence: u64, event: &Value) -> String {
     let kind = event["type"].as_str().unwrap_or("event");
@@ -37,55 +301,6 @@ pub(super) fn event_display_line(sequence: u64, event: &Value) -> String {
         format!("[{sequence}] {kind}")
     } else {
         format!("[{sequence}] {kind}: {summary}")
-    }
-}
-
-pub(super) fn run_request_notice(status: &RunRequestStatus) -> String {
-    if status.status == "interrupted" {
-        let base = format!(
-            "request {}: interrupted (RunId: {}). 结果及副作用未知；",
-            status.request_id,
-            status.run_id.as_deref().unwrap_or("unknown")
-        );
-        if let Some(guidance) = &status.recovery_guidance {
-            let checks = guidance.checks.join("; ");
-            let tools = guidance
-                .recorded_tools
-                .iter()
-                .map(|tool| {
-                    format!(
-                        "#{} {} {} — {}",
-                        tool.sequence,
-                        tool.tool.as_deref().unwrap_or("unknown tool"),
-                        tool.event,
-                        tool.verification_focus
-                    )
-                })
-                .collect::<Vec<_>>();
-            format!(
-                "{base} outcome={}, automatic_replay={}. 检查：{}。{}。记录的工具事件（不证明副作用）：{}。不要重试旧 ID，也不要宣称 exactly-once。",
-                guidance.outcome,
-                guidance.automatic_replay,
-                checks,
-                guidance.next_step,
-                if tools.is_empty() {
-                    "无/RunId未知".to_owned()
-                } else {
-                    tools.join("; ")
-                }
-            )
-        } else {
-            format!(
-                "{base}先检查 canonical history/tool details，再核对工作区与外部系统；只有用户决定继续后才用新 request ID 提交。不要重试旧 ID，也不要宣称 exactly-once。"
-            )
-        }
-    } else {
-        format!(
-            "request {}: {} (RunId: {}).",
-            status.request_id,
-            status.status,
-            status.run_id.as_deref().unwrap_or("unknown")
-        )
     }
 }
 

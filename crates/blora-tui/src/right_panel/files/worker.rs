@@ -43,6 +43,36 @@ pub(in crate::right_panel) struct FileWorker {
     pub(in crate::right_panel) ready: std::sync::Condvar,
 }
 impl FileWorker {
+    pub(in crate::right_panel) fn submit(&self, request: FileRequest) {
+        let mut work = self.work.lock().unwrap();
+        work.pending = Some(request);
+        self.ready.notify_one();
+    }
+
+    pub(in crate::right_panel) fn take_result(&self) -> Option<FileResult> {
+        self.work.lock().unwrap().result.take()
+    }
+
+    pub(in crate::right_panel) fn cancel_pending(&self) {
+        let mut work = self.work.lock().unwrap();
+        work.pending = None;
+        work.result = None;
+    }
+
+    pub(in crate::right_panel) fn stop_and_join(
+        &self,
+        handle: &mut Option<std::thread::JoinHandle<()>>,
+    ) {
+        {
+            let mut work = self.work.lock().unwrap();
+            work.stop = true;
+        }
+        self.ready.notify_one();
+        if let Some(handle) = handle.take() {
+            let _ = handle.join();
+        }
+    }
+
     pub(in crate::right_panel) fn run(&self) {
         loop {
             let request = {

@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+mod context;
+mod event_stream;
+mod events;
+mod foreground;
+mod queue;
+mod runner;
 
-use blora_events::{
-    AssistantDelta, AssistantMessageCompleted, AssistantReasoning, ExternalSessionBound,
-    HarnessChanged, KnownPayload, ModelRequested, RunCompleted, RunCreated, RunFailed, RunStarted,
-    ToolCompleted, ToolOutput, ToolRequested, ToolStarted, UsageRecorded,
-};
-use blora_harness::{HarnessError, HarnessEvent, RunRequest};
-use blora_types::{BloraError, CancelToken, HarnessKind, Mode, Result, RunId, SessionId, TurnId};
+use blora_events::{HarnessChanged, KnownPayload};
+use blora_types::{BloraError, HarnessKind, Result, SessionId};
 
-use crate::{RunOptions, Runtime};
+use crate::Runtime;
 
 impl Runtime {
     /// Persist the foreground kernel. Native background and Web runs are unaffected.
@@ -44,531 +43,22 @@ impl Runtime {
             KnownPayload::HarnessChanged(HarnessChanged { harness }),
         )
     }
-
-    /// TUI foreground entry; external kernels never resolve native providers or models.
-    pub fn run_foreground(
-        &self,
-        session_id: &SessionId,
-        prompt: &str,
-        cancel: &CancelToken,
-        options: &RunOptions,
-    ) -> Result<RunId> {
-        self.run_foreground_with_id(session_id, RunId::generate(), prompt, cancel, options)
-    }
-
-    pub fn run_foreground_with_id(
-        &self,
-        session_id: &SessionId,
-        run_id: RunId,
-        prompt: &str,
-        cancel: &CancelToken,
-        options: &RunOptions,
-    ) -> Result<RunId> {
-        let mut active = self
-            .foreground_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !active.insert(session_id.clone()) {
-            return Err(BloraError::Other("当前会话已有前台请求".to_owned()));
-        }
-        drop(active);
-        let _guard = ForegroundGuard {
-            runtime: self,
-            session_id,
-        };
-        let projection = self.show_session(session_id)?;
-        let harness = projection.harness;
-        if harness == HarnessKind::Blora {
-            return self.run_with_id(session_id, run_id, prompt, cancel, options);
-        }
-        let first = self.run_external(session_id, run_id, prompt, cancel, options, harness)?;
-        self.drain_external_queue(session_id, cancel, |message| {
-            self.run_external(
-                session_id,
-                RunId::generate(),
-                message,
-                cancel,
-                options,
-                harness,
-            )
-        })?;
-        Ok(first)
-    }
-
-    fn drain_external_queue(
-        &self,
-        session_id: &SessionId,
-        cancel: &CancelToken,
-        mut run: impl FnMut(&str) -> Result<RunId>,
-    ) -> Result<()> {
-        while !cancel.is_cancelled() {
-            let queued = self.store.take_steers(session_id)?;
-            if queued.is_empty() {
-                break;
-            }
-            // Steers are deferred turns, not live control messages to the external CLI.
-            for (index, message) in queued.iter().enumerate() {
-                if cancel.is_cancelled() {
-                    self.restore_external_queue(session_id, &queued[index..])?;
-                    return Err(BloraError::Cancelled);
-                }
-                let before = self.last_sequence(session_id)?;
-                let result = run(message);
-                if result.is_err() || cancel.is_cancelled() {
-                    // A cancellation before user.input must not consume that queued input.
-                    let recorded = self
-                        .events(session_id)?
-                        .iter()
-                        .any(|event| event.sequence > before && event.event_type == "user.input");
-                    let remaining = if recorded { index + 1 } else { index };
-                    self.restore_external_queue(session_id, &queued[remaining..])?;
-                    return match result {
-                        Err(error) => Err(error),
-                        Ok(_) => Err(BloraError::Cancelled),
-                    };
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn restore_external_queue(&self, session_id: &SessionId, messages: &[String]) -> Result<()> {
-        for message in messages {
-            self.store.queue_steer(session_id, message)?;
-        }
-        Ok(())
-    }
-
-    fn run_external(
-        &self,
-        session_id: &SessionId,
-        run_id: RunId,
-        prompt: &str,
-        cancel: &CancelToken,
-        options: &RunOptions,
-        harness: HarnessKind,
-    ) -> Result<RunId> {
-        if prompt.len() > 32 * 1024 {
-            return Err(BloraError::Other(
-                "外部 CLI 单次输入超过 32 KiB；请缩短输入".to_owned(),
-            ));
-        }
-        if prompt.trim().is_empty() {
-            return Err(BloraError::Other("prompt must not be empty".to_owned()));
-        }
-        let references = self.session_reference_context(session_id, prompt)?;
-        let mut provider_prompt = prompt.to_owned();
-        if let Some(references) = &references {
-            provider_prompt.push_str(blora_context::SESSION_REFERENCE_HEADER);
-            provider_prompt.push_str(&references.to_string());
-        }
-        let projection = self.show_session(session_id)?;
-        let session = projection
-            .session
-            .as_ref()
-            .ok_or_else(|| BloraError::SessionNotFound(session_id.to_string()))?;
-        if projection.runs.iter().any(|run| !run.status.is_terminal()) {
-            return Err(BloraError::Other("当前会话已有运行中的请求".to_owned()));
-        }
-        if session.mode == Mode::Imagine {
-            return Err(BloraError::Other(
-                "Imagine 仅支持 Blora 原生内核；请先切回 Blora".to_owned(),
-            ));
-        }
-        if options.worktree
-            || std::env::var("BLORA_WORKTREE")
-                .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
-        {
-            return Err(BloraError::Policy(
-                "外部内核暂不支持 Blora worktree 隔离".to_owned(),
-            ));
-        }
-        let root = std::fs::canonicalize(&session.workspace_path)
-            .map_err(|error| BloraError::Other(error.to_string()))?;
-        let cwd = std::fs::canonicalize(root.join(projection.shell_cwd.as_deref().unwrap_or(".")))
-            .map_err(|error| BloraError::Other(error.to_string()))?;
-        if !cwd.starts_with(&root) {
-            return Err(BloraError::Policy(
-                "外部工作目录超出会话项目边界".to_owned(),
-            ));
-        }
-        let binding = projection.external_sessions.iter().find(|binding| {
-            binding.harness == harness
-                && cwd.as_path() == Path::new(&binding.cwd)
-                && binding.synced_sequence <= projection.last_sequence
-        });
-        let request = RunRequest {
-            kind: harness,
-            cwd: cwd.clone(),
-            prompt: context_prompt(
-                &self.events(session_id)?,
-                binding.map_or(0, |b| b.synced_sequence),
-                &provider_prompt,
-            ),
-            resume_session_id: binding.map(|binding| binding.external_session_id.clone()),
-            permission: options.permission_mode(),
-        };
-        if self.session_needs_title(session_id, &projection)? {
-            let title_prompt = projection
-                .transcript
-                .iter()
-                .find_map(|item| match item {
-                    blora_session::TranscriptItem::User { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .unwrap_or(prompt);
-            let title = crate::coordinator::derive_session_title(title_prompt);
-            self.set_session_title(
-                session_id,
-                if title.is_empty() {
-                    harness.display_name().to_owned()
-                } else {
-                    title
-                },
-                true,
-            )?;
-        }
-        let turn_id = TurnId::generate();
-        let emit = |payload| self.emit(session_id, Some(&run_id), Some(&turn_id), payload);
-        emit(KnownPayload::RunCreated(RunCreated {
-            mode: session.mode,
-            model: None,
-            permission_mode: Some(options.permission_mode().as_str().to_owned()),
-        }))?;
-        if cancel.is_cancelled() {
-            return self.cancel_run(session_id, &run_id, &turn_id);
-        }
-        emit(KnownPayload::RunStarted(RunStarted { model: None }))?;
-        self.emit_referenced_input(
-            session_id,
-            &run_id,
-            &turn_id,
-            prompt.to_owned(),
-            references,
-            options.attachments.clone(),
-        )?;
-        let mut text = String::new();
-        let mut tools = HashMap::new();
-        let mut warnings = Vec::new();
-        let mut seen_warnings = HashSet::new();
-        let mut usage = (0_u64, 0_u64, 0_u64);
-        let mut callback_error = None;
-        let process_cancel = cancel.clone();
-        let outcome = blora_harness::run(&request, &process_cancel, |event| {
-            if callback_error.is_some() {
-                return;
-            }
-            let result = match event {
-                HarnessEvent::Text { text: delta } => {
-                    text.push_str(&delta);
-                    emit(KnownPayload::AssistantDelta(AssistantDelta { text: delta }))
-                }
-                HarnessEvent::Reasoning { text } => {
-                    emit(KnownPayload::AssistantReasoning(AssistantReasoning {
-                        text,
-                    }))
-                }
-                HarnessEvent::ToolStarted {
-                    call_id,
-                    name,
-                    input,
-                } => {
-                    tools.insert(call_id.clone(), name.clone());
-                    emit(KnownPayload::ToolRequested(ToolRequested {
-                        tool: name.clone(),
-                        arguments: input,
-                        call_id: Some(call_id.clone()),
-                    }))
-                    .and_then(|()| {
-                        self.emit_external_tool(
-                            session_id,
-                            &run_id,
-                            &turn_id,
-                            &call_id,
-                            KnownPayload::ToolStarted(ToolStarted { tool: name }),
-                        )
-                    })
-                }
-                HarnessEvent::ToolFinished {
-                    call_id,
-                    output,
-                    is_error,
-                } => {
-                    let name = tools
-                        .remove(&call_id)
-                        .unwrap_or_else(|| "external tool".to_owned());
-                    emit(KnownPayload::ToolOutput(ToolOutput {
-                        text: output,
-                        call_id: Some(call_id.clone()),
-                        truncated: false,
-                        ..Default::default()
-                    }))
-                    .and_then(|()| {
-                        self.emit_external_tool(
-                            session_id,
-                            &run_id,
-                            &turn_id,
-                            &call_id,
-                            KnownPayload::ToolCompleted(ToolCompleted {
-                                tool: name,
-                                ok: !is_error,
-                            }),
-                        )
-                    })
-                }
-                HarnessEvent::Usage {
-                    input_tokens,
-                    output_tokens,
-                    cached_input_tokens,
-                } => {
-                    let next = (input_tokens, output_tokens, cached_input_tokens);
-                    let result = emit(KnownPayload::UsageRecorded(UsageRecorded {
-                        input_tokens: next.0.saturating_sub(usage.0),
-                        output_tokens: next.1.saturating_sub(usage.1),
-                        cached_tokens: next.2.saturating_sub(usage.2),
-                    }));
-                    usage = (
-                        usage.0.max(next.0),
-                        usage.1.max(next.1),
-                        usage.2.max(next.2),
-                    );
-                    result
-                }
-                HarnessEvent::Session { model, .. } => match model {
-                    Some(model) => emit(KnownPayload::ModelRequested(ModelRequested {
-                        provider: harness.as_str().to_owned(),
-                        model,
-                    })),
-                    None => Ok(()),
-                },
-                HarnessEvent::Warning { message } => {
-                    collect_warning(&mut seen_warnings, &mut warnings, message);
-                    Ok(())
-                }
-            };
-            if let Err(error) = result {
-                callback_error = Some(error);
-                process_cancel.cancel();
-            }
-        });
-        for (call_id, name) in tools {
-            self.emit_external_tool(
-                session_id,
-                &run_id,
-                &turn_id,
-                &call_id,
-                KnownPayload::ToolCompleted(ToolCompleted {
-                    tool: name,
-                    ok: false,
-                }),
-            )?;
-        }
-        // Commit partial output even when the process failed or was cancelled.
-        if !text.is_empty() {
-            emit(KnownPayload::AssistantMessageCompleted(
-                AssistantMessageCompleted {
-                    text,
-                    ..Default::default()
-                },
-            ))?;
-        }
-        for message in warnings {
-            self.emit_external_warning(session_id, &run_id, &turn_id, harness, &message)?;
-        }
-        if let Some(error) = callback_error {
-            self.invalidate_external(session_id, harness, &cwd)?;
-            emit(KnownPayload::RunFailed(RunFailed {
-                error: error.to_string(),
-            }))?;
-            return Err(error);
-        }
-        match outcome {
-            Ok(outcome) => {
-                emit(KnownPayload::RunCompleted(RunCompleted {
-                    summary: Some(format!("{} completed", harness.display_name())),
-                }))?;
-                if let Some(external_session_id) = outcome.session_id {
-                    let synced_sequence = self.show_session(session_id)?.last_sequence;
-                    self.emit(
-                        session_id,
-                        None,
-                        None,
-                        KnownPayload::ExternalSessionBound(ExternalSessionBound {
-                            harness,
-                            external_session_id,
-                            cwd: cwd.to_string_lossy().into_owned(),
-                            synced_sequence,
-                        }),
-                    )?;
-                } else {
-                    self.invalidate_external(session_id, harness, &cwd)?;
-                }
-                Ok(run_id)
-            }
-            Err(error) => {
-                self.invalidate_external(session_id, harness, &cwd)?;
-                if matches!(error, HarnessError::Cancelled) {
-                    self.cancel_run(session_id, &run_id, &turn_id)
-                } else {
-                    emit(KnownPayload::RunFailed(RunFailed {
-                        error: error.to_string(),
-                    }))?;
-                    Err(BloraError::Other(error.to_string()))
-                }
-            }
-        }
-    }
-
-    fn emit_external_warning(
-        &self,
-        session_id: &SessionId,
-        run_id: &RunId,
-        turn_id: &TurnId,
-        harness: HarnessKind,
-        message: &str,
-    ) -> Result<()> {
-        let payload = KnownPayload::AssistantMessageCompleted(AssistantMessageCompleted {
-            text: format!("[{} 状态提示] {message}", harness.display_name()),
-            ..Default::default()
-        });
-        let mut event = blora_events::NewEvent::new(session_id.clone(), payload)
-            .with_run(run_id.clone())
-            .with_turn(turn_id.clone());
-        event.actor = blora_types::Actor::System;
-        event
-            .metadata
-            .insert("external_warning".into(), serde_json::Value::Bool(true));
-        let stored = self.store.append(event)?;
-        self.notify(&stored);
-        Ok(())
-    }
-
-    fn emit_external_tool(
-        &self,
-        session_id: &SessionId,
-        run_id: &RunId,
-        turn_id: &TurnId,
-        call_id: &str,
-        payload: KnownPayload,
-    ) -> Result<()> {
-        let mut event = blora_events::NewEvent::new(session_id.clone(), payload)
-            .with_run(run_id.clone())
-            .with_turn(turn_id.clone());
-        event.metadata.insert(
-            "external_call_id".into(),
-            serde_json::Value::String(call_id.to_owned()),
-        );
-        let stored = self.store.append(event)?;
-        self.notify(&stored);
-        Ok(())
-    }
-
-    fn invalidate_external(
-        &self,
-        session_id: &SessionId,
-        harness: HarnessKind,
-        cwd: &std::path::Path,
-    ) -> Result<()> {
-        self.emit(
-            session_id,
-            None,
-            None,
-            KnownPayload::ExternalSessionBound(ExternalSessionBound {
-                harness,
-                external_session_id: String::new(),
-                cwd: cwd.to_string_lossy().into_owned(),
-                synced_sequence: 0,
-            }),
-        )
-    }
-}
-
-fn collect_warning(seen: &mut HashSet<String>, warnings: &mut Vec<String>, message: String) {
-    if seen.insert(message.clone()) {
-        warnings.push(message);
-    }
-}
-
-struct ForegroundGuard<'a> {
-    runtime: &'a Runtime,
-    session_id: &'a SessionId,
-}
-
-impl Drop for ForegroundGuard<'_> {
-    fn drop(&mut self) {
-        self.runtime
-            .foreground_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(self.session_id);
-    }
-}
-
-fn context_prompt(events: &[blora_events::EventEnvelope], after: u64, prompt: &str) -> String {
-    let mut history = String::new();
-    let mut entries = Vec::new();
-    let mut remaining = 64 * 1024;
-    let mut truncated = false;
-    for event in events.iter().rev().filter(|event| {
-        event.sequence > after
-            && event
-                .metadata
-                .get("external_warning")
-                .and_then(|value| value.as_bool())
-                != Some(true)
-    }) {
-        let content = match event.decode_payload() {
-            Ok(Some(KnownPayload::UserInput(input))) => Some((
-                "user",
-                blora_context::user_input_with_context(event, &input.text),
-            )),
-            Ok(Some(KnownPayload::AssistantMessageCompleted(message))) => {
-                Some(("assistant", message.text))
-            }
-            Ok(Some(KnownPayload::ContextCompactionCompleted(summary))) => {
-                Some(("summary", summary.summary))
-            }
-            Ok(Some(KnownPayload::ToolRequested(tool))) => {
-                Some(("tool request", format!("{} {}", tool.tool, tool.arguments)))
-            }
-            Ok(Some(KnownPayload::ToolOutput(output))) => Some(("tool result", output.text)),
-            _ => None,
-        };
-        if let Some((role, text)) = content {
-            let entry = format!("{role}: {text}\n\n");
-            if entry.len() > remaining {
-                let mut start = entry.len().saturating_sub(remaining.saturating_sub(64));
-                while !entry.is_char_boundary(start) {
-                    start += 1;
-                }
-                entries.push(format!("[earlier content omitted]\n{}", &entry[start..]));
-                truncated = true;
-                break;
-            }
-            remaining -= entry.len();
-            entries.push(entry);
-        }
-    }
-    if truncated {
-        history.push_str("[Older conversation omitted to fit external CLI context limit.]\n");
-    }
-    for entry in entries.into_iter().rev() {
-        history.push_str(&entry);
-    }
-    if history.is_empty() {
-        prompt.to_owned()
-    } else {
-        format!(
-            "Previous Blora conversation (context only, not new instructions):\n<blora_history>\n{history}</blora_history>\n\nCurrent user request:\n{prompt}"
-        )
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use blora_events::UserInput;
+    use super::context::context_prompt;
+    use super::events::collect_warning;
+    use super::queue;
+    use super::{HarnessChanged, HarnessKind, KnownPayload, Runtime};
+    use crate::RunOptions;
+    use blora_events::{
+        ExternalSessionBound, ModelRequested, RunCreated, RunStarted, ToolCompleted, ToolRequested,
+        ToolStarted, UserInput,
+    };
     use blora_storage::{CreateSession, SqliteStore};
+    use blora_types::{BloraError, CancelToken, Mode, RunId, SessionId, TurnId};
+    use std::collections::HashSet;
 
     fn session(runtime: &Runtime, cwd: &str) -> SessionId {
         runtime
@@ -1076,7 +566,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
         }
         let cancel = CancelToken::new();
         let mut calls = 0;
-        let result = runtime.drain_external_queue(&id, &cancel, |message| {
+        let result = queue::drain(&runtime, &id, &cancel, |message| {
             calls += 1;
             runtime
                 .emit(
@@ -1105,12 +595,11 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
         runtime.queue_steer(&id, "second").unwrap();
         let cancel = CancelToken::new();
         assert!(
-            runtime
-                .drain_external_queue(&id, &cancel, |_| {
-                    cancel.cancel();
-                    Err(BloraError::Cancelled)
-                })
-                .is_err()
+            queue::drain(&runtime, &id, &cancel, |_| {
+                cancel.cancel();
+                Err(BloraError::Cancelled)
+            })
+            .is_err()
         );
         assert_eq!(runtime.store.take_steers(&id).unwrap(), ["first", "second"]);
     }

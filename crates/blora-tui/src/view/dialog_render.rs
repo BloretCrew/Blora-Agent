@@ -4,6 +4,30 @@
 //! Rendering for provider, tool, source-control, and login dialogs.
 
 use super::*;
+mod auth_dialog;
+mod git_format;
+
+pub fn render_passport_dialog(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    dialog: &PassportDialog,
+    pointer: Option<(u16, u16)>,
+    theme: &Theme,
+) -> HitMap {
+    auth_dialog::render_passport_dialog(frame, area, dialog, pointer, theme)
+}
+
+pub(super) fn git_feedback_lines(feedback: Option<&str>, width: usize) -> Vec<String> {
+    git_format::feedback_lines(feedback, width)
+}
+
+pub(super) fn git_diff_style(line: &str, theme: &Theme) -> Style {
+    git_format::diff_style(line, theme)
+}
+
+pub(super) fn git_graph_lines(log: &str, theme: &Theme) -> Vec<Line<'static>> {
+    git_format::graph_lines(log, theme)
+}
 
 fn paint_dialog_chrome(frame: &mut Frame<'_>, area: Rect, theme: &Theme) -> Rect {
     frame.render_widget(Clear, area);
@@ -79,92 +103,6 @@ fn paint_traffic_title(
         Paragraph::new(Line::from(title_line)).style(theme.base()),
         title_row,
     );
-}
-
-pub fn render_passport_dialog(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    dialog: &PassportDialog,
-    pointer: Option<(u16, u16)>,
-    theme: &Theme,
-) -> HitMap {
-    let mut hits = HitMap::default();
-    const DIALOG_HEIGHT: u16 = 8;
-    const MIN_WIDTH: u16 = 46;
-    if area.width < 20 || area.height < DIALOG_HEIGHT {
-        return hits;
-    }
-    let uri_width = dialog.verification_uri.width() as u16;
-    let dialog_width = (uri_width + 8).clamp(MIN_WIDTH, area.width.saturating_sub(4));
-    let Some(frame_y) = dialog_outer(area, dialog_width, DIALOG_HEIGHT, false, false) else {
-        return hits;
-    };
-    let inner = paint_dialog_frame(
-        frame,
-        frame_y,
-        &i18n::tr("dialog.passport_login", "Bloret PassPort 登录"),
-        pointer,
-        theme,
-        &mut hits,
-    );
-
-    let rows: [Rect; 5] = split_dialog_rows(inner, DIALOG_HEIGHT - 2);
-    let wrap_width = inner.width.saturating_sub(2) as usize;
-
-    // Row 1: instructions.
-    let instructions = wrap_text(
-        &i18n::tr(
-            "passport.instructions",
-            "在浏览器打开下面的链接并输入设备码，授权后这里会自动登录。",
-        ),
-        wrap_width,
-    );
-    let mut instruction_lines: Vec<Line> = instructions
-        .into_iter()
-        .map(|line| Line::from(Span::styled(line, theme.mute())))
-        .collect();
-    instruction_lines.resize(rows[1].height as usize, Line::default());
-    frame.render_widget(
-        Paragraph::new(instruction_lines).style(theme.base()),
-        rows[1],
-    );
-
-    // Row 2: the device code, dimmed like the rest of the body.
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            ellipsize(&dialog.user_code, rows[2].width.saturating_sub(2) as usize),
-            theme.dim(),
-        )))
-        .style(theme.base()),
-        rows[2],
-    );
-
-    // Row 3: the verification link, dimmed like the rest of the body.
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            ellipsize(&dialog.verification_uri, rows[3].width as usize),
-            theme.mute(),
-        )))
-        .style(theme.base()),
-        rows[3],
-    );
-
-    // Row 4: status + key hint, everything muted.
-    let waiting = if dialog.opened_browser {
-        i18n::tr("passport.browser_opened", "已打开浏览器")
-    } else {
-        i18n::tr("passport.waiting", "等待授权")
-    };
-    let hint = Line::from(vec![
-        Span::styled("esc", theme.mute()),
-        Span::styled(
-            i18n::tr("passport.hide_hint", " 隐藏对话框 · "),
-            theme.mute(),
-        ),
-        Span::styled(waiting.to_owned(), theme.mute()),
-    ]);
-    frame.render_widget(Paragraph::new(hint).style(theme.base()), rows[4]);
-    hits
 }
 
 /// Two-pane provider/model switch dialog.
@@ -762,10 +700,6 @@ pub fn render_git_dialog(
     hits
 }
 
-pub(super) fn git_feedback_lines(feedback: Option<&str>, width: usize) -> Vec<String> {
-    wrap_text(feedback.unwrap_or("暂无操作输出"), width)
-}
-
 fn git_primary_label(info: &GitStatusInfo, excluded: &std::collections::HashSet<String>) -> String {
     let counts = format!(
         "{}{}",
@@ -949,29 +883,6 @@ fn render_git_commit_page(
     }
 }
 
-pub(super) fn git_diff_style(line: &str, theme: &Theme) -> Style {
-    let accent = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ")
-    {
-        return theme.fg(theme.text_dim);
-    } else if line.starts_with('+') {
-        theme.sage
-    } else if line.starts_with('-') {
-        theme.rust
-    } else if line.starts_with("@@") {
-        theme.rose
-    } else {
-        return theme.base();
-    };
-    let background = match (theme.bg, accent) {
-        (Color::Rgb(r, g, b), Color::Rgb(ar, ag, ab)) => {
-            let blend = |base: u8, tint: u8| ((u16::from(base) * 3 + u16::from(tint)) / 4) as u8;
-            Color::Rgb(blend(r, ar), blend(g, ag), blend(b, ab))
-        }
-        _ => theme.bg_select,
-    };
-    theme.fg(accent).bg(background)
-}
-
 fn render_git_diff(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1026,58 +937,6 @@ fn render_git_diff(
         Paragraph::new("滚轮 / PgUp PgDn 浏览完整差异").style(theme.mute()),
         Rect::new(content.x, content.bottom() - 1, content.width, 1),
     );
-}
-
-pub(super) fn git_graph_lines(log: &str, theme: &Theme) -> Vec<Line<'static>> {
-    log.lines()
-        .map(|line| {
-            let prefix_end = line
-                .char_indices()
-                .find(|(_, ch)| !matches!(ch, ' ' | '*' | '|' | '/' | '\\' | '_' | '-' | '.'))
-                .map_or(line.len(), |(offset, _)| offset);
-            let (graph, text) = line.split_at(prefix_end);
-            let colors = [theme.rose, theme.sage, theme.amber, theme.text_dim];
-            let mut spans: Vec<Span<'static>> = graph
-                .chars()
-                .enumerate()
-                .map(|(column, ch)| {
-                    let glyph = match ch {
-                        '*' => '●',
-                        '|' => '│',
-                        '_' | '-' => '─',
-                        '/' => '╱',
-                        '\\' => '╲',
-                        ch => ch,
-                    };
-                    Span::styled(
-                        glyph.to_string(),
-                        theme.fg(colors[(column / 2) % colors.len()]),
-                    )
-                })
-                .collect();
-            if let Some((hash, subject)) = text.split_once(' ') {
-                spans.push(Span::styled(hash.to_owned(), theme.mute()));
-                spans.push(Span::raw(" "));
-                if subject.starts_with('(')
-                    && let Some(end) = subject.find(") ")
-                {
-                    spans.push(Span::styled(
-                        subject[..end + 1].to_owned(),
-                        theme.fg(theme.sage),
-                    ));
-                    spans.push(Span::styled(
-                        subject[end + 1..].to_owned(),
-                        theme.fg(theme.text),
-                    ));
-                } else {
-                    spans.push(Span::styled(subject.to_owned(), theme.fg(theme.text)));
-                }
-            } else {
-                spans.push(Span::styled(text.to_owned(), theme.fg(theme.text)));
-            }
-            Line::from(spans)
-        })
-        .collect()
 }
 
 pub fn render_add_provider_dialog(

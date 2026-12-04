@@ -3,8 +3,8 @@
 
 use blora_content::AttachmentRef;
 use blora_types::{
-    Actor, AgentId, ApprovalId, ArtifactId, BloraError, HarnessKind, Mode, Result, SessionId,
-    TaskId,
+    Actor, AgentId, ApprovalId, ArtifactId, BloraError, HarnessKind, Mode, Result, RunId,
+    SessionId, TaskId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -294,6 +294,13 @@ pub struct SubagentSpawned {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubagentResumed {
+    pub agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_run_id: Option<RunId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubagentMessage {
     pub agent_id: AgentId,
     pub text: String,
@@ -317,6 +324,8 @@ pub struct SubagentCompleted {
 pub struct SubagentFailed {
     pub agent_id: AgentId,
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -649,6 +658,7 @@ pub enum KnownPayload {
     TaskFailed(TaskFailed),
     TaskWakeup(TaskWakeup),
     SubagentSpawned(SubagentSpawned),
+    SubagentResumed(SubagentResumed),
     SubagentMessage(SubagentMessage),
     SubagentCompleted(SubagentCompleted),
     SubagentFailed(SubagentFailed),
@@ -725,6 +735,7 @@ impl KnownPayload {
             Self::TaskFailed(_) => "task.failed",
             Self::TaskWakeup(_) => "task.wakeup",
             Self::SubagentSpawned(_) => "subagent.spawned",
+            Self::SubagentResumed(_) => "subagent.resumed",
             Self::SubagentMessage(_) => "subagent.message",
             Self::SubagentCompleted(_) => "subagent.completed",
             Self::SubagentFailed(_) => "subagent.failed",
@@ -786,6 +797,7 @@ impl KnownPayload {
             | Self::TaskFailed(_)
             | Self::TaskWakeup(_) => Actor::Scheduler,
             Self::SubagentSpawned(_)
+            | Self::SubagentResumed(_)
             | Self::SubagentMessage(_)
             | Self::SubagentCompleted(_)
             | Self::SubagentFailed(_) => Actor::Subagent,
@@ -837,6 +849,7 @@ impl KnownPayload {
             Self::TaskFailed(v) => serde_json::to_value(v),
             Self::TaskWakeup(v) => serde_json::to_value(v),
             Self::SubagentSpawned(v) => serde_json::to_value(v),
+            Self::SubagentResumed(v) => serde_json::to_value(v),
             Self::SubagentMessage(v) => serde_json::to_value(v),
             Self::SubagentCompleted(v) => serde_json::to_value(v),
             Self::SubagentFailed(v) => serde_json::to_value(v),
@@ -914,6 +927,7 @@ impl KnownPayload {
             "task.failed" => Self::TaskFailed(from_value(value)?),
             "task.wakeup" => Self::TaskWakeup(from_value(value)?),
             "subagent.spawned" => Self::SubagentSpawned(from_value(value)?),
+            "subagent.resumed" => Self::SubagentResumed(from_value(value)?),
             "subagent.message" => Self::SubagentMessage(from_value(value)?),
             "subagent.completed" => Self::SubagentCompleted(from_value(value)?),
             "subagent.failed" => Self::SubagentFailed(from_value(value)?),

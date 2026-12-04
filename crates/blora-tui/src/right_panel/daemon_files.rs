@@ -80,11 +80,7 @@ impl RightPanel {
         if let Event::Mouse(mouse) = event
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
         {
-            let action = self.hits.borrow().iter().find_map(|(rect, action)| {
-                rect.contains((mouse.column, mouse.row).into())
-                    .then(|| action.clone())
-            });
-            return match action {
+            return match self.hit_action_at(mouse.column, mouse.row) {
                 Some(Action::Tab(Tab::Info)) if self.active == Tab::Files => Some(File::Hide),
                 Some(Action::Tab(Tab::Files)) if self.active != Tab::Files => {
                     Some(File::Browse(self.files.directory.clone()))
@@ -238,7 +234,7 @@ impl RightPanel {
                     _ => {}
                 }
             }
-            self.reveal_editor_cursor();
+            self.files.reveal_cursor(self.editor_area.get());
             return true;
         }
         false
@@ -270,7 +266,7 @@ impl RightPanel {
                 Event::Paste(text) => editor.insert(text),
                 _ => return false,
             }
-            self.reveal_editor_cursor();
+            self.files.reveal_cursor(self.editor_area.get());
             return true;
         }
         false

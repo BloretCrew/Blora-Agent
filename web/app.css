@@ -157,8 +157,8 @@ blora-sidebar-layout {
 
 .ba-thread-wrap {
   position: relative;
-  display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   min-height: 0;
   width: 100%;
 }
@@ -170,7 +170,6 @@ blora-sidebar-layout {
   margin: 0 auto;
 }
 
-.ba-subagents,
 .ba-approvals {
   display: flex;
   flex-wrap: wrap;
@@ -178,20 +177,237 @@ blora-sidebar-layout {
   padding-bottom: var(--blora-space-3);
 }
 
+.ba-subagents {
+  padding-bottom: var(--blora-space-3);
+  max-height: 55%;
+  overflow: auto;
+}
+
+.ba-agents {
+  overflow: hidden;
+  border: var(--blora-border-subtle);
+  border-radius: var(--blora-radius-lg);
+  background: var(--blora-color-surface-default);
+}
+
+.ba-agents__summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--blora-space-2);
+  min-height: 44px;
+  padding: var(--blora-space-2) var(--blora-space-3);
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--blora-text-sm);
+  font-weight: 600;
+}
+
+.ba-agents__summary::-webkit-details-marker {
+  display: none;
+}
+
+.ba-agents__summary::before {
+  content: "›";
+  flex: none;
+  color: var(--blora-color-text-muted);
+  transition: transform var(--blora-duration-fast);
+}
+
+.ba-agents[open] .ba-agents__summary::before {
+  transform: rotate(90deg);
+}
+
+.ba-agents__summary:focus-visible {
+  outline: 2px solid var(--blora-color-action-primary-default);
+  outline-offset: -2px;
+}
+
+.ba-agents__heading {
+  display: flex;
+  align-items: center;
+  gap: var(--blora-space-2);
+  min-width: 0;
+}
+
+.ba-agents__hint {
+  margin-left: auto;
+  color: var(--blora-color-text-muted);
+  font-size: var(--blora-text-xs);
+  font-weight: 400;
+}
+
+.ba-agents__body {
+  padding: 0 var(--blora-space-3) var(--blora-space-3);
+}
+
+.ba-agents__note:empty {
+  display: none;
+}
+
+.ba-agents__note {
+  margin: 0 0 var(--blora-space-2);
+  color: var(--blora-color-text-muted);
+  font-size: var(--blora-text-xs);
+}
+
+.ba-agents__list {
+  display: grid;
+  gap: var(--blora-space-2);
+}
+
 .ba-subagent {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--blora-space-1) var(--blora-space-3);
+  padding: var(--blora-space-3);
+  border: var(--blora-border-subtle);
+  border-radius: var(--blora-radius-md);
+  background: var(--blora-color-surface-sunken);
+}
+
+.ba-subagent__main {
+  display: grid;
+  gap: var(--blora-space-1);
+  min-width: 0;
+}
+
+.ba-subagent__topline,
+.ba-subagent__actions,
+.ba-subagent__meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--blora-space-2);
+  min-width: 0;
+}
+
+.ba-subagent__role {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.ba-subagent__meta {
+  color: var(--blora-color-text-muted);
+  font-size: var(--blora-text-xs);
+}
+
+.ba-subagent__id {
+  font-family: var(--blora-font-mono);
+  overflow-wrap: anywhere;
+}
+
+.ba-subagent__progress,
+.ba-subagent__summary {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.ba-subagent__progress {
+  color: var(--blora-color-text-emphasis);
+  font-size: var(--blora-text-sm);
 }
 
 .ba-subagent__summary {
   color: var(--blora-color-text-muted);
-  font-size: 0.85em;
-  max-width: 28rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: var(--blora-text-sm);
+}
+
+details.ba-subagent__summary {
+  display: block;
+  border: 0;
+  background: transparent;
+}
+
+.ba-subagent__summary summary {
+  cursor: pointer;
+  color: var(--blora-color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.ba-subagent__summary > :not(summary) {
+  margin-top: var(--blora-space-1);
+}
+
+.ba-subagent__actions {
+  align-content: start;
+  justify-content: end;
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
+.ba-subagent__actions .blora-button {
+  min-height: 36px;
+}
+
+.ba-subagent__notice {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--blora-color-text-muted);
+  font-size: var(--blora-text-xs);
+  overflow-wrap: anywhere;
+}
+
+.ba-subagent__notice[data-variant="danger"] {
+  color: var(--blora-color-status-danger);
+}
+
+.ba-agent-dialog__summary,
+.ba-agent-dialog__error {
+  overflow-wrap: anywhere;
+}
+
+.ba-agent-dialog__error {
+  color: var(--blora-color-status-danger);
+}
+
+.ba-agent-dialog__field {
+  display: grid;
+  gap: var(--blora-space-2);
+  margin-block: var(--blora-space-3);
+}
+
+.ba-agent-dialog__field textarea {
+  min-height: 7rem;
+  resize: vertical;
+}
+
+.ba-agent-dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: end;
+  gap: var(--blora-space-2);
+  margin-top: var(--blora-space-4);
+}
+
+.ba-toolbar__breadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--blora-space-1);
+  align-items: center;
+}
+
+.ba-toolbar__breadcrumb a {
+  color: var(--blora-color-action-primary-default);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .ba-subagent {
+    grid-template-columns: 1fr;
+  }
+  .ba-subagent__actions {
+    grid-column: 1;
+    grid-row: auto;
+    justify-content: start;
+  }
+  .ba-agents__hint {
+    display: none;
+  }
+  .ba-agent-dialog__actions .blora-button {
+    min-height: 44px;
+  }
 }
 
 .ba-plan {
@@ -363,6 +579,7 @@ blora-sidebar-layout {
 
 .ba-thread {
   overflow: auto;
+  flex: 1 1 0;
   min-height: 0;
   display: grid;
   align-content: start;
@@ -1171,4 +1388,13 @@ blora-sidebar-layout[hidden],
 
 .ba-kanban-card small {
   color: var(--blora-text-muted, inherit);
+}
+.ba-session-filter {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding-inline: 0.75rem;
+  color: var(--ba-text-dim, var(--blora-color-text-muted));
+  font-size: 0.875rem;
 }

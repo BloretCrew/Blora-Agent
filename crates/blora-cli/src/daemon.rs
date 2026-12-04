@@ -11,6 +11,230 @@ use serde::{Deserialize, Serialize};
 
 const PROTOCOL_VERSION: u32 = 1;
 
+pub(super) fn supervise(
+    home: &Path,
+    workspace: Option<&Path>,
+    bind: &str,
+    max_restarts: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let address: SocketAddr = bind.parse()?;
+    if !address.ip().is_loopback() {
+        return Err("daemon supervisor only supports loopback addresses".into());
+    }
+    let executable = std::env::current_exe()?;
+    let mut restarts = 0u32;
+    loop {
+        let mut command = std::process::Command::new(&executable);
+        command.arg("--home").arg(home);
+        if let Some(workspace) = workspace {
+            command.arg("--workspace").arg(workspace);
+        }
+        command.args(["daemon", "start", "--bind", bind]);
+        let status = command.status()?;
+        if status.success() {
+            eprintln!("supervised daemon exited normally; supervisor stopping");
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(35);
+        let owner = loop {
+            match acquire_exclusive_home(home) {
+                Ok(owner) => break owner,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("daemon exited but did not release its home lock".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        for stale in ["daemon.json", "daemon.control"] {
+            let path = home.join(stale);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => std::fs::remove_file(path)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        drop(owner);
+
+        if max_restarts > 0 && restarts >= max_restarts {
+            return Err(format!(
+                "daemon exited unexpectedly ({status}); restart limit {max_restarts} reached"
+            )
+            .into());
+        }
+        restarts = restarts.saturating_add(1);
+        let exponent = restarts.saturating_sub(1).min(6);
+        let delay = Duration::from_millis(250u64.saturating_mul(1u64 << exponent))
+            .min(Duration::from_secs(10));
+        eprintln!("daemon exited unexpectedly ({status}); restart {restarts} in {delay:?}");
+        std::thread::sleep(delay);
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct BackgroundChild(Option<std::process::Child>);
+
+#[cfg(any(unix, windows))]
+impl BackgroundChild {
+    fn terminate(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        let Some(mut child) = self.0.take() else {
+            return Ok(None);
+        };
+        child.kill()?;
+        child.wait().map(Some)
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for BackgroundChild {
+    fn drop(&mut self) {
+        let _ = self.terminate();
+    }
+}
+
+#[cfg(any(unix, windows))]
+pub(super) fn start_background(
+    home: &Path,
+    workspace: Option<&Path>,
+    bind: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let address: SocketAddr = bind.parse()?;
+    if !address.ip().is_loopback() {
+        return Err("background daemon only supports loopback addresses".into());
+    }
+    if read_discovery(home)?.is_some() {
+        return Err("daemon is already running".into());
+    }
+    let executable = std::env::current_exe()?;
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg("--home")
+        .arg(home)
+        .arg("daemon")
+        .arg("start")
+        .arg("--bind")
+        .arg(bind)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        command.creation_flags(DETACHED_PROCESS);
+    }
+    if let Some(workspace) = workspace {
+        command.arg("--workspace").arg(workspace);
+    }
+    let mut child = BackgroundChild(Some(command.spawn()?));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.as_mut().unwrap().try_wait()? {
+            child.0.take();
+            return Err(format!("background daemon exited during startup: {status}").into());
+        }
+        if let Some((endpoint, pid)) = read_discovery(home)?
+            && pid == child.0.as_ref().unwrap().id()
+            && verify_health(endpoint).is_ok()
+        {
+            println!("daemon started in background (pid {pid}) at http://{endpoint}");
+            child.0.take();
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("background daemon did not become healthy within 10 seconds".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub(crate) fn connect_required(
+    home: &Path,
+) -> Result<blora_tui::daemon_client::DaemonClient, Box<dyn std::error::Error>> {
+    if read_discovery(home)?.is_none() {
+        return Err(
+            "daemon is not running; daemon-only session command will not open local Runtime".into(),
+        );
+    }
+    Ok(blora_tui::daemon_client::DaemonClient::connect_discovered(
+        home,
+    )?)
+}
+
+pub(super) fn status(home: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((endpoint, pid)) = read_discovery(home)? else {
+        println!("daemon is not running");
+        return Err("no daemon discovery record".into());
+    };
+    let client = connect_required(home)?;
+    let status = client.daemon_status()?;
+    println!("{}", format_status(&status, endpoint, pid, json)?);
+    Ok(())
+}
+
+pub(super) fn ensure_running(
+    home: &Path,
+    workspace: Option<&Path>,
+) -> Result<blora_tui::daemon_client::DaemonClient, Box<dyn std::error::Error>> {
+    if read_discovery(home)?.is_none() {
+        let start_result = start_background(home, workspace, "127.0.0.1:0");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while read_discovery(home)?.is_none() {
+            match ensure_home_unlocked(home) {
+                Ok(()) => {
+                    if read_discovery(home)?.is_some() {
+                        break;
+                    }
+                    start_result?;
+                    return Err("daemon exited before clients could connect".into());
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(
+                    "BLORA_HOME is locked, but its daemon did not publish readiness".into(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    connect_required(home)
+}
+
+#[cfg(all(test, unix))]
+mod background_tests {
+    use super::BackgroundChild;
+
+    #[test]
+    fn child_guard_kills_and_reaps_unhealthy_child() {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn test child");
+        let mut guard = BackgroundChild(Some(child));
+        let status = guard.terminate().unwrap().unwrap();
+        assert!(!status.success(), "terminated child unexpectedly succeeded");
+        assert!(guard.0.is_none());
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn start_background(
+    _home: &Path,
+    _workspace: Option<&Path>,
+    _bind: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err("background daemon start requires Unix or Windows".into())
+}
+
 pub(super) fn format_status(
     status: &serde_json::Value,
     endpoint: SocketAddr,
@@ -43,6 +267,33 @@ pub(super) fn format_status(
             ));
         }
         Ok(output)
+    }
+}
+
+pub(super) fn verify_health(
+    endpoint: SocketAddr,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let response = ureq::get(&format!("http://{endpoint}/health"))
+        .timeout(Duration::from_secs(1))
+        .call()?;
+    let health: serde_json::Value = response.into_json()?;
+    if health["service"] != "blora-daemon" || health["status"] != "ready" {
+        return Err("discovered endpoint is not a ready Blora daemon".into());
+    }
+    if health["protocol_version"].as_u64() != Some(1) {
+        return Err("daemon protocol version mismatch".into());
+    }
+    Ok(health)
+}
+
+pub(super) fn shutdown_complete(home: &Path) -> io::Result<bool> {
+    if read_discovery(home)?.is_some() {
+        return Ok(false);
+    }
+    match ensure_home_unlocked(home) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

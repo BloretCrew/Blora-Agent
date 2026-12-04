@@ -3,6 +3,7 @@ const state = {
   view: "session",
   source: null,
   query: "",
+  showChildSessions: false,
   running: false,
   streaming: null,
   stick: true,
@@ -13,6 +14,16 @@ const state = {
   draft: "",
   transcriptQuery: "",
   selectionVersion: 0,
+  agents: new Map(),
+  agentsSessionId: null,
+  agentsEpoch: 0,
+  agentAnnouncement: "",
+  agentActions: new Map(),
+  eventCursor: 0,
+  reconnecting: false,
+  reconnectTimer: null,
+  reconnectAttempt: 0,
+  agentParent: null,
 };
 
 const SLASH = [
@@ -58,6 +69,8 @@ const autoApprove = document.querySelector("#auto-approve");
 const taskList = document.querySelector("#task-list");
 const taskEmpty = document.querySelector("#task-empty");
 const subagents = document.querySelector("#subagents");
+const agentsList = document.querySelector("#agents-list");
+const agentsLive = document.querySelector("#agents-live");
 const approvalList = document.querySelector("#approval-list");
 const approvalEmpty = document.querySelector("#approval-empty");
 const pageAlert = document.querySelector("#page-alert");
@@ -1134,7 +1147,8 @@ function renderSessions(sessions) {
       nav.setAttribute("value", state.sessionId);
     }
   }
-  for (const session of sessions || []) {
+  const visibleSessions = sessions || [];
+  for (const session of visibleSessions) {
     const link = document.createElement("blora-sidebar-nav-link");
     link.setAttribute("label", session.title || "未命名会话");
     link.setAttribute("value", session.id);
@@ -1144,11 +1158,14 @@ function renderSessions(sessions) {
     }
     group.append(link);
   }
-  sessionEmpty.hidden = Boolean(sessions && sessions.length);
+  sessionEmpty.hidden = visibleSessions.length > 0;
 }
 
 async function refreshSessions() {
-  const query = state.query ? `?q=${encodeURIComponent(state.query)}` : "";
+  const params = new URLSearchParams();
+  if (state.query) params.set("q", state.query);
+  if (state.showChildSessions) params.set("include_children", "true");
+  const query = params.toString() ? `?${params}` : "";
   const sessions = await api(`/api/sessions${query}`);
   renderSessions(sessions);
   if (!state.sessionId && state.view === "session") {
@@ -1162,15 +1179,21 @@ async function selectSession(id) {
   const previousId = state.sessionId;
   const version = ++state.selectionVersion;
   if (state.source) { state.source.close(); state.source = null; }
+  if (state.reconnectTimer) { clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
+  state.reconnecting = false;
+  state.reconnectAttempt = 0;
   state.sessionId = id;
   state.stick = true;
   hideAlert();
   const session = await api(`/api/sessions/${id}`);
   if (version !== state.selectionVersion || state.sessionId !== id) return;
   state.session = session;
+  state.eventCursor = Number(session.last_sequence || 0);
+  if (state.agentParent && state.agentParent.childSessionId !== id) state.agentParent = null;
   setRunning(["running", "waiting_approval", "waiting_input"].includes(session.run_status));
   window.dispatchEvent(new CustomEvent("blora-session", { detail: session }));
   title.textContent = sessionTitle(session);
+  renderSessionBreadcrumb(session);
   pathEl.textContent = `${session.workspace_path} · ${session.mode} · ${session.status}`;
   if (previousId !== id && state.permission === "yolo") applyPermission("ask", false);
   if (session.permission_mode) {
@@ -1185,7 +1208,7 @@ async function selectSession(id) {
   renderPlan(session);
   renderQuestion(session);
   renderTranscript(session.transcript);
-  renderSubagents(session.subagents);
+  renderSubagents(session);
   await refreshWorkPanels();
   await refreshApprovals();
   await refreshTasks();
@@ -1193,16 +1216,68 @@ async function selectSession(id) {
   if (version !== state.selectionVersion || state.sessionId !== id) return;
   if (state.source) state.source.close();
   state.streaming = null;
-  state.source = new EventSource(`/api/sessions/${id}/events`);
-  state.source.onmessage = (message) => {
+  connectSessionEvents(id, version);
+}
+
+function connectSessionEvents(id, version) {
+  if (id !== state.sessionId || version !== state.selectionVersion) return;
+  if (state.source) { state.source.close(); state.source = null; }
+  const query = state.eventCursor > 0 ? `?after=${encodeURIComponent(state.eventCursor)}` : "";
+  const source = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events${query}`);
+  state.source = source;
+  source.onopen = () => {
+    if (state.source !== source || id !== state.sessionId) return;
+    state.reconnecting = false;
+    state.reconnectAttempt = 0;
+  };
+  source.onmessage = (message) => {
     let data = null;
     try {
       data = JSON.parse(message.data);
     } catch (_) {
       data = null;
     }
-    handleSessionEvent(id, data).catch((error) => showAlert(error.message));
+    handleSessionEvent(id, data)
+      .catch((error) => showAlert(error.message))
+      .finally(() => {
+        if (state.source === source && Number(data?.sequence || 0) > state.eventCursor) {
+          state.eventCursor = Number(data.sequence);
+        }
+      });
   };
+  source.onerror = () => {
+    if (state.source !== source || id !== state.sessionId || version !== state.selectionVersion) return;
+    source.close();
+    if (state.source === source) state.source = null;
+    scheduleSessionReconnect(id, version);
+  };
+}
+
+function scheduleSessionReconnect(id, version) {
+  if (id !== state.sessionId || version !== state.selectionVersion || state.reconnectTimer) return;
+  state.reconnecting = true;
+  const delay = Math.min(30_000, 500 * (2 ** Math.min(state.reconnectAttempt, 6)));
+  state.reconnectAttempt += 1;
+  state.reconnectTimer = setTimeout(async () => {
+    state.reconnectTimer = null;
+    if (id !== state.sessionId || version !== state.selectionVersion) return;
+    try {
+      const latest = await api(`/api/sessions/${encodeURIComponent(id)}`, { silent: true });
+      if (id !== state.sessionId || version !== state.selectionVersion) return;
+      const latestSequence = Number(latest.last_sequence || 0);
+      const currentSequence = Number(state.eventCursor || 0);
+      if (latestSequence < currentSequence) {
+        connectSessionEvents(id, version);
+        return;
+      }
+      state.session = latest;
+      state.eventCursor = latestSequence;
+      renderSessionSnapshot(latest);
+      connectSessionEvents(id, version);
+    } catch (_) {
+      scheduleSessionReconnect(id, version);
+    }
+  }, delay);
 }
 
 // Apply one live event without refetching the whole session where possible.
@@ -1214,6 +1289,22 @@ async function handleSessionEvent(id, data) {
   }
   const kind = data.type || "";
   const payload = data.payload || {};
+  const sequence = Number(data.sequence || 0);
+  if (kind === "snapshot") {
+    if (payload && payload.cursor_reset && sequence !== state.eventCursor) {
+      state.eventCursor = sequence;
+      const latest = await api(`/api/sessions/${encodeURIComponent(id)}`, { silent: true });
+      if (id !== state.sessionId) return;
+      state.agents.clear();
+      state.session = latest;
+      state.eventCursor = Number(latest.last_sequence || sequence || 0);
+      renderSessionSnapshot(latest);
+    }
+    return;
+  }
+  if (sequence > 0 && sequence <= Number(state.eventCursor || 0)) return;
+  if (applySubagentEvent(data, id)) return;
+  if (sequence > 0) state.eventCursor = sequence;
   if (data.status) {
     setRunning(["running", "waiting_approval", "waiting_input"].includes(data.status));
   }
@@ -1259,14 +1350,41 @@ async function handleSessionEvent(id, data) {
     state.session = latest;
     setRunning(["running", "waiting_approval", "waiting_input"].includes(latest.run_status));
     window.dispatchEvent(new CustomEvent("blora-session", { detail: latest }));
-    pathEl.textContent = `${latest.workspace_path} · ${latest.mode} · ${latest.status}`;
-    renderUsage(latest);
-    renderPlan(latest);
-    renderQuestion(latest);
-    renderTranscript(latest.transcript);
-    renderSubagents(latest.subagents);
+    renderSessionSnapshot(latest);
     await refreshWorkPanels();
   }
+}
+
+function renderSessionSnapshot(session) {
+  setRunning(["running", "waiting_approval", "waiting_input"].includes(session.run_status));
+  window.dispatchEvent(new CustomEvent("blora-session", { detail: session }));
+  title.textContent = sessionTitle(session);
+  pathEl.textContent = `${session.workspace_path} · ${session.mode} · ${session.status}`;
+  renderSessionBreadcrumb(session);
+  renderUsage(session);
+  renderPlan(session);
+  renderQuestion(session);
+  renderTranscript(session.transcript);
+  renderSubagents(session);
+}
+
+function renderSessionBreadcrumb(session) {
+  const host = document.querySelector("#session-breadcrumb");
+  if (!host) return;
+  const parentId = session?.parent_session_id || state.agentParent?.parentSessionId;
+  const role = session?.role_context?.role || state.agentParent?.role;
+  const isOwnChild = state.agentParent?.childSessionId === state.sessionId;
+  if (!parentId || (state.agentParent && !isOwnChild)) {
+    host.hidden = true;
+    host.replaceChildren();
+    return;
+  }
+  const parent = document.createElement("a");
+  parent.href = `#/session/${encodeURIComponent(parentId)}`;
+  parent.textContent = state.agentParent?.parentTitle || "父会话";
+  const separator = document.createTextNode(role ? ` / ${role}` : " / 子会话");
+  host.replaceChildren(parent, separator);
+  host.hidden = false;
 }
 
 function appendBubble(kind, text) {
@@ -1471,57 +1589,449 @@ function setRunning(running) {
   setWorkOrb(running);
 }
 
-function renderSubagents(items) {
-  if (!subagents) {
+function renderSubagents(session) {
+  reconcileAgentSnapshot(state.sessionId, session.subagents || [], { sequence: session.last_sequence });
+}
+
+const TERMINAL_AGENT_STATES = new Set(["completed", "failed", "cancelled", "interrupted"]);
+const RUNNING_AGENT_STATES = new Set(["queued", "running"]);
+const AGENT_CAPACITY = 3;
+const HISTORY_TO_AGENT_KIND = Object.freeze({
+  "subagent.spawned": "spawned",
+  "subagent.resumed": "resumed",
+  "subagent.message": "progress",
+  "subagent.completed": "completed",
+  "subagent.failed": "failed",
+});
+
+function agentStatusText(item) {
+  if (item.cancel_requested && item.status === "running") return "取消请求已发出";
+  return ({
+    queued: "等待启动",
+    running: "运行中",
+    completed: "已完成",
+    failed: "失败",
+    cancelled: "已取消",
+    interrupted: "已中断",
+  })[item.status] || item.status || "未知";
+}
+
+function agentStatusVariant(item) {
+  if (item.status === "completed") return "success";
+  if (item.status === "failed" || item.status === "cancelled" || item.status === "interrupted") return "danger";
+  return item.cancel_requested ? "warning" : "primary";
+}
+
+function agentDurationText(item) {
+  if (Number.isFinite(item.duration_ms)) return agentMillisecondsText(Number(item.duration_ms));
+  const start = Date.parse(item.created_at || item.spawned_at || "");
+  if (!Number.isFinite(start)) return "";
+  const end = TERMINAL_AGENT_STATES.has(item.status)
+    ? Date.parse(item.updated_at || item.completed_at || "")
+    : Date.now();
+  return agentMillisecondsText((Number.isFinite(end) ? end : Date.now()) - start);
+}
+
+function agentMillisecondsText(value) {
+  const seconds = Math.max(0, Math.floor(Number(value || 0) / 1000));
+  if (seconds < 60) return `${seconds}秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}分${seconds % 60}秒`;
+  return `${Math.floor(seconds / 3600)}时${Math.floor((seconds % 3600) / 60)}分`;
+}
+
+function normalizeAgentItem(item) {
+  if (!item || typeof item !== "object" || !item.id) return null;
+  const status = String(item.status || "queued");
+  return {
+    ...item,
+    id: String(item.id),
+    role: String(item.role || "agent"),
+    status,
+    child_session_id: item.child_session_id ? String(item.child_session_id) : null,
+    summary: item.summary == null ? null : String(item.summary),
+    progress: item.progress == null ? "" : String(item.progress),
+    cancel_requested: Boolean(item.cancel_requested),
+    duration_ms: Number.isFinite(item.duration_ms) ? Number(item.duration_ms) : null,
+    input_tokens: Number(item.input_tokens || 0),
+    output_tokens: Number(item.output_tokens || 0),
+    turns: Number(item.turns || 0),
+    event_sequence: Number(item.event_sequence || item.sequence || 0),
+    created_at: item.created_at || item.spawned_at || null,
+    updated_at: item.updated_at || null,
+  };
+}
+
+function mergeAgentRecord(previous, incoming) {
+  if (!previous) return incoming;
+  const previousSequence = Number(previous.event_sequence || 0);
+  const incomingSequence = Number(incoming.event_sequence || 0);
+  if (previousSequence > incomingSequence) return previous;
+  const merged = { ...previous, ...incoming };
+  merged.child_session_id = incoming.child_session_id || previous.child_session_id || null;
+  merged.cancel_requested = incoming.status === "running"
+    && Boolean(incoming.cancel_requested || (previous.status === "running" && previous.cancel_requested));
+  return merged;
+}
+
+function applyHistoryAgentEvent(kind, payload, sequence) {
+  const agentId = payload && (payload.agent_id || payload.id);
+  if (!agentId) return null;
+  const id = String(agentId);
+  const previous = state.agents.get(id) || null;
+  const current = normalizeAgentItem(previous || {
+    id,
+    role: payload.role || "agent",
+    status: "queued",
+    child_session_id: payload.child_session_id || null,
+  });
+  const incoming = { ...current, event_sequence: Number(sequence || current.event_sequence || 0) };
+  if (kind === "spawned") {
+    incoming.status = current.status === "queued" || !current.status ? "running" : current.status;
+    incoming.role = String(payload.role || current.role);
+    incoming.child_session_id = payload.child_session_id ? String(payload.child_session_id) : current.child_session_id;
+  } else if (kind === "resumed") {
+    return normalizeAgentItem({ id, role: current.role, child_session_id: current.child_session_id,
+      status: "running", event_sequence: incoming.event_sequence, created_at: payload.timestamp });
+  } else if (kind === "progress") {
+    if (RUNNING_AGENT_STATES.has(current.status)) incoming.progress = String(payload.text || payload.progress || "");
+  } else if (kind === "completed") {
+    incoming.status = "completed";
+    incoming.summary = payload.summary == null ? current.summary : String(payload.summary);
+    incoming.input_tokens = Number(payload.input_tokens || 0);
+    incoming.output_tokens = Number(payload.output_tokens || 0);
+    incoming.turns = Number(payload.turns || 0);
+    incoming.progress = "";
+  } else if (kind === "failed") {
+    const terminal = ["failed", "cancelled", "interrupted"].includes(payload.status)
+      ? payload.status
+      : terminalStatusFromError(payload.error);
+    incoming.status = terminal;
+    incoming.summary = String(payload.error || payload.summary || "子代理失败");
+    incoming.progress = "";
+  }
+  return mergeAgentRecord(previous, incoming);
+}
+
+function terminalStatusFromError(error) {
+  const text = String(error || "").toLowerCase();
+  if (text === "cancelled" || text.includes("cancel")) return "cancelled";
+  if (text === "interrupted" || text.includes("interrupt")) return "interrupted";
+  return "failed";
+}
+
+function reconcileAgentSnapshot(sessionId, items, options = {}) {
+  if (!sessionId) {
+    state.agents = new Map();
+    state.agentsSessionId = null;
+    state.agentActions = new Map();
+    state.agentAnnouncement = "";
+    renderAgentPanel();
     return;
   }
-  if (!items || items.length === 0) {
-    subagents.hidden = true;
-    subagents.replaceChildren();
-    return;
+  if (state.agentsSessionId !== sessionId) {
+    state.agents = new Map();
+    state.agentsSessionId = sessionId;
+    state.agentsEpoch += 1;
+    state.agentActions = new Map();
+    state.agentAnnouncement = "";
   }
-  subagents.hidden = false;
-  subagents.replaceChildren();
+  const seen = new Set();
+  const announcements = [];
+  const sequence = Number(options.sequence || 0);
+  for (const raw of items || []) {
+    const normalized = normalizeAgentItem({ ...raw, event_sequence: sequence || raw?.event_sequence });
+    if (!normalized) continue;
+    seen.add(normalized.id);
+    const previous = state.agents.get(normalized.id) || null;
+    const next = mergeAgentRecord(previous, normalized);
+    if (!previous && RUNNING_AGENT_STATES.has(next.status)) announcements.push(`${next.role} 已开始`);
+    if (previous && !TERMINAL_AGENT_STATES.has(previous.status) && TERMINAL_AGENT_STATES.has(next.status)) {
+      announcements.push(`${next.role} ${agentStatusText(next)}`);
+    }
+    state.agents.set(next.id, next);
+  }
+  if (options.authoritative !== false) {
+    for (const id of [...state.agents.keys()]) {
+      if (!seen.has(id) && state.agents.get(id).event_sequence <= sequence) state.agents.delete(id);
+    }
+  }
+  if (announcements.length) state.agentAnnouncement = announcements.at(-1);
+  renderAgentPanel();
+}
+
+function applySubagentEvent(data, id = state.sessionId) {
+  if (!data || !id || id !== state.sessionId) return false;
+  const kind = HISTORY_TO_AGENT_KIND[data.type];
+  if (!kind) return false;
+  const sequence = Number(data.sequence || 0);
+  if (sequence > 0 && sequence <= Number(state.eventCursor || 0)) return true;
+  if (sequence > 0) state.eventCursor = sequence;
+  const next = applyHistoryAgentEvent(kind, { ...data.payload, timestamp: data.timestamp }, sequence);
+  if (!next) return true;
+  const previous = state.agents.get(next.id) || null;
+  const changedTerminal = previous && !TERMINAL_AGENT_STATES.has(previous.status) && TERMINAL_AGENT_STATES.has(next.status);
+  state.agents.set(next.id, next);
+  if (!previous && RUNNING_AGENT_STATES.has(next.status)) state.agentAnnouncement = `${next.role} 已开始`;
+  if (kind === "resumed") state.agentAnnouncement = `${next.role} 已恢复`;
+  if (changedTerminal) state.agentAnnouncement = `${next.role} ${agentStatusText(next)}`;
+  renderAgentPanel();
+  return true;
+}
+
+function shortAgentId(id) {
+  const text = String(id || "");
+  return text.length > 14 ? `${text.slice(0, 9)}…${text.slice(-4)}` : text;
+}
+
+function agentSummaryNode(item) {
+  if (!item.summary) return null;
+  const text = String(item.summary);
+  if (text.length <= 280) {
+    const summary = document.createElement("p");
+    summary.className = "ba-subagent__summary";
+    summary.textContent = text;
+    return summary;
+  }
+  const details = document.createElement("details");
+  details.className = "ba-subagent__summary";
+  const summary = document.createElement("summary");
+  summary.textContent = "展开摘要";
+  const full = document.createElement("p");
+  full.textContent = text;
+  details.append(summary, full);
+  return details;
+}
+
+function agentButton(label, variant, action, disabled = false) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "blora-button";
+  button.dataset.variant = variant;
+  button.dataset.size = "sm";
+  button.textContent = label;
+  button.disabled = Boolean(disabled);
+  button.setAttribute("aria-label", label);
+  button.addEventListener("click", action);
+  return button;
+}
+
+function renderAgentPanel() {
+  if (!subagents || !agentsList) return;
+  const items = [...state.agents.values()];
+  subagents.hidden = items.length === 0;
+  agentsList.replaceChildren();
+  const running = items.filter(item => RUNNING_AGENT_STATES.has(item.status)).length;
+  const count = document.querySelector("#agents-count");
+  if (count) count.textContent = `${running}/${AGENT_CAPACITY} 运行 · 共 ${items.length} 个`;
+  if (agentsLive) agentsLive.textContent = state.agentAnnouncement || "";
+  const cap = document.querySelector("#agents-capacity");
+  if (cap) cap.textContent = running >= AGENT_CAPACITY ? `已达到 ${AGENT_CAPACITY} 个直接子代理额度` : "";
   for (const item of items) {
-    const row = document.createElement("div");
-    row.className = "ba-subagent";
+    const card = document.createElement("article");
+    card.className = "ba-subagent";
+    card.dataset.agentId = item.id;
+    card.setAttribute("role", "listitem");
+    const main = document.createElement("div");
+    main.className = "ba-subagent__main";
+    const topline = document.createElement("div");
+    topline.className = "ba-subagent__topline";
+    const role = document.createElement("span");
+    role.className = "ba-subagent__role";
+    role.textContent = item.role;
     const tag = document.createElement("span");
     tag.className = "blora-tag";
-    tag.dataset.variant = item.status === "completed" ? "success" : item.status === "failed" || item.status === "cancelled" ? "danger" : "primary";
-    tag.textContent = `子代理 ${item.role} · ${item.status}`;
-    row.append(tag);
-    if (item.summary) {
-      const summary = document.createElement("span");
-      summary.className = "ba-subagent__summary";
-      summary.textContent = item.summary;
-      row.append(summary);
+    tag.dataset.variant = agentStatusVariant(item);
+    tag.textContent = agentStatusText(item);
+    topline.append(role, tag);
+    const meta = document.createElement("div");
+    meta.className = "ba-subagent__meta";
+    const agentId = document.createElement("span");
+    agentId.className = "ba-subagent__id";
+    agentId.title = item.id;
+    agentId.textContent = shortAgentId(item.id);
+    meta.append(agentId);
+    const duration = agentDurationText(item);
+    if (duration) meta.append(`${duration}`);
+    main.append(topline, meta);
+    if (item.progress) {
+      const progress = document.createElement("p");
+      progress.className = "ba-subagent__progress";
+      progress.textContent = item.progress;
+      main.append(progress);
     }
+    const summary = agentSummaryNode(item);
+    if (summary) main.append(summary);
+    const actionHost = document.createElement("div");
+    actionHost.className = "ba-subagent__actions";
+    const busy = state.agentActions.get(`${item.id}:cancel`) || state.agentActions.get(`${item.id}:steer`) || state.agentActions.get(`${item.id}:resume`);
     if (item.child_session_id) {
-      const open = document.createElement("button");
-      open.type = "button"; open.className = "blora-button"; open.dataset.variant = "ghost"; open.dataset.size = "sm";
-      open.textContent = "打开子会话";
-      open.addEventListener("click", () => { location.hash = `#/session/${encodeURIComponent(item.child_session_id)}`; });
-      row.append(open);
+      actionHost.append(agentButton("打开子会话", "ghost", () => {
+        state.agentParent = {
+          parentSessionId: state.sessionId,
+          parentTitle: sessionTitle(state.session || {}),
+          childSessionId: item.child_session_id,
+          agentId: item.id,
+          role: item.role,
+        };
+        location.hash = `#/session/${encodeURIComponent(item.child_session_id)}`;
+      }));
     }
-    if (item.status === "running" && item.id) {
-      const steer = document.createElement("button");
-      steer.type = "button"; steer.className = "blora-button"; steer.dataset.variant = "ghost"; steer.dataset.size = "sm"; steer.textContent = "插话";
-      steer.addEventListener("click", async () => {
-        const message = window.prompt(`向子代理 ${item.role} 插话`);
-        if (!message || !message.trim()) return;
-        try { await api(`/api/agents/${encodeURIComponent(item.id)}/steer`, { method: "POST", body: JSON.stringify({ message: message.trim() }) }); }
-        catch (error) { showAlert(error.message || String(error)); }
-      });
-      const stop = document.createElement("button");
-      stop.type = "button"; stop.className = "blora-button"; stop.dataset.variant = "ghost"; stop.dataset.size = "sm"; stop.textContent = "取消";
-      stop.addEventListener("click", async () => {
-        try { await api(`/api/agents/${encodeURIComponent(item.id)}/cancel`, { method: "POST", body: "{}" }); }
-        catch (error) { showAlert(error.message || String(error)); }
-      });
-      row.append(steer, stop);
+    if (RUNNING_AGENT_STATES.has(item.status)) {
+      actionHost.append(agentButton("插话", "ghost", () => openAgentSteer(item), Boolean(busy)));
+      actionHost.append(agentButton(item.cancel_requested ? "取消请求已发出" : "取消", "ghost", () => requestAgentCancel(item), Boolean(busy || item.cancel_requested)));
+    } else if (TERMINAL_AGENT_STATES.has(item.status)) {
+      actionHost.append(agentButton("恢复", "ghost", () => openAgentResume(item), Boolean(busy)));
     }
-    subagents.append(row);
+    card.append(main, actionHost);
+    const noticeKey = `${item.id}:notice`;
+    const notice = state.agentActions.get(noticeKey);
+    if (notice) {
+      const message = document.createElement("p");
+      message.className = "ba-subagent__notice";
+      message.dataset.variant = notice.variant || "";
+      message.textContent = notice.text;
+      card.append(message);
+      if (notice.retry) {
+        card.append(agentButton("重试", "secondary", notice.retry));
+      }
+    }
+    agentsList.append(card);
   }
+  enhance();
+}
+
+function openAgentDialog(title, form, actions) {
+  if (!window.BloraDialogs) return null;
+  const win = window.BloraDialogs.open(`agent-${title}`, { title });
+  form.append(actions);
+  win.body.replaceChildren(form);
+  return win;
+}
+
+function openAgentSteer(item) {
+  const key = `${item.id}:steer`;
+  if (state.agentActions.has(key)) return;
+  const form = document.createElement("form");
+  form.className = "ba-agent-dialog__field";
+  form.method = "dialog";
+  const label = document.createElement("label");
+  label.textContent = `向 ${item.role} 插话`;
+  const input = document.createElement("textarea");
+  input.className = "blora-textarea";
+  input.required = true;
+  label.append(input);
+  form.append(label);
+  const actions = document.createElement("div");
+  actions.className = "ba-agent-dialog__actions";
+  const cancel = agentButton("取消", "ghost", () => win?.close());
+  const submit = document.createElement("button");
+  submit.type = "submit";
+  submit.className = "blora-button";
+  submit.dataset.variant = "primary";
+  submit.textContent = "发送";
+  actions.append(cancel, submit);
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const message = input.value.trim();
+    if (!message) return;
+    submit.disabled = true;
+    try {
+      await runAgentAction(item.id, "steer", () => api(`/api/agents/${encodeURIComponent(item.id)}/steer`, { method: "POST", body: JSON.stringify({ message }) }));
+      state.agentActions.set(`${item.id}:notice`, { text: "消息已排队，将在下一轮送达", variant: "" });
+      win?.close(true);
+      renderAgentPanel();
+    } catch (error) {
+      input.disabled = false;
+      submit.disabled = false;
+    }
+  });
+  const win = openAgentDialog(`向 ${item.role} 插话`, form, actions);
+  if (win) input.focus();
+}
+
+function openAgentResume(item) {
+  const key = `${item.id}:resume`;
+  if (state.agentActions.has(key)) return;
+  if (!TERMINAL_AGENT_STATES.has(item.status)) return;
+  const form = document.createElement("form");
+  form.className = "ba-agent-dialog__field";
+  form.method = "dialog";
+  const label = document.createElement("label");
+  label.textContent = `继续 ${item.role} 的任务`;
+  const input = document.createElement("textarea");
+  input.className = "blora-textarea";
+  input.required = true;
+  label.append(input);
+  form.append(label);
+  const actions = document.createElement("div");
+  actions.className = "ba-agent-dialog__actions";
+  const cancel = agentButton("取消", "ghost", () => win?.close());
+  const submit = document.createElement("button");
+  submit.type = "submit";
+  submit.className = "blora-button";
+  submit.dataset.variant = "primary";
+  submit.textContent = "继续";
+  actions.append(cancel, submit);
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const prompt = input.value.trim();
+    if (!prompt) return;
+    submit.disabled = true;
+    try {
+      await runAgentAction(item.id, "resume", () => api(`/api/agents/${encodeURIComponent(item.id)}/resume`, { method: "POST", body: JSON.stringify({ prompt }) }));
+      state.agentActions.set(`${item.id}:notice`, { text: "恢复请求已提交", variant: "" });
+      win?.close(true);
+      renderAgentPanel();
+    } catch (error) {
+      submit.disabled = false;
+    }
+  });
+  const win = openAgentDialog(`继续 ${item.role}`, form, actions);
+  if (win) input.focus();
+}
+
+async function runAgentAction(agentId, action, request) {
+  const key = `${agentId}:${action}`;
+  if (state.agentActions.has(key)) return null;
+  state.agentActions.set(key, { pending: true });
+  renderAgentPanel();
+  try {
+    const result = await request();
+    state.agentActions.delete(`${agentId}:notice`);
+    return result;
+  } catch (error) {
+    const message = error?.message || String(error);
+    state.agentActions.set(`${agentId}:notice`, {
+      text: `操作失败：${message}`,
+      variant: "danger",
+      retry: () => runAgentAction(agentId, action, request).catch(() => {}),
+    });
+    throw error;
+  } finally {
+    state.agentActions.delete(key);
+    renderAgentPanel();
+  }
+}
+
+async function requestAgentCancel(item) {
+  if (item.cancel_requested) return;
+  const confirmed = window.BloraWorkbench?.confirm
+    ? await window.BloraWorkbench.confirm("取消子代理", `确认请求取消 ${item.role}？终态以执行进程确认为准。`)
+    : window.confirm(`确认请求取消 ${item.role}？`);
+  if (!confirmed) return;
+  try {
+    const response = await runAgentAction(item.id, "cancel", () => api(`/api/agents/${encodeURIComponent(item.id)}/cancel`, { method: "POST", body: "{}" }));
+    const outcome = response?.outcome || {};
+    const current = state.agents.get(item.id);
+    if (current && outcome.status === "already_terminal") {
+      state.agents.set(item.id, { ...current, cancel_requested: false });
+      state.agentActions.set(`${item.id}:notice`, { text: "子代理已经结束", variant: "" });
+    } else if (current) {
+      state.agents.set(item.id, mergeAgentRecord(current, { ...current, cancel_requested: true }));
+      state.agentActions.set(`${item.id}:notice`, { text: "取消请求已发出，等待终态", variant: "" });
+    }
+    renderAgentPanel();
+  } catch (_) {}
 }
 
 function listOrEmpty(list, empty, count) {
@@ -1896,6 +2406,17 @@ if (prefToken) {
   prefToken.addEventListener("change", () => store("blora-token", prefToken.value));
 }
 const searchBox = fieldInput("#session-search") || document.querySelector("#session-search");
+const showChildrenBox = document.querySelector("#show-child-sessions");
+if (showChildrenBox) {
+  showChildrenBox.addEventListener("change", async () => {
+    state.showChildSessions = Boolean(showChildrenBox.checked);
+    try {
+      await refreshSessions();
+    } catch (error) {
+      showAlert(error.message);
+    }
+  });
+}
 let searchTimer = 0;
 if (searchBox) {
   searchBox.addEventListener("input", () => {

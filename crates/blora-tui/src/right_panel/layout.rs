@@ -15,6 +15,21 @@ pub(super) fn regions(area: Rect, collapsed: bool) -> (Rect, Option<Rect>) {
     regions_with_width(area, collapsed, 36)
 }
 
+pub(super) fn mobile_area(area: Rect, drawer_open: bool) -> Option<Option<Rect>> {
+    if drawer_open && regions(area, false).1.is_none() {
+        Some(Some(Rect::new(
+            area.right().saturating_sub(area.width),
+            area.y,
+            area.width,
+            area.height,
+        )))
+    } else if area.width < 100 || area.height < 18 {
+        Some(None)
+    } else {
+        None
+    }
+}
+
 pub(super) fn regions_with_width(
     area: Rect,
     collapsed: bool,
@@ -78,7 +93,8 @@ pub(super) fn hovered(rect: Rect, pointer: Option<(u16, u16)>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::dim_color;
+    use super::{dim_color, mobile_area};
+    use ratatui::layout::Rect;
     use ratatui::style::Color;
 
     #[test]
@@ -89,5 +105,18 @@ mod tests {
         );
         assert_eq!(dim_color(Color::Rgb(100, 50, 0), 2.0), Color::Rgb(0, 0, 0));
         assert_eq!(dim_color(Color::Red, 0.5), Color::Red);
+    }
+
+    #[test]
+    fn mobile_area_only_overrides_layout_when_drawer_or_compact() {
+        let compact = Rect::new(0, 0, 80, 24);
+        assert_eq!(
+            mobile_area(compact, true),
+            Some(Some(Rect::new(0, 0, 80, 24)))
+        );
+        assert_eq!(mobile_area(compact, false), Some(None));
+        assert_eq!(mobile_area(Rect::new(0, 0, 160, 40), true), None);
+        assert_eq!(mobile_area(Rect::new(0, 0, 160, 40), false), None);
+        assert_eq!(mobile_area(Rect::new(0, 0, 160, 12), false), Some(None));
     }
 }

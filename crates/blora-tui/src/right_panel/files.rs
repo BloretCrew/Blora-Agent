@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::editor::Editor;
 use super::*;
+mod interaction;
 
 #[derive(Clone, Debug)]
 pub(super) enum Leave {
@@ -36,8 +37,10 @@ pub(super) struct FileEntry {
 
 mod render;
 mod worker;
+mod workspace_state;
 
 pub(super) use worker::*;
+pub(in crate::right_panel) use workspace_state::WorkspaceState;
 pub(super) struct Files {
     pub(super) documents: Vec<OpenDocument>,
     pub(super) active_document: Option<usize>,
@@ -73,14 +76,7 @@ pub(super) struct Files {
 impl Drop for Files {
     fn drop(&mut self) {
         self.cancel();
-        {
-            let mut work = self.worker.work.lock().unwrap();
-            work.stop = true;
-        }
-        self.worker.ready.notify_one();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.worker.stop_and_join(&mut self.handle);
     }
 }
 impl Files {
@@ -257,15 +253,13 @@ impl Files {
             return;
         }
         self.cancel = CancelToken::new();
-        let mut work = self.worker.work.lock().unwrap();
-        work.pending = Some(FileRequest {
+        self.worker.submit(FileRequest {
             generation: self.generation,
             root: self.root.clone(),
             path,
             preview,
             cancel: self.cancel.clone(),
         });
-        self.worker.ready.notify_one();
     }
     pub(super) fn cancel(&mut self) {
         self.pending_tree = None;
@@ -273,9 +267,7 @@ impl Files {
         self.comparison = None;
         self.cancel.cancel();
         self.generation = self.generation.wrapping_add(1);
-        let mut work = self.worker.work.lock().unwrap();
-        work.pending = None;
-        work.result = None;
+        self.worker.cancel_pending();
     }
     pub(super) fn dismiss_comparison(&mut self) {
         if self.pending_compare {
@@ -328,7 +320,7 @@ impl Files {
             self.root = root.to_path_buf();
             self.load(root.to_path_buf(), false);
         }
-        let update = self.worker.work.lock().unwrap().result.take();
+        let update = self.worker.take_result();
         if let Some(update) = update {
             if update.generation != self.generation {
                 return;
@@ -495,15 +487,18 @@ impl Files {
         }
         self.pending_tree = Some(path.clone());
         self.cancel = CancelToken::new();
-        let mut work = self.worker.work.lock().unwrap();
-        work.pending = Some(FileRequest {
+        self.worker.submit(FileRequest {
             generation: self.generation,
             root: self.root.clone(),
             path,
             preview: false,
             cancel: self.cancel.clone(),
         });
-        self.worker.ready.notify_one();
+    }
+    pub(super) fn select_in_explorer(&mut self, index: usize) -> bool {
+        let directory = self.entries.get(index).is_some_and(|entry| entry.directory);
+        self.open_in_explorer(index);
+        directory
     }
     pub(super) fn tree_horizontal(&mut self, expand: bool) {
         let Some(entry) = self.entries.get(self.selected) else {
@@ -529,6 +524,27 @@ impl Files {
                 self.selected = parent;
             }
         }
+    }
+    pub(super) fn navigate_explorer(&mut self, code: crossterm::event::KeyCode) {
+        use crossterm::event::KeyCode;
+
+        match code {
+            KeyCode::Left => self.tree_horizontal(false),
+            KeyCode::Right => self.tree_horizontal(true),
+            KeyCode::Home => self.selected = 0,
+            KeyCode::End => self.selected = self.entries.len().saturating_sub(1),
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down => {
+                self.selected = (self.selected + 1).min(self.entries.len().saturating_sub(1));
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn move_selection(&mut self, delta: isize) {
+        self.selected = self
+            .selected
+            .saturating_add_signed(delta)
+            .min(self.entries.len().saturating_sub(1));
     }
     pub(super) fn capture_active_document(&mut self) {
         let Some(index) = self.active_document else {
@@ -596,6 +612,30 @@ impl Files {
         };
         self.activate_document(index);
         true
+    }
+    pub(super) fn request_close_document(&mut self, path: PathBuf) {
+        if let Some(index) = self
+            .documents
+            .iter()
+            .position(|document| document.path == path)
+        {
+            if self.document_dirty(index) {
+                self.pending_leave = Some(Leave::CloseDocument(path));
+            } else {
+                self.close_document(index);
+            }
+        }
+    }
+    pub(super) fn open_search_result(&mut self, path: PathBuf, line: Option<usize>) {
+        if !self.activate_path(&path) {
+            self.load(path, true);
+            self.pending_line = line;
+        } else if let Some(line) = line {
+            if let Some(editor) = &mut self.editor {
+                editor.goto_line(line);
+            }
+            self.scroll = line.saturating_sub(1);
+        }
     }
     pub(super) fn close_document(&mut self, index: usize) -> bool {
         self.capture_active_document();
@@ -676,15 +716,13 @@ impl Files {
         }
         self.pending_compare = true;
         self.cancel = CancelToken::new();
-        let mut work = self.worker.work.lock().unwrap();
-        work.pending = Some(FileRequest {
+        self.worker.submit(FileRequest {
             generation: self.generation,
             root: self.root.clone(),
             path,
             preview: true,
             cancel: self.cancel.clone(),
         });
-        self.worker.ready.notify_one();
     }
     pub(super) fn reload_compared(&mut self) {
         let Some(comparison) = self.comparison.as_ref() else {
@@ -987,7 +1025,7 @@ mod editor_tests {
         }
         assert_eq!(picker.results.len(), 1);
         panel.document_picker = Some(picker);
-        panel.pick_document(0);
+        panel.open_picked_document(0);
         while panel.files.editor.is_none() {
             panel.files.sync(root.path());
             assert!(std::time::Instant::now() < deadline);
@@ -1087,6 +1125,34 @@ mod editor_tests {
         assert_eq!(files.editor.as_ref().unwrap().text(), "hello");
     }
     #[test]
+    fn explorer_navigation_clamps_empty_and_nonempty_lists() {
+        use crossterm::event::KeyCode;
+
+        let mut files = Files::new();
+        files.navigate_explorer(KeyCode::Down);
+        files.navigate_explorer(KeyCode::End);
+        assert_eq!(files.selected, 0);
+
+        files.entries = (0..3)
+            .map(|index| FileEntry {
+                path: PathBuf::from(format!("file-{index}")),
+                directory: false,
+            })
+            .collect();
+        files.navigate_explorer(KeyCode::Down);
+        files.navigate_explorer(KeyCode::Down);
+        files.navigate_explorer(KeyCode::Down);
+        assert_eq!(files.selected, 2);
+        files.navigate_explorer(KeyCode::Up);
+        assert_eq!(files.selected, 1);
+        files.navigate_explorer(KeyCode::Home);
+        assert_eq!(files.selected, 0);
+        files.navigate_explorer(KeyCode::End);
+        assert_eq!(files.selected, 2);
+        files.navigate_explorer(KeyCode::Up);
+        assert_eq!(files.selected, 1);
+    }
+    #[test]
     fn only_complete_utf8_text_is_editable() {
         for bytes in [vec![b'a'; 65537], vec![0, 1], vec![0xff, b'a']] {
             let (_root, files) = opened(&bytes);
@@ -1125,7 +1191,7 @@ mod editor_tests {
         assert!(files.pending_leave.is_none());
         assert!(files.activate_path(&path));
         assert_eq!(files.editor.as_ref().unwrap().text(), "drafthello");
-        files.pending_leave = Some(Leave::CloseDocument(path));
+        files.request_close_document(path);
         assert!(files.confirm(false).is_some());
         assert!(files.documents.is_empty());
         assert!(files.active_document.is_none());
@@ -1157,7 +1223,8 @@ mod editor_tests {
         assert_eq!(files.documents.len(), 2);
         assert!(files.documents[0].editor.as_ref().unwrap().dirty());
         assert!(!files.close_document(0));
-        files.pending_leave = Some(Leave::CloseDocument(first.clone()));
+        files.request_close_document(first.clone());
+        assert!(matches!(files.pending_leave, Some(Leave::CloseDocument(_))));
         assert!(matches!(files.confirm(true), Some(Leave::CloseDocument(_))));
         assert_eq!(files.documents.len(), 1);
         assert_eq!(files.active_document, Some(0));

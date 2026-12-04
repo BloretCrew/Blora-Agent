@@ -92,7 +92,7 @@ fn concurrent_interactive_cold_starts_share_one_daemon() {
 #[test]
 fn daemon_startup_recovers_crash_left_request_and_survives_process_sigkill_restart() {
     use blora_runtime::Runtime;
-    use blora_storage::{CreateSession, SqliteStore};
+    use blora_storage::{AgentRecord, CreateSession, SqliteStore};
     use blora_types::Mode;
 
     let temp = tempfile::tempdir().expect("temporary root");
@@ -103,8 +103,9 @@ fn daemon_startup_recovers_crash_left_request_and_survives_process_sigkill_resta
         binary: PathBuf::from(env!("CARGO_BIN_EXE_blora")),
         home: home.clone(),
     };
-    let session_id = {
-        let runtime = Runtime::new(SqliteStore::open(home.join("state.sqlite")).unwrap());
+    let (session_id, agent_id) = {
+        let store = std::sync::Arc::new(SqliteStore::open(home.join("state.sqlite")).unwrap());
+        let runtime = Runtime::from_store(store.clone(), blora_runtime::RuntimeConfig::legacy());
         let session = runtime
             .create_session(CreateSession {
                 title: Some("daemon-crash-recovery".to_owned()),
@@ -116,7 +117,35 @@ fn daemon_startup_recovers_crash_left_request_and_survives_process_sigkill_resta
         runtime
             .reserve_run_request(&session, "req_crash_recovery", "prompt-hash")
             .unwrap();
-        session.to_string()
+        let child = runtime
+            .create_session(CreateSession {
+                title: Some("orphaned subagent".to_owned()),
+                workspace_path: workspace.display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: Some(session.clone()),
+            })
+            .unwrap();
+        let agent = blora_types::AgentId::generate();
+        let now = chrono::Utc::now();
+        store
+            .insert_agent(&AgentRecord {
+                id: agent.clone(),
+                parent_session_id: session.clone(),
+                child_session_id: child,
+                role: "worker".into(),
+                depth: 1,
+                status: "running".into(),
+                budget_turns: 1,
+                workspace_read_only: false,
+                summary: None,
+                summary_delivered: false,
+                owner_pid: Some(0),
+                cancel_requested: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        (session.to_string(), agent.to_string())
     };
 
     let start_daemon = || {
@@ -165,6 +194,22 @@ fn daemon_startup_recovers_crash_left_request_and_survives_process_sigkill_resta
             .unwrap();
     assert_eq!(session["run_status"], "interrupted");
     assert_eq!(session["interrupted_request_id"], "req_crash_recovery");
+    let agents: serde_json::Value = ureq::get(&format!(
+        "http://{endpoint}/api/sessions/{session_id}/agents"
+    ))
+    .set("Authorization", &format!("Bearer {token}"))
+    .call()
+    .unwrap()
+    .into_json()
+    .unwrap();
+    assert_eq!(agents["agents"][0]["agent_id"], agent_id);
+    assert_eq!(agents["agents"][0]["status"], "interrupted");
+    assert!(
+        agents["agents"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("interrupted")
+    );
     let killed = Command::new("kill")
         .args(["-9", &daemon_pid.to_string()])
         .status()

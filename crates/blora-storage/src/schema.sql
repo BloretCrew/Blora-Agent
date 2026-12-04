@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS agents (
     depth INTEGER NOT NULL,
     status TEXT NOT NULL,
     budget_turns INTEGER NOT NULL,
+    workspace_read_only INTEGER NOT NULL DEFAULT 0,
     summary TEXT,
     summary_delivered INTEGER NOT NULL DEFAULT 0,
     owner_pid INTEGER,
@@ -221,7 +222,8 @@ CREATE TABLE IF NOT EXISTS steers (
     session_id TEXT NOT NULL,
     message TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    consumed_at TEXT
+    consumed_at TEXT,
+    agent_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_steers_session ON steers(session_id, consumed_at);

@@ -137,6 +137,10 @@ impl Runtime {
         self.store.session_workspace_path(session_id)
     }
 
+    pub fn session_parent(&self, session_id: &SessionId) -> Result<Option<SessionId>> {
+        self.store.session_parent(session_id)
+    }
+
     pub fn show_session(&self, session_id: &SessionId) -> Result<SessionProjection> {
         self.store.load_projection(session_id)
     }

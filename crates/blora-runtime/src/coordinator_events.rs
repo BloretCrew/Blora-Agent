@@ -6,6 +6,47 @@
 use super::*;
 
 impl Runtime {
+    /// Append a canonical event for an existing session and notify
+    /// subscribers. For integrations that import or replay events; regular
+    /// runs append their own events.
+    pub fn append_event(
+        &self,
+        session_id: &SessionId,
+        run_id: Option<&RunId>,
+        payload: KnownPayload,
+    ) -> Result<()> {
+        self.emit(session_id, run_id, None, payload)
+    }
+
+    pub(crate) fn emit(
+        &self,
+        session_id: &SessionId,
+        run_id: Option<&RunId>,
+        turn_id: Option<&TurnId>,
+        payload: KnownPayload,
+    ) -> Result<()> {
+        let mut event = NewEvent::new(session_id.clone(), payload);
+        if let Some(run_id) = run_id {
+            event = event.with_run(run_id.clone());
+        }
+        if let Some(turn_id) = turn_id {
+            event = event.with_turn(turn_id.clone());
+        }
+        let stored = self.store.append(event)?;
+        self.notify(&stored);
+        #[cfg(test)]
+        if std::env::var("BLORA_TEST_KILL_AFTER_EVENT").as_deref() == Ok(stored.event_type.as_str())
+        {
+            if let Some(path) = std::env::var_os("BLORA_TEST_KILL_READY_FILE") {
+                let _ = std::fs::write(path, b"ready");
+            }
+            loop {
+                std::thread::park();
+            }
+        }
+        Ok(())
+    }
+
     /// Receive every event appended by this runtime, across all sessions.
     #[must_use]
     pub fn subscribe(&self) -> Receiver<EventEnvelope> {

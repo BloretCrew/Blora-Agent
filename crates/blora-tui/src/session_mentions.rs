@@ -244,6 +244,7 @@ mod tests {
     fn session(id: &str, title: &str, project: &str) -> SessionSummary {
         SessionSummary {
             id: SessionId::parse(id).unwrap(),
+            parent_session_id: None,
             title: Some(title.into()),
             workspace_path: project.into(),
             mode: blora_types::Mode::Code,

@@ -15,6 +15,10 @@ pub enum BloraError {
     SequenceMismatch { expected: u64, actual: u64 },
     #[error("session not found: {0}")]
     SessionNotFound(String),
+    #[error("agent not found: {0}")]
+    AgentNotFound(String),
+    #[error("{0}")]
+    AgentCapacity(String),
     #[error("run not found: {0}")]
     RunNotFound(String),
     #[error("storage error: {0}")]

@@ -5,6 +5,10 @@
 
 use super::*;
 
+pub(super) fn workspace_key(workspace: &Path) -> String {
+    workspace.display().to_string()
+}
+
 pub(super) fn env_flag(name: &str, fallback: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| fallback.to_owned())
 }

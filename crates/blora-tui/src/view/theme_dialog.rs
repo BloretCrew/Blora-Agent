@@ -37,6 +37,40 @@ pub struct ThemeDialog {
     pub minimized: bool,
 }
 
+impl ThemeDialog {
+    pub fn select_palette(&mut self, index: usize) {
+        self.selected = index.min(self.options.len().saturating_sub(1));
+    }
+
+    pub fn select_scheme_tab(&mut self, index: usize) {
+        self.scheme = match index {
+            1 => Scheme::Light,
+            2 => Scheme::Dark,
+            _ => Scheme::Auto,
+        };
+    }
+
+    pub fn move_selection(&mut self, down: bool) {
+        let maximum = self.options.len().saturating_sub(1);
+        self.selected = if down {
+            self.selected.saturating_add(1).min(maximum)
+        } else {
+            self.selected.saturating_sub(1)
+        };
+    }
+
+    pub fn move_scheme(&mut self, right: bool) {
+        self.scheme = match (self.scheme, right) {
+            (Scheme::Auto | Scheme::Plain, true) => Scheme::Light,
+            (Scheme::Light, true) => Scheme::Dark,
+            (Scheme::Dark, true) => Scheme::Auto,
+            (Scheme::Auto | Scheme::Plain, false) => Scheme::Dark,
+            (Scheme::Light, false) => Scheme::Auto,
+            (Scheme::Dark, false) => Scheme::Light,
+        };
+    }
+}
+
 const THEME_TABS: [(Scheme, &str); 3] = [
     (Scheme::Auto, "自动"),
     (Scheme::Light, "浅色"),
@@ -241,6 +275,35 @@ mod tests {
             fullscreen: false,
             minimized: false,
         }
+    }
+
+    #[test]
+    fn navigation_clamps_selection_and_cycles_schemes() {
+        let mut dialog = sample_theme_dialog();
+        dialog.selected = usize::MAX;
+        dialog.move_selection(true);
+        assert_eq!(dialog.selected, dialog.options.len() - 1);
+        dialog.move_selection(true);
+        assert_eq!(dialog.selected, dialog.options.len() - 1);
+        dialog.move_selection(false);
+        assert_eq!(dialog.selected, dialog.options.len() - 2);
+
+        dialog.scheme = Scheme::Dark;
+        dialog.move_scheme(true);
+        assert_eq!(dialog.scheme, Scheme::Auto);
+        dialog.move_scheme(false);
+        assert_eq!(dialog.scheme, Scheme::Dark);
+
+        dialog.options.clear();
+        dialog.selected = usize::MAX;
+        dialog.move_selection(true);
+        assert_eq!(dialog.selected, 0);
+        dialog.select_palette(usize::MAX);
+        assert_eq!(dialog.selected, 0);
+        dialog.select_scheme_tab(usize::MAX);
+        assert_eq!(dialog.scheme, Scheme::Auto);
+        dialog.select_scheme_tab(1);
+        assert_eq!(dialog.scheme, Scheme::Light);
     }
 
     fn render_theme_with_hits(

@@ -5,6 +5,51 @@
 
 use super::*;
 
+pub(super) fn changed_files(path: &FsPath) -> Result<Vec<Value>, ApiError> {
+    let output = blora_runtime::command("git")
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ])
+        .current_dir(path)
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|_| ApiError("Git status failed".to_owned()))?;
+    if !output.status.success() {
+        return Err(ApiError(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    let files = parse(&output.stdout)?;
+    let output = blora_runtime::command("git")
+        .args(["rev-parse", "--show-prefix"])
+        .current_dir(path)
+        .output()
+        .map_err(|_| ApiError("Git prefix failed".to_owned()))?;
+    if !output.status.success() {
+        return Err(ApiError("Git prefix failed".to_owned()));
+    }
+    let prefix = std::str::from_utf8(&output.stdout)
+        .map_err(|_| ApiError("Git prefix is not UTF-8".to_owned()))?
+        .strip_suffix('\n')
+        .ok_or_else(|| ApiError("invalid Git prefix".to_owned()))?;
+    files
+        .into_iter()
+        .map(|mut file| {
+            for key in ["path", "old_path"] {
+                if let Some(value) = file[key].as_str() {
+                    file[key] = json!(value.strip_prefix(prefix).ok_or_else(ApiError::forbidden)?);
+                }
+            }
+            Ok(file)
+        })
+        .collect()
+}
+
 pub(super) fn parse(raw: &[u8]) -> Result<Vec<Value>, ApiError> {
     let mut records = raw
         .split(|byte| *byte == 0)

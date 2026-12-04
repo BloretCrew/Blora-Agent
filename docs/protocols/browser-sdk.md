@@ -29,17 +29,63 @@ accept an identity from the request body. The adapter requires the configured
 `Origin` and `X-Blora-App-Request: 1` for POSTs, disallows foreign Origins, and
 does not enable CORS. Use HTTPS and a trusted reverse proxy in production.
 
-The adapter uses one stdio child and private SQLite database per principal. Use
-one backend process per data directory. Provide request/connection quotas and a
-deployment-specific isolation boundary. For `profile: "full"`, use a dedicated
+With `agentOptions`, the adapter uses one stdio child and private SQLite database
+per principal. Provide request/connection quotas and a deployment-specific
+isolation boundary. For `profile: "full"`, use a dedicated
 absolute workspace and an OS sandbox or container per trust domain. The sidecar
 alone does not isolate files, processes or environment variables; do not enable
 full tools for mutually untrusted principals in a shared process environment.
-Configure credentials and tools only on the server. Call `await backend.close()`
-on shutdown. Approval defaults to deny: allowing a pending request also requires
-an affirmative `authorizeApproval` result from the host; timeouts deny approval
-or dismiss input. Approval checks should inspect the server-side request, not
-trust the browser's `allow` alone.
+Configure credentials and tools only on the server.
+
+Approval defaults to deny. A browser's `allow: true` requires an affirmative
+`authorizeApproval` result from the host after inspecting the server-side
+request. Timeouts deny approval or dismiss input. Call `await backend.close()`
+on shutdown to dismiss pending decisions and close each Agent. Use one backend
+process per data directory.
+
+### Host-provided Agent
+
+Provide exactly one of `agentOptions` and `createAgent`. With `createAgent`,
+the adapter calls the factory with the identity returned by `authenticate`
+and reuses the resulting `ApplicationAgent` for that principal. For example,
+the host can supply its own implementation with
+
+```js
+const backend = createApplicationBackend({
+  origin: "https://app.example.com",
+  dataDirectory: "/srv/private/blora-data",
+  authenticate: async request => (await sessions.fromCookie(request))?.userId ?? null,
+  createAgent: (userId, callbacks) => openAgentForUser(userId, callbacks),
+});
+```
+
+`openAgentForUser` is a host application function, and the returned Agent must
+isolate session creation, listing, and opening by principal. For a session
+outside that principal's scope, reject `openSession` with `error.data.kind` set
+to `session_not_found` or `not_found` to produce HTTP 404. The host manages the
+injected Agent's provider, workspace, and storage. The adapter still keeps its
+request ledger in `dataDirectory` and handles HTTP/SSE, idempotency, event
+filtering, and browser decisions.
+
+`ApplicationSession.events(afterSequence, { limit })` must return consecutive
+canonical events in ascending order, after the exclusive cursor and up to the
+requested limit. Keep a stable sequence within each session across reconnects.
+The adapter forwards assistant text only for events with `visibility: "user"`.
+`ApplicationRun.events()` must finish without a call to `wait()`. The adapter
+drains the iterator before calling `wait()` for the terminal outcome. It maps
+`completed` to browser `succeeded` and passes through `cancelled`. On loss of
+the Agent connection before a terminal outcome, reject the iterator or `wait()`
+so the adapter records `interrupted`.
+
+`ApplicationRun.cancel()` must target its own run ID, including when a newer
+run has started in the same session. The beta.1 Daemon `cancelActiveRun()`
+targets whichever run is active, so it cannot implement this method safely.
+Support for adapting the Daemon requires run-scoped cancellation.
+
+Use the supplied `onApproval` and `onQuestion` callbacks for pending decisions
+and include the session ID and run ID in each request. Only an explicit `true`
+from `onApproval` allows the action. The injected Agent's `close()` must release
+its resources and allow any outstanding run event iterators and waits to settle.
 
 ## HTTP contract
 

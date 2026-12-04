@@ -3,6 +3,8 @@
 
 use super::assets::{THINKING_ORBS_ENGINE, THINKING_ORBS_HOST, resolve_vendor};
 use super::*;
+use std::time::Instant;
+use tower::ServiceExt;
 
 #[test]
 fn cancel_map_cleanup_removes_session_after_panic() {
@@ -13,7 +15,7 @@ fn cancel_map_cleanup_removes_session_after_panic() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
         let map = map.clone();
         move || {
-            let _cleanup = CancelMapCleanup {
+            let _cleanup = super::session_runs::CancelMapCleanup {
                 map,
                 id: "ses_panic".to_owned(),
             };
@@ -555,6 +557,367 @@ fn shutdown_test_state(
         daemon_mode: true,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }
+}
+
+#[tokio::test]
+async fn daemon_stop_times_out_with_unfinished_subagents_and_can_be_retried() {
+    let store = Arc::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+    let runtime = Arc::new(Runtime::from_store(
+        store.clone(),
+        blora_runtime::RuntimeConfig::legacy(),
+    ));
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    let workspace = tempfile::tempdir().unwrap();
+    let state = shutdown_test_state(runtime, workspace.path(), shutdown);
+    let create_session = |parent_session_id| {
+        state
+            .runtime
+            .create_session(blora_storage::CreateSession {
+                title: None,
+                workspace_path: workspace.path().display().to_string(),
+                mode: Mode::Code,
+                parent_session_id,
+            })
+            .unwrap()
+    };
+    let parent = create_session(None);
+    let child = create_session(Some(parent.clone()));
+    let id = blora_types::AgentId::generate();
+    let now = chrono::Utc::now();
+    store
+        .insert_agent(&blora_storage::AgentRecord {
+            id: id.clone(),
+            parent_session_id: parent,
+            child_session_id: child,
+            role: "worker".into(),
+            depth: 1,
+            status: "running".into(),
+            budget_turns: 1,
+            workspace_read_only: false,
+            summary: None,
+            summary_delivered: false,
+            owner_pid: Some(std::process::id()),
+            cancel_requested: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    let rejected = crate::daemon_api::drain(&state, false).await.unwrap_err();
+    assert!(rejected.0.contains("active subagents"));
+    let timeout = Duration::from_millis(10);
+    let expired = crate::daemon_api::drain_with_timeout(&state, true, timeout)
+        .await
+        .unwrap_err();
+    assert!(expired.0.contains("did not stop"));
+    assert!(!*receiver.borrow());
+    assert_eq!(store.get_agent(&id).unwrap().status, "running");
+
+    store
+        .finish_agent_with_event(
+            &id,
+            "cancelled",
+            None,
+            blora_events::KnownPayload::SubagentFailed(blora_events::SubagentFailed {
+                agent_id: id.clone(),
+                error: "cancelled".into(),
+                status: Some("cancelled".into()),
+            }),
+            chrono::Utc::now(),
+            None,
+        )
+        .unwrap();
+    crate::daemon_api::drain_with_timeout(&state, true, timeout)
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.0));
+    assert!(*receiver.borrow());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_cancel_route_distinguishes_requested_and_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState {
+        runtime: Arc::new(Runtime::new(
+            blora_storage::SqliteStore::open_in_memory().unwrap(),
+        )),
+        workspace: dir.path().to_path_buf(),
+        cancels: Arc::new(Mutex::new(HashMap::new())),
+        require_auth: false,
+        passport: None,
+        device_attempts: Arc::new(Mutex::new(HashMap::new())),
+        passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+        clients: Arc::new(Mutex::new(HashMap::new())),
+        run_admission: Arc::new(Mutex::new(())),
+        shutdown: None,
+        control_token: None,
+        daemon_mode: false,
+        stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let workspace = state.workspace.to_string_lossy().into_owned();
+    let parent = state
+        .runtime
+        .create_session(blora_storage::CreateSession {
+            title: Some("parent".to_owned()),
+            workspace_path: workspace,
+            mode: Mode::Code,
+            parent_session_id: None,
+        })
+        .unwrap();
+    let id = blora_types::AgentId::parse(
+        &state
+            .runtime
+            .spawn_subagent_background(
+                &parent,
+                "code",
+                "wait",
+                &RunOptions {
+                    auto_approve: true,
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.runtime.get_subagent(&id).unwrap().status != "running" {
+        assert!(Instant::now() < deadline, "agent did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let path = format!("/api/agents/{id}/cancel");
+    let response = app(state.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header("content-type", "application/json")
+                .header("host", "localhost")
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["outcome"]["status"], "requested");
+    assert_eq!(body["outcome"]["cancel_requested"], true);
+    assert_eq!(body["owner_online"], true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.runtime.get_subagent(&id).unwrap().status == "running" {
+        assert!(Instant::now() < deadline, "agent did not stop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let response = app(state)
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header("content-type", "application/json")
+                .header("host", "localhost")
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["outcome"]["status"], "already_terminal");
+    assert_eq!(body["outcome"]["cancel_requested"], false);
+    assert_eq!(body["owner_online"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_resume_route_returns_run_id_and_maps_transition_errors() {
+    let store = Arc::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+    let runtime = Arc::new(Runtime::from_store(
+        store.clone(),
+        blora_runtime::RuntimeConfig::legacy(),
+    ));
+    let workspace = tempfile::tempdir().unwrap();
+    let state = shutdown_test_state(
+        runtime,
+        workspace.path(),
+        tokio::sync::watch::channel(false).0,
+    );
+    let mut state = state;
+    state.shutdown = None;
+    state.control_token = None;
+    state.daemon_mode = false;
+    let h = OAuthHarness::with_state(state).await;
+    let workspace = h.state.workspace.display().to_string();
+    let create_session = |parent_session_id, title: &str| {
+        h.state
+            .runtime
+            .create_session(CreateSession {
+                title: Some(title.to_owned()),
+                workspace_path: workspace.clone(),
+                mode: Mode::Code,
+                parent_session_id,
+            })
+            .unwrap()
+    };
+    let parent = create_session(None, "resume parent");
+    let child = create_session(Some(parent.clone()), "resume child");
+    let completed = blora_storage::AgentRecord {
+        id: blora_types::AgentId::generate(),
+        parent_session_id: parent.clone(),
+        child_session_id: child,
+        role: "worker".to_owned(),
+        depth: 1,
+        status: "completed".to_owned(),
+        budget_turns: 1,
+        workspace_read_only: true,
+        summary: Some("completed".to_owned()),
+        summary_delivered: false,
+        owner_pid: None,
+        cancel_requested: false,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    store.insert_agent(&completed).unwrap();
+
+    let resume_body = serde_json::json!({"prompt":"continue","mock":true});
+    let (status, _, body) = h
+        .request(
+            &format!("/api/agents/{}/resume", completed.id),
+            "",
+            Some(resume_body.clone()),
+            "",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let run_id = body["run_id"].as_str().expect("resume returns a run id");
+    blora_types::RunId::parse(run_id).unwrap();
+
+    let (status, _, body) = h
+        .request(
+            &format!("/api/agents/{}/resume", completed.id),
+            "",
+            Some(resume_body),
+            "",
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+
+    let missing = blora_types::AgentId::generate();
+    let (status, _, body) = h
+        .request(
+            &format!("/api/agents/{missing}/resume"),
+            "",
+            Some(serde_json::json!({"prompt":"continue","mock":true})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 404, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_agents_route_is_owned_filtered_and_returns_safe_metadata() {
+    let h = OAuthHarness::new(true).await;
+    let (owner, owner_token) = h.state.runtime.create_user("agent-list-owner").unwrap();
+    let (_, other_token) = h.state.runtime.create_user("agent-list-other").unwrap();
+    let parent = h
+        .state
+        .runtime
+        .create_session(CreateSession {
+            title: Some("agent list parent".into()),
+            workspace_path: h.state.workspace.display().to_string(),
+            mode: Mode::Code,
+            parent_session_id: None,
+        })
+        .unwrap();
+    h.state
+        .runtime
+        .set_session_user(&parent, &owner.id)
+        .unwrap();
+    let agent_id = blora_types::AgentId::parse(
+        &h.state
+            .runtime
+            .spawn_subagent_background(
+                &parent,
+                "worker",
+                "safe progress",
+                &RunOptions {
+                    mock: true,
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = h.state.runtime.get_subagent(&agent_id).unwrap().status;
+        if status != "running" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "agent did not finish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let path = format!("/api/sessions/{parent}/agents?status=completed");
+    let (status, _, body) = h.request(&path, "", None, &owner_token).await;
+    assert_eq!(status, 200, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["include_descendants"], false);
+    assert_eq!(body["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(body["agents"][0]["agent_id"], agent_id.as_str());
+    assert!(body["agents"][0]["duration_ms"].as_u64().is_some());
+    assert!(body["agents"][0].get("prompt").is_none());
+    assert_eq!(h.request(&path, "", None, &other_token).await.0, 403);
+    assert_eq!(
+        h.request(
+            &format!("/api/sessions/{parent}/agents?status=unknown"),
+            "",
+            None,
+            &owner_token,
+        )
+        .await
+        .0,
+        400
+    );
+    let child = h
+        .state
+        .runtime
+        .get_subagent(&agent_id)
+        .unwrap()
+        .child_session_id;
+    for (action, body) in [
+        ("steer", json!({"message": "out of scope"})),
+        ("cancel", json!({})),
+        ("resume", json!({"prompt": "out of scope", "mock": true})),
+    ] {
+        assert_eq!(
+            h.request(
+                &format!("/api/agents/{agent_id}/{action}"),
+                "",
+                Some(body),
+                &other_token
+            )
+            .await
+            .0,
+            403
+        );
+    }
+    assert_eq!(
+        h.request(&format!("/api/sessions/{child}"), "", None, &other_token)
+            .await
+            .0,
+        403
+    );
+    let snapshot = h
+        .request(&format!("/api/sessions/{child}"), "", None, &owner_token)
+        .await;
+    assert_eq!(snapshot.0, 200, "{}", snapshot.2);
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot.2).unwrap();
+    assert_eq!(snapshot["parent_session_id"], parent.as_str());
+    assert_eq!(snapshot["role_context"]["agent_id"], agent_id.as_str());
+    assert_eq!(snapshot["role_context"]["role"], "worker");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1452,9 +1815,9 @@ async fn recovery_ack_requires_live_session_lease_and_persists_user_audit_event(
 
     h.state.clients.lock().unwrap().insert(
         client_id.to_owned(),
-        ClientLease {
+        session_clients::ClientLease {
             session_id: session_id.to_string(),
-            expires_at: std::time::Instant::now() + CLIENT_LEASE_TTL,
+            expires_at: std::time::Instant::now() + session_clients::CLIENT_LEASE_TTL,
         },
     );
     let (partial_status, _, partial_body) = h
@@ -3936,6 +4299,103 @@ async fn sse_cursor_replays_history_then_continues_live_without_gaps() {
     let sequences = stream.join().unwrap();
     assert!(live_started.elapsed() < Duration::from_secs(5));
     assert_eq!(sequences, vec![2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sse_cursor_reset_is_explicit_when_requested_cursor_is_in_the_future() {
+    use std::io::{BufRead, BufReader};
+    let h = OAuthHarness::new(false).await;
+    let (_, _, created) = h
+        .request("/api/sessions", "", Some(serde_json::json!({})), "")
+        .await;
+    let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    let stream_base = h.base.clone();
+    let stream_id = id.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let response = ureq::get(&format!(
+            "{stream_base}/api/sessions/{stream_id}/events?after=999"
+        ))
+        .timeout(Duration::from_secs(5))
+        .call()
+        .unwrap();
+        let mut reader = BufReader::new(response.into_reader());
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                panic!("stream ended before snapshot");
+            }
+            let Some(json) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            let event: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
+            if event["type"] == "snapshot" {
+                return event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshot["payload"]["cursor_reset"], true);
+    assert_eq!(snapshot["payload"]["after"], 1);
+    assert_eq!(snapshot["payload"]["latest_sequence"], 1);
+    assert_eq!(snapshot["payload"]["replaying"], false);
+}
+
+#[test]
+fn late_message_event_does_not_roll_back_a_terminal_projection() {
+    let session = SessionId::generate();
+    let run_id = RunId::generate();
+    let clock = blora_types::SystemClock {};
+    let first = blora_events::NewEvent::new(
+        session.clone(),
+        blora_events::KnownPayload::SessionCreated(blora_events::SessionCreated {
+            title: Some("terminal guard".into()),
+            workspace_path: "/tmp".into(),
+            mode: Mode::Code,
+            parent_session_id: None,
+        }),
+    );
+    let first = blora_events::EventEnvelope::from_new(first, 1, &clock).unwrap();
+    let second = blora_events::NewEvent::new(
+        session.clone(),
+        blora_events::KnownPayload::RunCreated(blora_events::RunCreated {
+            mode: Mode::Code,
+            model: None,
+            permission_mode: None,
+        }),
+    )
+    .with_run(run_id.clone());
+    let second = blora_events::EventEnvelope::from_new(second, 2, &clock).unwrap();
+    let third = blora_events::NewEvent::new(
+        session.clone(),
+        blora_events::KnownPayload::RunStarted(blora_events::RunStarted { model: None }),
+    )
+    .with_run(run_id.clone());
+    let third = blora_events::EventEnvelope::from_new(third, 3, &clock).unwrap();
+    let fourth = blora_events::NewEvent::new(
+        session.clone(),
+        blora_events::KnownPayload::RunCompleted(blora_events::RunCompleted::default()),
+    )
+    .with_run(run_id.clone());
+    let fourth = blora_events::EventEnvelope::from_new(fourth, 4, &clock).unwrap();
+    let fifth = blora_events::NewEvent::new(
+        session,
+        blora_events::KnownPayload::AssistantMessageCompleted(
+            blora_events::AssistantMessageCompleted {
+                text: "late".into(),
+                attachments: Vec::new(),
+            },
+        ),
+    )
+    .with_run(run_id);
+    let fifth = blora_events::EventEnvelope::from_new(fifth, 5, &clock).unwrap();
+    let events = [first, second, third, fourth, fifth];
+    let projection = blora_session::rebuild(&events).unwrap();
+    assert_eq!(
+        projection.runs.last().unwrap().status,
+        blora_types::RunStatus::Completed
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

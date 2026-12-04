@@ -68,7 +68,7 @@
     {"name": "uninstall", "aliases": ["remove"], "hint": "<name>", "about": "卸载插件", "group": "plugins"},
     {"name": "skills", "aliases": [], "hint": "", "about": "列出工作区技能", "group": "plugins"},
     {"name": "mcp", "aliases": ["mcps"], "hint": "", "about": "查看服务端 MCP 配置", "group": "plugins"},
-    {"name": "agents", "aliases": ["subagents"], "hint": "", "about": "查看当前会话子代理", "group": "work"},
+    {"name": "agents", "aliases": ["subagents"], "hint": "[all]", "about": "查看当前会话子代理", "group": "work"},
     {"name": "steer-agent", "aliases": ["steer-subagent"], "hint": "<id> <message>", "about": "向运行中的子代理插话", "group": "work"},
     {"name": "cancel-agent", "aliases": ["stop-agent"], "hint": "<id>", "about": "取消单个子代理，不停止父运行", "group": "work"},
     {"name": "resume-agent", "aliases": ["resume-subagent"], "hint": "<id> <prompt>", "about": "在原子会话中恢复已完成子代理（仅 Agent 模式）", "group": "work"},
@@ -307,7 +307,10 @@
       } else if (name === "status" || name === "agents" || name === "copy") {
         const session = await bridge.api(`/api/sessions/${sessionId()}`);
         if (name === "status") notice(`${session.id}\n模式：${session.mode}\n状态：${session.status}\n序号：${session.last_sequence}`, "会话状态");
-        else if (name === "agents") notice((session.subagents || []).map((row) => `${row.id} ${row.role} ${row.status}\n${row.summary || ""}`).join("\n") || "暂无子代理", "子代理");
+        else if (name === "agents") {
+          const rows = (session.subagents || []).filter((row) => args === "all" || ["queued", "running"].includes(row.status));
+          notice(rows.map((row) => `${row.id} ${row.role} ${row.status}\n${row.summary || ""}`).join("\n") || "暂无子代理", "子代理");
+        }
         else {
           const reply = (session.transcript || []).slice().reverse().find((row) => row.kind === "assistant");
           if (!reply) throw new Error("暂无助手回复");

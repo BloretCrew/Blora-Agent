@@ -11,6 +11,7 @@ use blora_types::{Mode, SessionId};
 use crate::approval_backend::{ApprovalBackend, ApprovalSummary};
 use crate::daemon_client::{ClientLease, DaemonClient, DaemonClientError, EventStreamMessage};
 use crate::main_daemon_git as git;
+use crate::session_lifecycle::open_mode_menu as mode_menu;
 use crate::session_picker::SessionPickerBackend;
 
 pub(crate) struct ViewUpdate {
@@ -21,6 +22,7 @@ pub(crate) struct ViewUpdate {
     pub interrupted: bool,
     pub recovery_blocked: bool,
     pub running: bool,
+    pub agent_error: Option<String>,
 }
 
 pub(crate) enum Command {
@@ -134,7 +136,7 @@ impl Worker {
     }
 
     fn events_changed(&mut self) -> bool {
-        let Some(active) = &mut self.attached else {
+        let Some(active) = &self.attached else {
             return false;
         };
         let mut changed = false;
@@ -250,7 +252,7 @@ impl Worker {
             } else {
                 ApprovalBackend::pending_approvals(&self.client, active.id.as_str())?
             };
-        let projection = if active.projection.session.is_none()
+        if active.projection.session.is_none()
             || row.last_sequence != active.projection.last_sequence
         {
             if row.last_sequence < active.projection.last_sequence {
@@ -264,10 +266,7 @@ impl Worker {
                 active.projection = SessionProjection::new();
                 return Err(error.to_string());
             }
-            Some(active.projection.clone())
-        } else {
-            None
-        };
+        }
         let running = row.latest_run_status.as_deref().is_some_and(|status| {
             matches!(
                 status,
@@ -281,19 +280,40 @@ impl Worker {
             )
         });
         active.running = running;
+        let mut projection = active.projection.clone();
+        let mut agent_notice = None;
+        let mut agent_control_error = None;
+        if !projection.subagents.is_empty() {
+            match crate::daemon_ui::refresh_agent_details(
+                crate::daemon_ui::AgentDetailsSource::Daemon,
+                self.client.list_agent_details(active.id.as_str()),
+                &mut projection.subagents,
+            ) {
+                crate::daemon_ui::AgentDetailsRefresh::Forbidden(error) => {
+                    agent_notice = Some(error.clone());
+                    agent_control_error = Some(error);
+                }
+                crate::daemon_ui::AgentDetailsRefresh::Unchanged
+                | crate::daemon_ui::AgentDetailsRefresh::Updated => {}
+            }
+        }
         let update = ViewUpdate {
             active: active.id.clone(),
-            projection,
+            projection: Some(projection),
             approvals,
             interrupted: active.interrupted,
             recovery_blocked: active.interrupted && active.replacement.is_none(),
             running,
             sessions,
+            agent_error: agent_control_error,
         };
         if !self.send(Reply::View(Box::new(update))) {
             return Err("terminal closed".into());
         }
         if let Some(notice) = terminal_notice {
+            self.send(Reply::Status(notice));
+        }
+        if let Some(notice) = agent_notice {
             self.send(Reply::Status(notice));
         }
         Ok(())
@@ -801,6 +821,7 @@ impl Ui {
                         interrupted,
                         recovery_blocked,
                         running,
+                        agent_error,
                     } = *update;
                     if let Some(target) = list.iter().position(|row| row.id == active) {
                         if self.active.as_ref() != Some(&active) {
@@ -812,7 +833,11 @@ impl Ui {
                             *git_dialog = None;
                             *git_status = None;
                             *context = None;
+                            let agents_open = right.agents_focused();
                             *right = crate::right_panel::RightPanel::default();
+                            if agents_open {
+                                right.open_agents(true);
+                            }
                             sidebar.set_drawer(crate::view::MobileDrawer::None);
                             *cached = None;
                             *notice = None;
@@ -823,6 +848,7 @@ impl Ui {
                         if let Some(projection) = projection {
                             *cached = Some((active, projection));
                         }
+                        right.set_agent_control_error(agent_error);
                         self.approvals = approvals;
                         if interrupted && !self.interrupted {
                             *status = "中断结果未知；请使用 /recovery 核对历史与外部副作用".into();
@@ -939,6 +965,7 @@ impl Ui {
         right: &mut crate::right_panel::RightPanel,
         context: &mut Option<crate::view::ContextDialog>,
         git_dialog: &mut Option<crate::view::GitDialog>,
+        slash_selected: &mut usize,
     ) {
         use crate::view::{HintAction, Hit, MODE_OPTIONS, MobileDrawer};
         use crossterm::event::{
@@ -1289,7 +1316,17 @@ impl Ui {
                     None
                 }
                 (Some(KeyCode::Enter), _) if input.starts_with('/') => {
-                    let command = std::mem::take(input);
+                    let mut command = input.clone();
+                    if crate::slash::is_open(&command) {
+                        let hits = crate::slash::matches(&command);
+                        match crate::slash::submit(input, &hits, &mut *slash_selected) {
+                            crate::slash::SubmitAction::Execute(prepared) => command = prepared,
+                            crate::slash::SubmitAction::ContinueAfterCompletion => return,
+                            crate::slash::SubmitAction::Ignore => command.clear(),
+                        }
+                    } else {
+                        input.clear();
+                    }
                     let (name, args) = crate::split_slash(&command);
                     match name {
                         "quit" | "exit" => {
@@ -1346,6 +1383,15 @@ impl Ui {
                                 }
                             } else {
                                 *status = "用法：/git commit <说明> -- <文件1,文件2>".into();
+                            }
+                            None
+                        }
+                        "agents" | "subagents" => {
+                            match args {
+                                "" | "all" | "active" | "running" => {
+                                    right.open_agents(args == "all")
+                                }
+                                _ => *status = "用法：/agents [all]".into(),
                             }
                             None
                         }
@@ -1469,22 +1515,6 @@ impl Ui {
                 Err(error) => *status = error,
             }
         }
-    }
-}
-
-fn mode_menu(projection: Option<&SessionProjection>) -> crate::view::ModeMenu {
-    let mode = projection
-        .and_then(|p| p.session.as_ref())
-        .map(|session| session.mode)
-        .unwrap_or_default();
-    let selected = crate::view::MODE_OPTIONS
-        .iter()
-        .position(|option| option.mode == mode)
-        .unwrap_or(0);
-    crate::view::ModeMenu {
-        selected,
-        fullscreen: false,
-        minimized: false,
     }
 }
 

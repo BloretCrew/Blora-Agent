@@ -19,6 +19,80 @@ use ratatui::{
 
 pub const VERSION: u32 = 1;
 
+pub(super) struct LoginUpdate {
+    pub token: Option<String>,
+    pub username: String,
+    pub status: String,
+}
+
+pub(super) struct LoginState<'a> {
+    pub token: &'a mut Option<String>,
+    pub username: &'a mut String,
+    pub needs_login: &'a mut bool,
+    pub status: &'a mut String,
+    pub provider: &'a mut Option<crate::view::ProviderDialog>,
+    pub provider_override: &'a str,
+    pub model_override: &'a str,
+}
+
+pub(super) fn apply_login_update(update: LoginUpdate, state: LoginState<'_>) {
+    *state.token = update.token;
+    *state.needs_login = state.token.is_none();
+    *state.username = update.username;
+    *state.status = update.status;
+    if let Some(dialog) = state.provider {
+        let refreshed = crate::provider_dialog::open_provider_dialog(
+            state.provider_override,
+            state.model_override,
+            state.token.is_some(),
+        );
+        *dialog = crate::provider_dialog::refresh_preserving_navigation(dialog, refreshed);
+    }
+}
+
+pub(super) fn poll_login(
+    runtime: &blora_runtime::Runtime,
+    guide: &mut Onboarding,
+) -> Option<LoginUpdate> {
+    let user = guide.poll()?;
+    if let Err(error) = runtime.upsert_passport_user(
+        &user.username,
+        user.nickname.as_deref(),
+        user.avatar.as_deref(),
+        user.email.as_deref(),
+        user.apptoken.as_deref(),
+        user.refresh_token.as_deref(),
+        Some(
+            chrono::Utc::now() + chrono::Duration::seconds(user.expires_in.unwrap_or(3600) as i64),
+        ),
+    ) {
+        guide.error(format!("保存账号失败：{error}，请重试"));
+        return None;
+    }
+    let username = user.display_name().to_owned();
+    let token = user.apptoken.filter(|token| !token.trim().is_empty());
+    if token.is_none() {
+        guide.error("账号未返回可用令牌，请重新登录".to_owned());
+    }
+    Some(LoginUpdate {
+        token,
+        status: format!("PassPort 登录成功：{username}"),
+        username,
+    })
+}
+
+pub(super) fn poll_and_apply_login(
+    runtime: &blora_runtime::Runtime,
+    guide: &mut Onboarding,
+    state: LoginState<'_>,
+) -> bool {
+    let Some(update) = poll_login(runtime, guide) else {
+        return false;
+    };
+    apply_login_update(update, state);
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Welcome,
@@ -75,8 +149,76 @@ pub enum Outcome {
     Quit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AppliedOutcome {
+    Stay,
+    Closed,
+    Finished,
+    Quit,
+}
+
+pub(super) fn apply_outcome(
+    outcome: Outcome,
+    runtime: &blora_runtime::Runtime,
+    guide: &mut Option<Onboarding>,
+) -> AppliedOutcome {
+    match outcome {
+        Outcome::Stay => AppliedOutcome::Stay,
+        Outcome::Close => {
+            *guide = None;
+            AppliedOutcome::Closed
+        }
+        Outcome::Finish => match runtime.complete_tui_onboarding(VERSION) {
+            Ok(()) => {
+                *guide = None;
+                AppliedOutcome::Finished
+            }
+            Err(error) => {
+                if let Some(guide) = guide.as_mut() {
+                    guide.error(format!("保存引导失败：{error}"));
+                }
+                AppliedOutcome::Stay
+            }
+        },
+        Outcome::Quit => AppliedOutcome::Quit,
+    }
+}
+
+pub(super) fn dispatch_event(
+    event: Event,
+    runtime: &blora_runtime::Runtime,
+    guide: &mut Option<Onboarding>,
+    logged_in: bool,
+    status: &mut String,
+) -> Option<AppliedOutcome> {
+    let Some(active) = guide.as_mut() else {
+        return Some(AppliedOutcome::Stay);
+    };
+    let outcome = apply_outcome(active.event(event, logged_in), runtime, guide);
+    match outcome {
+        AppliedOutcome::Stay => {}
+        AppliedOutcome::Closed => {
+            *status = "引导已关闭，未保存完成状态；/onboarding 可重开".to_owned();
+        }
+        AppliedOutcome::Finished => *status = "引导完成".to_owned(),
+        AppliedOutcome::Quit => return Some(AppliedOutcome::Quit),
+    }
+    Some(outcome)
+}
+
 pub fn needs_onboarding(version: u32, valid_account: bool) -> bool {
     version < VERSION && !valid_account
+}
+
+pub(super) fn initialize(
+    runtime: &blora_runtime::Runtime,
+    valid_account: bool,
+) -> blora_types::Result<Option<Onboarding>> {
+    let version = runtime.tui_onboarding_version()?;
+    if version < VERSION && valid_account {
+        runtime.complete_tui_onboarding(VERSION)?;
+    }
+    Ok(needs_onboarding(version, valid_account).then(|| Onboarding::new(false)))
 }
 
 impl Onboarding {
@@ -602,6 +744,126 @@ impl Onboarding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outcome_commit_persists_only_explicit_finish() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut guide = Some(Onboarding::new(false));
+
+        assert!(matches!(
+            apply_outcome(Outcome::Close, &runtime, &mut guide),
+            AppliedOutcome::Closed
+        ));
+        assert!(guide.is_none());
+        assert_eq!(runtime.tui_onboarding_version().unwrap(), 0);
+
+        guide = Some(Onboarding::new(false));
+        assert!(matches!(
+            apply_outcome(Outcome::Finish, &runtime, &mut guide),
+            AppliedOutcome::Finished
+        ));
+        assert!(guide.is_none());
+        assert_eq!(runtime.tui_onboarding_version().unwrap(), VERSION);
+    }
+
+    #[test]
+    fn login_update_commits_credentials_and_refreshes_provider_without_losing_navigation() {
+        let mut token = None;
+        let mut username = "you".to_owned();
+        let mut needs_login = true;
+        let mut status = String::new();
+        let mut provider = Some(crate::provider_dialog::open_provider_dialog("", "", false));
+        let before = provider.as_ref().unwrap().clone();
+
+        apply_login_update(
+            LoginUpdate {
+                token: Some("token".to_owned()),
+                username: "display".to_owned(),
+                status: "signed in".to_owned(),
+            },
+            LoginState {
+                token: &mut token,
+                username: &mut username,
+                needs_login: &mut needs_login,
+                status: &mut status,
+                provider: &mut provider,
+                provider_override: "",
+                model_override: "",
+            },
+        );
+
+        assert_eq!(token.as_deref(), Some("token"));
+        assert!(!needs_login);
+        assert_eq!(username, "display");
+        assert_eq!(status, "signed in");
+        let refreshed = provider.unwrap();
+        assert_eq!(refreshed.pane, before.pane);
+        assert_eq!(refreshed.selected, before.selected);
+        assert_eq!(refreshed.model_selected, before.model_selected);
+        assert_eq!(refreshed.fullscreen, before.fullscreen);
+        assert_eq!(refreshed.minimized, before.minimized);
+
+        apply_login_update(
+            LoginUpdate {
+                token: None,
+                username: "display".to_owned(),
+                status: "token missing".to_owned(),
+            },
+            LoginState {
+                token: &mut token,
+                username: &mut username,
+                needs_login: &mut needs_login,
+                status: &mut status,
+                provider: &mut None,
+                provider_override: "",
+                model_override: "",
+            },
+        );
+        assert!(needs_login);
+        assert!(token.is_none());
+    }
+
+    #[test]
+    fn initialization_completes_for_valid_existing_account_only() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+
+        assert!(initialize(&runtime, false).unwrap().is_some());
+        assert_eq!(runtime.tui_onboarding_version().unwrap(), 0);
+
+        assert!(initialize(&runtime, true).unwrap().is_none());
+        assert_eq!(runtime.tui_onboarding_version().unwrap(), VERSION);
+    }
+
+    #[test]
+    fn login_poll_persists_account_and_reports_unusable_token() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut guide = Onboarding::new(true);
+        let (sender, receiver) = mpsc::channel();
+        guide.attempt = Some(Attempt {
+            cancel: Arc::new(AtomicBool::new(false)),
+            receiver,
+        });
+        sender
+            .send(Message::User(PassportUser {
+                username: "login".into(),
+                nickname: Some("display".into()),
+                apptoken: Some("  ".into()),
+                ..Default::default()
+            }))
+            .unwrap();
+
+        let update = poll_login(&runtime, &mut guide).unwrap();
+        assert_eq!(update.username, "display");
+        assert!(update.token.is_none());
+        assert!(guide.feedback.contains("未返回可用令牌"));
+        let stored = runtime.user_by_passport_username("login").unwrap().unwrap();
+        assert_eq!(stored.passport_nickname.as_deref(), Some("display"));
+        assert!(stored.passport_token_expires_at.is_some());
+        assert!(poll_login(&runtime, &mut guide).is_none());
+    }
     fn rendered(guide: &mut Onboarding, width: u16, height: u16, logged_in: bool) -> String {
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -828,6 +1090,38 @@ mod tests {
                 false
             ),
             Outcome::Quit
+        );
+    }
+
+    #[test]
+    fn dispatch_event_commits_close_and_preserves_version_and_reports_missing_guide() {
+        use crossterm::event::KeyEvent;
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut guide = Some(Onboarding::new(false));
+        let mut status = String::new();
+        assert_eq!(
+            dispatch_event(
+                Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                &runtime,
+                &mut guide,
+                false,
+                &mut status,
+            ),
+            Some(AppliedOutcome::Closed)
+        );
+        assert!(guide.is_none());
+        assert_eq!(runtime.tui_onboarding_version().unwrap(), 0);
+        assert!(status.contains("未保存完成状态"));
+        assert_eq!(
+            dispatch_event(
+                Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+                &runtime,
+                &mut guide,
+                false,
+                &mut status,
+            ),
+            Some(AppliedOutcome::Stay)
         );
     }
 

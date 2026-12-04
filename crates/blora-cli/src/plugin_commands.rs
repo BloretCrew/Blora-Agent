@@ -5,7 +5,14 @@
 
 use std::path::Path;
 
-use crate::PluginCommands;
+use clap::Subcommand;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PluginCommands {
+    List,
+    Install { name: String },
+    Remove { name: String },
+}
 
 pub(super) fn dispatch(
     workspace: &Path,

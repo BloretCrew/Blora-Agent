@@ -1,4 +1,4 @@
-use super::layout::regions_with_width;
+use super::layout::{regions, regions_with_width};
 use super::*;
 use std::fs;
 #[test]
@@ -18,6 +18,37 @@ fn thresholds_preserve_left_and_minimum_center() {
     }
     assert!(regions(Rect::new(0, 0, 160, 40), true).1.is_none());
 }
+
+#[test]
+fn file_confirmation_requests_mobile_visibility_only_below_panel_threshold() {
+    let mut panel = RightPanel::default();
+    assert_eq!(panel.visibility_action(80, 24), VisibilityAction::None);
+    panel.active = Tab::Files;
+    panel.files.pending_leave = Some(files::Leave::Close);
+    assert_eq!(panel.visibility_action(124, 18), VisibilityAction::None);
+    assert_eq!(
+        panel.visibility_action(123, 18),
+        VisibilityAction::EnsureVisible
+    );
+    assert_eq!(
+        panel.visibility_action(160, 17),
+        VisibilityAction::EnsureVisible
+    );
+}
+
+#[test]
+fn opening_agents_requests_the_narrow_drawer_once() {
+    let mut panel = RightPanel::default();
+    panel.open_agents(true);
+    assert_eq!(
+        panel.visibility_action(100, 24),
+        VisibilityAction::EnsureVisible
+    );
+    assert_eq!(panel.visibility_action(100, 24), VisibilityAction::None);
+    panel.open_agents(false);
+    assert_eq!(panel.visibility_action(160, 24), VisibilityAction::None);
+}
+
 #[test]
 fn dragging_separator_changes_width_and_restores_after_terminal_resize() {
     let terminal = Rect::new(0, 0, 180, 40);
@@ -57,6 +88,21 @@ fn mobile_drawer_returns_to_desktop_region_on_sync() {
 }
 
 #[test]
+fn mobile_area_override_clears_focus_only_when_layout_requires_no_panel() {
+    let mut panel = RightPanel::default();
+    let desktop_area = Rect::new(124, 0, 36, 40);
+    panel.area.set(Some(desktop_area));
+    panel.focused = true;
+    panel.sync_mobile_area(Rect::new(0, 0, 80, 24), false);
+    assert_eq!(panel.area.get(), None);
+    assert!(!panel.focused);
+
+    panel.area.set(Some(desktop_area));
+    panel.sync_mobile_area(Rect::new(0, 0, 160, 40), false);
+    assert_eq!(panel.area.get(), Some(desktop_area));
+}
+
+#[test]
 fn closes_only_requested_tab_and_preserves_info() {
     let mut panel = RightPanel::default();
     panel.tabs.extend([Tab::Files, Tab::Chat]);
@@ -67,6 +113,22 @@ fn closes_only_requested_tab_and_preserves_info() {
     panel.close(Tab::Info);
     assert!(panel.tabs.contains(&Tab::Info));
 }
+
+#[test]
+fn tab_cycle_wraps_and_fails_closed_for_invalid_or_empty_tab_sets() {
+    let mut panel = RightPanel::default();
+    assert_eq!(panel.cycle_tab(), Some(Tab::Info));
+    panel.tabs.extend([Tab::Files, Tab::Chat]);
+    panel.active = Tab::Chat;
+    assert_eq!(panel.cycle_tab(), Some(Tab::Info));
+    panel.active = Tab::Files;
+    assert_eq!(panel.cycle_tab(), Some(Tab::Chat));
+    panel.active = Tab::Terminal;
+    assert_eq!(panel.cycle_tab(), None);
+    panel.tabs.clear();
+    assert_eq!(panel.cycle_tab(), None);
+}
+
 #[test]
 fn embedded_editor_mouse_click_moves_utf8_cursor_and_scrolls() {
     use super::editor::Editor;
@@ -353,6 +415,39 @@ fn focus_escape_hide_paste_and_quit_routing() {
     assert!(!panel.focused);
     assert_eq!(panel.chat.as_ref().unwrap().draft, "side draft");
 }
+
+#[test]
+fn file_keyboard_owner_opens_search_and_keeps_leave_confirmation_modal() {
+    let runtime = runtime();
+    let mut panel = RightPanel::default();
+    panel.open(Tab::Files, &runtime, Path::new("/tmp"));
+    panel.sync(&runtime, Path::new("/tmp"), Rect::new(0, 0, 160, 40));
+    panel.focused = true;
+
+    assert!(panel.event(
+        &Event::Key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)),
+        &runtime,
+        Path::new("/tmp")
+    ));
+    assert!(panel.document_picker.is_some());
+    panel.document_picker = None;
+
+    panel.files.pending_leave = Some(files::Leave::Close);
+    assert!(panel.event(
+        &Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+        &runtime,
+        Path::new("/tmp")
+    ));
+    assert!(panel.document_picker.is_none());
+    assert!(panel.files.pending_leave.is_some());
+    assert!(panel.event(
+        &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        &runtime,
+        Path::new("/tmp")
+    ));
+    assert!(panel.files.pending_leave.is_none());
+}
+
 #[test]
 fn request_permissions_login_queue_and_completion_are_session_scoped() {
     let runtime = runtime();
@@ -666,6 +761,18 @@ fn four_tabs_are_disjoint_clipped_and_leave_collapse_space() {
     assert!(layout::hovered(Rect::new(2, 3, 4, 1), Some((5, 3))));
     assert!(!layout::hovered(Rect::new(2, 3, 4, 1), Some((6, 3))));
 }
+
+#[test]
+fn hit_action_lookup_preserves_first_rendered_hit_priority() {
+    let panel = RightPanel::default();
+    let area = Rect::new(4, 3, 5, 1);
+    panel
+        .hits
+        .borrow_mut()
+        .extend([(area, Action::Focus), (area, Action::Close(Tab::Files))]);
+    assert!(matches!(panel.hit_action_at(5, 3), Some(Action::Focus)));
+    assert!(panel.hit_action_at(9, 3).is_none());
+}
 #[test]
 fn side_mentions_insert_before_send_and_leave_other_tabs_untouched() {
     use crossterm::event::KeyEvent;
@@ -677,6 +784,7 @@ fn side_mentions_insert_before_send_and_leave_other_tabs_untouched() {
     let target = SessionId::generate();
     let sessions = [blora_storage::SessionSummary {
         id: target.clone(),
+        parent_session_id: None,
         title: Some("被引用的会话".into()),
         workspace_path: "/another-project".into(),
         mode: Mode::Code,
@@ -1128,7 +1236,7 @@ fn final_empty_workspace_is_persisted_without_resurrecting_closed_tabs() {
     panel.files.editor =
         Some(editor::Editor::new(&path, b"saved".to_vec(), fs::metadata(&path).unwrap()).unwrap());
     panel.files.register_active_document(path);
-    panel.queue_editor_workspace();
+    panel.workspace_state.queue(&panel.files);
     assert!(panel.files.close_document(0));
     panel.persist_editor_workspace(&runtime);
     let key = directory.path().canonicalize().unwrap();
@@ -1138,7 +1246,7 @@ fn final_empty_workspace_is_persisted_without_resurrecting_closed_tabs() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(value["documents"].as_array().unwrap().len(), 0);
-    assert!(panel.pending_editor_workspaces.is_empty());
+    assert_eq!(panel.workspace_state.pending_count(), 0);
 }
 #[test]
 fn failed_leave_then_successful_close_keeps_latest_cursor() {
@@ -1161,8 +1269,8 @@ fn failed_leave_then_successful_close_keeps_latest_cursor() {
     assert!(panel.files.pending_leave.is_some());
     panel.files.cancel_leave();
     panel.files.editor.as_mut().unwrap().set_cursor(2);
-    panel.queue_editor_workspace();
-    assert_eq!(panel.pending_editor_workspaces.len(), 1);
+    panel.workspace_state.queue(&panel.files);
+    assert_eq!(panel.workspace_state.pending_count(), 1);
     panel.close(Tab::Files);
     panel.confirm_file_leave(false);
     panel.persist_editor_workspace(&runtime);
@@ -1326,7 +1434,7 @@ fn daemon_save_acknowledges_snapshot_without_losing_later_edits() {
 fn page_transition_obeys_reduce_motion_and_info_tokens_format() {
     let mut panel = RightPanel::default();
     let now = std::time::Instant::now();
-    panel.page_transition_at.set(Some(now));
+    panel.transitions.start_page(false, now);
     assert!(panel.motion_active(now));
     panel.reduce_motion = true;
     assert!(!panel.motion_active(now));

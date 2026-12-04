@@ -11,6 +11,13 @@ mod render;
 
 pub(super) use preview::Preview;
 
+pub(super) fn workspace_key(root: &Path) -> String {
+    root.canonicalize()
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
 use crate::theme::Theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use document::Document;

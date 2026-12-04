@@ -62,7 +62,7 @@ impl DaemonClient {
     }
 
     pub fn list_session_summaries(&self) -> Result<Vec<DaemonSessionSummary>, DaemonClientError> {
-        self.get_json("/api/sessions")
+        self.get_json("/api/sessions?include_children=true")
     }
 
     pub fn create_session(&self, title: Option<&str>) -> Result<Value, DaemonClientError> {

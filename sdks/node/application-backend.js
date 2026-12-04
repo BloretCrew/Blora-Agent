@@ -55,16 +55,21 @@ async function loadLedger(path) {
   catch (error) { if (error.code !== "ENOENT") throw error; return {}; }
 }
 
-export function createApplicationBackend({ origin, authenticate, dataDirectory, agentOptions,
+export function createApplicationBackend({ origin, authenticate, dataDirectory, agentOptions, createAgent,
   authorizeApproval = () => false, prefix = "/api/blora", decisionTimeoutMs = 30_000 }) {
   if (!/^https?:$/.test(new URL(origin).protocol) || new URL(origin).origin !== origin
-      || typeof authenticate !== "function" || typeof agentOptions !== "function" || !dataDirectory
+      || typeof authenticate !== "function" || !dataDirectory
       || !/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/.test(prefix)) {
-    throw new TypeError("expected an application origin, API prefix, auth, data directory and agent options");
+    throw new TypeError("expected an application origin, API prefix, auth and data directory");
+  }
+  if (!(typeof agentOptions === "function" && createAgent === undefined)
+      && !(typeof createAgent === "function" && agentOptions === undefined)) {
+    throw new TypeError("expected exactly one of agentOptions or createAgent");
   }
   const tenants = new Map();
   const shutdown = new AbortController();
   const directory = resolve(dataDirectory);
+  let closing;
 
   function tenantFor(principal) {
     if (!tenants.has(principal)) {
@@ -90,16 +95,12 @@ export function createApplicationBackend({ origin, authenticate, dataDirectory, 
           }
         }
         if (changed) await tenant.save();
-        const options = await agentOptions(principal);
-        if (!options?.provider || (options.profile && options.profile !== "web"
-            && (typeof options.workspace !== "string" || !isAbsolute(options.workspace)))) {
-          throw new Error("configure a provider and an absolute dedicated workspace for workspace profiles");
-        }
         function decision(kind, details) {
           const id = kind === "approval" ? details.approvalId : details.requestId;
           if (shutdown.signal.aborted || typeof id !== "string" || !identifier.test(id)) return null;
+          const key = `${details.sessionId}:${kind}:${id}`;
+          if (tenant.pending.has(key)) return null;
           return new Promise(resolve => {
-            const key = `${details.sessionId}:${kind}:${id}`;
             const finish = answer => {
               clearTimeout(timer);
               tenant.pending.delete(key);
@@ -109,11 +110,23 @@ export function createApplicationBackend({ origin, authenticate, dataDirectory, 
             tenant.pending.set(key, { kind, id, details, finish });
           });
         }
-        tenant.agent = await Agent.start({ ...options, profile: options.profile ?? "web",
-          persistence: { kind: "file", path: join(folder, "sessions.sqlite") },
-          callbacks: { approval: "manual", question: "manual" },
-          onApproval: details => decision("approval", details), onQuestion: details => decision("input", details),
-        });
+        const callbacks = {
+          onApproval: details => decision("approval", details),
+          onQuestion: details => decision("input", details),
+        };
+        if (createAgent) {
+          tenant.agent = await createAgent(principal, callbacks);
+        } else {
+          const options = await agentOptions(principal);
+          if (!options?.provider || (options.profile && options.profile !== "web"
+              && (typeof options.workspace !== "string" || !isAbsolute(options.workspace)))) {
+            throw new Error("configure a provider and an absolute dedicated workspace for workspace profiles");
+          }
+          tenant.agent = await Agent.start({ ...options, profile: options.profile ?? "web",
+            persistence: { kind: "file", path: join(folder, "sessions.sqlite") },
+            callbacks: { approval: "manual", question: "manual" }, ...callbacks,
+          });
+        }
         tenant.active = new Map();
         return tenant;
       })();
@@ -145,18 +158,24 @@ export function createApplicationBackend({ origin, authenticate, dataDirectory, 
         throw new HttpError(404, "not found");
       }
       const tenant = await tenantFor(principal);
+      if (shutdown.signal.aborted) throw new HttpError(503, "agent backend is closing");
       if (!sessionId) {
         if (!post) return json(response, 200, (await tenant.agent.listSessions()).map(session => ({ id: session.sessionId, title: session.title })));
         const body = await readJson(request);
         if (Object.keys(body).some(key => key !== "title") || (body.title !== undefined && typeof body.title !== "string")) {
           throw new HttpError(400, "only title is accepted; workspace and permissions are server configured");
         }
+        if (shutdown.signal.aborted) throw new HttpError(503, "agent backend is closing");
         return json(response, 201, { id: (await tenant.agent.createSession({ title: body.title })).id });
       }
-      const session = await tenant.agent.openSession(sessionId).catch(error => {
-        if (error.data?.kind === "session_not_found" || error.data?.kind === "not_found") throw new HttpError(404, "session not found");
+      let session;
+      try {
+        session = await tenant.agent.openSession(sessionId);
+      } catch (error) {
+        if (error?.data?.kind === "session_not_found" || error?.data?.kind === "not_found") throw new HttpError(404, "session not found");
         throw error;
-      });
+      }
+      if (shutdown.signal.aborted) throw new HttpError(503, "agent backend is closing");
       const keyOf = id => `request:${id}`;
       const sessionKey = `session:${sessionId}`;
       const runs = () => tenant.ledger[sessionKey] ?? {};
@@ -195,7 +214,7 @@ export function createApplicationBackend({ origin, authenticate, dataDirectory, 
         if (extra === "input" && body.answer !== null && typeof body.answer !== "string") throw new HttpError(400, "expected answer or null");
         const answer = extra === "approval" ? body.allow && await Promise.resolve()
           .then(() => authorizeApproval(principal, item.details)).catch(() => false) : body.answer;
-        if (tenant.pending.get(key) !== item) throw new HttpError(409, "decision expired");
+        if (shutdown.signal.aborted || tenant.pending.get(key) !== item) throw new HttpError(409, "decision expired");
         item.finish(extra === "approval" ? answer === true : answer);
         return json(response, 200, { resolved: true });
       }
@@ -268,7 +287,7 @@ export function createApplicationBackend({ origin, authenticate, dataDirectory, 
             return tenant.serial(async () => {
               tenant.active.delete(sessionId);
               for (const item of tenant.pending.values()) {
-                if (item.details.runId === run.id) item.finish(null);
+                if (item.details.sessionId === sessionId && item.details.runId === run.id) item.finish(null);
               }
               record.status = status;
               await tenant.save();
@@ -288,16 +307,18 @@ export function createApplicationBackend({ origin, authenticate, dataDirectory, 
     }
   }
 
-  return { handle, async close() {
-    shutdown.abort();
-    await Promise.allSettled([...tenants.values()].map(async opening => {
-      const tenant = await opening;
-      await tenant.queue;
-      for (const item of tenant.pending.values()) item.finish(null);
-      const active = [...tenant.active.values()];
-      await tenant.agent.close();
-      await Promise.allSettled(active.map(item => item.settled));
-      await tenant.queue;
-    }));
+  return { handle, close() {
+    return closing ??= (async () => {
+      shutdown.abort();
+      await Promise.allSettled([...tenants.values()].map(async opening => {
+        const tenant = await opening;
+        for (const item of tenant.pending.values()) item.finish(null);
+        await tenant.queue;
+        const active = [...tenant.active.values()];
+        await tenant.agent.close();
+        await Promise.allSettled(active.map(item => item.settled));
+        await tenant.queue;
+      }));
+    })();
   } };
 }

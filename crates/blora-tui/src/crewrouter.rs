@@ -4,8 +4,155 @@
 //! Isolated TUI utilities for editing and persisting a CrewRouter connection.
 
 use crate::view;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::Scope;
 
-pub(super) fn apply_model_library(
+type LibraryResult = (u64, blora_types::Result<blora_crewrouter::ModelLibrary>);
+type ModelsResult = (
+    u64,
+    usize,
+    usize,
+    blora_types::Result<Vec<blora_crewrouter::CrewModel>>,
+);
+
+pub(super) struct ModelLoads {
+    library: (Sender<LibraryResult>, Receiver<LibraryResult>),
+    models: (Sender<ModelsResult>, Receiver<ModelsResult>),
+    library_generation: u64,
+    models_generation: u64,
+}
+
+impl Default for ModelLoads {
+    fn default() -> Self {
+        Self {
+            library: mpsc::channel(),
+            models: mpsc::channel(),
+            library_generation: 0,
+            models_generation: 0,
+        }
+    }
+}
+
+impl ModelLoads {
+    pub(super) fn load_library<'scope>(
+        &mut self,
+        connection: blora_crewrouter::Connection,
+        scope: &'scope Scope<'scope, '_>,
+    ) {
+        start_model_library_load(
+            connection,
+            &mut self.library_generation,
+            &self.library.0,
+            scope,
+        );
+    }
+
+    pub(super) fn ensure_library<'scope>(
+        &mut self,
+        dialog: &mut view::ProviderDialog,
+        scope: &'scope Scope<'scope, '_>,
+    ) {
+        if !dialog.loading
+            && dialog.crew_library.is_none()
+            && let Ok(Some(connection)) = blora_crewrouter::load_connection()
+        {
+            dialog.loading = true;
+            self.load_library(connection, scope);
+        }
+    }
+
+    pub(super) fn load_models<'scope>(
+        &mut self,
+        dialog: &mut view::ProviderDialog,
+        team: usize,
+        provider: usize,
+        scope: &'scope Scope<'scope, '_>,
+    ) {
+        if let Ok(Some(connection)) = blora_crewrouter::load_connection() {
+            self.models_generation = self.models_generation.wrapping_add(1);
+            dialog.loading = true;
+            dialog.error = None;
+            start_provider_models_load(
+                connection,
+                dialog.crew_library.clone(),
+                self.models_generation,
+                team,
+                provider,
+                &self.models.0,
+                scope,
+            );
+        }
+    }
+
+    pub(super) fn drain(&self, dialog: Option<&mut view::ProviderDialog>) -> usize {
+        let Some(dialog) = dialog else {
+            return 0;
+        };
+        let mut applied = 0;
+        if let Ok((generation, result)) = self.library.1.try_recv()
+            && generation == self.library_generation
+        {
+            apply_model_library(dialog, result);
+            applied += 1;
+        }
+        if let Ok((generation, team, provider, result)) = self.models.1.try_recv()
+            && generation == self.models_generation
+        {
+            apply_provider_models(dialog, team, provider, result);
+            applied += 1;
+        }
+        applied
+    }
+}
+
+fn start_provider_models_load<'scope>(
+    connection: blora_crewrouter::Connection,
+    snapshot: Option<blora_crewrouter::ModelLibrary>,
+    generation: u64,
+    team_index: usize,
+    provider_index: usize,
+    sender: &Sender<ModelsResult>,
+    scope: &'scope Scope<'scope, '_>,
+) {
+    let sender = sender.clone();
+    scope.spawn(move || {
+        let result = snapshot
+            .ok_or_else(|| blora_types::BloraError::Other("Team directory missing".into()))
+            .and_then(|library| {
+                let team = library
+                    .teams
+                    .get(team_index)
+                    .ok_or_else(|| blora_types::BloraError::Other("Team changed".into()))?;
+                let provider = team
+                    .providers
+                    .get(provider_index)
+                    .ok_or_else(|| blora_types::BloraError::Other("Provider changed".into()))?;
+                blora_crewrouter::Client::new(connection)
+                    .load_provider_models(team, provider)
+                    .map_err(|error| blora_types::BloraError::provider(error.to_string()))
+            });
+        let _ = sender.send((generation, team_index, provider_index, result));
+    });
+}
+
+fn start_model_library_load<'scope>(
+    connection: blora_crewrouter::Connection,
+    generation: &mut u64,
+    sender: &Sender<LibraryResult>,
+    scope: &'scope Scope<'scope, '_>,
+) {
+    *generation = generation.wrapping_add(1);
+    let current = *generation;
+    let sender = sender.clone();
+    scope.spawn(move || {
+        let result = blora_crewrouter::Client::new(connection)
+            .model_library_tree()
+            .map_err(|error| blora_types::BloraError::provider(error.to_string()));
+        let _ = sender.send((current, result));
+    });
+}
+
+fn apply_model_library(
     dialog: &mut view::ProviderDialog,
     result: Result<blora_crewrouter::ModelLibrary, blora_types::BloraError>,
 ) {
@@ -25,7 +172,7 @@ pub(super) fn apply_model_library(
     }
 }
 
-pub(super) fn apply_provider_models(
+fn apply_provider_models(
     dialog: &mut view::ProviderDialog,
     team_index: usize,
     provider_index: usize,
@@ -111,6 +258,43 @@ mod tests {
         assert!(dialog.api_key.is_empty());
         assert_eq!(dialog.step, view::AddProviderStep::Catalog);
         assert!(dialog.error.as_deref().unwrap().contains("选择 OAuth"));
+    }
+
+    #[test]
+    fn model_result_drain_ignores_stale_generations_and_applies_current_tree() {
+        let loads = ModelLoads {
+            library_generation: 5,
+            models_generation: 7,
+            ..Default::default()
+        };
+        let mut dialog = provider_dialog();
+        let library = serde_json::from_value(
+            serde_json::json!({"teams":[],"starred_models":[],"total_models":0}),
+        )
+        .unwrap();
+        loads.library.0.send((4, Ok(library))).unwrap();
+        loads
+            .models
+            .0
+            .send((6, 0, 0, Err(blora_types::BloraError::Other("stale".into()))))
+            .unwrap();
+
+        let applied = loads.drain(Some(&mut dialog));
+
+        assert_eq!(applied, 0);
+        assert!(dialog.crew_library.is_none());
+        assert!(dialog.loading);
+
+        let library = serde_json::from_value(
+            serde_json::json!({"teams":[],"starred_models":[],"total_models":0}),
+        )
+        .unwrap();
+        loads.library.0.send((5, Ok(library))).unwrap();
+        assert_eq!(loads.drain(None), 0);
+        let applied = loads.drain(Some(&mut dialog));
+        assert_eq!(applied, 1);
+        assert!(dialog.crew_library.is_some());
+        assert!(!dialog.loading);
     }
 }
 

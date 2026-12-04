@@ -5,6 +5,19 @@
 
 use super::*;
 
+pub(super) fn encode_query_component(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
 impl DaemonClient {
     pub(super) fn get_json<T: for<'de> Deserialize<'de>>(
         &self,
@@ -82,5 +95,19 @@ impl DaemonClient {
         response
             .into_json()
             .map_err(|error| DaemonClientError::Decode(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_query_component;
+
+    #[test]
+    fn query_component_encodes_utf8_and_reserved_bytes() {
+        assert_eq!(
+            encode_query_component("a b/中文?"),
+            "a%20b%2F%E4%B8%AD%E6%96%87%3F"
+        );
+        assert_eq!(encode_query_component("safe-_.~09"), "safe-_.~09");
     }
 }

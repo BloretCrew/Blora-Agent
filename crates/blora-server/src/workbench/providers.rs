@@ -86,14 +86,6 @@ pub(super) async fn save_provider(
     .await
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
-) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| ApiError(error.to_string()))?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,12 +3,75 @@
 
 use std::path::{Path, PathBuf};
 
+use clap::Subcommand;
+
 use blora_github::{
     AgentDriver, AgentRequest, AgentResponse, CommandRepo, Config, DEFAULT_MENTIONS, Status,
     UreqHttp, WorkflowOptions, execute, install_instructions, install_workflow,
 };
 use blora_runtime::{CancelToken, PermissionMode, RunOptions, Runtime};
 use blora_session::TranscriptItem;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum GithubCommands {
+    /// Write `.github/workflows/blora.yml` into the workspace.
+    Install {
+        /// Replace an existing workflow file.
+        #[arg(long)]
+        force: bool,
+        /// Provider written into the workflow. Empty keeps the runner environment.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Model written into the workflow.
+        #[arg(long)]
+        model: Option<String>,
+        /// Permission mode used by the workflow.
+        #[arg(long, default_value = "yolo")]
+        permission: String,
+        /// Comma-separated trigger phrases.
+        #[arg(long, default_value = blora_github::DEFAULT_MENTIONS)]
+        mentions: String,
+    },
+    /// Handle one GitHub event. Used by the GitHub Action.
+    Run {
+        /// Event JSON. Defaults to `GITHUB_EVENT_PATH`.
+        #[arg(long)]
+        event: Option<PathBuf>,
+        /// GitHub token. Defaults to `BLORA_GITHUB_TOKEN` or `GITHUB_TOKEN`.
+        #[arg(long)]
+        token: Option<String>,
+        /// Print the prompt and do not call the model or push.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+pub(super) fn dispatch(
+    command: GithubCommands,
+    home: Option<&Path>,
+    workspace: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        GithubCommands::Install {
+            force,
+            provider,
+            model,
+            permission,
+            mentions,
+        } => {
+            let workspace = workspace.unwrap_or(std::env::current_dir()?);
+            install(&workspace, force, provider, model, permission, mentions)
+        }
+        GithubCommands::Run {
+            event,
+            token,
+            dry_run,
+        } => {
+            let runtime = Runtime::new(super::open_store(home)?);
+            run(&runtime, event, token, dry_run, workspace)
+        }
+    }
+}
 use blora_storage::CreateSession;
 use blora_types::{Mode, SessionId};
 
@@ -162,6 +225,9 @@ impl AgentDriver for RuntimeAgent<'_> {
                     permission: Some(permission),
                     attachments: Vec::new(),
                     output_schema: None,
+                    tool_allowlist: None,
+                    tool_denylist: std::collections::BTreeSet::new(),
+                    model_token_limits: Default::default(),
                 },
             )
             .map_err(|err| blora_github::GithubError::new(err.to_string()))?;

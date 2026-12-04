@@ -1,129 +1,79 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+mod commands;
+mod events;
+mod render;
+pub(in crate::right_panel) use events::handle_event;
 #[cfg(test)]
 use ratatui::text::Line;
+pub(super) use render::{ChatRenderContext, render as render_chat};
 
 impl SideChat {
-    pub(super) fn run_command(&mut self, runtime: &Runtime, command: &str) {
-        let trimmed = command.trim();
-        let (name, args) = trimmed
-            .strip_prefix('/')
-            .unwrap_or(trimmed)
-            .split_once(' ')
-            .map_or((trimmed.trim_start_matches('/'), ""), |(name, args)| {
-                (name, args.trim())
-            });
-        let allowed = matches!(
-            name,
-            "id" | "status"
-                | "context"
-                | "compact"
-                | "checkpoint"
-                | "cancel"
-                | "resume"
-                | "archive"
-                | "usage"
-                | "approvals"
-                | "steer"
-                | "mode"
-        );
-        self.slash_notice = Some(if !allowed {
-            format!("侧聊暂不支持 /{name}")
-        } else {
-            match name {
-                "id" => self.id.to_string(),
-                "status" => runtime
-                    .show_session(&self.id)
-                    .map(|p| {
-                        format!(
-                            "{} · seq {} · {}",
-                            self.title(),
-                            p.last_sequence,
-                            if self.running { "running" } else { "idle" }
-                        )
-                    })
-                    .unwrap_or_else(|e| e.to_string()),
-                "context" => runtime
-                    .show_session(&self.id)
-                    .map(|p| {
-                        format!(
-                            "seq={} in={} out={} ws={}",
-                            p.last_sequence,
-                            p.input_tokens,
-                            p.output_tokens,
-                            p.session.map(|s| s.workspace_path).unwrap_or_default()
-                        )
-                    })
-                    .unwrap_or_else(|e| e.to_string()),
-                "compact" => runtime
-                    .compact(&self.id)
-                    .map(|_| {
-                        if args.is_empty() {
-                            "compacted".to_owned()
-                        } else {
-                            format!("compacted ({args})")
-                        }
-                    })
-                    .unwrap_or_else(|e| e.to_string()),
-                "checkpoint" => runtime
-                    .checkpoint(&self.id, None, Some("manual"))
-                    .map(|_| "checkpointed".to_owned())
-                    .unwrap_or_else(|e| e.to_string()),
-                "cancel" => {
-                    self.cancel.cancel();
-                    self.queue.clear();
-                    "side chat cancelled; queue cleared".to_owned()
-                }
-                "resume" => runtime
-                    .resume_session(&self.id)
-                    .map(|_| "resumed".to_owned())
-                    .unwrap_or_else(|e| e.to_string()),
-                "archive" => runtime
-                    .archive_session(&self.id)
-                    .map(|_| "archived".to_owned())
-                    .unwrap_or_else(|e| e.to_string()),
-                "usage" => runtime
-                    .usage(Some(&self.id))
-                    .map(|u| {
-                        format!(
-                            "in={} out={} cached={}",
-                            u.input_tokens, u.output_tokens, u.cached_tokens
-                        )
-                    })
-                    .unwrap_or_else(|e| e.to_string()),
-                "approvals" => runtime
-                    .pending_approvals(&self.id)
-                    .map(|rows| {
-                        if rows.is_empty() {
-                            "no pending approvals".to_owned()
-                        } else {
-                            rows.into_iter()
-                                .map(|r| format!("{} {}", r.id, r.summary))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        }
-                    })
-                    .unwrap_or_else(|e| e.to_string()),
-                "steer" if !args.is_empty() => runtime
-                    .queue_steer(&self.id, args)
-                    .map(|_| "message queued for this side chat".to_owned())
-                    .unwrap_or_else(|e| e.to_string()),
-                "steer" => "usage: /steer <message>".to_owned(),
-                "mode" => runtime
-                    .show_session(&self.id)
-                    .ok()
-                    .and_then(|p| p.session)
-                    .map(|s| s.mode.as_str().to_owned())
-                    .unwrap_or_else(|| "unknown".to_owned()),
-                _ => unreachable!("side chat command allowlist must match implementation"),
-            }
-        });
-        self.draft.clear();
-        self.cursor = 0;
-        self.history_index = None;
-        self.slash_selected = 0;
-        self.slash_dismissed = false;
+    pub(super) fn new(id: SessionId, workspace: &Path) -> Self {
+        Self {
+            id,
+            workspace: workspace.to_path_buf(),
+            projection: SessionProjection::new(),
+            cancel: CancelToken::new(),
+            running: false,
+            draft: String::new(),
+            cursor: 0,
+            mentions: Default::default(),
+            paste_preview: None,
+            history: crate::conversation::InputHistory::default(),
+            slash_selected: 0,
+            slash_notice: None,
+            slash_dismissed: false,
+            rendered: 0.into(),
+            max_scroll: 0.into(),
+            unread: 0.into(),
+            queue: VecDeque::new(),
+            scroll: 0.into(),
+            status: String::new(),
+            route: None,
+            permission: None,
+            cache: Default::default(),
+            tool_rows: Default::default(),
+        }
     }
+
+    pub(super) fn finish_run(&mut self, status: String) {
+        self.running = false;
+        self.cancel.cancel();
+        self.status = status;
+    }
+
+    pub(super) fn drain_completions(
+        &mut self,
+        receiver: &std::sync::mpsc::Receiver<(SessionId, String)>,
+    ) {
+        while let Ok((id, status)) = receiver.try_recv() {
+            if id == self.id {
+                self.finish_run(status);
+            }
+        }
+    }
+
+    pub(super) fn close(&self) {
+        self.cancel.cancel();
+    }
+
+    pub(super) fn sync_mentions(&mut self, sessions: &[blora_storage::SessionSummary]) {
+        self.mentions
+            .sync(&self.draft, self.cursor, Some(&self.id), sessions);
+    }
+
+    pub(super) fn mention_event(&mut self, event: &Event) -> bool {
+        if !self
+            .mentions
+            .event(event, &mut self.draft, &mut self.cursor)
+        {
+            return false;
+        }
+        self.history.invalidate();
+        true
+    }
+
     pub(crate) fn title(&self) -> String {
         self.projection
             .session
@@ -181,7 +131,7 @@ impl SideChat {
     }
     pub(super) fn insert(&mut self, text: &str) {
         crate::conversation::insert_input(&mut self.draft, &mut self.cursor, text);
-        self.history_index = None;
+        self.history.invalidate();
         self.slash_dismissed = false;
         self.slash_notice = None;
     }
@@ -195,21 +145,16 @@ impl SideChat {
             | KeyCode::Delete => {
                 crate::conversation::edit_input(&mut self.draft, &mut self.cursor, key);
                 if matches!(key.code, KeyCode::Backspace | KeyCode::Delete) {
-                    self.history_index = None;
+                    self.history.invalidate();
                 }
                 self.slash_dismissed = false;
                 self.slash_notice = None;
             }
             KeyCode::Up | KeyCode::Down
-                if self.history_index.is_some() || !self.draft.contains('\n') =>
+                if self.history.browsing() || !self.draft.contains('\n') =>
             {
-                crate::conversation::browse_input_history(
-                    &self.history,
-                    &mut self.history_index,
-                    &mut self.saved_draft,
-                    &mut self.draft,
-                    key.code == KeyCode::Up,
-                );
+                self.history
+                    .browse(&mut self.draft, key.code == KeyCode::Up);
                 self.cursor = self.draft.len();
             }
             KeyCode::Up | KeyCode::Down => {
@@ -239,13 +184,10 @@ impl SideChat {
         if self.draft.trim().is_empty() {
             return;
         }
-        self.history.push(self.draft.clone());
-        if self.history.len() > 100 {
-            self.history.remove(0);
-        }
+        self.history.push_bounded(self.draft.clone(), 100);
         self.queue.push_back(std::mem::take(&mut self.draft));
         self.cursor = 0;
-        self.history_index = None;
+        self.history.invalidate();
         self.scroll.set(0);
     }
     #[cfg(test)]

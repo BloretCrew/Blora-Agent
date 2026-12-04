@@ -1,8 +1,78 @@
-use super::SessionCommands;
-use crate::{format_run_request_status, print_projection};
+use crate::output::format_run_request_status;
 use blora_runtime::Runtime;
 use blora_storage::CreateSession;
 use blora_types::{Mode, SessionId};
+use clap::Subcommand;
+use std::path::Path;
+
+use crate::daemon;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SessionCommands {
+    Create {
+        #[arg(long)]
+        workspace: std::path::PathBuf,
+        #[arg(long)]
+        title: Option<String>,
+        /// Session mode: code, work, agent, or imagine.
+        #[arg(long, default_value = "code")]
+        mode: String,
+    },
+    List,
+    Show {
+        id: String,
+    },
+    /// Read-only session listing from the active daemon (never opens local Runtime).
+    DaemonList,
+    /// Read-only session snapshot from the active daemon (never opens local Runtime).
+    DaemonShow {
+        id: String,
+    },
+    Replay {
+        id: String,
+    },
+    Compact {
+        id: String,
+    },
+    Fork {
+        id: String,
+    },
+    Export {
+        id: String,
+    },
+    Archive {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Search {
+        query: String,
+    },
+    /// Inspect a durable asynchronous run request without replaying it.
+    /// The daemon must be stopped; while it runs, use the daemon viewer.
+    RunStatus {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        request: String,
+    },
+}
+
+pub(crate) fn local_command_error(
+    home: &Path,
+    command: &SessionCommands,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if daemon::read_discovery(home)?.is_some()
+        && matches!(
+            command,
+            SessionCommands::List | SessionCommands::Show { .. } | SessionCommands::Replay { .. }
+        )
+    {
+        return Err("local session list/show is unavailable while daemon owns this home; use `session daemon-list` or `session daemon-show <id>` for read-only daemon data".into());
+    }
+    Ok(())
+}
 
 pub(super) fn dispatch(
     runtime: &Runtime,
@@ -42,7 +112,7 @@ pub(super) fn dispatch(
             }
         }
         SessionCommands::Show { id } | SessionCommands::Replay { id } => {
-            print_projection(runtime, &SessionId::parse(&id)?)?;
+            crate::output::print_projection(runtime, &SessionId::parse(&id)?)?;
         }
         SessionCommands::Compact { id } => {
             let summary = runtime.compact(&SessionId::parse(&id)?)?;

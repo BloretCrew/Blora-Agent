@@ -4,11 +4,62 @@
 //! State for the ask_user dialog. Rendering stays in `view`.
 
 use std::path::Path;
+use std::path::PathBuf;
 
 use blora_events::AskedQuestion;
 use blora_runtime::format_question_answers;
 use blora_session::PendingInput;
 use crossterm::event::KeyCode;
+
+pub(super) enum AnswerAction {
+    Ignore,
+    Answer {
+        request_id: String,
+        answer: Option<String>,
+    },
+}
+
+pub(super) fn handle_hit(
+    form: &mut QuestionForm,
+    hit: Option<crate::view::Hit>,
+    workspace: &Path,
+) -> AnswerAction {
+    match hit {
+        Some(crate::view::Hit::TrafficClose) => AnswerAction::Answer {
+            request_id: form.request_id.clone(),
+            answer: None,
+        },
+        Some(crate::view::Hit::TrafficMinimize) => {
+            crate::traffic_controls::apply_window_action(
+                crate::traffic_controls::WindowAction::Minimize,
+                &mut form.minimized,
+                &mut form.fullscreen,
+            );
+            AnswerAction::Ignore
+        }
+        Some(crate::view::Hit::TrafficOpenBrowser) => {
+            crate::traffic_controls::apply_window_action(
+                crate::traffic_controls::WindowAction::ToggleFullscreen,
+                &mut form.minimized,
+                &mut form.fullscreen,
+            );
+            AnswerAction::Ignore
+        }
+        Some(crate::view::Hit::QuestionTab(index)) if !form.minimized => {
+            form.click_tab(index);
+            AnswerAction::Ignore
+        }
+        Some(crate::view::Hit::QuestionOption(question, option)) if !form.minimized => {
+            form.click_option(question, option);
+            AnswerAction::Ignore
+        }
+        Some(crate::view::Hit::QuestionRow(row)) if !form.minimized => {
+            form.click_row(row, workspace);
+            AnswerAction::Ignore
+        }
+        _ => AnswerAction::Ignore,
+    }
+}
 
 /// What a key or click did to the questionnaire.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +67,62 @@ pub enum QuestionAction {
     None,
     Dismiss,
     Submit(String),
+}
+
+pub(super) fn handle_key(form: &mut QuestionForm, key: KeyCode, workspace: &Path) -> AnswerAction {
+    let answer = if form.minimized {
+        (key == KeyCode::Esc).then_some(None)
+    } else {
+        match form.on_key(key, workspace) {
+            QuestionAction::None => None,
+            QuestionAction::Dismiss => Some(None),
+            QuestionAction::Submit(answer) => Some(Some(answer)),
+        }
+    };
+    answer.map_or(AnswerAction::Ignore, |answer| AnswerAction::Answer {
+        request_id: form.request_id.clone(),
+        answer,
+    })
+}
+
+pub(super) fn submit_answer(
+    backend: &dyn crate::session_actions::SessionInputBackend,
+    session_id: Option<&blora_types::SessionId>,
+    action: AnswerAction,
+    status: &mut String,
+) -> bool {
+    let AnswerAction::Answer { request_id, answer } = action else {
+        return false;
+    };
+    let Some(session_id) = session_id else {
+        *status = crate::i18n::tr("harness.no_session", "请先创建会话");
+        return true;
+    };
+    *status = match backend.submit_answer(session_id.as_str(), &request_id, answer.as_deref()) {
+        Ok(()) => crate::i18n::tr("question.sent", "已回答"),
+        Err(error) => error,
+    };
+    true
+}
+
+pub(super) fn dispatch_pointer(
+    top: Option<crate::dialogs::DialogId>,
+    hit: Option<&crate::view::Hit>,
+    form: &mut Option<QuestionForm>,
+    workspace: &Path,
+    backend: &dyn crate::session_actions::SessionInputBackend,
+    session_id: Option<&blora_types::SessionId>,
+    status: &mut String,
+) -> bool {
+    if top != Some(crate::dialogs::DialogId::Question) {
+        return false;
+    }
+    if let Some(form) = form
+        && let action = handle_hit(form, hit.cloned(), workspace)
+    {
+        submit_answer(backend, session_id, action, status);
+    }
+    true
 }
 
 #[derive(Clone, Debug)]
@@ -491,6 +598,91 @@ pub fn sync(
     }
 }
 
+pub(super) struct SyncContext<'a> {
+    pub pending: Option<&'a PendingInput>,
+    pub workspace: &'a Path,
+    pub side_owner: Option<&'a str>,
+    pub daemon: bool,
+    pub interrupted: bool,
+}
+
+pub(super) fn sync_for_context(form: &mut Option<QuestionForm>, context: SyncContext<'_>) -> bool {
+    let pending = context.pending.filter(|pending| {
+        !context.daemon
+            || (!context.interrupted
+                && !pending
+                    .questions
+                    .iter()
+                    .any(|question| matches!(question.kind.as_str(), "file" | "folder")))
+    });
+    let opened = sync(form, pending, context.workspace);
+    if let Some(form) = form.as_mut() {
+        form.owner_label = context.side_owner.map(str::to_owned);
+    }
+    opened
+}
+
+pub(super) fn sync_dialog_for_context(
+    form: &mut Option<QuestionForm>,
+    context: SyncContext<'_>,
+    live_dialogs: &mut Vec<crate::dialogs::DialogId>,
+    stack: &mut crate::dialogs::DialogStack,
+) -> bool {
+    let opened = sync_for_context(form, context);
+    live_dialogs.retain(|dialog| *dialog != crate::dialogs::DialogId::Question);
+    if form.is_some() {
+        live_dialogs.push(crate::dialogs::DialogId::Question);
+    }
+    stack.sync(live_dialogs);
+    opened
+}
+
+pub(super) struct FrameSync {
+    pub session: Option<blora_types::SessionId>,
+    pub workspace: PathBuf,
+}
+
+pub(super) fn sync_for_frame(
+    panel: &crate::right_panel::RightPanel,
+    projection: Option<&blora_session::SessionProjection>,
+    session: Option<&blora_types::SessionId>,
+    workspace: &Path,
+    form: &mut Option<QuestionForm>,
+    daemon: bool,
+    interrupted: bool,
+    live_dialogs: &mut Vec<crate::dialogs::DialogId>,
+    stack: &mut crate::dialogs::DialogStack,
+) -> (bool, FrameSync) {
+    let (side_question, target_session, question_workspace, pending) =
+        panel.question_target(projection, form.as_ref(), session, workspace);
+    let side_owner = side_question.then(|| {
+        panel
+            .chat
+            .as_ref()
+            .map(|chat| chat.title())
+            .unwrap_or_default()
+    });
+    let opened = sync_dialog_for_context(
+        form,
+        SyncContext {
+            pending,
+            workspace: &question_workspace,
+            side_owner: side_owner.as_deref(),
+            daemon,
+            interrupted,
+        },
+        live_dialogs,
+        stack,
+    );
+    (
+        opened,
+        FrameSync {
+            session: target_session,
+            workspace: question_workspace,
+        },
+    )
+}
+
 fn nonempty(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
@@ -572,6 +764,311 @@ mod tests {
             options: Vec::new(),
             questions,
         }
+    }
+
+    #[test]
+    fn key_owner_routes_submit_dismiss_and_minimized_escape() {
+        let question = AskedQuestion {
+            id: "q1".into(),
+            kind: "single".into(),
+            question: "选择".into(),
+            header: None,
+            options: vec![choice("yes", false)],
+        };
+        let mut form = QuestionForm::open(&pending(vec![question]), Path::new("."));
+        form.click_option(0, 0);
+        assert!(matches!(
+            handle_key(&mut form, KeyCode::Esc, Path::new(".")),
+            AnswerAction::Answer { answer: None, .. }
+        ));
+        assert!(matches!(
+            handle_key(&mut form, KeyCode::Enter, Path::new(".")),
+            AnswerAction::Answer {
+                answer: Some(_),
+                ..
+            }
+        ));
+        form.minimized = true;
+        assert!(matches!(
+            handle_key(&mut form, KeyCode::Enter, Path::new(".")),
+            AnswerAction::Ignore
+        ));
+        assert!(matches!(
+            handle_key(&mut form, KeyCode::Esc, Path::new(".")),
+            AnswerAction::Answer { answer: None, .. }
+        ));
+    }
+
+    #[test]
+    fn answer_submission_reports_ignored_actions_without_backend_side_effects() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut status = "unchanged".to_owned();
+        assert!(!submit_answer(
+            &runtime,
+            None,
+            AnswerAction::Ignore,
+            &mut status,
+        ));
+        assert_eq!(status, "unchanged");
+        assert!(submit_answer(
+            &runtime,
+            None,
+            AnswerAction::Answer {
+                request_id: "ask_1".to_owned(),
+                answer: None,
+            },
+            &mut status,
+        ));
+        assert_eq!(
+            status,
+            crate::i18n::tr("harness.no_session", "请先创建会话")
+        );
+    }
+
+    #[test]
+    fn pointer_dispatch_preserves_modal_consumption_when_form_is_missing() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut form = None;
+        let mut status = "unchanged".to_owned();
+        assert!(!dispatch_pointer(
+            Some(crate::dialogs::DialogId::Git),
+            Some(&crate::view::Hit::Notice),
+            &mut form,
+            Path::new("."),
+            &runtime,
+            None,
+            &mut status,
+        ));
+        assert!(dispatch_pointer(
+            Some(crate::dialogs::DialogId::Question),
+            Some(&crate::view::Hit::Notice),
+            &mut form,
+            Path::new("."),
+            &runtime,
+            None,
+            &mut status,
+        ));
+        assert_eq!(status, "unchanged");
+    }
+
+    #[test]
+    fn contextual_sync_filters_daemon_file_questions_and_tracks_side_owner() {
+        let single = AskedQuestion {
+            id: "q1".into(),
+            kind: "single".into(),
+            question: "选择".into(),
+            header: None,
+            options: vec![choice("one", false)],
+        };
+        let file = AskedQuestion {
+            id: "q2".into(),
+            kind: "file".into(),
+            question: "文件".into(),
+            header: None,
+            options: Vec::new(),
+        };
+        let file_pending = pending(vec![single.clone(), file]);
+        let mut form = None;
+
+        assert!(!sync_for_context(
+            &mut form,
+            SyncContext {
+                pending: Some(&file_pending),
+                workspace: Path::new("."),
+                side_owner: None,
+                daemon: true,
+                interrupted: false,
+            },
+        ));
+        assert!(form.is_none());
+
+        let main_pending = pending(vec![single]);
+        assert!(sync_for_context(
+            &mut form,
+            SyncContext {
+                pending: Some(&main_pending),
+                workspace: Path::new("."),
+                side_owner: Some("side session"),
+                daemon: false,
+                interrupted: false,
+            },
+        ));
+        assert_eq!(
+            form.as_ref().unwrap().owner_label.as_deref(),
+            Some("side session")
+        );
+        assert!(!sync_for_context(
+            &mut form,
+            SyncContext {
+                pending: Some(&main_pending),
+                workspace: Path::new("."),
+                side_owner: None,
+                daemon: false,
+                interrupted: false,
+            },
+        ));
+        assert_eq!(form.as_ref().unwrap().owner_label, None);
+    }
+
+    #[test]
+    fn contextual_dialog_sync_commits_live_registry_and_stack_together() {
+        use crate::dialogs::{DialogId, DialogStack};
+
+        let pending = pending(vec![AskedQuestion {
+            id: "q1".into(),
+            kind: "single".into(),
+            question: "Continue?".into(),
+            header: None,
+            options: vec![choice("yes", false)],
+        }]);
+        let mut form = None;
+        let mut live = vec![DialogId::Settings];
+        let mut stack = DialogStack::default();
+        stack.sync(&live);
+        let context = || SyncContext {
+            pending: Some(&pending),
+            workspace: Path::new("."),
+            side_owner: None,
+            daemon: false,
+            interrupted: false,
+        };
+
+        assert!(sync_dialog_for_context(
+            &mut form,
+            context(),
+            &mut live,
+            &mut stack,
+        ));
+        assert_eq!(stack.as_slice(), &[DialogId::Settings, DialogId::Question]);
+        assert!(!sync_dialog_for_context(
+            &mut form,
+            context(),
+            &mut live,
+            &mut stack,
+        ));
+        assert_eq!(live, vec![DialogId::Settings, DialogId::Question]);
+
+        assert!(!sync_dialog_for_context(
+            &mut form,
+            SyncContext {
+                pending: None,
+                ..context()
+            },
+            &mut live,
+            &mut stack,
+        ));
+        assert_eq!(stack.as_slice(), &[DialogId::Settings]);
+        assert_eq!(live, vec![DialogId::Settings]);
+    }
+
+    #[test]
+    fn frame_sync_owns_dialog_registration_and_returns_target_context() {
+        use crate::dialogs::{DialogId, DialogStack};
+
+        let panel = crate::right_panel::RightPanel::default();
+        let session = blora_types::SessionId::generate();
+        let mut form = None;
+        let mut live = vec![DialogId::Settings];
+        let mut stack = DialogStack::default();
+        stack.sync(&live);
+
+        let (_, target) = sync_for_frame(
+            &panel,
+            None,
+            Some(&session),
+            Path::new("/workspace"),
+            &mut form,
+            false,
+            false,
+            &mut live,
+            &mut stack,
+        );
+        assert_eq!(target.session, Some(session.clone()));
+        assert_eq!(target.workspace, PathBuf::from("/workspace"));
+        assert!(form.is_none());
+        assert_eq!(live, vec![DialogId::Settings]);
+
+        let mut projection = blora_session::SessionProjection::new();
+        let envelope = blora_events::EventEnvelope::from_new(
+            blora_events::NewEvent::new(
+                session.clone(),
+                blora_events::KnownPayload::InputRequested(blora_events::InputRequested {
+                    request_id: "ask_1".into(),
+                    question: "Continue?".into(),
+                    options: vec!["yes".into()],
+                    call_id: None,
+                    questions: vec![AskedQuestion {
+                        id: "q1".into(),
+                        kind: "single".into(),
+                        question: "Continue?".into(),
+                        header: None,
+                        options: vec![choice("yes", false)],
+                    }],
+                }),
+            ),
+            1,
+            &blora_types::SystemClock,
+        )
+        .unwrap();
+        projection.apply(&envelope).unwrap();
+        let (opened, _) = sync_for_frame(
+            &panel,
+            Some(&projection),
+            Some(&session),
+            Path::new("/workspace"),
+            &mut form,
+            false,
+            false,
+            &mut live,
+            &mut stack,
+        );
+        assert!(opened);
+        assert!(form.is_some());
+        assert_eq!(live.last(), Some(&DialogId::Question));
+        assert_eq!(stack.top(), Some(DialogId::Question));
+    }
+
+    #[test]
+    fn hit_owner_gates_minimized_question_navigation_and_projects_close_answer() {
+        let questions = vec![AskedQuestion {
+            id: "q1".into(),
+            kind: "single".into(),
+            question: "选择".into(),
+            header: None,
+            options: vec![choice("one", false)],
+        }];
+        let mut form = QuestionForm::open(&pending(questions), Path::new("."));
+        assert!(matches!(
+            handle_hit(
+                &mut form,
+                Some(crate::view::Hit::TrafficMinimize),
+                Path::new("."),
+            ),
+            AnswerAction::Ignore
+        ));
+        assert!(form.minimized);
+        handle_hit(
+            &mut form,
+            Some(crate::view::Hit::QuestionTab(0)),
+            Path::new("."),
+        );
+        assert_eq!(form.focus, 0);
+        handle_hit(
+            &mut form,
+            Some(crate::view::Hit::TrafficOpenBrowser),
+            Path::new("."),
+        );
+        assert!(!form.minimized);
+        assert!(matches!(
+            handle_hit(
+                &mut form,
+                Some(crate::view::Hit::TrafficClose),
+                Path::new("."),
+            ),
+            AnswerAction::Answer { request_id, answer: None } if request_id == "ask_1"
+        ));
     }
 
     #[test]

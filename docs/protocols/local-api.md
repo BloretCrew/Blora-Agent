@@ -155,6 +155,11 @@ Loopback 地址不构成本机 API 普通 `/api` 的客户端授权边界；daem
 ### 内核与会话
 
 - `GET /api/harnesses` → `{harnesses:[{id,name,installed,native,provider_selection,imagine,permissions,authentication}]}`。`permissions` 是可请求的 canonical identifier 数组；外部认证为 `external-cli`，模型/配置/认证属于外部 CLI。
+- `GET /api/sessions` 默认仅返回 root sessions；显式 `?include_children=true` 时才含 child。列表项的 `parent_session_id` 仅存在于 child。
+- `GET /api/sessions/:id/agents` 返回直接 child 的安全元数据；支持 `status=queued|running|completed|failed|cancelled|interrupted` 与 `include_descendants=true`。控制端点 `/api/agents/:id/steer|cancel|resume` 都经 parent-session ownership 校验。cancel 的 `requested` 与 `already_requested` 只表示请求登记，等待 canonical 终态确认。
+- `POST /api/agents/:id/steer` 返回 `queued: true` 和字符串 `message_id`。已请求取消或已结束的子代理返回 HTTP 409。执行结束前未被读取的插话不会进入下一次恢复的执行。
+- `POST /api/agents/:id/cancel` 返回 `agent_id`、`outcome` 和 `owner_online`。后者表示登记请求时记录的执行进程通过了存活检测，终态子代理返回 `false`。执行进程离线时，请求仍可写入持久存储。
+- `POST /api/agents/:id/resume` 返回 `agent_id`、`resumed: true` 和子会话的 `run_id`。父会话的 `subagent.resumed` 事件以 `child_run_id` 记录相同标识。历史事件可省略该字段。子代理控制接口用 404 表示 ID 不存在、403 表示无权限、409 表示状态或工作区冲突、429 表示并发额度耗尽、503 表示 daemon 正在停机、500 表示持久化故障。
 - `POST /api/sessions/:id/harness`，请求 `{harness:"blora|claude-code|codex|grok-build|hermes-agent|openclaw|opencode|qwen-code|deepseek-harness"}` → 完整 SessionJson。运行中或 CLI 未安装拒绝。
 - `POST /api/sessions/:id/routing`，请求 `{provider:"供应商ID",model:"模型ID"}` → SessionJson。model 可省略默认空字符串；运行中及外部内核会话拒绝。
 - SessionJson 提供 `run_status`（string/null）、`harness`、`provider`（string/null）、`model`（string/null）、`external_model`（string/null）、`external_sessions`（`[{harness,external_session_id}]`）。daemon mode 另在当前 session 有 interrupted request 时提供可选 `interrupted_request_id` 与 `recovery_replacement_request_id`，供只读核对和 viewer 重启恢复已审计的 replacement ID；不存在时省略。外部内核实际模型以 `external_model` 为准，不能把原生 model 显示为实际模型。普通 Web 的 `run_status` 来自 `projection.runs.last().status`；daemon mode 对应 ledger RunRecord 的 interrupted 状态覆盖为 `interrupted`，在 request 登记与 `run.created` 间崩溃、无 RunId 时也会按最新 ledger 状态显示 interrupted。值为 `queued|running|waiting_approval|waiting_input|waiting_task|compacting|paused|completed|failed|cancelled|interrupted`；completed/failed/cancelled 是 canonical terminal run states，interrupted 表示结果未知且不代表仍有活动 run。

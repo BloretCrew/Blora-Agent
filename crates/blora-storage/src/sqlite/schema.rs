@@ -3,6 +3,8 @@
 
 use super::*;
 
+const SCHEMA_SQL: &str = include_str!("../schema.sql");
+
 pub(super) fn initialize(conn: &Connection) -> Result<()> {
     // Run the idempotent schema even when a migration version is already
     // recorded: local v14 introduced the request ledger, while the remote
@@ -69,7 +71,37 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         "ALTER TABLE agents ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",
         [],
     );
-    record_migration(conn, 21, &now)
+    record_migration(conn, 21, &now)?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(BloraError::storage)?;
+    let has_workspace_read_only = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agents') WHERE name = 'workspace_read_only')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(BloraError::storage)?;
+    if !has_workspace_read_only {
+        tx.execute(
+            "ALTER TABLE agents ADD COLUMN workspace_read_only INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(BloraError::storage)?;
+    }
+    record_migration(&tx, 22, &now)?;
+    let has_steer_agent = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('steers') WHERE name = 'agent_id')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(BloraError::storage)?;
+    if !has_steer_agent {
+        tx.execute("ALTER TABLE steers ADD COLUMN agent_id TEXT", [])
+            .map_err(BloraError::storage)?;
+    }
+    record_migration(&tx, 23, &now)?;
+    tx.commit().map_err(BloraError::storage)
 }
 
 fn record_migration(conn: &Connection, version: u32, now: &str) -> Result<()> {

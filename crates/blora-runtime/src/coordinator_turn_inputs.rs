@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
+use super::*;
+
+pub(super) struct TurnInputs {
+    pub(super) tools: Vec<ToolDeclaration>,
+    pub(super) tool_names: Vec<String>,
+}
+
+impl Runtime {
+    pub(super) fn prepare_turn_inputs(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        turn_id: &TurnId,
+        mode: Mode,
+        options: &RunOptions,
+        permission_mode: &mut PermissionMode,
+        environment: &mut EnvSnapshot,
+        tool_catalog: &mut tool_lifecycle::RunToolCatalog,
+    ) -> Result<TurnInputs> {
+        let current = self.show_session(session_id)?;
+        run_context::refresh_environment(environment, &current);
+        self.record_turn_boundary_inputs(session_id, run_id, turn_id)?;
+        let tools = tool_catalog.refresh_for_turn(
+            self,
+            session_id,
+            mode,
+            options,
+            permission_mode,
+            environment,
+        )?;
+        let tool_names = tools.iter().map(|tool| tool.name.clone()).collect();
+        Ok(TurnInputs { tools, tool_names })
+    }
+
+    pub(super) fn record_turn_boundary_inputs(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        turn_id: &TurnId,
+    ) -> Result<()> {
+        for steer in self.store.take_steers(session_id)? {
+            let references = self.session_reference_context(session_id, &steer)?;
+            self.emit_referenced_input(session_id, run_id, turn_id, steer, references, Vec::new())?;
+        }
+        let summaries = self.undelivered_subagents(session_id)?;
+        let per_summary_budget = self
+            .config
+            .limits
+            .max_subagent_summary_chars
+            .checked_div(summaries.len().max(1))
+            .unwrap_or(0);
+        for agent in summaries {
+            let Some(summary) = agent.summary.as_deref() else {
+                continue;
+            };
+            let (summary, truncated) =
+                crate::agents::summary::bounded_pending_summary_with_reference(
+                    summary,
+                    per_summary_budget,
+                    Some(&agent.child_session_id),
+                );
+            let event = NewEvent::new(
+                session_id.clone(),
+                KnownPayload::UserInput(blora_events::UserInput {
+                    text: format!(
+                        "[subagent-result] {} {} (shared workspace)
+{summary}",
+                        agent.role, agent.id
+                    ),
+                    attachments: Vec::new(),
+                }),
+            )
+            .with_run(run_id.clone())
+            .with_turn(turn_id.clone());
+            if let Some(stored) = self.store.deliver_agent_summary(&agent, event)? {
+                self.notify(&stored);
+                if truncated {
+                    self.record_summary_truncation();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blora_events::{EventEnvelope, KnownPayload, SubagentSpawned};
+    use blora_storage::{AgentRecord, CreateSession, SqliteStore};
+
+    #[test]
+    fn next_turn_injects_pending_summary_with_child_reference() {
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let parent = runtime
+            .create_session(CreateSession {
+                title: Some("parent".into()),
+                workspace_path: ".".into(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let child = runtime
+            .create_session(CreateSession {
+                title: Some("child".into()),
+                workspace_path: ".".into(),
+                mode: Mode::Code,
+                parent_session_id: Some(parent.clone()),
+            })
+            .unwrap();
+        let agent_id = blora_types::AgentId::generate();
+        let now = chrono::Utc::now();
+        runtime
+            .store
+            .insert_agent(&AgentRecord {
+                id: agent_id.clone(),
+                parent_session_id: parent.clone(),
+                child_session_id: child.clone(),
+                role: "worker".into(),
+                depth: 1,
+                status: "completed".into(),
+                budget_turns: 6,
+                workspace_read_only: false,
+                summary: Some("bounded result".repeat(100)),
+                summary_delivered: false,
+                owner_pid: None,
+                cancel_requested: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        runtime
+            .append_event(
+                &parent,
+                None,
+                KnownPayload::SubagentSpawned(SubagentSpawned {
+                    agent_id,
+                    role: "worker".into(),
+                    child_session_id: Some(child.clone()),
+                    prompt: None,
+                    depth: 1,
+                }),
+            )
+            .unwrap();
+        let run_id = RunId::generate();
+        let turn_id = TurnId::generate();
+        runtime
+            .record_turn_boundary_inputs(&parent, &run_id, &turn_id)
+            .unwrap();
+        runtime
+            .record_turn_boundary_inputs(&parent, &run_id, &turn_id)
+            .unwrap();
+        assert!(
+            runtime
+                .pending_subagent_summaries(&parent)
+                .unwrap()
+                .is_empty()
+        );
+        let mut inputs = runtime
+            .events(&parent)
+            .unwrap()
+            .into_iter()
+            .filter(|event: &EventEnvelope| event.event_type == "user.input");
+        let injected = inputs.next().unwrap();
+        assert!(inputs.next().is_none());
+        assert!(
+            injected.payload["text"]
+                .as_str()
+                .unwrap()
+                .contains("subagent-result")
+        );
+        assert!(
+            injected.payload["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("child session {child}"))
+        );
+    }
+}

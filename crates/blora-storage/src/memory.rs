@@ -3,8 +3,11 @@
 
 //! Isolated in-memory runtime store.
 
-use crate::{RuntimeStore, SqliteStore};
-use blora_types::Result;
+use crate::*;
+use blora_events::*;
+use blora_session::*;
+use blora_types::*;
+use chrono::{DateTime, Utc};
 
 /// A private in-memory SQLite database implementing the complete runtime store contract.
 /// Each instance owns an independent connection and disappears when dropped.
@@ -14,7 +17,9 @@ pub struct InMemoryStore {
 
 impl InMemoryStore {
     pub fn new() -> Result<Self> {
-        Ok(Self { inner: SqliteStore::open_in_memory()? })
+        Ok(Self {
+            inner: SqliteStore::open_in_memory()?,
+        })
     }
 
     #[must_use]
@@ -33,7 +38,8 @@ impl RuntimeStore for InMemoryStore {
         sha256: &str,
         path: &str,
     ) -> Result<()> {
-        self.inner.add_team_attachment(task_id, name, mime, size, sha256, path)
+        self.inner
+            .add_team_attachment(task_id, name, mime, size, sha256, path)
     }
     fn add_team_comment(
         &self,
@@ -63,7 +69,8 @@ impl RuntimeStore for InMemoryStore {
         error: Option<&str>,
         run_id: Option<&RunId>,
     ) -> Result<bool> {
-        self.inner.cas_task_status(task_id, from, to, now, error, run_id)
+        self.inner
+            .cas_task_status(task_id, from, to, now, error, run_id)
     }
     fn claim_due_tasks(&self, now: DateTime<Utc>) -> Result<Vec<TaskRecord>> {
         self.inner.claim_due_tasks(now)
@@ -104,7 +111,8 @@ impl RuntimeStore for InMemoryStore {
         tool_name: &str,
         source: &str,
     ) -> Result<()> {
-        self.inner.enable_session_tool(session_id, tool_name, source)
+        self.inner
+            .enable_session_tool(session_id, tool_name, source)
     }
     fn get_agent(&self, agent_id: &AgentId) -> Result<AgentRecord> {
         self.inner.get_agent(agent_id)
@@ -139,6 +147,76 @@ impl RuntimeStore for InMemoryStore {
     fn insert_agent(&self, record: &AgentRecord) -> Result<()> {
         self.inner.insert_agent(record)
     }
+    fn try_insert_running_agent(&self, record: &AgentRecord, max: u32) -> Result<bool> {
+        self.inner.try_insert_running_agent(record, max)
+    }
+    fn admit_running_agent(
+        &self,
+        record: &AgentRecord,
+        parent_max: u32,
+        global_max: u32,
+    ) -> Result<AgentAdmission> {
+        self.inner
+            .admit_running_agent(record, parent_max, global_max)
+    }
+    fn rollback_running_agent(&self, id: &AgentId) -> Result<bool> {
+        self.inner.rollback_running_agent(id)
+    }
+    fn admit_spawned_agent(
+        &self,
+        record: &AgentRecord,
+        parent_max: u32,
+        global_max: u32,
+        prompt: &str,
+    ) -> Result<(AgentAdmission, Option<EventEnvelope>)> {
+        self.inner
+            .admit_spawned_agent(record, parent_max, global_max, prompt)
+    }
+    fn list_running_agents(&self) -> Result<Vec<AgentRecord>> {
+        self.inner.list_running_agents()
+    }
+    fn agent_for_child_session(&self, child: &SessionId) -> Result<Option<AgentRecord>> {
+        self.inner.agent_for_child_session(child)
+    }
+    fn queue_agent_steer(&self, id: &AgentId, message: &str) -> Result<Option<i64>> {
+        self.inner.queue_agent_steer(id, message)
+    }
+    fn request_agent_cancel(&self, id: &AgentId) -> Result<bool> {
+        self.inner.request_agent_cancel(id)
+    }
+    fn request_agent_cancel_status(
+        &self,
+        id: &AgentId,
+    ) -> Result<(AgentCancelRequest, Option<u32>)> {
+        self.inner.request_agent_cancel_status(id)
+    }
+    fn agent_cancel_requested(&self, id: &AgentId) -> Result<bool> {
+        self.inner.agent_cancel_requested(id)
+    }
+    fn list_cancel_requested_agents(&self) -> Result<Vec<AgentRecord>> {
+        self.inner.list_cancel_requested_agents()
+    }
+    fn finish_agent_if_running(
+        &self,
+        id: &AgentId,
+        status: &str,
+        summary: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.inner.finish_agent_if_running(id, status, summary, now)
+    }
+    fn finish_agent_with_event(
+        &self,
+        id: &AgentId,
+        status: &str,
+        summary: Option<&str>,
+        payload: KnownPayload,
+        now: DateTime<Utc>,
+        expected_updated_at: Option<DateTime<Utc>>,
+    ) -> Result<bool> {
+        self.inner
+            .finish_agent_with_event(id, status, summary, payload, now, expected_updated_at)
+    }
     fn insert_approval(&self, record: &ApprovalRecord) -> Result<()> {
         self.inner.insert_approval(record)
     }
@@ -151,7 +229,8 @@ impl RuntimeStore for InMemoryStore {
         content: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        self.inner.insert_artifact(id, session_id, kind, path, content, now)
+        self.inner
+            .insert_artifact(id, session_id, kind, path, content, now)
     }
     fn insert_artifact_record(&self, record: &ArtifactRecord) -> Result<()> {
         self.inner.insert_artifact_record(record)
@@ -164,7 +243,8 @@ impl RuntimeStore for InMemoryStore {
         note: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        self.inner.insert_checkpoint(session_id, run_id, sequence, note, now)
+        self.inner
+            .insert_checkpoint(session_id, run_id, sequence, note, now)
     }
     fn insert_goal(&self, goal: &GoalRecord) -> Result<()> {
         self.inner.insert_goal(goal)
@@ -262,20 +342,71 @@ impl RuntimeStore for InMemoryStore {
     fn load_events(&self, session_id: &SessionId) -> Result<Vec<EventEnvelope>> {
         self.inner.load_events(session_id)
     }
+    fn session_workspace_path(&self, session_id: &SessionId) -> Result<String> {
+        self.inner.session_workspace_path(session_id)
+    }
+    fn usage_activity_for_user(
+        &self,
+        user_id: Option<&str>,
+        limit: usize,
+    ) -> Result<UsageActivity> {
+        self.inner.usage_activity_for_user(user_id, limit)
+    }
     fn load_events_after(&self, session_id: &SessionId, after: u64) -> Result<Vec<EventEnvelope>> {
         self.inner.load_events_after(session_id, after)
     }
-    fn load_events_after_limit(&self, session_id: &SessionId, after: u64, limit: usize) -> Result<Vec<EventEnvelope>> {
+    fn load_events_after_limit(
+        &self,
+        session_id: &SessionId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>> {
         self.inner.load_events_after_limit(session_id, after, limit)
     }
     fn load_projection(&self, session_id: &SessionId) -> Result<SessionProjection> {
         self.inner.load_projection(session_id)
     }
-    fn mark_agent_delivered(&self, agent_id: &AgentId) -> Result<()> {
-        self.inner.mark_agent_delivered(agent_id)
+    fn deliver_agent_summary(
+        &self,
+        agent: &AgentRecord,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        self.inner.deliver_agent_summary(agent, event)
     }
     fn onboarding_version(&self, surface: &str) -> Result<u32> {
         self.inner.onboarding_version(surface)
+    }
+    fn reserve_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        prompt_hash: &str,
+    ) -> Result<bool> {
+        self.inner
+            .reserve_run_request(session_id, request_id, prompt_hash)
+    }
+    fn get_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+    ) -> Result<Option<RunRequestRecord>> {
+        self.inner.get_run_request(session_id, request_id)
+    }
+    fn list_run_requests(&self, session_id: &SessionId) -> Result<Vec<RunRequestRecord>> {
+        self.inner.list_run_requests(session_id)
+    }
+    fn finish_run_request(
+        &self,
+        session_id: &SessionId,
+        request_id: &str,
+        run_id: Option<&str>,
+        status: &str,
+    ) -> Result<()> {
+        self.inner
+            .finish_run_request(session_id, request_id, run_id, status)
+    }
+    fn recover_interrupted_run_requests(&self) -> Result<usize> {
+        self.inner.recover_interrupted_run_requests()
     }
     fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()> {
         self.inner.queue_steer(session_id, message)
@@ -310,7 +441,8 @@ impl RuntimeStore for InMemoryStore {
         exclude: Option<&SessionId>,
         user_id: Option<&str>,
     ) -> Result<Vec<SearchMatch>> {
-        self.inner.search_transcripts(query, limit, exclude, user_id)
+        self.inner
+            .search_transcripts(query, limit, exclude, user_id)
     }
     fn search_transcripts_page(
         &self,
@@ -320,7 +452,8 @@ impl RuntimeStore for InMemoryStore {
         user_id: Option<&str>,
         cursor: Option<&(String, i64)>,
     ) -> Result<(Vec<SearchMatch>, Option<(String, i64)>)> {
-        self.inner.search_transcripts_page(query, limit, exclude, user_id, cursor)
+        self.inner
+            .search_transcripts_page(query, limit, exclude, user_id, cursor)
     }
     fn session_message_previews(
         &self,
@@ -334,9 +467,17 @@ impl RuntimeStore for InMemoryStore {
     fn session_user_id(&self, session_id: &SessionId) -> Result<Option<String>> {
         self.inner.session_user_id(session_id)
     }
-    fn has_owned_sessions(&self) -> Result<bool> { self.inner.has_owned_sessions() }
+    fn has_owned_sessions(&self) -> Result<bool> {
+        self.inner.has_owned_sessions()
+    }
     fn set_session_setting(&self, session_id: &SessionId, key: &str, value: &str) -> Result<()> {
         self.inner.set_session_setting(session_id, key, value)
+    }
+    fn tui_editor_workspace(&self, workspace: &str) -> Result<Option<String>> {
+        self.inner.tui_editor_workspace(workspace)
+    }
+    fn set_tui_editor_workspace(&self, workspace: &str, state: &str) -> Result<()> {
+        self.inner.set_tui_editor_workspace(workspace, state)
     }
     fn set_session_user(&self, session_id: &SessionId, user_id: &str) -> Result<()> {
         self.inner.set_session_user(session_id, user_id)
@@ -353,7 +494,14 @@ impl RuntimeStore for InMemoryStore {
         blocked_reason: Option<&str>,
         review_state: Option<&str>,
     ) -> Result<bool> {
-        self.inner.set_team_task_status(id, status, column_id, assignee, blocked_reason, review_state)
+        self.inner.set_team_task_status(
+            id,
+            status,
+            column_id,
+            assignee,
+            blocked_reason,
+            review_state,
+        )
     }
     fn set_tui_message_roles(&self, enabled: bool) -> Result<()> {
         self.inner.set_tui_message_roles(enabled)
@@ -363,6 +511,40 @@ impl RuntimeStore for InMemoryStore {
     }
     fn tui_message_roles(&self) -> Result<bool> {
         self.inner.tui_message_roles()
+    }
+    fn set_tui_reduce_motion(&self, enabled: bool) -> Result<()> {
+        self.inner.set_tui_reduce_motion(enabled)
+    }
+    fn tui_reduce_motion(&self) -> Result<bool> {
+        self.inner.tui_reduce_motion()
+    }
+    fn resume_agent_if_terminal(
+        &self,
+        id: &AgentId,
+        owner_pid: u32,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.inner.resume_agent_if_terminal(id, owner_pid, now)
+    }
+    fn admit_resumed_agent_if_terminal(
+        &self,
+        id: &AgentId,
+        parent_max: u32,
+        global_max: u32,
+        owner_pid: u32,
+        now: DateTime<Utc>,
+        workspace_read_only: bool,
+        resume: Option<(DateTime<Utc>, &RunId)>,
+    ) -> Result<AgentAdmission> {
+        self.inner.admit_resumed_agent_if_terminal(
+            id,
+            parent_max,
+            global_max,
+            owner_pid,
+            now,
+            workspace_read_only,
+            resume,
+        )
     }
     fn update_agent(
         &self,
@@ -384,7 +566,8 @@ impl RuntimeStore for InMemoryStore {
         sha256: Option<&str>,
         metadata: Option<&str>,
     ) -> Result<bool> {
-        self.inner.update_artifact(id, title, content, path, mime, size, sha256, metadata)
+        self.inner
+            .update_artifact(id, title, content, path, mime, size, sha256, metadata)
     }
     fn update_goal(
         &self,
@@ -396,7 +579,8 @@ impl RuntimeStore for InMemoryStore {
         progress: Option<i64>,
         due_at: Option<DateTime<Utc>>,
     ) -> Result<bool> {
-        self.inner.update_goal(id, title, description, status, priority, progress, due_at)
+        self.inner
+            .update_goal(id, title, description, status, priority, progress, due_at)
     }
     fn update_passport_tokens(
         &self,
@@ -405,7 +589,8 @@ impl RuntimeStore for InMemoryStore {
         refresh_token: Option<&str>,
         token_expires_at: Option<DateTime<Utc>>,
     ) -> Result<Option<UserRecord>> {
-        self.inner.update_passport_tokens(username, app_token, refresh_token, token_expires_at)
+        self.inner
+            .update_passport_tokens(username, app_token, refresh_token, token_expires_at)
     }
     fn update_task_fields(
         &self,
@@ -416,7 +601,8 @@ impl RuntimeStore for InMemoryStore {
         max_attempts: Option<u32>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        self.inner.update_task_fields(task_id, title, prompt, cron, max_attempts, now)
+        self.inner
+            .update_task_fields(task_id, title, prompt, cron, max_attempts, now)
     }
     fn update_workflow_run(
         &self,
@@ -426,7 +612,8 @@ impl RuntimeStore for InMemoryStore {
         state_json: &str,
         finished: bool,
     ) -> Result<bool> {
-        self.inner.update_workflow_run(id, status, current_step, state_json, finished)
+        self.inner
+            .update_workflow_run(id, status, current_step, state_json, finished)
     }
     fn upsert_memory(
         &self,
@@ -447,7 +634,15 @@ impl RuntimeStore for InMemoryStore {
         refresh_token: Option<&str>,
         token_expires_at: Option<DateTime<Utc>>,
     ) -> Result<UserRecord> {
-        self.inner.upsert_passport_user(username, nickname, avatar, email, app_token, refresh_token, token_expires_at)
+        self.inner.upsert_passport_user(
+            username,
+            nickname,
+            avatar,
+            email,
+            app_token,
+            refresh_token,
+            token_expires_at,
+        )
     }
     fn usage_activity(&self) -> Result<UsageActivity> {
         self.inner.usage_activity()

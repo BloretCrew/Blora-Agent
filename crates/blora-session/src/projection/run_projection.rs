@@ -4,6 +4,7 @@
 //! Run and session record mutation helpers for event projection.
 
 use super::*;
+use crate::machine::transition_run;
 
 pub(super) fn set_run_status(
     projection: &mut SessionProjection,
@@ -19,6 +20,44 @@ pub(super) fn set_run_status(
     }
     run.updated_at = event.timestamp;
     Ok(())
+}
+
+pub(super) fn apply_run_event(
+    projection: &mut SessionProjection,
+    event: &EventEnvelope,
+    payload: KnownPayload,
+) -> Result<bool> {
+    match payload {
+        KnownPayload::RunCreated(created) => {
+            let run_id = event
+                .run_id
+                .clone()
+                .ok_or_else(|| BloraError::event("run.created requires run_id"))?;
+            if created.permission_mode.is_some() {
+                projection
+                    .permission_mode
+                    .clone_from(&created.permission_mode);
+            }
+            projection.runs.push(RunRecord {
+                id: run_id,
+                session_id: event.session_id.clone(),
+                status: RunStatus::Queued,
+                mode: created.mode,
+                model: created.model,
+                turn_id: event.turn_id.clone(),
+                cancel_requested: false,
+                created_at: event.timestamp,
+                updated_at: event.timestamp,
+            });
+        }
+        KnownPayload::RunCancelRequested(_) => {
+            let run = run_mut(projection, event)?;
+            run.cancel_requested = true;
+            run.updated_at = event.timestamp;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 pub(super) fn apply_run_transition(

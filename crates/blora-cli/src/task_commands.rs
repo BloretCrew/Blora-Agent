@@ -1,8 +1,48 @@
-use super::TaskCommands;
 use blora_runtime::Runtime;
 use blora_storage::CreateTask;
 use blora_types::{SessionId, TaskId};
 use chrono::{Duration, Utc};
+use clap::Subcommand;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum TaskCommands {
+    Create {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        prompt: String,
+        /// Delay such as 10s, 5m, or 1h.
+        #[arg(long)]
+        r#in: Option<String>,
+        /// 5-field cron expression, for example `0 * * * *`.
+        #[arg(long)]
+        cron: Option<String>,
+        #[arg(long)]
+        mock: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    List {
+        #[arg(long)]
+        session: Option<String>,
+    },
+    Show {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    /// Run due tasks once.
+    Pump,
+}
 
 pub(super) fn dispatch(
     runtime: &Runtime,

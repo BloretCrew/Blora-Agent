@@ -3,6 +3,35 @@
 
 use super::*;
 
+#[derive(Clone)]
+pub(super) struct DeviceAttempt {
+    pub(super) owner: String,
+    pub(super) device: blora_auth::DeviceCode,
+    pub(super) deadline: std::time::Instant,
+    pub(super) next_poll: std::time::Instant,
+    pub(super) interval: u64,
+    pub(super) polling: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct LoginBody {
+    token: String,
+}
+
+pub(super) async fn login(
+    State(state): State<AppState>,
+    Json(body): Json<LoginBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user = state
+        .runtime
+        .user_by_token(&body.token)
+        .map_err(ApiError::from)?
+        .ok_or_else(ApiError::unauthorized)?;
+    Ok(Json(
+        serde_json::json!({"ok": true, "id": user.id, "name": user.name}),
+    ))
+}
+
 pub(super) fn passport_config() -> Option<PassportConfig> {
     match PassportConfig::from_env() {
         Ok(config) => Some(config),

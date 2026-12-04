@@ -6,15 +6,20 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 
-use crate::api::GithubApi;
-use crate::attach;
-use crate::context::{IssueContext, Note, PullContext, ReactionSite};
 use crate::error::{GithubError, Result};
-use crate::event::{self, ParseHint, ParsedEvent};
-use crate::git::{self, Repo, Snapshot};
+#[cfg(test)]
+use crate::git::Repo;
+#[cfg(test)]
 use crate::http::Http;
 use crate::mention::{self, DEFAULT_MENTIONS};
-use crate::prompt::{self, PromptParts, Trigger};
+
+mod branch;
+mod context;
+mod execute;
+mod notifications;
+mod preserve;
+mod prompt_build;
+pub use execute::execute;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -107,460 +112,7 @@ pub trait AgentDriver {
     }
 }
 
-struct Loaded {
-    issue: Option<IssueContext>,
-    pull: Option<PullContext>,
-    default_branch: String,
-}
-
-struct Prepared {
-    branch: String,
-    remote: String,
-}
-
-struct Eyes<'a, H: Http> {
-    api: &'a GithubApi<'a, H>,
-    owner: String,
-    repo: String,
-    site: ReactionSite,
-    id: u64,
-}
-
-impl<H: Http> Drop for Eyes<'_, H> {
-    fn drop(&mut self) {
-        let _ = self
-            .api
-            .delete_reaction(&self.owner, &self.repo, &self.site, self.id);
-    }
-}
-
-pub fn execute<H: Http, R: Repo, A: AgentDriver>(
-    config: &Config,
-    http: &H,
-    repo: &R,
-    agent: &A,
-) -> Result<Report> {
-    let event = event::parse(
-        &config.event,
-        &ParseHint {
-            event_name: config.event_name.clone(),
-            repository: config.repository.clone(),
-            actor: config.actor.clone(),
-        },
-    )?;
-    if event.is_comment() && mention::find_mention(&event.comment_body, &config.mentions).is_none()
-    {
-        return Ok(report(
-            Status::Skipped,
-            "评论里没有触发词，已跳过。",
-            "",
-            None,
-            None,
-            false,
-        ));
-    }
-    let trigger =
-        prompt::trigger_text(&event, &config.mentions, config.prompt_override.as_deref())?;
-    if config.dry_run {
-        return dry_run(config, http, &event, &trigger);
-    }
-    let token = token_of(config)?;
-    let api = GithubApi::new(http, token, &config.api_base);
-    if let Some(message) = ensure_permission(&api, &event)? {
-        publish(&api, &event, token, &message);
-        return Ok(failed(&message));
-    }
-    let _eyes = watch_reaction(&api, &event);
-    match work(config, http, repo, agent, &api, &event, &trigger, token) {
-        Ok(report) => Ok(report),
-        Err(err) => {
-            let message = prompt::redact(&err.message, token);
-            publish(&api, &event, token, &message);
-            Ok(failed(&message))
-        }
-    }
-}
-
-fn dry_run<H: Http>(
-    config: &Config,
-    http: &H,
-    event: &ParsedEvent,
-    trigger: &Trigger,
-) -> Result<Report> {
-    let loaded = if let Some(token) = config.token.as_deref().filter(|token| !token.is_empty()) {
-        let api = GithubApi::new(http, token, &config.api_base);
-        load_context(&api, event)?
-    } else {
-        Loaded {
-            issue: payload_issue(event),
-            pull: payload_pull(event),
-            default_branch: String::new(),
-        }
-    };
-    let prompt = build_prompt(config, http, event, trigger, &loaded)?;
-    Ok(report(Status::DryRun, &prompt, &prompt, None, None, false))
-}
-
-fn work<H: Http, R: Repo, A: AgentDriver>(
-    config: &Config,
-    http: &H,
-    repo: &R,
-    agent: &A,
-    api: &GithubApi<'_, H>,
-    event: &ParsedEvent,
-    trigger: &Trigger,
-    token: &str,
-) -> Result<Report> {
-    let loaded = load_context(api, event)?;
-    let prepared = prepare_branch(repo, event, &loaded, token, config)?;
-    let baseline = repo.snapshot()?;
-    let prompt = build_prompt(config, http, event, trigger, &loaded)?;
-    let title = session_title(event);
-    let response = agent.run(&AgentRequest {
-        workspace: &config.workspace,
-        title: &title,
-        prompt: &prompt,
-        permission: &config.permission,
-        provider: &config.provider,
-        model: &config.model,
-        max_turns: config.max_turns.max(1),
-        read_only: false,
-    })?;
-    if let Some(path) = &config.session_export_path {
-        if let Err(err) = agent.export(&response.session_id, path) {
-            eprintln!("导出会话失败：{}", prompt::redact(&err.message, token));
-        }
-    }
-    let reply = if response.text.trim().is_empty() {
-        "Blora Agent 没有产生文字回复。".to_string()
-    } else {
-        response.text
-    };
-    let after = repo.snapshot()?;
-    let (note, pushed) = preserve_edits(
-        repo, agent, config, &baseline, &after, &prepared, &loaded, event, &reply,
-    )?;
-    let comment =
-        prompt::assemble_comment(&reply, &note, &event.owner, &event.repo, &config.run_id);
-    let comment = prompt::redact(&comment, token);
-    publish(api, event, token, &comment);
-    if event.is_repo_automation() {
-        println!("{comment}");
-    }
-    Ok(report(
-        Status::Completed,
-        &comment,
-        &prompt,
-        Some(response.session_id),
-        Some(prepared.branch),
-        pushed,
-    ))
-}
-
-fn preserve_edits<R: Repo, A: AgentDriver>(
-    repo: &R,
-    agent: &A,
-    config: &Config,
-    baseline: &Snapshot,
-    after: &Snapshot,
-    prepared: &Prepared,
-    loaded: &Loaded,
-    event: &ParsedEvent,
-    reply: &str,
-) -> Result<(String, bool)> {
-    if after.branch != prepared.branch || after.branch == "HEAD" {
-        eprintln!(
-            "当前分支是 {}，与准备好的 {} 不同，不代为推送。",
-            after.branch, prepared.branch
-        );
-        return Ok((String::new(), false));
-    }
-    let title = loaded
-        .issue
-        .as_ref()
-        .map(|issue| issue.title.clone())
-        .or_else(|| loaded.pull.as_ref().map(|pull| pull.title.clone()))
-        .unwrap_or_default();
-    if after.dirty {
-        let subject = summarize(agent, config, reply, event.number, &title);
-        let coauthor = event.actor.as_deref().filter(|_| !event.is_schedule());
-        if !repo.commit_changes(&subject, coauthor)? {
-            return Ok((String::new(), false));
-        }
-    } else if after.head == baseline.head {
-        return Ok((String::new(), false));
-    }
-    let branch = repo.snapshot()?.branch;
-    if git::refuse_default_push(
-        &branch,
-        &prepared.remote,
-        &event.full_name(),
-        &loaded.default_branch,
-    ) {
-        return Ok((format!("当前分支 {branch} 是默认分支，没有推送。"), false));
-    }
-    if let Err(err) = repo.push(&prepared.remote, &branch, token_of(config)?) {
-        let stat = repo.diff_stat().unwrap_or_default();
-        return Err(GithubError::new(format!("改动没有推送：{err}\n\n{stat}")));
-    }
-    Ok((format!("改动已推送到 `{branch}`。"), true))
-}
-
-fn summarize<A: AgentDriver>(
-    agent: &A,
-    config: &Config,
-    reply: &str,
-    number: Option<u64>,
-    title: &str,
-) -> String {
-    let clipped: String = reply.chars().take(4_000).collect();
-    let prompt = format!("用不超过 60 个字符概括下面的工作，只输出这一句：\n\n{clipped}");
-    let summary = agent
-        .run(&AgentRequest {
-            workspace: &config.workspace,
-            title: "GitHub 提交说明",
-            prompt: &prompt,
-            permission: "plan",
-            provider: &config.provider,
-            model: &config.model,
-            max_turns: 1,
-            read_only: true,
-        })
-        .ok()
-        .map(|response| prompt::one_line(&response.text, 72))
-        .filter(|line| line != "blora");
-    summary.unwrap_or_else(|| prompt::fallback_subject(number, title))
-}
-
-fn prepare_branch<R: Repo>(
-    repo: &R,
-    event: &ParsedEvent,
-    loaded: &Loaded,
-    token: &str,
-    config: &Config,
-) -> Result<Prepared> {
-    if let Some(pull) = &loaded.pull {
-        if pull.head_ref.is_empty() {
-            return Err(GithubError::new("Pull Request 没有 head 分支。"));
-        }
-        let base_repo = if pull.base_repo.is_empty() {
-            event.full_name()
-        } else {
-            pull.base_repo.clone()
-        };
-        let head_repo = if pull.head_repo.is_empty() {
-            base_repo.clone()
-        } else {
-            pull.head_repo.clone()
-        };
-        let depth = u32::try_from(pull.commits.max(20)).unwrap_or(20);
-        if head_repo == base_repo {
-            repo.checkout_local(&pull.head_ref, depth, token)?;
-            return Ok(Prepared {
-                branch: pull.head_ref.clone(),
-                remote: base_repo,
-            });
-        }
-        let local = branch_name("pr", event.number, &config.run_id, config.now);
-        repo.checkout_fork(&head_repo, &pull.head_ref, &local, depth, token)?;
-        return Ok(Prepared {
-            branch: local,
-            remote: head_repo,
-        });
-    }
-    let kind = if event.name == "schedule" {
-        "schedule"
-    } else if event.name == "workflow_dispatch" {
-        "dispatch"
-    } else {
-        "issue"
-    };
-    let branch = branch_name(kind, event.number, &config.run_id, config.now);
-    repo.checkout_new(&branch)?;
-    Ok(Prepared {
-        branch,
-        remote: event.full_name(),
-    })
-}
-
-fn build_prompt<H: Http>(
-    config: &Config,
-    http: &H,
-    event: &ParsedEvent,
-    trigger: &Trigger,
-    loaded: &Loaded,
-) -> Result<String> {
-    let rendered = prompt::render(&PromptParts {
-        trigger: &trigger.text,
-        review: event.review.as_ref(),
-        issue: loaded.issue.as_ref(),
-        pull: loaded.pull.as_ref(),
-        attachments: &[],
-        default_branch: &loaded.default_branch,
-    });
-    let token = config.token.as_deref().unwrap_or("");
-    let (rewritten, _) = attach::rewrite(&rendered, http, token, &config.attachment_dir)?;
-    Ok(rewritten)
-}
-
-fn load_context<H: Http>(api: &GithubApi<'_, H>, event: &ParsedEvent) -> Result<Loaded> {
-    let default_branch = api.default_branch(&event.owner, &event.repo)?;
-    if event.is_pull_request {
-        let number = event
-            .number
-            .ok_or_else(|| GithubError::new("Pull Request 事件缺少编号。"))?;
-        let mut pull = api.load_pull(&event.owner, &event.repo, number)?;
-        drop_trigger(&mut pull.comments, event.comment_id);
-        pull.review_comments
-            .retain(|note| event.comment_id != Some(note.id));
-        return Ok(Loaded {
-            issue: None,
-            pull: Some(pull),
-            default_branch,
-        });
-    }
-    if let Some(number) = event.number {
-        let mut issue = api.load_issue(&event.owner, &event.repo, number)?;
-        drop_trigger(&mut issue.comments, event.comment_id);
-        return Ok(Loaded {
-            issue: Some(issue),
-            pull: None,
-            default_branch,
-        });
-    }
-    Ok(Loaded {
-        issue: None,
-        pull: None,
-        default_branch,
-    })
-}
-
-fn payload_issue(event: &ParsedEvent) -> Option<IssueContext> {
-    if event.is_pull_request {
-        return None;
-    }
-    let number = event.number?;
-    if event.issue_title.is_empty() && event.issue_body.is_empty() {
-        return None;
-    }
-    Some(IssueContext {
-        number,
-        title: event.issue_title.clone(),
-        body: event.issue_body.clone(),
-        author: event.actor.clone().unwrap_or_default(),
-        state: String::new(),
-        created_at: String::new(),
-        comments: Vec::new(),
-    })
-}
-
-fn payload_pull(event: &ParsedEvent) -> Option<PullContext> {
-    if !event.is_pull_request {
-        return None;
-    }
-    Some(PullContext {
-        number: event.number.unwrap_or(0),
-        title: event.issue_title.clone(),
-        body: event.issue_body.clone(),
-        author: event.actor.clone().unwrap_or_default(),
-        state: String::new(),
-        created_at: String::new(),
-        base_ref: String::new(),
-        head_ref: String::new(),
-        base_repo: event.full_name(),
-        head_repo: event.full_name(),
-        commits: 1,
-        files: Vec::new(),
-        comments: Vec::new(),
-        review_comments: Vec::new(),
-        reviews: Vec::new(),
-    })
-}
-
-fn ensure_permission<H: Http>(
-    api: &GithubApi<'_, H>,
-    event: &ParsedEvent,
-) -> Result<Option<String>> {
-    if event.is_schedule() {
-        return Ok(None);
-    }
-    let Some(actor) = event.actor.as_deref() else {
-        return Ok(Some("这个事件没有触发者，无法确认写权限。".to_string()));
-    };
-    let level = api.permission(&event.owner, &event.repo, actor)?;
-    if level == "admin" || level == "write" {
-        return Ok(None);
-    }
-    Ok(Some(format!("{actor} 对仓库没有写权限，已拒绝执行。")))
-}
-
-fn watch_reaction<'a, H: Http>(
-    api: &'a GithubApi<'a, H>,
-    event: &ParsedEvent,
-) -> Option<Eyes<'a, H>> {
-    if event.is_repo_automation() && event.number.is_none() {
-        return None;
-    }
-    let site = event.reaction_site()?;
-    let id = api.add_eyes(&event.owner, &event.repo, &site).ok()?;
-    Some(Eyes {
-        api,
-        owner: event.owner.clone(),
-        repo: event.repo.clone(),
-        site,
-        id,
-    })
-}
-
-fn publish<H: Http>(api: &GithubApi<'_, H>, event: &ParsedEvent, token: &str, body: &str) {
-    let Some(number) = event.number else {
-        return;
-    };
-    let body = prompt::redact(body, token);
-    if let Err(err) = api.comment(&event.owner, &event.repo, number, &body) {
-        eprintln!(
-            "评论没有发到 GitHub：{}",
-            prompt::redact(&err.message, token)
-        );
-    }
-}
-
-fn drop_trigger(notes: &mut Vec<Note>, id: Option<u64>) {
-    if let Some(id) = id {
-        notes.retain(|note| note.id != id);
-    }
-}
-
-fn session_title(event: &ParsedEvent) -> String {
-    match event.number {
-        Some(number) => format!("GitHub #{number}"),
-        None if event.name == "schedule" => "GitHub schedule".into(),
-        None if event.name == "workflow_dispatch" => "GitHub dispatch".into(),
-        None => "GitHub".into(),
-    }
-}
-
-fn branch_name(kind: &str, number: Option<u64>, run_id: &str, now: DateTime<Utc>) -> String {
-    let stamp = now.format("%Y%m%d%H%M%S");
-    let nonce = run_id
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .take(6)
-        .collect::<String>();
-    let nonce = if nonce.is_empty() {
-        "run".to_string()
-    } else {
-        nonce
-    };
-    match kind {
-        "pr" => format!("blora/pr{}-{stamp}", number.unwrap_or(0)),
-        "schedule" => format!("blora/schedule-{nonce}-{stamp}"),
-        "dispatch" => format!("blora/dispatch-{nonce}-{stamp}"),
-        _ => format!("blora/issue{}-{stamp}", number.unwrap_or(0)),
-    }
-}
-
-fn token_of(config: &Config) -> Result<&str> {
+pub(super) fn token_of(config: &Config) -> Result<&str> {
     config
         .token
         .as_deref()
@@ -570,7 +122,7 @@ fn token_of(config: &Config) -> Result<&str> {
         })
 }
 
-fn report(
+pub(super) fn report(
     status: Status,
     detail: &str,
     prompt: &str,
@@ -588,13 +140,14 @@ fn report(
     }
 }
 
-fn failed(detail: &str) -> Report {
+pub(super) fn failed(detail: &str) -> Report {
     report(Status::Failed, detail, "", None, None, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::Snapshot;
     use crate::http::{HttpRequest, HttpResponse};
     use std::cell::RefCell;
     use std::rc::Rc;

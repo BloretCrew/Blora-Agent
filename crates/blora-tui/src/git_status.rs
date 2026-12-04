@@ -8,6 +8,114 @@ use std::borrow::Cow;
 
 use view::GitStatusInfo;
 
+pub(super) struct HeaderCoordinator<'scope> {
+    job: Option<thread::ScopedJoinHandle<'scope, (PathBuf, Option<GitStatusInfo>)>>,
+    refresh_after: Instant,
+    workspace: Option<PathBuf>,
+}
+
+fn current_workspace_result(
+    result: std::thread::Result<(PathBuf, Option<GitStatusInfo>)>,
+    workspace: &Path,
+) -> Option<Option<GitStatusInfo>> {
+    let Ok((path, info)) = result else {
+        return None;
+    };
+    (path == workspace).then_some(info)
+}
+
+impl<'scope> HeaderCoordinator<'scope> {
+    pub(super) fn new() -> Self {
+        Self {
+            job: None,
+            refresh_after: Instant::now() - Duration::from_secs(1),
+            workspace: None,
+        }
+    }
+
+    pub(super) fn sync_workspace(
+        &mut self,
+        workspace: &Path,
+        status: &mut Option<GitStatusInfo>,
+    ) -> bool {
+        if self.workspace.as_deref() == Some(workspace) {
+            return false;
+        }
+        self.workspace = Some(workspace.to_path_buf());
+        *status = None;
+        true
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        scope: &'scope thread::Scope<'scope, '_>,
+        runtime: Option<&'scope Runtime>,
+        workspace: &Path,
+    ) -> Option<Option<GitStatusInfo>> {
+        let mut update = None;
+        if let Some(handle) = self.job.take_if(|handle| handle.is_finished())
+            && let Some(info) = current_workspace_result(handle.join(), workspace)
+        {
+            update = Some(info);
+        }
+        if let Some(runtime) = runtime
+            && self.job.is_none()
+            && self.refresh_after.elapsed() >= Duration::from_secs(1)
+        {
+            self.refresh_after = Instant::now();
+            let workspace = workspace.to_path_buf();
+            self.job = Some(scope.spawn(move || {
+                let info = runtime
+                    .git_indicator(&workspace)
+                    .ok()
+                    .map(git_status_from_indicator);
+                (workspace, info)
+            }));
+        }
+        update
+    }
+}
+
+pub(super) struct GitFrameCoordinator<'scope> {
+    header: HeaderCoordinator<'scope>,
+}
+
+impl<'scope> GitFrameCoordinator<'scope> {
+    pub(super) fn new() -> Self {
+        Self {
+            header: HeaderCoordinator::new(),
+        }
+    }
+
+    pub(super) fn tick(
+        &mut self,
+        scope: &'scope thread::Scope<'scope, '_>,
+        runtime: Option<&'scope Runtime>,
+        workspace: &Path,
+        status: &mut Option<GitStatusInfo>,
+        dialog: Option<&mut view::GitDialog>,
+        jobs: &mut git_dialog::GitJobs<'scope>,
+    ) {
+        if runtime.is_some() {
+            self.header.sync_workspace(workspace, status);
+        }
+        if let Some(update) = self.header.poll(scope, runtime, workspace) {
+            *status = update;
+        }
+        jobs.poll_diff(scope, runtime, workspace, dialog);
+    }
+
+    pub(super) fn finish_jobs(
+        &mut self,
+        runtime: Option<&Runtime>,
+        workspace: &Path,
+        dialog: Option<&mut view::GitDialog>,
+        jobs: &mut git_dialog::GitJobs<'scope>,
+    ) -> Option<GitStatusInfo> {
+        jobs.finish_actions(runtime, workspace, dialog)
+    }
+}
+
 pub(super) fn git_status_from_indicator(info: blora_runtime::GitIndicator) -> view::GitStatusInfo {
     view::GitStatusInfo {
         branch: info.branch,
@@ -142,6 +250,55 @@ mod tool_summary_click_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_header_results_for_a_previous_workspace() {
+        let result = Ok((PathBuf::from("/old/workspace"), None));
+        assert!(current_workspace_result(result, Path::new("/new/workspace")).is_none());
+    }
+
+    #[test]
+    fn accepts_header_result_only_for_current_workspace() {
+        let result = Ok((PathBuf::from("/workspace"), None));
+        assert!(current_workspace_result(result, Path::new("/workspace")).is_some());
+    }
+
+    #[test]
+    fn workspace_sync_invalidates_status_only_when_the_path_changes() {
+        let mut coordinator = HeaderCoordinator::new();
+        let mut status = Some(GitStatusInfo {
+            branch: "main".to_owned(),
+            added: 0,
+            removed: 0,
+            ahead: 0,
+            behind: 0,
+            stashes: 0,
+            clean: true,
+            raw: String::new(),
+            files: None,
+            diff: String::new(),
+            log: String::new(),
+        });
+        assert!(coordinator.sync_workspace(Path::new("/one"), &mut status));
+        assert!(status.is_none());
+        status = Some(GitStatusInfo {
+            branch: "main".to_owned(),
+            added: 0,
+            removed: 0,
+            ahead: 0,
+            behind: 0,
+            stashes: 0,
+            clean: true,
+            raw: String::new(),
+            files: None,
+            diff: String::new(),
+            log: String::new(),
+        });
+        assert!(!coordinator.sync_workspace(Path::new("/one"), &mut status));
+        assert!(status.is_some());
+        assert!(coordinator.sync_workspace(Path::new("/two"), &mut status));
+        assert!(status.is_none());
+    }
 
     #[test]
     fn parses_clean_tracking_and_stash_counts() {

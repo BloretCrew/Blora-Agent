@@ -8,6 +8,8 @@ use super::*;
 #[derive(Serialize)]
 pub(super) struct SessionListItem {
     pub(crate) id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) parent_session_id: Option<String>,
     pub(crate) title: Option<String>,
     pub(crate) workspace_path: String,
     pub(crate) mode: String,
@@ -26,6 +28,8 @@ pub(crate) struct ToolCallDetail {
 
 #[derive(Serialize)]
 pub(crate) struct SessionJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) parent_session_id: Option<String>,
     pub(crate) run_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) interrupted_request_id: Option<String>,
@@ -54,6 +58,19 @@ pub(crate) struct SessionJson {
     pub(crate) transcript: Vec<TranscriptJson>,
     pub(crate) tasks: Vec<TaskJson>,
     pub(crate) subagents: Vec<SubagentJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) role_context: Option<SessionRoleContextJson>,
+    pub(crate) duration_ms: Option<u64>,
+    pub(crate) tokens: u64,
+    pub(crate) turns: u32,
+    pub(crate) progress: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SessionRoleContextJson {
+    pub(crate) agent_id: String,
+    pub(crate) role: String,
+    pub(crate) depth: u32,
 }
 
 #[derive(Serialize)]
@@ -97,10 +114,20 @@ pub(crate) struct TaskJson {
 #[derive(Serialize)]
 pub(crate) struct SubagentJson {
     pub(crate) id: String,
+    pub(crate) agent_id: String,
     pub(crate) role: String,
     pub(crate) status: String,
     pub(crate) summary: Option<String>,
     pub(crate) child_session_id: Option<String>,
+    pub(crate) parent_session_id: Option<String>,
+    pub(crate) depth: Option<u32>,
+    pub(crate) duration_ms: Option<u64>,
+    pub(crate) input_tokens: Option<u64>,
+    pub(crate) output_tokens: Option<u64>,
+    pub(crate) turns: Option<u32>,
+    pub(crate) progress: Option<String>,
+    pub(crate) spawned_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) cancel_requested: bool,
 }
 
 pub(super) fn task_json(task: blora_storage::TaskRecord) -> TaskJson {
@@ -207,7 +234,42 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
             .last()
             .map(|run| run.status.as_str().to_owned())
     };
+    let agent_context = state.runtime.session_id_as_agent(id).ok().flatten();
+    let parent_session_id = session.parent_session_id.as_ref().map(ToString::to_string);
+    let duration_ms = agent_context
+        .as_ref()
+        .map(|agent| agent_duration_ms(agent))
+        .or_else(|| {
+            projection
+                .runs
+                .last()
+                .map(|run| (run.updated_at - run.created_at).num_milliseconds().max(0) as u64)
+        });
+    let turns = u32::try_from(
+        projection
+            .transcript
+            .iter()
+            .filter(|item| matches!(item, TranscriptItem::Assistant { .. }))
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let progress = projection
+        .transcript
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            TranscriptItem::Assistant { text, .. } => Some(text.chars().take(400).collect()),
+            _ => None,
+        });
+    let subagent_details = state
+        .runtime
+        .list_subagent_details(id, None, false)
+        .map_err(ApiError::from)?
+        .into_iter()
+        .map(|agent| (agent.agent_id.to_string(), agent))
+        .collect::<std::collections::HashMap<_, _>>();
     Ok(SessionJson {
+        parent_session_id,
         run_status,
         interrupted_request_id,
         recovery_replacement_request_id,
@@ -368,15 +430,48 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
         subagents: projection
             .subagents
             .into_iter()
-            .map(|agent| SubagentJson {
-                id: agent.id.to_string(),
-                role: agent.role,
-                status: agent.status,
-                summary: agent.summary,
-                child_session_id: agent.child_session_id.map(|value| value.to_string()),
+            .map(|agent| {
+                let details = subagent_details.get(&agent.id.to_string());
+                SubagentJson {
+                    id: agent.id.to_string(),
+                    agent_id: agent.id.to_string(),
+                    role: agent.role,
+                    status: agent.status,
+                    summary: agent.summary,
+                    child_session_id: agent.child_session_id.map(|value| value.to_string()),
+                    parent_session_id: details.map(|row| row.parent_session_id.to_string()),
+                    depth: details.map(|row| row.depth),
+                    duration_ms: details.map(|row| row.duration_ms),
+                    input_tokens: details.map(|row| row.input_tokens),
+                    output_tokens: details.map(|row| row.output_tokens),
+                    turns: details.map(|row| row.turns),
+                    progress: agent.progress,
+                    spawned_at: agent.spawned_at,
+                    cancel_requested: details.is_some_and(|row| row.cancel_requested),
+                }
             })
             .collect(),
+        role_context: agent_context.as_ref().map(|agent| SessionRoleContextJson {
+            agent_id: agent.id.to_string(),
+            role: agent.role.clone(),
+            depth: agent.depth,
+        }),
+        duration_ms,
+        tokens: projection
+            .input_tokens
+            .saturating_add(projection.output_tokens),
+        turns,
+        progress,
     })
+}
+
+fn agent_duration_ms(agent: &blora_storage::AgentRecord) -> u64 {
+    let end = if agent.status == "running" {
+        chrono::Utc::now()
+    } else {
+        agent.updated_at
+    };
+    (end - agent.created_at).num_milliseconds().max(0) as u64
 }
 
 fn format_routing_notice(

@@ -4,6 +4,8 @@
 //! Narrow v1 SDK routes for a dedicated, trusted deployment. This is not an OS sandbox.
 
 use super::*;
+use crate::run_controls::cancel_session;
+use crate::session_controls::show_session;
 use axum::extract::DefaultBodyLimit;
 use blora_types::HarnessKind;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,7 +106,10 @@ fn sdk_app(state: AppState) -> Router {
         .route("/sessions/{id}/runs", post(sdk_submit_run))
         .route("/sessions/{id}/runs/{request_id}", get(session_run_status))
         .route("/sessions/{id}/cancel", post(cancel_session))
-        .route("/sessions/{id}/events", get(session_events))
+        .route(
+            "/sessions/{id}/events",
+            get(crate::session_events::session_events),
+        )
         .route("/sessions/{id}/events/history", get(session_event_history));
     // Mount before layering auth: the shared middleware sees the full /api/ path.
     Router::new()
@@ -112,7 +117,7 @@ fn sdk_app(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            gateway_auth,
+            auth_policy::gateway_auth,
         ))
         .layer(axum::middleware::from_fn(no_store))
         .with_state(state)

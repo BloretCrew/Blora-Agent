@@ -5,7 +5,7 @@
 
 use blora_session::{SessionProjection, TranscriptItem};
 
-pub(super) fn format_projection(projection: &SessionProjection) -> String {
+pub(crate) fn format_projection(projection: &SessionProjection) -> String {
     let mut lines = Vec::new();
     if let Some(session) = &projection.session {
         lines.push(format!(
@@ -98,6 +98,15 @@ pub(super) fn format_projection(projection: &SessionProjection) -> String {
         }
     }
     lines.join("\n")
+}
+
+pub(crate) fn print_projection(
+    runtime: &blora_runtime::Runtime,
+    session_id: &blora_types::SessionId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let projection = runtime.show_session(session_id)?;
+    println!("{}", format_projection(&projection));
+    Ok(())
 }
 
 pub(super) fn format_daemon_session_list(
@@ -196,7 +205,7 @@ pub(super) fn format_daemon_run_request_status(
     output
 }
 
-pub(super) fn format_run_request_status(record: &blora_storage::RunRequestRecord) -> String {
+pub(crate) fn format_run_request_status(record: &blora_storage::RunRequestRecord) -> String {
     let mut output = format!(
         "session_id: {}\nrequest_id: {}\nstatus: {}\nrun_id: {}\naccepted_at: {}\nupdated_at: {}",
         record.session_id,

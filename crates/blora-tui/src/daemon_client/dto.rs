@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
+//! Typed response payloads for daemon API operations.
+
+use serde::Deserialize;
+#[derive(Debug, Clone, Deserialize)]
+pub struct Health {
+    pub service: String,
+    pub protocol_version: u64,
+    pub status: String,
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DaemonSessionSummary {
+    pub id: String,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    pub title: Option<String>,
+    pub workspace_path: String,
+    pub mode: String,
+    pub status: String,
+    pub updated_at: String,
+    pub last_sequence: u64,
+    #[serde(default)]
+    pub run_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentListResponse {
+    pub agents: Vec<AgentListEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentListEntry {
+    #[serde(alias = "id")]
+    pub agent_id: String,
+    pub parent_session_id: String,
+    pub child_session_id: String,
+    pub role: String,
+    pub status: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub depth: u32,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub turns: u32,
+    #[serde(default)]
+    pub progress: Option<String>,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    #[serde(default)]
+    pub owner_online: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionPreview {
+    pub id: String,
+    pub last_sequence: u64,
+    pub preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionSearchPage {
+    pub hits: Vec<blora_storage::SearchMatch>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunReceipt {
+    pub session_id: String,
+    pub request_id: String,
+    pub status: String,
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecoveryGuidance {
+    pub outcome: String,
+    pub automatic_replay: bool,
+    pub checks: Vec<String>,
+    pub next_step: String,
+    #[serde(default)]
+    pub recorded_tools: Vec<RecordedToolEvidence>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecordedToolEvidence {
+    pub sequence: u64,
+    pub tool: Option<String>,
+    pub event: String,
+    pub verification_focus: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunRequestStatus {
+    pub session_id: String,
+    pub request_id: String,
+    pub run_id: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub recovery_replacement_request_id: Option<String>,
+    #[serde(default)]
+    pub recovery_guidance: Option<RecoveryGuidance>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TuiPreferences {
+    pub reduce_motion: bool,
+    pub message_roles: bool,
+    pub onboarding_version: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DaemonUsageActivity {
+    pub samples: Vec<blora_storage::UsageSample>,
+    pub sessions: Vec<blora_storage::SessionSpan>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DaemonUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DaemonTask {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub session_id: String,
+    pub attempt: u32,
+    pub cron: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClientLease {
+    pub client_id: String,
+    pub lease_seconds: u64,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DirectoryListing {
+    pub path: String,
+    pub entries: Vec<DirectoryEntry>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DirectoryEntry {
+    pub name: String,
+    pub directory: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_summary_requires_server_identity_and_lifecycle_fields() {
+        let valid = serde_json::json!({
+            "id": "ses_1",
+            "workspace_path": "/workspace",
+            "mode": "code",
+            "status": "active",
+            "updated_at": "now",
+            "last_sequence": 3
+        });
+        let summary: DaemonSessionSummary = serde_json::from_value(valid.clone()).unwrap();
+        assert_eq!(summary.id, "ses_1");
+        assert_eq!(summary.last_sequence, 3);
+
+        let mut malformed = valid;
+        malformed.as_object_mut().unwrap().remove("id");
+        assert!(serde_json::from_value::<DaemonSessionSummary>(malformed).is_err());
+    }
+}

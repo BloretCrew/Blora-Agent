@@ -4,6 +4,7 @@
 //! Daemon discovery validation and protocol handshake.
 
 use super::*;
+use std::time::Duration;
 
 pub(super) const API_VERSION: u64 = 1;
 

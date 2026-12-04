@@ -4,6 +4,32 @@
 use blora_types::{AgentId, RunId, SessionId, TaskId, TaskStatus};
 use chrono::{DateTime, Utc};
 
+/// Result of atomically reserving a running-agent slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentAdmission {
+    Admitted,
+    ParentCapacity,
+    GlobalCapacity,
+    WorkspaceBusy,
+    NotTerminal,
+}
+
+/// Persistent cancel-request outcome. This records a request, not confirmed stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentCancelRequest {
+    Requested,
+    AlreadyRequested,
+    AlreadyTerminal,
+    NotFound,
+}
+
+impl AgentAdmission {
+    #[must_use]
+    pub fn is_admitted(self) -> bool {
+        self == Self::Admitted
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CreateTask {
     pub session_id: SessionId,
@@ -44,6 +70,7 @@ pub struct AgentRecord {
     pub depth: u32,
     pub status: String,
     pub budget_turns: u32,
+    pub workspace_read_only: bool,
     pub summary: Option<String>,
     pub summary_delivered: bool,
     pub owner_pid: Option<u32>,

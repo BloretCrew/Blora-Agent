@@ -1,13 +1,63 @@
 use super::*;
+use crate::{AgentAdmission, AgentCancelRequest};
+use std::path::Path;
+
+fn workspace_has_writer(conn: &Connection, parent: &str) -> Result<bool> {
+    let workspace: String = conn
+        .query_row(
+            "SELECT workspace_path FROM sessions WHERE id = ?1",
+            [parent],
+            |row| row.get(0),
+        )
+        .map_err(BloraError::storage)?;
+    let canonical = Path::new(&workspace).canonicalize().ok();
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT sessions.workspace_path FROM agents
+             JOIN sessions ON sessions.id = agents.parent_session_id
+             WHERE agents.status = 'running' AND agents.workspace_read_only = 0",
+        )
+        .map_err(BloraError::storage)?;
+    let paths = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(BloraError::storage)?;
+    for path in paths {
+        let path = path.map_err(BloraError::storage)?;
+        if path == workspace
+            || canonical.as_ref().is_some_and(|workspace| {
+                Path::new(&path)
+                    .canonicalize()
+                    .is_ok_and(|path| path == *workspace)
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 impl SqliteStore {
+    pub fn queue_agent_steer(&self, id: &AgentId, message: &str) -> Result<Option<i64>> {
+        let conn = self.lock();
+        conn.query_row(
+            "INSERT INTO steers (session_id, message, created_at, agent_id)
+             SELECT child_session_id, ?2, ?3, id FROM agents
+             WHERE id = ?1 AND status = 'running' AND cancel_requested = 0
+             RETURNING id",
+            params![id.as_str(), message, Utc::now().to_rfc3339()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(BloraError::storage)
+    }
+
     pub fn insert_agent(&self, record: &AgentRecord) -> Result<()> {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO agents (
                 id, parent_session_id, child_session_id, role, depth, status,
-                budget_turns, summary, summary_delivered, owner_pid, cancel_requested, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                budget_turns, summary, summary_delivered, owner_pid, cancel_requested, created_at, updated_at, workspace_read_only
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 record.id.as_str(),
                 record.parent_session_id.as_str(),
@@ -22,6 +72,7 @@ impl SqliteStore {
                 i64::from(record.cancel_requested),
                 record.created_at.to_rfc3339(),
                 record.updated_at.to_rfc3339(),
+                record.workspace_read_only,
             ],
         )
         .map_err(BloraError::storage)?;
@@ -29,30 +80,106 @@ impl SqliteStore {
     }
 
     pub fn try_insert_running_agent(&self, record: &AgentRecord, max: u32) -> Result<bool> {
+        Ok(self
+            .admit_running_agent(record, max, u32::MAX)?
+            .is_admitted())
+    }
+
+    /// Atomically enforce both the parent-local and store-global running caps.
+    pub fn admit_running_agent(
+        &self,
+        record: &AgentRecord,
+        parent_max: u32,
+        global_max: u32,
+    ) -> Result<AgentAdmission> {
+        self.admit_agent(record, parent_max, global_max, None)
+            .map(|(admission, _)| admission)
+    }
+
+    pub fn admit_spawned_agent(
+        &self,
+        record: &AgentRecord,
+        parent_max: u32,
+        global_max: u32,
+        prompt: &str,
+    ) -> Result<(AgentAdmission, Option<EventEnvelope>)> {
+        self.admit_agent(record, parent_max, global_max, Some(prompt))
+    }
+
+    fn admit_agent(
+        &self,
+        record: &AgentRecord,
+        parent_max: u32,
+        global_max: u32,
+        prompt: Option<&str>,
+    ) -> Result<(AgentAdmission, Option<EventEnvelope>)> {
         let mut conn = self.lock();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(BloraError::storage)?;
-        let count: i64 = tx
+        let parent_count: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM agents WHERE parent_session_id = ?1 AND status = 'running'",
                 params![record.parent_session_id.as_str()],
                 |row| row.get(0),
             )
             .map_err(BloraError::storage)?;
-        if count >= i64::from(max) {
+        if parent_count >= i64::from(parent_max) {
             tx.commit().map_err(BloraError::storage)?;
-            return Ok(false);
+            return Ok((AgentAdmission::ParentCapacity, None));
+        }
+        let global_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM agents WHERE status = 'running'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(BloraError::storage)?;
+        if global_count >= i64::from(global_max) {
+            tx.commit().map_err(BloraError::storage)?;
+            return Ok((AgentAdmission::GlobalCapacity, None));
+        }
+        if !record.workspace_read_only
+            && workspace_has_writer(&tx, record.parent_session_id.as_str())?
+        {
+            return Ok((AgentAdmission::WorkspaceBusy, None));
         }
         tx.execute(
-            "INSERT INTO agents (id,parent_session_id,child_session_id,role,depth,status,budget_turns,summary,summary_delivered,owner_pid,cancel_requested,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,'running',?6,?7,?8,?9,?10,?11,?12)",
+            "INSERT INTO agents (id,parent_session_id,child_session_id,role,depth,status,budget_turns,summary,summary_delivered,owner_pid,cancel_requested,created_at,updated_at,workspace_read_only)
+             VALUES (?1,?2,?3,?4,?5,'running',?6,?7,?8,?9,?10,?11,?12,?13)",
             params![record.id.as_str(), record.parent_session_id.as_str(), record.child_session_id.as_str(), record.role,
                 i64::from(record.depth), i64::from(record.budget_turns), record.summary, i64::from(record.summary_delivered),
-                record.owner_pid.map(i64::from), i64::from(record.cancel_requested), record.created_at.to_rfc3339(), record.updated_at.to_rfc3339()],
+                record.owner_pid.map(i64::from), i64::from(record.cancel_requested), record.created_at.to_rfc3339(), record.updated_at.to_rfc3339(), record.workspace_read_only],
         ).map_err(BloraError::storage)?;
+        let event = prompt
+            .map(|prompt| {
+                self.append_agent_event(
+                    &tx,
+                    record.parent_session_id.as_str(),
+                    KnownPayload::SubagentSpawned(blora_events::SubagentSpawned {
+                        agent_id: record.id.clone(),
+                        role: record.role.clone(),
+                        child_session_id: Some(record.child_session_id.clone()),
+                        prompt: Some(prompt.to_owned()),
+                        depth: record.depth,
+                    }),
+                )
+            })
+            .transpose()?;
         tx.commit().map_err(BloraError::storage)?;
-        Ok(true)
+        Ok((AgentAdmission::Admitted, event))
+    }
+
+    /// Undo a reservation whose canonical spawned event could not be stored.
+    pub fn rollback_running_agent(&self, agent_id: &AgentId) -> Result<bool> {
+        let conn = self.lock();
+        let changed = conn
+            .execute(
+                "DELETE FROM agents WHERE id = ?1 AND status = 'running'",
+                params![agent_id.as_str()],
+            )
+            .map_err(BloraError::storage)?;
+        Ok(changed > 0)
     }
 
     /// Atomically reclaim a terminal agent for one new background run.
@@ -63,16 +190,108 @@ impl SqliteStore {
         owner_pid: u32,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let conn = self.lock();
-        let changed = conn
-            .execute(
-                "UPDATE agents SET status = 'running', summary = NULL, owner_pid = ?1,
-                    cancel_requested = 0, updated_at = ?2
-                 WHERE id = ?3 AND status != 'running'",
-                params![i64::from(owner_pid), now.to_rfc3339(), agent_id.as_str()],
+        let read_only = self
+            .list_agents_filtered(Some(agent_id), None)?
+            .first()
+            .is_some_and(|agent| agent.workspace_read_only);
+        Ok(self
+            .admit_resumed_agent_if_terminal(
+                agent_id,
+                u32::MAX,
+                u32::MAX,
+                owner_pid,
+                now,
+                read_only,
+                None,
+            )?
+            .is_admitted())
+    }
+
+    /// Reclaim a terminal agent only when both running caps still have room.
+    pub fn admit_resumed_agent_if_terminal(
+        &self,
+        agent_id: &AgentId,
+        parent_max: u32,
+        global_max: u32,
+        owner_pid: u32,
+        now: DateTime<Utc>,
+        workspace_read_only: bool,
+        resume: Option<(DateTime<Utc>, &RunId)>,
+    ) -> Result<AgentAdmission> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(BloraError::storage)?;
+        let previous: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT parent_session_id, workspace_read_only FROM agents
+                 WHERE id = ?1 AND status != 'running' AND (?2 IS NULL OR updated_at = ?2)",
+                params![agent_id.as_str(), resume.map(|(at, _)| at.to_rfc3339())],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(BloraError::storage)?;
+        let Some((parent, previous_read_only)) = previous else {
+            tx.commit().map_err(BloraError::storage)?;
+            return Ok(AgentAdmission::NotTerminal);
+        };
+        let parent_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM agents WHERE parent_session_id = ?1 AND status = 'running'",
+                params![parent],
+                |row| row.get(0),
             )
             .map_err(BloraError::storage)?;
-        Ok(changed > 0)
+        if parent_count >= i64::from(parent_max) {
+            tx.commit().map_err(BloraError::storage)?;
+            return Ok(AgentAdmission::ParentCapacity);
+        }
+        let global_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM agents WHERE status = 'running'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(BloraError::storage)?;
+        if global_count >= i64::from(global_max) {
+            tx.commit().map_err(BloraError::storage)?;
+            return Ok(AgentAdmission::GlobalCapacity);
+        }
+        if previous_read_only && !workspace_read_only {
+            return Ok(AgentAdmission::NotTerminal);
+        }
+        if !workspace_read_only && workspace_has_writer(&tx, &parent)? {
+            return Ok(AgentAdmission::WorkspaceBusy);
+        }
+        let changed = tx
+            .execute(
+                "UPDATE agents SET status = 'running', summary = NULL, owner_pid = ?1,
+                    cancel_requested = 0, summary_delivered = 0, updated_at = ?2, workspace_read_only = ?4
+                 WHERE id = ?3 AND status != 'running' AND (?5 IS NULL OR updated_at = ?5)",
+                params![
+                    i64::from(owner_pid),
+                    now.to_rfc3339(),
+                    agent_id.as_str(),
+                    workspace_read_only,
+                    resume.map(|(at, _)| at.to_rfc3339()),
+                ],
+            )
+            .map_err(BloraError::storage)?;
+        if changed == 0 {
+            tx.commit().map_err(BloraError::storage)?;
+            return Ok(AgentAdmission::NotTerminal);
+        }
+        discard_agent_steers(&tx, agent_id)?;
+        self.append_agent_event(
+            &tx,
+            &parent,
+            KnownPayload::SubagentResumed(blora_events::SubagentResumed {
+                agent_id: agent_id.clone(),
+                child_run_id: resume.map(|(_, run)| run.clone()),
+            }),
+        )?;
+        tx.commit().map_err(BloraError::storage)?;
+        Ok(AgentAdmission::Admitted)
     }
 
     pub fn update_agent(
@@ -93,14 +312,34 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn mark_agent_delivered(&self, agent_id: &AgentId) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "UPDATE agents SET summary_delivered = 1 WHERE id = ?1",
-            params![agent_id.as_str()],
-        )
-        .map_err(BloraError::storage)?;
-        Ok(())
+    pub fn deliver_agent_summary(
+        &self,
+        agent: &AgentRecord,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(BloraError::storage)?;
+        let changed = tx
+            .execute(
+                "UPDATE agents SET summary_delivered = 1
+             WHERE id = ?1 AND parent_session_id = ?2 AND status = 'completed'
+               AND summary_delivered = 0 AND summary = ?3 AND updated_at = ?4",
+                params![
+                    agent.id.as_str(),
+                    event.session_id.as_str(),
+                    agent.summary,
+                    agent.updated_at.to_rfc3339()
+                ],
+            )
+            .map_err(BloraError::storage)?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let envelope = self.append_in_transaction(&tx, event)?;
+        tx.commit().map_err(BloraError::storage)?;
+        Ok(Some(envelope))
     }
 
     pub fn request_agent_cancel(&self, agent_id: &AgentId) -> Result<bool> {
@@ -112,6 +351,42 @@ impl SqliteStore {
             )
             .map_err(BloraError::storage)?;
         Ok(changed > 0)
+    }
+
+    /// Record a cancellation request if the row is still running. A missing
+    /// or terminal row is distinguishable from an already-set request.
+    pub fn request_agent_cancel_status(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<(AgentCancelRequest, Option<u32>)> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(BloraError::storage)?;
+        let status: Option<(String, bool, Option<u32>)> = tx
+            .query_row(
+                "SELECT status, cancel_requested, owner_pid FROM agents WHERE id=?1",
+                params![agent_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(BloraError::storage)?;
+        let Some((status, cancel_requested, owner_pid)) = status else {
+            return Ok((AgentCancelRequest::NotFound, None));
+        };
+        if status != "running" {
+            return Ok((AgentCancelRequest::AlreadyTerminal, None));
+        }
+        if cancel_requested {
+            return Ok((AgentCancelRequest::AlreadyRequested, owner_pid));
+        }
+        tx.execute(
+            "UPDATE agents SET cancel_requested=1 WHERE id=?1 AND status='running'",
+            params![agent_id.as_str()],
+        )
+        .map_err(BloraError::storage)?;
+        tx.commit().map_err(BloraError::storage)?;
+        Ok((AgentCancelRequest::Requested, owner_pid))
     }
 
     pub fn agent_cancel_requested(&self, agent_id: &AgentId) -> Result<bool> {
@@ -183,8 +458,15 @@ impl SqliteStore {
         summary: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let conn = self.lock();
-        let changed = conn.execute("UPDATE agents SET status=?2, summary=?3, summary_delivered=CASE WHEN ?3 IS NULL THEN summary_delivered ELSE 0 END, cancel_requested=0, updated_at=?4 WHERE id=?1 AND status='running'", params![id.as_str(), status, summary, now.to_rfc3339()]).map_err(BloraError::storage)?;
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(BloraError::storage)?;
+        let changed = tx.execute("UPDATE agents SET status=?2, summary=?3, summary_delivered=CASE WHEN ?3 IS NULL THEN summary_delivered ELSE 0 END, cancel_requested=0, updated_at=?4 WHERE id=?1 AND status='running'", params![id.as_str(), status, summary, now.to_rfc3339()]).map_err(BloraError::storage)?;
+        if changed > 0 {
+            discard_agent_steers(&tx, id)?;
+        }
+        tx.commit().map_err(BloraError::storage)?;
         Ok(changed > 0)
     }
 
@@ -195,6 +477,7 @@ impl SqliteStore {
         summary: Option<&str>,
         payload: KnownPayload,
         now: DateTime<Utc>,
+        expected_updated_at: Option<DateTime<Utc>>,
     ) -> Result<bool> {
         let mut conn = self.lock();
         let tx = conn
@@ -202,8 +485,9 @@ impl SqliteStore {
             .map_err(BloraError::storage)?;
         let row: Option<String> = tx
             .query_row(
-                "SELECT parent_session_id FROM agents WHERE id=?1 AND status='running'",
-                params![id.as_str()],
+                "SELECT parent_session_id FROM agents WHERE id=?1 AND status='running'
+                 AND (?2 IS NULL OR updated_at=?2)",
+                params![id.as_str(), expected_updated_at.map(|at| at.to_rfc3339())],
                 |r| r.get(0),
             )
             .optional()
@@ -213,15 +497,26 @@ impl SqliteStore {
             return Ok(false);
         };
         tx.execute("UPDATE agents SET status=?2, summary=?3, summary_delivered=CASE WHEN ?3 IS NULL THEN summary_delivered ELSE 0 END, cancel_requested=0, updated_at=?4 WHERE id=?1", params![id.as_str(),status,summary,now.to_rfc3339()]).map_err(BloraError::storage)?;
-        let session = SessionId::parse(&parent)?;
-        let seq = crate::sqlite::event_store::next_sequence(&tx, &session)?;
-        let envelope = EventEnvelope::from_new(NewEvent::new(session, payload), seq, &self.clock)?;
-        envelope.validate()?;
-        crate::sqlite::event_store::insert_event(&tx, &envelope)?;
-        crate::sqlite::event_store::apply_denormalized(&tx, &envelope)?;
-        crate::search::index_event(&tx, &envelope)?;
+        discard_agent_steers(&tx, id)?;
+        self.append_agent_event(&tx, &parent, payload)?;
         tx.commit().map_err(BloraError::storage)?;
         Ok(true)
+    }
+
+    fn append_agent_event(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        parent: &str,
+        payload: KnownPayload,
+    ) -> Result<EventEnvelope> {
+        let session = SessionId::parse(parent)?;
+        let seq = crate::sqlite::event_store::next_sequence(tx, &session)?;
+        let envelope = EventEnvelope::from_new(NewEvent::new(session, payload), seq, &self.clock)?;
+        envelope.validate()?;
+        crate::sqlite::event_store::insert_event(tx, &envelope)?;
+        crate::sqlite::event_store::apply_denormalized(tx, &envelope)?;
+        crate::search::index_event(tx, &envelope)?;
+        Ok(envelope)
     }
 
     pub fn running_child_count(&self, parent: &SessionId) -> Result<u32> {
@@ -241,7 +536,7 @@ impl SqliteStore {
         agents
             .into_iter()
             .next()
-            .ok_or_else(|| BloraError::Other(format!("agent not found: {agent_id}")))
+            .ok_or_else(|| BloraError::AgentNotFound(agent_id.to_string()))
     }
 
     fn list_agents_filtered(
@@ -253,7 +548,7 @@ impl SqliteStore {
         let mut stmt = conn
             .prepare(
                 "SELECT id, parent_session_id, child_session_id, role, depth, status,
-                        budget_turns, summary, summary_delivered, owner_pid, cancel_requested, created_at, updated_at
+                        budget_turns, summary, summary_delivered, owner_pid, cancel_requested, created_at, updated_at, workspace_read_only
                  FROM agents
                  WHERE (?1 IS NULL OR id = ?1) AND (?2 IS NULL OR parent_session_id = ?2)
                  ORDER BY created_at ASC",
@@ -277,6 +572,7 @@ impl SqliteStore {
                         row.get::<_, i64>(10)? != 0,
                         row.get::<_, String>(11)?,
                         row.get::<_, String>(12)?,
+                        row.get::<_, bool>(13)?,
                     ))
                 },
             )
@@ -297,6 +593,7 @@ impl SqliteStore {
                 cancel_requested,
                 created,
                 updated,
+                workspace_read_only,
             ) = row.map_err(BloraError::storage)?;
             out.push(AgentRecord {
                 id: AgentId::parse(&id)?,
@@ -306,6 +603,7 @@ impl SqliteStore {
                 depth: u32::try_from(depth).unwrap_or(0),
                 status,
                 budget_turns: u32::try_from(budget).unwrap_or(0),
+                workspace_read_only,
                 summary,
                 summary_delivered: delivered,
                 owner_pid: owner_pid.and_then(|pid| u32::try_from(pid).ok()),
@@ -320,4 +618,13 @@ impl SqliteStore {
     pub fn list_agents(&self, parent: &SessionId) -> Result<Vec<AgentRecord>> {
         self.list_agents_filtered(None, Some(parent))
     }
+}
+
+fn discard_agent_steers(conn: &Connection, id: &AgentId) -> Result<()> {
+    conn.execute(
+        "DELETE FROM steers WHERE agent_id = ?1 AND consumed_at IS NULL",
+        [id.as_str()],
+    )
+    .map_err(BloraError::storage)?;
+    Ok(())
 }

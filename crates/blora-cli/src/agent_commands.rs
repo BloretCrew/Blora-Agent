@@ -1,6 +1,29 @@
-use super::AgentCommands;
 use blora_runtime::{RunOptions, Runtime};
 use blora_types::{AgentId, SessionId};
+use clap::Subcommand;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AgentCommands {
+    Resume {
+        id: String,
+        prompt: String,
+        #[arg(long)]
+        mock: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    List {
+        #[arg(long)]
+        session: String,
+    },
+    Steer {
+        id: String,
+        message: String,
+    },
+    Cancel {
+        id: String,
+    },
+}
 
 pub(super) fn dispatch(
     runtime: &Runtime,
@@ -11,7 +34,7 @@ pub(super) fn dispatch(
             let parent = SessionId::parse(&session)?;
             for agent in runtime.list_subagents(&parent)? {
                 println!(
-                    "{}  {}  {}  {}",
+                    "{}  {}  {}  shared workspace  {}",
                     agent.id,
                     agent.role,
                     agent.status,

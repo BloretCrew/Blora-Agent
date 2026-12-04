@@ -1,5 +1,55 @@
-use super::{EventId, SessionProjection, TranscriptItem};
+use super::{EventEnvelope, EventId, SessionProjection, TranscriptItem};
+use blora_events::KnownPayload;
+use blora_types::{HarnessKind, Result};
 use chrono::{DateTime, Utc};
+
+use crate::projection::run_projection::touch_run;
+
+pub(super) fn apply_model_event(
+    projection: &mut SessionProjection,
+    event: &EventEnvelope,
+    payload: KnownPayload,
+) -> Result<bool> {
+    match payload {
+        KnownPayload::ModelRequested(requested) => {
+            if HarnessKind::all()
+                .into_iter()
+                .any(|kind| kind != HarnessKind::Blora && kind.as_str() == requested.provider)
+            {
+                projection.external_model = Some(requested.model);
+            } else {
+                projection.provider = Some(requested.provider);
+                projection.model = Some(requested.model);
+            }
+            touch_run(projection, event)?;
+        }
+        KnownPayload::RoutingChanged(changed) => {
+            apply_routing(
+                projection,
+                changed.from_provider,
+                changed.to_provider,
+                changed.from_model,
+                changed.to_model,
+                event.timestamp,
+                event.event_id.clone(),
+            );
+        }
+        KnownPayload::ProviderChanged(changed) => {
+            apply_routing(
+                projection,
+                projection.provider.clone(),
+                changed.provider,
+                projection.model.clone(),
+                changed.model,
+                event.timestamp,
+                event.event_id.clone(),
+            );
+            touch_run(projection, event)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
 
 pub(super) fn apply_routing(
     projection: &mut SessionProjection,

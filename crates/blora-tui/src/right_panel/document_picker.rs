@@ -24,6 +24,83 @@ pub(super) struct DocumentPicker {
     pub(super) root: PathBuf,
 }
 impl DocumentPicker {
+    pub(super) fn open_document(&self, files: &mut Files, index: usize) {
+        let line = if self.content_mode {
+            self.results.get(index).map(|result| result.line)
+        } else {
+            None
+        };
+        let Some(path) = self.path(files, index) else {
+            return;
+        };
+        files.open_search_result(path, line);
+    }
+
+    pub(super) fn toggle_option_at(&mut self, option: u8) {
+        self.toggle_option(option);
+    }
+
+    pub(super) fn scroll_selection(&mut self, files: &Files, delta: isize) {
+        let count = self.matches(files).len();
+        self.selected = self
+            .selected
+            .saturating_add_signed(delta)
+            .min(count.saturating_sub(1));
+    }
+
+    pub(super) fn handle_key(&mut self, files: &Files, key: crossterm::event::KeyEvent) {
+        if !matches!(
+            key.kind,
+            crossterm::event::KeyEventKind::Press | crossterm::event::KeyEventKind::Repeat
+        ) {
+            return;
+        }
+        let matches = self.matches(files);
+        match key.code {
+            KeyCode::F(7) if self.content_mode => self.toggle_option(2),
+            KeyCode::F(2) if self.content_mode => self.toggle_option(0),
+            KeyCode::F(3) if self.content_mode => self.toggle_option(1),
+            KeyCode::Esc => self.cancel.cancel(),
+            KeyCode::Enter if self.content_mode && !self.searched => self.submit(files),
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Home
+                if key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+            {
+                self.selected = 0;
+            }
+            KeyCode::End
+                if key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+            {
+                self.selected = matches.len().saturating_sub(1);
+            }
+            KeyCode::PageUp => self.selected = self.selected.saturating_sub(8),
+            KeyCode::PageDown => {
+                self.selected = (self.selected + 8).min(matches.len().saturating_sub(1));
+            }
+            KeyCode::Down => {
+                self.selected = (self.selected + 1).min(matches.len().saturating_sub(1));
+            }
+            KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End => self.edit_query(key.code, None),
+            KeyCode::Char(ch)
+                if !key.modifiers.intersects(
+                    crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT,
+                ) =>
+            {
+                self.edit_query(KeyCode::Char(ch), None);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn toggle_option(&mut self, option: u8) {
         match option {
             0 => self.search_options.ignore_case = !self.search_options.ignore_case,

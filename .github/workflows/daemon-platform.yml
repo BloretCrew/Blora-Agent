@@ -50,6 +50,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Run daemon and client package tests
         run: cargo test --locked -p blora-cli -p blora-server -p blora-storage -p blora-runtime -p blora-tui
+      - name: Verify cancellable foreground shell by platform
+        run: cargo test --locked -p blora-exec cancellation --lib
+      - name: Verify Windows foreground and background Job Object cleanup
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p blora-exec windows --lib -- --nocapture
       - name: Validate macOS LaunchAgent plist
         if: runner.os == 'macOS'
         run: plutil -lint contrib/macos/org.bloret-crew.blora-daemon.plist

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use blora_storage::SessionSummary;
 use blora_types::SessionId;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[derive(Clone, Debug)]
 pub struct PickerRow {
@@ -34,6 +35,19 @@ pub struct SessionPicker {
 }
 
 impl SessionPicker {
+    pub fn target_session_index(
+        &self,
+        row_index: usize,
+        sessions: &[SessionSummary],
+    ) -> Option<usize> {
+        let row = self.rows.get(row_index)?;
+        sessions.iter().position(|session| session.id == row.id)
+    }
+
+    pub fn selected_session_index(&self, sessions: &[SessionSummary]) -> Option<usize> {
+        self.target_session_index(self.selected, sessions)
+    }
+
     pub fn new(sessions: &[SessionSummary], current: Option<&SessionId>, generation: u64) -> Self {
         let mut picker = Self {
             fullscreen: false,
@@ -73,6 +87,14 @@ impl SessionPicker {
             .then(|| Instant::now() + Duration::from_millis(150));
         self.rows.clear();
         self.refresh(sessions);
+    }
+
+    pub fn append_query(&mut self, text: &str) {
+        self.query.push_str(text);
+    }
+
+    pub fn backspace_query(&mut self) {
+        self.query.pop();
     }
 
     pub fn refresh(&mut self, sessions: &[SessionSummary]) {
@@ -224,7 +246,9 @@ impl SessionPicker {
 
     pub fn move_selection(&mut self, down: bool) {
         self.selected = if down {
-            (self.selected + 1).min(self.rows.len().saturating_sub(1))
+            self.selected
+                .saturating_add(1)
+                .min(self.rows.len().saturating_sub(1))
         } else {
             self.selected.saturating_sub(1)
         };
@@ -236,6 +260,179 @@ mod tests {
     use super::*;
     use blora_storage::{CreateSession, SqliteStore};
     use blora_types::Mode;
+
+    #[test]
+    fn session_key_gates_consume_only_their_original_edit_and_navigation_keys() {
+        let sessions = Vec::new();
+        let coordinator = PickerCoordinator::new(1);
+        let mut picker = Some(coordinator.open(&sessions, None));
+        let mut index = 0;
+        let mut cached = None;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(!coordinator.dispatch_edit_key(
+            None,
+            picker.as_mut(),
+            &sessions,
+            key(KeyCode::Char('x')),
+        ));
+        assert!(coordinator.dispatch_edit_key(
+            Some(crate::dialogs::DialogId::Session),
+            picker.as_mut(),
+            &sessions,
+            key(KeyCode::Char('x')),
+        ));
+        assert_eq!(picker.as_ref().unwrap().query, "x");
+        assert!(!coordinator.dispatch_navigation_key(
+            Some(crate::dialogs::DialogId::Session),
+            &mut picker,
+            &sessions,
+            PickerSelection {
+                index: &mut index,
+                cached: &mut cached,
+            },
+            KeyCode::Char('x'),
+        ));
+        assert!(coordinator.dispatch_navigation_key(
+            Some(crate::dialogs::DialogId::Session),
+            &mut picker,
+            &sessions,
+            PickerSelection {
+                index: &mut index,
+                cached: &mut cached,
+            },
+            KeyCode::Down,
+        ));
+        assert!(!coordinator.dispatch_navigation_key(
+            Some(crate::dialogs::DialogId::Git),
+            &mut picker,
+            &sessions,
+            PickerSelection {
+                index: &mut index,
+                cached: &mut cached,
+            },
+            KeyCode::Esc,
+        ));
+    }
+
+    #[test]
+    fn query_edits_advance_generation_and_reset_search_state() {
+        let sessions = Vec::new();
+        let coordinator = PickerCoordinator::new(1);
+        let mut picker = coordinator.open(&sessions, None);
+        picker.error = Some("stale".to_owned());
+        picker.searching = true;
+        picker.selected = 4;
+        picker.rows.push(PickerRow {
+            id: SessionId::generate(),
+            content: Some("old result".to_owned()),
+        });
+        let generation = picker.generation;
+
+        coordinator.edit_query(&mut picker, &sessions, QueryEdit::Append("needle"));
+
+        assert!(picker.generation > generation);
+        assert_eq!(picker.query, "needle");
+        assert!(picker.error.is_none());
+        assert!(picker.searching);
+        assert!(picker.pending_at.is_some());
+        assert!(picker.rows.is_empty());
+        assert_eq!(picker.selected, 0);
+
+        coordinator.edit_query(&mut picker, &sessions, QueryEdit::Backspace);
+        assert_eq!(picker.query, "needl");
+        assert!(picker.generation > generation + 1);
+    }
+
+    #[test]
+    fn pasted_query_normalizes_line_breaks_and_uses_query_edit_lifecycle() {
+        let sessions = Vec::new();
+        let coordinator = PickerCoordinator::new(1);
+        let mut picker = coordinator.open(&sessions, None);
+        picker.query = "before".to_owned();
+
+        coordinator.paste_query(&mut picker, &sessions, " line one\r\nline two ");
+
+        assert_eq!(picker.query, "before line one  line two ");
+        assert!(picker.generation > 0);
+        assert!(picker.pending_at.is_some());
+    }
+
+    #[test]
+    fn keyboard_and_pointer_rows_resolve_to_the_same_session() {
+        let sessions = (0..2)
+            .map(|index| SessionSummary {
+                id: SessionId::generate(),
+                parent_session_id: None,
+                title: Some(format!("session-{index}")),
+                workspace_path: format!("/workspace/{index}"),
+                mode: Mode::Code,
+                status: blora_types::SessionStatus::Active,
+                last_sequence: 0,
+                updated_at: chrono::Utc::now(),
+                latest_run_status: None,
+            })
+            .collect::<Vec<_>>();
+        let mut picker = PickerCoordinator::new(1).open(&sessions, None);
+        picker.rows.push(PickerRow {
+            id: sessions[1].id.clone(),
+            content: Some("matching content".to_owned()),
+        });
+
+        picker.selected = 1;
+        let keyboard_target = picker.selected_session_index(&sessions);
+        let pointer_target = picker.target_session_index(1, &sessions);
+        assert_eq!(keyboard_target, Some(1));
+        assert_eq!(pointer_target, keyboard_target);
+        assert_eq!(picker.target_session_index(usize::MAX, &sessions), None);
+    }
+
+    #[test]
+    fn selection_navigation_saturates_for_empty_and_extreme_indices() {
+        let mut picker = PickerCoordinator::new(1).open(&[], None);
+        picker.selected = usize::MAX;
+        picker.move_selection(true);
+        assert_eq!(picker.selected, 0);
+        picker.move_selection(false);
+        assert_eq!(picker.selected, 0);
+
+        picker.rows.push(PickerRow {
+            id: SessionId::generate(),
+            content: None,
+        });
+        picker.selected = usize::MAX;
+        picker.move_selection(true);
+        assert_eq!(picker.selected, 0);
+    }
+
+    #[test]
+    fn refresh_preserves_selected_session_then_clamps_removed_row() {
+        let sessions = (0..3)
+            .map(|index| SessionSummary {
+                id: SessionId::generate(),
+                parent_session_id: None,
+                title: Some(format!("session-{index}")),
+                workspace_path: format!("/workspace/{index}"),
+                mode: Mode::Code,
+                status: blora_types::SessionStatus::Active,
+                last_sequence: 0,
+                updated_at: chrono::Utc::now(),
+                latest_run_status: None,
+            })
+            .collect::<Vec<_>>();
+        let mut picker = SessionPicker::new(&sessions, None, 1);
+        picker.selected = 1;
+        picker.refresh(&sessions);
+        assert_eq!(picker.rows[picker.selected].id, sessions[1].id);
+
+        let remaining = vec![sessions[0].clone()];
+        picker.refresh(&remaining);
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.rows[picker.selected].id, sessions[0].id);
+
+        picker.refresh(&[]);
+        assert_eq!(picker.selected, 0);
+        assert!(picker.rows.is_empty());
+    }
 
     #[test]
     fn runtime_picker_session_backend_returns_runtime_owned_rows() {
@@ -571,6 +768,12 @@ impl SessionPickerBackend for crate::daemon_client::DaemonClient {
             .map(|summary| {
                 Ok(SessionSummary {
                     id: SessionId::parse(&summary.id).map_err(|error| error.to_string())?,
+                    parent_session_id: summary
+                        .parent_session_id
+                        .as_deref()
+                        .map(SessionId::parse)
+                        .transpose()
+                        .map_err(|error| error.to_string())?,
                     title: summary.title,
                     workspace_path: summary.workspace_path,
                     mode: blora_types::Mode::parse(&summary.mode)
@@ -717,6 +920,22 @@ pub struct PickerCoordinator {
     rx: std::sync::mpsc::Receiver<Update>,
 }
 
+pub(super) struct PickerJob<'scope> {
+    handle: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
+}
+
+impl PickerJob<'_> {
+    pub(super) fn pending(&self) -> bool {
+        self.handle.is_some()
+    }
+}
+
+impl<'scope> PickerJob<'scope> {
+    pub(super) fn new() -> Self {
+        Self { handle: None }
+    }
+}
+
 impl Drop for PickerCoordinator {
     fn drop(&mut self) {
         self.invalidate();
@@ -724,6 +943,113 @@ impl Drop for PickerCoordinator {
 }
 
 impl PickerCoordinator {
+    pub(super) fn route_pointer(
+        &self,
+        hit: Option<&crate::view::Hit>,
+        stack: &mut crate::dialogs::DialogStack,
+        picker: &mut Option<SessionPicker>,
+        sessions: &[SessionSummary],
+        current: Option<&SessionId>,
+    ) -> Option<PointerRoute> {
+        match pointer_action(hit)? {
+            PointerAction::Open => {
+                stack.activate(crate::dialogs::DialogId::Session);
+                *picker = Some(self.open(sessions, current));
+                Some(PointerRoute::Opened)
+            }
+            PointerAction::Submit(row) => Some(PointerRoute::Submit(row)),
+        }
+    }
+
+    pub(super) fn dispatch_edit_key(
+        &self,
+        top: Option<crate::dialogs::DialogId>,
+        picker: Option<&mut SessionPicker>,
+        sessions: &[SessionSummary],
+        key: KeyEvent,
+    ) -> bool {
+        top == Some(crate::dialogs::DialogId::Session)
+            && picker.is_some_and(|picker| self.edit_key(picker, sessions, key))
+    }
+
+    pub(super) fn dispatch_navigation_key(
+        &self,
+        top: Option<crate::dialogs::DialogId>,
+        picker: &mut Option<SessionPicker>,
+        sessions: &[SessionSummary],
+        selection: PickerSelection<'_>,
+        key: KeyCode,
+    ) -> bool {
+        if top != Some(crate::dialogs::DialogId::Session)
+            || picker.is_none()
+            || !matches!(
+                key,
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Up | KeyCode::Down
+            )
+        {
+            return false;
+        }
+        self.navigation_key(picker, sessions, selection, key);
+        true
+    }
+
+    pub(super) fn edit_key(
+        &self,
+        picker: &mut SessionPicker,
+        sessions: &[SessionSummary],
+        key: KeyEvent,
+    ) -> bool {
+        let edit = match key.code {
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                QueryEdit::AppendCharacter(character)
+            }
+            KeyCode::Backspace => QueryEdit::Backspace,
+            _ => return false,
+        };
+        self.edit_query(picker, sessions, edit);
+        true
+    }
+
+    pub(super) fn navigation_key(
+        &self,
+        picker: &mut Option<SessionPicker>,
+        sessions: &[SessionSummary],
+        selection: PickerSelection<'_>,
+        key: KeyCode,
+    ) {
+        match key {
+            KeyCode::Enter => self.submit(picker, sessions, selection, None),
+            KeyCode::Esc => {
+                self.finish(picker.take(), sessions);
+            }
+            KeyCode::Up | KeyCode::Down => {
+                if let Some(picker) = picker {
+                    picker.move_selection(key == KeyCode::Down);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn submit(
+        &self,
+        picker: &mut Option<SessionPicker>,
+        sessions: &[SessionSummary],
+        selection: PickerSelection<'_>,
+        row: Option<usize>,
+    ) {
+        if let (Some(picker), Some(row)) = (picker.as_mut(), row) {
+            picker.selected = row;
+        }
+        if self.finish_into(picker.take(), sessions, selection.index) {
+            *selection.cached = None;
+        }
+    }
+
     pub fn new(queue_capacity: usize) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel(queue_capacity.max(1));
         Self {
@@ -738,6 +1064,58 @@ impl PickerCoordinator {
         let next = current.wrapping_add(1).max(1);
         self.epoch.store(next, std::sync::atomic::Ordering::Relaxed);
         next
+    }
+
+    pub fn open(&self, sessions: &[SessionSummary], current: Option<&SessionId>) -> SessionPicker {
+        SessionPicker::new(sessions, current, self.next_generation())
+    }
+
+    pub fn finish(
+        &self,
+        picker: Option<SessionPicker>,
+        sessions: &[SessionSummary],
+    ) -> Option<usize> {
+        self.invalidate();
+        picker.and_then(|picker| picker.selected_session_index(sessions))
+    }
+
+    pub fn finish_into(
+        &self,
+        picker: Option<SessionPicker>,
+        sessions: &[SessionSummary],
+        selected: &mut usize,
+    ) -> bool {
+        let Some(target) = self.finish(picker, sessions) else {
+            return false;
+        };
+        let changed = *selected != target;
+        *selected = target;
+        changed
+    }
+
+    pub fn edit(&self, picker: &mut SessionPicker, sessions: &[SessionSummary]) {
+        picker.edit(sessions, self.next_generation());
+    }
+
+    pub fn edit_query(
+        &self,
+        picker: &mut SessionPicker,
+        sessions: &[SessionSummary],
+        edit: QueryEdit<'_>,
+    ) {
+        match edit {
+            QueryEdit::Append(text) => picker.append_query(text),
+            QueryEdit::AppendCharacter(character) => {
+                picker.append_query(&character.to_string());
+            }
+            QueryEdit::Backspace => picker.backspace_query(),
+        }
+        self.edit(picker, sessions);
+    }
+
+    pub fn paste_query(&self, picker: &mut SessionPicker, sessions: &[SessionSummary], text: &str) {
+        let text = text.replace(['\r', '\n'], " ");
+        self.edit_query(picker, sessions, QueryEdit::Append(&text));
     }
 
     pub fn invalidate(&self) {
@@ -761,9 +1139,214 @@ impl PickerCoordinator {
     }
 }
 
+pub(super) struct PickerSelection<'a> {
+    pub index: &'a mut usize,
+    pub cached: &'a mut Option<(SessionId, blora_session::SessionProjection)>,
+}
+
+pub(super) enum PointerAction {
+    Open,
+    Submit(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PointerRoute {
+    Opened,
+    Submit(usize),
+}
+
+pub(super) fn pointer_action(hit: Option<&crate::view::Hit>) -> Option<PointerAction> {
+    match hit {
+        Some(crate::view::Hit::SessionPicker) => Some(PointerAction::Open),
+        Some(crate::view::Hit::SessionPickerRow(index)) => Some(PointerAction::Submit(*index)),
+        _ => None,
+    }
+}
+
+pub enum QueryEdit<'a> {
+    Append(&'a str),
+    AppendCharacter(char),
+    Backspace,
+}
+
+pub(crate) fn poll_picker<'scope, B: SessionPickerBackend + ?Sized>(
+    coordinator: &'scope PickerCoordinator,
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    backend: &'scope B,
+    picker: Option<&mut SessionPicker>,
+    sessions: &[SessionSummary],
+    job_running: bool,
+) -> Option<std::thread::ScopedJoinHandle<'scope, ()>> {
+    let Some(picker) = picker else {
+        coordinator.invalidate();
+        return None;
+    };
+    for update in coordinator.drain() {
+        picker.apply(update, sessions);
+    }
+    picker.refresh(sessions);
+    if !job_running && picker.ready() {
+        let request = picker.request(sessions);
+        Some(coordinator.spawn(scope, backend, request))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn poll_picker_job<'scope, B: SessionPickerBackend + ?Sized>(
+    coordinator: &'scope PickerCoordinator,
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    backend: &'scope B,
+    picker: Option<&mut SessionPicker>,
+    sessions: &[SessionSummary],
+    job: &mut PickerJob<'scope>,
+) {
+    if job
+        .handle
+        .as_ref()
+        .is_some_and(std::thread::ScopedJoinHandle::is_finished)
+        && let Some(handle) = job.handle.take()
+    {
+        let _ = handle.join();
+    }
+    let Some(picker) = picker else {
+        coordinator.invalidate();
+        return;
+    };
+    if let Some(next_job) = poll_picker(
+        coordinator,
+        scope,
+        backend,
+        Some(picker),
+        sessions,
+        job.handle.is_some(),
+    ) {
+        job.handle = Some(next_job);
+    }
+}
+
 #[cfg(test)]
 mod coordinator_tests {
     use super::*;
+
+    #[test]
+    fn session_pointer_action_maps_only_picker_open_and_row_hits() {
+        assert!(matches!(
+            pointer_action(Some(&crate::view::Hit::SessionPicker)),
+            Some(PointerAction::Open)
+        ));
+        assert!(matches!(
+            pointer_action(Some(&crate::view::Hit::SessionPickerRow(4))),
+            Some(PointerAction::Submit(4))
+        ));
+        assert!(pointer_action(Some(&crate::view::Hit::ProviderTarget)).is_none());
+    }
+
+    #[test]
+    fn coordinator_pointer_route_commits_open_and_returns_row_submission() {
+        let coordinator = PickerCoordinator::new(2);
+        let sessions = Vec::new();
+        let mut stack = crate::dialogs::DialogStack::default();
+        let mut picker = None;
+        assert_eq!(
+            coordinator.route_pointer(
+                Some(&crate::view::Hit::SessionPicker),
+                &mut stack,
+                &mut picker,
+                &sessions,
+                None,
+            ),
+            Some(PointerRoute::Opened)
+        );
+        assert_eq!(stack.top(), Some(crate::dialogs::DialogId::Session));
+        assert!(picker.is_some());
+        assert_eq!(
+            coordinator.route_pointer(
+                Some(&crate::view::Hit::SessionPickerRow(3)),
+                &mut stack,
+                &mut picker,
+                &sessions,
+                None,
+            ),
+            Some(PointerRoute::Submit(3))
+        );
+        assert_eq!(
+            coordinator.route_pointer(
+                Some(&crate::view::Hit::Notice),
+                &mut stack,
+                &mut picker,
+                &sessions,
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn picker_submit_invalidates_cache_only_when_selection_changes() {
+        let coordinator = PickerCoordinator::new(2);
+        let sessions: Vec<_> = (0..2)
+            .map(|_| SessionSummary {
+                id: SessionId::generate(),
+                parent_session_id: None,
+                title: None,
+                workspace_path: "/workspace".to_owned(),
+                mode: blora_types::Mode::Code,
+                status: blora_types::SessionStatus::Active,
+                last_sequence: 0,
+                updated_at: chrono::Utc::now(),
+                latest_run_status: None,
+            })
+            .collect();
+        let mut index = 0;
+        let mut cached = Some((
+            sessions[0].id.clone(),
+            blora_session::SessionProjection::new(),
+        ));
+        let mut picker = Some(coordinator.open(&sessions, Some(&sessions[0].id)));
+        coordinator.navigation_key(
+            &mut picker,
+            &sessions,
+            PickerSelection {
+                index: &mut index,
+                cached: &mut cached,
+            },
+            KeyCode::Enter,
+        );
+        assert_eq!(index, 0);
+        assert!(cached.is_some());
+        assert!(picker.is_none());
+        picker = Some(coordinator.open(&sessions, Some(&sessions[0].id)));
+        let row = picker
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| row.id == sessions[1].id)
+            .unwrap();
+        assert_eq!(
+            coordinator.route_pointer(
+                Some(&crate::view::Hit::SessionPickerRow(row)),
+                &mut crate::dialogs::DialogStack::default(),
+                &mut picker,
+                &sessions,
+                Some(&sessions[0].id),
+            ),
+            Some(PointerRoute::Submit(row))
+        );
+        coordinator.submit(
+            &mut picker,
+            &sessions,
+            PickerSelection {
+                index: &mut index,
+                cached: &mut cached,
+            },
+            Some(row),
+        );
+        assert_eq!(index, 1);
+        assert!(cached.is_none());
+        assert!(picker.is_none());
+    }
 
     #[test]
     fn coordinator_generations_are_monotonic_and_invalidation_cancels_old_work() {
@@ -775,6 +1358,62 @@ mod coordinator_tests {
         assert_eq!(
             coordinator.epoch.load(std::sync::atomic::Ordering::Relaxed),
             u64::MAX
+        );
+    }
+
+    #[test]
+    fn coordinator_open_and_edit_own_picker_generation_lifecycle() {
+        let coordinator = PickerCoordinator::new(2);
+        let sessions = vec![SessionSummary {
+            id: SessionId::generate(),
+            parent_session_id: None,
+            title: Some("first".to_owned()),
+            workspace_path: "/workspace".to_owned(),
+            mode: blora_types::Mode::Code,
+            status: blora_types::SessionStatus::Active,
+            last_sequence: 0,
+            updated_at: chrono::Utc::now(),
+            latest_run_status: None,
+        }];
+        let mut picker = coordinator.open(&sessions, None);
+        let opened = picker.generation;
+        picker.query = "needle".to_owned();
+        picker.error = Some("stale".to_owned());
+        coordinator.edit(&mut picker, &sessions);
+        assert!(picker.generation > opened);
+        assert_eq!(picker.query, "needle");
+        assert!(picker.error.is_none());
+        assert!(picker.searching);
+    }
+
+    #[test]
+    fn coordinator_finish_resolves_selection_and_invalidates_pending_work() {
+        let coordinator = PickerCoordinator::new(2);
+        let sessions = vec![SessionSummary {
+            id: SessionId::generate(),
+            parent_session_id: None,
+            title: Some("first".to_owned()),
+            workspace_path: "/workspace".to_owned(),
+            mode: blora_types::Mode::Code,
+            status: blora_types::SessionStatus::Active,
+            last_sequence: 0,
+            updated_at: chrono::Utc::now(),
+            latest_run_status: None,
+        }];
+        let picker = coordinator.open(&sessions, None);
+        let generation = picker.generation;
+        let mut selected = 9;
+        assert!(coordinator.finish_into(Some(picker), &sessions, &mut selected));
+        assert_eq!(selected, 0);
+        assert_eq!(
+            coordinator.epoch.load(std::sync::atomic::Ordering::Relaxed),
+            u64::MAX
+        );
+        assert!(!coordinator.finish_into(None, &sessions, &mut selected));
+        assert_eq!(selected, 0);
+        assert_ne!(
+            coordinator.epoch.load(std::sync::atomic::Ordering::Relaxed),
+            generation
         );
     }
 
@@ -822,6 +1461,7 @@ mod coordinator_tests {
         let backend = FakeBackend {
             sessions: vec![SessionSummary {
                 id: SessionId::generate(),
+                parent_session_id: None,
                 title: Some("coordinator session".to_owned()),
                 workspace_path: "/tmp/coordinator".to_owned(),
                 mode: blora_types::Mode::Code,
@@ -848,5 +1488,124 @@ mod coordinator_tests {
             picker.previews[backend.sessions[0].id.as_str()].1,
             "coordinator preview"
         );
+    }
+
+    #[test]
+    fn poll_picker_invalidates_closed_picker_and_starts_ready_work_once() {
+        let backend = FakeBackend {
+            sessions: vec![SessionSummary {
+                id: SessionId::generate(),
+                parent_session_id: None,
+                title: Some("poll session".to_owned()),
+                workspace_path: "/tmp/poll-picker".to_owned(),
+                mode: blora_types::Mode::Code,
+                status: blora_types::SessionStatus::Active,
+                updated_at: chrono::Utc::now(),
+                last_sequence: 0,
+                latest_run_status: None,
+            }],
+        };
+        let coordinator = PickerCoordinator::new(8);
+        std::thread::scope(|scope| {
+            let no_picker_job = poll_picker(
+                &coordinator,
+                scope,
+                &backend,
+                None,
+                &backend.sessions,
+                false,
+            );
+            assert!(no_picker_job.is_none());
+            assert_eq!(
+                coordinator.epoch.load(std::sync::atomic::Ordering::Relaxed),
+                u64::MAX
+            );
+
+            let generation = coordinator.next_generation();
+            let mut picker = SessionPicker::new(&backend.sessions, None, generation);
+            picker.edit(&backend.sessions, generation);
+            picker.pending_at = Some(Instant::now() - Duration::from_millis(1));
+            let mut job = poll_picker(
+                &coordinator,
+                scope,
+                &backend,
+                Some(&mut picker),
+                &backend.sessions,
+                false,
+            );
+            assert!(job.is_some());
+            assert!(picker.search_requested);
+            let next_job = poll_picker(
+                &coordinator,
+                scope,
+                &backend,
+                Some(&mut picker),
+                &backend.sessions,
+                job.is_some(),
+            );
+            assert!(next_job.is_none());
+            assert!(job.is_some());
+            job.take().unwrap().join().unwrap();
+            for update in coordinator.drain() {
+                picker.apply(update, &backend.sessions);
+            }
+            assert_eq!(picker.rows.len(), 2);
+            assert!(picker.rows.iter().any(|row| row.content.is_some()));
+        });
+    }
+
+    #[test]
+    fn poll_picker_job_owns_join_and_drains_completed_updates() {
+        let backend = FakeBackend {
+            sessions: vec![SessionSummary {
+                id: SessionId::generate(),
+                parent_session_id: None,
+                title: Some("managed picker".to_owned()),
+                workspace_path: "/tmp/managed-picker".to_owned(),
+                mode: blora_types::Mode::Code,
+                status: blora_types::SessionStatus::Active,
+                updated_at: chrono::Utc::now(),
+                last_sequence: 1,
+                latest_run_status: None,
+            }],
+        };
+        let coordinator = PickerCoordinator::new(8);
+        let generation = coordinator.next_generation();
+        let mut picker = SessionPicker::new(&backend.sessions, None, generation);
+        picker.query = "needle".to_owned();
+        picker.edit(&backend.sessions, generation);
+        picker.pending_at = Some(Instant::now() - Duration::from_millis(1));
+        std::thread::scope(|scope| {
+            let mut job = PickerJob::new();
+            poll_picker_job(
+                &coordinator,
+                scope,
+                &backend,
+                Some(&mut picker),
+                &backend.sessions,
+                &mut job,
+            );
+            assert!(job.pending());
+            while !job.handle.as_ref().unwrap().is_finished() {
+                std::thread::yield_now();
+            }
+            poll_picker_job(
+                &coordinator,
+                scope,
+                &backend,
+                Some(&mut picker),
+                &backend.sessions,
+                &mut job,
+            );
+            assert!(!picker.searching);
+            assert_eq!(picker.rows[0].content.as_deref(), Some("needle in message"));
+            assert!(
+                !job.pending()
+                    || job
+                        .handle
+                        .as_ref()
+                        .is_some_and(|handle| !handle.is_finished())
+            );
+        });
     }
 }
