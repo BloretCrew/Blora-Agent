@@ -5,7 +5,7 @@ Node.js/TypeScript client for the Blora Agent stdio protocol, local daemon, and 
 ## Install
 
 ```bash
-npm install @bloret-crew/blora-agent-sdk
+npm install @bloret-crew/blora-agent-sdk@beta
 ```
 
 `Agent.start()` runs a compatible `blora` over stdio from `binaryPath`,
