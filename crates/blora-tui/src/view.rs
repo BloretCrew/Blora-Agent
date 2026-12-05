@@ -35,9 +35,11 @@ pub(super) use header::render_header;
 use header::{git_header_rect, git_indicator_text, header_item};
 #[cfg(test)]
 use layers::dialog_backdrop_retain;
+#[cfg(test)]
+use layers::copy_region;
 pub(super) use layers::{
-    blend_region, copy_region, copy_region_offset, dim_region, ease_backdrop_weight,
-    paint_drop_shadow, retheme_layer, snapshot_region,
+    blend_region, copy_region_offset, dim_region, ease_backdrop_weight, paint_drop_shadow,
+    retheme_layer, snapshot_region,
 };
 use layout_helpers::{catalog_window_offset, paint_prompt_block};
 pub use mode_dialog::{MODE_OPTIONS, ModeMenu, ModeOption};
