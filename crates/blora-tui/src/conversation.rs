@@ -271,7 +271,9 @@ pub(crate) fn render_editor(
         .is_some_and(|s| s.mode == Mode::Imagine);
     let empty = model.input.is_empty();
     let prompt_style = if model.running {
-        theme.fg(theme.amber).add_modifier(ratatui::style::Modifier::BOLD)
+        theme
+            .fg(theme.amber)
+            .add_modifier(ratatui::style::Modifier::BOLD)
     } else if crate::slash::is_open(model.input) {
         theme.sage_bold()
     } else {

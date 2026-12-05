@@ -305,7 +305,8 @@ pub fn render_sidebar(
         '✦'
     };
     frame.render_widget(
-        Paragraph::new(format!("  {brand_glyph} Blora")).style(theme.rose_bold().bg(theme.bg_raised)),
+        Paragraph::new(format!("  {brand_glyph} Blora"))
+            .style(theme.rose_bold().bg(theme.bg_raised)),
         row(1),
     );
     let divider = "─".repeat(row(2).width as usize);
@@ -367,7 +368,11 @@ pub fn render_sidebar(
     sidebar_row(
         frame,
         row(6),
-        &format!("⌂ {}{} ›", i18n::tr("sidebar.projects", "项目"), proj_arrows),
+        &format!(
+            "⌂ {}{} ›",
+            i18n::tr("sidebar.projects", "项目"),
+            proj_arrows
+        ),
         Some(Hit::ProjectPicker),
         false,
         model,
@@ -409,7 +414,11 @@ pub fn render_sidebar(
     sidebar_row(
         frame,
         row(8 + project_height as u16),
-        &format!("◷ {}{}", i18n::tr("sidebar.recent", "最近会话"), sess_arrows),
+        &format!(
+            "◷ {}{}",
+            i18n::tr("sidebar.recent", "最近会话"),
+            sess_arrows
+        ),
         None,
         false,
         model,
@@ -477,7 +486,10 @@ pub fn render_sidebar(
         theme.fg(theme.sage).bg(theme.bg_raised)
     };
     let user_area = row(area.height - 1);
-    let clipped_user = ellipsize(&sanitize_title(&user_text), user_area.width.saturating_sub(2) as usize);
+    let clipped_user = ellipsize(
+        &sanitize_title(&user_text),
+        user_area.width.saturating_sub(2) as usize,
+    );
     frame.render_widget(
         Paragraph::new(format!("  {clipped_user}")).style(user_style),
         user_area,

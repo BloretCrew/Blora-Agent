@@ -163,9 +163,7 @@ pub(super) async fn list_sessions(
     Query(query): Query<SessionListQuery>,
 ) -> Result<Json<Vec<SessionListItem>>, ApiError> {
     let user = current_user(&state, &headers)?;
-    let owned_user_id = user
-        .filter(|_| !query.include_children)
-        .map(|item| item.id);
+    let owned_user_id = user.filter(|_| !query.include_children).map(|item| item.id);
     let runtime = state.runtime.clone();
     let search_q = query.q.filter(|value| !value.trim().is_empty());
     let sessions = tokio::task::spawn_blocking(move || {

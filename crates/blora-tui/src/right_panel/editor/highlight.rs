@@ -282,9 +282,7 @@ impl HighlightCache {
         for line in self.line_widths.len()..total {
             let start = line_starts[line];
             let end = line_starts.get(line + 1).copied().unwrap_or(text.len());
-            let w = super::document::display_width(
-                text[start..end].trim_end_matches(['\r', '\n']),
-            );
+            let w = super::document::display_width(text[start..end].trim_end_matches(['\r', '\n']));
             self.line_widths.push(w.min(u32::MAX as usize) as u32);
         }
         let width = self.line_widths.iter().copied().max().unwrap_or(0) as usize;

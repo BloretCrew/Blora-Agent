@@ -130,7 +130,11 @@ pub fn render_composer(
         format!("◎ {perm}")
     };
     let hovered = |rect: Option<Rect>| {
-        rect.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row)))
+        rect.is_some_and(|r| {
+            model
+                .pointer
+                .is_some_and(|(col, row)| contains(r, col, row))
+        })
     };
     let mut line = Line::default();
     if inner.width < 60 {
@@ -150,7 +154,10 @@ pub fn render_composer(
         );
         if hovered(model_hit) {
             if let Some(last) = line.spans.last_mut() {
-                last.style = theme.fg(theme.sage).bg(theme.bg_select).add_modifier(Modifier::BOLD);
+                last.style = theme
+                    .fg(theme.sage)
+                    .bg(theme.bg_select)
+                    .add_modifier(Modifier::BOLD);
             }
         }
         hits.provider_target = model_hit;
@@ -170,8 +177,7 @@ pub fn render_composer(
             true,
         );
         let model_span_idx = line.spans.len().saturating_sub(1);
-        hits.toggle_approve =
-            chrome_item(&mut line, info, " · ", &perm_label, perm_style, false);
+        hits.toggle_approve = chrome_item(&mut line, info, " · ", &perm_label, perm_style, false);
         if hovered(hits.toggle_approve) {
             if let Some(last) = line.spans.last_mut() {
                 last.style = perm_style.bg(theme.bg_select).add_modifier(Modifier::BOLD);
@@ -295,13 +301,26 @@ pub fn render_hints(
                 .pointer
                 .is_some_and(|(col, row)| contains(rect, col, row));
             if let Some(last) = line.spans.last_mut() {
-                if let Some((cap, desc)) = last.content.split_once(' ').map(|(a, b)| (a.to_owned(), b.to_owned())) {
-                    let bg = if hovered { theme.bg_select } else { theme.bg_raised };
+                if let Some((cap, desc)) = last
+                    .content
+                    .split_once(' ')
+                    .map(|(a, b)| (a.to_owned(), b.to_owned()))
+                {
+                    let bg = if hovered {
+                        theme.bg_select
+                    } else {
+                        theme.bg_raised
+                    };
                     let cap_style = theme.fg(theme.text).bg(bg);
-                    let desc_style = if hovered { theme.fg(theme.text).bg(theme.bg_select) } else { theme.mute() };
+                    let desc_style = if hovered {
+                        theme.fg(theme.text).bg(theme.bg_select)
+                    } else {
+                        theme.mute()
+                    };
                     last.content = std::borrow::Cow::Owned(cap);
                     last.style = cap_style;
-                    line.spans.push(Span::styled(format!(" {desc}"), desc_style));
+                    line.spans
+                        .push(Span::styled(format!(" {desc}"), desc_style));
                 }
             }
             hits.hints.push((rect, *action));

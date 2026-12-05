@@ -84,11 +84,7 @@ fn paint_traffic_title(
     let mut title_line = vec![Span::styled(" ", theme.base())];
     for (index, (dot, symbol, color)) in dot_glyphs.iter().enumerate() {
         let is_hovered = hovered_dot == Some(index);
-        let glyph = if is_hovered {
-            symbol
-        } else {
-            dot
-        };
+        let glyph = if is_hovered { symbol } else { dot };
         if index > 0 {
             title_line.push(Span::styled(" ", theme.base()));
         }

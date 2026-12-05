@@ -182,7 +182,11 @@ pub fn render_header(
     );
     let mut left = Line::default();
     let hover_bg = |rect: Option<Rect>, base: Style| -> Style {
-        if rect.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row))) {
+        if rect.is_some_and(|r| {
+            model
+                .pointer
+                .is_some_and(|(col, row)| contains(r, col, row))
+        }) {
             base.bg(theme.bg_select).add_modifier(Modifier::BOLD)
         } else {
             base
@@ -202,7 +206,11 @@ pub fn render_header(
         theme.rose_bold(),
         true,
     );
-    if hits.harness.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row))) {
+    if hits.harness.is_some_and(|r| {
+        model
+            .pointer
+            .is_some_and(|(col, row)| contains(r, col, row))
+    }) {
         if let Some(last) = left.spans.last_mut() {
             last.style = hover_bg(hits.harness, theme.rose_bold());
         }
@@ -225,7 +233,11 @@ pub fn render_header(
         theme.fg(theme.sage),
         true,
     );
-    if hits.mode.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row))) {
+    if hits.mode.is_some_and(|r| {
+        model
+            .pointer
+            .is_some_and(|(col, row)| contains(r, col, row))
+    }) {
         if let Some(last) = left.spans.last_mut() {
             last.style = hover_bg(hits.mode, theme.fg(theme.sage));
         }
@@ -241,10 +253,21 @@ pub fn render_header(
     ) {
         let arrow_w = if nav.width >= 5 { 2 } else { 1 };
         hits.prev_session = Some(Rect::new(nav.x, nav.y, arrow_w, 1));
-        hits.next_session = Some(Rect::new(nav.right().saturating_sub(arrow_w), nav.y, arrow_w, 1));
-        if hits.prev_session.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row)))
-            || hits.next_session.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row)))
-        {
+        hits.next_session = Some(Rect::new(
+            nav.right().saturating_sub(arrow_w),
+            nav.y,
+            arrow_w,
+            1,
+        ));
+        if hits.prev_session.is_some_and(|r| {
+            model
+                .pointer
+                .is_some_and(|(col, row)| contains(r, col, row))
+        }) || hits.next_session.is_some_and(|r| {
+            model
+                .pointer
+                .is_some_and(|(col, row)| contains(r, col, row))
+        }) {
             if let Some(last) = left.spans.last_mut() {
                 last.style = theme.base().bg(theme.bg_select);
             }
@@ -263,7 +286,11 @@ pub fn render_header(
         theme.fg(theme.sage),
         true,
     );
-    if hits.project_picker.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row))) {
+    if hits.project_picker.is_some_and(|r| {
+        model
+            .pointer
+            .is_some_and(|(col, row)| contains(r, col, row))
+    }) {
         if let Some(last) = left.spans.last_mut() {
             last.style = hover_bg(hits.project_picker, theme.fg(theme.sage));
         }
@@ -285,7 +312,9 @@ pub fn render_header(
         } else {
             hits.context_usage = Some(rect);
         }
-        let right_hovered = model.pointer.is_some_and(|(col, row)| contains(rect, col, row));
+        let right_hovered = model
+            .pointer
+            .is_some_and(|(col, row)| contains(rect, col, row));
         let right_style = if right_hovered {
             theme.base().bg(theme.bg_select)
         } else {

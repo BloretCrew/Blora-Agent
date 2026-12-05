@@ -48,19 +48,26 @@ pub(super) fn render_approval(
         width: u16::try_from(deny_text.width()).unwrap_or(6),
         height: 1,
     });
-    let allow_hovered = hits
-        .allow
-        .is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row)));
-    let deny_hovered = hits
-        .deny
-        .is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row)));
+    let allow_hovered = hits.allow.is_some_and(|r| {
+        model
+            .pointer
+            .is_some_and(|(col, row)| contains(r, col, row))
+    });
+    let deny_hovered = hits.deny.is_some_and(|r| {
+        model
+            .pointer
+            .is_some_and(|(col, row)| contains(r, col, row))
+    });
     let allow_style = if allow_hovered {
         theme.sage_bold().bg(theme.bg_select)
     } else {
         theme.sage_bold()
     };
     let deny_style = if deny_hovered {
-        theme.fg(theme.rust).add_modifier(Modifier::BOLD).bg(theme.bg_select)
+        theme
+            .fg(theme.rust)
+            .add_modifier(Modifier::BOLD)
+            .bg(theme.bg_select)
     } else {
         theme.fg(theme.rust).add_modifier(Modifier::BOLD)
     };

@@ -197,7 +197,10 @@ pub(crate) fn welcome_lines(width: usize, height: usize, theme: &Theme) -> Vec<L
     let card_row = |left: &str, left_desc: &str, right: &str, right_desc: &str| {
         let half = inner_w / 2;
         let l_cell = pad_right(&format!("{left} {left_desc}"), half);
-        let r_cell = pad_right(&format!("{right} {right_desc}"), inner_w.saturating_sub(half));
+        let r_cell = pad_right(
+            &format!("{right} {right_desc}"),
+            inner_w.saturating_sub(half),
+        );
         let (l_key, l_rest) = match l_cell.strip_prefix(left) {
             Some(rest) => (left, rest),
             None => ("", l_cell.as_str()),
@@ -239,7 +242,10 @@ pub(crate) fn welcome_lines(width: usize, height: usize, theme: &Theme) -> Vec<L
         Line::from(vec![
             Span::styled("  ", theme.base()),
             Span::styled(
-                ellipsize(&i18n::tr("canvas.start", "输入消息开始，/ 查看命令"), width.saturating_sub(2)),
+                ellipsize(
+                    &i18n::tr("canvas.start", "输入消息开始，/ 查看命令"),
+                    width.saturating_sub(2),
+                ),
                 theme.dim(),
             ),
         ]),

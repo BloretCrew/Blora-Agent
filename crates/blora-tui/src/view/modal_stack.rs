@@ -19,12 +19,7 @@ pub(super) fn render(
         .iter()
         .filter(|id| **id != DialogId::Settings)
         .count();
-    dim_region(
-        frame.buffer_mut(),
-        area,
-        modal_count as f64,
-        theme,
-    );
+    dim_region(frame.buffer_mut(), area, modal_count as f64, theme);
     for (index, id) in model.dialog_stack.iter().copied().enumerate() {
         if id == DialogId::Settings {
             continue;

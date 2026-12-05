@@ -257,7 +257,10 @@ pub fn render_settings_page(
         .is_some_and(|(col, row)| contains(close_area, col, row));
     frame.render_widget(
         Paragraph::new(close_label).style(if close_hovered {
-            theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+            theme
+                .fg(theme.rose)
+                .bg(theme.bg_select)
+                .add_modifier(Modifier::BOLD)
         } else {
             theme.fg(theme.rose)
         }),
@@ -303,7 +306,10 @@ fn render_settings_body(
                 format!("  {label}  ")
             })
             .style(if index == dialog.page {
-                theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+                theme
+                    .fg(theme.rose)
+                    .bg(theme.bg_select)
+                    .add_modifier(Modifier::BOLD)
             } else if tab_hovered {
                 theme.fg(theme.text).bg(theme.bg_select)
             } else {
@@ -380,7 +386,10 @@ fn render_settings_body(
             theme.base()
         };
         let (val_display, val_style) = match *value {
-            "开启" => ("● 开启".to_owned(), theme.fg(theme.sage).add_modifier(Modifier::BOLD)),
+            "开启" => (
+                "● 开启".to_owned(),
+                theme.fg(theme.sage).add_modifier(Modifier::BOLD),
+            ),
             "关闭" => ("○ 关闭".to_owned(), theme.mute()),
             other => (other.to_owned(), theme.fg(theme.sage)),
         };
@@ -392,14 +401,12 @@ fn render_settings_body(
         if selected {
             spans.push(Span::styled("  ‹ ›", theme.mute()));
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(style),
-            rect,
-        );
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
         hits.settings_rows.push((rect, index));
     }
     frame.render_widget(
-        Paragraph::new("↑↓ 选择 · ←→ 修改 · Tab 切换分类 · Enter 确认 · Esc 返回对话").style(theme.mute()),
+        Paragraph::new("↑↓ 选择 · ←→ 修改 · Tab 切换分类 · Enter 确认 · Esc 返回对话")
+            .style(theme.mute()),
         hint,
     );
 }

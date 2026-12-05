@@ -60,13 +60,8 @@ pub fn paint_drop_shadow(
         rect.height.saturating_sub(1),
     )
     .intersection(buffer.area);
-    let bottom_shadow = Rect::new(
-        rect.x.saturating_add(2),
-        rect.bottom(),
-        rect.width,
-        1,
-    )
-    .intersection(buffer.area);
+    let bottom_shadow =
+        Rect::new(rect.x.saturating_add(2), rect.bottom(), rect.width, 1).intersection(buffer.area);
     let shade = |buf: &mut ratatui::buffer::Buffer, area: Rect| {
         for y in area.y..area.bottom() {
             for x in area.x..area.right() {

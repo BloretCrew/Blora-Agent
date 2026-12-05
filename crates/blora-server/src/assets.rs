@@ -144,7 +144,11 @@ fn cached_etag(body: &'static str) -> HeaderValue {
     value
 }
 
-fn static_response(request_headers: &HeaderMap, content_type: &'static str, body: &'static str) -> Response {
+fn static_response(
+    request_headers: &HeaderMap,
+    content_type: &'static str,
+    body: &'static str,
+) -> Response {
     let etag_header = cached_etag(body);
     let etag = etag_header.to_str().unwrap_or("");
     let mut headers = HeaderMap::new();
@@ -156,14 +160,14 @@ fn static_response(request_headers: &HeaderMap, content_type: &'static str, body
     if request_headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|raw| raw.split(',').any(|tag| tag.trim() == etag || tag.trim() == "*"))
+        .is_some_and(|raw| {
+            raw.split(',')
+                .any(|tag| tag.trim() == etag || tag.trim() == "*")
+        })
     {
         return (StatusCode::NOT_MODIFIED, headers).into_response();
     }
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type),
-    );
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     (headers, body).into_response()
 }
 
@@ -204,7 +208,10 @@ mod tests {
         let first = js_with_headers(&HeaderMap::new(), body);
         assert_eq!(first.status(), StatusCode::OK);
         assert_eq!(
-            first.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            first
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
             Some(etag.as_str())
         );
 

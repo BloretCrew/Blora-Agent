@@ -100,7 +100,10 @@ impl RightPanel {
                         name,
                     ))
                     .style(if active_file {
-                        theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+                        theme
+                            .fg(theme.rose)
+                            .bg(theme.bg_select)
+                            .add_modifier(Modifier::BOLD)
                     } else if row_hovered {
                         theme.fg(theme.text).bg(theme.bg_select)
                     } else {
@@ -182,7 +185,10 @@ impl RightPanel {
                         width.saturating_sub(2) as usize,
                     ))
                     .style(if selected {
-                        theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+                        theme
+                            .fg(theme.rose)
+                            .bg(theme.bg_select)
+                            .add_modifier(Modifier::BOLD)
                     } else if tab_hovered {
                         theme.fg(theme.text).bg(theme.bg_select)
                     } else {
@@ -195,7 +201,10 @@ impl RightPanel {
                     let close_hovered = layout::hovered(close_rect, pointer);
                     frame.render_widget(
                         Paragraph::new("×").style(if close_hovered {
-                            theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+                            theme
+                                .fg(theme.rose)
+                                .bg(theme.bg_select)
+                                .add_modifier(Modifier::BOLD)
                         } else if selected {
                             theme.fg(theme.text_dim).bg(theme.bg_select)
                         } else {
@@ -247,7 +256,10 @@ impl RightPanel {
         let button = Rect::new(back.right(), top, save_width, 1);
         let editing = files.editor.is_some();
         let button_style = if layout::hovered(button, pointer) {
-            theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+            theme
+                .fg(theme.rose)
+                .bg(theme.bg_select)
+                .add_modifier(Modifier::BOLD)
         } else {
             theme.fg(theme.rose)
         };
@@ -340,19 +352,13 @@ impl RightPanel {
                         num_buf.clear();
                         let _ = write!(&mut num_buf, "{:>digits$}", "~");
                         frame.render_widget(
-                            Paragraph::new(num_buf.as_str())
-                                .style(theme.fg(theme.hairline)),
+                            Paragraph::new(num_buf.as_str()).style(theme.fg(theme.hairline)),
                             Rect::new(content.x, y, gutter.saturating_sub(1), 1),
                         );
                     }
                     continue;
                 }
-                let number = Rect::new(
-                    content.x,
-                    y,
-                    gutter.saturating_sub(1),
-                    1,
-                );
+                let number = Rect::new(content.x, y, gutter.saturating_sub(1), 1);
                 let num_style = if index == cursor_row {
                     theme.fg(theme.rose).add_modifier(Modifier::BOLD)
                 } else {
@@ -363,10 +369,7 @@ impl RightPanel {
                     num_buf.clear();
                     let _ = write!(&mut num_buf, "{:>digits$}", index + 1);
                 }
-                frame.render_widget(
-                    Paragraph::new(num_buf.as_str()).style(num_style),
-                    number,
-                );
+                frame.render_widget(Paragraph::new(num_buf.as_str()).style(num_style), number);
                 let text = Rect::new(content.x + gutter, y, width, 1);
                 frame.render_widget(
                     Paragraph::new(editor.render_line(
@@ -382,7 +385,11 @@ impl RightPanel {
                     let is_thumb = row >= thumb_start && row < thumb_start + thumb_len;
                     frame.render_widget(
                         Paragraph::new(if is_thumb { "┃" } else { "│" }).style(theme.fg(
-                            if is_thumb { theme.text_dim } else { theme.hairline },
+                            if is_thumb {
+                                theme.text_dim
+                            } else {
+                                theme.hairline
+                            },
                         )),
                         Rect::new(content.right() - 1, y, 1, 1),
                     );
@@ -458,14 +465,12 @@ impl RightPanel {
                 position = if view.replace {
                     format!(
                         "{current}/{}{} Tab切换 Enter替换 ^Enter全部 Esc关闭",
-                        view.matches,
-                        case_badge
+                        view.matches, case_badge
                     )
                 } else {
                     format!(
                         "{current}/{}{} Enter下一处 Shift+Enter上一处 Esc关闭",
-                        view.matches,
-                        case_badge
+                        view.matches, case_badge
                     )
                 };
             }
@@ -541,8 +546,7 @@ impl RightPanel {
                         num_buf.clear();
                         let _ = write!(&mut num_buf, "{:>digits$}", "~");
                         frame.render_widget(
-                            Paragraph::new(num_buf.as_str())
-                                .style(theme.fg(theme.hairline)),
+                            Paragraph::new(num_buf.as_str()).style(theme.fg(theme.hairline)),
                             Rect::new(content.x, y, gutter.saturating_sub(1), 1),
                         );
                     }
@@ -555,8 +559,7 @@ impl RightPanel {
                     let _ = write!(&mut num_buf, "{:>digits$}", index + 1);
                 }
                 frame.render_widget(
-                    Paragraph::new(num_buf.as_str())
-                        .style(theme.fg(theme.text_dim)),
+                    Paragraph::new(num_buf.as_str()).style(theme.fg(theme.text_dim)),
                     number,
                 );
                 let text = Rect::new(content.x + gutter, y, width, 1);
