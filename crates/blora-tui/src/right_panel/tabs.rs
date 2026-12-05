@@ -50,6 +50,7 @@ pub(super) fn draw(
             Tab::Files => "▤ ",
             Tab::Terminal => ">_ ",
             Tab::Chat => "◉ ",
+            Tab::Agents => "◈ ",
         };
         let raw_label = if *tab == Tab::Chat {
             chat.map(SideChat::title).unwrap_or_else(|| tab.label())
