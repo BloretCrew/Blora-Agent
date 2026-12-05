@@ -603,6 +603,7 @@ fn question_targets_stay_with_side_form_while_main_also_waits() {
         question: "side?".into(),
         options: vec![],
         questions: vec![],
+        run_id: None,
     };
     panel.chat.as_mut().unwrap().projection.pending_input = Some(side_pending.clone());
     let form = crate::question::QuestionForm::open(&side_pending, Path::new("/tmp"));
@@ -612,6 +613,7 @@ fn question_targets_stay_with_side_form_while_main_also_waits() {
         question: "main?".into(),
         options: vec![],
         questions: vec![],
+        run_id: None,
     });
     let main_id = SessionId::generate();
     let (side, id, path, pending) = panel.question_target(

@@ -436,6 +436,7 @@ mod tests {
             question: "用哪个？".into(),
             options: Vec::new(),
             questions,
+            run_id: None,
         };
         let mut form = crate::question::QuestionForm::open(&pending, &dir);
         form.on_key(crossterm::event::KeyCode::Down, &dir);

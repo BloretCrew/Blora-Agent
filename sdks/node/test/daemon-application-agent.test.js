@@ -33,14 +33,14 @@ async function body(request) {
 // request ledger, canonical event history and request-scoped cancellation.
 function fakeDaemon({ cancelCapability = true } = {}) {
   const sessions = new Map();
-  const audit = { cancels: [], runs: [] };
+  const audit = { cancels: [], runs: [], resolve: [], answers: [] };
   let sessionCounter = 0;
   let runCounter = 0;
 
   function createSession(title) {
     const id = `ses_${++sessionCounter}`;
     const session = { id, title: title ?? null, events: [], transcript: [],
-      lastSequence: 0, runs: new Map() };
+      lastSequence: 0, runs: new Map(), approvals: new Map(), pendingInput: null };
     sessions.set(id, session);
     return session;
   }
@@ -69,6 +69,32 @@ function fakeDaemon({ cancelCapability = true } = {}) {
       });
     }
     assert.equal(request.headers.authorization, `Bearer ${TOKEN}`);
+    if (path[0] === "api" && path[1] === "approvals") {
+      if (path.length === 2 && request.method === "GET") {
+        const sessionId = url.searchParams.get("session");
+        const rows = sessionId
+          ? [...(sessions.get(sessionId)?.approvals.values() ?? [])]
+          : [...sessions.values()].flatMap(session => [...session.approvals.values()]);
+        return json(response, rows);
+      }
+      if (path.length === 4 && path[3] === "resolve" && request.method === "POST") {
+        const payload = await body(request);
+        const owner = [...sessions.values()].find(session => session.approvals.has(path[2]));
+        const approval = owner?.approvals.get(path[2]);
+        if (!approval) return fail(response, 404, "not_found: approval_not_found");
+        if (approval.run_id) {
+          const run = [...owner.runs.values()].find(candidate => candidate.runId === approval.run_id);
+          if (!run || run.status !== "running") {
+            return fail(response, 409, "conflict: run_not_active");
+          }
+        }
+        const allow = payload.allow === true;
+        approval.status = allow ? "allowed" : "denied";
+        audit.resolve.push({ id: approval.id, allow });
+        return json(response, { resolved: approval.id, allow });
+      }
+      return fail(response, 404, "not_found: route");
+    }
     if (path[0] !== "api" || path[1] !== "sessions") return fail(response, 404, "not_found: route");
     if (path.length === 2) {
       if (request.method === "GET") {
@@ -82,7 +108,7 @@ function fakeDaemon({ cancelCapability = true } = {}) {
     if (path.length === 3 && request.method === "GET") {
       return json(response, { id: session.id, title: session.title, workspace_path: "/tmp",
         mode: "code", status: "idle", last_sequence: session.lastSequence,
-        transcript: session.transcript });
+        transcript: session.transcript, pending_input: session.pendingInput });
     }
     if (path.length === 4 && path[3] === "runs" && request.method === "POST") {
       const payload = await body(request);
@@ -124,6 +150,17 @@ function fakeDaemon({ cancelCapability = true } = {}) {
         next_after: events.slice(0, limit).at(-1)?.sequence ?? after,
         has_more: events.length > limit });
     }
+    if (path.length === 4 && path[3] === "input" && request.method === "POST") {
+      const payload = await body(request);
+      if (!session.pendingInput || session.pendingInput.request_id !== payload.request_id) {
+        return fail(response, 400, "bad_request: no pending question");
+      }
+      if (!running(session)) return fail(response, 409, "conflict: run_not_active");
+      audit.answers.push({ session: session.id, requestId: payload.request_id,
+        answer: payload.answer ?? null });
+      session.pendingInput = null;
+      return json(response, { answered: true });
+    }
     return fail(response, 404, "not_found: route");
   }
 
@@ -159,6 +196,18 @@ function fakeDaemon({ cancelCapability = true } = {}) {
     },
     disconnect(run) {
       run.status = "interrupted";
+    },
+    requestApproval(id, { approvalId, runId = null, capability = "write", summary = "Approve write" }) {
+      const session = sessions.get(id);
+      const approval = { id: approvalId, summary, status: "pending",
+        session_id: session.id, run_id: runId, capability };
+      session.approvals.set(approvalId, approval);
+      return approval;
+    },
+    askQuestion(id, { requestId, runId = null, question = "Proceed?", options = [], questions = [] }) {
+      const session = sessions.get(id);
+      session.pendingInput = { request_id: requestId, question, options, questions, run_id: runId };
+      return session.pendingInput;
     },
     addTranscript(id, item) { sessions.get(id).transcript.push(item); },
     startCount(id) { return audit.runs.filter(run => run.session === id).length; },
@@ -230,6 +279,15 @@ function promiseWithResolvers() {
     reject = onReject;
   });
   return { promise, resolve, reject };
+}
+
+async function until(condition, label, timeout = 5000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    if (await condition()) return;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
 }
 
 async function connectedDaemon(t, options) {
@@ -378,4 +436,167 @@ test("application backend uses daemon run-scoped cancellation end to end",
     assert.deepEqual(await repeat.status(), await duplicate.status());
     daemon.complete(daemon.active(id), "fourth reply");
     assert.equal((await repeat.wait({ timeoutMs: 5000 })).status, "succeeded");
+  });
+
+test("daemon application adapter bridges approvals and questions", { timeout: 10_000 }, async t => {
+  const { daemon, agent } = await connectedDaemon(t);
+  const calls = { approvals: [], questions: [] };
+  const adapter = createDaemonApplicationAgent(agent, {
+    async onApproval(request) {
+      calls.approvals.push(request);
+      if (request.approvalId === "appr-allow") return true;
+      if (request.approvalId === "appr-deny") return false;
+      return null;
+    },
+    async onQuestion(request) {
+      calls.questions.push(request);
+      return request.requestId === "q-answer" ? "yes" : null;
+    },
+  }, { pollMs: 20 });
+  t.after(() => adapter.close());
+
+  const session = await adapter.createSession({ title: "decisions" });
+  const run = await session.run("needs approval");
+  const daemonRun = daemon.active(session.id);
+
+  daemon.requestApproval(session.id,
+    { approvalId: "appr-allow", runId: daemonRun.runId, capability: "write" });
+  daemon.requestApproval(session.id,
+    { approvalId: "appr-deny", runId: daemonRun.runId, capability: "shell" });
+  daemon.requestApproval(session.id,
+    { approvalId: "appr-null", runId: daemonRun.runId, capability: "network" });
+  await until(() => daemon.audit.resolve.length === 3, "approval resolves");
+  const resolved = Object.fromEntries(daemon.audit.resolve.map(item => [item.id, item.allow]));
+  assert.deepEqual(resolved, { "appr-allow": true, "appr-deny": false, "appr-null": false });
+  const allowCall = calls.approvals.find(item => item.approvalId === "appr-allow");
+  assert.equal(allowCall.capability, "write");
+  assert.equal(allowCall.sessionId, session.id);
+  assert.equal(allowCall.runId, run.id);
+
+  // Repeated polling must not invoke the same approval again.
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(calls.approvals.length, 3);
+
+  daemon.askQuestion(session.id, { requestId: "q-answer", runId: daemonRun.runId,
+    question: "Ship?", options: ["yes", "no"] });
+  await until(() => daemon.audit.answers.length === 1, "question answer");
+  assert.deepEqual(daemon.audit.answers[0],
+    { session: session.id, requestId: "q-answer", answer: "yes" });
+  assert.equal(calls.questions[0].question, "Ship?");
+  assert.deepEqual(calls.questions[0].options, ["yes", "no"]);
+
+  daemon.askQuestion(session.id, { requestId: "q-dismiss", runId: daemonRun.runId });
+  await until(() => daemon.audit.answers.length === 2, "question dismissal");
+  assert.equal(daemon.audit.answers[1].answer, null);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(calls.questions.length, 2);
+
+  daemon.complete(daemonRun, "done");
+  assert.equal((await run.wait()).status, "completed");
+});
+
+test("daemon application adapter ignores approvals from an older run", { timeout: 10_000 }, async t => {
+  const { daemon, agent } = await connectedDaemon(t);
+  const calls = [];
+  const adapter = createDaemonApplicationAgent(agent, {
+    onQuestion: () => null,
+    onApproval: async request => { calls.push(request.approvalId); return true; },
+  }, { pollMs: 20 });
+  t.after(() => adapter.close());
+
+  const session = await adapter.createSession({ title: "stale approvals" });
+  const first = await session.run("first");
+  const firstRun = daemon.active(session.id);
+  daemon.complete(firstRun, "first done");
+  assert.equal((await first.wait()).status, "completed");
+
+  const second = await session.run("second");
+  const secondRun = daemon.active(session.id);
+  daemon.requestApproval(session.id, { approvalId: "old-approval", runId: firstRun.runId });
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.deepEqual(calls, []);
+  assert.equal(daemon.session(session.id).approvals.get("old-approval").status, "pending");
+
+  daemon.requestApproval(session.id, { approvalId: "new-approval", runId: secondRun.runId });
+  await until(() => calls.length === 1, "new approval callback");
+  assert.deepEqual(calls, ["new-approval"]);
+  await until(() => daemon.audit.resolve.length === 1, "new approval resolve");
+  assert.equal(daemon.audit.resolve[0].allow, true);
+  daemon.complete(secondRun, "second done");
+  assert.equal((await second.wait()).status, "completed");
+});
+
+test("adapter close denies pending approvals and stops callbacks", { timeout: 10_000 }, async t => {
+  const { daemon, agent } = await connectedDaemon(t);
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  let called = 0;
+  const adapter = createDaemonApplicationAgent(agent, {
+    onApproval: async () => { called += 1; return blocked; },
+  }, { pollMs: 20 });
+  const session = await adapter.createSession({ title: "close decisions" });
+  await session.run("blocking approval");
+  const daemonRun = daemon.active(session.id);
+  daemon.requestApproval(session.id,
+    { approvalId: "blocked-approval", runId: daemonRun.runId });
+  await until(() => called === 1, "approval callback");
+
+  const closing = adapter.close();
+  await until(() => daemon.audit.resolve.length === 1, "denial during close");
+  assert.equal(daemon.audit.resolve[0].allow, false);
+  release(true);
+  await closing;
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(called, 1);
+  assert.equal(daemon.audit.resolve.length, 1);
+});
+
+test("application backend bridges daemon approvals and questions end to end",
+  { timeout: 15_000 }, async t => {
+    const { daemon, agent } = await connectedDaemon(t);
+    const dataDirectory = await mkdtemp(join(tmpdir(), "blora-daemon-decisions-"));
+    const backend = createApplicationBackend({
+      origin, dataDirectory,
+      authenticate: request => request.headers.cookie ?? null,
+      authorizeApproval: () => true,
+      createAgent: (principal, callbacks) =>
+        createDaemonApplicationAgent(agent, callbacks, { pollMs: 20 }),
+    });
+    t.after(async () => {
+      await backend.close();
+      await rm(dataDirectory, { recursive: true, force: true });
+    });
+    const client = BrowserAgent.connect({
+      baseUrl: `${origin}/api/blora`,
+      fetch: (url, init) => fetchThrough(backend, "alice", url, init),
+    });
+    t.after(() => client.close());
+
+    const session = await client.createSession({ title: "Decisions end to end" });
+    const id = session.id;
+    const run = await session.run("needs both", { requestId: "req-decisions" });
+    const daemonRun = daemon.active(id);
+
+    daemon.requestApproval(id,
+      { approvalId: "web-appr", runId: daemonRun.runId, capability: "write" });
+    await until(async () => (await session.listPending()).some(item => item.kind === "approval"),
+      "browser approval pending");
+    const pending = (await session.listPending()).find(item => item.kind === "approval");
+    assert.deepEqual(pending.details, { capability: "write" });
+    await session.resolveApproval("web-appr", true);
+    await until(() => daemon.audit.resolve.length === 1, "daemon approval resolve");
+    assert.deepEqual(daemon.audit.resolve[0], { id: "web-appr", allow: true });
+
+    daemon.askQuestion(id, { requestId: "web-q", runId: daemonRun.runId,
+      question: "Continue?", options: ["yes", "no"] });
+    await until(async () => (await session.listPending()).some(item => item.kind === "input"),
+      "browser input pending");
+    const input = (await session.listPending()).find(item => item.kind === "input");
+    assert.equal(input.details.question, "Continue?");
+    await session.answerInput("web-q", "yes");
+    await until(() => daemon.audit.answers.length === 1, "daemon input answer");
+    assert.equal(daemon.audit.answers[0].answer, "yes");
+
+    daemon.complete(daemonRun, "finished");
+    assert.equal((await run.wait({ timeoutMs: 5000 })).status, "succeeded");
   });

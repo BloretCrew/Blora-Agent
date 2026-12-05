@@ -22,8 +22,27 @@ export interface DaemonSessionSummary {
   run_status?: string | null;
 }
 
+export interface DaemonPendingInput {
+  request_id: string;
+  question: string;
+  options?: string[];
+  questions?: unknown[];
+  /** Canonical run that asked; older daemons omit it. */
+  run_id?: string | null;
+}
+
 export interface DaemonSessionSnapshot extends DaemonSessionSummary {
   transcript: unknown[];
+  pending_input?: DaemonPendingInput | null;
+}
+
+export interface DaemonApproval {
+  id: string;
+  summary: string;
+  status: string;
+  session_id: string;
+  run_id: string | null;
+  capability: string;
 }
 
 export interface DaemonEvent {
@@ -32,6 +51,12 @@ export interface DaemonEvent {
   payload: unknown;
   /** Present on SSE frames, not necessarily on history frames. */
   status?: string | null;
+  /** Canonical history frames may also carry these fields. */
+  event_id?: string;
+  schema_version?: number;
+  session_id?: string;
+  run_id?: string | null;
+  visibility?: string;
 }
 
 export interface DaemonRunStatus {
@@ -77,6 +102,12 @@ export interface DaemonSession {
   cancelActiveRun(): Promise<{ cancelled: string }>;
   /** Bounded canonical event history; sequences are contiguous after `after`. */
   history(options?: { after?: number; limit?: number }): Promise<DaemonEventHistoryPage>;
+  /** Pending approvals for this session, including their canonical run IDs. */
+  pendingApprovals(): Promise<DaemonApproval[]>;
+  /** Resolves one daemon approval. A 409 means the run already ended. */
+  resolveApproval(id: string, allow: boolean): Promise<{ resolved: string; allow: boolean }>;
+  /** Answers or dismisses (`null`) an open question. A 409 means the run already ended. */
+  answerInput(requestId: string, answer: string | null): Promise<{ answered: true }>;
   /** Session-wide stream. Resume after the last sequence you processed. */
   events(options?: { after?: number }): AsyncIterableIterator<DaemonEvent>;
 }

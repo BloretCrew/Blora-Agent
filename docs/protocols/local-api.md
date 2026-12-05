@@ -56,7 +56,7 @@ POST   /api/sessions/:id/run         {"prompt", "permission_mode": "plan|default
 POST   /api/sessions/:id/runs        asynchronous submission with stable request_id and nullable run_id
 GET    /api/sessions/:id/runs/:request_id
 POST   /api/sessions/:id/runs/:request_id/cancel  cancel only this request's active run
-GET    /api/sessions/:id/permission  {"permission_mode": "..."} — persist session-level mode; emits permission.changed/plan.mode.changed
+POST   /api/sessions/:id/permission  {"permission_mode": "..."} — persist session-level mode; emits permission.changed/plan.mode.changed
 GET    /api/sessions/:id/goals       goals for the session
 GET    /api/sessions/:id/workflows   workflows for the session
 GET    /api/sessions/:id/teams       teams for the session workspace
@@ -117,6 +117,8 @@ GET    /ws
 `POST …/runs` 的旧 `request_id` 仍兼作幂等键，不是独立的 HTTP 追踪 ID。接受回执增加可空 `run_id`；首次接受通常为 `null`，后续可查询。新本地账本指纹包含操作、认证主体及有效提交字段（例如模型覆盖、权限、模拟模式、worktree、附件与输出 schema），而不是只比较 prompt。旧 prompt-only 账本不能证明其余字段等价，重复提交此类旧键会拒绝，但仍可查状态。SDK-only gateway 保留独立的 v1 重试契约。启动恢复只在账本已绑定相同 session/RunId 且存在持久化 canonical 终态时修正为 `succeeded`、`failed` 或 `cancelled`；无法绑定或缺终态则保持结果不确定，不自动执行。
 
 `POST /api/sessions/:id/runs/:request_id/cancel` 在 run-admission 锁内同时检查请求 ledger 与该 session 的活动 cancel token：request 必须属于该 session；只有 ledger 状态为 `running` 且存在活动 run 时才取消。客户端不需要传 `run_id`，服务端从 ledger 解析。响应 `{cancelled:true,session_id,request_id,run_id}`，其中 `run_id` 可能为 `null`（登记后、`run.created` 落盘前）。活动期间重复取消同一 request 幂等；请求已终态时返回 HTTP 409 `conflict: run_not_active`；未知 request 返回 HTTP 404 `not_found: run_request_not_found`，不会静默成功。ledger 为 `interrupted`（包括登记后、RunId 尚未落盘的情况）时按未知/中断语义返回 409，不猜测、不改写历史。取消是协作式的：已经开始的 provider 请求或外部工具副作用不保证被撤销，调用方应检查响应与 canonical history。`POST /api/sessions/:id/cancel` 保留兼容，但它只取消当前活跃 run，不能定位历史 run；需要定位时使用 request-scoped 接口。
+
+`GET /api/approvals`（可带 `?session=`）每项返回 `{id,summary,status,session_id,run_id,capability}`；`run_id` 指向登记该审批的 canonical Run，父会话级审批可能为 `null`。session snapshot 的 `pending_input` 返回 `{request_id,question,options,questions,run_id}`，旧事件省略 `run_id`。审批 resolve 与 input answer 仍要求该 session 存在活动 run；run 已结束时返回 409。
 
 ### Interrupted run 的人工核对流程
 

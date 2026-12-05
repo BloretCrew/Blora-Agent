@@ -96,20 +96,20 @@ and credentials belong to that principal.
 
 ```js
 import { createApplicationBackend } from "@bloret-crew/blora-agent-sdk/application-backend";
-import { createDaemonApplicationAgent } from "@bloret-crew/blora-agent-sdk/daemon-application-agent";
+import { connectDaemonApplicationAgent } from "@bloret-crew/blora-agent-sdk/daemon-application-agent";
 
 const agents = new Map();
 const backend = createApplicationBackend({
   origin: "https://app.example.com",
   dataDirectory: "/srv/private/blora-data",
   authenticate: async request => (await sessions.fromCookie(request))?.userId ?? null,
-  async createAgent(principal) {
+  async createAgent(principal, callbacks) {
     if (!agents.has(principal)) {
-      agents.set(principal, await createDaemonApplicationAgent({
+      agents.set(principal, await connectDaemonApplicationAgent({
         mode: "local",
         endpoint: daemonEndpointFor(principal),
         token: daemonTokenFor(principal),
-      }));
+      }, callbacks));
     }
     return agents.get(principal);
   },
@@ -118,10 +118,13 @@ const backend = createApplicationBackend({
 
 The adapter reads canonical event history in pages and maps a lost or
 `interrupted` outcome to a rejected wait so the application ledger records
-`interrupted`; it never replays a run. `ApplicationRun.wait()` reports status,
-RunId and last sequence, not final text or usage. Daemon approvals and questions
-stay on the daemon's native API: they are not translated into the application
-backend's pending-decision callbacks. This reference adapter does not add device
+`interrupted`; it never replays a run. While a run is active it polls the
+daemon's pending approvals and input and forwards them to
+`onApproval`/`onQuestion`; the same approval or question ID is delivered once,
+decisions are resolved on the daemon, and `close()` denies outstanding
+approvals. Approvals without a run ID belong to a parent session and stay on
+the daemon's native API. `ApplicationRun.wait()` reports status, RunId and last
+sequence, not final text or usage. This reference adapter does not add device
 pairing, revocation or TOTP/2FA.
 
 ## Managed stdio Agent

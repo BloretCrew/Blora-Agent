@@ -18,6 +18,11 @@ export interface DaemonApplicationAgentOptions {
  * Wraps one connected DaemonAgent as the structural agent accepted by
  * `createApplicationBackend({ createAgent })`. Construct one instance per
  * principal; never derive the principal from a request body.
+ *
+ * Pass the `callbacks` supplied to `createAgent` so daemon approvals and
+ * questions are bridged to `onApproval`/`onQuestion` for each active run.
+ * Approvals without a run ID (parent-session decisions) stay on the daemon's
+ * native API and are skipped.
  */
 export class DaemonApplicationAgent implements ApplicationAgent {
   readonly callbacks: ApplicationAgentCallbacks;

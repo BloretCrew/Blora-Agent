@@ -34,14 +34,15 @@ export class DaemonApplicationAgent {
   #pollMs;
   #runTimeoutMs;
   #closed = false;
+  #controllers = new Set();
+  #inflight = new Map();
 
   /**
    * @param daemon Connected DaemonAgent. Build one per principal; identity
    *   must come from the host, never from a request body.
-   * @param callbacks Accepted for createApplicationBackend({ createAgent })
-   *   compatibility. Daemon approvals and questions stay on the daemon's
-   *   native API: approval records do not carry a run ID, so they are not
-   *   translated into onApproval/onQuestion here.
+   * @param callbacks onApproval/onQuestion are bridged to the daemon for the
+   *   lifetime of each run. Approvals whose run_id is null (parent-session
+   *   decisions) stay on the daemon's native API and are skipped here.
    */
   constructor(daemon, callbacks = {}, options = {}) {
     if (!daemon || typeof daemon.listSessions !== "function"
@@ -83,6 +84,16 @@ export class DaemonApplicationAgent {
   async close() {
     if (this.#closed) return;
     this.#closed = true;
+    for (const controller of this.#controllers) controller.abort();
+    this.#controllers.clear();
+    const pending = [...this.#inflight.values()].filter(item => !item.resolved);
+    this.#inflight.clear();
+    await Promise.allSettled(pending.map(item => {
+      item.resolved = true;
+      return item.kind === "approval"
+        ? item.session.resolveApproval(item.id, false)
+        : item.session.answerInput(item.id, null);
+    }));
     this.#daemon.close();
   }
 
@@ -131,46 +142,180 @@ export class DaemonApplicationAgent {
   #run(session, run, requestId) {
     /* eslint-disable-next-line @typescript-eslint/no-this-alias */
     const agent = this;
+    const controller = new AbortController();
+    this.#controllers.add(controller);
+    if (typeof this.callbacks?.onApproval === "function"
+      || typeof this.callbacks?.onQuestion === "function") {
+      void this.#decisionLoop(session, run, requestId, controller);
+    }
     return Object.freeze({
       id: requestId,
       async *events() {
         let cursor = 0;
         let runId = null;
-        for (;;) {
-          const status = await run.status();
-          runId ??= status.run_id ?? null;
-          for (const event of await agent.#historyPage(session, cursor, 100)) {
-            cursor = event.sequence;
-            if (runId !== null && event.run_id === runId) yield event;
+        try {
+          for (;;) {
+            const status = await run.status();
+            runId ??= status.run_id ?? null;
+            for (const event of await agent.#historyPage(session, cursor, 100)) {
+              cursor = event.sequence;
+              if (runId !== null && event.run_id === runId) yield event;
+            }
+            // Emitting nothing for an unbound RunId is deliberate: a canonical
+            // run ID is only trustworthy once the daemon has persisted it.
+            if (TERMINAL.has(status.status)) return;
+            await delay(agent.#pollMs);
           }
-          // Emitting nothing for an unbound RunId is deliberate: a canonical
-          // run ID is only trustworthy once the daemon has persisted it.
-          if (TERMINAL.has(status.status)) return;
-          await delay(agent.#pollMs);
+        } finally {
+          controller.abort();
         }
       },
       async wait() {
-        let status;
         try {
-          status = await run.wait({ timeoutMs: agent.#runTimeoutMs });
-        } catch (error) {
-          throw adapterFailure("daemon run outcome is unknown", "interrupted", error);
+          let status;
+          try {
+            status = await run.wait({ timeoutMs: agent.#runTimeoutMs });
+          } catch (error) {
+            throw adapterFailure("daemon run outcome is unknown", "interrupted", error);
+          }
+          if (status.status === "interrupted") {
+            throw adapterFailure("daemon run outcome is unknown (interrupted)", "interrupted");
+          }
+          return {
+            runId: status.run_id ?? requestId,
+            status: status.status === "succeeded" ? "completed" : status.status,
+            finalText: "",
+            lastSequence: await agent.#lastSequence(session),
+            usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
+          };
+        } finally {
+          controller.abort();
         }
-        if (status.status === "interrupted") {
-          throw adapterFailure("daemon run outcome is unknown (interrupted)", "interrupted");
-        }
-        return {
-          runId: status.run_id ?? requestId,
-          status: status.status === "succeeded" ? "completed" : status.status,
-          finalText: "",
-          lastSequence: await agent.#lastSequence(session),
-          usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
-        };
       },
       async cancel() {
-        return run.cancel();
+        try {
+          return await run.cancel();
+        } finally {
+          controller.abort();
+        }
       },
     });
+  }
+
+  async #decisionLoop(session, run, requestId, controller) {
+    const seenApprovals = new Set();
+    const seenQuestions = new Set();
+    try {
+      while (!controller.signal.aborted && !this.#closed) {
+        let status;
+        try {
+          status = await run.status();
+        } catch {
+          return;
+        }
+        if (TERMINAL.has(status.status)) return;
+        const canonicalRunId = status.run_id ?? null;
+        if (typeof this.callbacks.onApproval === "function") {
+          try {
+            const approvals = await session.pendingApprovals();
+            for (const approval of Array.isArray(approvals) ? approvals : []) {
+              if (controller.signal.aborted || this.#closed) return;
+              if (approval?.status !== "pending" || approval.session_id !== session.id) continue;
+              // A null run ID is a parent-session decision; leave it native.
+              if (approval.run_id === null || approval.run_id === undefined) continue;
+              // Never attribute an old run's approval to the current run.
+              if (canonicalRunId === null || approval.run_id !== canonicalRunId) continue;
+              if (seenApprovals.has(approval.id)) continue;
+              seenApprovals.add(approval.id);
+              void this.#handleApproval(session, approval, requestId);
+            }
+          } catch {}
+        }
+        if (typeof this.callbacks.onQuestion === "function") {
+          try {
+            const snapshot = await session.snapshot();
+            const input = snapshot?.pending_input;
+            if (input && typeof input.request_id === "string"
+              && !seenQuestions.has(input.request_id)) {
+              if (input.run_id == null
+                || (canonicalRunId !== null && input.run_id === canonicalRunId)) {
+                seenQuestions.add(input.request_id);
+                void this.#handleQuestion(session, run, input, requestId);
+              }
+            }
+          } catch {}
+        }
+        try {
+          await delay(this.#pollMs, undefined, { signal: controller.signal });
+        } catch {
+          return;
+        }
+      }
+    } finally {
+      this.#controllers.delete(controller);
+    }
+  }
+
+  async #handleApproval(session, approval, runId) {
+    const key = `${session.id}\u0000approval\u0000${approval.id}`;
+    const entry = { session, kind: "approval", id: approval.id, resolved: false };
+    this.#inflight.set(key, entry);
+    let allow = false;
+    try {
+      if (!this.#closed) {
+        allow = (await this.callbacks.onApproval({
+          sessionId: session.id,
+          runId,
+          approvalId: approval.id,
+          capability: approval.capability,
+        })) === true;
+      }
+    } catch {
+      allow = false;
+    }
+    if (this.#closed) allow = false;
+    if (entry.resolved) return;
+    entry.resolved = true;
+    this.#inflight.delete(key);
+    try {
+      await session.resolveApproval(approval.id, allow);
+    } catch {
+      // A 409 means the run already ended; never retry or escalate.
+    }
+  }
+
+  async #handleQuestion(session, run, input, runId) {
+    const key = `${session.id}\u0000question\u0000${input.request_id}`;
+    const entry = { session, kind: "question", id: input.request_id, resolved: false };
+    this.#inflight.set(key, entry);
+    let answer = null;
+    try {
+      if (!this.#closed) {
+        const status = await run.status();
+        if (TERMINAL.has(status.status)) return;
+        const result = await this.callbacks.onQuestion({
+          sessionId: session.id,
+          runId,
+          requestId: input.request_id,
+          question: typeof input.question === "string" ? input.question : "",
+          options: Array.isArray(input.options) ? input.options : [],
+          questions: Array.isArray(input.questions) ? input.questions : [],
+        });
+        answer = typeof result === "string" ? result : null;
+      }
+    } catch {
+      answer = null;
+    } finally {
+      this.#inflight.delete(key);
+    }
+    if (this.#closed) answer = null;
+    if (entry.resolved) return;
+    entry.resolved = true;
+    try {
+      await session.answerInput(input.request_id, answer);
+    } catch {
+      // A 409 means the run already ended; never retry or escalate.
+    }
   }
 
   async #lastSequence(session) {

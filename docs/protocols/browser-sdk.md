@@ -92,9 +92,15 @@ A reference adapter is available from
 `DaemonAgent` per principal, pages canonical event history with contiguous
 sequences, and maps a lost or `interrupted` daemon outcome to a rejected wait so
 the application ledger records `interrupted` instead of replaying. It reports
-status, RunId and last sequence in `wait()`, not final text or usage. Daemon
-approvals and questions remain on the daemon's native API because they do not
-carry a RunId; they are not forwarded to `onApproval`/`onQuestion`.
+status, RunId and last sequence in `wait()`, not final text or usage.
+
+While a run is active the adapter polls the daemon's pending approvals and
+input and forwards them to `onApproval`/`onQuestion`, resolving each decision on
+the daemon. The same approval or question ID is delivered to the callback only
+once, different decisions proceed concurrently, approvals whose `run_id` does
+not match the current canonical run are ignored, and approvals without a RunId
+(parent-session decisions) stay on the daemon's native API. Closing the adapter
+stops polling and denies outstanding approvals.
 
 Cancellation is cooperative. It does not guarantee that an already-started
 provider request or external tool side effect is undone. Device pairing,

@@ -269,6 +269,42 @@ export class DaemonAgent {
         }
         return this.#json(`${path}/events/history?after=${cursor}&limit=${limit}`);
       },
+      pendingApprovals: async () => {
+        if (this.#remote) {
+          throw new DaemonError(
+            "Remote SDK gateway does not expose approvals",
+            undefined, undefined, "unsupported_capability",
+          );
+        }
+        return this.#json(`/api/approvals?session=${segment(id)}`);
+      },
+      resolveApproval: async (approvalId, allow) => {
+        if (this.#remote) {
+          throw new DaemonError(
+            "Remote SDK gateway does not expose approvals",
+            undefined, undefined, "unsupported_capability",
+          );
+        }
+        if (typeof allow !== "boolean") throw new DaemonError("allow must be a boolean");
+        return this.#json(`/api/approvals/${segment(approvalId)}/resolve`, {
+          method: "POST", body: { allow },
+        });
+      },
+      answerInput: async (requestId, answer) => {
+        if (this.#remote) {
+          throw new DaemonError(
+            "Remote SDK gateway does not expose questions",
+            undefined, undefined, "unsupported_capability",
+          );
+        }
+        if (typeof requestId !== "string" || !requestId) {
+          throw new DaemonError("requestId must be a non-empty string");
+        }
+        if (answer !== null && typeof answer !== "string") {
+          throw new DaemonError("answer must be a string or null");
+        }
+        return this.#json(`${path}/input`, { method: "POST", body: { request_id: requestId, answer } });
+      },
       events: options => this.#events(path, options),
     });
   }

@@ -1450,6 +1450,14 @@ async fn interrupted_pending_approval_is_visible_but_cannot_be_resolved() {
     let approvals: serde_json::Value = serde_json::from_str(&list_body).unwrap();
     assert_eq!(approvals.as_array().unwrap().len(), 1);
     assert_eq!(approvals[0]["status"], "pending");
+    assert_eq!(
+        approvals[0]["run_id"].as_str(),
+        approval.run_id.as_ref().map(|run_id| run_id.as_str())
+    );
+    assert_eq!(
+        approvals[0]["capability"].as_str(),
+        Some(approval.capability.as_str())
+    );
 
     let (resolve_status, _, resolve_body) = daemon_harness
         .request(
@@ -1639,6 +1647,7 @@ async fn interrupted_pending_input_remains_visible_but_cannot_be_answered() {
     let snapshot: serde_json::Value = serde_json::from_str(&snapshot_body).unwrap();
     assert_eq!(snapshot["run_status"], "interrupted");
     assert_eq!(snapshot["pending_input"]["request_id"], "ask_interrupted");
+    assert_eq!(snapshot["pending_input"]["run_id"], run_id.to_string());
 
     let (answer_status, _, answer_body) = daemon_harness
         .request(
@@ -3026,6 +3035,7 @@ async fn input_endpoint_answers_open_question_and_exposes_state() {
         .await;
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["pending_input"]["question"], "Ship it?");
+    assert_eq!(json["pending_input"]["run_id"], run.to_string());
     assert_eq!(json["run_status"], "waiting_input");
     let transcript = json["transcript"].as_array().unwrap();
     let question = transcript
