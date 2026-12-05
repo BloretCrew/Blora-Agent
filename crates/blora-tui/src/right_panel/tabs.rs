@@ -45,10 +45,21 @@ pub(super) fn draw(
             style
         };
         let reserve = if *tab == Tab::Info { 0 } else { 2 };
-        let label = if *tab == Tab::Chat {
+        let icon = match tab {
+            Tab::Info => "ⓘ ",
+            Tab::Files => "▤ ",
+            Tab::Terminal => ">_ ",
+            Tab::Chat => "◉ ",
+        };
+        let raw_label = if *tab == Tab::Chat {
             chat.map(SideChat::title).unwrap_or_else(|| tab.label())
         } else {
             tab.label()
+        };
+        let label = if !mobile && rect.width >= 8 {
+            format!("{icon}{raw_label}")
+        } else {
+            raw_label
         };
         frame.render_widget(
             Paragraph::new(layout::clip(

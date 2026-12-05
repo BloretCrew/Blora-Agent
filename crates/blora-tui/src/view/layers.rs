@@ -12,11 +12,84 @@ pub fn snapshot_region(source: &ratatui::buffer::Buffer, rect: Rect) -> ratatui:
 }
 
 pub fn copy_region(source: &ratatui::buffer::Buffer, target: &mut ratatui::buffer::Buffer) {
-    let area = source.area.intersection(target.area);
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            target[(x, y)] = source[(x, y)].clone();
+    copy_region_offset(source, target, 0);
+}
+
+/// Copy `source` into `target` shifted vertically by `dy` rows, clipping to `target.area`.
+pub fn copy_region_offset(
+    source: &ratatui::buffer::Buffer,
+    target: &mut ratatui::buffer::Buffer,
+    dy: i16,
+) {
+    let src_area = source.area;
+    let dst_bounds = target.area;
+    for y in src_area.y..src_area.bottom() {
+        let Some(dst_y) = i32::from(y)
+            .checked_add(i32::from(dy))
+            .and_then(|v| u16::try_from(v).ok())
+        else {
+            continue;
+        };
+        if dst_y < dst_bounds.y || dst_y >= dst_bounds.bottom() {
+            continue;
         }
+        let x_start = src_area.x.max(dst_bounds.x);
+        let x_end = src_area.right().min(dst_bounds.right());
+        for x in x_start..x_end {
+            target[(x, dst_y)] = source[(x, y)].clone();
+        }
+    }
+}
+
+/// Paint a soft 2-column right and 1-row bottom drop shadow under `rect`, scaled by `weight`.
+pub fn paint_drop_shadow(
+    buffer: &mut ratatui::buffer::Buffer,
+    rect: Rect,
+    weight: f64,
+    theme: &Theme,
+) {
+    let w = weight.clamp(0.0, 1.0);
+    if w <= 0.05 || rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let retain = 1.0 - 0.36 * w;
+    let right_shadow = Rect::new(
+        rect.right(),
+        rect.y.saturating_add(1),
+        2,
+        rect.height.saturating_sub(1),
+    )
+    .intersection(buffer.area);
+    let bottom_shadow = Rect::new(
+        rect.x.saturating_add(2),
+        rect.bottom(),
+        rect.width,
+        1,
+    )
+    .intersection(buffer.area);
+    let shade = |buf: &mut ratatui::buffer::Buffer, area: Rect| {
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let Some(cell) = buf.cell_mut((x, y)) else {
+                    continue;
+                };
+                let default_bg = if theme.bg == Color::Reset {
+                    Color::Rgb(24, 24, 28)
+                } else {
+                    theme.bg
+                };
+                let bg = color_rgb(cell.bg, default_bg);
+                let darken = |c: u8| (f64::from(c) * (0.62 + 0.38 * retain)).round() as u8;
+                cell.bg = Color::Rgb(darken(bg.0), darken(bg.1), darken(bg.2));
+            }
+        }
+        blend_region(buf, area, retain, theme);
+    };
+    if !right_shadow.is_empty() {
+        shade(buffer, right_shadow);
+    }
+    if !bottom_shadow.is_empty() {
+        shade(buffer, bottom_shadow);
     }
 }
 

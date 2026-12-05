@@ -1,7 +1,7 @@
 use crossterm::event::KeyCode;
 use std::time::{Duration, Instant};
 
-pub const SCROLL_ANIMATION_DURATION: Duration = Duration::from_millis(180);
+pub const SCROLL_ANIMATION_DURATION: Duration = Duration::from_millis(220);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollAction {
@@ -51,7 +51,7 @@ impl ScrollAnimation {
         let t = (now.saturating_duration_since(started).as_secs_f64()
             / SCROLL_ANIMATION_DURATION.as_secs_f64())
         .clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - t).powi(3);
+        let eased = 1.0 - (1.0 - t).powi(4);
         (self.from as f64 + (self.to as f64 - self.from as f64) * eased)
             .round()
             .max(0.0) as usize

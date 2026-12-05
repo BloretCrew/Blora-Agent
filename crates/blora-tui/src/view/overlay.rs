@@ -48,13 +48,29 @@ pub(super) fn render_approval(
         width: u16::try_from(deny_text.width()).unwrap_or(6),
         height: 1,
     });
+    let allow_hovered = hits
+        .allow
+        .is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row)));
+    let deny_hovered = hits
+        .deny
+        .is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row)));
+    let allow_style = if allow_hovered {
+        theme.sage_bold().bg(theme.bg_select)
+    } else {
+        theme.sage_bold()
+    };
+    let deny_style = if deny_hovered {
+        theme.fg(theme.rust).add_modifier(Modifier::BOLD).bg(theme.bg_select)
+    } else {
+        theme.fg(theme.rust).add_modifier(Modifier::BOLD)
+    };
     let line = Line::from(vec![
-        Span::styled("!  ", theme.fg(theme.amber).add_modifier(Modifier::BOLD)),
+        Span::styled("⚠  ", theme.fg(theme.amber).add_modifier(Modifier::BOLD)),
         Span::styled(summary, theme.fg(theme.amber)),
         Span::styled("   ", theme.mute()),
-        Span::styled(allow_text, theme.sage_bold()),
+        Span::styled(allow_text, allow_style),
         Span::styled("   ", theme.mute()),
-        Span::styled(deny_text, theme.fg(theme.rust).add_modifier(Modifier::BOLD)),
+        Span::styled(deny_text, deny_style),
     ]);
     frame.render_widget(
         Paragraph::new(line).style(Style::default().bg(theme.bg_raised)),
@@ -108,7 +124,7 @@ pub(super) fn render_slash(
                 let abs = start + idx;
                 let selected = abs == model.slash_selected;
                 let hovered = hover_row == Some(idx);
-                let prefix = if selected { "❯ " } else { "  " };
+                let prefix = if selected { "▌ " } else { "  " };
                 let label = pad_right(&slash_label(cmd), label_w);
                 hits.slash_rows.push((
                     Rect {
@@ -124,9 +140,15 @@ pub(super) fn render_slash(
                 } else {
                     theme.bg_raised
                 };
+                let prefix_style = if selected {
+                    theme.rose_bold().bg(bg)
+                } else {
+                    theme.mute().bg(bg)
+                };
                 ListItem::new(Line::from(vec![
+                    Span::styled(prefix, prefix_style),
                     Span::styled(
-                        format!("{prefix}{label}"),
+                        label,
                         theme.fg(theme.sage).add_modifier(Modifier::BOLD).bg(bg),
                     ),
                     Span::styled("  ", Style::default().bg(bg)),

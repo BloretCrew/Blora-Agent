@@ -114,14 +114,29 @@ pub fn render_composer(
     } else {
         model.provider
     };
+    let perm_style = match model.permission_mode {
+        PermissionMode::Ask => theme.fg(theme.amber),
+        PermissionMode::Plan => theme.dim(),
+        _ => theme.fg(theme.sage),
+    };
+    let model_label = if inner.width < 60 {
+        model_name.to_owned()
+    } else {
+        format!("◈ {model_name}")
+    };
+    let perm_label = if inner.width < 60 {
+        perm
+    } else {
+        format!("◎ {perm}")
+    };
     let mut line = Line::default();
     if inner.width < 60 {
-        hits.toggle_approve = chrome_item(&mut line, info, "", &perm, theme.dim(), false);
+        hits.toggle_approve = chrome_item(&mut line, info, "", &perm_label, perm_style, false);
         let model_hit = chrome_item(
             &mut line,
             info,
             " · ",
-            model_name,
+            &model_label,
             theme.fg(theme.sage),
             true,
         );
@@ -130,18 +145,19 @@ pub fn render_composer(
         let model_area = Rect::new(
             info.x,
             info.y,
-            info.width.saturating_sub(perm.width() as u16 + 3),
+            info.width.saturating_sub(perm_label.width() as u16 + 3),
             info.height,
         );
         hits.provider_target = chrome_item(
             &mut line,
             model_area,
             "",
-            model_name,
+            &model_label,
             theme.fg(theme.sage),
             true,
         );
-        hits.toggle_approve = chrome_item(&mut line, info, " · ", &perm, theme.dim(), false);
+        hits.toggle_approve =
+            chrome_item(&mut line, info, " · ", &perm_label, perm_style, false);
         if let Some(provider_hit) =
             chrome_item(&mut line, info, " · ", provider, theme.mute(), true)
         {
@@ -227,6 +243,19 @@ pub fn render_hints(
             format!("{key} {label}")
         };
         if let Some(rect) = chrome_item(&mut line, inner, "  ", &text, theme.dim(), false) {
+            let hovered = model
+                .pointer
+                .is_some_and(|(col, row)| contains(rect, col, row));
+            if let Some(last) = line.spans.last_mut() {
+                if let Some((cap, desc)) = last.content.split_once(' ').map(|(a, b)| (a.to_owned(), b.to_owned())) {
+                    let bg = if hovered { theme.bg_select } else { theme.bg_raised };
+                    let cap_style = theme.fg(theme.text).bg(bg);
+                    let desc_style = if hovered { theme.fg(theme.text).bg(theme.bg_select) } else { theme.mute() };
+                    last.content = std::borrow::Cow::Owned(cap);
+                    last.style = cap_style;
+                    line.spans.push(Span::styled(format!(" {desc}"), desc_style));
+                }
+            }
             hits.hints.push((rect, *action));
         }
     }

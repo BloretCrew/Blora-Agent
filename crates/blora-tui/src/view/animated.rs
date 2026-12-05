@@ -4,8 +4,9 @@
 //! Animated modal rendering and cached layer composition.
 
 use super::{
-    DialogId, FrameModel, HitMap, Theme, TranscriptCache, blend_region, copy_region, dim_region,
-    draw, ease_backdrop_weight, render_layer, retheme_layer, snapshot_region,
+    DialogId, FrameModel, HitMap, Theme, TranscriptCache, blend_region, copy_region_offset,
+    dim_region, draw, ease_backdrop_weight, paint_drop_shadow, render_layer, retheme_layer,
+    snapshot_region,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -82,9 +83,17 @@ pub fn draw_animated(
             }
             let rect: Rect = layer.area;
             let weight = visual.weight(now).clamp(0.0, 1.0);
+            let dy = ((1.0 - weight) * 2.0).round() as i16;
+            let shifted_rect = Rect::new(
+                rect.x,
+                rect.y.saturating_add(dy.max(0) as u16),
+                rect.width,
+                rect.height,
+            );
+            paint_drop_shadow(frame.buffer_mut(), shifted_rect, weight, &theme);
             let retain = (0.72_f64.powf(above.max(0.0)) * (0.35 + 0.65 * weight)).max(0.35);
             blend_region(&mut layer, rect, retain, &theme);
-            copy_region(&layer, frame.buffer_mut());
+            copy_region_offset(&layer, frame.buffer_mut(), dy);
         }
         hits = layer_hits;
     }

@@ -14,6 +14,9 @@ const APP_JS: &str = include_str!("../../../web/app.js");
 const ONBOARDING_JS: &str = include_str!("../../../web/onboarding.js");
 const IMAGINE_JS: &str = include_str!("../../../web/imagine.js");
 const APP_CSS: &str = include_str!("../../../web/app.css");
+const LIQUID_CSS: &str = include_str!("../../../web/liquid.css");
+const LIQUID_JS: &str = include_str!("../../../web/liquid.js");
+const RIGHT_PANEL_JS: &str = include_str!("../../../web/right-panel.js");
 pub(super) const THINKING_ORBS_ENGINE: &str =
     include_str!("../../../web/vendor/thinking-orbs.engine.js");
 pub(super) const THINKING_ORBS_HOST: &str = include_str!("../../../web/thinking-orbs-host.js");
@@ -36,6 +39,18 @@ pub(super) async fn imagine_js() -> Response {
 
 pub(super) async fn app_css() -> Response {
     css(APP_CSS)
+}
+
+pub(super) async fn liquid_css() -> Response {
+    css(LIQUID_CSS)
+}
+
+pub(super) async fn liquid_js() -> Response {
+    js(LIQUID_JS)
+}
+
+pub(super) async fn right_panel_js() -> Response {
+    js(RIGHT_PANEL_JS)
 }
 
 pub(super) async fn thinking_orbs_engine() -> Response {

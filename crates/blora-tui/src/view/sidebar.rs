@@ -262,7 +262,13 @@ fn sidebar_row(
         theme.base().bg(theme.bg_raised)
     };
     let text = ellipsize(&sanitize_title(text), area.width.saturating_sub(3) as usize);
-    let marker = if selected { "›" } else { " " };
+    let marker = if selected {
+        "▸"
+    } else if hovered {
+        "·"
+    } else {
+        " "
+    };
     frame.render_widget(
         Paragraph::new(format!("{marker} {text}")).style(style),
         area,
@@ -298,7 +304,7 @@ pub fn render_sidebar(
     sidebar_row(
         frame,
         row(3),
-        &i18n::tr("sidebar.new", "新建会话"),
+        &format!("+ {}", i18n::tr("sidebar.new", "新建会话")),
         Some(Hit::Hint(HintAction::New)),
         false,
         model,
@@ -308,7 +314,7 @@ pub fn render_sidebar(
     sidebar_row(
         frame,
         row(4),
-        &i18n::tr("sidebar.search", "搜索会话"),
+        &format!("⌕ {}", i18n::tr("sidebar.search", "搜索会话")),
         Some(Hit::SessionPicker),
         false,
         model,
@@ -318,7 +324,7 @@ pub fn render_sidebar(
     sidebar_row(
         frame,
         row(6),
-        &format!("{} ›", i18n::tr("sidebar.projects", "项目")),
+        &format!("⌂ {} ›", i18n::tr("sidebar.projects", "项目")),
         Some(Hit::ProjectPicker),
         false,
         model,
@@ -373,7 +379,7 @@ pub fn render_sidebar(
     sidebar_row(
         frame,
         row(8 + project_height as u16),
-        &i18n::tr("sidebar.recent", "最近会话"),
+        &format!("◷ {}", i18n::tr("sidebar.recent", "最近会话")),
         None,
         false,
         model,

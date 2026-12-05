@@ -115,13 +115,15 @@ pub fn render_header(
         Span::styled(format!("⟲{compactions} "), theme.fg(color))
     });
     let right = if model.running {
+        const BRAILLE: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let braille = BRAILLE[(model.tick as usize) % BRAILLE.len()];
         let mut line = Line::from(Span::styled(
             if compact {
-                spinner(model.tick).to_string()
+                format!("{}{braille}", spinner(model.tick))
             } else {
-                format!("{}  running", spinner(model.tick))
+                format!("{} {braille} running", spinner(model.tick))
             },
-            theme.fg(theme.sage),
+            theme.sage_bold(),
         ));
         if let Some(badge) = compaction_badge.clone() {
             line.spans.insert(0, badge);
@@ -169,15 +171,32 @@ pub fn render_header(
         1,
     );
     let mut left = Line::default();
+    let hover_bg = |rect: Option<Rect>, base: Style| -> Style {
+        if rect.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row))) {
+            base.bg(theme.bg_select).add_modifier(Modifier::BOLD)
+        } else {
+            base
+        }
+    };
     let harness = model.projection.map(|p| p.harness).unwrap_or_default();
+    let harness_label = if compact {
+        harness.display_name().to_owned()
+    } else {
+        format!("✦ {}", harness.display_name())
+    };
     hits.harness = header_item(
         &mut left,
         left_area,
         separator,
-        harness.display_name(),
+        &harness_label,
         theme.rose_bold(),
         true,
     );
+    if hits.harness.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row))) {
+        if let Some(last) = left.spans.last_mut() {
+            last.style = hover_bg(hits.harness, theme.rose_bold());
+        }
+    }
     if inner.width < 60 {
         hits.session_picker = header_item(
             &mut left,
@@ -196,6 +215,11 @@ pub fn render_header(
         theme.fg(theme.sage),
         true,
     );
+    if hits.mode.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row))) {
+        if let Some(last) = left.spans.last_mut() {
+            last.style = hover_bg(hits.mode, theme.fg(theme.sage));
+        }
+    }
     let navigation = format!("‹ {counter} ›");
     if let Some(nav) = header_item(
         &mut left,
@@ -208,14 +232,24 @@ pub fn render_header(
         hits.prev_session = Some(Rect::new(nav.x, nav.y, 1, 1));
         hits.next_session = Some(Rect::new(nav.right() - 1, nav.y, 1, 1));
     }
+    let project_label = if compact {
+        project_name.to_owned()
+    } else {
+        format!("⌂ {project_name}")
+    };
     hits.project_picker = header_item(
         &mut left,
         left_area,
         separator,
-        project_name,
+        &project_label,
         theme.fg(theme.sage),
         true,
     );
+    if hits.project_picker.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row))) {
+        if let Some(last) = left.spans.last_mut() {
+            last.style = hover_bg(hits.project_picker, theme.fg(theme.sage));
+        }
+    }
     if hits.session_picker.is_none() {
         hits.session_picker = header_item(
             &mut left,
@@ -233,15 +267,23 @@ pub fn render_header(
         } else {
             hits.context_usage = Some(rect);
         }
-        frame.render_widget(Paragraph::new(right).style(theme.base()), rect);
+        let right_hovered = model.pointer.is_some_and(|(col, row)| contains(rect, col, row));
+        let right_style = if right_hovered {
+            theme.base().bg(theme.bg_select)
+        } else {
+            theme.base()
+        };
+        frame.render_widget(Paragraph::new(right).style(right_style), rect);
     }
     if !compact {
-        if let Some(git_text) = model.git_status.map(git_indicator_text) {
+        if let Some(git_raw) = model.git_status.map(git_indicator_text) {
+            let git_text = format!("⎇ {git_raw}");
             if let Some(git_rect) = git_header_rect(inner, rect, git_text.width()) {
                 if usize::from(git_rect.x - inner.x) >= left.width() + 2 {
                     hits.git_status = Some(git_rect);
+                    let git_style = hover_bg(hits.git_status, theme.fg(theme.sage));
                     frame.render_widget(
-                        Paragraph::new(Line::from(Span::styled(git_text, theme.fg(theme.sage))))
+                        Paragraph::new(Line::from(Span::styled(git_text, git_style)))
                             .style(theme.base()),
                         git_rect,
                     );

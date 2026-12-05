@@ -16,6 +16,9 @@
           if (saved && t.indexOf(saved) !== -1) s = saved;
           var storedScheme = localStorage.getItem("blora-color-scheme");
           if (storedScheme === "dark" || storedScheme === "light") c = storedScheme;
+          if (localStorage.getItem("blora-reduce-motion") === "true") {
+            r.setAttribute("data-reduce-motion", "true");
+          }
         } catch (e) {}
         r.setAttribute("data-blora-theme", s);
         r.setAttribute("data-blora-color-scheme", c);
@@ -29,8 +32,11 @@
     <link rel="stylesheet" href="/vendor/theming.css" />
     <link rel="stylesheet" href="/vendor/markdown.css" />
     <link rel="stylesheet" href="/app.css" />
+    <link rel="stylesheet" href="/liquid.css" />
   </head>
   <body class="blora-page blora-scope">
+    <div id="ba-wallpaper" class="ba-wallpaper" aria-hidden="true"></div>
+    <div id="toast-stack" class="ba-toast-stack" aria-live="polite"></div>
     <section id="view-onboarding" class="ba-onboarding" hidden aria-labelledby="onboarding-title">
       <div class="ba-onboarding__shell">
         <div class="ba-onboarding__card">
@@ -108,10 +114,26 @@
         </div>
       </blora-sidebar-layout-sidebar>
       <blora-sidebar-layout-content>
+        <div class="ba-workspace-frame">
         <main class="ba-shell">
-          <header class="ba-toolbar">
+          <div class="ba-header-capsules">
+          <header class="ba-toolbar liq-glass-bar">
             <div class="ba-toolbar__identity">
-              <h1 id="session-title">Blora</h1>
+              <div class="ba-toolbar__top-row">
+                <h1 id="session-title">Blora</h1>
+                <div class="ba-session-pager" id="session-pager" aria-label="会话切换">
+                  <button type="button" id="session-prev" title="上一会话 ([)" aria-label="上一会话">‹</button>
+                  <span class="ba-session-pager__count" id="session-counter">0/0</span>
+                  <button type="button" id="session-next" title="下一会话 (])" aria-label="下一会话">›</button>
+                </div>
+                <button type="button" class="ba-header-pill" id="compaction-badge" hidden title="上下文压缩次数">⟲ 0</button>
+                <button type="button" class="ba-header-pill" id="context-gauge-btn" data-workbench="context" title="上下文用量与统计">
+                  <span class="ba-context-gauge" id="context-gauge" data-level="ok">
+                    <span class="ba-context-gauge__cells" aria-hidden="true"></span>
+                    <span class="ba-context-gauge__pct">0%</span>
+                  </span>
+                </button>
+              </div>
               <p id="session-breadcrumb" class="ba-toolbar__path ba-toolbar__breadcrumb" hidden></p>
               <p class="ba-toolbar__path" id="session-path"></p>
               <p class="ba-toolbar__path" id="session-usage"></p>
@@ -132,8 +154,9 @@
               <button type="button" class="blora-button" data-variant="ghost" data-size="sm" id="export-session">导出</button>
               <blora-spinner id="page-loading" label="加载中" hidden></blora-spinner>
             </div>
+            <button type="button" class="ba-header-pill" id="toggle-right-panel" aria-expanded="false" aria-controls="right-panel" title="切换右侧面板">◧ 面板</button>
           </header>
-          <nav class="ba-workbench" aria-label="会话工作台">
+          <nav class="ba-workbench liq-glass-bar" aria-label="会话工作台">
             <div class="ba-workbench__status">
               <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-workbench="harness" data-status="harness">内核 · 未选择</button>
               <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-workbench="model" data-status="model">模型 · 未选择</button>
@@ -142,7 +165,7 @@
             </div>
             <details class="ba-workbench__more">
               <summary class="blora-button" data-variant="ghost" data-size="sm">更多</summary>
-              <div class="ba-workbench__menu">
+              <div class="ba-workbench__menu liq-glass-menu">
                 <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-workbench="session">会话</button>
                 <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-workbench="project">项目 / 目录</button>
                 <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-workbench="mode">工作模式</button>
@@ -158,6 +181,7 @@
               </div>
             </details>
           </nav>
+          </div>
           <blora-alert id="page-alert" variant="danger" hidden></blora-alert>
           <section id="view-session" class="ba-session ba-session--empty">
             <div class="ba-hero" id="session-hero">
@@ -171,7 +195,7 @@
                 <button type="button" class="ba-chip" data-prompt="找出可以安全改进的测试缺口">检查测试</button>
               </div>
             </div>
-            <div class="ba-thread-wrap">
+            <div class="ba-thread-wrap ba-content-sheet">
               <div id="session-plan" hidden></div>
               <section id="subagents" class="ba-subagents" aria-labelledby="agents-panel-title" hidden>
                 <details class="ba-agents" id="agents-panel">
@@ -204,8 +228,10 @@
                 回到底部
               </button>
             </div>
-            <form class="ba-composer" id="composer">
-              <div id="slash-menu" class="ba-slash" hidden role="listbox" aria-label="斜杠命令"></div>
+            <form class="ba-composer liq-glass-bar" id="composer">
+              <div id="slash-menu" class="ba-slash liq-glass-menu" hidden role="listbox" aria-label="斜杠命令"></div>
+              <div id="mentions-menu" class="ba-mentions liq-glass-menu" hidden role="listbox" aria-label="引用文件或会话"></div>
+              <div id="composer-attachments" class="ba-composer__attachments" hidden></div>
               <canvas
                 id="work-orb"
                 class="ba-work-orb"
@@ -218,9 +244,11 @@
                 class="blora-textarea"
                 id="prompt"
                 rows="2"
-                placeholder="要在这个工作区做什么？输入 / 查看命令"
+                placeholder="要在这个工作区做什么？输入 / 查看命令，@ 引用文件或会话"
               ></textarea>
               <div class="ba-composer__bar">
+                <input type="file" id="attach-file-input" multiple hidden />
+                <button type="button" class="blora-button" data-variant="ghost" data-size="sm" id="attach-file-btn" title="添加附件（或拖拽/粘贴图片）">📎 附件</button>
                 <label class="ba-perm ba-imagine-only" hidden>
                   <span>画幅</span>
                   <select id="imagine-aspect" class="blora-input">
@@ -260,9 +288,24 @@
                 </label>
                 <button type="submit" class="blora-button" data-variant="primary" data-icon="send" id="send">发送</button>
               </div>
+              <div class="ba-composer__meta-row">
+                <div class="ba-composer__tui-meta">
+                  <button type="button" id="composer-meta-model" data-workbench="model">◈ 默认模型</button>
+                  <button type="button" id="composer-meta-perm" data-workbench="permission">◎ 默认确认</button>
+                  <button type="button" id="composer-meta-provider" data-workbench="provider">Blora</button>
+                </div>
+                <div class="ba-hints-bar" id="hints-bar">
+                  <button type="button" class="ba-hint-btn" data-hint="send">⏎ 发送</button>
+                  <button type="button" class="ba-hint-btn" data-hint="slash">/ 命令</button>
+                  <button type="button" class="ba-hint-btn" data-hint="mention">@ 引用</button>
+                  <button type="button" class="ba-hint-btn" data-hint="prev-session">‹ 上个</button>
+                  <button type="button" class="ba-hint-btn" data-hint="next-session">下个 ›</button>
+                  <button type="button" class="ba-hint-btn" data-hint="new-session">^n 新建</button>
+                </div>
+              </div>
             </form>
           </section>
-          <section id="view-tasks" hidden>
+          <section id="view-tasks" class="ba-content-sheet" hidden>
             <form class="ba-task-form" id="task-form">
               <blora-field label="任务标题" name="title" required>
                 <input class="blora-input" id="task-title" maxlength="80" />
@@ -281,21 +324,21 @@
             <blora-empty id="task-empty" hidden title="没有后台任务" description="用上方表单排队。"></blora-empty>
             <blora-empty id="task-page-empty" title="没有任务" description="排队一个后台任务，或给会话加 cron。"></blora-empty>
           </section>
-          <section id="view-approvals" hidden>
+          <section id="view-approvals" class="ba-content-sheet" hidden>
             <div id="approval-page-list" class="blora-list"></div>
             <div id="approval-list" class="blora-list" hidden></div>
             <blora-empty id="approval-empty" hidden title="没有待审批" description="写入和命令会在这里请求确认。"></blora-empty>
             <blora-empty id="approval-page-empty" title="没有待审批" description="写入和命令会在这里列出。"></blora-empty>
           </section>
-          <section id="view-timeline" hidden>
+          <section id="view-timeline" class="ba-content-sheet" hidden>
             <div id="timeline-list" class="blora-list"></div>
             <blora-empty id="timeline-empty" title="没有事件" description="打开会话后再查看回放时间线。"></blora-empty>
           </section>
-          <section id="view-artifacts" hidden>
+          <section id="view-artifacts" class="ba-content-sheet" hidden>
             <div id="artifact-list" class="blora-list"></div>
             <blora-empty id="artifact-empty" title="没有产物" description="压缩上下文后会出现摘要产物。"></blora-empty>
           </section>
-          <section id="view-workspace" hidden>
+          <section id="view-workspace" class="ba-content-sheet" hidden>
             <p class="ba-toolbar__path" id="workspace-path"></p>
             <h2 class="ba-section__title">Git</h2>
             <pre class="ba-pre" id="workspace-git"></pre>
@@ -305,7 +348,7 @@
             <h2 class="ba-section__title">文件内容</h2>
             <pre class="ba-pre" id="workspace-file"></pre>
           </section>
-          <section id="view-settings" hidden>
+          <section id="view-settings" class="ba-content-sheet" hidden>
             <div class="ba-settings">
               <h2 class="ba-section__title">账号与引导</h2>
               <p id="settings-account" role="status"></p>
@@ -333,17 +376,41 @@
             </div>
           </section>
         </main>
+        <div id="right-panel-resizer" class="ba-resizer" hidden role="separator" aria-orientation="vertical" aria-label="调整右侧面板宽度"></div>
+        <aside id="right-panel" class="ba-right-panel liq-glass" hidden aria-label="右侧面板">
+          <div class="ba-right-panel__head">
+            <div class="ba-droplet-track" id="rp-tabs" role="tablist" aria-label="面板视图">
+              <span class="ba-droplet-indicator" aria-hidden="true"></span>
+              <button type="button" class="ba-droplet-tab" role="tab" data-rp-tab="info" aria-selected="true">ⓘ 信息</button>
+              <button type="button" class="ba-droplet-tab" role="tab" data-rp-tab="files" aria-selected="false">▤ 文件</button>
+              <button type="button" class="ba-droplet-tab" role="tab" data-rp-tab="terminal" aria-selected="false">&gt;_ 终端</button>
+              <button type="button" class="ba-droplet-tab" role="tab" data-rp-tab="chat" aria-selected="false">◉ 侧聊</button>
+              <button type="button" class="ba-droplet-tab" role="tab" data-rp-tab="agents" aria-selected="false">子代理</button>
+            </div>
+            <button type="button" class="blora-button" data-variant="ghost" data-size="sm" id="close-right-panel" aria-label="关闭面板">✕</button>
+          </div>
+          <div class="ba-right-panel__body">
+            <div id="rp-pane-info" class="ba-rp-pane" role="tabpanel"></div>
+            <div id="rp-pane-files" class="ba-rp-pane" role="tabpanel" hidden></div>
+            <div id="rp-pane-terminal" class="ba-rp-pane" role="tabpanel" hidden></div>
+            <div id="rp-pane-chat" class="ba-rp-pane" role="tabpanel" hidden></div>
+            <div id="rp-pane-agents" class="ba-rp-pane" role="tabpanel" hidden></div>
+          </div>
+        </aside>
+        </div>
       </blora-sidebar-layout-content>
     </blora-sidebar-layout>
     <script src="/vendor/blora.global.js"></script>
     <script src="/vendor/layout.global.js"></script>
     <script src="/vendor/theming.global.js"></script>
     <script src="/vendor/markdown.global.js"></script>
+    <script src="/liquid.js"></script>
     <script src="/imagine.js"></script>
     <script src="/dialogs.js"></script>
     <script src="/commands.js"></script>
     <script src="/app.js"></script>
     <script src="/workbench.js"></script>
+    <script src="/right-panel.js"></script>
     <script src="/onboarding.js"></script>
     <script type="module" src="/thinking-orbs-host.js"></script>
   </body>

@@ -81,7 +81,7 @@ pub(super) fn editor_value(
     let t = (now.saturating_duration_since(started).as_secs_f64()
         / EDITOR_TRANSITION_DURATION.as_secs_f64())
     .clamp(0.0, 1.0);
-    let eased = t * t * (3.0 - 2.0 * t);
+    let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
     let to = f64::from(focused);
     from + (to - from) * eased
 }
@@ -93,7 +93,8 @@ pub(super) fn page_dim(reduce_motion: bool, started: Instant, now: Instant) -> O
     let t = (now.saturating_duration_since(started).as_secs_f64()
         / PAGE_TRANSITION_DURATION.as_secs_f64())
     .clamp(0.0, 1.0);
-    (t < 1.0).then_some((1.0 - t * t * (3.0 - 2.0 * t)) * 0.55)
+    let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    (t < 1.0).then_some((1.0 - eased) * 0.55)
 }
 
 #[cfg(test)]

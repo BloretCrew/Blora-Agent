@@ -307,6 +307,12 @@
       const input = check(appearance, label, key === 'blora-hide-tools' ? bridge().stored(key) === 'on' : bridge().stored(key, 'on') !== 'off');
       input.addEventListener('change', () => { bridge().store(key, input.checked ? 'on' : 'off'); bridge().renderTranscript?.(); window.dispatchEvent(new CustomEvent('blora:preferences-changed', { detail: { key, value: input.checked } })); });
     }
+    const reduceMotion = check(appearance, '减少动效（Reduce Motion）', localStorage.getItem('blora-reduce-motion') === 'true');
+    reduceMotion.addEventListener('change', () => {
+      const val = reduceMotion.checked ? 'true' : 'false';
+      try { localStorage.setItem('blora-reduce-motion', val); } catch {}
+      document.documentElement.dataset.reduceMotion = val;
+    });
     button(model, '选择供应商', () => open('provider')); button(model, '选择模型', () => open('model')); button(model, '新增供应商', () => open('add-provider'));
     load(win, () => bridge().api('/api/settings', { silent: true }), data => {
       note(model, `默认供应商：${data.provider_display || data.provider} · 模型：${data.model} · 凭据：${data.has_api_key ? '已配置' : '未配置'}`);
@@ -314,17 +320,50 @@
     }, false);
   }
   function contextDialog(win) {
-    const search = field(win.body, '搜索上下文'); const result = node('div'); win.body.append(result);
+    const [currentTab, overviewTab, modelsTab] = tabs(win.body, ['当前上下文', '总览热力图', '模型明细']);
+    const search = field(currentTab, '搜索上下文'); const result = node('div'); currentTab.append(result);
     const projection = state().projection || state().session || {};
     output(result, projection);
-    action(win, win.body, '搜索', async () => {
+    action(win, currentTab, '搜索', async () => {
       const data = await bridge().api(`${sessionPath('/context')}?q=${encodeURIComponent(search.value)}`, { silent: true });
       if (!win.closed) { result.replaceChildren(); const query = search.value.toLowerCase(); output(result, query ? { ...data, transcript: (data.transcript || []).filter(item => JSON.stringify(item).toLowerCase().includes(query)) } : data); }
     });
-    action(win, win.body, '压缩上下文', async () => {
+    action(win, currentTab, '压缩上下文', async () => {
       if (await confirm('压缩上下文', '创建摘要产物并压缩当前会话上下文？')) { await post(sessionPath('/compact')); await bridge().selectSession(sessionId()); win.close(true); }
     });
-    action(win, win.body, '创建检查点', async () => { await post(sessionPath('/checkpoint')); note(win.body, '检查点已创建。'); });
+    action(win, currentTab, '创建检查点', async () => { await post(sessionPath('/checkpoint')); note(currentTab, '检查点已创建。'); });
+
+    note(overviewTab, '加载使用热力图…');
+    note(modelsTab, '加载模型用量明细…');
+    load(win, () => bridge().api('/api/usage', { silent: true }), (usage) => {
+      overviewTab.replaceChildren();
+      modelsTab.replaceChildren();
+      const summary = usage?.summary || usage || {};
+      note(overviewTab, `总会话：${summary.total_sessions ?? '-'} · 总 Token：${summary.total_tokens ?? '-'}`);
+      const grid = node('div', null, 'ba-heatmap');
+      const days = Array.isArray(usage?.days) ? usage.days.slice(-56) : [];
+      const maxTokens = Math.max(1, ...days.map((d) => Number(d.tokens || d.count || 0)));
+      const totalCells = 56;
+      for (let i = 0; i < totalCells; i++) {
+        const d = days[i];
+        const cell = node('div', null, 'ba-heatmap__cell');
+        if (d) {
+          const val = Number(d.tokens || d.count || 0);
+          const lvl = val <= 0 ? 0 : Math.min(4, Math.ceil((val / maxTokens) * 4));
+          cell.dataset.level = String(lvl);
+          cell.title = `${d.date || ''}: ${val}`;
+        }
+        grid.append(cell);
+      }
+      overviewTab.append(grid);
+
+      const byModel = Array.isArray(usage?.models) ? usage.models : Object.entries(usage?.by_model || {}).map(([name, m]) => ({ model: name, ...m }));
+      if (!byModel.length) {
+        note(modelsTab, '暂无模型用量记录。');
+      } else {
+        output(modelsTab, byModel);
+      }
+    }, false);
   }
   function gitDialog(win) {
     const [operations, graph, logs] = tabs(win.body, ['操作', 'Git 图', '输出']);

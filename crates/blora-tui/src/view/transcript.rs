@@ -153,35 +153,97 @@ pub(crate) fn tool_summary_hit_rows(
 }
 
 pub(crate) fn welcome_lines(width: usize, height: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let compact = width < 40 || height < 7;
-    let mut lines = vec![
-        Line::from(Span::styled(ellipsize("Blora", width), theme.rose_bold())),
-        Line::from(Span::styled(
-            ellipsize(&i18n::tr("canvas.start", "输入消息开始，/ 查看命令"), width),
-            theme.dim(),
-        )),
-    ];
-    if !compact {
-        lines.insert(
-            1,
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let compact = width < 52 || height < 11;
+    if compact {
+        let mut lines = vec![
+            Line::from(Span::styled(ellipsize("✦ Blora", width), theme.rose_bold())),
             Line::from(Span::styled(
+                ellipsize(&i18n::tr("canvas.start", "输入消息开始，/ 查看命令"), width),
+                theme.dim(),
+            )),
+        ];
+        if width >= 40 && height >= 7 {
+            lines.insert(
+                1,
+                Line::from(Span::styled(
+                    ellipsize(
+                        &i18n::tr("canvas.tagline", "本地优先 · 编程 · 工作 · 智能体"),
+                        width,
+                    ),
+                    theme.mute(),
+                )),
+            );
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
                 ellipsize(
-                    &i18n::tr("canvas.tagline", "本地优先 · 编程 · 工作 · 智能体"),
+                    &i18n::tr("canvas.shortcuts", "Ctrl+N 新建会话 · ↑/↓ 输入历史"),
                     width,
                 ),
                 theme.mute(),
-            )),
-        );
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            ellipsize(
-                &i18n::tr("canvas.shortcuts", "Ctrl+N 新建会话 · ↑/↓ 输入历史"),
-                width,
-            ),
-            theme.mute(),
-        )));
-        lines.insert(0, Line::default());
+            )));
+            lines.insert(0, Line::default());
+        }
+        lines.truncate(height);
+        return lines;
     }
+
+    let card_w = width.min(62).saturating_sub(4);
+    let inner_w = card_w.saturating_sub(4);
+    let top_border = format!("  ╭{}╮", "─".repeat(card_w.saturating_sub(2)));
+    let bot_border = format!("  ╰{}╯", "─".repeat(card_w.saturating_sub(2)));
+    let card_row = |left: &str, left_desc: &str, right: &str, right_desc: &str| {
+        let half = inner_w / 2;
+        let l_cell = pad_right(&format!("{left} {left_desc}"), half);
+        let r_cell = pad_right(&format!("{right} {right_desc}"), inner_w.saturating_sub(half));
+        let (l_key, l_rest) = match l_cell.strip_prefix(left) {
+            Some(rest) => (left, rest),
+            None => ("", l_cell.as_str()),
+        };
+        let (r_key, r_rest) = match r_cell.strip_prefix(right) {
+            Some(rest) => (right, rest),
+            None => ("", r_cell.as_str()),
+        };
+        Line::from(vec![
+            Span::styled("  │ ", theme.fg(theme.hairline)),
+            Span::styled(l_key.to_owned(), theme.sage_bold()),
+            Span::styled(l_rest.to_owned(), theme.dim()),
+            Span::styled(r_key.to_owned(), theme.sage_bold()),
+            Span::styled(r_rest.to_owned(), theme.dim()),
+            Span::styled(" │", theme.fg(theme.hairline)),
+        ])
+    };
+    let mut lines = vec![
+        Line::default(),
+        Line::from(vec![
+            Span::styled("  ✦ ", theme.rose_bold()),
+            Span::styled("Blora", theme.fg(theme.text).add_modifier(Modifier::BOLD)),
+            Span::styled("  ·  ", theme.mute()),
+            Span::styled(
+                ellipsize(
+                    &i18n::tr("canvas.tagline", "本地优先 · 编程 · 工作 · 智能体"),
+                    width.saturating_sub(14),
+                ),
+                theme.mute(),
+            ),
+        ]),
+        Line::default(),
+        Line::from(Span::styled(top_border, theme.fg(theme.hairline))),
+        card_row("⏎", "发送消息", "/", "命令面板"),
+        card_row("@", "引用文件", "Ctrl+N", "新建会话"),
+        card_row("↑/↓", "输入历史", "PgUp/Dn", "滚动对话"),
+        Line::from(Span::styled(bot_border, theme.fg(theme.hairline))),
+        Line::default(),
+        Line::from(vec![
+            Span::styled("  ", theme.base()),
+            Span::styled(
+                ellipsize(&i18n::tr("canvas.start", "输入消息开始，/ 查看命令"), width.saturating_sub(2)),
+                theme.dim(),
+            ),
+        ]),
+    ];
     lines.truncate(height);
     lines
 }
@@ -342,14 +404,15 @@ pub(super) fn transcript_lines(
             let failed = group.iter().any(|(_, item)| {
                 matches!(item, TranscriptItem::Tool { status, .. } if status == "failed" || status == "error")
             });
-            let color = if failed {
-                theme.rust
-            } else if group.iter().any(|(_, item)| {
+            let running = group.iter().any(|(_, item)| {
                 matches!(item, TranscriptItem::Tool { status, .. } if status == "running" || status == "requested")
-            }) {
-                theme.amber
+            });
+            let (icon, color) = if failed {
+                ("✕ ", theme.rust)
+            } else if running {
+                ("⋯ ", theme.amber)
             } else {
-                theme.text_dim
+                ("✓ ", theme.text_dim)
             };
             marks.push(ToolSummaryMark {
                 line: out.len(),
@@ -357,7 +420,7 @@ pub(super) fn transcript_lines(
                 indices: group.iter().map(|(item_index, _)| *item_index).collect(),
             });
             out.push(Line::from(vec![
-                Span::styled("  ", theme.mute()),
+                Span::styled(icon, theme.fg(color)),
                 Span::styled(summary, theme.fg(color)),
             ]));
             continue;
@@ -579,10 +642,27 @@ pub(super) fn transcript_lines(
 }
 
 pub(crate) fn spinner_line(tick: u64, theme: &Theme) -> Line<'static> {
-    Line::from(vec![
+    const BRAILLE: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let braille = BRAILLE[(tick as usize) % BRAILLE.len()];
+    let pulse = (tick as usize / 2) % 4;
+    let mut spans = vec![
         Span::styled("  ", theme.mute()),
-        Span::styled(spinner(tick).to_string(), theme.fg(theme.sage)),
-    ])
+        Span::styled(format!("{} ", spinner(tick)), theme.rose_bold()),
+        Span::styled(format!("{braille} "), theme.fg(theme.sage)),
+        Span::styled(
+            crate::i18n::tr("status.thinking", "正在处理 "),
+            theme.fg(theme.text_dim),
+        ),
+    ];
+    for dot in 0..4 {
+        let (glyph, style) = if dot == pulse {
+            ("● ", theme.fg(theme.sage).add_modifier(Modifier::BOLD))
+        } else {
+            ("· ", theme.mute())
+        };
+        spans.push(Span::styled(glyph, style));
+    }
+    Line::from(spans)
 }
 
 /// Keep the latest lines in view. `scroll` is how many lines above the bottom

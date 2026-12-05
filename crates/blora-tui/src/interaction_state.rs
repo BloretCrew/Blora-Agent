@@ -1447,7 +1447,7 @@ impl DrawerAnimation {
         let t = now.saturating_duration_since(started).as_secs_f64()
             / DRAWER_ANIMATION_DURATION.as_secs_f64();
         let t = t.clamp(0.0, 1.0);
-        let eased = t * t * (3.0 - 2.0 * t);
+        let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
         self.from + (self.to - self.from) * eased
     }
     pub(super) fn active(&self, now: Instant) -> bool {

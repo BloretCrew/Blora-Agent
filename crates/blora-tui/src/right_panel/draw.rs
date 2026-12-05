@@ -12,10 +12,13 @@ pub(super) fn render(
     panel.controls.borrow_mut().clear();
     let restore = Rect::new(canvas.right().saturating_sub(4), canvas.y, 4, 1);
     if panel.area.get().is_none() {
-        frame.render_widget(
-            Paragraph::new("[◧]").style(theme.fg(theme.text_dim)),
-            restore,
-        );
+        let hovered = layout::hovered(restore, model.pointer);
+        let style = if hovered {
+            theme.fg(theme.text).bg(theme.bg_select)
+        } else {
+            theme.fg(theme.text_dim)
+        };
+        frame.render_widget(Paragraph::new("[◧]").style(style), restore);
         hits.push((restore, Action::Restore));
         return;
     }
@@ -85,10 +88,12 @@ pub(super) fn render(
     }
     if !full_editor && !mobile {
         let collapse = Rect::new(inner.right() - 2, inner.y, 2, 1);
-        frame.render_widget(
-            Paragraph::new("›").style(theme.fg(theme.text_dim)),
-            collapse,
-        );
+        let collapse_style = if layout::hovered(collapse, model.pointer) {
+            theme.fg(theme.text).bg(theme.bg_select)
+        } else {
+            theme.fg(theme.text_dim)
+        };
+        frame.render_widget(Paragraph::new("›").style(collapse_style), collapse);
         hits.insert(0, (collapse, Action::Collapse));
     }
     let hint = if panel.focused {

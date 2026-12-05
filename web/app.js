@@ -282,14 +282,47 @@ function formatTokens(value) {
 
 function renderUsage(session) {
   const usage = document.querySelector("#session-usage");
-  if (!usage) {
-    return;
-  }
+  const gauge = document.querySelector("#context-gauge");
+  const badge = document.querySelector("#compaction-badge");
   if (!session) {
-    usage.textContent = "";
+    if (usage) usage.textContent = "";
+    if (badge) badge.hidden = true;
+    if (gauge) {
+      gauge.dataset.level = "ok";
+      const pctEl = gauge.querySelector(".ba-context-gauge__pct");
+      const cellsEl = gauge.querySelector(".ba-context-gauge__cells");
+      if (pctEl) pctEl.textContent = "0%";
+      if (cellsEl) cellsEl.innerHTML = "";
+    }
     return;
   }
   const compactions = Number(session.compaction_count || 0);
+  if (badge) {
+    badge.hidden = compactions <= 0;
+    badge.textContent = `⟲ ${compactions}`;
+    badge.dataset.tone = compactions >= 3 ? "warning" : "neutral";
+  }
+  if (gauge) {
+    const used = Number(session.input_tokens || 0) + Number(session.output_tokens || 0);
+    const windowSize = Number(session.context_window || 200000);
+    const pct = Math.min(100, Math.max(0, Math.round((used / Math.max(1, windowSize)) * 100)));
+    const filled = Math.round((pct / 100) * 10);
+    gauge.dataset.level = pct >= 85 ? "danger" : pct >= 65 ? "warn" : "ok";
+    const pctEl = gauge.querySelector(".ba-context-gauge__pct");
+    const cellsEl = gauge.querySelector(".ba-context-gauge__cells");
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (cellsEl) {
+      cellsEl.replaceChildren();
+      for (let i = 0; i < 10; i++) {
+        const cell = document.createElement("span");
+        cell.className = `ba-context-gauge__cell${i < filled ? " is-filled" : ""}`;
+        cellsEl.append(cell);
+      }
+    }
+  }
+  if (!usage) {
+    return;
+  }
   usage.textContent = `${formatTokens(session.input_tokens)} 入 / ${formatTokens(session.output_tokens)} 出`;
   usage.title = "";
   delete usage.dataset.warn;
@@ -1148,6 +1181,7 @@ function renderSessions(sessions) {
     }
   }
   const visibleSessions = sessions || [];
+  state.sessionsList = visibleSessions;
   for (const session of visibleSessions) {
     const link = document.createElement("blora-sidebar-nav-link");
     link.setAttribute("label", session.title || "未命名会话");
@@ -1159,6 +1193,30 @@ function renderSessions(sessions) {
     group.append(link);
   }
   sessionEmpty.hidden = visibleSessions.length > 0;
+  if (typeof updateSessionPager === "function") updateSessionPager();
+}
+
+function updateSessionPager() {
+  const list = state.sessionsList || [];
+  const counter = document.querySelector("#session-counter");
+  const prev = document.querySelector("#session-prev");
+  const next = document.querySelector("#session-next");
+  const idx = state.sessionId ? list.findIndex((s) => s.id === state.sessionId) : -1;
+  if (counter) {
+    counter.textContent = list.length ? `${idx >= 0 ? idx + 1 : 0}/${list.length}` : "0/0";
+  }
+  if (prev) prev.disabled = idx <= 0;
+  if (next) next.disabled = idx < 0 || idx >= list.length - 1;
+}
+
+function stepSession(delta) {
+  const list = state.sessionsList || [];
+  if (!list.length) return;
+  const idx = state.sessionId ? list.findIndex((s) => s.id === state.sessionId) : -1;
+  const nextIdx = idx < 0 ? 0 : idx + delta;
+  if (nextIdx >= 0 && nextIdx < list.length) {
+    location.hash = `#/session/${list[nextIdx].id}`;
+  }
 }
 
 async function refreshSessions() {
@@ -1195,6 +1253,16 @@ async function selectSession(id) {
   title.textContent = sessionTitle(session);
   renderSessionBreadcrumb(session);
   pathEl.textContent = `${session.workspace_path} · ${session.mode} · ${session.status}`;
+  if (typeof updateSessionPager === "function") updateSessionPager();
+  if (typeof document !== "undefined") {
+    const metaModel = document.querySelector("#composer-meta-model");
+    const metaProvider = document.querySelector("#composer-meta-provider");
+    const metaPerm = document.querySelector("#composer-meta-perm");
+    if (metaModel) metaModel.textContent = `◈ ${session.model || stored("blora-model") || "默认模型"}`;
+    if (metaProvider) metaProvider.textContent = session.provider || stored("blora-provider") || "Blora";
+    if (metaPerm) metaPerm.textContent = `◎ ${session.permission_mode || currentPermission()}`;
+  }
+  window.BloraRightPanel?.refresh?.();
   if (previousId !== id && state.permission === "yolo") applyPermission("ask", false);
   if (session.permission_mode) {
     applyPermission(["bypassPermissions", "yolo"].includes(session.permission_mode)
@@ -1495,7 +1563,8 @@ document.querySelector("#composer").addEventListener("submit", async (event) => 
   hideAlert();
   const box = fieldInput("#prompt") || prompt;
   const text = (box?.value || "").trim();
-  if (!text) {
+  const pendingFiles = state.pendingAttachments || [];
+  if (!text && pendingFiles.length === 0) {
     return;
   }
   state.history.push(text);
@@ -1504,8 +1573,9 @@ document.querySelector("#composer").addEventListener("submit", async (event) => 
   box.value = "";
   box.style.height = "";
   hideSlash();
+  hideMentions();
   state.stick = true;
-  if (text.startsWith("/")) {
+  if (text.startsWith("/") && pendingFiles.length === 0) {
     try { await runSlash(text); } catch (error) { showAlert(error.message); }
     return;
   }
@@ -1529,10 +1599,27 @@ document.querySelector("#composer").addEventListener("submit", async (event) => 
   }
   setRunning(true);
   try {
+    const uploadedAttachments = [];
+    for (const file of pendingFiles) {
+      const b64 = await readFileBase64(file);
+      const ref = await api(`/api/sessions/${runSessionId}/attachments`, {
+        method: "POST",
+        body: JSON.stringify({
+          kind: file.type.startsWith("image/") ? "image" : "file",
+          mime: file.type || "application/octet-stream",
+          name: file.name,
+          data: b64,
+        }),
+      });
+      uploadedAttachments.push(ref);
+    }
+    state.pendingAttachments = [];
+    renderPendingAttachments();
     await api(`/api/sessions/${runSessionId}/run`, {
       method: "POST",
       body: JSON.stringify({
-        prompt: imaginePrompt(text),
+        prompt: imaginePrompt(text || "请查看附件"),
+        attachments: uploadedAttachments.length ? uploadedAttachments : undefined,
         permission_mode: currentPermission(),
         auto_approve: currentPermission() === "yolo",
         confirmed: currentPermission() === "yolo",
@@ -2940,6 +3027,7 @@ enhance();
 
 window.BloraWeb = {
   api, getState: () => state, stored, store, applyPermission, applyRunMode,
+  currentSessionId: () => state.sessionId,
   refreshSessions, selectSession, runSlash, showNotice, showAlert, refreshSettings,
   enterOnboarding: (...args) => enterOnboarding(...args),
   refreshPassport: (...args) => refreshPassport(...args),
@@ -2947,9 +3035,194 @@ window.BloraWeb = {
   renderTranscript: () => renderTranscript(state.session?.transcript || []),
   setSearch: query => { state.transcriptQuery = query; renderTranscript(state.session?.transcript || []); },
 };
+
+/* ---------- Attachments, @Mentions, Pager & TUI Keyboard Shortcuts ---------- */
+function readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || "");
+      const idx = res.indexOf(",");
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderPendingAttachments() {
+  const host = document.querySelector("#composer-attachments");
+  if (!host) return;
+  const list = state.pendingAttachments || [];
+  host.replaceChildren();
+  host.hidden = list.length === 0;
+  list.forEach((file, index) => {
+    const chip = document.createElement("span");
+    chip.className = "ba-attachment-chip";
+    chip.textContent = `${file.type?.startsWith("image/") ? "🖼 " : "📎 "}${file.name}`;
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "×";
+    rm.setAttribute("aria-label", `移除 ${file.name}`);
+    rm.addEventListener("click", () => {
+      state.pendingAttachments.splice(index, 1);
+      renderPendingAttachments();
+    });
+    chip.append(rm);
+    host.append(chip);
+  });
+}
+
+function queueAttachments(files) {
+  if (!files || !files.length) return;
+  if (!state.pendingAttachments) state.pendingAttachments = [];
+  for (const f of files) state.pendingAttachments.push(f);
+  renderPendingAttachments();
+}
+
+document.querySelector("#attach-file-btn")?.addEventListener("click", () => {
+  document.querySelector("#attach-file-input")?.click();
+});
+document.querySelector("#attach-file-input")?.addEventListener("change", (e) => {
+  queueAttachments(Array.from(e.target.files || []));
+  e.target.value = "";
+});
+
+const composerForm = document.querySelector("#composer");
+composerForm?.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  composerForm.classList.add("is-dragover");
+});
+composerForm?.addEventListener("dragleave", () => composerForm.classList.remove("is-dragover"));
+composerForm?.addEventListener("drop", (e) => {
+  e.preventDefault();
+  composerForm.classList.remove("is-dragover");
+  queueAttachments(Array.from(e.dataTransfer?.files || []));
+});
+
+promptBox?.addEventListener("paste", (e) => {
+  const items = Array.from(e.clipboardData?.items || []);
+  const files = items.filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter(Boolean);
+  if (files.length) queueAttachments(files);
+});
+
+let cachedWorkspaceFiles = null;
+async function ensureWorkspaceFiles() {
+  if (cachedWorkspaceFiles) return cachedWorkspaceFiles;
+  try {
+    const q = state.sessionId ? `?session_id=${encodeURIComponent(state.sessionId)}` : "";
+    const data = await api(`/api/workspace/list${q}`);
+    cachedWorkspaceFiles = Array.isArray(data?.files) ? data.files : Array.isArray(data) ? data : [];
+  } catch {
+    cachedWorkspaceFiles = [];
+  }
+  return cachedWorkspaceFiles;
+}
+
+function hideMentions() {
+  const menu = document.querySelector("#mentions-menu");
+  if (menu) menu.hidden = true;
+}
+
+async function renderMentions(query) {
+  const menu = document.querySelector("#mentions-menu");
+  if (!menu) return;
+  const q = query.toLowerCase();
+  const files = (await ensureWorkspaceFiles())
+    .filter((f) => String(f).toLowerCase().includes(q))
+    .slice(0, 8)
+    .map((f) => ({ label: `@${f}`, kind: "文件", insert: `@${f} ` }));
+  const sessions = (state.sessionsList || [])
+    .filter((s) => (s.title || s.id).toLowerCase().includes(q))
+    .slice(0, 4)
+    .map((s) => ({ label: `@session:${s.title || s.id.slice(0, 8)}`, kind: "会话", insert: `@session:${s.id} ` }));
+  const items = [...files, ...sessions];
+  if (!items.length) {
+    hideMentions();
+    return;
+  }
+  menu.replaceChildren();
+  menu.hidden = false;
+  items.forEach((item, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ba-mention-item";
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", idx === 0 ? "true" : "false");
+    const l = document.createElement("span");
+    l.textContent = item.label;
+    const r = document.createElement("span");
+    r.style.opacity = "0.65";
+    r.textContent = item.kind;
+    btn.append(l, r);
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const box = fieldInput("#prompt") || prompt;
+      if (box) {
+        box.value = box.value.replace(/@[^\s]*$/, item.insert);
+        box.focus();
+      }
+      hideMentions();
+    });
+    menu.append(btn);
+  });
+}
+
+promptBox?.addEventListener("input", () => {
+  const box = fieldInput("#prompt") || prompt;
+  const val = box?.value || "";
+  const match = val.match(/(?:^|\s)@([^\s]*)$/);
+  if (match && !val.startsWith("/")) {
+    renderMentions(match[1]);
+  } else {
+    hideMentions();
+  }
+});
+
+document.querySelector("#session-prev")?.addEventListener("click", () => stepSession(-1));
+document.querySelector("#session-next")?.addEventListener("click", () => stepSession(1));
+document.querySelector("#hints-bar")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-hint]");
+  if (!btn) return;
+  const hint = btn.dataset.hint;
+  const box = fieldInput("#prompt") || prompt;
+  if (hint === "send") document.querySelector("#composer")?.requestSubmit();
+  else if (hint === "slash" && box) { box.value = "/"; box.focus(); renderSlash("/"); }
+  else if (hint === "mention" && box) { box.value += (box.value && !box.value.endsWith(" ") ? " " : "") + "@"; box.focus(); renderMentions(""); }
+  else if (hint === "prev-session") stepSession(-1);
+  else if (hint === "next-session") stepSession(1);
+  else if (hint === "new-session") document.querySelector("#new-session")?.click();
+});
+
 document.addEventListener("keydown", event => {
   if (window.BloraDialogs?.top?.()) return;
-  if (event.ctrlKey && event.key.toLowerCase() === "p" && !promptBox.value) {
-    event.preventDefault(); promptBox.value = "/"; promptBox.focus(); renderSlash("/");
+  const box = fieldInput("#prompt") || prompt;
+  const active = document.activeElement;
+  const inInput = active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.isContentEditable);
+  if (event.ctrlKey && event.key.toLowerCase() === "p" && !box?.value) {
+    event.preventDefault(); if (box) { box.value = "/"; box.focus(); } renderSlash("/");
+    return;
+  }
+  if (event.ctrlKey && event.key.toLowerCase() === "n") {
+    event.preventDefault();
+    document.querySelector("#new-session")?.click();
+    return;
+  }
+  if (event.shiftKey && event.key === "Tab") {
+    event.preventDefault();
+    const order = ["ask", "plan", "auto-edit", "yolo"];
+    const next = order[(order.indexOf(currentPermission()) + 1) % order.length];
+    applyPermission(next);
+    window.BloraToast?.show(`权限模式: ${next}`, "neutral", 1800);
+    return;
+  }
+  if (event.key === "Escape") {
+    hideSlash();
+    hideMentions();
+    return;
+  }
+  if (!inInput && (!box || !box.value)) {
+    if (event.key === "[") { event.preventDefault(); stepSession(-1); }
+    else if (event.key === "]") { event.preventDefault(); stepSession(1); }
   }
 });
