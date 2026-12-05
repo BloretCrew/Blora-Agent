@@ -49,6 +49,7 @@ pub(super) struct HighlightCache {
     dark: bool,
     syntax: &'static SyntaxReference,
     lines: Vec<Option<CachedLine>>,
+    line_widths: Vec<u32>,
     checkpoints: BTreeMap<usize, (HighlightState, ParseState)>,
     valid_until: usize,
     max_width: Option<usize>,
@@ -62,6 +63,7 @@ impl HighlightCache {
             dark,
             syntax,
             lines: Vec::new(),
+            line_widths: Vec::new(),
             checkpoints: BTreeMap::new(),
             valid_until: 0,
             max_width: None,
@@ -75,6 +77,7 @@ impl HighlightCache {
         self.syntax = syntax;
         self.dark = dark;
         self.lines.clear();
+        self.line_widths.clear();
         self.checkpoints.clear();
         let theme = theme(dark);
         let (highlight, parse) = HighlightLines::new(syntax, theme).state();
@@ -97,6 +100,7 @@ impl HighlightCache {
 
     pub(super) fn invalidate_from(&mut self, line: usize) {
         self.lines.truncate(line);
+        self.line_widths.truncate(line);
         self.checkpoints.retain(|key, _| *key <= line);
         self.valid_until = self.valid_until.min(line);
         self.max_width = None;
@@ -271,14 +275,19 @@ impl HighlightCache {
         if let Some(width) = self.max_width {
             return width;
         }
-        let mut width = 0;
-        for line in 0..line_starts.len() {
+        let total = line_starts.len();
+        if self.line_widths.len() > total {
+            self.line_widths.truncate(total);
+        }
+        for line in self.line_widths.len()..total {
             let start = line_starts[line];
             let end = line_starts.get(line + 1).copied().unwrap_or(text.len());
-            width = width.max(super::document::display_width(
+            let w = super::document::display_width(
                 text[start..end].trim_end_matches(['\r', '\n']),
-            ));
+            );
+            self.line_widths.push(w.min(u32::MAX as usize) as u32);
         }
+        let width = self.line_widths.iter().copied().max().unwrap_or(0) as usize;
         self.max_width = Some(width);
         width
     }

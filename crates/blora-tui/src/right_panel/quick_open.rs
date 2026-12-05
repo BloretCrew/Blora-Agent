@@ -9,6 +9,10 @@ use std::{
 // Lower scores rank first. Unicode characters are matched without byte slicing.
 pub(super) fn score(path: &Path, query: &str) -> Option<usize> {
     let query = query.trim().to_lowercase();
+    score_lowered(path, &query)
+}
+
+pub(super) fn score_lowered(path: &Path, query: &str) -> Option<usize> {
     if query.is_empty() {
         return Some(0);
     }
@@ -17,31 +21,35 @@ pub(super) fn score(path: &Path, query: &str) -> Option<usize> {
     if name == query {
         return Some(0);
     }
-    if name.starts_with(&query) {
+    if name.starts_with(query) {
         return Some(10 + name.chars().count() - query.chars().count());
     }
-    if let Some(at) = name.find(&query) {
+    if let Some(at) = name.find(query) {
         return Some(100 + at + name.chars().count());
     }
-    if let Some(at) = path.find(&query) {
+    if let Some(at) = path.find(query) {
         return Some(300 + at + path.chars().count());
     }
     let mut wanted = query.chars().peekable();
     let mut penalty = 1000usize;
     let mut last = None;
     let mut boundary = true;
+    let mut path_chars = 0usize;
     for (index, ch) in path.chars().enumerate() {
+        path_chars = index + 1;
         if wanted.peek() == Some(&ch) {
             wanted.next();
             penalty += if boundary { 0 } else { 12 };
             penalty += last.map_or(index, |previous| index - previous - 1);
             last = Some(index);
             if wanted.peek().is_none() {
-                return Some(penalty + path.chars().count());
+                let remaining = path.chars().skip(index + 1).count();
+                return Some(penalty + path_chars + remaining);
             }
         }
         boundary = matches!(ch, '/' | '_' | '-' | '.' | ' ');
     }
+    let _ = path_chars;
     None
 }
 pub(super) struct SearchMatch {

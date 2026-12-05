@@ -110,12 +110,15 @@ impl Files {
 
     pub(in crate::right_panel) fn edit_from_event(&mut self, event: &crossterm::event::Event) {
         if let Some(editor) = self.editor.as_mut() {
+            let before = editor.version();
             match event {
                 crossterm::event::Event::Paste(text) => editor.insert(text),
                 crossterm::event::Event::Key(key) => editor.key(*key),
                 _ => return,
             }
-            self.preview = Some(editor.text().to_owned());
+            if editor.version() != before {
+                self.preview = Some(editor.text().to_owned());
+            }
         }
     }
 

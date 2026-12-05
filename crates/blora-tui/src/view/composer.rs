@@ -129,9 +129,17 @@ pub fn render_composer(
     } else {
         format!("◎ {perm}")
     };
+    let hovered = |rect: Option<Rect>| {
+        rect.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row)))
+    };
     let mut line = Line::default();
     if inner.width < 60 {
         hits.toggle_approve = chrome_item(&mut line, info, "", &perm_label, perm_style, false);
+        if hovered(hits.toggle_approve) {
+            if let Some(last) = line.spans.last_mut() {
+                last.style = perm_style.bg(theme.bg_select).add_modifier(Modifier::BOLD);
+            }
+        }
         let model_hit = chrome_item(
             &mut line,
             info,
@@ -140,6 +148,11 @@ pub fn render_composer(
             theme.fg(theme.sage),
             true,
         );
+        if hovered(model_hit) {
+            if let Some(last) = line.spans.last_mut() {
+                last.style = theme.fg(theme.sage).bg(theme.bg_select).add_modifier(Modifier::BOLD);
+            }
+        }
         hits.provider_target = model_hit;
     } else {
         let model_area = Rect::new(
@@ -156,8 +169,14 @@ pub fn render_composer(
             theme.fg(theme.sage),
             true,
         );
+        let model_span_idx = line.spans.len().saturating_sub(1);
         hits.toggle_approve =
             chrome_item(&mut line, info, " · ", &perm_label, perm_style, false);
+        if hovered(hits.toggle_approve) {
+            if let Some(last) = line.spans.last_mut() {
+                last.style = perm_style.bg(theme.bg_select).add_modifier(Modifier::BOLD);
+            }
+        }
         if let Some(provider_hit) =
             chrome_item(&mut line, info, " · ", provider, theme.mute(), true)
         {
@@ -165,6 +184,11 @@ pub fn render_composer(
                 target.width = provider_hit.right().saturating_sub(target.x);
             } else {
                 hits.provider_target = Some(provider_hit);
+            }
+        }
+        if hovered(hits.provider_target) {
+            if let Some(span) = line.spans.get_mut(model_span_idx) {
+                span.style = span.style.bg(theme.bg_select).add_modifier(Modifier::BOLD);
             }
         }
     }
@@ -183,7 +207,31 @@ pub fn render_composer(
 pub fn render_status(frame: &mut Frame<'_>, area: Rect, model: &FrameModel<'_>, theme: &Theme) {
     let inner = inset(area);
     let left = workspace_status(model.workspace, model.status, inner.width as usize);
-    frame.render_widget(Paragraph::new(left).style(theme.mute()), inner);
+    let status_lower = model.status.to_ascii_lowercase();
+    let style = if model.status.contains("失败")
+        || model.status.contains("错误")
+        || model.status.contains("拒绝")
+        || status_lower.contains("error")
+        || status_lower.contains("failed")
+    {
+        theme.fg(theme.rust)
+    } else if model.running {
+        theme.fg(theme.sage)
+    } else {
+        theme.mute()
+    };
+    if model.running && inner.width > 3 {
+        let clipped = ellipsize(&left, inner.width.saturating_sub(2) as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!("{} ", spinner(model.tick)), theme.rose_bold()),
+                Span::styled(clipped, style),
+            ])),
+            inner,
+        );
+    } else {
+        frame.render_widget(Paragraph::new(left).style(style), inner);
+    }
 }
 
 pub fn render_hints(

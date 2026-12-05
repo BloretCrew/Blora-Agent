@@ -58,6 +58,7 @@ pub(super) struct Files {
     pub(super) selected: usize,
     pub(super) preview: Option<String>,
     pub(super) preview_path: Option<PathBuf>,
+    pub(super) preview_cache: std::cell::RefCell<Option<super::editor::Preview>>,
     pub(super) horizontal: usize,
     pub(super) max_scroll: std::cell::Cell<usize>,
     pub(super) max_horizontal: std::cell::Cell<usize>,
@@ -204,6 +205,7 @@ impl Files {
             selected: 0,
             preview: None,
             preview_path: None,
+            preview_cache: std::cell::RefCell::new(None),
             horizontal: 0,
             max_scroll: 0.into(),
             max_horizontal: 0.into(),
@@ -537,6 +539,8 @@ impl Files {
             KeyCode::Down => {
                 self.selected = (self.selected + 1).min(self.entries.len().saturating_sub(1));
             }
+            KeyCode::PageUp => self.move_selection(-10),
+            KeyCode::PageDown => self.move_selection(10),
             _ => {}
         }
     }

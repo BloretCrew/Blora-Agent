@@ -40,17 +40,24 @@ impl RightPanel {
                     .border_style(theme.fg(theme.hairline)),
                 explorer,
             );
-            frame.render_widget(
-                Paragraph::new(if self.explorer_focused {
-                    "● 文件 / F6编辑"
-                } else {
-                    "文件 / F6聚焦"
-                })
-                .style(theme.fg(theme.rose)),
-                Rect::new(explorer.x, explorer.y, explorer.width.saturating_sub(1), 1),
-            );
             let count = explorer.height.saturating_sub(1) as usize;
             let start = files.selected.saturating_sub(count.saturating_sub(1));
+            let has_above = start > 0;
+            let has_below = start + count < files.entries.len();
+            let header_label = match (self.explorer_focused, has_above, has_below) {
+                (true, true, true) => "● 文件 ▲▼ / F6编辑",
+                (true, true, false) => "● 文件 ▲ / F6编辑",
+                (true, false, true) => "● 文件 ▼ / F6编辑",
+                (true, false, false) => "● 文件 / F6编辑",
+                (false, true, true) => "文件 ▲▼ / F6聚焦",
+                (false, true, false) => "文件 ▲ / F6聚焦",
+                (false, false, true) => "文件 ▼ / F6聚焦",
+                (false, false, false) => "文件 / F6聚焦",
+            };
+            frame.render_widget(
+                Paragraph::new(header_label).style(theme.fg(theme.rose)),
+                Rect::new(explorer.x, explorer.y, explorer.width.saturating_sub(1), 1),
+            );
             for (row, (index, entry)) in files
                 .entries
                 .iter()
@@ -66,6 +73,8 @@ impl RightPanel {
                     1,
                 );
                 let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+                let active_file = files.preview_path.as_ref() == Some(&entry.path);
+                let row_hovered = layout::hovered(rect, pointer);
                 frame.render_widget(
                     Paragraph::new(format!(
                         "{} {}{} {}",
@@ -90,13 +99,13 @@ impl RightPanel {
                         },
                         name,
                     ))
-                    .style(
-                        if files.preview_path.as_ref() == Some(&entry.path) {
-                            theme.fg(theme.rose).bg(theme.hairline)
-                        } else {
-                            theme.fg(theme.text)
-                        },
-                    ),
+                    .style(if active_file {
+                        theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+                    } else if row_hovered {
+                        theme.fg(theme.text).bg(theme.bg_select)
+                    } else {
+                        theme.fg(theme.text)
+                    }),
                     rect,
                 );
                 hits.insert(0, (rect, Action::File(index)));
@@ -152,6 +161,7 @@ impl RightPanel {
                     u16::from(width > 1),
                     1,
                 );
+                let tab_hovered = layout::hovered(rect, pointer);
                 frame.render_widget(
                     Paragraph::new(layout::clip(
                         &format!(
@@ -172,7 +182,9 @@ impl RightPanel {
                         width.saturating_sub(2) as usize,
                     ))
                     .style(if selected {
-                        theme.fg(theme.rose).bg(theme.hairline)
+                        theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+                    } else if tab_hovered {
+                        theme.fg(theme.text).bg(theme.bg_select)
                     } else {
                         theme.fg(theme.text_dim)
                     }),
@@ -180,8 +192,15 @@ impl RightPanel {
                 );
                 hits.insert(0, (rect, Action::Document(document.path.clone())));
                 if width > 1 {
+                    let close_hovered = layout::hovered(close_rect, pointer);
                     frame.render_widget(
-                        Paragraph::new("×").style(theme.fg(theme.text_dim)),
+                        Paragraph::new("×").style(if close_hovered {
+                            theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+                        } else if selected {
+                            theme.fg(theme.text_dim).bg(theme.bg_select)
+                        } else {
+                            theme.fg(theme.text_dim)
+                        }),
                         close_rect,
                     );
                     hits.insert(
@@ -227,13 +246,18 @@ impl RightPanel {
         );
         let button = Rect::new(back.right(), top, save_width, 1);
         let editing = files.editor.is_some();
+        let button_style = if layout::hovered(button, pointer) {
+            theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+        } else {
+            theme.fg(theme.rose)
+        };
         frame.render_widget(
             Paragraph::new(if editing {
                 i18n::tr("right.file_save", "[保存 ^S]")
             } else {
                 i18n::tr("right.file_refresh", "[刷新 r]")
             })
-            .style(theme.fg(theme.rose)),
+            .style(button_style),
             button,
         );
         hits.insert(
@@ -278,36 +302,72 @@ impl RightPanel {
             let editor = files.editor.as_ref().expect("checked editor");
             let dark = theme.is_dark();
             let total = editor.line_count();
-            let max = total.saturating_sub(content.height as usize);
+            let view_rows = content.height as usize;
+            let max = total.saturating_sub(view_rows);
             files.max_scroll.set(max);
             let offset = files.scroll.min(max);
-            let digits = total.max(1).to_string().len();
+            let digits = (total.max(1)).ilog10() as usize + 1;
             let gutter = (digits as u16 + 1).min(content.width);
-            let width = content.width.saturating_sub(gutter);
+            let has_scrollbar = total > view_rows && view_rows > 0 && content.width > gutter + 4;
+            let scrollbar_w = u16::from(has_scrollbar);
+            let width = content.width.saturating_sub(gutter + scrollbar_w);
             let max_width = editor.max_width(dark);
             files
                 .max_horizontal
                 .set(max_width.saturating_sub(width as usize));
             let horizontal = files.horizontal.min(files.max_horizontal.get() + 1);
-            editor.set_viewport_rows(content.height as usize);
-            editor.ensure_viewport(offset, content.height.max(1) as usize, dark);
-            for row in 0..content.height as usize {
+            editor.set_viewport_rows(view_rows);
+            editor.ensure_viewport(offset, view_rows.max(1), dark);
+            let (cursor_row, cursor_column) = editor.position();
+            let (thumb_start, thumb_len) = if has_scrollbar {
+                let len = ((view_rows * view_rows) / total.max(1)).clamp(1, view_rows);
+                let top_pos = if max == 0 {
+                    0
+                } else {
+                    (offset * (view_rows.saturating_sub(len))) / max
+                };
+                (top_pos, len)
+            } else {
+                (0, 0)
+            };
+            let mut num_buf = String::with_capacity(digits + 1);
+            for row in 0..view_rows {
                 let index = offset + row;
+                let y = content.y + row as u16;
                 if index >= total {
-                    break;
+                    if gutter > 1 {
+                        use std::fmt::Write as _;
+                        num_buf.clear();
+                        let _ = write!(&mut num_buf, "{:>digits$}", "~");
+                        frame.render_widget(
+                            Paragraph::new(num_buf.as_str())
+                                .style(theme.fg(theme.hairline)),
+                            Rect::new(content.x, y, gutter.saturating_sub(1), 1),
+                        );
+                    }
+                    continue;
                 }
                 let number = Rect::new(
                     content.x,
-                    content.y + row as u16,
+                    y,
                     gutter.saturating_sub(1),
                     1,
                 );
+                let num_style = if index == cursor_row {
+                    theme.fg(theme.rose).add_modifier(Modifier::BOLD)
+                } else {
+                    theme.fg(theme.text_dim)
+                };
+                {
+                    use std::fmt::Write as _;
+                    num_buf.clear();
+                    let _ = write!(&mut num_buf, "{:>digits$}", index + 1);
+                }
                 frame.render_widget(
-                    Paragraph::new(format!("{:>digits$}", index + 1))
-                        .style(theme.fg(theme.text_dim)),
+                    Paragraph::new(num_buf.as_str()).style(num_style),
                     number,
                 );
-                let text = Rect::new(content.x + gutter, number.y, width, 1);
+                let text = Rect::new(content.x + gutter, y, width, 1);
                 frame.render_widget(
                     Paragraph::new(editor.render_line(
                         index,
@@ -318,6 +378,15 @@ impl RightPanel {
                     )),
                     text,
                 );
+                if has_scrollbar {
+                    let is_thumb = row >= thumb_start && row < thumb_start + thumb_len;
+                    frame.render_widget(
+                        Paragraph::new(if is_thumb { "┃" } else { "│" }).style(theme.fg(
+                            if is_thumb { theme.text_dim } else { theme.hairline },
+                        )),
+                        Rect::new(content.right() - 1, y, 1, 1),
+                    );
+                }
             }
             if let Some(bar) = search_bar {
                 if let Some(goto) = goto_view {
@@ -354,29 +423,49 @@ impl RightPanel {
                     }
                 }
             }
-            let (row, column) = editor.position();
+            let (row, column) = (cursor_row, cursor_column);
             let display_column = editor.display_column(editor.cursor());
+            let sel_badge = editor
+                .selected_text()
+                .map(|s| format!(" · 选中 {}字", s.chars().count()))
+                .unwrap_or_default();
+            let scroll_badge = if total > view_rows && max > 0 {
+                if offset == 0 {
+                    " · Top".to_owned()
+                } else if offset >= max {
+                    " · Bot".to_owned()
+                } else {
+                    format!(" · {}%", (offset * 100) / max)
+                }
+            } else {
+                String::new()
+            };
             position = format!(
-                "{}{} {}:{} · {}",
+                "{}{} {}:{}{}{} · {}",
                 editor.language(),
                 if editor.dirty() { " *" } else { "" },
                 row + 1,
                 column + 1,
-                "^S保存 ^F查找 ^H替换 F6文件 F11专注"
+                sel_badge,
+                scroll_badge,
+                "^S保存 ^F查找 ^P快开 ^W关 F6树 F11专注"
             );
             if goto_view.is_some() {
                 position = "Enter跳转 Esc关闭".into();
             } else if let Some(view) = find_view.as_ref() {
                 let current = view.current.map_or(0, |index| index + 1);
+                let case_badge = if view.case_sensitive { " [Aa]" } else { "" };
                 position = if view.replace {
                     format!(
-                        "{current}/{} Tab切换 Enter替换 ^Enter全部 Esc关闭",
-                        view.matches
+                        "{current}/{}{} Tab切换 Enter替换 ^Enter全部 Esc关闭",
+                        view.matches,
+                        case_badge
                     )
                 } else {
                     format!(
-                        "{current}/{} Enter下一处 Shift+Enter上一处 Esc关闭",
-                        view.matches
+                        "{current}/{}{} Enter下一处 Shift+Enter上一处 Esc关闭",
+                        view.matches,
+                        case_badge
                     )
                 };
             }
@@ -403,43 +492,110 @@ impl RightPanel {
         } else if let Some(preview_text) = files.preview.as_deref() {
             let dark = theme.is_dark();
             let preview_path = files.preview_path.as_deref().unwrap_or(&files.directory);
-            let preview = super::editor::Preview::new(preview_path, preview_text.to_owned(), dark);
+            let mut cache = files.preview_cache.borrow_mut();
+            if cache
+                .as_ref()
+                .is_none_or(|cached| !cached.matches(preview_path, preview_text))
+            {
+                *cache = Some(super::editor::Preview::new(
+                    preview_path,
+                    preview_text.to_owned(),
+                    dark,
+                ));
+            }
+            let preview = cache.as_ref().expect("preview cache populated");
             let total = preview.line_count();
-            let max = total.saturating_sub(content.height as usize);
+            let view_rows = content.height as usize;
+            let max = total.saturating_sub(view_rows);
             files.max_scroll.set(max);
             let offset = files.scroll.min(max);
-            let digits = total.max(1).to_string().len();
+            let digits = (total.max(1)).ilog10() as usize + 1;
             let gutter = (digits as u16 + 1).min(content.width);
-            let width = content.width.saturating_sub(gutter);
+            let has_scrollbar = total > view_rows && view_rows > 0 && content.width > gutter + 4;
+            let scrollbar_w = u16::from(has_scrollbar);
+            let width = content.width.saturating_sub(gutter + scrollbar_w);
             let max_width = preview.max_width(dark);
             files
                 .max_horizontal
                 .set(max_width.saturating_sub(width as usize));
             let horizontal = files.horizontal.min(files.max_horizontal.get());
-            preview.ensure_viewport(offset, content.height.max(1) as usize, dark);
-            for row in 0..content.height as usize {
+            preview.ensure_viewport(offset, view_rows.max(1), dark);
+            let (thumb_start, thumb_len) = if has_scrollbar {
+                let len = ((view_rows * view_rows) / total.max(1)).clamp(1, view_rows);
+                let top_pos = if max == 0 {
+                    0
+                } else {
+                    (offset * (view_rows.saturating_sub(len))) / max
+                };
+                (top_pos, len)
+            } else {
+                (0, 0)
+            };
+            let mut num_buf = String::with_capacity(digits + 1);
+            for row in 0..view_rows {
                 let index = offset + row;
+                let y = content.y + row as u16;
                 if index >= total {
-                    break;
+                    if gutter > 1 {
+                        use std::fmt::Write as _;
+                        num_buf.clear();
+                        let _ = write!(&mut num_buf, "{:>digits$}", "~");
+                        frame.render_widget(
+                            Paragraph::new(num_buf.as_str())
+                                .style(theme.fg(theme.hairline)),
+                            Rect::new(content.x, y, gutter.saturating_sub(1), 1),
+                        );
+                    }
+                    continue;
                 }
-                let number = Rect::new(
-                    content.x,
-                    content.y + row as u16,
-                    gutter.saturating_sub(1),
-                    1,
-                );
+                let number = Rect::new(content.x, y, gutter.saturating_sub(1), 1);
+                {
+                    use std::fmt::Write as _;
+                    num_buf.clear();
+                    let _ = write!(&mut num_buf, "{:>digits$}", index + 1);
+                }
                 frame.render_widget(
-                    Paragraph::new(format!("{:>digits$}", index + 1))
+                    Paragraph::new(num_buf.as_str())
                         .style(theme.fg(theme.text_dim)),
                     number,
                 );
-                let text = Rect::new(content.x + gutter, number.y, width, 1);
+                let text = Rect::new(content.x + gutter, y, width, 1);
                 frame.render_widget(
                     Paragraph::new(preview.render_line(index, width as usize, horizontal, &theme)),
                     text,
                 );
+                if has_scrollbar {
+                    let is_thumb = row >= thumb_start && row < thumb_start + thumb_len;
+                    let bar_char = if is_thumb { "┃" } else { "│" };
+                    let bar_style = if is_thumb {
+                        theme.fg(theme.rose)
+                    } else {
+                        theme.fg(theme.hairline)
+                    };
+                    frame.render_widget(
+                        Paragraph::new(bar_char).style(bar_style),
+                        Rect::new(content.x + gutter + width, y, 1, 1),
+                    );
+                }
             }
-            position = format!("{}  {}/{}", preview.language(), offset + 1, total);
+            let scroll_badge = if total > view_rows && max > 0 {
+                if offset == 0 {
+                    " · Top".to_owned()
+                } else if offset >= max {
+                    " · Bot".to_owned()
+                } else {
+                    format!(" · {}%", (offset * 100) / max)
+                }
+            } else {
+                String::new()
+            };
+            position = format!(
+                "{} · 只读 {}/{}{}",
+                preview.language(),
+                offset + 1,
+                total,
+                scroll_badge
+            );
             if !files.message.is_empty() {
                 position = format!("{} · {position}", files.message);
             }
@@ -487,8 +643,19 @@ impl RightPanel {
             );
         }
         if body.height > 1 {
+            let msg_lower = files.message.to_ascii_lowercase();
+            let status_style = if !files.message.is_empty()
+                && (files.message.contains("失败")
+                    || files.message.contains("错误")
+                    || msg_lower.contains("error")
+                    || msg_lower.contains("failed"))
+            {
+                theme.fg(theme.rust)
+            } else {
+                theme.fg(theme.text_dim)
+            };
             frame.render_widget(
-                Paragraph::new(position).style(theme.fg(theme.text_dim)),
+                Paragraph::new(position).style(status_style),
                 Rect::new(body.x, body.bottom() - 1, body.width, 1),
             );
         }

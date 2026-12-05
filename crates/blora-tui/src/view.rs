@@ -1775,23 +1775,24 @@ mod tests {
         };
         model.settings_dialog = Some(&dialog);
         model.dialog_stack = &[DialogId::Settings];
-        let (modal, hits) = sidebar_frame(120, 30, &model);
-        assert!(hits.modal);
-        assert_eq!(hits.hit(2, 3), None);
-        assert!(hits.sidebar.is_none());
-        let rect = hits.modal_area.unwrap();
-        assert!((i32::from(rect.x) * 2 + i32::from(rect.width) - 120).abs() <= 2);
+        let (settings_buf, hits) = sidebar_frame(120, 30, &model);
+        assert!(!hits.modal);
+        assert!(hits.sidebar.is_some());
+        assert!(!hits.settings_tabs.is_empty());
+        assert!(!hits.settings_rows.is_empty());
+        assert_eq!(hits.hit(2, 3), Some(Hit::Hint(HintAction::New)));
+        model.settings_dialog = None;
         model.dialog_stack = &[];
         let (base, base_hits) = sidebar_frame(120, 30, &model);
         assert_ne!(
-            modal.backend().buffer()[(2, 3)].fg,
-            base.backend().buffer()[(2, 3)].fg
+            settings_buf.backend().buffer()[(30, 1)].symbol(),
+            base.backend().buffer()[(30, 1)].symbol()
         );
         let mut state = SidebarState::default();
-        assert!(!state.scroll(&hits, 2, 10, false));
+        assert!(state.scroll(&hits, 2, 10, false));
         let mut blocked = base_hits;
         blocked.modal = true;
-        blocked.modal_area = Some(rect);
+        blocked.modal_area = Some(Rect::new(22, 7, 76, 15));
         assert_eq!(blocked.hit(2, 3), None);
         assert!(!state.scroll(&blocked, 2, 10, false));
     }
@@ -3528,6 +3529,19 @@ mod dialog_layer_tests {
             fullscreen: false,
             minimized: false,
         };
+        let theme_dlg = ThemeDialog {
+            options: vec![crate::view::theme_dialog::ThemeOption {
+                id: "coral".into(),
+                display: "Coral".into(),
+                hint: "default".into(),
+                swatches: vec![],
+            }],
+            selected: 0,
+            scheme: crate::theme::Scheme::Dark,
+            original: crate::theme::ThemePref::parse("coral").unwrap(),
+            fullscreen: false,
+            minimized: false,
+        };
         let mut model = FrameModel {
             suppress_cursor: false,
             dialog_stack: &[],
@@ -3547,7 +3561,7 @@ mod dialog_layer_tests {
             passport_dialog: None,
             provider_dialog: Some(&provider),
             add_provider_dialog: None,
-            theme_dialog: None,
+            theme_dialog: Some(&theme_dlg),
             context_dialog: None,
             settings_dialog: Some(&settings),
             harness_dialog: None,
@@ -3590,7 +3604,7 @@ mod dialog_layer_tests {
             // The composer normally owns the cursor; opening any stacked dialog
             // must hide it instead of letting it jump between page/editor fields.
             assert!(terminal.backend().buffer().area.width > 0);
-            model.dialog_stack = &[DialogId::Provider, DialogId::Settings];
+            model.dialog_stack = &[DialogId::Provider, DialogId::Theme];
             model.suppress_cursor = true;
             terminal
                 .draw(|f| {
@@ -3599,10 +3613,8 @@ mod dialog_layer_tests {
                 .unwrap();
             let stacked = terminal.backend().buffer().clone();
             assert!(hits.modal);
-            assert!(!hits.settings_rows.is_empty());
-            let close = hits.traffic_lights[0].expect("settings close control");
+            let close = hits.traffic_lights[0].expect("theme close control");
             assert_eq!(stacked[(close.x, close.y)].symbol(), "●");
-            assert!(hits.settings_tabs.iter().all(|(rect, _)| rect.y > close.y));
             assert!(hits.provider_rows.is_empty());
             assert_eq!(hits.hit(0, 0), None);
             assert_ne!(base[(0, 0)].fg, stacked[(0, 0)].fg);
@@ -3631,11 +3643,8 @@ mod dialog_layer_tests {
                 })
                 .unwrap();
             assert_eq!(terminal.backend().buffer(), &stacked);
-            assert!(!hits.settings_rows.is_empty());
             let parent_raw = visuals.layers[0].layer.clone().unwrap();
             let child_raw = visuals.layers[1].layer.clone().unwrap();
-            // Removing the business Option must not remove the closing visual layer.
-            model.settings_dialog = None;
             visuals.sync(&[DialogId::Provider], settled);
             terminal
                 .draw(|frame| {

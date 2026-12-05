@@ -117,14 +117,24 @@ pub fn render_header(
     let right = if model.running {
         const BRAILLE: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
         let braille = BRAILLE[(model.tick as usize) % BRAILLE.len()];
-        let mut line = Line::from(Span::styled(
-            if compact {
-                format!("{}{braille}", spinner(model.tick))
-            } else {
-                format!("{} {braille} running", spinner(model.tick))
-            },
-            theme.sage_bold(),
-        ));
+        let pulse = (model.tick as usize / 2) % 3;
+        let dots = match pulse {
+            0 => "·  ",
+            1 => "•· ",
+            _ => " •·",
+        };
+        let mut line = if compact {
+            Line::from(Span::styled(
+                format!("{}{braille}", spinner(model.tick)),
+                theme.sage_bold(),
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled(format!("{} ", spinner(model.tick)), theme.rose_bold()),
+                Span::styled(format!("{braille} running "), theme.sage_bold()),
+                Span::styled(dots, theme.fg(theme.amber)),
+            ])
+        };
         if let Some(badge) = compaction_badge.clone() {
             line.spans.insert(0, badge);
         }
@@ -229,8 +239,16 @@ pub fn render_header(
         theme.dim(),
         false,
     ) {
-        hits.prev_session = Some(Rect::new(nav.x, nav.y, 1, 1));
-        hits.next_session = Some(Rect::new(nav.right() - 1, nav.y, 1, 1));
+        let arrow_w = if nav.width >= 5 { 2 } else { 1 };
+        hits.prev_session = Some(Rect::new(nav.x, nav.y, arrow_w, 1));
+        hits.next_session = Some(Rect::new(nav.right().saturating_sub(arrow_w), nav.y, arrow_w, 1));
+        if hits.prev_session.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row)))
+            || hits.next_session.is_some_and(|r| model.pointer.is_some_and(|(col, row)| contains(r, col, row)))
+        {
+            if let Some(last) = left.spans.last_mut() {
+                last.style = theme.base().bg(theme.bg_select);
+            }
+        }
     }
     let project_label = if compact {
         project_name.to_owned()
@@ -275,7 +293,7 @@ pub fn render_header(
         };
         frame.render_widget(Paragraph::new(right).style(right_style), rect);
     }
-    if !compact {
+    if inner.width >= 60 {
         if let Some(git_raw) = model.git_status.map(git_indicator_text) {
             let git_text = format!("⎇ {git_raw}");
             if let Some(git_rect) = git_header_rect(inner, rect, git_text.width()) {

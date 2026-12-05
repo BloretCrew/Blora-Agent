@@ -10,10 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{
-    highlight::{CachedLine, HighlightCache, Segment},
-    render,
-};
+use super::{highlight::HighlightCache, render};
 
 pub(crate) struct Preview {
     path: PathBuf,
@@ -35,6 +32,10 @@ impl Preview {
             cache: RefCell::new(cache),
             max_width: std::cell::Cell::new(None),
         }
+    }
+
+    pub(crate) fn matches(&self, path: &Path, text: &str) -> bool {
+        self.path == path && self.text == text
     }
 
     pub(crate) fn line_count(&self) -> usize {
@@ -84,19 +85,19 @@ impl Preview {
         horizontal: usize,
         theme: &Theme,
     ) -> Line<'static> {
-        let line = self
-            .cache
-            .borrow()
-            .line(index)
-            .cloned()
-            .unwrap_or_else(|| CachedLine {
-                segments: vec![Segment {
-                    style: Style::default(),
-                    text: self.line_text(index).to_owned(),
-                }],
-                plain: true,
-            });
         let plain = theme.fg(theme.text);
-        render::render(&line, plain, horizontal, width, Style::default(), &[])
+        let cache = self.cache.borrow();
+        if let Some(line) = cache.line(index) {
+            render::render(line, plain, horizontal, width, Style::default(), &[])
+        } else {
+            render::render_plain(
+                self.line_text(index),
+                plain,
+                horizontal,
+                width,
+                Style::default(),
+                &[],
+            )
+        }
     }
 }

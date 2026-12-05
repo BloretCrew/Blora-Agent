@@ -465,37 +465,38 @@ pub(super) fn transcript_lines(
                 attachments,
                 ..
             } => {
-                let color = if status == "failed" || status == "error" {
-                    theme.rust
+                let (color, icon) = if status == "failed" || status == "error" {
+                    (theme.rust, "✗ ")
                 } else if status == "running" || status == "requested" {
-                    theme.amber
+                    (theme.amber, "◔ ")
                 } else {
-                    theme.sage
+                    (theme.sage, "✓ ")
                 };
                 out.push(Line::from(vec![
                     Span::styled("┃ ", theme.fg(color)),
+                    Span::styled(icon, theme.fg(color)),
                     Span::styled(name.clone(), theme.fg(color).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("  {status}"), theme.mute()),
+                    Span::styled(format!(" · {status}"), theme.mute()),
                 ]));
                 let body_width = width.saturating_sub(2).max(8);
                 if let Some(arguments) = arguments {
                     for line in wrap_text(arguments, body_width).into_iter().take(3) {
                         out.push(Line::from(vec![
-                            Span::styled("  ", theme.mute()),
+                            Span::styled("│ ", theme.fg(theme.hairline)),
                             Span::styled(line, theme.mute()),
                         ]));
                     }
                 }
                 if let Some(output) = output {
                     for line in wrap_text(output, body_width).into_iter().take(12) {
-                        let mut spans = vec![Span::styled("  ", theme.fg(theme.text))];
+                        let mut spans = vec![Span::styled("│ ", theme.fg(theme.hairline))];
                         spans.extend(highlight_spans(&line, needle.as_deref(), theme));
                         out.push(Line::from(spans));
                     }
                 }
                 for attachment in attachments {
                     out.push(Line::from(vec![
-                        Span::styled("  ", theme.mute()),
+                        Span::styled("│ ", theme.fg(theme.hairline)),
                         Span::styled(
                             format!("[{}] {}", attachment.kind, attachment.path),
                             theme.mute(),
@@ -526,11 +527,11 @@ pub(super) fn transcript_lines(
                     let words = text.chars().filter(|ch| !ch.is_whitespace()).count();
                     out.push(Line::from(vec![Span::styled(
                         format!(
-                            "  ▸ {} · {words} {}",
+                            "  ◇ {} · {words} {}",
                             crate::i18n::tr("reasoning.label", "思考过程"),
                             crate::i18n::tr("reasoning.chars", "字"),
                         ),
-                        theme.mute().add_modifier(Modifier::ITALIC),
+                        theme.fg(theme.text_dim).add_modifier(Modifier::ITALIC),
                     )]));
                 }
             }
@@ -645,15 +646,26 @@ pub(crate) fn spinner_line(tick: u64, theme: &Theme) -> Line<'static> {
     const BRAILLE: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
     let braille = BRAILLE[(tick as usize) % BRAILLE.len()];
     let pulse = (tick as usize / 2) % 4;
+    let label = crate::i18n::tr("status.thinking", "正在处理 ");
+    let chars: Vec<char> = label.chars().collect();
+    let wave = if chars.is_empty() {
+        0
+    } else {
+        (tick as usize / 2) % (chars.len() + 2)
+    };
     let mut spans = vec![
         Span::styled("  ", theme.mute()),
         Span::styled(format!("{} ", spinner(tick)), theme.rose_bold()),
         Span::styled(format!("{braille} "), theme.fg(theme.sage)),
-        Span::styled(
-            crate::i18n::tr("status.thinking", "正在处理 "),
-            theme.fg(theme.text_dim),
-        ),
     ];
+    for (idx, ch) in chars.into_iter().enumerate() {
+        let style = if idx == wave || idx + 1 == wave {
+            theme.fg(theme.sage).add_modifier(Modifier::BOLD)
+        } else {
+            theme.fg(theme.text_dim)
+        };
+        spans.push(Span::styled(ch.to_string(), style));
+    }
     for dot in 0..4 {
         let (glyph, style) = if dot == pulse {
             ("● ", theme.fg(theme.sage).add_modifier(Modifier::BOLD))
@@ -870,7 +882,15 @@ pub(crate) fn role_block_lines(
         ]));
     }
     let body_width = width.saturating_sub(2).max(8);
-    lines.extend(crate::markdown::render(text, body_width, needle, theme));
+    let rendered = crate::markdown::render(text, body_width, needle, theme);
+    if accent == theme.rose {
+        for mut line in rendered {
+            line.spans.insert(0, Span::styled("│ ", theme.fg(accent)));
+            lines.push(line);
+        }
+    } else {
+        lines.extend(rendered);
+    }
     lines
 }
 

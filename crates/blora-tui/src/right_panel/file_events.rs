@@ -66,8 +66,9 @@ impl RightPanel {
                 self.files.move_selection(delta);
             }
             match key.code {
-                KeyCode::Home if !preview => self.files.navigate_explorer(KeyCode::Home),
-                KeyCode::End if !preview => self.files.navigate_explorer(KeyCode::End),
+                KeyCode::Home | KeyCode::End | KeyCode::Left | KeyCode::Right if !preview => {
+                    self.files.navigate_explorer(key.code)
+                }
                 KeyCode::Char('r') => self.files.refresh(),
                 KeyCode::Enter if !preview => self.files.open(self.files.selected),
                 KeyCode::Backspace | KeyCode::Esc => self.files.back(),
@@ -101,13 +102,33 @@ impl RightPanel {
         self.explorer_focused = false;
         let row = mouse.row.saturating_sub(area.y) as usize + self.files.scroll;
         let column = mouse.column.saturating_sub(area.x) as usize + self.files.horizontal;
+        let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+        let now = std::time::Instant::now();
+        let clicks = if !shift
+            && let Some((at, last_col, last_row, count)) = self.editor_last_click
+            && now.duration_since(at) <= std::time::Duration::from_millis(400)
+            && last_col == mouse.column
+            && last_row == mouse.row
+        {
+            (count % 3) + 1
+        } else {
+            1
+        };
+        self.editor_last_click = Some((now, mouse.column, mouse.row, clicks));
         if let Some(editor) = self.files.editor.as_mut() {
-            editor.begin_mouse_selection(
-                row,
-                column,
-                mouse.modifiers.contains(KeyModifiers::SHIFT),
-            );
-            self.editor_dragging = true;
+            editor.begin_mouse_selection(row, column, shift);
+            if clicks == 2 {
+                if let Some((start, end)) = editor.word_at(editor.cursor()) {
+                    editor.select(start, end);
+                }
+                self.editor_dragging = false;
+            } else if clicks == 3 {
+                let (start, end) = editor.line_bounds_at(editor.cursor());
+                editor.select(start, end);
+                self.editor_dragging = false;
+            } else {
+                self.editor_dragging = true;
+            }
         }
     }
 
@@ -187,6 +208,14 @@ impl RightPanel {
             return true;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.code == KeyCode::Char('w')
+                && let Some(index) = self.files.active_document
+                && let Some(document) = self.files.documents.get(index)
+            {
+                let path = document.path.clone();
+                self.files.request_close_document(path);
+                return true;
+            }
             if matches!(
                 key.code,
                 KeyCode::Char('p' | 'g') | KeyCode::Tab | KeyCode::BackTab

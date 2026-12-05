@@ -262,12 +262,14 @@ fn sidebar_row(
         theme.base().bg(theme.bg_raised)
     };
     let text = ellipsize(&sanitize_title(text), area.width.saturating_sub(3) as usize);
-    let marker = if selected {
-        "▸"
+    let marker = if selected && model.running && matches!(hit, Some(Hit::SidebarSession(_))) {
+        spinner(model.tick).to_string()
+    } else if selected {
+        "▸".to_owned()
     } else if hovered {
-        "·"
+        "·".to_owned()
     } else {
-        " "
+        " ".to_owned()
     };
     frame.render_widget(
         Paragraph::new(format!("{marker} {text}")).style(style),
@@ -297,9 +299,19 @@ pub fn render_sidebar(
         );
     }
     let row = |y| Rect::new(area.x + 1, area.y + y, area.width - 3, 1);
+    let brand_glyph = if model.running {
+        spinner(model.tick)
+    } else {
+        '✦'
+    };
     frame.render_widget(
-        Paragraph::new("  ✦ Blora").style(theme.rose_bold().bg(theme.bg_raised)),
+        Paragraph::new(format!("  {brand_glyph} Blora")).style(theme.rose_bold().bg(theme.bg_raised)),
         row(1),
+    );
+    let divider = "─".repeat(row(2).width as usize);
+    frame.render_widget(
+        Paragraph::new(divider).style(theme.fg(theme.hairline).bg(theme.bg_raised)),
+        row(2),
     );
     sidebar_row(
         frame,
@@ -316,16 +328,6 @@ pub fn render_sidebar(
         row(4),
         &format!("⌕ {}", i18n::tr("sidebar.search", "搜索会话")),
         Some(Hit::SessionPicker),
-        false,
-        model,
-        theme,
-        hits,
-    );
-    sidebar_row(
-        frame,
-        row(6),
-        &format!("⌂ {} ›", i18n::tr("sidebar.projects", "项目")),
-        Some(Hit::ProjectPicker),
         false,
         model,
         theme,
@@ -353,6 +355,25 @@ pub fn render_sidebar(
     ));
     hits.sidebar_project_max = projects.len().saturating_sub(project_height);
     hits.sidebar_session_max = indices.len().saturating_sub(session_height);
+    let proj_arrows = match (
+        model.sidebar.projects > 0,
+        model.sidebar.projects < hits.sidebar_project_max,
+    ) {
+        (true, true) => " ▲▼",
+        (true, false) => " ▲",
+        (false, true) => " ▼",
+        (false, false) => "",
+    };
+    sidebar_row(
+        frame,
+        row(6),
+        &format!("⌂ {}{} ›", i18n::tr("sidebar.projects", "项目"), proj_arrows),
+        Some(Hit::ProjectPicker),
+        false,
+        model,
+        theme,
+        hits,
+    );
     for (visible, (index, path)) in projects
         .iter()
         .enumerate()
@@ -376,10 +397,19 @@ pub fn render_sidebar(
             hits,
         );
     }
+    let sess_arrows = match (
+        model.sidebar.sessions > 0,
+        model.sidebar.sessions < hits.sidebar_session_max,
+    ) {
+        (true, true) => " ▲▼",
+        (true, false) => " ▲",
+        (false, true) => " ▼",
+        (false, false) => "",
+    };
     sidebar_row(
         frame,
         row(8 + project_height as u16),
-        &format!("◷ {}", i18n::tr("sidebar.recent", "最近会话")),
+        &format!("◷ {}{}", i18n::tr("sidebar.recent", "最近会话"), sess_arrows),
         None,
         false,
         model,
@@ -430,25 +460,27 @@ pub fn render_sidebar(
         row(area.height - 2),
         &i18n::tr("sidebar.settings", "设置"),
         Some(Hit::SidebarSettings),
-        false,
+        model.settings_dialog.is_some(),
         model,
         theme,
         hits,
     );
-    let user = if model.user_label.trim().is_empty() || model.user_label == "you" {
-        i18n::tr("sidebar.guest", "未登录")
+    let is_guest = model.user_label.trim().is_empty() || model.user_label == "you";
+    let user_text = if is_guest {
+        format!("○ {}", i18n::tr("sidebar.guest", "未登录"))
     } else {
-        model.user_label.to_owned()
+        format!("● {}", model.user_label)
     };
-    sidebar_row(
-        frame,
-        row(area.height - 1),
-        &user,
-        None,
-        false,
-        model,
-        theme,
-        hits,
+    let user_style = if is_guest {
+        theme.mute().bg(theme.bg_raised)
+    } else {
+        theme.fg(theme.sage).bg(theme.bg_raised)
+    };
+    let user_area = row(area.height - 1);
+    let clipped_user = ellipsize(&sanitize_title(&user_text), user_area.width.saturating_sub(2) as usize);
+    frame.render_widget(
+        Paragraph::new(format!("  {clipped_user}")).style(user_style),
+        user_area,
     );
 }
 

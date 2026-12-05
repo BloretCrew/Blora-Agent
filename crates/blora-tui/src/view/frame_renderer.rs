@@ -56,46 +56,59 @@ pub(super) fn draw(
     if let Some(sidebar) = sidebar {
         render_sidebar(frame, sidebar, model, &theme, &mut hits);
     }
-    render_header(frame, header, model, &theme, &mut hits);
-    frame_layout::render_sidebar_chrome(
-        frame,
-        terminal_area,
-        sidebar,
-        narrow,
-        model,
-        &theme,
-        &mut hits,
-    );
-    if !tiny {
-        render_rule(frame, rule, &theme);
-    }
-    render_transcript(
-        frame,
-        transcript,
-        model,
-        &theme,
-        &mut hits,
-        transcript_cache,
-    );
-    if let Some(rect) = approval {
-        render_approval(frame, rect, model, &theme, &mut hits);
-    }
-    if let Some(rect) = overlay {
-        if show_slash {
-            render_slash(frame, rect, model, &theme, &mut hits);
-        } else if let Some(mentions) = model.mentions.filter(|_| mention_height > 0) {
-            crate::conversation::render_mentions(frame, inset(rect), mentions, &theme);
-        } else if let Some(body) = model.notice {
-            render_scrollable_notice(frame, rect, body, &theme, model.sidebar);
-        } else if let Some(body) = model.paste_preview {
-            render_notice(frame, rect, body, &theme);
+    if let Some(settings) = model.settings_dialog {
+        session_dialogs::render_settings_page(frame, area, model, settings, &theme, &mut hits);
+        frame_layout::render_sidebar_chrome(
+            frame,
+            terminal_area,
+            sidebar,
+            narrow,
+            model,
+            &theme,
+            &mut hits,
+        );
+    } else {
+        render_header(frame, header, model, &theme, &mut hits);
+        frame_layout::render_sidebar_chrome(
+            frame,
+            terminal_area,
+            sidebar,
+            narrow,
+            model,
+            &theme,
+            &mut hits,
+        );
+        if !tiny {
+            render_rule(frame, rule, &theme);
         }
+        render_transcript(
+            frame,
+            transcript,
+            model,
+            &theme,
+            &mut hits,
+            transcript_cache,
+        );
+        if let Some(rect) = approval {
+            render_approval(frame, rect, model, &theme, &mut hits);
+        }
+        if let Some(rect) = overlay {
+            if show_slash {
+                render_slash(frame, rect, model, &theme, &mut hits);
+            } else if let Some(mentions) = model.mentions.filter(|_| mention_height > 0) {
+                crate::conversation::render_mentions(frame, inset(rect), mentions, &theme);
+            } else if let Some(body) = model.notice {
+                render_scrollable_notice(frame, rect, body, &theme, model.sidebar);
+            } else if let Some(body) = model.paste_preview {
+                render_notice(frame, rect, body, &theme);
+            }
+        }
+        render_composer(frame, composer, model, &theme, &mut hits);
+        if !tiny {
+            render_status(frame, status, model, &theme);
+        }
+        render_hints(frame, hints, model, &theme, &mut hits);
     }
-    render_composer(frame, composer, model, &theme, &mut hits);
-    if !tiny {
-        render_status(frame, status, model, &theme);
-    }
-    render_hints(frame, hints, model, &theme, &mut hits);
     frame_layout::render_panels(
         frame,
         model,

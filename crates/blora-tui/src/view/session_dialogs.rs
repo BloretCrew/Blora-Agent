@@ -215,28 +215,69 @@ y 明确启用 · n / Esc 取消（Enter 不会启用）") } else { i18n::tr("pe
     hits
 }
 
-pub fn render_settings_dialog(
+pub fn render_settings_page(
     frame: &mut Frame<'_>,
     area: Rect,
     model: &FrameModel<'_>,
     dialog: &SettingsDialog,
     theme: &Theme,
-) -> HitMap {
-    let mut hits = HitMap::default();
-    let Some(modal) = dialog_outer(area, 76, 15, dialog.fullscreen, dialog.minimized) else {
-        return hits;
-    };
-    let inner = paint_dialog_frame(frame, modal, "设置", model.pointer, theme, &mut hits);
-    if dialog.minimized {
-        return hits;
+    hits: &mut HitMap,
+) {
+    let inner = inset(area);
+    if inner.height < 4 || inner.width < 12 {
+        return;
     }
-    let [_, tabs, body, hint] = Layout::vertical([
+    let [header, rule, tabs, _, body, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(4),
         Constraint::Length(1),
     ])
     .areas(inner);
+
+    let close_label = i18n::tr("settings.back", "[Esc 返回]");
+    let close_w = (close_label.width() as u16).min(header.width / 2);
+    let title_area = Rect::new(header.x, header.y, header.width.saturating_sub(close_w), 1);
+    let close_area = Rect::new(title_area.right(), header.y, close_w, 1);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("✦ ", theme.rose_bold()),
+            Span::styled(
+                i18n::tr("sidebar.settings", "设置"),
+                theme.fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ]))
+        .style(theme.base()),
+        title_area,
+    );
+    let close_hovered = model
+        .pointer
+        .is_some_and(|(col, row)| contains(close_area, col, row));
+    frame.render_widget(
+        Paragraph::new(close_label).style(if close_hovered {
+            theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+        } else {
+            theme.fg(theme.rose)
+        }),
+        close_area,
+    );
+    hits.traffic_lights[0] = Some(close_area);
+    render_rule(frame, rule, theme);
+    render_settings_body(frame, tabs, body, hint, model, dialog, theme, hits);
+}
+
+fn render_settings_body(
+    frame: &mut Frame<'_>,
+    tabs: Rect,
+    body: Rect,
+    hint: Rect,
+    model: &FrameModel<'_>,
+    dialog: &SettingsDialog,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     let native_settings = i18n::tr("harness.native_settings", "Blora 原生设置");
     let pages = ["常规", "外观", native_settings.as_str()];
     let tab_width = (tabs.width / pages.len() as u16).max(1);
@@ -252,6 +293,9 @@ pub fn render_settings_dialog(
             height: tabs.height,
         };
         hits.settings_tabs.push((rect, index));
+        let tab_hovered = model
+            .pointer
+            .is_some_and(|(col, row)| contains(rect, col, row));
         frame.render_widget(
             Paragraph::new(if index == dialog.page {
                 format!("[ {label} ]")
@@ -259,15 +303,14 @@ pub fn render_settings_dialog(
                 format!("  {label}  ")
             })
             .style(if index == dialog.page {
-                theme.fg(theme.rose).add_modifier(Modifier::BOLD)
+                theme.fg(theme.rose).bg(theme.bg_select).add_modifier(Modifier::BOLD)
+            } else if tab_hovered {
+                theme.fg(theme.text).bg(theme.bg_select)
             } else {
                 theme.mute()
             }),
             rect,
         );
-    }
-    if dialog.minimized {
-        return hits;
     }
     let permission_name = i18n::permission_name(model.permission_mode);
     let permission_label = i18n::tr("dialog.permission", "权限模式");
@@ -328,25 +371,61 @@ pub fn render_settings_dialog(
     for (index, (label, value)) in rows.iter().enumerate() {
         let rect = rows_area[index];
         let selected = index == dialog.selected;
-        let style = if selected {
+        let hovered = model
+            .pointer
+            .is_some_and(|(col, row)| contains(rect, col, row));
+        let style = if selected || hovered {
             theme.base().bg(theme.bg_select)
         } else {
             theme.base()
         };
+        let (val_display, val_style) = match *value {
+            "开启" => ("● 开启".to_owned(), theme.fg(theme.sage).add_modifier(Modifier::BOLD)),
+            "关闭" => ("○ 关闭".to_owned(), theme.mute()),
+            other => (other.to_owned(), theme.fg(theme.sage)),
+        };
+        let mut spans = vec![
+            Span::styled(if selected { "❯ " } else { "  " }, theme.fg(theme.rose)),
+            Span::styled(format!("{label:<14}"), theme.fg(theme.text)),
+            Span::styled(val_display, val_style),
+        ];
+        if selected {
+            spans.push(Span::styled("  ‹ ›", theme.mute()));
+        }
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(if selected { "❯ " } else { "  " }, theme.fg(theme.rose)),
-                Span::styled(format!("{label:<12}"), theme.fg(theme.text)),
-                Span::styled(*value, theme.fg(theme.sage)),
-            ]))
-            .style(style),
+            Paragraph::new(Line::from(spans)).style(style),
             rect,
         );
         hits.settings_rows.push((rect, index));
     }
     frame.render_widget(
-        Paragraph::new("↑↓ 选择 · ←→ 修改 · Enter 确认 · Esc 关闭").style(theme.mute()),
+        Paragraph::new("↑↓ 选择 · ←→ 修改 · Tab 切换分类 · Enter 确认 · Esc 返回对话").style(theme.mute()),
         hint,
     );
+}
+
+pub fn render_settings_dialog(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &FrameModel<'_>,
+    dialog: &SettingsDialog,
+    theme: &Theme,
+) -> HitMap {
+    let mut hits = HitMap::default();
+    let Some(modal) = dialog_outer(area, 76, 15, dialog.fullscreen, dialog.minimized) else {
+        return hits;
+    };
+    let inner = paint_dialog_frame(frame, modal, "设置", model.pointer, theme, &mut hits);
+    if dialog.minimized {
+        return hits;
+    }
+    let [_, tabs, body, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(4),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    render_settings_body(frame, tabs, body, hint, model, dialog, theme, &mut hits);
     hits
 }

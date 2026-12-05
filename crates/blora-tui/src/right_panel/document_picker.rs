@@ -287,6 +287,7 @@ impl DocumentPicker {
         if self.content_mode {
             return (0..self.results.len()).collect();
         }
+        let query_lower = self.query.trim().to_lowercase();
         let mut ranked = Vec::new();
         for index in 0..files.documents.len() + self.paths.len() {
             let Some(path) = self.path(files, index) else {
@@ -298,7 +299,7 @@ impl DocumentPicker {
                 continue;
             }
             let relative = path.strip_prefix(&files.root).unwrap_or(&path);
-            if let Some(score) = super::quick_open::score(relative, &self.query) {
+            if let Some(score) = super::quick_open::score_lowered(relative, &query_lower) {
                 ranked.push((score, index >= files.documents.len(), index));
             }
         }

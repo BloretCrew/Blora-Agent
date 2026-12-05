@@ -83,7 +83,8 @@ fn paint_traffic_title(
     });
     let mut title_line = vec![Span::styled(" ", theme.base())];
     for (index, (dot, symbol, color)) in dot_glyphs.iter().enumerate() {
-        let glyph = if hovered_dot == Some(index) {
+        let is_hovered = hovered_dot == Some(index);
+        let glyph = if is_hovered {
             symbol
         } else {
             dot
@@ -91,10 +92,18 @@ fn paint_traffic_title(
         if index > 0 {
             title_line.push(Span::styled(" ", theme.base()));
         }
-        title_line.push(Span::styled((*glyph).to_owned(), theme.fg(*color)));
+        let dot_style = if is_hovered {
+            theme.fg(*color).add_modifier(Modifier::BOLD)
+        } else {
+            theme.fg(*color)
+        };
+        title_line.push(Span::styled((*glyph).to_owned(), dot_style));
     }
     title_line.push(Span::styled("  ".to_owned(), theme.mute()));
-    title_line.push(Span::styled(title.to_owned(), theme.fg(theme.text_dim)));
+    title_line.push(Span::styled(
+        title.to_owned(),
+        theme.fg(theme.text).add_modifier(Modifier::BOLD),
+    ));
     let title_span_width = 1 + " ● ● ●".width() + "  ".width() + title.width();
     if title_span_width >= usize::from(title_row.width) {
         title_line.truncate(6);

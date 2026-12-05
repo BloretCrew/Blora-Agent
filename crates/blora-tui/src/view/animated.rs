@@ -44,12 +44,17 @@ pub fn draw_animated(
     let depth: f64 = visuals
         .layers
         .iter()
+        .filter(|layer| layer.id != DialogId::Settings)
         .map(|layer| ease_backdrop_weight(layer.weight(now)))
         .sum();
     dim_region(frame.buffer_mut(), area, depth, &theme);
     for index in 0..count {
+        if visuals.layers[index].id == DialogId::Settings {
+            continue;
+        }
         let above: f64 = visuals.layers[index + 1..]
             .iter()
+            .filter(|layer| layer.id != DialogId::Settings)
             .map(|layer| layer.weight(now))
             .sum();
         let visual = &mut visuals.layers[index];

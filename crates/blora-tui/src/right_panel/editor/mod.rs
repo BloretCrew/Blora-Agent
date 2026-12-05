@@ -221,6 +221,10 @@ impl Editor {
         self.doc.text()
     }
 
+    pub(super) fn version(&self) -> u64 {
+        self.doc.version()
+    }
+
     pub(super) fn cursor(&self) -> usize {
         self.doc.cursor()
     }
@@ -310,6 +314,17 @@ impl Editor {
                     self.doc.redo();
                 }
                 KeyCode::Char('a') => self.doc.select_all(),
+                KeyCode::Char('d') => {
+                    if !self.doc.has_selection()
+                        && let Some((start, end)) = self.word_at(self.doc.cursor())
+                    {
+                        self.select(start, end);
+                    }
+                }
+                KeyCode::Char('l') => {
+                    let (start, end) = self.line_bounds_at(self.doc.cursor());
+                    self.select(start, end);
+                }
                 KeyCode::Char('f') => self.find_open(false),
                 KeyCode::Char('h') => self.find_open(true),
                 KeyCode::Char('g') => self.goto_open(),
@@ -829,19 +844,6 @@ impl Editor {
     ) -> Line<'static> {
         let _ = dark;
         let plain_style = theme.fg(theme.text);
-        let line = {
-            let cache = self.highlight.borrow();
-            cache
-                .line(index)
-                .cloned()
-                .unwrap_or_else(|| highlight::CachedLine {
-                    segments: vec![highlight::Segment {
-                        style: Style::default(),
-                        text: self.doc.line_text(index).to_owned(),
-                    }],
-                    plain: true,
-                })
-        };
         let mut overlays = Vec::new();
         if let Some(pair) = self.bracket_pair() {
             let style = Style::default()
@@ -896,7 +898,19 @@ impl Editor {
         } else {
             Style::default()
         };
-        render::render(&line, plain_style, horizontal, width, base, &overlays)
+        let cache = self.highlight.borrow();
+        if let Some(line) = cache.line(index) {
+            render::render(line, plain_style, horizontal, width, base, &overlays)
+        } else {
+            render::render_plain(
+                self.doc.line_text(index),
+                plain_style,
+                horizontal,
+                width,
+                base,
+                &overlays,
+            )
+        }
     }
 
     fn column_range(&self, line: usize, start: usize, end: usize) -> Option<(usize, usize)> {

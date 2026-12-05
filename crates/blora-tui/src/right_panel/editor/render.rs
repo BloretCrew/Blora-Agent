@@ -18,11 +18,15 @@ pub(super) struct Overlay {
     pub(super) style: Style,
 }
 
-struct Cell {
-    text: String,
-    style: Style,
-    column: usize,
-    width: usize,
+#[inline]
+fn apply_overlays(mut style: Style, column: usize, width: usize, overlays: &[Overlay]) -> Style {
+    let end = column + width.max(1);
+    for overlay in overlays {
+        if column < overlay.to && end > overlay.from {
+            style = style.patch(overlay.style);
+        }
+    }
+    style
 }
 
 pub(super) fn render(
@@ -33,19 +37,77 @@ pub(super) fn render(
     base: Style,
     overlays: &[Overlay],
 ) -> Line<'static> {
-    if width == 0 {
-        return Line::default();
-    }
-    let visible_end = from_col.saturating_add(width);
-    let mut cells = Vec::new();
-    let mut column = 0;
-    for segment in &line.segments {
+    let segments = line.segments.iter().map(|segment| {
         let style = if line.plain {
             plain_style
         } else {
             plain_style.patch(segment.style)
         };
-        for ch in segment.text.chars() {
+        (segment.text.as_str(), style)
+    });
+    render_segments(segments, from_col, width, base, overlays)
+}
+
+pub(super) fn render_plain(
+    raw: &str,
+    plain_style: Style,
+    from_col: usize,
+    width: usize,
+    base: Style,
+    overlays: &[Overlay],
+) -> Line<'static> {
+    render_segments(
+        std::iter::once((raw, plain_style)),
+        from_col,
+        width,
+        base,
+        overlays,
+    )
+}
+
+#[inline]
+fn push_char(
+    spans: &mut Vec<Span<'static>>,
+    text: &mut String,
+    current: &mut Option<Style>,
+    ch: char,
+    style: Style,
+) {
+    if *current != Some(style) {
+        if let Some(prev) = *current {
+            spans.push(Span::styled(std::mem::take(text), prev));
+        }
+        *current = Some(style);
+    }
+    text.push(ch);
+}
+
+fn render_segments<'a>(
+    segments: impl Iterator<Item = (&'a str, Style)>,
+    from_col: usize,
+    width: usize,
+    base: Style,
+    overlays: &[Overlay],
+) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    let visible_end = from_col.saturating_add(width);
+    let has_base = base != Style::default();
+    let has_overlays = !overlays.is_empty();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut text = String::new();
+    let mut current: Option<Style> = None;
+    let mut column = 0usize;
+
+    for (segment_text, mut seg_style) in segments {
+        if column >= visible_end {
+            break;
+        }
+        if has_base {
+            seg_style = seg_style.patch(base);
+        }
+        for ch in segment_text.chars() {
             if column >= visible_end {
                 break;
             }
@@ -54,12 +116,22 @@ pub(super) fn render(
                 let start = column.max(from_col);
                 let end = (column + tab).min(visible_end);
                 if end > start {
-                    cells.push(Cell {
-                        text: " ".repeat(end - start),
-                        style,
-                        column: start,
-                        width: end - start,
-                    });
+                    if !has_overlays {
+                        if current != Some(seg_style) {
+                            if let Some(prev) = current {
+                                spans.push(Span::styled(std::mem::take(&mut text), prev));
+                            }
+                            current = Some(seg_style);
+                        }
+                        for _ in start..end {
+                            text.push(' ');
+                        }
+                    } else {
+                        for col in start..end {
+                            let style = apply_overlays(seg_style, col, 1, overlays);
+                            push_char(&mut spans, &mut text, &mut current, ' ', style);
+                        }
+                    }
                 }
                 column += tab;
                 continue;
@@ -67,52 +139,25 @@ pub(super) fn render(
             let char_width = ch.width().unwrap_or(0);
             if char_width == 0 {
                 if column >= from_col && column < visible_end {
-                    cells.push(Cell {
-                        text: ch.to_string(),
-                        style,
-                        column,
-                        width: 0,
-                    });
+                    let style = if has_overlays {
+                        apply_overlays(seg_style, column, 0, overlays)
+                    } else {
+                        seg_style
+                    };
+                    push_char(&mut spans, &mut text, &mut current, ch, style);
                 }
                 continue;
             }
             if column >= from_col && column + char_width <= visible_end {
-                cells.push(Cell {
-                    text: ch.to_string(),
-                    style,
-                    column,
-                    width: char_width,
-                });
+                let style = if has_overlays {
+                    apply_overlays(seg_style, column, char_width, overlays)
+                } else {
+                    seg_style
+                };
+                push_char(&mut spans, &mut text, &mut current, ch, style);
             }
             column += char_width;
         }
-        if column >= visible_end {
-            break;
-        }
-    }
-    let mut visible = Vec::with_capacity(cells.len());
-    for mut cell in cells {
-        if base != Style::default() {
-            cell.style = cell.style.patch(base);
-        }
-        for overlay in overlays {
-            if cell.column < overlay.to && cell.column + cell.width.max(1) > overlay.from {
-                cell.style = cell.style.patch(overlay.style);
-            }
-        }
-        visible.push(cell);
-    }
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut text = String::new();
-    let mut current = None;
-    for cell in visible {
-        if current != Some(cell.style) {
-            if let Some(style) = current {
-                spans.push(Span::styled(std::mem::take(&mut text), style));
-            }
-            current = Some(cell.style);
-        }
-        text.push_str(&cell.text);
     }
     if let Some(style) = current {
         spans.push(Span::styled(text, style));
