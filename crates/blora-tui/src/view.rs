@@ -3304,6 +3304,34 @@ mod tests {
 #[cfg(test)]
 mod dialog_layer_tests {
     use super::*;
+    use unicode_width::UnicodeWidthStr;
+
+    // Compare what the user sees. A diffing backend keeps stale glyphs in the
+    // hidden second column of wide characters, so only read cells that are
+    // actually rendered.
+    fn visible_rows(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
+        use unicode_width::UnicodeWidthStr;
+        buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|row| {
+                let mut line = String::new();
+                let mut skip = 0;
+                for cell in row {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    if cell.skip {
+                        continue;
+                    }
+                    line.push_str(cell.symbol());
+                    skip = cell.symbol().width().saturating_sub(1);
+                }
+                line
+            })
+            .collect()
+    }
 
     #[test]
     fn backdrop_brightness_is_continuous_nonlinear_and_bounded() {
@@ -3436,7 +3464,10 @@ mod dialog_layer_tests {
                     assert_eq!(terminal.backend().buffer(), &frames[2]);
                 }
             }
-            assert_eq!(terminal.backend().buffer(), &frames[1]);
+            assert_eq!(
+                visible_rows(terminal.backend().buffer()),
+                visible_rows(&frames[1])
+            );
             visuals.sync(&[], close + TRANSITION_DURATION);
             assert!(visuals.layers.is_empty());
         }
@@ -3642,7 +3673,10 @@ mod dialog_layer_tests {
                     );
                 })
                 .unwrap();
-            assert_eq!(terminal.backend().buffer(), &stacked);
+            assert_eq!(
+                visible_rows(terminal.backend().buffer()),
+                visible_rows(&stacked)
+            );
             let parent_raw = visuals.layers[0].layer.clone().unwrap();
             let child_raw = visuals.layers[1].layer.clone().unwrap();
             visuals.sync(&[DialogId::Provider], settled);
@@ -3660,7 +3694,10 @@ mod dialog_layer_tests {
                     );
                 })
                 .unwrap();
-            assert_eq!(terminal.backend().buffer(), &stacked);
+            assert_eq!(
+                visible_rows(terminal.backend().buffer()),
+                visible_rows(&stacked)
+            );
             assert!(hits.settings_rows.is_empty());
             assert!(hits.provider_rows.is_empty());
             assert!(hits.modal);

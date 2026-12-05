@@ -4,9 +4,9 @@
 //! Animated modal rendering and cached layer composition.
 
 use super::{
-    DialogId, FrameModel, HitMap, Theme, TranscriptCache, blend_region, copy_region_offset,
-    dim_region, draw, ease_backdrop_weight, paint_drop_shadow, render_layer, retheme_layer,
-    snapshot_region,
+    DialogId, FrameModel, HitMap, Theme, TranscriptCache, blend_region, copy_region,
+    copy_region_offset, dim_region, draw, ease_backdrop_weight, paint_drop_shadow, render_layer,
+    retheme_layer, snapshot_region,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -63,6 +63,10 @@ pub fn draw_animated(
             ..HitMap::default()
         };
         if visual.live() {
+            // Live layers are drawn straight into the frame before being
+            // composited from their snapshot. Restore the pre-draw frame so the
+            // unshifted copy does not linger under the animated one.
+            let backup = frame.buffer_mut().clone();
             let rect = if visual.id == DialogId::Onboarding {
                 guide.as_deref_mut().map(|guide| {
                     guide.draw(frame, username, logged_in);
@@ -80,6 +84,9 @@ pub fn draw_animated(
             };
             visual.layer = rect.map(|rect| snapshot_region(frame.buffer_mut(), rect));
             visual.theme = Some(theme);
+            if rect.is_some() {
+                copy_region(&backup, frame.buffer_mut());
+            }
         }
         if let Some(raw) = &visual.layer {
             let mut layer = raw.clone();
