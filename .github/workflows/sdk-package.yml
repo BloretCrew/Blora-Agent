@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish @bloret-crew/blora-agent-sdk after the package checks pass
+        description: Publish @bloret-crew/blora-agent-sdk and @bloret-crew/blora-connector after the package checks pass
         required: true
         type: boolean
         default: false
