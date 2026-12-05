@@ -35,7 +35,6 @@
   "files": [
     "index.js",
     "index.d.ts",
-    "cli-platform.js",
     "application-backend.js",
     "application-backend.d.ts",
     "daemon-application-agent.js",
@@ -53,12 +52,6 @@
   ],
   "engines": {
     "node": ">=18.17"
-  },
-  "optionalDependencies": {
-    "@bloret-crew/blora-agent-cli-linux-x64": "27.0.0-beta.2",
-    "@bloret-crew/blora-agent-cli-darwin-x64": "27.0.0-beta.2",
-    "@bloret-crew/blora-agent-cli-darwin-arm64": "27.0.0-beta.2",
-    "@bloret-crew/blora-agent-cli-win32-x64": "27.0.0-beta.2"
   },
   "scripts": {
     "build:worker": "node scripts/build-worker.js",

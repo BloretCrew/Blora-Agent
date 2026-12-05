@@ -2,7 +2,7 @@
 
 当前测试版为 `27.0.0-beta.2`（Python 包版本按 PEP 440 标记为 `27.0.0b2`）。GitHub Release 由 `v*` 标签触发，提供 Linux、macOS 和 Windows CLI 二进制；npm 包 `@bloret-crew/blora-agent@27.0.0-beta.2` 安装时下载对应版本的 Release 资产。Python SDK 版本随本仓库发布，wheel 可从 `sdks/python` 构建；推送 `py-v*` 标签后由 `Python SDK` 工作流经 PyPI Trusted Publishing 发布。
 
-`SDK package` 在 `sdk-v*` 标签下先发布同版本的 `@bloret-crew/blora-agent-cli-{linux-x64,darwin-x64,darwin-arm64,win32-x64}`，再发布 `@bloret-crew/blora-agent-sdk`，只更新 `beta`。每个平台包需要单独配置 npm Trusted Publisher（工作流文件 `sdk-package.yml`）。SDK 通过精确版本的 optional dependencies 选择平台包，不运行下载安装脚本。Linux x64、arm64 的 restricted worker 保留在 SDK 主包中；它不能替代完整 CLI。
+`SDK package` 在 `sdk-v*` 标签（或 main 上的手动 publish）下发布 `@bloret-crew/blora-agent-sdk`，只更新 `beta`。SDK 不携带也不下载完整 CLI 二进制：用户通过安装器 `@bloret-crew/blora-agent`、`binaryPath`、`BLORA_BIN` 或 `PATH` 提供兼容的 `blora`。Linux x64、arm64 的 restricted worker 保留在 SDK 主包中，供 embedded 模式使用；它不能替代完整 CLI。
 
 `Python SDK` 在 `py-v*` 标签下通过 PyPI Trusted Publishing 发布相同平台的 `py3-none-*` wheel 与不含 CLI 的 sdist。sdist 不下载二进制；不匹配的平台可使用 `binary_path`、`BLORA_BIN` 或 `PATH`。Node 使用 `binaryPath`、`BLORA_BIN` 或 `PATH`。这两条发布线要求 Rust、npm 和 PEP 440 版本对应，且经过原生架构和干净安装的 stdio 验收。
 

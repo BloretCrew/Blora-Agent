@@ -8,12 +8,11 @@ Node.js/TypeScript client for the Blora Agent stdio protocol, local daemon, and 
 npm install @bloret-crew/blora-agent-sdk
 ```
 
-`Agent.start()` runs a compatible `blora` over stdio. Resolution order is
-`binaryPath`, `BLORA_BIN`, the matching versioned optional CLI package, then
-`PATH`. The release workflow builds CLI packages for Linux x64 (glibc 2.39+),
-macOS x64/arm64, and Windows x64. No SDK install script downloads a binary.
-For an older SDK release, an unsupported platform, or an install that omits
-optional dependencies, supply your own compatible CLI.
+`Agent.start()` runs a compatible `blora` over stdio from `binaryPath`,
+`BLORA_BIN`, or `PATH`, in that order. The SDK does not bundle or download a
+CLI: install `@bloret-crew/blora-agent` or provide your own compatible `blora`.
+The release workflow publishes CLI binaries for Linux x64 (glibc 2.39+),
+macOS x64/arm64, and Windows x64 as GitHub Release assets.
 
 Use `openAgent()` only with an explicit `mode`: `managed` starts a private
 stdio Agent, `local` attaches to an existing local daemon, `remote` connects to

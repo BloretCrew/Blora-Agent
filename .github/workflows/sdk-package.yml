@@ -11,10 +11,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/sdk-package.yml'
-      - '.github/workflows/sdk-cli.yml'
       - 'sdks/node/**'
       - 'sdks/python/pyproject.toml'
-      - 'scripts/package-sdk-cli.py'
       - 'scripts/sdk-consumer-smoke.mjs'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -27,11 +25,6 @@ permissions:
   contents: read
 
 jobs:
-  cli:
-    uses: ./.github/workflows/sdk-cli.yml
-    with:
-      kind: node
-
   worker:
     strategy:
       matrix:
@@ -113,7 +106,7 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish) ||
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v'))
-    needs: [package, cli]
+    needs: package
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -131,25 +124,8 @@ jobs:
         with:
           name: blora-agent-sdk
           path: dist
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: sdk-node-cli-*
-          path: cli
-          merge-multiple: true
       - name: Use npm with trusted publishing support
         run: npm install --global npm@11
-      - name: Publish matching full CLI packages before the SDK
-        run: |
-          set -euo pipefail
-          for archive in ./cli/*.tgz; do
-            package=$(tar -xOzf "$archive" package/package.json | node -pe '(({name,version}) => `${name}@${version}`)(JSON.parse(require("node:fs").readFileSync(0)))')
-            source=$(tar -xOzf "$archive" package/package.json | node -pe 'JSON.parse(require("node:fs").readFileSync(0)).homepage')
-            if existing=$(npm view "$package" homepage) && test -n "$existing"; then
-              test "$existing" = "$source"
-            else
-              npm publish --tag beta --access public --provenance "$archive"
-            fi
-          done
       - name: Publish beta
         run: |
           status=0

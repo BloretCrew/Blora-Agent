@@ -3,7 +3,6 @@
 
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { packagedCli } from "./cli-platform.js";
 import { DaemonAgent } from "./local.js";
 import { EmbeddedAgent } from "./embedded.js";
 
@@ -168,21 +167,14 @@ export class Agent {
     if (options.allowTestProvider || options.provider?.kind === "scripted") {
       command.push("--allow-test-provider");
     }
-    let packaged;
-    try {
-      if (!options.binaryPath && !process.env.BLORA_BIN) packaged = packagedCli();
-    } catch (error) {
-      throw new BloraError(`Invalid packaged CLI: ${error.message}; set binaryPath or BLORA_BIN to override`);
-    }
-    const binary = options.binaryPath || process.env.BLORA_BIN || packaged?.path || "blora";
+    const binary = options.binaryPath || process.env.BLORA_BIN || "blora";
     const child = spawn(binary, command, {
       stdio: ["pipe", "pipe", "inherit"],
     });
     const agent = new Agent(child, options);
     try {
       const result = await agent.initialize();
-      if (result.protocolVersion !== "1.0" || result.eventSchemaVersion !== 1
-          || (packaged && result.serverInfo?.version !== packaged.version)) {
+      if (result.protocolVersion !== "1.0" || result.eventSchemaVersion !== 1) {
         throw new BloraError("incompatible Blora CLI version, protocol or event schema");
       }
       return agent;
@@ -226,7 +218,7 @@ export class Agent {
       for (const subscription of this.subscriptions.values()) subscription.end();
     };
     child.on("error", error => finish(new BloraError(error.code === "ENOENT"
-      ? `Blora CLI not found for ${process.platform}-${process.arch}; install the matching CLI package or set binaryPath, BLORA_BIN or PATH`
+      ? `Blora CLI not found for ${process.platform}-${process.arch}; install the blora CLI or set binaryPath, BLORA_BIN or PATH`
       : `Blora CLI could not start: ${error.message}`)));
     child.stdin.on("error", () => {
       if (!this.closed && child.pid != null) child.kill();
