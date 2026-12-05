@@ -12,7 +12,13 @@
 
   const ROOT = document.documentElement;
   const NS = 'http://www.w3.org/2000/svg';
-  const LENS = /Chrome\/\d/.test(navigator.userAgent) && !/Firefox\//.test(navigator.userAgent);
+  const isMobileOrTouch =
+    typeof matchMedia === 'function' &&
+    matchMedia('(max-width: 640px), (pointer: coarse)').matches;
+  const LENS =
+    /Chrome\/\d/.test(navigator.userAgent) &&
+    !/Firefox\//.test(navigator.userAgent) &&
+    !isMobileOrTouch;
   const reduced = () =>
     ROOT.dataset.reduceMotion === 'true' ||
     (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -128,9 +134,24 @@
       <feComponentTransfer in="sat"><feFuncR type="linear" slope="${p.bright}"/><feFuncG type="linear" slope="${p.bright}"/><feFuncB type="linear" slope="${p.bright}"/></feComponentTransfer>`;
   }
 
+  const pendingLensUpdates = new Set();
+  let lensRaf = 0;
+
+  function scheduleLensUpdate(el) {
+    if (!el || !lenses.has(el)) return;
+    pendingLensUpdates.add(el);
+    if (lensRaf) return;
+    lensRaf = requestAnimationFrame(() => {
+      lensRaf = 0;
+      const batch = Array.from(pendingLensUpdates);
+      pendingLensUpdates.clear();
+      batch.forEach((node) => updateLens(node));
+    });
+  }
+
   const resizeObserver =
     typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver((entries) => entries.forEach((e) => updateLens(e.target)))
+      ? new ResizeObserver((entries) => entries.forEach((e) => scheduleLensUpdate(e.target)))
       : null;
 
   function isDark() {
@@ -258,7 +279,14 @@
       });
 
       const bodyObserver = new MutationObserver((mutations) => {
+        let hasRemoved = false;
         for (const m of mutations) {
+          if (m.removedNodes && m.removedNodes.length) {
+            hasRemoved = true;
+          }
+          if (m.target instanceof Element && m.target.closest('#messages')) {
+            continue;
+          }
           m.addedNodes.forEach((node) => {
             if (!(node instanceof Element)) return;
             if (node.matches('dialog.ba-dialog, .ba-window')) registerLens(node, 'panel');
@@ -268,17 +296,19 @@
             if (node.matches('.ba-toast')) registerLens(node, 'toast');
           });
         }
-        lenses.forEach((lens, el) => {
-          if (!el.isConnected) {
-            lens.filter.remove();
-            lenses.delete(el);
-          }
-        });
+        if (hasRemoved) {
+          lenses.forEach((lens, el) => {
+            if (!el.isConnected) {
+              lens.filter.remove();
+              lenses.delete(el);
+            }
+          });
+        }
       });
       bodyObserver.observe(document.body, { childList: true, subtree: true });
 
       const attrObserver = new MutationObserver(() => {
-        lenses.forEach((_, el) => updateLens(el));
+        lenses.forEach((_, el) => scheduleLensUpdate(el));
       });
       attrObserver.observe(ROOT, {
         attributes: true,

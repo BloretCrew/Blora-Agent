@@ -86,11 +86,20 @@ pub(super) async fn search_session_page(
         })
         .transpose()?;
     let limit = query.limit.clamp(1, 50);
-    let user_id = user.as_ref().map(|user| user.id.as_str());
-    let (hits, next) = state
-        .runtime
-        .session_search_page_for_user(&query.q, limit, user_id, cursor.as_ref())
-        .map_err(ApiError::from)?;
+    let runtime = state.runtime.clone();
+    let search_q = query.q.clone();
+    let owned_user_id = user.map(|user| user.id);
+    let (hits, next) = tokio::task::spawn_blocking(move || {
+        runtime.session_search_page_for_user(
+            &search_q,
+            limit,
+            owned_user_id.as_deref(),
+            cursor.as_ref(),
+        )
+    })
+    .await
+    .map_err(|error| ApiError(error.to_string()))?
+    .map_err(ApiError::from)?;
     let hits = hits
         .into_iter()
         .filter(|hit| {
@@ -131,11 +140,15 @@ pub(super) async fn session_previews(
         .map(SessionId::parse)
         .collect::<Result<Vec<_>, _>>()
         .map_err(ApiError::from)?;
-    let previews = state
-        .runtime
-        .session_message_previews(&ids)
-        .map_err(ApiError::from)?
-        .into_iter()
+    let runtime = state.runtime.clone();
+    let preview_ids = ids.clone();
+    let previews = tokio::task::spawn_blocking(move || {
+        runtime.session_message_previews(&preview_ids)
+    })
+    .await
+    .map_err(|error| ApiError(error.to_string()))?
+    .map_err(ApiError::from)?
+    .into_iter()
         .filter(|(id, _, _)| ensure_session(&state, &headers, id).is_ok())
         .map(|(id, last_sequence, preview)| {
             serde_json::json!({"id": id, "last_sequence": last_sequence, "preview": preview})
@@ -150,21 +163,22 @@ pub(super) async fn list_sessions(
     Query(query): Query<SessionListQuery>,
 ) -> Result<Json<Vec<SessionListItem>>, ApiError> {
     let user = current_user(&state, &headers)?;
-    let user_id = user
-        .as_ref()
+    let owned_user_id = user
         .filter(|_| !query.include_children)
-        .map(|item| item.id.as_str());
-    let sessions = if let Some(q) = query.q.filter(|value| !value.trim().is_empty()) {
-        state
-            .runtime
-            .search_sessions_for_user(&q, user_id)
-            .map_err(ApiError::from)?
-    } else {
-        state
-            .runtime
-            .list_sessions_for_user(user_id)
-            .map_err(ApiError::from)?
-    };
+        .map(|item| item.id);
+    let runtime = state.runtime.clone();
+    let search_q = query.q.filter(|value| !value.trim().is_empty());
+    let sessions = tokio::task::spawn_blocking(move || {
+        let user_id = owned_user_id.as_deref();
+        if let Some(q) = search_q {
+            runtime.search_sessions_for_user(&q, user_id)
+        } else {
+            runtime.list_sessions_for_user(user_id)
+        }
+    })
+    .await
+    .map_err(|error| ApiError(error.to_string()))?
+    .map_err(ApiError::from)?;
     let out = sessions
         .into_iter()
         .filter(|session| {
@@ -194,7 +208,7 @@ pub(super) async fn create_session(
     headers: HttpHeaderMap,
     Json(body): Json<CreateBody>,
 ) -> Result<Json<SessionJson>, ApiError> {
-    current_user(&state, &headers)?;
+    let user = current_user(&state, &headers)?;
     let workspace = workbench::bounded_path(&state, body.workspace.as_deref().unwrap_or("."))?
         .display()
         .to_string();
@@ -214,7 +228,7 @@ pub(super) async fn create_session(
             parent_session_id: None,
         })
         .map_err(ApiError::from)?;
-    if let Some(user) = current_user(&state, &headers)? {
+    if let Some(user) = user {
         state
             .runtime
             .set_session_user(&id, &user.id)

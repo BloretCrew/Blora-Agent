@@ -36,15 +36,27 @@ pub(super) async fn list_tasks(
     Query(query): Query<TaskQuery>,
 ) -> Result<Json<Vec<TaskJson>>, ApiError> {
     let session_id = query.session.as_deref().map(SessionId::parse).transpose()?;
-    let tasks = state
-        .runtime
-        .list_tasks(session_id.as_ref())
+    let runtime = state.runtime.clone();
+    let tasks = tokio::task::spawn_blocking(move || runtime.list_tasks(session_id.as_ref()))
+        .await
+        .map_err(|error| ApiError(error.to_string()))?
         .map_err(ApiError::from)?;
-    let tasks = tasks
-        .into_iter()
-        .filter(|row| ensure_session(&state, &headers, &row.session_id).is_ok())
-        .collect::<Vec<_>>();
-    Ok(Json(tasks.into_iter().map(task_json).collect()))
+    let mut allowed: std::collections::HashMap<SessionId, bool> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(tasks.len());
+    for row in tasks {
+        let is_allowed = match allowed.get(&row.session_id) {
+            Some(&ok) => ok,
+            None => {
+                let ok = ensure_session(&state, &headers, &row.session_id).is_ok();
+                allowed.insert(row.session_id.clone(), ok);
+                ok
+            }
+        };
+        if is_allowed {
+            out.push(task_json(row));
+        }
+    }
+    Ok(Json(out))
 }
 
 pub(super) async fn create_task(

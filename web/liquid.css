@@ -223,6 +223,11 @@ blora-sidebar-layout-sidebar,
   background: transparent !important;
 }
 
+.ba-brand {
+  padding-bottom: 10px;
+  border-bottom: 0.5px solid var(--liq-line);
+}
+
 .ba-brand__logo {
   border-radius: 32%;
   corner-shape: superellipse(1.37);
@@ -238,13 +243,59 @@ blora-sidebar-layout-sidebar,
   transform: scale(0.955);
 }
 
+#session-search {
+  border-radius: 12px !important;
+  border: 0 !important;
+  background: var(--field) !important;
+  box-shadow: inset 0 0 0 0.5px var(--liq-line-strong);
+  transition: background 0.15s, box-shadow 0.15s;
+}
+
+#session-search:hover {
+  background: var(--field-hover) !important;
+}
+
+#session-search:focus {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
+
+#session-nav {
+  scrollbar-width: thin;
+  scrollbar-color: var(--liq-line-strong) transparent;
+}
+
+#session-nav .blora-sidebar-nav__link {
+  border-radius: 12px;
+  padding: 7px 10px;
+  color: var(--liq-text-2);
+  transition: background 0.15s, color 0.15s, transform 0.2s var(--spring);
+}
+
+#session-nav .blora-sidebar-nav__link:hover {
+  background: var(--liq-hover);
+  color: var(--liq-text);
+}
+
+#session-nav .blora-sidebar-nav__link[aria-current="page"] {
+  background: var(--liq-accent-soft);
+  color: var(--liq-on-accent-soft);
+  box-shadow: inset 0 0 0 0.5px color-mix(in oklch, var(--liq-accent) 26%, transparent);
+  font-weight: 600;
+}
+
 .ba-rail {
+  display: grid !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
+  padding-top: 10px !important;
+  border-top: 0.5px solid var(--liq-line);
 }
 
 .ba-rail__link {
-  padding: 5px 10px;
-  border-radius: 999px;
+  text-align: center;
+  padding: 6px 6px;
+  border-radius: 10px;
   transition: background 0.15s, color 0.15s;
 }
 
@@ -256,6 +307,183 @@ blora-sidebar-layout-sidebar,
   background: var(--g-tint-menu);
   box-shadow: inset 0 0 0 0.5px var(--liq-line-strong), 0 2px 6px oklch(0.2 0.04 var(--hue) / 0.08);
   color: var(--liq-text);
+}
+
+.ba-account {
+  padding-top: 8px;
+  border-top: 0.5px solid var(--liq-line);
+  justify-content: space-between;
+}
+
+.ba-session-filter {
+  border-radius: 12px;
+  transition: background 0.15s;
+}
+
+.ba-session-filter:hover {
+  background: var(--liq-hover);
+}
+
+/* ---------- Hero, Chips, Thread & Work Cards ---------- */
+.ba-hero__title {
+  font-family: var(--font-display);
+}
+
+.ba-chip {
+  border: 0 !important;
+  background: var(--sheet-2) !important;
+  box-shadow: inset 0 0 0 0.5px var(--liq-line-strong), 0 2px 8px oklch(0.2 0.03 var(--hue) / 0.06);
+  color: var(--liq-text) !important;
+  transition: transform 0.22s var(--spring), background 0.15s, box-shadow 0.15s;
+}
+
+.ba-chip:hover {
+  background: var(--field-hover) !important;
+  box-shadow: inset 0 0 0 0.5px var(--liq-accent), 0 4px 12px oklch(0.2 0.04 var(--hue) / 0.12);
+}
+
+.ba-chip:active {
+  transform: scale(0.955);
+}
+
+.ba-thread,
+.ba-right-panel__body {
+  scrollbar-width: thin;
+  scrollbar-color: var(--liq-line-strong) transparent;
+}
+
+.ba-bubble .blora-md__pre {
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 0.5px var(--liq-line-strong);
+}
+
+/* ---------- Conversation Thread & Message Bubbles ---------- */
+.ba-thread .blora-chat {
+  gap: 10px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+  transition: opacity 0.2s var(--ease-out), transform 0.28s var(--ease-out);
+}
+
+@starting-style {
+  .ba-thread .blora-chat {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.ba-thread .blora-chat__avatar {
+  box-shadow: inset 0 0 0 0.5px var(--liq-line-strong);
+  font-weight: 600;
+}
+
+.ba-thread .blora-chat__meta {
+  font-size: 11.5px;
+  color: var(--liq-text-2);
+  margin-bottom: 3px;
+}
+
+.ba-thread .ba-bubble {
+  border: 0 !important;
+  border-radius: 20px;
+  padding: 10px 14px;
+  line-height: 1.62;
+  color: var(--liq-text);
+  overflow-wrap: anywhere;
+}
+
+.ba-thread .blora-chat[data-kind="user"] .ba-bubble {
+  background: var(--liq-accent-soft);
+  box-shadow: inset 0 0 0 0.5px color-mix(in oklch, var(--liq-accent) 28%, transparent);
+  border-bottom-right-radius: 6px;
+}
+
+.ba-thread .blora-chat[data-kind="assistant"] .ba-bubble {
+  background: var(--sheet-2);
+  box-shadow: inset 0 0 0 0.5px var(--liq-line);
+  border-bottom-left-radius: 6px;
+}
+
+.ba-thread .blora-chat:is([data-kind="tool"], [data-kind="tools"]) .ba-bubble {
+  background: var(--field);
+  box-shadow: inset 3px 0 0 var(--liq-accent), inset 0 0 0 0.5px var(--liq-line);
+  border-radius: 14px;
+  padding: 8px 12px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--liq-text-2);
+  cursor: pointer;
+}
+
+.ba-thread .blora-chat[data-kind="reasoning"] .ba-bubble {
+  background: transparent;
+  box-shadow: inset 0 0 0 0.5px var(--liq-line);
+  border-radius: 14px;
+  padding: 8px 12px;
+}
+
+.ba-thread .ba-reasoning > summary {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--liq-text-2);
+  user-select: none;
+}
+
+.ba-thread .blora-chat[data-kind="routing"] .ba-bubble {
+  background: var(--liq-hover);
+  box-shadow: inset 0 0 0 0.5px var(--liq-line);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  color: var(--liq-text-2);
+}
+
+.ba-bubble :is(code:not(pre code)) {
+  background: var(--field);
+  padding: 1px 5px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+.ba-bubble blockquote {
+  margin: 8px 0;
+  padding-left: 12px;
+  border-left: 3px solid var(--liq-accent);
+  color: var(--liq-text-2);
+}
+
+.ba-jump {
+  border-radius: 999px !important;
+  border: 0 !important;
+  background: var(--g-tint-menu) !important;
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--g-fallback-menu);
+  box-shadow: var(--g-depth), var(--shadow-float) !important;
+  color: var(--liq-text) !important;
+  transition: transform 0.22s var(--spring), opacity 0.2s;
+}
+
+.ba-jump:active {
+  transform: translateX(-50%) scale(0.95);
+}
+
+.ba-agents,
+.ba-work-panel,
+.ba-question,
+.ba-pre {
+  border-radius: 18px !important;
+  border: 0 !important;
+  background: var(--sheet-2) !important;
+  box-shadow: inset 0 0 0 0.5px var(--liq-line-strong);
+}
+
+.ba-subagent {
+  border-radius: 14px !important;
+  border: 0 !important;
+  background: var(--sheet) !important;
+  box-shadow: inset 0 0 0 0.5px var(--liq-line);
 }
 
 /* ---------- Main Workspace Shell & Floating Header ---------- */
@@ -295,6 +523,24 @@ blora-sidebar-layout-sidebar,
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.ba-toolbar__identity {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+#session-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ba-toolbar__path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ba-toolbar__top-row {
@@ -487,6 +733,11 @@ blora-sidebar-layout-sidebar,
   margin-top: 10px;
   position: relative;
   border: 0 !important;
+  transition: box-shadow 0.2s var(--ease-out);
+}
+
+.ba-composer.liq-glass-bar:focus-within {
+  box-shadow: var(--g-depth), 0 0 0 1.5px color-mix(in oklch, var(--liq-accent) 48%, transparent), var(--shadow-float);
 }
 
 .ba-composer.is-dragover {
@@ -730,6 +981,13 @@ blora-sidebar-layout-sidebar,
   border-radius: 999px;
   background: var(--liq-hover);
   box-shadow: inset 0 0 0 0.5px var(--liq-line);
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ba-droplet-track::-webkit-scrollbar {
+  display: none;
 }
 
 .ba-droplet-indicator {
@@ -889,6 +1147,71 @@ dialog.ba-dialog::backdrop {
   box-shadow: inset 0 0 0 0.5px var(--liq-line-strong);
 }
 
+/* ---------- Settings View & Dialog Controls Polish ---------- */
+#view-settings .ba-settings {
+  max-width: 42rem;
+  gap: 14px;
+}
+
+#view-settings .ba-settings > :is(blora-field, blora-switch, #settings-account, #market-list) {
+  background: var(--sheet-2);
+  border-radius: 18px;
+  padding: 12px 14px;
+  box-shadow: inset 0 0 0 0.5px var(--liq-line);
+}
+
+#view-settings .ba-section__title {
+  margin-top: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--liq-text-2);
+  letter-spacing: 0.02em;
+}
+
+#view-settings .blora-input,
+.ba-window__field :is(input, textarea, select),
+dialog.ba-dialog :is(input, textarea, select) {
+  border-radius: 12px !important;
+  border: 0 !important;
+  background: var(--field) !important;
+  box-shadow: inset 0 0 0 0.5px var(--liq-line-strong);
+  transition: background 0.15s, box-shadow 0.15s;
+}
+
+#view-settings .blora-input:hover,
+.ba-window__field :is(input, textarea, select):hover,
+dialog.ba-dialog :is(input, textarea, select):hover {
+  background: var(--field-hover) !important;
+}
+
+#view-settings .blora-input:focus,
+.ba-window__field :is(input, textarea, select):focus,
+dialog.ba-dialog :is(input, textarea, select):focus {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
+
+#market-list .blora-list__item,
+.ba-window__list .ba-window__row {
+  border-radius: 14px;
+  padding: 10px 12px;
+  background: var(--sheet);
+  box-shadow: inset 0 0 0 0.5px var(--liq-line);
+}
+
+.ba-window__tabs .blora-button,
+.ba-window__controls .blora-button,
+dialog.ba-dialog .blora-button {
+  border-radius: 999px;
+  transition: transform 0.2s var(--spring), background 0.15s;
+}
+
+.ba-window__tabs .blora-button:active,
+.ba-window__controls .blora-button:active,
+dialog.ba-dialog .blora-button:active {
+  transform: scale(0.96);
+}
+
 .ba-traffic-lights {
   display: inline-flex;
   align-items: center;
@@ -966,6 +1289,28 @@ dialog.ba-dialog::backdrop {
   .ba-toast {
     opacity: 0;
     transform: translateX(28px) scale(0.96);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .liq-glass,
+  .liq-glass-bar,
+  .liq-glass-menu,
+  dialog.ba-dialog,
+  .ba-window {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+    background: var(--sheet) !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .ba-content-sheet,
+  .ba-composer.liq-glass-bar,
+  .ba-toolbar.liq-glass-bar,
+  .ba-workbench.liq-glass-bar,
+  .ba-right-panel {
+    box-shadow: inset 0 0 0 1px var(--liq-line-strong) !important;
   }
 }
 

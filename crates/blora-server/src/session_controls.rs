@@ -211,5 +211,9 @@ pub(crate) async fn show_session(
 ) -> Result<Json<SessionJson>, ApiError> {
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
     ensure_session(&state, &headers, &session_id)?;
-    to_json(&state, &session_id).map(Json)
+    let blocking_state = state.clone();
+    tokio::task::spawn_blocking(move || to_json(&blocking_state, &session_id))
+        .await
+        .map_err(|error| ApiError(error.to_string()))?
+        .map(Json)
 }

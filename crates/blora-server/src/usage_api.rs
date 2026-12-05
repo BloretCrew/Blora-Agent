@@ -24,9 +24,10 @@ pub(super) async fn usage(
     } else if state.require_auth {
         return Err(ApiError("session query is required".to_owned()));
     }
-    let totals = state
-        .runtime
-        .usage(session_id.as_ref())
+    let runtime = state.runtime.clone();
+    let totals = tokio::task::spawn_blocking(move || runtime.usage(session_id.as_ref()))
+        .await
+        .map_err(|error| ApiError(error.to_string()))?
         .map_err(ApiError::from)?;
     Ok(Json(serde_json::json!({
         "input_tokens": totals.input_tokens,
@@ -69,10 +70,14 @@ pub(super) async fn usage_activity(
         .limit
         .unwrap_or(MAX_USAGE_ACTIVITY_ROWS)
         .clamp(1, MAX_USAGE_ACTIVITY_ROWS);
-    let activity = state
-        .runtime
-        .usage_activity_for_user(user.as_ref().map(|user| user.id.as_str()), limit + 1)
-        .map_err(ApiError::from)?;
+    let runtime = state.runtime.clone();
+    let owned_user_id = user.map(|user| user.id);
+    let activity = tokio::task::spawn_blocking(move || {
+        runtime.usage_activity_for_user(owned_user_id.as_deref(), limit + 1)
+    })
+    .await
+    .map_err(|error| ApiError(error.to_string()))?
+    .map_err(ApiError::from)?;
     let truncated = activity.samples.len() > limit || activity.sessions.len() > limit;
     if truncated {
         return Err(ApiError::payload_too_large(format!(

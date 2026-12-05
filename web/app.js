@@ -793,29 +793,32 @@ async function refreshWorkPanels() {
   }
 }
 
-function renderTranscript(items) {  if (currentRunMode() === "imagine") {
+function renderTranscript(items) {
+  if (currentRunMode() === "imagine") {
     renderGallery(items);
     return;
   }
   const stick = state.stick || pinnedToBottom(thread);
-  thread.replaceChildren();
   const empty = !items || items.length === 0;
   setSessionCanvas(empty);
   if (empty) {
-    thread.append(threadEmpty);
+    thread.replaceChildren(threadEmpty);
     threadEmpty.hidden = true;
     followTail(true);
     return;
   }
   threadEmpty.hidden = true;
+  const query = state.transcriptQuery ? state.transcriptQuery.toLowerCase() : "";
+  const frag = document.createDocumentFragment();
   for (const item of items) {
-    if (state.transcriptQuery && !String(item.text || "").toLowerCase().includes(state.transcriptQuery.toLowerCase())) continue;
+    if (query && !String(item.text || "").toLowerCase().includes(query)) continue;
     const kind = item.kind || "system";
     const bubble = bubbleParts(kind);
     setBubbleText(bubble.body, kind, item.text || "");
     appendAttachmentImages(bubble.body, item.attachments);
-    thread.append(bubble.root);
+    frag.append(bubble.root);
   }
+  thread.replaceChildren(frag);
   state.stick = stick;
   followTail(stick);
 }
@@ -1173,24 +1176,32 @@ function renderSessions(sessions) {
   if (!group) {
     return;
   }
-  group.replaceChildren();
+  const visibleSessions = sessions || [];
+  state.sessionsList = visibleSessions;
+  const activeKey = state.view === "session" ? state.sessionId || "" : "";
+  const sig = visibleSessions
+    .map((s) => `${s.id}\x00${s.title || ""}\x00${s.id === activeKey ? "1" : "0"}`)
+    .join("\n");
   if (nav) {
     nav.setAttribute("label", "会话");
     if (state.view === "session" && state.sessionId) {
       nav.setAttribute("value", state.sessionId);
     }
   }
-  const visibleSessions = sessions || [];
-  state.sessionsList = visibleSessions;
-  for (const session of visibleSessions) {
-    const link = document.createElement("blora-sidebar-nav-link");
-    link.setAttribute("label", session.title || "未命名会话");
-    link.setAttribute("value", session.id);
-    link.setAttribute("href", `#/session/${session.id}`);
-    if (session.id === state.sessionId && state.view === "session") {
-      link.setAttribute("current", "");
+  if (group.dataset.renderSig !== sig) {
+    group.dataset.renderSig = sig;
+    const frag = document.createDocumentFragment();
+    for (const session of visibleSessions) {
+      const link = document.createElement("blora-sidebar-nav-link");
+      link.setAttribute("label", session.title || "未命名会话");
+      link.setAttribute("value", session.id);
+      link.setAttribute("href", `#/session/${session.id}`);
+      if (session.id === activeKey) {
+        link.setAttribute("current", "");
+      }
+      frag.append(link);
     }
-    group.append(link);
+    group.replaceChildren(frag);
   }
   sessionEmpty.hidden = visibleSessions.length > 0;
   if (typeof updateSessionPager === "function") updateSessionPager();
@@ -1277,12 +1288,15 @@ async function selectSession(id) {
   renderQuestion(session);
   renderTranscript(session.transcript);
   renderSubagents(session);
-  await refreshWorkPanels();
-  await refreshApprovals();
-  await refreshTasks();
-  await refreshSessions();
+  await Promise.all([
+    refreshWorkPanels(),
+    refreshApprovals(),
+    refreshTasks(),
+    refreshSessions(),
+  ]);
   if (version !== state.selectionVersion || state.sessionId !== id) return;
   if (state.source) state.source.close();
+  state.streamingPending = "";
   state.streaming = null;
   connectSessionEvents(id, version);
 }
@@ -1412,7 +1426,7 @@ async function handleSessionEvent(id, data) {
     kind.startsWith("context.") ||
     kind === "snapshot"
   ) {
-    state.streaming = null;
+    resetStreamingState();
     const latest = await api(`/api/sessions/${id}`);
     if (id !== state.sessionId || (state.session && latest.last_sequence < state.session.last_sequence)) return;
     state.session = latest;
@@ -1471,6 +1485,24 @@ function appendBubble(kind, text) {
   return node;
 }
 
+function flushStreamingText() {
+  if (state.streamingRaf && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(state.streamingRaf);
+  }
+  state.streamingRaf = 0;
+  const pending = state.streamingPending || "";
+  state.streamingPending = "";
+  if (!pending || !state.streaming) return;
+  const current = state.streaming.getAttribute("source") || "";
+  state.streaming.setAttribute("source", current + pending);
+  followTail(false);
+}
+
+function resetStreamingState() {
+  flushStreamingText();
+  state.streaming = null;
+}
+
 function appendStreamingText(text) {
   if (!text || currentRunMode() === "imagine") {
     return;
@@ -1478,9 +1510,14 @@ function appendStreamingText(text) {
   if (!state.streaming) {
     state.streaming = appendBubble("assistant", "");
   }
-  const current = state.streaming.getAttribute("source") || "";
-  state.streaming.setAttribute("source", current + text);
-  followTail(false);
+  state.streamingPending = (state.streamingPending || "") + text;
+  if (typeof requestAnimationFrame !== "function") {
+    flushStreamingText();
+    return;
+  }
+  if (!state.streamingRaf) {
+    state.streamingRaf = requestAnimationFrame(flushStreamingText);
+  }
 }
 
 async function applyRoute() {

@@ -27,6 +27,8 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         .route("/app.css", get(assets::app_css))
         .route("/liquid.css", get(assets::liquid_css))
         .route("/liquid.js", get(assets::liquid_js))
+        .route("/mobile.css", get(assets::mobile_css))
+        .route("/mobile.js", get(assets::mobile_js))
         .route("/right-panel.js", get(assets::right_panel_js))
         .route("/thinking-orbs-host.js", get(assets::thinking_orbs_host))
         .route(

@@ -2,7 +2,10 @@
 <html lang="zh-Hans">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Blora Agent" />
     <title>Blora Agent</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <script>
@@ -33,6 +36,7 @@
     <link rel="stylesheet" href="/vendor/markdown.css" />
     <link rel="stylesheet" href="/app.css" />
     <link rel="stylesheet" href="/liquid.css" />
+    <link rel="stylesheet" href="/mobile.css" />
   </head>
   <body class="blora-page blora-scope">
     <div id="ba-wallpaper" class="ba-wallpaper" aria-hidden="true"></div>
@@ -116,6 +120,26 @@
       <blora-sidebar-layout-content>
         <div class="ba-workspace-frame">
         <main class="ba-shell">
+          <header class="mobile-topbar" id="mobile-topbar" aria-label="移动端导航栏">
+            <div class="mobile-topbar__left">
+              <button type="button" class="mobile-glass-btn" id="mobile-sessions-btn" aria-label="会话列表" title="会话列表">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h12M4 17h16"/></svg>
+              </button>
+              <button type="button" class="mobile-glass-btn mobile-back-btn" id="mobile-back-btn" aria-label="返回" hidden>
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+              </button>
+            </div>
+            <div class="mobile-topbar__title" id="mobile-topbar-title">Blora</div>
+            <div class="mobile-topbar__right">
+              <button type="button" class="mobile-glass-btn" id="mobile-panel-btn" aria-label="右侧面板" title="右侧面板">
+                <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg>
+              </button>
+              <button type="button" class="mobile-glass-btn" id="mobile-theme-btn" aria-label="切换明暗" title="切换明暗">
+                <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+              </button>
+            </div>
+          </header>
+          <div class="mobile-large-title" id="mobile-large-title" aria-hidden="true">Blora</div>
           <div class="ba-header-capsules">
           <header class="ba-toolbar liq-glass-bar">
             <div class="ba-toolbar__identity">
@@ -375,6 +399,120 @@
               <p class="ba-toolbar__path" id="settings-meta"></p>
             </div>
           </section>
+          <section id="mobile-browse-page" class="mobile-browse-page" hidden aria-label="更多功能">
+            <div class="mobile-browse-profile">
+              <div class="mobile-browse-profile__main">
+                <span class="mobile-browse-profile__avatar" id="mobile-browse-avatar">BA</span>
+                <div class="mobile-browse-profile__meta">
+                  <strong id="mobile-browse-user">Blora 本地工作台</strong>
+                  <span class="mobile-browse-profile__sub" id="mobile-browse-sub">未连接 PassPort</span>
+                </div>
+              </div>
+              <button type="button" class="mobile-browse-auth-btn" id="mobile-browse-auth-btn">登录</button>
+            </div>
+            <div class="mobile-browse-groups">
+              <div class="mobile-browse-group">
+                <h2 class="mobile-browse-group__title">工作台</h2>
+                <div class="mobile-browse-group__card">
+                  <button type="button" class="mobile-browse-row" data-browse-view="approvals">
+                    <span class="mobile-browse-row__icon" style="--tile:#ff9f0a">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+                    </span>
+                    <span class="mobile-browse-row__label">审批</span>
+                    <span class="mobile-browse-row__chevron" aria-hidden="true"></span>
+                  </button>
+                  <button type="button" class="mobile-browse-row" data-browse-view="timeline">
+                    <span class="mobile-browse-row__icon" style="--tile:#30b0c7">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+                    </span>
+                    <span class="mobile-browse-row__label">时间线</span>
+                    <span class="mobile-browse-row__chevron" aria-hidden="true"></span>
+                  </button>
+                  <button type="button" class="mobile-browse-row" data-browse-view="artifacts">
+                    <span class="mobile-browse-row__icon" style="--tile:#34c759">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+                    </span>
+                    <span class="mobile-browse-row__label">产物</span>
+                    <span class="mobile-browse-row__chevron" aria-hidden="true"></span>
+                  </button>
+                </div>
+              </div>
+              <div class="mobile-browse-group">
+                <h2 class="mobile-browse-group__title">会话与工具</h2>
+                <div class="mobile-browse-group__card">
+                  <button type="button" class="mobile-browse-row" data-browse-action="sessions">
+                    <span class="mobile-browse-row__icon" style="--tile:#0a84ff">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                    </span>
+                    <span class="mobile-browse-row__label">会话列表</span>
+                    <span class="mobile-browse-row__chevron" aria-hidden="true"></span>
+                  </button>
+                  <button type="button" class="mobile-browse-row" data-browse-action="right-panel">
+                    <span class="mobile-browse-row__icon" style="--tile:#5e5ce6">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg>
+                    </span>
+                    <span class="mobile-browse-row__label">右侧面板</span>
+                    <span class="mobile-browse-row__chevron" aria-hidden="true"></span>
+                  </button>
+                  <button type="button" class="mobile-browse-row" data-browse-workbench="model">
+                    <span class="mobile-browse-row__icon" style="--tile:#bf5af2">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l3 7h7l-5.5 4.5 2 7L12 16l-6.5 4.5 2-7L2 9h7z"/></svg>
+                    </span>
+                    <span class="mobile-browse-row__label">模型与供应商</span>
+                    <span class="mobile-browse-row__chevron" aria-hidden="true"></span>
+                  </button>
+                </div>
+              </div>
+              <div class="mobile-browse-group">
+                <h2 class="mobile-browse-group__title">系统</h2>
+                <div class="mobile-browse-group__card">
+                  <button type="button" class="mobile-browse-row" data-browse-view="settings">
+                    <span class="mobile-browse-row__icon" style="--tile:#8e8e93">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                    </span>
+                    <span class="mobile-browse-row__label">设置</span>
+                    <span class="mobile-browse-row__chevron" aria-hidden="true"></span>
+                  </button>
+                  <button type="button" class="mobile-browse-row" data-browse-action="onboarding">
+                    <span class="mobile-browse-row__icon" style="--tile:#ff375f">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                    </span>
+                    <span class="mobile-browse-row__label">首次使用引导</span>
+                    <span class="mobile-browse-row__chevron" aria-hidden="true"></span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+          <nav class="mobile-bottom-tabbar" id="mobile-bottom-tabbar" aria-label="主导航">
+            <div class="mobile-bottom-tabbar__list" role="tablist">
+              <span class="mobile-bottom-tabbar__indicator" aria-hidden="true"></span>
+              <button type="button" class="mobile-bottom-tab is-active" role="tab" aria-selected="true" data-tab-page="session">
+                <span class="mobile-bottom-tab__icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                </span>
+                <span class="mobile-bottom-tab__label">对话</span>
+              </button>
+              <button type="button" class="mobile-bottom-tab" role="tab" aria-selected="false" data-tab-page="tasks">
+                <span class="mobile-bottom-tab__icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+                </span>
+                <span class="mobile-bottom-tab__label">任务</span>
+              </button>
+              <button type="button" class="mobile-bottom-tab" role="tab" aria-selected="false" data-tab-page="workspace">
+                <span class="mobile-bottom-tab__icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                </span>
+                <span class="mobile-bottom-tab__label">工作区</span>
+              </button>
+              <button type="button" class="mobile-bottom-tab" role="tab" aria-selected="false" data-tab-action="browse">
+                <span class="mobile-bottom-tab__icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/><circle cx="5" cy="12" r="1.5"/></svg>
+                </span>
+                <span class="mobile-bottom-tab__label">更多</span>
+              </button>
+            </div>
+          </nav>
         </main>
         <div id="right-panel-resizer" class="ba-resizer" hidden role="separator" aria-orientation="vertical" aria-label="调整右侧面板宽度"></div>
         <aside id="right-panel" class="ba-right-panel liq-glass" hidden aria-label="右侧面板">
@@ -412,6 +550,7 @@
     <script src="/workbench.js"></script>
     <script src="/right-panel.js"></script>
     <script src="/onboarding.js"></script>
+    <script src="/mobile.js"></script>
     <script type="module" src="/thinking-orbs-host.js"></script>
   </body>
 </html>
