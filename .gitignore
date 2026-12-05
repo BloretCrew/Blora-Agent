@@ -12,6 +12,7 @@ __pycache__/
 *.swp
 .DS_Store
 web/node_modules/
+sdks/*/node_modules/
 
 # Reference harness checkouts: design comparison only, never part of the product tree.
 /CrewRouter-Desktop/

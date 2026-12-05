@@ -205,6 +205,32 @@ per-request provider credentials, session persistence, or cancellation. Rust
 hosts can use the `ModelClient` facade with a custom `Provider` for dynamic
 per-request routing and credentials.
 
+## Local Connector Host
+
+`@bloret-crew/blora-agent-sdk/connector-host` bridges a connected local
+`DaemonAgent` over an outbound JSON transport (such as `wss://` in
+`@bloret-crew/blora-connector`) to a remote relay like CrewRouter:
+
+```js
+import { DaemonAgent } from "@bloret-crew/blora-agent-sdk";
+import { createConnectorHost } from "@bloret-crew/blora-agent-sdk/connector-host";
+
+const daemon = await DaemonAgent.connect({ mode: "local", home: process.env.BLORA_HOME });
+const host = createConnectorHost({
+  daemon,
+  transport, // { send, onMessage, onClose, close }
+  connector: { id: "conn_1", name: "workstation", version: "27.0.0-beta.4" },
+  limits: { maxPromptBytes: 262144, maxEventBatch: 200, heartbeatMs: 15000, requestTimeoutMs: 30000 },
+});
+await host.start();
+```
+
+See [docs/protocols/connector.md](https://github.com/BloretCrew/Blora-Agent/blob/main/docs/protocols/connector.md)
+for the wire protocol. The connector host never exposes the local Daemon token
+or model API keys, enforces strict method whitelisting and parameter bounds,
+binds approvals to `run_id`, and denies all pending approvals on disconnect or
+close.
+
 ## License
 
 GPL-3.0-or-later. See the repository `LICENSE`.

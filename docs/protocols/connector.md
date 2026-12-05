@@ -1,0 +1,444 @@
+# Blora Local Connector Protocol
+
+**Protocol Version:** `1.0`  
+**Transport:** Outbound WebSocket over TLS (`wss://`) from the local connector (`@bloret-crew/blora-connector`) to the CrewRouter relay server.
+
+This document specifies the wire protocol between a Blora local connector (`@bloret-crew/blora-agent-sdk/connector-host`) and the CrewRouter server relay. CrewRouter can implement its server-side relay solely from this specification without modifying the Blora Daemon protocol.
+
+---
+
+## 1. Architecture & Trust Boundaries
+
+- **Blora Daemon** listens exclusively on loopback (`127.0.0.1` or `[::1]`) and is never exposed to the public internet.
+- **Blora Connector** runs on the user's machine, attaches to the local Daemon, and opens an **outbound** `wss://` connection to CrewRouter. It never opens inbound listening ports.
+- **CrewRouter** is responsible for user login, 2FA/TOTP, pairing code issuance/verification, connector token issuance/revocation, server-side relay/routing, and the Web UI.
+- **Secret isolation:**
+  - Blora **never** sends the local Daemon control token (`daemon.control`) or model provider API keys to CrewRouter.
+  - Blora **never** collects, stores, or transmits user TOTP/2FA codes.
+  - CrewRouter **never** supplies shell commands, filesystem paths, workspace overrides, or provider credentials to the connector.
+
+---
+
+## 2. Authentication & Pairing
+
+### 2.1 Pairing (HTTP)
+
+The user generates a short-lived pairing code in the CrewRouter Web UI (after completing login and 2FA on CrewRouter) and runs `blora-connector pair --server <https://...> --code <code> --name <name>`.
+
+The connector sends an HTTPS `POST` request to `<server>/api/connectors/pair`:
+
+```json
+{
+  "code": "<pairing-code>",
+  "name": "<connector-name>",
+  "platform": "linux",
+  "version": "27.0.0-beta.4"
+}
+```
+
+CrewRouter responds with `200 OK`:
+
+```json
+{
+  "connectorId": "conn_01J...",
+  "token": "crc_...",
+  "wsUrl": "wss://crew.example.com/api/connectors/ws"
+}
+```
+
+- `wsUrl` is optional; if omitted, the connector derives `wss://<server-host>/api/connectors/ws` from `--server`.
+- `token` is a CrewRouter-issued connector Bearer token. The connector stores it locally with mode `0600` (`~/.config/blora/connector.json`) and never logs the full token or pairing code.
+
+### 2.2 WebSocket Authentication
+
+When opening the `wss://` connection to CrewRouter, the connector **MUST** pass the token exclusively in the HTTP upgrade `Authorization` header:
+
+```http
+Authorization: Bearer <connector-token>
+```
+
+- **MUST NOT** place the token in the URL query string or fragment.
+- If authentication fails or the token has been revoked, CrewRouter **MUST** reject the WebSocket upgrade with `401 Unauthorized` or `403 Forbidden` (or close with policy violation `1008`). The connector will not infinitely retry on `401`/`403` when revoked.
+
+---
+
+## 3. Message Envelopes
+
+All WebSocket frames are UTF-8 JSON objects.
+
+### 3.1 Request
+
+Sent by CrewRouter to the connector (for RPC methods) or by the connector to CrewRouter (`hello`, `ping`).
+
+```json
+{
+  "type": "request",
+  "id": "req_123",
+  "method": "runs.start",
+  "params": {}
+}
+```
+
+- `id`: Non-empty string matching `^[A-Za-z0-9._:-]{1,128}$`.
+- `method`: Whitelisted method name.
+- `params`: JSON object (optional; defaults to `{}`).
+
+### 3.2 Response
+
+Sent in reply to a `request` with the matching `id`.
+
+Success:
+```json
+{
+  "type": "response",
+  "id": "req_123",
+  "ok": true,
+  "result": {}
+}
+```
+
+Error:
+```json
+{
+  "type": "response",
+  "id": "req_123",
+  "ok": false,
+  "error": {
+    "code": "session_busy",
+    "message": "Session ses_1 already has an active run"
+  }
+}
+```
+
+### 3.3 Event (Notification)
+
+One-way notification emitted by the connector to CrewRouter.
+
+```json
+{
+  "type": "event",
+  "event": "run.event",
+  "payload": {}
+}
+```
+
+---
+
+## 4. Handshake, Heartbeat & Timeouts
+
+### 4.1 `hello` Handshake
+
+Immediately after the WebSocket connects, the connector sends a `hello` request:
+
+```json
+{
+  "type": "request",
+  "id": "req_hello_1",
+  "method": "hello",
+  "params": {
+    "protocolVersion": "1.0",
+    "connector": {
+      "id": "conn_01J...",
+      "name": "My Workstation",
+      "version": "27.0.0-beta.4"
+    },
+    "capabilities": [
+      "sessions.read",
+      "sessions.create",
+      "runs.status",
+      "events.history",
+      "runs.cancel_by_request"
+    ],
+    "limits": {
+      "maxPromptBytes": 262144,
+      "maxEventBatch": 200,
+      "heartbeatMs": 15000,
+      "requestTimeoutMs": 30000
+    }
+  }
+}
+```
+
+CrewRouter should respond with:
+
+```json
+{
+  "type": "response",
+  "id": "req_hello_1",
+  "ok": true,
+  "result": {
+    "protocolVersion": "1.0"
+  }
+}
+```
+
+CrewRouter may also include optional reconnect cursor hints in the `hello` response (e.g., `lastSequences: { [sessionId]: number }`) or immediately issue `events.subscribe` with `after` cursors after `hello`.
+
+If `hello` fails (e.g., `unsupported_capability` for an incompatible protocol version), the connector emits an `error` event and closes the connection.
+
+### 4.2 Heartbeat (`ping` / `pong`) & Timeouts
+
+- Every `heartbeatMs` (default `15000` ms), the connector sends:
+  `{ "type": "request", "id": "req_...", "method": "ping", "params": { "ts": 1733400000000 } }`
+- CrewRouter replies:
+  `{ "type": "response", "id": "req_...", "ok": true, "result": { "pong": true, "ts": 1733400000000 } }`
+- CrewRouter may also send `ping` to the connector; the connector replies with `{ "pong": true, "ts": <now> }`.
+- If a `ping` or outbound request receives no response within `requestTimeoutMs` (default `30000` ms), the connector emits `error` (`heartbeat_timeout` / `request_timeout`) and closes the transport so the CLI can reconnect with exponential backoff + jitter.
+
+---
+
+## 5. Whitelisted Methods (CrewRouter -> Connector)
+
+Only the following methods are accepted by the connector. Any other method (or prototype-pollution key) is rejected with `unsupported_capability`. All string identifiers (`sessionId`, `requestId`, `runId`, `approvalId`, `inputRequestId`, `subscriptionId`) must match `^[A-Za-z0-9._:-]{1,128}$` and must not be `.` or `..`.
+
+### 5.1 `hello`
+- **Params:** `{}`
+- **Result:** `{ protocolVersion, connector, capabilities }`
+
+### 5.2 `sessions.list`
+- **Params:** `{}`
+- **Result:**
+  ```json
+  {
+    "sessions": [
+      {
+        "sessionId": "ses_1",
+        "title": "Project setup",
+        "status": "idle",
+        "lastSequence": 42,
+        "runStatus": null
+      }
+    ]
+  }
+  ```
+
+### 5.3 `sessions.create`
+- **Params:** `{ "title"?: string }` (max 256 UTF-8 bytes; workspace/mode cannot be specified remotely)
+- **Result:** `{ "sessionId": string, "title": string | null, "lastSequence": 0 }`
+
+### 5.4 `sessions.open`
+- **Params:** `{ "sessionId": string }`
+- **Result:**
+  ```json
+  {
+    "sessionId": "ses_1",
+    "title": "Project setup",
+    "status": "idle",
+    "lastSequence": 42,
+    "pendingInput": null
+  }
+  ```
+- **Errors:** `session_not_found`
+
+### 5.5 `runs.start`
+Starts a run on a session with idempotency and single-active-run enforcement.
+- **Params:**
+  ```json
+  {
+    "sessionId": "ses_1",
+    "requestId": "req_uuid",
+    "prompt": "Explain this module",
+    "options": { "mock": false }
+  }
+  ```
+  - `prompt`: non-empty string, `<= maxPromptBytes`.
+  - `options`: optional object; only `mock` (boolean) is permitted.
+- **Result:**
+  ```json
+  {
+    "sessionId": "ses_1",
+    "requestId": "req_uuid",
+    "runId": "run_1" | null,
+    "status": "running",
+    "lastSequence": 42
+  }
+  ```
+- **Idempotency & Concurrency Rules:**
+  - If `(sessionId, requestId)` already exists with the **same** `prompt`, returns the existing run state without starting a new run.
+  - If `(sessionId, requestId)` already exists with a **different** `prompt`, returns `request_conflict`.
+  - If `sessionId` already has a different active (`running`) run, returns `session_busy`.
+- **Errors:** `session_not_found`, `request_conflict`, `session_busy`, `invalid_request`
+
+### 5.6 `runs.cancel`
+Cancels only the run associated with `requestId` (requires daemon capability `runs.cancel_by_request`). Never falls back to cancelling a newer active run.
+- **Params:** `{ "sessionId": string, "requestId": string }`
+- **Result:** `{ "cancelled": true, "sessionId": string, "requestId": string, "runId": string | null }`
+- **Errors:** `unsupported_capability`, `session_not_found`, `request_not_found`, `run_not_active` (if already in a terminal state)
+
+### 5.7 `runs.status`
+- **Params:** `{ "sessionId": string, "requestId": string }`
+- **Result:**
+  ```json
+  {
+    "sessionId": "ses_1",
+    "requestId": "req_uuid",
+    "runId": "run_1" | null,
+    "status": "running" | "succeeded" | "failed" | "cancelled" | "interrupted",
+    "lastSequence": 48
+  }
+  ```
+- **Errors:** `session_not_found`, `request_not_found`
+
+### 5.8 `pending.list`
+Lists pending approvals and pending input prompts for a session (optionally filtered by `runId`). Approvals with `run_id == null` are never exposed to the connector.
+- **Params:** `{ "sessionId": string, "runId"?: string }`
+- **Result:**
+  ```json
+  {
+    "approvals": [
+      {
+        "approvalId": "apr_1",
+        "sessionId": "ses_1",
+        "runId": "run_1",
+        "capability": "shell.exec",
+        "summary": "Run npm test"
+      }
+    ],
+    "inputs": [
+      {
+        "inputRequestId": "inp_1",
+        "sessionId": "ses_1",
+        "runId": "run_1",
+        "question": "Continue?",
+        "options": ["yes", "no"]
+      }
+    ]
+  }
+  ```
+- **Errors:** `session_not_found`
+
+### 5.9 `approval.resolve`
+- **Params:** `{ "sessionId": string, "runId": string, "approvalId": string, "allow": boolean }`
+- **Result:** `{ "resolved": string, "allow": boolean }`
+- **Errors:** `session_not_found`, `approval_expired` (if already resolved, run ended, or `runId` mismatch)
+
+### 5.10 `input.answer`
+- **Params:** `{ "sessionId": string, "runId": string, "inputRequestId": string, "answer": string | null }`
+- **Result:** `{ "answered": true, "inputRequestId": string }`
+- **Errors:** `session_not_found`, `approval_expired`
+
+### 5.11 `events.subscribe`
+Subscribes to canonical session events starting strictly after `after` (exclusive cursor). Immediately backfills historical events in batches up to `maxEventBatch` and continues streaming live events.
+- **Params:** `{ "sessionId": string, "runId"?: string, "after": number }` (`after >= 0` integer; defaults to `0`)
+- **Result:** `{ "subscriptionId": string, "sessionId": string, "runId": string | null, "after": number }`
+- **Errors:** `session_not_found`, `invalid_request`
+
+### 5.12 `events.unsubscribe`
+- **Params:** `{ "subscriptionId": string }`
+- **Result:** `{ "unsubscribed": true, "subscriptionId": string }`
+
+### 5.13 `ping` / `pong`
+- **Params:** `{}`
+- **Result:** `{ "pong": true, "ts": number }` (for `ping`) or `{ "ok": true }` (for `pong`)
+
+---
+
+## 6. Events (Connector -> CrewRouter)
+
+### 6.1 `run.event`
+```json
+{
+  "type": "event",
+  "event": "run.event",
+  "payload": {
+    "sessionId": "ses_1",
+    "runId": "run_1",
+    "requestId": "req_uuid",
+    "sequence": 43,
+    "event": { "sequence": 43, "type": "assistant.delta", "payload": {} }
+  }
+}
+```
+
+### 6.2 `run.status`
+```json
+{
+  "type": "event",
+  "event": "run.status",
+  "payload": {
+    "sessionId": "ses_1",
+    "runId": "run_1",
+    "requestId": "req_uuid",
+    "status": "succeeded",
+    "lastSequence": 48
+  }
+}
+```
+
+### 6.3 `approval.requested`
+Emitted at most once per `approvalId`, strictly bound to the active `runId`. Approvals with `run_id == null` or belonging to older runs are ignored.
+```json
+{
+  "type": "event",
+  "event": "approval.requested",
+  "payload": {
+    "sessionId": "ses_1",
+    "runId": "run_1",
+    "approvalId": "apr_1",
+    "capability": "shell.exec",
+    "summary": "Run npm test"
+  }
+}
+```
+
+### 6.4 `input.requested`
+Emitted at most once per `inputRequestId`, bound to the active `runId`.
+```json
+{
+  "type": "event",
+  "event": "input.requested",
+  "payload": {
+    "sessionId": "ses_1",
+    "runId": "run_1",
+    "inputRequestId": "inp_1",
+    "question": "Choose environment",
+    "options": ["staging", "prod"]
+  }
+}
+```
+
+### 6.5 `error`
+```json
+{
+  "type": "event",
+  "event": "error",
+  "payload": {
+    "code": "heartbeat_timeout",
+    "message": "Connector heartbeat timed out"
+  }
+}
+```
+
+---
+
+## 7. Sequence Semantics, Deduplication & Reconnect Resume
+
+- Canonical session events carry monotonically increasing 1-based integer `sequence` numbers (`1, 2, 3, ...`) per session.
+- `events.subscribe` accepts an exclusive `after` cursor (`0` means from the beginning; `N` means events with `sequence > N`).
+- The connector guarantees contiguous delivery (`sequence === cursor + 1`) and deduplication within each subscription.
+- **Disconnect & Reconnect:**
+  - When the WebSocket disconnects or the connector closes:
+    - All pending approvals on the connector are **automatically denied** (`allow: false`) and pending inputs are **dismissed** (`answer: null`).
+    - Active runs on the disconnected host are marked `interrupted` locally and are **never** automatically replayed.
+  - When the connector CLI reconnects with exponential backoff + jitter:
+    - CrewRouter should re-subscribe to active/viewed sessions using `events.subscribe` with `after: <lastSequenceSeenByServer>`.
+    - CrewRouter can query `runs.status` for any in-flight `requestId` to reconcile terminal status without re-issuing `runs.start`.
+
+---
+
+## 8. Error Codes
+
+| Code | Origin | Meaning |
+|---|---|---|
+| `connector_offline` | CrewRouter | Target connector is not currently connected to the relay. |
+| `session_not_found` | Connector | `sessionId` does not exist on the local Daemon. |
+| `request_not_found` | Connector | `requestId` does not exist for the given `sessionId`. |
+| `request_conflict` | Connector | `requestId` was already used with a different `prompt`. |
+| `run_not_active` | Connector | `runs.cancel` targeted a run already in a terminal state. |
+| `session_busy` | Connector | Another run is already active on `sessionId`. |
+| `approval_expired` | Connector | Approval or input prompt already resolved, expired, or run ended. |
+| `unsupported_capability` | Connector | Method not allowed or Daemon lacks required capability (e.g., `runs.cancel_by_request`). |
+| `rate_limited` | Either | Too many requests; caller should back off. |
+| `invalid_request` | Connector | Malformed JSON, missing/invalid field, or parameter exceeds size limit. |
+| `request_timeout` | Either | Request or heartbeat exceeded `requestTimeoutMs`. |
+| `internal_error` | Connector | Unexpected internal or Daemon error. |

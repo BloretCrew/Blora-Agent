@@ -1,0 +1,31 @@
+{
+  "name": "@bloret-crew/blora-connector",
+  "version": "27.0.0-beta.4",
+  "description": "Local outbound connector CLI for attaching a Blora Daemon to CrewRouter",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "bin": {
+    "blora-connector": "./bin/blora-connector.js"
+  },
+  "main": "./src/cli.js",
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "dependencies": {
+    "@bloret-crew/blora-agent-sdk": "27.0.0-beta.4"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BloretCrew/Blora-Agent.git",
+    "directory": "sdks/connector"
+  }
+}
