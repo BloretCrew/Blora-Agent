@@ -139,6 +139,9 @@ pub struct PendingInput {
     /// Structured questions. Older events are synthesized into one entry.
     #[serde(default)]
     pub questions: Vec<AskedQuestion>,
+    /// Canonical run that asked the question. Older events omit it.
+    #[serde(default)]
+    pub run_id: Option<RunId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

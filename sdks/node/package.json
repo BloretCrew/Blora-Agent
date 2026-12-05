@@ -19,6 +19,10 @@
       "types": "./application-backend.d.ts",
       "node": "./application-backend.js"
     },
+    "./daemon-application-agent": {
+      "types": "./daemon-application-agent.d.ts",
+      "node": "./daemon-application-agent.js"
+    },
     "./local": {
       "types": "./local.d.ts",
       "import": "./local.js"
@@ -34,6 +38,8 @@
     "cli-platform.js",
     "application-backend.js",
     "application-backend.d.ts",
+    "daemon-application-agent.js",
+    "daemon-application-agent.d.ts",
     "browser.js",
     "browser.d.ts",
     "local.js",

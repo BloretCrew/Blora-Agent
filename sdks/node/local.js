@@ -14,11 +14,27 @@ const TERMINAL = new Set(["succeeded", "failed", "cancelled", "interrupted"]);
 const MAX_FRAME = 8 * 1024 * 1024;
 
 export class DaemonError extends Error {
-  constructor(message, status, cause) {
+  constructor(message, status, cause, kind) {
     super(message, { cause });
     this.name = "DaemonError";
     this.status = status;
+    this.kind = kind;
   }
+}
+
+// Derive a stable error kind from the server's `prefix: kind` text or a JSON
+// `{error}` body. Unknown bodies fall back to the status class.
+function failureKind(status, detail) {
+  let text = detail.trim();
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed.error === "string") text = parsed.error;
+  } catch {}
+  const stable = /^[a-z_]+:\s*([a-z0-9_]+)$/i.exec(text);
+  if (stable) return stable[1].toLowerCase();
+  return { 401: "unauthorized", 403: "forbidden", 404: "not_found",
+    409: "conflict", 413: "payload_too_large", 429: "capacity_exhausted",
+    503: "unavailable" }[status] ?? "request_failed";
 }
 
 function localOrigin(endpoint) {
@@ -180,8 +196,23 @@ export class DaemonAgent {
       req.end(payload);
     });
     if (response.statusCode < 200 || response.statusCode >= 300) {
+      let detail = "";
+      try {
+        const chunks = [];
+        let length = 0;
+        for await (const chunk of response) {
+          length += chunk.length;
+          if (length > 4096) break;
+          chunks.push(chunk);
+        }
+        detail = Buffer.concat(chunks).toString("utf8");
+      } catch {}
       response.destroy();
-      throw new DaemonError(`Daemon request failed (HTTP ${response.statusCode})`, response.statusCode);
+      const text = detail.trim();
+      throw new DaemonError(
+        `Daemon request failed (HTTP ${response.statusCode})${text ? `: ${text}` : ""}`,
+        response.statusCode, undefined, failureKind(response.statusCode, text),
+      );
     }
     return response;
   }
@@ -228,7 +259,52 @@ export class DaemonAgent {
         return run;
       },
       runByRequestId: requestId => this.#run(path, requestId),
+      /** Legacy: cancels the run that is active now, not a historical request. */
       cancelActiveRun: () => this.#json(`${path}/cancel`, { method: "POST", body: {} }),
+      /** Bounded canonical event history page, contiguous after the exclusive cursor. */
+      history: ({ after = 0, limit = 100 } = {}) => {
+        const cursor = validateSequence(after);
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2000) {
+          throw new DaemonError("Invalid daemon event history limit");
+        }
+        return this.#json(`${path}/events/history?after=${cursor}&limit=${limit}`);
+      },
+      pendingApprovals: async () => {
+        if (this.#remote) {
+          throw new DaemonError(
+            "Remote SDK gateway does not expose approvals",
+            undefined, undefined, "unsupported_capability",
+          );
+        }
+        return this.#json(`/api/approvals?session=${segment(id)}`);
+      },
+      resolveApproval: async (approvalId, allow) => {
+        if (this.#remote) {
+          throw new DaemonError(
+            "Remote SDK gateway does not expose approvals",
+            undefined, undefined, "unsupported_capability",
+          );
+        }
+        if (typeof allow !== "boolean") throw new DaemonError("allow must be a boolean");
+        return this.#json(`/api/approvals/${segment(approvalId)}/resolve`, {
+          method: "POST", body: { allow },
+        });
+      },
+      answerInput: async (requestId, answer) => {
+        if (this.#remote) {
+          throw new DaemonError(
+            "Remote SDK gateway does not expose questions",
+            undefined, undefined, "unsupported_capability",
+          );
+        }
+        if (typeof requestId !== "string" || !requestId) {
+          throw new DaemonError("requestId must be a non-empty string");
+        }
+        if (answer !== null && typeof answer !== "string") {
+          throw new DaemonError("answer must be a string or null");
+        }
+        return this.#json(`${path}/input`, { method: "POST", body: { request_id: requestId, answer } });
+      },
       events: options => this.#events(path, options),
     });
   }
@@ -237,6 +313,16 @@ export class DaemonAgent {
     const status = () => this.#json(`${path}/runs/${segment(requestId)}`);
     return Object.freeze({
       requestId, status,
+      /** Cancels only this request's run; never falls back to the active run. */
+      cancel: async () => {
+        if (!this.#capabilities?.includes("runs.cancel_by_request")) {
+          throw new DaemonError(
+            "Daemon does not advertise runs.cancel_by_request; run-scoped cancellation is unavailable",
+            undefined, undefined, "unsupported_capability",
+          );
+        }
+        return this.#json(`${path}/runs/${segment(requestId)}/cancel`, { method: "POST", body: {} });
+      },
       wait: async ({ timeoutMs = 300_000 } = {}) => {
         const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(timeoutMs)]);
         while (true) {

@@ -1450,6 +1450,14 @@ async fn interrupted_pending_approval_is_visible_but_cannot_be_resolved() {
     let approvals: serde_json::Value = serde_json::from_str(&list_body).unwrap();
     assert_eq!(approvals.as_array().unwrap().len(), 1);
     assert_eq!(approvals[0]["status"], "pending");
+    assert_eq!(
+        approvals[0]["run_id"].as_str(),
+        approval.run_id.as_ref().map(|run_id| run_id.as_str())
+    );
+    assert_eq!(
+        approvals[0]["capability"].as_str(),
+        Some(approval.capability.as_str())
+    );
 
     let (resolve_status, _, resolve_body) = daemon_harness
         .request(
@@ -1639,6 +1647,7 @@ async fn interrupted_pending_input_remains_visible_but_cannot_be_answered() {
     let snapshot: serde_json::Value = serde_json::from_str(&snapshot_body).unwrap();
     assert_eq!(snapshot["run_status"], "interrupted");
     assert_eq!(snapshot["pending_input"]["request_id"], "ask_interrupted");
+    assert_eq!(snapshot["pending_input"]["run_id"], run_id.to_string());
 
     let (answer_status, _, answer_body) = daemon_harness
         .request(
@@ -3026,6 +3035,7 @@ async fn input_endpoint_answers_open_question_and_exposes_state() {
         .await;
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["pending_input"]["question"], "Ship it?");
+    assert_eq!(json["pending_input"]["run_id"], run.to_string());
     assert_eq!(json["run_status"], "waiting_input");
     let transcript = json["transcript"].as_array().unwrap();
     let question = transcript
@@ -4729,4 +4739,173 @@ fn blora_css_imports_are_embedded() {
             "missing vendor file for @import {href}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_scoped_run_cancel_targets_only_the_admitted_request() {
+    let h = OAuthHarness::new(false).await;
+    let (status, _, created) = h
+        .request(
+            "/api/sessions",
+            "",
+            Some(serde_json::json!({"title":"cancel-scope"})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    let session_id = SessionId::parse(&id).unwrap();
+
+    h.state
+        .runtime
+        .reserve_run_request(&session_id, "req-a", "hash-a")
+        .unwrap();
+    let active = CancelToken::new();
+    h.state
+        .cancels
+        .lock()
+        .unwrap()
+        .insert(id.clone(), active.clone());
+    let path = format!("/api/sessions/{id}/runs/req-a/cancel");
+    let (status, _, body) = h.request(&path, "", Some(serde_json::json!({})), "").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(active.is_cancelled());
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["cancelled"], true);
+    assert_eq!(body["session_id"], id);
+    assert_eq!(body["request_id"], "req-a");
+    assert_eq!(body["run_id"], serde_json::Value::Null);
+
+    // Repeating while the ledger is still running is idempotent.
+    let (status, _, body) = h.request(&path, "", Some(serde_json::json!({})), "").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(active.is_cancelled());
+
+    // A terminal request must never cancel the run admitted after it.
+    h.state
+        .runtime
+        .finish_run_request(&session_id, "req-a", Some("run-a"), "cancelled")
+        .unwrap();
+    let newer = CancelToken::new();
+    h.state
+        .cancels
+        .lock()
+        .unwrap()
+        .insert(id.clone(), newer.clone());
+    let (status, _, body) = h.request(&path, "", Some(serde_json::json!({})), "").await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("run_not_active"), "{body}");
+    assert!(!newer.is_cancelled(), "stale cancel hit the newer run");
+
+    let (status, _, body) = h
+        .request(
+            &format!("/api/sessions/{id}/runs/req-missing/cancel"),
+            "",
+            Some(serde_json::json!({})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 404, "{body}");
+    assert!(body.contains("run_request_not_found"), "{body}");
+
+    // Concurrent cancellation of one active request is idempotent and scoped.
+    h.state
+        .runtime
+        .reserve_run_request(&session_id, "req-c", "hash-c")
+        .unwrap();
+    let concurrent = CancelToken::new();
+    h.state
+        .cancels
+        .lock()
+        .unwrap()
+        .insert(id.clone(), concurrent.clone());
+    let path = format!("/api/sessions/{id}/runs/req-c/cancel");
+    let (first, second) = tokio::join!(
+        h.request(&path, "", Some(serde_json::json!({})), ""),
+        h.request(&path, "", Some(serde_json::json!({})), ""),
+    );
+    assert_eq!(first.0, 200, "{}", first.2);
+    assert_eq!(second.0, 200, "{}", second.2);
+    assert!(concurrent.is_cancelled());
+    assert!(!newer.is_cancelled());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_scoped_run_cancel_requires_session_ownership() {
+    let h = OAuthHarness::new(true).await;
+    let (_, owner) = h.state.runtime.create_user("cancel-owner").unwrap();
+    let (_, other) = h.state.runtime.create_user("cancel-other").unwrap();
+    let (status, _, created) = h
+        .request(
+            "/api/sessions",
+            "",
+            Some(serde_json::json!({"title":"owned-cancel"})),
+            &owner,
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    let session_id = SessionId::parse(&id).unwrap();
+    h.state
+        .runtime
+        .reserve_run_request(&session_id, "owned-req", "hash")
+        .unwrap();
+    let token = CancelToken::new();
+    h.state
+        .cancels
+        .lock()
+        .unwrap()
+        .insert(id.clone(), token.clone());
+    let path = format!("/api/sessions/{id}/runs/owned-req/cancel");
+    let (status, _, body) = h
+        .request(&path, "", Some(serde_json::json!({})), &other)
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(!token.is_cancelled());
+
+    // The request key is session-scoped: another owned session cannot see it.
+    let (status, _, created) = h
+        .request(
+            "/api/sessions",
+            "",
+            Some(serde_json::json!({"title":"owned-cancel-other"})),
+            &owner,
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let other_id = created["id"].as_str().unwrap();
+    let (status, _, body) = h
+        .request(
+            &format!("/api/sessions/{other_id}/runs/owned-req/cancel"),
+            "",
+            Some(serde_json::json!({})),
+            &owner,
+        )
+        .await;
+    assert_eq!(status, 404, "{body}");
+    assert!(!token.is_cancelled());
+
+    let (status, _, body) = h
+        .request(&path, "", Some(serde_json::json!({})), &owner)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(token.is_cancelled());
+}
+
+#[tokio::test]
+async fn health_advertises_request_scoped_run_cancel() {
+    let h = OAuthHarness::new(false).await;
+    let (status, _, body) = h.request("/health", "", None, "").await;
+    assert_eq!(status, 200, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        body["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "runs.cancel_by_request")
+    );
 }

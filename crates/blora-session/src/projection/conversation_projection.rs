@@ -61,6 +61,7 @@ pub(super) fn apply_conversation_event(
                 question: request.question.clone(),
                 options: request.options.clone(),
                 questions: questions.clone(),
+                run_id: event.run_id.clone(),
             });
             projection.transcript.push(TranscriptItem::Question {
                 request_id: request.request_id,

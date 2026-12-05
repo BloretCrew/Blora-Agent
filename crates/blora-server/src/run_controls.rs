@@ -33,6 +33,8 @@ pub(super) struct ApprovalJson {
     summary: String,
     status: String,
     session_id: String,
+    run_id: Option<String>,
+    capability: String,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +133,8 @@ pub(super) async fn list_approvals(
             summary: row.summary,
             status: row.status,
             session_id: row.session_id.to_string(),
+            run_id: row.run_id.map(|run_id| run_id.to_string()),
+            capability: row.capability,
         })
         .collect();
     Ok(Json(rows))
@@ -196,6 +200,8 @@ pub(super) async fn list_artifacts(
     Ok(Json(serde_json::json!({ "artifacts": rows })))
 }
 
+/// Legacy session-wide cancellation: cancels whichever run is active now and
+/// cannot locate a historical run. Prefer `POST /api/sessions/{id}/runs/{request_id}/cancel`.
 pub(crate) async fn cancel_session(
     State(state): State<AppState>,
     headers: HttpHeaderMap,

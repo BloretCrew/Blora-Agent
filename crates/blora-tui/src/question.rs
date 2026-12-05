@@ -763,6 +763,7 @@ mod tests {
             question: questions[0].question.clone(),
             options: Vec::new(),
             questions,
+            run_id: None,
         }
     }
 
