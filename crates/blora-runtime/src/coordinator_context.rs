@@ -39,19 +39,34 @@ pub(super) enum CompactionResult {
     Cancelled,
 }
 
-pub(super) fn prepare_turn_messages(
-    runtime: &Runtime,
-    session_id: &SessionId,
-    model: &str,
-    provider: &dyn Provider,
-    cancel: &CancelToken,
-    budget: &super::ContextBudget,
-    exec_root: &str,
-    mode: Mode,
-    environment: &EnvSnapshot,
-    tool_names: &[String],
-    attachments: &dyn blora_content::AttachmentResolver,
-) -> Result<CompactionResult> {
+pub(super) struct TurnMessageContext<'a> {
+    pub(super) runtime: &'a Runtime,
+    pub(super) session_id: &'a SessionId,
+    pub(super) model: &'a str,
+    pub(super) provider: &'a dyn Provider,
+    pub(super) cancel: &'a CancelToken,
+    pub(super) budget: &'a super::ContextBudget,
+    pub(super) exec_root: &'a str,
+    pub(super) mode: Mode,
+    pub(super) environment: &'a EnvSnapshot,
+    pub(super) tool_names: &'a [String],
+    pub(super) attachments: &'a dyn blora_content::AttachmentResolver,
+}
+
+pub(super) fn prepare_turn_messages(context: TurnMessageContext<'_>) -> Result<CompactionResult> {
+    let TurnMessageContext {
+        runtime,
+        session_id,
+        model,
+        provider,
+        cancel,
+        budget,
+        exec_root,
+        mode,
+        environment,
+        tool_names,
+        attachments,
+    } = context;
     let mut events = runtime.store.load_events(session_id)?;
     let messages = compile_turn_messages(
         runtime,
@@ -63,35 +78,42 @@ pub(super) fn prepare_turn_messages(
         attachments,
     )?;
     compact_if_needed(
+        TurnMessageContext {
+            runtime,
+            session_id,
+            model,
+            provider,
+            cancel,
+            budget,
+            exec_root,
+            mode,
+            environment,
+            tool_names,
+            attachments,
+        },
+        &mut events,
+        messages,
+    )
+}
+
+pub(super) fn compact_if_needed(
+    context: TurnMessageContext<'_>,
+    events: &mut Vec<EventEnvelope>,
+    messages: Vec<ChatMessage>,
+) -> Result<CompactionResult> {
+    let TurnMessageContext {
         runtime,
         session_id,
         model,
         provider,
         cancel,
         budget,
-        &mut events,
-        messages,
         exec_root,
         mode,
         environment,
         tool_names,
-    )
-}
-
-pub(super) fn compact_if_needed(
-    runtime: &Runtime,
-    session_id: &SessionId,
-    model: &str,
-    provider: &dyn Provider,
-    cancel: &CancelToken,
-    budget: &super::ContextBudget,
-    events: &mut Vec<EventEnvelope>,
-    messages: Vec<ChatMessage>,
-    exec_root: &str,
-    mode: Mode,
-    environment: &EnvSnapshot,
-    tool_names: &[String],
-) -> Result<CompactionResult> {
+        attachments: _,
+    } = context;
     if !budget.should_compact(estimate_messages(&messages)) {
         return Ok(CompactionResult::NotNeeded(messages));
     }

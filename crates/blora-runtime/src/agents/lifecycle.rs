@@ -28,7 +28,6 @@ impl CompletionGuard {
             self.completed.store(true, Ordering::SeqCst);
             if panic {
                 drop(self);
-                return;
             }
         }
     }
@@ -187,7 +186,6 @@ pub(super) fn spawn_background_cancellable(
 }
 
 impl Runtime {
-    #[must_use]
     pub fn list_running_agents(&self) -> Result<Vec<AgentRecord>> {
         self.store.list_running_agents()
     }

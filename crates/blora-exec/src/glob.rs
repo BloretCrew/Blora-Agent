@@ -63,62 +63,6 @@ fn wildcard(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bare_patterns_match_file_names_anywhere() {
-        assert!(glob_match("*.rs", "src/lib.rs"));
-        assert!(glob_match("*.rs", "lib.rs"));
-        assert!(!glob_match("*.rs", "src/lib.ts"));
-        assert!(glob_match("Cargo.*", "crates/a/Cargo.toml"));
-        assert!(glob_match("l?b.rs", "x/lib.rs"));
-    }
-
-    #[test]
-    fn slashed_patterns_match_relative_paths() {
-        assert!(glob_match("src/*.rs", "src/lib.rs"));
-        assert!(!glob_match("src/*.rs", "src/a/lib.rs"));
-        assert!(glob_match("src/**/*.rs", "src/a/b/lib.rs"));
-        assert!(glob_match("src/**/*.rs", "src/lib.rs"));
-        assert!(glob_match("**/*.md", "README.md"));
-        assert!(glob_match("**/docs/*.md", "a/docs/x.md"));
-        assert!(!glob_match("**/docs/*.md", "a/doc/x.md"));
-        assert!(glob_match("crates/*/src/**", "crates/x/src/a/b.rs"));
-        assert!(!glob_match("", "a"));
-    }
-
-    #[test]
-    fn wildcard_backtracks() {
-        assert!(wildcard("a*b*c", "axxbyyc"));
-        assert!(!wildcard("a*b*c", "axxbyy"));
-        assert!(wildcard("*", ""));
-        assert!(wildcard("**", "anything"));
-        assert!(!wildcard("a?", "a"));
-    }
-
-    #[test]
-    fn backend_globs_within_resolved_root_and_skips_generated_directories() {
-        let workspace = tempfile::tempdir().unwrap();
-        let backend = LocalBackend::new(blora_policy::Policy::new(workspace.path(), true).unwrap());
-        backend.write_file("src/lib.rs", "library").unwrap();
-        backend.write_file("src/deep/more.rs", "nested").unwrap();
-        backend.write_file("target/skip.rs", "generated").unwrap();
-        backend.write_file("notes/readme.md", "notes").unwrap();
-
-        let recursive = backend.glob("**/*.rs", None).unwrap();
-        assert!(recursive.contains("src/lib.rs"));
-        assert!(recursive.contains("src/deep/more.rs"));
-        assert!(!recursive.contains("target/skip.rs"));
-        assert!(!recursive.contains("notes/readme.md"));
-        assert_eq!(backend.glob("src/*.rs", None).unwrap(), "src/lib.rs");
-        assert_eq!(backend.glob("*.py", None).unwrap(), "no matches");
-        assert!(backend.glob("", None).is_err());
-        assert!(backend.glob("*.rs", Some("../")).is_err());
-    }
-}
-
 use blora_types::{BloraError, Result};
 use walkdir::WalkDir;
 
@@ -174,5 +118,61 @@ impl LocalBackend {
             ));
         }
         Ok(lines.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_patterns_match_file_names_anywhere() {
+        assert!(glob_match("*.rs", "src/lib.rs"));
+        assert!(glob_match("*.rs", "lib.rs"));
+        assert!(!glob_match("*.rs", "src/lib.ts"));
+        assert!(glob_match("Cargo.*", "crates/a/Cargo.toml"));
+        assert!(glob_match("l?b.rs", "x/lib.rs"));
+    }
+
+    #[test]
+    fn slashed_patterns_match_relative_paths() {
+        assert!(glob_match("src/*.rs", "src/lib.rs"));
+        assert!(!glob_match("src/*.rs", "src/a/lib.rs"));
+        assert!(glob_match("src/**/*.rs", "src/a/b/lib.rs"));
+        assert!(glob_match("src/**/*.rs", "src/lib.rs"));
+        assert!(glob_match("**/*.md", "README.md"));
+        assert!(glob_match("**/docs/*.md", "a/docs/x.md"));
+        assert!(!glob_match("**/docs/*.md", "a/doc/x.md"));
+        assert!(glob_match("crates/*/src/**", "crates/x/src/a/b.rs"));
+        assert!(!glob_match("", "a"));
+    }
+
+    #[test]
+    fn wildcard_backtracks() {
+        assert!(wildcard("a*b*c", "axxbyyc"));
+        assert!(!wildcard("a*b*c", "axxbyy"));
+        assert!(wildcard("*", ""));
+        assert!(wildcard("**", "anything"));
+        assert!(!wildcard("a?", "a"));
+    }
+
+    #[test]
+    fn backend_globs_within_resolved_root_and_skips_generated_directories() {
+        let workspace = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(blora_policy::Policy::new(workspace.path(), true).unwrap());
+        backend.write_file("src/lib.rs", "library").unwrap();
+        backend.write_file("src/deep/more.rs", "nested").unwrap();
+        backend.write_file("target/skip.rs", "generated").unwrap();
+        backend.write_file("notes/readme.md", "notes").unwrap();
+
+        let recursive = backend.glob("**/*.rs", None).unwrap();
+        assert!(recursive.contains("src/lib.rs"));
+        assert!(recursive.contains("src/deep/more.rs"));
+        assert!(!recursive.contains("target/skip.rs"));
+        assert!(!recursive.contains("notes/readme.md"));
+        assert_eq!(backend.glob("src/*.rs", None).unwrap(), "src/lib.rs");
+        assert_eq!(backend.glob("*.py", None).unwrap(), "no matches");
+        assert!(backend.glob("", None).is_err());
+        assert!(backend.glob("*.rs", Some("../")).is_err());
     }
 }

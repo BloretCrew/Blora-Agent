@@ -3,20 +3,36 @@
 
 use super::*;
 
+pub(super) struct CompletionCall<'a> {
+    pub(super) session_id: &'a SessionId,
+    pub(super) run_id: &'a RunId,
+    pub(super) turn_id: &'a TurnId,
+    pub(super) providers: &'a [Box<dyn Provider>],
+    pub(super) provider_index: &'a mut usize,
+    pub(super) model: String,
+    pub(super) messages: Vec<ChatMessage>,
+    pub(super) tools: Vec<ToolDeclaration>,
+    pub(super) options: &'a RunOptions,
+    pub(super) cancel: &'a CancelToken,
+}
+
 impl Runtime {
     pub(super) fn request_completion(
         &self,
-        session_id: &SessionId,
-        run_id: &RunId,
-        turn_id: &TurnId,
-        providers: &[Box<dyn Provider>],
-        provider_index: &mut usize,
-        model: String,
-        messages: Vec<ChatMessage>,
-        tools: Vec<ToolDeclaration>,
-        options: &RunOptions,
-        cancel: &CancelToken,
+        call: CompletionCall<'_>,
     ) -> Result<(Completion, String)> {
+        let CompletionCall {
+            session_id,
+            run_id,
+            turn_id,
+            providers,
+            provider_index,
+            model,
+            messages,
+            tools,
+            options,
+            cancel,
+        } = call;
         let request =
             self.completion_request(session_id, model.clone(), messages, tools, options)?;
         self.emit(

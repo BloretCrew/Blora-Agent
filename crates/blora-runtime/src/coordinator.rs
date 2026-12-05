@@ -261,22 +261,22 @@ impl Runtime {
         let mut prompt = prompt.to_owned();
         self.apply_user_prompt_submit_hook(session_id, &mut prompt)?;
 
-        let start = self.start_run_lifecycle(
+        let start = self.start_run_lifecycle(lifecycle::RunLifecycleRequest {
             session_id,
-            &run_id,
-            &prompt,
+            run_id: &run_id,
+            prompt: &prompt,
             references,
-            options.attachments.clone(),
+            attachments: options.attachments.clone(),
             cancel,
             mode,
             permission_mode,
-            &model,
-            &projection,
+            model: &model,
+            projection: &projection,
             auto_title_enabled,
-            providers[provider_index].as_ref(),
-            &title_prompt,
-            &exec_root,
-        )?;
+            provider: providers[provider_index].as_ref(),
+            title_prompt: &title_prompt,
+            exec_root: &exec_root,
+        })?;
         let turn_id = start.turn_id;
         let wall_started = start.wall_started;
         let mut env = start.environment;
@@ -303,7 +303,7 @@ impl Runtime {
         if imagine {
             return self.run_imagine(
                 session_id, &run_id, &turn_id, &prompt, &backend, options, cancel, mode, mcp,
-                &plugins, &exec_root,
+                plugins, &exec_root,
             );
         }
 
@@ -325,19 +325,19 @@ impl Runtime {
             )?;
             tools = turn_inputs.tools;
             tool_names = turn_inputs.tool_names;
-            let mut messages = match context::prepare_turn_messages(
-                self,
+            let mut messages = match context::prepare_turn_messages(context::TurnMessageContext {
+                runtime: self,
                 session_id,
-                &model,
-                providers[provider_index].as_ref(),
+                model: &model,
+                provider: providers[provider_index].as_ref(),
                 cancel,
-                &context_budget,
-                &exec_root,
+                budget: &context_budget,
+                exec_root: &exec_root,
                 mode,
-                &env,
-                &tool_names,
+                environment: &env,
+                tool_names: &tool_names,
                 attachments,
-            )? {
+            })? {
                 context::CompactionResult::NotNeeded(messages)
                 | context::CompactionResult::Compacted(messages) => messages,
                 context::CompactionResult::Cancelled => {
@@ -345,18 +345,18 @@ impl Runtime {
                 }
             };
             turn_policy.append_continuation_prompt(&mut messages);
-            let (completion, streamed) = match self.request_completion(
+            let (completion, streamed) = match self.request_completion(model_call::CompletionCall {
                 session_id,
-                &run_id,
-                &turn_id,
-                &providers,
-                &mut provider_index,
-                model.clone(),
+                run_id: &run_id,
+                turn_id: &turn_id,
+                providers: &providers,
+                provider_index: &mut provider_index,
+                model: model.clone(),
                 messages,
-                tools.clone(),
+                tools: tools.clone(),
                 options,
                 cancel,
-            ) {
+            }) {
                 Ok(pair) => pair,
                 Err(BloraError::Cancelled) => {
                     return self.cancel_run(session_id, &run_id, &turn_id);
@@ -403,7 +403,7 @@ impl Runtime {
                 cancel,
                 mode,
                 mcp,
-                &plugins,
+                plugins,
                 &exec_root,
                 nudge,
             )?;
@@ -439,9 +439,6 @@ impl Runtime {
         Err(BloraError::Other("maximum model turns reached".to_owned()))
     }
 }
-
-/// Tools whose execution lives in `dispatch_tool` (they touch the store or emit
-/// events) rather than in `ToolRegistry::execute`.
 
 #[cfg(test)]
 #[path = "coordinator/tests.rs"]

@@ -591,12 +591,20 @@ impl Runtime {
                 .filter_map(|id| workers.remove(&id))
                 .collect::<Vec<_>>()
         };
-        finished.extend(
-            self.subagent_retiring
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extract_if(.., |worker| worker.is_finished()),
-        );
+        let mut retiring = self
+            .subagent_retiring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut still_retiring = Vec::with_capacity(retiring.len());
+        for worker in retiring.drain(..) {
+            if worker.is_finished() {
+                finished.push(worker);
+            } else {
+                still_retiring.push(worker);
+            }
+        }
+        *retiring = still_retiring;
+        drop(retiring);
         for worker in finished {
             if worker.join().is_err() {
                 self.subagent_zombie
@@ -835,7 +843,8 @@ impl Runtime {
     }
 
     pub fn cancel_subagent(&self, agent_id: &AgentId) -> Result<()> {
-        Ok(self.request_subagent_cancel(agent_id)?.into())
+        let _: () = self.request_subagent_cancel(agent_id)?.into();
+        Ok(())
     }
 
     /// Request cancellation without claiming the worker has already stopped.
@@ -1310,7 +1319,7 @@ mod tests {
                 .all(|event| event.event_type != "run.created")
         );
         let id = AgentId::parse(
-            &runtime
+            runtime
                 .spawn_subagent_background(&parent, "worker", "retry", &options)
                 .unwrap(),
         )
@@ -1337,7 +1346,7 @@ mod tests {
             .unwrap();
         *runtime.subagent_spawn_fault.lock().unwrap() = SubagentSpawnFault::WorkerPanic;
         let id = AgentId::parse(
-            &runtime
+            runtime
                 .spawn_subagent_background(
                     &parent,
                     "worker",
@@ -1468,7 +1477,7 @@ mod tests {
             .unwrap();
         *runtime.test_provider.lock().unwrap() = Some(std::sync::Arc::new(WaitForShutdown));
         let id = AgentId::parse(
-            &runtime
+            runtime
                 .spawn_subagent_background(
                     &parent,
                     "code",
@@ -1596,7 +1605,7 @@ mod tests {
             release: std::sync::Mutex::new(release_rx),
         }));
         let id = AgentId::parse(
-            &runtime
+            runtime
                 .spawn_subagent_background(
                     &parent,
                     "worker",

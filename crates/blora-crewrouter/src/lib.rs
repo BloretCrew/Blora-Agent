@@ -430,67 +430,6 @@ impl Client {
     ) -> std::result::Result<ModelPage, CrewError> {
         self.search_models_page(query, page, limit)
     }
-    fn models_from_library(
-        &self,
-        library: &Value,
-        page: usize,
-        limit: usize,
-    ) -> std::result::Result<ModelPage, CrewError> {
-        let mut models = Vec::new();
-        let teams = library
-            .get("teams")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for team in &teams {
-            let team_name = team
-                .get("team_name")
-                .or_else(|| team.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let providers = team
-                .get("providers")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for provider in &providers {
-                let provider_name = provider
-                    .get("provider_name")
-                    .or_else(|| provider.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let items = provider
-                    .get("models")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for item in &items {
-                    if let Some(mut model) = model_from_library(item, provider, team) {
-                        if model.provider_name.is_empty() {
-                            model.provider_name = provider_name.to_owned();
-                        }
-                        if model.team_name.is_empty() {
-                            model.team_name = team_name.to_owned();
-                        }
-                        models.push(model);
-                    }
-                }
-            }
-        }
-        let total = models.len();
-        let start = page.saturating_sub(1).saturating_mul(limit);
-        let selected = models
-            .into_iter()
-            .skip(start)
-            .take(limit)
-            .collect::<Vec<_>>();
-        let has_more = start.saturating_add(selected.len()) < total;
-        Ok(ModelPage {
-            models: selected,
-            page,
-            has_more,
-        })
-    }
     pub fn all_models(&self) -> std::result::Result<Vec<CrewModel>, CrewError> {
         // `/model-library` returns provider groups with models intentionally unloaded;
         // fetch the flattened searchable model endpoint to populate selectable items.

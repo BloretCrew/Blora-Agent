@@ -95,16 +95,13 @@ pub fn process_infos() -> Vec<ProcessInfo> {
 pub fn kill_process(key: &str) -> Result<String> {
     let record =
         record_for(key).ok_or_else(|| BloraError::Policy(format!("unknown process: {key}")))?;
-    let (pid, process_handle) = {
-        let record = record
-            .lock()
-            .map_err(|_| BloraError::Exec("process record is poisoned".to_owned()))?;
-        #[cfg(windows)]
-        let handle = record.handle.clone();
-        #[cfg(not(windows))]
-        let handle = ();
-        (record.pid, handle)
-    };
+    let record_guard = record
+        .lock()
+        .map_err(|_| BloraError::Exec("process record is poisoned".to_owned()))?;
+    let pid = record_guard.pid;
+    #[cfg(windows)]
+    let process_handle = record_guard.handle.clone();
+    drop(record_guard);
     #[cfg(windows)]
     if let Some(handle) = process_handle {
         handle
@@ -115,8 +112,6 @@ pub fn kill_process(key: &str) -> Result<String> {
     } else {
         terminate_pid(pid).map_err(BloraError::exec)?;
     }
-    #[cfg(not(windows))]
-    let _ = process_handle;
     #[cfg(not(windows))]
     let status = terminate_pid(pid).map_err(BloraError::exec)?;
     if let Ok(mut record) = record.lock() {

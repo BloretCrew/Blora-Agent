@@ -49,7 +49,7 @@ impl<'a> EventStream<'a> {
     }
 
     pub(super) fn process(&mut self, event: HarnessEvent) -> Result<()> {
-        let result = match event {
+        match event {
             HarnessEvent::Text { text } => {
                 self.text.push_str(&text);
                 self.emit(KnownPayload::AssistantDelta(AssistantDelta { text }))
@@ -137,8 +137,7 @@ impl<'a> EventStream<'a> {
                 collect_warning(&mut self.seen_warnings, &mut self.warnings, message);
                 Ok(())
             }
-        };
-        result
+        }
     }
 
     fn emit(&self, payload: KnownPayload) -> Result<()> {

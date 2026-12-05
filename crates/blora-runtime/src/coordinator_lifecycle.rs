@@ -10,6 +10,23 @@ pub(super) struct RunStart {
     pub(super) environment: EnvSnapshot,
 }
 
+pub(super) struct RunLifecycleRequest<'a> {
+    pub(super) session_id: &'a SessionId,
+    pub(super) run_id: &'a RunId,
+    pub(super) prompt: &'a str,
+    pub(super) references: Option<Value>,
+    pub(super) attachments: Vec<blora_content::AttachmentRef>,
+    pub(super) cancel: &'a CancelToken,
+    pub(super) mode: Mode,
+    pub(super) permission_mode: PermissionMode,
+    pub(super) model: &'a str,
+    pub(super) projection: &'a SessionProjection,
+    pub(super) auto_title_enabled: bool,
+    pub(super) provider: &'a dyn Provider,
+    pub(super) title_prompt: &'a str,
+    pub(super) exec_root: &'a str,
+}
+
 pub(super) enum ToolFreeTurn {
     Continue,
     Completed(RunId),
@@ -94,23 +111,23 @@ impl Runtime {
             .map(ToolFreeTurn::Completed)
     }
 
-    pub(super) fn start_run_lifecycle(
-        &self,
-        session_id: &SessionId,
-        run_id: &RunId,
-        prompt: &str,
-        references: Option<Value>,
-        attachments: Vec<blora_content::AttachmentRef>,
-        cancel: &CancelToken,
-        mode: Mode,
-        permission_mode: PermissionMode,
-        model: &str,
-        projection: &SessionProjection,
-        auto_title_enabled: bool,
-        provider: &dyn Provider,
-        title_prompt: &str,
-        exec_root: &str,
-    ) -> Result<RunStart> {
+    pub(super) fn start_run_lifecycle(&self, request: RunLifecycleRequest<'_>) -> Result<RunStart> {
+        let RunLifecycleRequest {
+            session_id,
+            run_id,
+            prompt,
+            references,
+            attachments,
+            cancel,
+            mode,
+            permission_mode,
+            model,
+            projection,
+            auto_title_enabled,
+            provider,
+            title_prompt,
+            exec_root,
+        } = request;
         let turn_id = TurnId::generate();
         let wall_started = std::time::Instant::now();
         self.emit(

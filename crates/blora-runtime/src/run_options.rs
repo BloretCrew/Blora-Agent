@@ -103,6 +103,29 @@ impl RunOptions {
     }
 }
 
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            mock: false,
+            auto_approve: false,
+            interactive: false,
+            max_turns: DEFAULT_MAX_TURNS,
+            provider: String::new(),
+            read_only: false,
+            worktree: false,
+            passport_user_token: None,
+            permission: None,
+            can_ask: false,
+            attachments: Vec::new(),
+            output_schema: None,
+            tool_allowlist: None,
+            tool_denylist: BTreeSet::new(),
+            model_token_limits: ModelTokenLimits::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,28 +161,5 @@ mod tests {
             PermissionMode::Yolo
         );
         assert_eq!(RunOptions::default().permission_mode(), PermissionMode::Ask);
-    }
-}
-
-impl Default for RunOptions {
-    fn default() -> Self {
-        Self {
-            model: String::new(),
-            mock: false,
-            auto_approve: false,
-            interactive: false,
-            max_turns: DEFAULT_MAX_TURNS,
-            provider: String::new(),
-            read_only: false,
-            worktree: false,
-            passport_user_token: None,
-            permission: None,
-            can_ask: false,
-            attachments: Vec::new(),
-            output_schema: None,
-            tool_allowlist: None,
-            tool_denylist: BTreeSet::new(),
-            model_token_limits: ModelTokenLimits::default(),
-        }
     }
 }

@@ -380,13 +380,30 @@ mod tests {
             "exit_plan_mode",
             "ask_user",
         ] {
-            let expected_read_only = match name {
-                "execute_code" | "notebook_edit" | "workflow" | "goal" | "team" | "team_task"
-                | "schedule" | "schedule_task" | "git_worktree" | "write_file" | "shell"
-                | "process" | "apply_patch" | "subagent" | "delegate" | "remember" | "forget"
-                | "artifact" | "generate_image" | "enter_plan_mode" | "exit_plan_mode" => false,
-                _ => true,
-            };
+            let expected_read_only = !matches!(
+                name,
+                "execute_code"
+                    | "notebook_edit"
+                    | "workflow"
+                    | "goal"
+                    | "team"
+                    | "team_task"
+                    | "schedule"
+                    | "schedule_task"
+                    | "git_worktree"
+                    | "write_file"
+                    | "shell"
+                    | "process"
+                    | "apply_patch"
+                    | "subagent"
+                    | "delegate"
+                    | "remember"
+                    | "forget"
+                    | "artifact"
+                    | "generate_image"
+                    | "enter_plan_mode"
+                    | "exit_plan_mode"
+            );
             assert_eq!(
                 ToolRegistry::is_read_only(name),
                 expected_read_only,
