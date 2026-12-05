@@ -48,6 +48,29 @@ jobs:
           fi
           exit "$status"
 
+  connector:
+    name: Connector CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test connector against the packed SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The connector depends on the SDK version being released. Pack and
+          # install it locally so this job never resolves it from npm.
+          sdk_dir=$(mktemp -d)
+          sdk_tarball=$(npm pack ./sdks/node --ignore-scripts --pack-destination "$sdk_dir")
+          consumer=$(mktemp -d)
+          npm install --prefix "$consumer" --offline --ignore-scripts --no-audit --no-fund "$sdk_dir/$sdk_tarball"
+          test -f "$consumer/node_modules/@bloret-crew/blora-agent-sdk/package.json"
+          cp -R sdks/connector "$consumer/connector"
+          cd "$consumer/connector"
+          node --test test/*.test.js
+
   policy:
     name: Licenses & sources
     runs-on: ubuntu-latest

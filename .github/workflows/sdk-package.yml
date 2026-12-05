@@ -12,6 +12,7 @@ on:
     paths:
       - '.github/workflows/sdk-package.yml'
       - 'sdks/node/**'
+      - 'sdks/connector/**'
       - 'sdks/python/pyproject.toml'
       - 'scripts/sdk-consumer-smoke.mjs'
       - 'Cargo.toml'
@@ -102,6 +103,54 @@ jobs:
           path: sdks/node/*.tgz
           if-no-files-found: error
 
+  connector:
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: blora-agent-sdk
+          path: dist
+      - name: Pack connector
+        run: |
+          npm pack ./sdks/connector --pack-destination dist
+          tar -tzf dist/*connector*.tgz | grep -Fx package/bin/blora-connector.js
+      - name: Smoke test connector with the packed SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          consumer=$(mktemp -d)
+          cd "$consumer"
+          npm init -y >/dev/null
+          # Install both local tarballs together so the connector dependency
+          # resolves from dist instead of the npm registry.
+          npm install --offline --ignore-scripts --no-audit --no-fund "$GITHUB_WORKSPACE"/dist/*.tgz
+          version=$(node -p 'require("./node_modules/@bloret-crew/blora-connector/package.json").version')
+          test "$(./node_modules/.bin/blora-connector --version)" = "$version"
+          config_home=$(mktemp -d)
+          cat > "$config_home/connector.json" <<'JSON'
+          {
+            "server": "https://crew.example.com",
+            "wsUrl": "wss://crew.example.com/api/connectors/ws",
+            "connectorId": "conn_smoke",
+            "name": "ci-smoke",
+            "token": "crc_smoke_token_1234567890"
+          }
+          JSON
+          chmod 600 "$config_home/connector.json"
+          BLORA_CONNECTOR_CONFIG="$config_home/connector.json" BLORA_HOME="$config_home/blora" \
+            ./node_modules/.bin/blora-connector status | tee status.txt
+          grep -q "Token 前缀: crc_sm" status.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blora-connector
+          path: dist/*connector*.tgz
+          if-no-files-found: error
+
   publish:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish) ||
@@ -130,6 +179,42 @@ jobs:
         run: |
           status=0
           output=$(npm publish --tag beta --access public --provenance ./dist/*.tgz 2>&1) || status=$?
+          echo "$output"
+          if [ $status -ne 0 ]; then
+            echo "::error::npm publish failed: $(echo "$output" | grep -m1 -Ei 'E[0-9]{3}|error|not authorized|forbidden|trusted|oidc' | cut -c1-400)"
+          fi
+          exit $status
+
+  publish-connector:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v'))
+    # Publish the connector only after the SDK job has pushed the matching
+    # version, because @bloret-crew/blora-connector depends on it.
+    needs: [package, connector, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Verify tag matches connector version
+        if: github.event_name == 'push'
+        run: test "${GITHUB_REF_NAME#sdk-v}" = "$(node -p "require('./sdks/connector/package.json').version")"
+      - uses: actions/download-artifact@v4
+        with:
+          name: blora-connector
+          path: dist
+      - name: Use npm with trusted publishing support
+        run: npm install --global npm@11
+      - name: Publish connector beta
+        run: |
+          status=0
+          output=$(npm publish --tag beta --access public --provenance ./dist/*connector*.tgz 2>&1) || status=$?
           echo "$output"
           if [ $status -ne 0 ]; then
             echo "::error::npm publish failed: $(echo "$output" | grep -m1 -Ei 'E[0-9]{3}|error|not authorized|forbidden|trusted|oidc' | cut -c1-400)"
