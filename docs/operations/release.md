@@ -1,6 +1,6 @@
 # Release
 
-当前测试版为 `27.0.0-beta.1`（Python 包版本按 PEP 440 标记为 `27.0.0b1`）。GitHub Release 由 `v*` 标签触发，提供 Linux、macOS 和 Windows CLI 二进制；npm 包 `@bloret-crew/blora-agent@27.0.0-beta.1` 安装时下载对应版本的 Release 资产。Python SDK 版本随本仓库发布，wheel 可从 `sdks/python` 构建；推送 `py-v*` 标签后由 `Python SDK` 工作流经 PyPI Trusted Publishing 发布。
+当前测试版为 `27.0.0-beta.2`（Python 包版本按 PEP 440 标记为 `27.0.0b2`）。GitHub Release 由 `v*` 标签触发，提供 Linux、macOS 和 Windows CLI 二进制；npm 包 `@bloret-crew/blora-agent@27.0.0-beta.2` 安装时下载对应版本的 Release 资产。Python SDK 版本随本仓库发布，wheel 可从 `sdks/python` 构建；推送 `py-v*` 标签后由 `Python SDK` 工作流经 PyPI Trusted Publishing 发布。
 
 `SDK package` 在 `sdk-v*` 标签下先发布同版本的 `@bloret-crew/blora-agent-cli-{linux-x64,darwin-x64,darwin-arm64,win32-x64}`，再发布 `@bloret-crew/blora-agent-sdk`，只更新 `beta`。每个平台包需要单独配置 npm Trusted Publisher（工作流文件 `sdk-package.yml`）。SDK 通过精确版本的 optional dependencies 选择平台包，不运行下载安装脚本。Linux x64、arm64 的 restricted worker 保留在 SDK 主包中；它不能替代完整 CLI。
 
