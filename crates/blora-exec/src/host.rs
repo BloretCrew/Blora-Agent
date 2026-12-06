@@ -139,7 +139,7 @@ pub fn terminate_pid(pid: u32) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(not(windows))]
     {
         let group = command("kill")
-            .args(["-TERM", &format!("-{pid}")])
+            .args(["-TERM", "--", &format!("-{pid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
