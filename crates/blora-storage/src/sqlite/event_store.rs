@@ -3,7 +3,12 @@ use super::*;
 impl SqliteStore {
     pub fn append(&self, new: NewEvent) -> Result<EventEnvelope> {
         let mut conn = self.lock();
-        let tx = conn.transaction().map_err(BloraError::storage)?;
+        // The transaction reads before it writes; a deferred transaction would
+        // fail immediately with SQLITE_BUSY_SNAPSHOT when another connection
+        // commits in between, without honoring busy_timeout.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(BloraError::storage)?;
         let envelope = self.append_in_transaction(&tx, new)?;
         tx.commit().map_err(BloraError::storage)?;
         Ok(envelope)
