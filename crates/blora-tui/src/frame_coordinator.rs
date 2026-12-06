@@ -278,19 +278,16 @@ pub(super) struct FramePresentation {
 }
 
 pub(super) fn presentation(input: PresentationInput<'_>) -> FramePresentation {
-    let environment_model = std::env::var("BLORA_MODEL").unwrap_or_default();
-    let environment_provider = std::env::var("BLORA_PROVIDER").unwrap_or_default();
     let model = if input.model_override.is_empty() {
-        environment_model
+        std::env::var("BLORA_MODEL").unwrap_or_default()
     } else {
         input.model_override.to_owned()
     };
     let provider = if input.provider_override.is_empty() {
-        if environment_provider.is_empty() {
-            "Bloret PassPort".to_owned()
-        } else {
-            environment_provider
-        }
+        std::env::var("BLORA_PROVIDER")
+            .ok()
+            .filter(|provider| !provider.is_empty())
+            .unwrap_or_else(|| "Bloret PassPort".to_owned())
     } else {
         input.provider_override.to_owned()
     };

@@ -104,7 +104,9 @@ pub fn draw_animated(
             );
             paint_drop_shadow(frame.buffer_mut(), shifted_rect, weight, &theme);
             let retain = (0.72_f64.powf(above.max(0.0)) * (0.35 + 0.65 * weight)).max(0.35);
-            blend_region(&mut layer, rect, retain, &theme);
+            if retain < 0.999 {
+                blend_region(&mut layer, rect, retain, &theme);
+            }
             copy_region_offset(&layer, frame.buffer_mut(), dy);
         }
         hits = layer_hits;

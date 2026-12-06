@@ -87,7 +87,20 @@ pub fn render_harness_dialog(
         hits.harness_rows.push((row, index));
     }
     if inner.height as usize > capacity {
-        frame.render_widget(Paragraph::new(i18n::tr("harness.boundary", "仅前台会话使用所选内核。外部 CLI 使用自身登录、模型、规则、插件和权限/沙盒；不受 Blora 原生配置控制。后台任务、Git 辅助和 Imagine 保持 Blora 原生执行。运行中禁止切换；未安装项不可选。" )).wrap(ratatui::widgets::Wrap { trim: false }).style(theme.dim()), Rect::new(inner.x, inner.y + capacity as u16, inner.width, inner.height.saturating_sub(capacity as u16 + 1)));
+        frame.render_widget(
+            Paragraph::new(i18n::tr(
+                "harness.boundary",
+                "仅影响当前会话前台执行；运行中不可切换。",
+            ))
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .style(theme.dim()),
+            Rect::new(
+                inner.x,
+                inner.y + capacity as u16,
+                inner.width,
+                inner.height.saturating_sub(capacity as u16 + 1),
+            ),
+        );
         frame.render_widget(
             Paragraph::new(i18n::tr(
                 "hint.select_confirm_close",
@@ -130,9 +143,11 @@ pub fn render_permission_dialog(
     }
     if dialog.confirm_bypass {
         frame.render_widget(
-            Paragraph::new(if model.projection.is_some_and(|p| p.harness != blora_types::HarnessKind::Blora) { i18n::tr("harness.bypass_warning", "风险：跳过外部 CLI 权限确认可能删除文件、泄露密钥或执行危险命令。Blora 原生网络、路径和沙盒约束不覆盖外部 CLI。仅在可信工作区启用。
-
-y 明确启用 · n / Esc 取消（Enter 不会启用）") } else { i18n::tr("permission.bypass.warning", "风险：跳过权限确认可能删除文件、泄露密钥或执行危险命令。\n仅在可信工作区使用；网络禁用与沙盒约束仍有效。\n\ny 明确启用 · n / Esc 取消（Enter 不会启用）") })
+            Paragraph::new(if model.projection.is_some_and(|p| p.harness != blora_types::HarnessKind::Blora) {
+                i18n::tr("harness.bypass_warning", "将跳过外部 CLI 权限确认，仅在可信工作区启用。\n\ny 确认启用 · n / Esc 取消")
+            } else {
+                i18n::tr("permission.bypass.warning", "将跳过工具权限确认，仅在可信工作区启用。\n\ny 确认启用 · n / Esc 取消")
+            })
                 .wrap(ratatui::widgets::Wrap { trim: false })
                 .style(theme.fg(theme.rust)),
             Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)),
@@ -198,7 +213,11 @@ y 明确启用 · n / Esc 取消（Enter 不会启用）") } else { i18n::tr("pe
     if inner.height >= 2 {
         let detail = Rect::new(inner.x, inner.bottom() - 2, inner.width, 1);
         frame.render_widget(
-            Paragraph::new(if model.projection.is_some_and(|p| p.harness != blora_types::HarnessKind::Blora) { i18n::tr("harness.permission_scope", "外部内核使用自身权限和沙盒。此选择仅映射到 CLI 支持的模式；不支持的组合会被拒绝，Blora 原生边界不覆盖外部工具。") } else { permission_description(PermissionMode::ALL[dialog.selected]) })
+            Paragraph::new(if model.projection.is_some_and(|p| p.harness != blora_types::HarnessKind::Blora) {
+                i18n::tr("harness.permission_scope", "外部内核使用自身权限体系，此处映射到对应模式。")
+            } else {
+                permission_description(PermissionMode::ALL[dialog.selected])
+            })
                 .style(theme.mute()),
             detail,
         );
@@ -320,6 +339,10 @@ fn render_settings_body(
     }
     let permission_name = i18n::permission_name(model.permission_mode);
     let permission_label = i18n::tr("dialog.permission", "权限模式");
+    let context_label = match blora_catalog::context_limit(model.model) {
+        Some(limit) if limit > 0 => format!("{}K", limit / 1000),
+        _ => "自动".to_owned(),
+    };
     let rows: &[(&str, &str)] = match dialog.page {
         0 => &[
             (&permission_label, &permission_name),
@@ -369,7 +392,7 @@ fn render_settings_body(
                     model.model
                 },
             ),
-            ("上下文窗口", "自动"),
+            ("上下文窗口", &context_label),
             ("响应方式", "流式"),
         ],
     };
@@ -399,7 +422,15 @@ fn render_settings_body(
             Span::styled(val_display, val_style),
         ];
         if selected {
-            spans.push(Span::styled("  ‹ ›", theme.mute()));
+            let suffix = match (dialog.page, index) {
+                (0, 0..=1) | (1, 0..=2 | 4) => Some("  ‹ ›"),
+                (0, 4) => Some("  Enter ↗"),
+                (2, 0..=1) if *value != "默认" => Some("  ← 重置"),
+                _ => None,
+            };
+            if let Some(suffix) = suffix {
+                spans.push(Span::styled(suffix, theme.mute()));
+            }
         }
         frame.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
         hits.settings_rows.push((rect, index));

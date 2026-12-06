@@ -467,7 +467,7 @@ pub fn render_sidebar(
     sidebar_row(
         frame,
         row(area.height - 2),
-        &i18n::tr("sidebar.settings", "设置"),
+        &format!("⚙ {}", i18n::tr("sidebar.settings", "设置")),
         Some(Hit::SidebarSettings),
         model.settings_dialog.is_some(),
         model,

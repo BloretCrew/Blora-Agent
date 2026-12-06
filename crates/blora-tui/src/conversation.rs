@@ -95,7 +95,7 @@ pub(crate) fn render_transcript(
         );
     }
     let show_cached = model.projection.is_some() && !cache.lines.is_empty();
-    let spinner = show_cached && cache.live_visible && model.running;
+    let spinner = show_cached && model.running;
     let line_count = if show_cached {
         cache.lines.len() + usize::from(spinner)
     } else {
@@ -288,15 +288,18 @@ pub(crate) fn render_editor(
                 if empty {
                     Span::styled(
                         view::composer_placeholder(imagine, model.running, available),
-                        theme.mute(),
+                        theme.mute().bg(theme.bg_raised),
                     )
                 } else {
-                    Span::styled(text, theme.base())
+                    Span::styled(text, theme.base().bg(theme.bg_raised))
                 },
             ])
         })
         .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(lines).style(theme.base()), prompt);
+    frame.render_widget(
+        Paragraph::new(lines).style(theme.base().bg(theme.bg_raised)),
+        prompt,
+    );
     (cursor_row, cursor_col)
 }
 

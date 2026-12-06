@@ -223,33 +223,27 @@ pub(crate) fn welcome_lines(width: usize, height: usize, theme: &Theme) -> Vec<L
         Line::from(vec![
             Span::styled("  ✦ ", theme.rose_bold()),
             Span::styled("Blora", theme.fg(theme.text).add_modifier(Modifier::BOLD)),
-            Span::styled("  ·  ", theme.mute()),
-            Span::styled(
-                ellipsize(
-                    &i18n::tr("canvas.tagline", "本地优先 · 编程 · 工作 · 智能体"),
-                    width.saturating_sub(14),
-                ),
-                theme.mute(),
-            ),
         ]),
-        Line::default(),
-        Line::from(Span::styled(top_border, theme.fg(theme.hairline))),
-        card_row("⏎", "发送消息", "/", "命令面板"),
-        card_row("@", "引用文件", "Ctrl+N", "新建会话"),
-        card_row("↑/↓", "输入历史", "PgUp/Dn", "滚动对话"),
-        Line::from(Span::styled(bot_border, theme.fg(theme.hairline))),
         Line::default(),
         Line::from(vec![
-            Span::styled("  ", theme.base()),
-            Span::styled(
-                ellipsize(
-                    &i18n::tr("canvas.start", "输入消息开始，/ 查看命令"),
-                    width.saturating_sub(2),
-                ),
-                theme.dim(),
-            ),
+            Span::styled("  Enter ", theme.sage_bold()),
+            Span::styled("发送", theme.dim()),
+            Span::styled("  ·  ", theme.mute()),
+            Span::styled("/ ", theme.sage_bold()),
+            Span::styled("命令", theme.dim()),
+            Span::styled("  ·  ", theme.mute()),
+            Span::styled("@ ", theme.sage_bold()),
+            Span::styled("文件", theme.dim()),
+            Span::styled("  ·  ", theme.mute()),
+            Span::styled("Ctrl+N ", theme.sage_bold()),
+            Span::styled("新会话", theme.dim()),
         ]),
     ];
+    let _ = card_w;
+    let _ = inner_w;
+    let _ = top_border;
+    let _ = bot_border;
+    let _ = card_row;
     lines.truncate(height);
     lines
 }

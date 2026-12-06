@@ -44,12 +44,14 @@ pub(crate) enum Command {
     GitCommit(SessionId, String, Vec<String>),
     GitSync(SessionId, &'static str),
     Usage(SessionId),
+    LoadSettings,
 }
 
 pub(crate) enum Reply {
     View(Box<ViewUpdate>),
     Status(String),
     Panel(String),
+    SettingsSnapshot(serde_json::Value),
     Exited,
     ExitRejected(String),
     RecoveryReview(SessionId, String, String),
@@ -91,6 +93,7 @@ impl MainDaemon {
                 client,
                 tx: reply_tx,
                 attached: None,
+                last_view: None,
             };
             let mut checked = Instant::now();
             loop {
@@ -103,7 +106,12 @@ impl MainDaemon {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                if worker.events_changed() || checked.elapsed() >= Duration::from_secs(1) {
+                let poll_every = if worker.attached.as_ref().is_some_and(|a| a.running) {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(3)
+                };
+                if worker.events_changed() || checked.elapsed() >= poll_every {
                     checked = Instant::now();
                     if let Err(error) = worker.update()
                         && !worker.send(Reply::Status(error))
@@ -128,6 +136,7 @@ struct Worker {
     client: DaemonClient,
     tx: SyncSender<Reply>,
     attached: Option<Attached>,
+    last_view: Option<(SessionId, u64, bool, bool, usize, usize, Option<String>)>,
 }
 
 impl Worker {
@@ -297,18 +306,30 @@ impl Worker {
                 | crate::daemon_ui::AgentDetailsRefresh::Updated => {}
             }
         }
-        let update = ViewUpdate {
-            active: active.id.clone(),
-            projection: Some(projection),
-            approvals,
-            interrupted: active.interrupted,
-            recovery_blocked: active.interrupted && active.replacement.is_none(),
+        let fingerprint = (
+            active.id.clone(),
+            row.last_sequence,
             running,
-            sessions,
-            agent_error: agent_control_error,
-        };
-        if !self.send(Reply::View(Box::new(update))) {
-            return Err("terminal closed".into());
+            active.interrupted,
+            approvals.len(),
+            sessions.len(),
+            agent_control_error.clone(),
+        );
+        if self.last_view.as_ref() != Some(&fingerprint) || terminal_notice.is_some() || agent_notice.is_some() {
+            self.last_view = Some(fingerprint);
+            let update = ViewUpdate {
+                active: active.id.clone(),
+                projection: Some(projection),
+                approvals,
+                interrupted: active.interrupted,
+                recovery_blocked: active.interrupted && active.replacement.is_none(),
+                running,
+                sessions,
+                agent_error: agent_control_error,
+            };
+            if !self.send(Reply::View(Box::new(update))) {
+                return Err("terminal closed".into());
+            }
         }
         if let Some(notice) = terminal_notice {
             self.send(Reply::Status(notice));
@@ -609,18 +630,66 @@ impl Worker {
                     )?;
                     self.send(Reply::Usage(id, activity));
                 }
+                Command::LoadSettings => {
+                    let settings = self.client.settings().map_err(text)?;
+                    self.send(Reply::SettingsSnapshot(settings));
+                }
                 Command::Query(id, query, args) => {
                     self.active(&id)?;
                     let result = match query.as_str() {
                         "usage" => {
                             let usage = self.client.usage(Some(id.as_str())).map_err(text)?;
-                            format!("{usage:?}")
+                            format!(
+                                "用量统计\n输入 Token：{}\n输出 Token：{}\n缓存命中：{}",
+                                usage.input_tokens, usage.output_tokens, usage.cached_tokens
+                            )
                         }
-                        "tasks" => format!(
-                            "{:#?}",
-                            self.client.list_tasks(Some(id.as_str())).map_err(text)?
-                        ),
-                        "plugins" => format!("{:#}", self.client.plugins().map_err(text)?),
+                        "tasks" => {
+                            let tasks = self.client.list_tasks(Some(id.as_str())).map_err(text)?;
+                            if tasks.is_empty() {
+                                "暂无后台任务".into()
+                            } else {
+                                tasks
+                                    .into_iter()
+                                    .map(|task| {
+                                        let cron = task
+                                            .cron
+                                            .as_deref()
+                                            .map(|c| format!(" · cron: {c}"))
+                                            .unwrap_or_default();
+                                        format!(
+                                            "[{}] {}  {}{}",
+                                            task.status, task.id, task.title, cron
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            }
+                        }
+                        "plugins" => {
+                            let value = self.client.plugins().map_err(text)?;
+                            let items = value
+                                .get("plugins")
+                                .and_then(serde_json::Value::as_array)
+                                .or_else(|| value.as_array());
+                            match items {
+                                Some(rows) if rows.is_empty() => "暂无已安装插件".into(),
+                                Some(rows) => rows
+                                    .iter()
+                                    .map(|row| {
+                                        let name = row["name"].as_str().unwrap_or("unnamed");
+                                        let desc = row["description"].as_str().unwrap_or("");
+                                        if desc.is_empty() {
+                                            name.to_owned()
+                                        } else {
+                                            format!("{name} — {desc}")
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                                None => format!("{value:#}"),
+                            }
+                        }
                         "memory" | "recall" => {
                             let result = self.client.session_memories(&id).map_err(text)?;
                             let rows = result["memories"].as_array().ok_or("缺少记忆列表")?;
@@ -738,7 +807,38 @@ impl Worker {
                             .map_err(text)?;
                             format!("{result}")
                         }
-                        _ => return Err(format!("daemon 主界面尚不支持 /{query}；未执行本地操作")),
+                        "timeline" => {
+                            let page = self
+                                .client
+                                .canonical_event_page(&id, 0, 30)
+                                .map_err(text)?;
+                            if page.events.is_empty() {
+                                "暂无会话事件".into()
+                            } else {
+                                page.events
+                                    .iter()
+                                    .map(|item| format!("#{:<4} {}", item.sequence, item.event_type))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            }
+                        }
+                        "doctor" => {
+                            let daemon_status = self.client.daemon_status().map_err(text)?;
+                            let settings = self.client.settings().map_err(text)?;
+                            let status_str = daemon_status["status"].as_str().unwrap_or("ready");
+                            let provider = settings["provider"].as_str().unwrap_or("-");
+                            let model = settings["model"].as_str().unwrap_or("-");
+                            let exec = settings["exec"].as_str().unwrap_or("local");
+                            let network = settings["network"].as_bool().unwrap_or(false);
+                            let pty = settings["pty"].as_bool().unwrap_or(false);
+                            let worktree = settings["worktree"].as_bool().unwrap_or(false);
+                            format!(
+                                "daemon：{status_str}\n供应商：{provider}\n模型：{model}\n主题：{} {}\n执行：{exec} · network={network} · pty={pty} · worktree={worktree}",
+                                crate::theme::palette().as_str(),
+                                crate::theme::scheme().as_str(),
+                            )
+                        }
+                        _ => return Err(format!("未知命令 /{query}（输入 /help 查看）")),
                     };
                     self.send(Reply::Panel(result));
                 }
@@ -750,6 +850,29 @@ impl Worker {
         }
         true
     }
+}
+
+#[derive(Default)]
+pub(crate) struct DrainResult {
+    pub exit: bool,
+    pub changed: bool,
+}
+
+pub(crate) struct DaemonDialogTargets<'a> {
+    pub top_dialog: Option<crate::dialogs::DialogId>,
+    pub dialog_stack: &'a mut crate::dialogs::DialogStack,
+    pub settings_dialog: &'a mut Option<crate::view::SettingsDialog>,
+    pub theme_dialog: &'a mut Option<crate::view::ThemeDialog>,
+    pub permission_dialog: &'a mut Option<crate::view::PermissionDialog>,
+    pub harness_dialog: &'a mut Option<crate::view::HarnessDialog>,
+    pub onboarding: &'a mut Option<crate::onboarding::Onboarding>,
+    pub preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
+    pub reduce_motion: &'a mut bool,
+    pub message_roles: &'a mut bool,
+    pub hide_tools: &'a mut bool,
+    pub model: &'a mut String,
+    pub provider: &'a mut String,
+    pub search: &'a mut Option<String>,
 }
 
 #[derive(Default)]
@@ -768,6 +891,7 @@ pub(crate) struct Ui {
     confirmation: Option<Command>,
     git: git::Ui,
     browsing: bool,
+    settings_loaded: bool,
 }
 
 impl Ui {
@@ -809,10 +933,14 @@ impl Ui {
         context: &mut Option<crate::view::ContextDialog>,
         git_dialog: &mut Option<crate::view::GitDialog>,
         git_status: &mut Option<crate::view::GitStatusInfo>,
-    ) -> bool {
+        provider_override: &mut String,
+        model_override: &mut String,
+    ) -> DrainResult {
+        let mut changed = false;
         loop {
             match daemon.replies.try_recv() {
                 Ok(Reply::View(update)) => {
+                    changed = true;
                     let ViewUpdate {
                         sessions: list,
                         active,
@@ -860,21 +988,46 @@ impl Ui {
                     }
                 }
                 Ok(Reply::Status(message)) => {
+                    changed = true;
                     *status = message;
                     self.switching = false;
                 }
-                Ok(Reply::Panel(message)) => *notice = Some(message),
+                Ok(Reply::Panel(message)) => {
+                    changed = true;
+                    *notice = Some(message);
+                }
+                Ok(Reply::SettingsSnapshot(value)) => {
+                    changed = true;
+                    self.settings_loaded = true;
+                    if provider_override.is_empty()
+                        && let Some(provider) = value["provider"].as_str()
+                        && !provider.is_empty()
+                        && provider != "-"
+                    {
+                        *provider_override = provider.to_owned();
+                    }
+                    if model_override.is_empty()
+                        && let Some(model) = value["model"].as_str()
+                        && !model.is_empty()
+                        && model != "-"
+                    {
+                        *model_override = model.to_owned();
+                    }
+                }
                 Ok(Reply::GitPanel(id, result)) => {
+                    changed = true;
                     if self.active.as_ref() == Some(&id) && !self.switching {
                         self.git.finish(git_dialog, git_status, *result, status);
                     }
                 }
                 Ok(Reply::GitIndicator(id, info)) => {
+                    changed = true;
                     if self.active.as_ref() == Some(&id) && !self.switching {
                         *git_status = info;
                     }
                 }
                 Ok(Reply::Usage(id, activity)) => {
+                    changed = true;
                     if self.active.as_ref() == Some(&id) {
                         *context = Some(crate::view::ContextDialog {
                             scroll: 0,
@@ -887,6 +1040,7 @@ impl Ui {
                     }
                 }
                 Ok(Reply::Directory(id, result)) => {
+                    changed = true;
                     self.browsing = false;
                     if self.active.as_ref() == Some(&id) && !self.switching {
                         match result {
@@ -903,6 +1057,7 @@ impl Ui {
                     }
                 }
                 Ok(Reply::Document(id, path, contents, revision)) => {
+                    changed = true;
                     if self.active.as_ref() == Some(&id) && !self.switching {
                         let known = right.daemon_has_document(std::path::Path::new(&path));
                         if right.open_daemon_document(std::path::PathBuf::from(&path), contents) {
@@ -918,6 +1073,7 @@ impl Ui {
                     }
                 }
                 Ok(Reply::Saved(id, path, contents, revision)) => {
+                    changed = true;
                     if self.active.as_ref() == Some(&id) {
                         right.save_daemon_document(std::path::Path::new(&path), contents);
                         self.revisions.insert(path.clone(), revision);
@@ -925,6 +1081,7 @@ impl Ui {
                     }
                 }
                 Ok(Reply::RecoveryReview(id, request, evidence)) => {
+                    changed = true;
                     if self.active.as_ref() == Some(&id) {
                         self.recovery_review = Some((id, request));
                         *status =
@@ -933,12 +1090,28 @@ impl Ui {
                     }
                 }
                 Ok(Reply::ExitRejected(message)) => {
+                    changed = true;
                     self.exiting = false;
                     *status = message;
                 }
-                Ok(Reply::Exited) => return true,
-                Err(mpsc::TryRecvError::Empty) => return false,
-                Err(mpsc::TryRecvError::Disconnected) => return true,
+                Ok(Reply::Exited) => {
+                    return DrainResult {
+                        exit: true,
+                        changed: true,
+                    };
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    return DrainResult {
+                        exit: false,
+                        changed,
+                    };
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return DrainResult {
+                        exit: true,
+                        changed: true,
+                    };
+                }
             }
         }
     }
@@ -966,6 +1139,7 @@ impl Ui {
         context: &mut Option<crate::view::ContextDialog>,
         git_dialog: &mut Option<crate::view::GitDialog>,
         slash_selected: &mut usize,
+        dialogs: DaemonDialogTargets<'_>,
     ) {
         use crate::view::{HintAction, Hit, MODE_OPTIONS, MobileDrawer};
         use crossterm::event::{
@@ -975,6 +1149,181 @@ impl Ui {
             return;
         }
         let quit = crate::global_quit(&event);
+        if !quit
+            && !self.confirm_exit
+            && !self.switching
+            && question.is_none()
+        {
+            let hit_for_dialog = match &event {
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+                    hits.hit(mouse.column, mouse.row)
+                }
+                _ => None,
+            };
+            let key_for_dialog = match &event {
+                Event::Key(key) if key.kind == KeyEventKind::Press => Some(key.code),
+                _ => None,
+            };
+            if let Some(Hit::TrafficClose) = hit_for_dialog {
+                match dialogs.top_dialog {
+                    Some(crate::dialogs::DialogId::Settings) => {
+                        *dialogs.settings_dialog = None;
+                        return;
+                    }
+                    Some(crate::dialogs::DialogId::Theme) => {
+                        if let Some(dialog) = dialogs.theme_dialog.take() {
+                            crate::cancel_theme_dialog(&dialog);
+                        }
+                        return;
+                    }
+                    Some(crate::dialogs::DialogId::Permission) => {
+                        *dialogs.permission_dialog = None;
+                        return;
+                    }
+                    Some(crate::dialogs::DialogId::Harness) => {
+                        *dialogs.harness_dialog = None;
+                        return;
+                    }
+                    Some(crate::dialogs::DialogId::Context) => {
+                        *context = None;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if dialogs.top_dialog == Some(crate::dialogs::DialogId::Settings)
+                && dialogs.settings_dialog.is_some()
+            {
+                let values = crate::settings::Values {
+                    reduce_motion: dialogs.reduce_motion,
+                    message_roles: dialogs.message_roles,
+                    permission,
+                    hide_tools: dialogs.hide_tools,
+                    model: dialogs.model,
+                    provider: dialogs.provider,
+                };
+                if let Some(code) = key_for_dialog
+                    && let Some(action) = crate::settings::InputAction::key(code)
+                {
+                    crate::settings::dispatch_input(
+                        action,
+                        dialogs.top_dialog,
+                        dialogs.settings_dialog,
+                        dialogs.dialog_stack,
+                        dialogs.onboarding,
+                        dialogs.preferences,
+                        values,
+                        status,
+                    );
+                    return;
+                }
+                if hit_for_dialog.is_some()
+                    && crate::settings::dispatch_pointer(
+                        hit_for_dialog.as_ref(),
+                        dialogs.top_dialog,
+                        dialogs.settings_dialog,
+                        dialogs.dialog_stack,
+                        dialogs.onboarding,
+                        dialogs.preferences,
+                        values,
+                        status,
+                    )
+                {
+                    return;
+                }
+                if key_for_dialog.is_some() || hit_for_dialog.is_some() {
+                    return;
+                }
+            }
+            if dialogs.top_dialog == Some(crate::dialogs::DialogId::Theme)
+                && dialogs.theme_dialog.is_some()
+            {
+                if let Some(code) = key_for_dialog
+                    && crate::theme_dialog::dispatch_key(
+                        dialogs.top_dialog,
+                        code,
+                        dialogs.theme_dialog,
+                        status,
+                    )
+                {
+                    return;
+                }
+                if hit_for_dialog.is_some()
+                    && crate::theme_dialog::dispatch_pointer(
+                        dialogs.top_dialog,
+                        hit_for_dialog.as_ref(),
+                        true,
+                        dialogs.theme_dialog,
+                        status,
+                    )
+                {
+                    return;
+                }
+                if key_for_dialog.is_some() || hit_for_dialog.is_some() {
+                    return;
+                }
+            }
+            if dialogs.top_dialog == Some(crate::dialogs::DialogId::Permission)
+                && let Some(dialog) = dialogs.permission_dialog.as_mut()
+            {
+                use crate::view::PermissionAction;
+                let action = match (key_for_dialog, hit_for_dialog.as_ref()) {
+                    (Some(code), _) => dialog.key(code),
+                    (_, Some(Hit::PermissionRow(row))) => dialog.select(*row),
+                    _ => PermissionAction::None,
+                };
+                match action {
+                    PermissionAction::None => {}
+                    PermissionAction::Close => *dialogs.permission_dialog = None,
+                    PermissionAction::Apply(mode) => {
+                        *permission = mode;
+                        *dialogs.permission_dialog = None;
+                        *status = crate::i18n::permission_changed(mode);
+                    }
+                }
+                if key_for_dialog.is_some() || hit_for_dialog.is_some() {
+                    return;
+                }
+            }
+            if dialogs.top_dialog == Some(crate::dialogs::DialogId::Harness)
+                && let Some(dialog) = dialogs.harness_dialog.as_mut()
+            {
+                let selected_kind = match (key_for_dialog, hit_for_dialog.as_ref()) {
+                    (Some(KeyCode::Esc), _) => {
+                        *dialogs.harness_dialog = None;
+                        return;
+                    }
+                    (Some(code), _) => dialog.key(code),
+                    (_, Some(Hit::HarnessRow(row))) => dialog.select(*row),
+                    _ => None,
+                };
+                if let Some(kind) = selected_kind {
+                    *dialogs.harness_dialog = None;
+                    if let Some(id) = self.active.clone()
+                        && let Err(error) = self.dispatch(daemon, Command::Harness(id, kind))
+                    {
+                        *status = error;
+                    }
+                }
+                if key_for_dialog.is_some() || hit_for_dialog.is_some() {
+                    return;
+                }
+            }
+            if dialogs.top_dialog == Some(crate::dialogs::DialogId::Onboarding)
+                && let Some(guide) = dialogs.onboarding.as_mut()
+            {
+                if let Some(code) = key_for_dialog
+                    && matches!(code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'))
+                {
+                    let _ = guide;
+                    *dialogs.onboarding = None;
+                    return;
+                }
+                if key_for_dialog.is_some() || hit_for_dialog.is_some() {
+                    return;
+                }
+            }
+        }
         if !quit
             && !self.confirm_exit
             && !self.switching
@@ -1089,7 +1438,7 @@ impl Ui {
                 }
                 Some(KeyCode::Char('n') | KeyCode::Esc) => {
                     self.confirmation = None;
-                    *status = "未执行 Git 操作".into();
+                    *status = "已取消".into();
                 }
                 _ => {}
             }
@@ -1265,9 +1614,44 @@ impl Ui {
                 (_, Some(Hit::GitStatus)) => id
                     .clone()
                     .map(|id| Command::GitPanel(id, git::Request::Open)),
-                (_, Some(Hit::SidebarSettings)) => id
-                    .clone()
-                    .map(|id| Command::Query(id, "settings".into(), String::new())),
+                (_, Some(Hit::SidebarSettings)) => {
+                    dialogs
+                        .dialog_stack
+                        .activate(crate::dialogs::DialogId::Settings);
+                    *dialogs.settings_dialog = Some(crate::view::SettingsDialog {
+                        page: 0,
+                        selected: 0,
+                        fullscreen: false,
+                        minimized: false,
+                    });
+                    if !self.settings_loaded {
+                        let _ = self.dispatch(daemon, Command::LoadSettings);
+                    }
+                    None
+                }
+                (_, Some(Hit::ToggleApprove)) => {
+                    dialogs
+                        .dialog_stack
+                        .activate(crate::dialogs::DialogId::Permission);
+                    *dialogs.permission_dialog =
+                        Some(crate::view::PermissionDialog::new(*permission));
+                    None
+                }
+                (_, Some(Hit::ProviderTarget)) => {
+                    dialogs
+                        .dialog_stack
+                        .activate(crate::dialogs::DialogId::Settings);
+                    *dialogs.settings_dialog = Some(crate::view::SettingsDialog {
+                        page: 2,
+                        selected: 0,
+                        fullscreen: false,
+                        minimized: false,
+                    });
+                    if !self.settings_loaded {
+                        let _ = self.dispatch(daemon, Command::LoadSettings);
+                    }
+                    None
+                }
                 (_, Some(Hit::MobileLeftToggle)) => {
                     sidebar.set_drawer(MobileDrawer::Left);
                     None
@@ -1340,11 +1724,168 @@ impl Ui {
                                 Some(Command::Exit("continue"))
                             }
                         }
-                        "sessions" | "session" | "search" => {
+                        "settings" if args.is_empty() => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::Settings);
+                            *dialogs.settings_dialog = Some(crate::view::SettingsDialog {
+                                page: 0,
+                                selected: 0,
+                                fullscreen: false,
+                                minimized: false,
+                            });
+                            if !self.settings_loaded {
+                                let _ = self.dispatch(daemon, Command::LoadSettings);
+                            }
+                            None
+                        }
+                        "settings" => {
+                            match crate::settings::apply_settings(
+                                dialogs.preferences,
+                                dialogs.reduce_motion,
+                                dialogs.message_roles,
+                                args,
+                                permission,
+                                dialogs.hide_tools,
+                                dialogs.model,
+                                dialogs.provider,
+                            ) {
+                                crate::SlashOutcome::Status(msg) => *status = msg,
+                                crate::SlashOutcome::Panel { body, .. } => *notice = Some(body),
+                                _ => {}
+                            }
+                            None
+                        }
+                        "theme" => {
+                            if args.is_empty() {
+                                dialogs.dialog_stack.activate(crate::dialogs::DialogId::Theme);
+                                *dialogs.theme_dialog = Some(crate::open_theme_dialog());
+                            } else {
+                                match crate::theme::ThemePref::parse(args) {
+                                    Some(pref) => *status = crate::apply_theme_pref(pref),
+                                    None => {
+                                        *status = "用法：/theme [coral|indigo|graphite|mono|circuit|dusk|dark|light|auto]".into();
+                                    }
+                                }
+                            }
+                            None
+                        }
+                        "permission" => {
+                            if args.is_empty() {
+                                dialogs
+                                    .dialog_stack
+                                    .activate(crate::dialogs::DialogId::Permission);
+                                *dialogs.permission_dialog =
+                                    Some(crate::view::PermissionDialog::new(*permission));
+                            } else if let Some(mode) = blora_policy::PermissionMode::parse(args) {
+                                *permission = mode;
+                                *status = crate::i18n::permission_changed(mode);
+                            } else {
+                                *status = "可用权限模式：default、acceptEdits、plan、bypassPermissions".into();
+                            }
+                            None
+                        }
+                        "yes" => {
+                            *permission = match args {
+                                "off" | "false" | "0" | "no" => blora_policy::PermissionMode::Ask,
+                                _ => blora_policy::PermissionMode::AutoEdit,
+                            };
+                            *status = crate::i18n::permission_changed(*permission);
+                            None
+                        }
+                        "no" => {
+                            *permission = blora_policy::PermissionMode::Ask;
+                            *status = crate::i18n::permission_changed(*permission);
+                            None
+                        }
+                        "plan" => {
+                            *permission = if *permission == blora_policy::PermissionMode::Plan {
+                                blora_policy::PermissionMode::Ask
+                            } else {
+                                blora_policy::PermissionMode::Plan
+                            };
+                            *status = crate::i18n::permission_changed(*permission);
+                            None
+                        }
+                        "tools" => {
+                            *dialogs.hide_tools = !*dialogs.hide_tools;
+                            *status = if *dialogs.hide_tools {
+                                "已隐藏工具调用".into()
+                            } else {
+                                "已显示工具调用".into()
+                            };
+                            None
+                        }
+                        "reasoning" => {
+                            let shown = crate::view::toggle_reasoning();
+                            *status = if shown {
+                                "已展开思考过程".into()
+                            } else {
+                                "已折叠思考过程".into()
+                            };
+                            None
+                        }
+                        "clear" => {
+                            *notice = None;
+                            *dialogs.search = None;
+                            *status = "已清除面板与搜索".into();
+                            None
+                        }
+                        "help" => {
+                            *notice = Some(crate::slash::help_text(args));
+                            None
+                        }
+                        "keymap" => {
+                            *notice = Some(crate::slash::keymap_text());
+                            None
+                        }
+                        "onboarding" => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::Onboarding);
+                            *dialogs.onboarding = Some(crate::onboarding::Onboarding::new(false));
+                            None
+                        }
+                        "model" | "provider" => {
+                            if args.is_empty() {
+                                dialogs
+                                    .dialog_stack
+                                    .activate(crate::dialogs::DialogId::Settings);
+                                *dialogs.settings_dialog = Some(crate::view::SettingsDialog {
+                                    page: 2,
+                                    selected: usize::from(name == "model"),
+                                    fullscreen: false,
+                                    minimized: false,
+                                });
+                                if !self.settings_loaded {
+                                    let _ = self.dispatch(daemon, Command::LoadSettings);
+                                }
+                            } else {
+                                if name == "model" {
+                                    *dialogs.model = args.to_owned();
+                                    *status = format!("模型已设为 {args}");
+                                } else {
+                                    *dialogs.provider = args.to_owned();
+                                    *status = format!("供应商已设为 {args}");
+                                }
+                            }
+                            None
+                        }
+                        "sessions" | "session" | "find" => {
                             let mut open = open_picker();
                             open.query = args.to_owned();
                             open.edit(sessions, coordinator.next_generation());
                             *picker = Some(open);
+                            None
+                        }
+                        "search" => {
+                            if args.is_empty() {
+                                *dialogs.search = None;
+                                *status = "已清除搜索".into();
+                            } else {
+                                *dialogs.search = Some(args.to_owned());
+                                *status = format!("搜索：{args}");
+                            }
                             None
                         }
                         "new" => Some(Command::Create(id.clone(), Mode::Code)),
@@ -1408,9 +1949,12 @@ impl Ui {
                             *status = format!("Mock: {}", self.mock);
                             None
                         }
-                        "permission" if args == "plan" || args == "ask" => {
-                            *permission = blora_policy::PermissionMode::parse(args).unwrap();
-                            *status = format!("权限：{}", permission.as_str());
+                        "harness" if args.is_empty() => {
+                            let current = projection.map(|p| p.harness).unwrap_or_default();
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::Harness);
+                            *dialogs.harness_dialog = Some(crate::view::HarnessDialog::new(current));
                             None
                         }
                         "harness" => match blora_types::HarnessKind::all()
@@ -1465,17 +2009,6 @@ impl Ui {
                 _ => {
                     if let Event::Paste(text) = &event {
                         input.push_str(text);
-                    }
-                    if matches!(
-                        hits_for_event(hits, &event),
-                        Some(
-                            Hit::MobileRightToggle
-                                | Hit::GitStatus
-                                | Hit::ProviderTarget
-                                | Hit::SidebarSettings
-                        )
-                    ) {
-                        *status = "此面板尚未迁移；不会执行本地操作".into();
                     }
                     None
                 }

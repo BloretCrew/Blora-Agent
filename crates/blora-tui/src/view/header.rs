@@ -131,7 +131,7 @@ pub fn render_header(
         } else {
             Line::from(vec![
                 Span::styled(format!("{} ", spinner(model.tick)), theme.rose_bold()),
-                Span::styled(format!("{braille} running "), theme.sage_bold()),
+                Span::styled(format!("{braille} 运行中 "), theme.sage_bold()),
                 Span::styled(dots, theme.fg(theme.amber)),
             ])
         };

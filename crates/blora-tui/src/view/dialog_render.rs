@@ -635,11 +635,14 @@ pub fn render_git_dialog(
         let rect = Rect::new(start, tabs.y, end - start, 1);
         hits.git_tabs.push((rect, index));
         let selected = dialog.page == index;
+        let hovered = pointer.is_some_and(|(col, row)| contains(rect, col, row));
         let style = if selected {
             theme
                 .fg(theme.text)
                 .bg(theme.bg_select)
                 .add_modifier(Modifier::BOLD)
+        } else if hovered {
+            theme.fg(theme.text).bg(theme.bg_raised)
         } else {
             theme.mute()
         };

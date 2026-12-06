@@ -255,6 +255,10 @@ fn run_main(
         let mut foreground = ForegroundRun::default();
         let mut side_jobs = side_jobs::SideJobs::default();
         let mut git_frame = git_status::GitFrameCoordinator::new();
+        let mut needs_redraw = true;
+        if let Some(daemon) = &daemon {
+            let _ = daemon_ui.dispatch(daemon, main_daemon::Command::LoadSettings);
+        }
         loop {
             traffic_controls::prepare_loop_permission_state(
                 &mut permission_mode,
@@ -267,7 +271,7 @@ fn run_main(
                 &mut dialog_stack,
             );
             if let Some(daemon) = &daemon {
-                if daemon_ui.drain(
+                let drained = daemon_ui.drain(
                     daemon,
                     &mut sessions,
                     &mut index,
@@ -279,8 +283,14 @@ fn run_main(
                     &mut context_dialog,
                     &mut git_dialog,
                     &mut git_status,
-                ) {
+                    &mut provider_override,
+                    &mut model_override,
+                );
+                if drained.exit {
                     break Ok(());
+                }
+                if drained.changed {
+                    needs_redraw = true;
                 }
             } else {
                 refresh_sessions_from(picker_backend, &mut sessions, &mut index);
@@ -469,12 +479,91 @@ fn run_main(
                 &dialog_stack,
                 animation_now,
             );
-            terminal
-                .draw(|frame| {
-                    if frame.area().width < 20 || frame.area().height < 10 {
+            let animating = dialog_visuals.active(animation_now)
+                || scroll_animation.active(animation_now)
+                || drawer_animation.active(animation_now)
+                || right_panel.motion_active(animation_now);
+            let active_work = presentation.running
+                || right_panel.chat.as_ref().is_some_and(|chat| chat.running)
+                || git_jobs.actions_pending()
+                || session_job.pending()
+                || provider_jobs.catalog_loading()
+                || session_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.searching);
+            if animating || active_work {
+                needs_redraw = true;
+            }
+            if needs_redraw {
+                terminal
+                    .draw(|frame| {
+                        if frame.area().width < 20 || frame.area().height < 10 {
+                            hits = view::draw_animated(
+                                frame,
+                                None,
+                                &mut transcript_cache,
+                                &mut dialog_visuals,
+                                animation_now,
+                                onboarding.as_mut(),
+                                &passport_username,
+                                passport_user_token.is_some(),
+                            );
+                            return;
+                        }
+                        if view::canvas_regions(frame.area()).0.is_some() {
+                            sidebar.sync(&sessions, index, &active_workspace, frame.area().height);
+                        }
                         hits = view::draw_animated(
                             frame,
-                            None,
+                            Some(&view::FrameModel {
+                                suppress_cursor: false,
+                                dialog_stack: dialog_stack.as_slice(),
+                                workspace: &active_workspace,
+                                sessions: &sessions,
+                                index,
+                                sidebar: &sidebar,
+                                right_panel: Some(&right_panel),
+                                mobile_drawer: sidebar.drawer(),
+                                drawer_progress: sidebar.drawer_progress(),
+                                projection,
+                                pending: &pending,
+                                input: &input,
+                                paste_preview: paste_preview.as_deref(),
+                                status: &status,
+                                notice: notice.as_deref(),
+                                passport_dialog: passport_dialog.as_ref(),
+                                provider_dialog: provider_dialog.as_ref(),
+                                add_provider_dialog: add_provider_dialog.as_ref(),
+                                theme_dialog: theme_dialog.as_ref(),
+                                settings_dialog: settings_dialog.as_ref(),
+                                harness_dialog: harness_dialog.as_ref(),
+                                permission_dialog: permission_dialog.as_ref(),
+                                context_dialog: context_dialog.as_ref(),
+                                tool_dialog: tool_dialog.as_ref(),
+                                tool_detail_dialog: tool_detail_dialog.as_ref(),
+                                git_dialog: git_dialog.as_ref(),
+                                git_status: git_status.as_ref(),
+                                slash_hits: &slash_hits,
+                                slash_selected,
+                                mentions: Some(&mentions),
+                                search: search.as_deref(),
+                                hide_tools,
+                                message_roles,
+                                scroll: presentation.animated_scroll,
+                                permission_mode,
+                                model: &presentation.model,
+                                provider: &presentation.provider,
+                                mode_menu: mode_menu.as_ref(),
+                                project_picker: project_picker.as_ref(),
+                                folder_picker: folder_picker.as_ref(),
+                                question_dialog: question_dialog.as_ref(),
+                                session_picker: session_picker.as_ref(),
+                                user_label: &passport_username,
+                                running: presentation.running,
+                                tick,
+                                pointer,
+                                text_selection: transcript_selection.current(),
+                            }),
                             &mut transcript_cache,
                             &mut dialog_visuals,
                             animation_now,
@@ -482,71 +571,10 @@ fn run_main(
                             &passport_username,
                             passport_user_token.is_some(),
                         );
-                        return;
-                    }
-                    if view::canvas_regions(frame.area()).0.is_some() {
-                        sidebar.sync(&sessions, index, &active_workspace, frame.area().height);
-                    }
-                    hits = view::draw_animated(
-                        frame,
-                        Some(&view::FrameModel {
-                            suppress_cursor: false,
-                            dialog_stack: dialog_stack.as_slice(),
-                            workspace: &active_workspace,
-                            sessions: &sessions,
-                            index,
-                            sidebar: &sidebar,
-                            right_panel: Some(&right_panel),
-                            mobile_drawer: sidebar.drawer(),
-                            drawer_progress: sidebar.drawer_progress(),
-                            projection,
-                            pending: &pending,
-                            input: &input,
-                            paste_preview: paste_preview.as_deref(),
-                            status: &status,
-                            notice: notice.as_deref(),
-                            passport_dialog: passport_dialog.as_ref(),
-                            provider_dialog: provider_dialog.as_ref(),
-                            add_provider_dialog: add_provider_dialog.as_ref(),
-                            theme_dialog: theme_dialog.as_ref(),
-                            settings_dialog: settings_dialog.as_ref(),
-                            harness_dialog: harness_dialog.as_ref(),
-                            permission_dialog: permission_dialog.as_ref(),
-                            context_dialog: context_dialog.as_ref(),
-                            tool_dialog: tool_dialog.as_ref(),
-                            tool_detail_dialog: tool_detail_dialog.as_ref(),
-                            git_dialog: git_dialog.as_ref(),
-                            git_status: git_status.as_ref(),
-                            slash_hits: &slash_hits,
-                            slash_selected,
-                            mentions: Some(&mentions),
-                            search: search.as_deref(),
-                            hide_tools,
-                            message_roles,
-                            scroll: presentation.animated_scroll,
-                            permission_mode,
-                            model: &presentation.model,
-                            provider: &presentation.provider,
-                            mode_menu: mode_menu.as_ref(),
-                            project_picker: project_picker.as_ref(),
-                            folder_picker: folder_picker.as_ref(),
-                            question_dialog: question_dialog.as_ref(),
-                            session_picker: session_picker.as_ref(),
-                            user_label: &passport_username,
-                            running: presentation.running,
-                            tick,
-                            pointer,
-                            text_selection: transcript_selection.current(),
-                        }),
-                        &mut transcript_cache,
-                        &mut dialog_visuals,
-                        animation_now,
-                        onboarding.as_mut(),
-                        &passport_username,
-                        passport_user_token.is_some(),
-                    );
-                })
-                .map_err(blora_types::BloraError::exec)?;
+                    })
+                    .map_err(blora_types::BloraError::exec)?;
+                needs_redraw = false;
+            }
             frame_coordinator::finish_frame(
                 scope,
                 frame_coordinator::CompletionContext {
@@ -574,7 +602,7 @@ fn run_main(
                 drawer_animation: drawer_animation.active(animation_now),
                 panel_motion: right_panel.motion_active(animation_now),
                 chat_running: right_panel.chat.as_ref().is_some_and(|chat| chat.running),
-                foreground_running: foreground.running(),
+                foreground_running: foreground.running() || daemon_ui.running,
                 git_actions_pending: git_jobs.actions_pending(),
                 picker_job_pending: session_job.pending(),
                 provider_catalog_loading: provider_jobs.catalog_loading(),
@@ -583,7 +611,21 @@ fn run_main(
                     .is_some_and(|picker| picker.searching),
             });
             if event::poll(wait).map_err(blora_types::BloraError::exec)? {
-                let event = event::read().map_err(blora_types::BloraError::exec)?;
+                let mut event = event::read().map_err(blora_types::BloraError::exec)?;
+                while matches!(
+                    event,
+                    Event::Mouse(crossterm::event::MouseEvent {
+                        kind: MouseEventKind::Moved,
+                        ..
+                    }) | Event::Resize(_, _)
+                ) && event::poll(Duration::ZERO).map_err(blora_types::BloraError::exec)?
+                {
+                    event = event::read().map_err(blora_types::BloraError::exec)?;
+                }
+                needs_redraw = true;
+                if let Event::Mouse(mouse) = &event {
+                    pointer = Some((mouse.column, mouse.row));
+                }
                 let top_dialog = dialog_stack.top();
                 use interaction_state::Divider;
                 let divider_action = divider_drag.route_with_selection(
@@ -687,6 +729,22 @@ fn run_main(
                             &mut context_dialog,
                             &mut git_dialog,
                             &mut slash_selected,
+                            main_daemon::DaemonDialogTargets {
+                                top_dialog,
+                                dialog_stack: &mut dialog_stack,
+                                settings_dialog: &mut settings_dialog,
+                                theme_dialog: &mut theme_dialog,
+                                permission_dialog: &mut permission_dialog,
+                                harness_dialog: &mut harness_dialog,
+                                onboarding: &mut onboarding,
+                                preferences: client.as_ref().expect("daemon client"),
+                                reduce_motion: &mut reduce_motion,
+                                message_roles: &mut message_roles,
+                                hide_tools: &mut hide_tools,
+                                model: &mut model_override,
+                                provider: &mut provider_override,
+                                search: &mut search,
+                            },
                         );
                     }
                     continue;

@@ -263,8 +263,8 @@ impl Ui {
                 }
                 Some(KeyCode::Char('n') | KeyCode::Esc) => {
                     self.confirmation = None;
-                    open.feedback = Some("未执行 Git 操作".into());
-                    *status = "未执行 Git 操作".into();
+                    open.feedback = Some("已取消".into());
+                    *status = "已取消".into();
                 }
                 _ => {}
             }

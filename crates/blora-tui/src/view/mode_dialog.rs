@@ -42,22 +42,22 @@ pub const MODE_OPTIONS: [ModeOption; 4] = [
     ModeOption {
         mode: Mode::Code,
         title: "Code · 编码",
-        description: "读改代码、运行测试与 Git，像结对工程师一样完成开发任务。",
+        description: "读写代码、运行测试与 Git",
     },
     ModeOption {
         mode: Mode::Work,
         title: "Work · 工作产出",
-        description: "联网调研、读取 PDF/Office 文档，产出报告、表格等成果文件。",
+        description: "调研检索、文档处理与报告产出",
     },
     ModeOption {
         mode: Mode::Agent,
         title: "Agent · 自主助理",
-        description: "端到端推进目标，委派与定时执行，自动沉淀技能、记忆并检索历史。",
+        description: "自主规划、多代理协作与定时任务",
     },
     ModeOption {
         mode: Mode::Imagine,
-        title: "Imagine",
-        description: "根据描述生成图片，并保存在工作区。",
+        title: "Imagine · 图像生成",
+        description: "根据描述生成并保存图像",
     },
 ];
 
@@ -108,7 +108,8 @@ pub(super) fn render_mode_dialog(
         if let Some(rect) = rows.get(index).copied() {
             hits.mode_rows.push((rect, index));
             let selected = index == menu.selected;
-            if selected {
+            let hovered = pointer.is_some_and(|(col, row)| super::contains(rect, col, row));
+            if selected || hovered {
                 frame.render_widget(
                     Block::default().style(Style::default().bg(theme.bg_select)),
                     rect,

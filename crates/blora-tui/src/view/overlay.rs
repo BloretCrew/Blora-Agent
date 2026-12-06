@@ -31,8 +31,8 @@ pub(super) fn render_approval(
         .map(|owner| format!("[{owner}] {}", first.summary))
         .unwrap_or_else(|| first.summary.clone());
     let summary = ellipsize(&summary_text, inner.width.saturating_sub(22) as usize);
-    let allow_text = "y allow";
-    let deny_text = "n deny";
+    let allow_text = "y 允许";
+    let deny_text = "n 拒绝";
     let mut x =
         inner.x + u16::try_from("!  ".width() + summary.width() + "   ".width()).unwrap_or(0);
     hits.allow = Some(Rect {
@@ -120,7 +120,7 @@ pub(super) fn render_slash(
     });
     let items: Vec<ListItem> = if visible.is_empty() {
         vec![ListItem::new(Span::styled(
-            "  no matching command",
+            "  没有匹配的命令",
             theme.mute(),
         ))]
     } else {

@@ -52,7 +52,7 @@ pub(in crate::view) fn render_passport_dialog(
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             ellipsize(&dialog.user_code, rows[2].width.saturating_sub(2) as usize),
-            theme.dim(),
+            theme.rose_bold(),
         )))
         .style(theme.base()),
         rows[2],
@@ -73,7 +73,7 @@ pub(in crate::view) fn render_passport_dialog(
         i18n::tr("passport.waiting", "等待授权")
     };
     let hint = Line::from(vec![
-        Span::styled("esc", theme.mute()),
+        Span::styled("Esc", theme.fg(theme.text)),
         Span::styled(
             i18n::tr("passport.hide_hint", " 隐藏对话框 · "),
             theme.mute(),

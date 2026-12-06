@@ -753,22 +753,21 @@ pub fn help_text(filter: &str) -> String {
 #[must_use]
 pub fn keymap_text() -> String {
     [
-        "Enter  send prompt, or run the selected slash command",
-        "Tab    complete the selected slash command",
-        "↑ / ↓  move in the slash menu (open after typing /)",
-        "Ctrl+P open the slash menu",
-        "Esc    close the slash menu or result panel; else quit",
-        "Backspace  delete input",
-        "[ / Left   previous session when the prompt is empty",
-        "] / Right  next session when the prompt is empty",
-        "PageUp / PageDown  scroll the transcript",
-        "Home / End  oldest / newest transcript",
-        "y / n  approve or deny when the prompt is empty",
-        "Ctrl+N new session",
-        "Ctrl+C request cancel and quit",
-        "Right file editor: Ctrl+F find, Ctrl+H replace, Alt+G go to line",
-        "Right file editor: Ctrl+C/X/V copy/cut/paste, Ctrl+PageUp/PageDown switch file",
-        "Right file editor: Alt+Up/Down move line, Alt+W close file, Ctrl+S save",
+        "Enter          发送消息，或执行选中的斜杠命令",
+        "Tab            补全选中的斜杠命令",
+        "↑ / ↓          在命令菜单中移动（输入 / 后打开）",
+        "Ctrl+P         打开命令菜单",
+        "Esc            关闭命令菜单、面板或弹窗",
+        "Backspace      删除输入",
+        "[ / Left       输入框为空时切换到上一个会话",
+        "] / Right      输入框为空时切换到下一个会话",
+        "PageUp/Down    滚动对话记录",
+        "Home / End     跳到对话顶部 / 底部",
+        "y / n          输入框为空时快速允许 / 拒绝审批",
+        "Ctrl+N         新建会话",
+        "Ctrl+C         取消当前任务或退出",
+        "右侧编辑器     Ctrl+F 查找 · Ctrl+H 替换 · Alt+G 跳行 · Ctrl+S 保存",
+        "右侧编辑器     Ctrl+C/X/V 复制剪切粘贴 · Ctrl+PgUp/Dn 切换文件 · Alt+W 关闭",
     ]
     .join("\n")
 }

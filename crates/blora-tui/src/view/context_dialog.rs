@@ -38,7 +38,7 @@ pub fn render_context_dialog(
     if dialog.minimized {
         return hits;
     }
-    paint_context_tabs(frame, tabs, dialog.page, theme, &mut hits);
+    paint_context_tabs(frame, tabs, dialog.page, pointer, theme, &mut hits);
     let today = chrono::Utc::now().date_naive();
     let summary = crate::usage_stats::summarize(&dialog.activity, dialog.range, today);
     let rendered = match dialog.page {
@@ -69,6 +69,7 @@ fn paint_context_tabs(
     frame: &mut Frame<'_>,
     tabs: Rect,
     page: usize,
+    pointer: Option<(u16, u16)>,
     theme: &Theme,
     hits: &mut HitMap,
 ) {
@@ -81,11 +82,14 @@ fn paint_context_tabs(
         let rect = Rect::new(start, tabs.y, end.saturating_sub(start).max(1), 1);
         hits.context_tabs.push((rect, index));
         let selected = page == index;
+        let hovered = pointer.is_some_and(|(col, row)| contains(rect, col, row));
         let style = if selected {
             theme
                 .fg(theme.text)
                 .bg(theme.bg_select)
                 .add_modifier(Modifier::BOLD)
+        } else if hovered {
+            theme.fg(theme.text).bg(theme.bg_raised)
         } else {
             theme.mute()
         };

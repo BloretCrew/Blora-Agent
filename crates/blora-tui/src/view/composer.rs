@@ -91,16 +91,18 @@ pub fn render_composer(
     if prompt.height == 0 {
         return;
     }
+    frame.render_widget(
+        Block::default().style(theme.base().bg(theme.bg_raised)),
+        inner,
+    );
     let cursor_col = crate::conversation::render_composer(frame, prompt, model, theme);
 
     let harness = model.projection.map(|p| p.harness).unwrap_or_default();
     let external_model = model.projection.and_then(|p| p.external_model.as_deref());
-    let external_label = format!(
-        "{} · {} · {}",
-        harness.display_name(),
-        external_model.unwrap_or("—"),
-        i18n::tr("harness.cli_settings", "CLI 自身模型/权限")
-    );
+    let external_label = match external_model {
+        Some(m) => format!("{} · {m}", harness.display_name()),
+        None => harness.display_name().to_owned(),
+    };
     let model_name = if harness == blora_types::HarnessKind::Blora {
         display_model_name(model.model, model.provider)
     } else {
@@ -198,7 +200,10 @@ pub fn render_composer(
             }
         }
     }
-    frame.render_widget(Paragraph::new(line).style(theme.base()), info);
+    frame.render_widget(
+        Paragraph::new(line).style(theme.base().bg(theme.bg_raised)),
+        info,
+    );
 
     let cursor_x = prompt.x.saturating_add(2).saturating_add(cursor_col);
     if !model.suppress_cursor
@@ -250,24 +255,24 @@ pub fn render_hints(
     let inner = inset(area);
     let items: &[(&str, &str, HintAction)] = if slash::is_open(model.input) {
         &[
-            ("tab", "complete", HintAction::Complete),
-            ("↑↓", "select", HintAction::Run),
-            ("⏎", "run", HintAction::Run),
-            ("esc", "close", HintAction::Close),
+            ("Tab", "补全", HintAction::Complete),
+            ("↑↓", "选择", HintAction::Run),
+            ("⏎", "执行", HintAction::Run),
+            ("Esc", "关闭", HintAction::Close),
         ]
     } else if !model.pending.is_empty() && model.input.is_empty() {
         &[
-            ("y", "allow", HintAction::Allow),
-            ("n", "deny", HintAction::Deny),
-            ("esc", "quit", HintAction::Quit),
+            ("y", "允许", HintAction::Allow),
+            ("n", "拒绝", HintAction::Deny),
+            ("Esc", "退出", HintAction::Quit),
         ]
     } else {
         &[
-            ("⏎", "send", HintAction::Send),
-            ("/", "commands", HintAction::Commands),
-            ("‹ ›", "session", HintAction::SessionNext),
-            ("^n", "new", HintAction::New),
-            ("^c", "quit", HintAction::Quit),
+            ("⏎", "发送", HintAction::Send),
+            ("/", "命令", HintAction::Commands),
+            ("‹ ›", "会话", HintAction::SessionNext),
+            ("Ctrl+N", "新建", HintAction::New),
+            ("Ctrl+C", "退出", HintAction::Quit),
         ]
     };
     let mut line = Line::default();
@@ -276,7 +281,7 @@ pub fn render_hints(
             if inner.width < 60 {
                 i18n::tr("hint.queue.compact", "⏎ 排队")
             } else {
-                i18n::tr("hint.queue", "⏎ queue")
+                i18n::tr("hint.queue", "⏎ 排队")
             }
         } else if inner.width < 60 {
             match action {
