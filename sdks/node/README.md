@@ -208,8 +208,8 @@ per-request routing and credentials.
 ## Local Connector Host
 
 `@bloret-crew/blora-agent-sdk/connector-host` bridges a connected local
-`DaemonAgent` over an outbound JSON transport (such as `wss://` in
-`@bloret-crew/blora-connector`) to a remote relay like CrewRouter:
+`DaemonAgent` over an outbound JSON transport (such as the bundled
+`blora-connector` CLI's `wss://` transport) to a remote relay like CrewRouter:
 
 ```js
 import { DaemonAgent } from "@bloret-crew/blora-agent-sdk";
@@ -219,11 +219,25 @@ const daemon = await DaemonAgent.connect({ mode: "local", home: process.env.BLOR
 const host = createConnectorHost({
   daemon,
   transport, // { send, onMessage, onClose, close }
-  connector: { id: "conn_1", name: "workstation", version: "27.0.0-beta.4" },
+  connector: { id: "conn_1", name: "workstation", version: "27.0.0-beta.5" },
   limits: { maxPromptBytes: 262144, maxEventBatch: 200, heartbeatMs: 15000, requestTimeoutMs: 30000 },
 });
 await host.start();
 ```
+
+### Connector CLI
+
+The SDK ships a `blora-connector` executable for pairing and running the host:
+
+```bash
+npm install -g @bloret-crew/blora-agent-sdk@beta
+blora-connector pair --server https://crew.example.com --code <PAIRING_CODE> --name my-workstation
+blora-connector start
+```
+
+`blora-connector status`, `doctor`, and `logout` manage the saved pairing in
+`~/.config/blora/connector.json` (mode `0600`). The standalone
+`@bloret-crew/blora-connector` package is a deprecated forwarding wrapper.
 
 See [docs/protocols/connector.md](https://github.com/BloretCrew/Blora-Agent/blob/main/docs/protocols/connector.md)
 for the wire protocol. The connector host never exposes the local Daemon token

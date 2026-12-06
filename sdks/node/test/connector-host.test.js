@@ -224,7 +224,7 @@ test("hello handshake, idempotent runs.start, request_conflict, and session_busy
   const host = createConnectorHost({
     daemon,
     transport,
-    connector: { id: "conn_1", name: "dev-box", version: "27.0.0-beta.4" },
+    connector: { id: "conn_1", name: "dev-box", version: "27.0.0-beta.5" },
     limits: { heartbeatMs: 0, pollMs: 10 },
   });
   t.after(() => host.close());

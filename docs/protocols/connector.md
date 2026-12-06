@@ -1,7 +1,7 @@
 # Blora Local Connector Protocol
 
 **Protocol Version:** `1.0`  
-**Transport:** Outbound WebSocket over TLS (`wss://`) from the local connector (`@bloret-crew/blora-connector`) to the CrewRouter relay server.
+**Transport:** Outbound WebSocket over TLS (`wss://`) from the local connector CLI (`blora-connector`, shipped by `@bloret-crew/blora-agent-sdk`) to the CrewRouter relay server.
 
 This document specifies the wire protocol between a Blora local connector (`@bloret-crew/blora-agent-sdk/connector-host`) and the CrewRouter server relay. CrewRouter can implement its server-side relay solely from this specification without modifying the Blora Daemon protocol.
 
@@ -32,7 +32,7 @@ The connector sends an HTTPS `POST` request to `<server>/api/connectors/pair`:
   "code": "<pairing-code>",
   "name": "<connector-name>",
   "platform": "linux",
-  "version": "27.0.0-beta.4"
+  "version": "27.0.0-beta.5"
 }
 ```
 
@@ -140,7 +140,7 @@ Immediately after the WebSocket connects, the connector sends a `hello` request:
     "connector": {
       "id": "conn_01J...",
       "name": "My Workstation",
-      "version": "27.0.0-beta.4"
+      "version": "27.0.0-beta.5"
     },
     "capabilities": [
       "sessions.read",

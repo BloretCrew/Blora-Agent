@@ -10,8 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { computeBackoffMs, runCli } from "../src/cli.js";
-import { resolveConfigPath } from "../src/config.js";
+import { computeBackoffMs, runCli } from "../connector-cli/cli.js";
+import { resolveConfigPath } from "../connector-cli/config.js";
 
 function makeIo() {
   const stdout = [];

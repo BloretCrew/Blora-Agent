@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { DaemonAgent } from "@bloret-crew/blora-agent-sdk";
-import { createConnectorHost } from "@bloret-crew/blora-agent-sdk/connector-host";
+import { DaemonAgent } from "../index.js";
+import { createConnectorHost } from "../connector-host.js";
 import {
   deriveWsUrl,
   readConfig,

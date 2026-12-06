@@ -1,11 +1,13 @@
 # @bloret-crew/blora-connector
 
-Local outbound connector CLI that attaches to an existing Blora Daemon on loopback and connects outbound over `wss://` to a CrewRouter relay server.
+> **Deprecated.** Install `@bloret-crew/blora-agent-sdk` and use its bundled
+> `blora-connector` binary. This package forwards to the SDK CLI and will stop
+> receiving releases after `27.0.0-beta.5`.
 
 ## Install
 
 ```bash
-npm install -g @bloret-crew/blora-connector@beta
+npm install -g @bloret-crew/blora-agent-sdk@beta
 ```
 
 ## Quick Start
@@ -36,29 +38,9 @@ blora-connector start
 - `blora-connector doctor` — Verify Node.js version, config permissions, token presence, WebSocket URL, and Daemon capabilities.
 - `blora-connector logout` — Remove local connector credentials (`~/.config/blora/connector.json`).
 
-## Configuration & Environment Overrides
-
-Default config path: `~/.config/blora/connector.json` (mode `0600`).
-
-- `BLORA_CONNECTOR_CONFIG` — Override config file path.
-- `BLORA_CONNECTOR_TOKEN` — Override connector Bearer token.
-- `BLORA_CONNECTOR_WS_URL` — Override CrewRouter WebSocket URL (`wss://...`).
-- `BLORA_HOME` — Override local Daemon home directory (default `~/.blora`).
-- `BLORA_DAEMON_ENDPOINT` & `BLORA_DAEMON_TOKEN` — Explicit loopback Daemon `{ endpoint, token }` (for Windows or environments without local discovery).
-
-## Troubleshooting
-
-- **Daemon unreachable**: Run `blora daemon start --background` and verify with `blora-connector doctor`.
-- **401 / 403 / 1008 on connect**: The connector token was revoked or expired in CrewRouter. Re-pair with `blora-connector pair`.
-- **Revoking access**: Run `blora-connector logout` locally and revoke the connector in the CrewRouter Web UI.
-
-## Security Boundaries
-
-- **Outbound only**: Opens no inbound listening ports; Daemon stays on loopback.
-- **Credential isolation**: Never sends Daemon control tokens (`daemon.control`) or model API keys to CrewRouter.
-- **No 2FA/TOTP handling**: User login, 2FA/TOTP, pairing code issuance, and token revocation belong solely to CrewRouter.
-- **Fail-closed approvals**: On `SIGINT`, `SIGTERM`, or WebSocket disconnect, all pending approvals are denied and pending inputs are dismissed; interrupted runs are never auto-replayed.
-- **Header-only auth**: The connector Bearer token is sent only in the `Authorization` header, never in the URL, and logs print only a short prefix.
+See the [SDK README](https://github.com/BloretCrew/Blora-Agent/blob/main/sdks/node/README.md) and the
+[connector protocol](https://github.com/BloretCrew/Blora-Agent/blob/main/docs/protocols/connector.md)
+for full documentation.
 
 ## License
 

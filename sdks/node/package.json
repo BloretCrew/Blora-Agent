@@ -1,6 +1,6 @@
 {
   "name": "@bloret-crew/blora-agent-sdk",
-  "version": "27.0.0-beta.4",
+  "version": "27.0.0-beta.5",
   "description": "Node.js/TypeScript SDK for Blora Agent workers and gateways",
   "license": "GPL-3.0-or-later",
   "type": "module",
@@ -34,7 +34,13 @@
     "./connector-host": {
       "types": "./connector-host.d.ts",
       "node": "./connector-host.js"
+    },
+    "./connector-cli": {
+      "node": "./connector-cli/cli.js"
     }
+  },
+  "bin": {
+    "blora-connector": "./bin/blora-connector.js"
   },
   "files": [
     "index.js",
@@ -45,6 +51,8 @@
     "daemon-application-agent.d.ts",
     "connector-host.js",
     "connector-host.d.ts",
+    "bin/",
+    "connector-cli/",
     "browser.js",
     "browser.d.ts",
     "local.js",
