@@ -71,8 +71,12 @@ def main():
     python = tomllib.loads((ROOT / "sdks/python/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     expected_python = re.sub(r"-(alpha|beta|rc)\.(\d+)$", lambda match: {"alpha": "a", "beta": "b", "rc": "rc"}[match[1]] + match[2], version)
     name = f"@bloret-crew/blora-agent-cli-{args.target}"
-    if version != manifest["version"] or version != manifest["optionalDependencies"][name] or python != expected_python:
+    if version != manifest["version"] or python != expected_python:
         raise ValueError("Rust, npm CLI, Node SDK and Python SDK versions must match")
+    if args.kind == "node":
+        optional = manifest.get("optionalDependencies", {})
+        if optional.get(name) != version:
+            raise ValueError(f"Node SDK must depend on {name}@{version}")
     if os.name != "nt" and not os.access(binary, os.X_OK):
         raise ValueError(f"CLI is not executable: {binary}")
     validate(binary, args.target, version)
