@@ -11,14 +11,24 @@ pub(super) fn draw(
     transcript_cache: &mut TranscriptCache,
 ) -> HitMap {
     let theme = Theme::current();
-    let geometry = frame_layout::geometry(frame.area(), model);
+    let full = frame.area();
+    let desk = liquid::desktop(full);
+    let geometry =
+        frame_layout::geometry_in(full, desk.map_or(full, |desk| desk.workspace), model);
     let terminal_area = geometry.terminal;
+    let workspace = geometry.workspace;
     let area = geometry.content;
     let sidebar = geometry.sidebar;
     let narrow = geometry.narrow;
     let right_narrow = geometry.right_narrow;
     let drawer = geometry.drawer;
-    frame.render_widget(Block::default().style(theme.base()), terminal_area);
+    if let Some(desk) = desk {
+        let buf = frame.buffer_mut();
+        liquid::paint_wallpaper(buf, full, &theme);
+        liquid::paint_shadow(buf, desk.window, &theme);
+        liquid::paint_glass(buf, desk.window, liquid::Edge::Full, &theme);
+    }
+    frame.render_widget(Block::default().style(theme.base()), workspace);
 
     let overlay_plan = overlay_layout::OverlayLayout::plan(model, area.height, terminal_area.width);
     let mention_height = overlay_plan.mention_height;
@@ -32,7 +42,13 @@ pub(super) fn draw(
     let tiny = area.height < 11;
     let keep_approval = show_approval && !tiny;
 
-    let regions = frame_layout::split(area, tiny, keep_approval, overlay_plan.extra_height);
+    let regions = frame_layout::split_in(
+        area,
+        tiny,
+        keep_approval,
+        overlay_plan.extra_height,
+        desk.map(|desk| (desktop::header_rect(desk), desk.dock)),
+    );
     let frame_layout::FrameRegions {
         header,
         rule,
@@ -60,7 +76,7 @@ pub(super) fn draw(
         session_dialogs::render_settings_page(frame, area, model, settings, &theme, &mut hits);
         frame_layout::render_sidebar_chrome(
             frame,
-            terminal_area,
+            workspace,
             sidebar,
             narrow,
             model,
@@ -69,16 +85,22 @@ pub(super) fn draw(
         );
     } else {
         render_header(frame, header, model, &theme, &mut hits);
+        if desk.is_some() {
+            // The header sits in the window title bar, on glass.
+            let buf = frame.buffer_mut();
+            liquid::recolor_bg(buf, header, theme.bg_select, theme.glass_select);
+            liquid::recolor_bg(buf, header, theme.bg, theme.glass);
+        }
         frame_layout::render_sidebar_chrome(
             frame,
-            terminal_area,
+            workspace,
             sidebar,
             narrow,
             model,
             &theme,
             &mut hits,
         );
-        if !tiny {
+        if !tiny && desk.is_none() {
             render_rule(frame, rule, &theme);
         }
         render_transcript(
@@ -107,7 +129,14 @@ pub(super) fn draw(
         if !tiny {
             render_status(frame, status, model, &theme);
         }
-        render_hints(frame, hints, model, &theme, &mut hits);
+        if desk.is_some() {
+            desktop::render_dock(frame, hints, model, &theme, &mut hits);
+        } else {
+            render_hints(frame, hints, model, &theme, &mut hits);
+        }
+    }
+    if desk.is_some() {
+        liquid::round_sheet(frame.buffer_mut(), area, &theme);
     }
     frame_layout::render_panels(
         frame,
@@ -121,5 +150,9 @@ pub(super) fn draw(
         &theme,
         &mut hits,
     );
+    if let Some(desk) = desk {
+        desktop::render_topbar(frame, desk.topbar, model, &theme);
+        desktop::render_window_controls(frame, desk, model, &theme, &mut hits);
+    }
     modal_stack::render(frame, terminal_area, model, &theme, hits)
 }

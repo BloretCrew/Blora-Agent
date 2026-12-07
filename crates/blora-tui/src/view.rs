@@ -7,8 +7,8 @@ mod composer;
 mod context_dialog;
 pub(crate) use composer::visible_input;
 pub(super) use composer::{
-    context_usage_line, render_composer, render_hints, render_status, split_dialog_rows,
-    split_n_rows,
+    context_usage_line, hint_entries, render_composer, render_hints, render_status,
+    split_dialog_rows, split_n_rows,
 };
 pub use composer::{fmt_tokens, wrap_text};
 mod add_provider_dialog;
@@ -17,6 +17,7 @@ mod dialog_context;
 mod dialog_dispatch;
 mod dialog_render;
 mod dialog_state;
+mod desktop;
 mod frame_layout;
 mod frame_model;
 mod frame_renderer;
@@ -24,6 +25,8 @@ mod geometry;
 mod header;
 mod layers;
 mod layout_helpers;
+pub(crate) mod liquid;
+pub(crate) use liquid::workspace_area;
 mod modal_layer;
 mod modal_stack;
 mod mode_dialog;
@@ -43,6 +46,8 @@ use layout_helpers::{catalog_window_offset, paint_prompt_block};
 pub use mode_dialog::{MODE_OPTIONS, ModeMenu, ModeOption};
 mod overlay;
 mod overlay_layout;
+#[cfg(test)]
+mod preview;
 pub(crate) use overlay::render_notice;
 use overlay::{render_approval, render_rule, render_scrollable_notice, render_slash};
 mod permission_dialog;
@@ -98,7 +103,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::dialogs::DialogId;

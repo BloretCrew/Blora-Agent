@@ -138,7 +138,7 @@ pub(crate) fn tool_summary_hit_rows(
         if visible_row >= height {
             continue;
         }
-        let offset = 2u16.min(rect.width);
+        let offset = TOOL_SUMMARY_TEXT_OFFSET.min(rect.width);
         let width = u16::try_from(mark.width)
             .unwrap_or(u16::MAX)
             .min(rect.width.saturating_sub(offset));
@@ -190,62 +190,64 @@ pub(crate) fn welcome_lines(width: usize, height: usize, theme: &Theme) -> Vec<L
         return lines;
     }
 
-    let card_w = width.min(62).saturating_sub(4);
-    let inner_w = card_w.saturating_sub(4);
-    let top_border = format!("  ╭{}╮", "─".repeat(card_w.saturating_sub(2)));
-    let bot_border = format!("  ╰{}╯", "─".repeat(card_w.saturating_sub(2)));
-    let card_row = |left: &str, left_desc: &str, right: &str, right_desc: &str| {
-        let half = inner_w / 2;
-        let l_cell = pad_right(&format!("{left} {left_desc}"), half);
-        let r_cell = pad_right(
-            &format!("{right} {right_desc}"),
-            inner_w.saturating_sub(half),
-        );
-        let (l_key, l_rest) = match l_cell.strip_prefix(left) {
-            Some(rest) => (left, rest),
-            None => ("", l_cell.as_str()),
-        };
-        let (r_key, r_rest) = match r_cell.strip_prefix(right) {
-            Some(rest) => (right, rest),
-            None => ("", r_cell.as_str()),
-        };
-        Line::from(vec![
-            Span::styled("  │ ", theme.fg(theme.hairline)),
-            Span::styled(l_key.to_owned(), theme.sage_bold()),
-            Span::styled(l_rest.to_owned(), theme.dim()),
-            Span::styled(r_key.to_owned(), theme.sage_bold()),
-            Span::styled(r_rest.to_owned(), theme.dim()),
-            Span::styled(" │", theme.fg(theme.hairline)),
-        ])
+    // Liquid empty state: an accent droplet, the name, a tagline and the
+    // shortcuts as keycaps, all centered on the sheet.
+    let center = |spans: Vec<Span<'static>>| {
+        let used: usize = spans.iter().map(|span| span.content.width()).sum();
+        let mut line = vec![Span::raw(" ".repeat(width.saturating_sub(used) / 2))];
+        line.extend(spans);
+        Line::from(line)
     };
+    let droplet = Style::default()
+        .fg(theme.on_accent)
+        .bg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let cap = theme.fg(theme.accent);
+    let keycap = |key: &str, label: &str| {
+        vec![
+            Span::styled(
+                format!(" {key} "),
+                theme.fg(theme.text).bg(theme.bg_raised).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {label}"), theme.dim()),
+        ]
+    };
+    let mut shortcuts = Vec::new();
+    for (index, (key, label)) in [("Enter", "发送"), ("/", "命令"), ("@", "文件"), ("Ctrl+N", "新会话")]
+        .into_iter()
+        .enumerate()
+    {
+        if index > 0 {
+            shortcuts.push(Span::raw("   "));
+        }
+        shortcuts.extend(keycap(key, label));
+    }
     let mut lines = vec![
-        Line::default(),
-        Line::from(vec![
-            Span::styled("  ✦ ", theme.rose_bold()),
-            Span::styled("Blora", theme.fg(theme.text).add_modifier(Modifier::BOLD)),
+        center(vec![
+            Span::styled("▐", cap),
+            Span::styled(" ✦ ", droplet),
+            Span::styled("▌", cap),
         ]),
         Line::default(),
-        Line::from(vec![
-            Span::styled("  Enter ", theme.sage_bold()),
-            Span::styled("发送", theme.dim()),
-            Span::styled("  ·  ", theme.mute()),
-            Span::styled("/ ", theme.sage_bold()),
-            Span::styled("命令", theme.dim()),
-            Span::styled("  ·  ", theme.mute()),
-            Span::styled("@ ", theme.sage_bold()),
-            Span::styled("文件", theme.dim()),
-            Span::styled("  ·  ", theme.mute()),
-            Span::styled("Ctrl+N ", theme.sage_bold()),
-            Span::styled("新会话", theme.dim()),
-        ]),
+        center(vec![Span::styled(
+            "Blora",
+            theme.fg(theme.text).add_modifier(Modifier::BOLD),
+        )]),
+        center(vec![Span::styled(
+            i18n::tr("canvas.tagline", "本地优先 · 编程 · 工作 · 智能体"),
+            theme.dim(),
+        )]),
+        Line::default(),
+        center(shortcuts),
     ];
-    let _ = card_w;
-    let _ = inner_w;
-    let _ = top_border;
-    let _ = bot_border;
-    let _ = card_row;
-    lines.truncate(height);
-    lines
+    if !theme.painted() {
+        lines.remove(0);
+    }
+    let top = height.saturating_sub(lines.len()) / 3;
+    let mut out = vec![Line::default(); top];
+    out.extend(lines);
+    out.truncate(height);
+    out
 }
 
 pub(crate) fn composer_placeholder(imagine: bool, running: bool, width: usize) -> String {
@@ -412,16 +414,22 @@ pub(super) fn transcript_lines(
             } else if running {
                 ("⋯ ", theme.amber)
             } else {
-                ("✓ ", theme.text_dim)
+                ("✓ ", theme.sage)
             };
             marks.push(ToolSummaryMark {
                 line: out.len(),
                 width: summary.width(),
                 indices: group.iter().map(|(item_index, _)| *item_index).collect(),
             });
+            let chip = theme.bg_raised;
+            let cap = if theme.painted() { "▐" } else { " " };
+            let end_cap = if theme.painted() { "▌" } else { " " };
             out.push(Line::from(vec![
-                Span::styled(icon, theme.fg(color)),
-                Span::styled(summary, theme.fg(color)),
+                Span::styled(cap, theme.fg(chip)),
+                Span::styled(icon, theme.fg(color).bg(chip)),
+                Span::styled(summary, theme.fg(theme.text_dim).bg(chip)),
+                Span::styled(" ", theme.fg(theme.text).bg(chip)),
+                Span::styled(end_cap, theme.fg(chip)),
             ]));
             continue;
         }
@@ -862,6 +870,11 @@ fn push_block(
     ));
 }
 
+/// Column where a tool-summary chip's text starts (after `▐✓ `).
+pub(super) const TOOL_SUMMARY_TEXT_OFFSET: u16 = 3;
+
+/// A chat message rendered as a bubble: the user's on the right in the soft
+/// accent, Blora's on the left on the raised field color.
 pub(crate) fn role_block_lines(
     role: &str,
     accent: ratatui::style::Color,
@@ -871,25 +884,71 @@ pub(crate) fn role_block_lines(
     message_roles: bool,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
+    let user = accent == theme.rose;
     let mut lines = Vec::new();
     if message_roles {
-        lines.push(Line::from(vec![
-            Span::styled("┃ ", theme.fg(accent)),
-            Span::styled(
-                role.to_owned(),
-                theme.fg(accent).add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    }
-    let body_width = width.saturating_sub(2).max(8);
-    let rendered = crate::markdown::render(text, body_width, needle, theme);
-    if accent == theme.rose {
-        for mut line in rendered {
-            line.spans.insert(0, Span::styled("│ ", theme.fg(accent)));
-            lines.push(line);
+        if user {
+            let label = format!("{role} ");
+            let pad = width.saturating_sub(label.width() + 2);
+            lines.push(Line::from(vec![
+                Span::raw(" ".repeat(pad)),
+                Span::styled(label, theme.fg(theme.text_dim).add_modifier(Modifier::BOLD)),
+                Span::styled("●", theme.fg(theme.accent)),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("✦ ", theme.fg(accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    role.to_owned(),
+                    theme.fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+            ]));
         }
-    } else {
+    }
+    if width < 16 {
+        let rendered = crate::markdown::render(text, width.max(8), needle, theme);
         lines.extend(rendered);
+        return lines;
+    }
+    let max_bubble = if user { width * 4 / 5 } else { width - 2 };
+    let body_width = max_bubble.saturating_sub(4).max(8);
+    let rendered = crate::markdown::render(text, body_width, needle, theme);
+    let content = rendered
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .min(body_width);
+    let bubble = content + 4;
+    let fill = if user { theme.bg_select } else { theme.bg_raised };
+    let indent = if user {
+        width.saturating_sub(bubble + 1)
+    } else {
+        0
+    };
+    let painted = theme.painted();
+    let (left_cap, right_cap) = if painted { ("▐", "▌") } else { (" ", " ") };
+    for line in rendered {
+        let used = line.width().min(content);
+        let mut spans = vec![
+            Span::raw(" ".repeat(indent)),
+            Span::styled(left_cap, theme.fg(fill)),
+            Span::styled(" ", theme.fg(theme.text).bg(fill)),
+        ];
+        spans.extend(line.spans.into_iter().map(|span| {
+            let style = if span.style.bg.is_none() {
+                span.style.bg(fill)
+            } else {
+                span.style
+            };
+            Span::styled(span.content, style)
+        }));
+        spans.push(Span::styled(
+            " ".repeat(content - used + 1),
+            theme.fg(theme.text).bg(fill),
+        ));
+        spans.push(Span::styled(right_cap, theme.fg(fill)));
+        lines.push(Line::from(spans));
     }
     lines
 }

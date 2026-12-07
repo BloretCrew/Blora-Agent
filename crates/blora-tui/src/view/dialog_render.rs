@@ -30,13 +30,21 @@ pub(super) fn git_graph_lines(log: &str, theme: &Theme) -> Vec<Line<'static>> {
 }
 
 fn paint_dialog_chrome(frame: &mut Frame<'_>, area: Rect, theme: &Theme) -> Rect {
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .style(theme.base())
-        .border_style(theme.fg(theme.hairline).bg(theme.bg));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    // A floating glass window: half-height glass edges, a glass title bar and
+    // glass side rails around the content sheet.
+    let buf = frame.buffer_mut();
+    liquid::paint_glass(buf, area, liquid::Edge::Half, theme);
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    if inner.height > 1 {
+        let sheet = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+        frame.render_widget(Block::default().style(theme.base()), sheet);
+        liquid::round_sheet(frame.buffer_mut(), sheet, theme);
+    }
     inner
 }
 
@@ -63,51 +71,29 @@ fn paint_traffic_title(
     theme: &Theme,
     hits: &mut HitMap,
 ) {
-    let dot_glyphs: [(&str, &str, Color); 3] = [
-        ("●", "✕", theme.rust),
-        ("●", "−", theme.amber),
-        ("●", "+", theme.sage),
-    ];
-    for (index, _) in dot_glyphs.iter().enumerate() {
-        hits.traffic_lights[index] = Some(Rect {
-            x: title_row.x.saturating_add(1 + (index as u16) * 2),
-            y: title_row.y,
-            width: 2,
-            height: 1,
-        });
+    if title_row.is_empty() {
+        return;
     }
-    let hovered_dot = pointer.and_then(|(col, row)| {
-        hits.traffic_lights
-            .iter()
-            .position(|rect| rect.is_some_and(|rect| contains(rect, col, row)))
-    });
-    let mut title_line = vec![Span::styled(" ", theme.base())];
-    for (index, (dot, symbol, color)) in dot_glyphs.iter().enumerate() {
-        let is_hovered = hovered_dot == Some(index);
-        let glyph = if is_hovered { symbol } else { dot };
-        if index > 0 {
-            title_line.push(Span::styled(" ", theme.base()));
-        }
-        let dot_style = if is_hovered {
-            theme.fg(*color).add_modifier(Modifier::BOLD)
-        } else {
-            theme.fg(*color)
-        };
-        title_line.push(Span::styled((*glyph).to_owned(), dot_style));
-    }
-    title_line.push(Span::styled("  ".to_owned(), theme.mute()));
-    title_line.push(Span::styled(
-        title.to_owned(),
-        theme.fg(theme.text).add_modifier(Modifier::BOLD),
-    ));
-    let title_span_width = 1 + " ● ● ●".width() + "  ".width() + title.width();
-    if title_span_width >= usize::from(title_row.width) {
-        title_line.truncate(6);
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(title_line)).style(theme.base()),
-        title_row,
+    let rects = liquid::paint_traffic_lights(
+        frame.buffer_mut(),
+        title_row.x.saturating_add(1),
+        title_row.y,
+        pointer,
+        theme.glass,
+        theme,
     );
+    for (slot, rect) in hits.traffic_lights.iter_mut().zip(rects) {
+        *slot = Some(rect.intersection(title_row));
+    }
+    let title_x = title_row.x.saturating_add(liquid::TRAFFIC_WIDTH - 1);
+    let available = title_row.right().saturating_sub(title_x);
+    if available > 2 {
+        frame.render_widget(
+            Paragraph::new(ellipsize(title, usize::from(available - 1)))
+                .style(theme.on_glass().add_modifier(Modifier::BOLD)),
+            Rect::new(title_x, title_row.y, available, 1),
+        );
+    }
 }
 
 /// Two-pane provider/model switch dialog.

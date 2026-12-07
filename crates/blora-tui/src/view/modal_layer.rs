@@ -9,6 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn render_layer(
     frame: &mut Frame<'_>,
@@ -37,19 +38,15 @@ pub(crate) fn render_layer(
         let owner = side
             .map(|chat| format!("{} · {}", i18n::tr("right.chat", "侧聊"), chat.title()))
             .unwrap_or_else(|| i18n::tr("control.main", "主对话"));
-        frame.render_widget(
-            Paragraph::new(Line::from(ellipsize(
-                &owner,
-                rect.width.saturating_sub(6) as usize,
-            )))
-            .style(theme.mute()),
-            Rect::new(
-                rect.x + 3,
-                rect.bottom().saturating_sub(1),
-                rect.width.saturating_sub(6),
-                1,
-            ),
-        );
+        // The owner sits in the title bar, right-aligned like a window tab.
+        let label = ellipsize(&owner, usize::from(rect.width.saturating_sub(6) / 3));
+        let width = label.width() as u16;
+        if width > 0 && rect.height > 2 {
+            frame.render_widget(
+                Paragraph::new(Line::from(label)).style(theme.mute().bg(theme.glass)),
+                Rect::new(rect.right().saturating_sub(width + 3), rect.y + 1, width, 1),
+            );
+        }
     }
     hits
 }

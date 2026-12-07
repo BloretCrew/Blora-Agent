@@ -76,25 +76,66 @@ pub fn render_composer(
     hits: &mut HitMap,
 ) {
     let inner = inset(area);
+    // With room for it the composer is a rounded field: half-block caps above
+    // and below, one column of padding on each side.
+    let rounded = inner.height >= 4 && inner.width >= 8 && theme.painted();
+    let body = if rounded {
+        Rect::new(inner.x + 1, inner.y + 1, inner.width - 2, 2)
+    } else {
+        inner
+    };
     let prompt = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: u16::from(inner.height > 0),
+        x: body.x,
+        y: body.y,
+        width: body.width,
+        height: u16::from(body.height > 0),
     };
     let info = Rect {
-        x: inner.x,
-        y: inner.y.saturating_add(1),
-        width: inner.width,
-        height: u16::from(inner.height > 1),
+        x: body.x,
+        y: body.y.saturating_add(1),
+        width: body.width,
+        height: u16::from(body.height > 1),
     };
     if prompt.height == 0 {
         return;
     }
-    frame.render_widget(
-        Block::default().style(theme.base().bg(theme.bg_raised)),
-        inner,
-    );
+    if rounded {
+        let field = Rect::new(inner.x, inner.y, inner.width, 4);
+        let focused = model.dialog_stack.is_empty()
+            && !model.right_panel.is_some_and(|panel| panel.focused);
+        let rim = if focused {
+            liquid::mix(theme.bg_raised, theme.accent, 0.18)
+        } else {
+            theme.bg_raised
+        };
+        let edge = |left: &str, mid: &str, right: &str| {
+            Line::from(vec![
+                Span::styled(left.to_owned(), theme.fg(rim)),
+                Span::styled(mid.repeat(usize::from(field.width - 2)), theme.fg(rim)),
+                Span::styled(right.to_owned(), theme.fg(rim)),
+            ])
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                edge("▗", "▄", "▖"),
+                Line::default(),
+                Line::default(),
+                edge("▝", "▀", "▘"),
+            ])
+            .style(theme.base()),
+            field,
+        );
+        frame.render_widget(
+            Block::default().style(theme.base().bg(rim)),
+            Rect::new(field.x, field.y + 1, field.width, 2),
+        );
+        frame.render_widget(Block::default().style(theme.base().bg(theme.bg_raised)), body);
+    } else {
+        frame.render_widget(
+            Block::default().style(theme.base().bg(theme.bg_raised)),
+            inner,
+        );
+    }
     let cursor_col = crate::conversation::render_composer(frame, prompt, model, theme);
 
     let harness = model.projection.map(|p| p.harness).unwrap_or_default();
@@ -245,14 +286,9 @@ pub fn render_status(frame: &mut Frame<'_>, area: Rect, model: &FrameModel<'_>, 
     }
 }
 
-pub fn render_hints(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    model: &FrameModel<'_>,
-    theme: &Theme,
-    hits: &mut HitMap,
-) {
-    let inner = inset(area);
+/// Keyboard hints for the current composer state, already shortened for
+/// narrow canvases. Shared by the hint row and the desktop dock.
+pub(crate) fn hint_entries(model: &FrameModel<'_>, compact: bool) -> Vec<(String, HintAction)> {
     let items: &[(&str, &str, HintAction)] = if slash::is_open(model.input) {
         &[
             ("Tab", "补全", HintAction::Complete),
@@ -275,15 +311,15 @@ pub fn render_hints(
             ("Ctrl+C", "退出", HintAction::Quit),
         ]
     };
-    let mut line = Line::default();
+    let mut entries = Vec::new();
     for (key, label, action) in items {
         let text = if matches!(action, HintAction::Send) && model.running {
-            if inner.width < 60 {
+            if compact {
                 i18n::tr("hint.queue.compact", "⏎ 排队")
             } else {
                 i18n::tr("hint.queue", "⏎ 排队")
             }
-        } else if inner.width < 60 {
+        } else if compact {
             match action {
                 HintAction::Send => "⏎ 发送",
                 HintAction::Commands => "/ 命令",
@@ -301,6 +337,21 @@ pub fn render_hints(
         } else {
             format!("{key} {label}")
         };
+        entries.push((text, *action));
+    }
+    entries
+}
+
+pub fn render_hints(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &FrameModel<'_>,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let inner = inset(area);
+    let mut line = Line::default();
+    for (text, action) in hint_entries(model, inner.width < 60) {
         if let Some(rect) = chrome_item(&mut line, inner, "  ", &text, theme.dim(), false) {
             let hovered = model
                 .pointer
@@ -328,7 +379,7 @@ pub fn render_hints(
                         .push(Span::styled(format!(" {desc}"), desc_style));
                 }
             }
-            hits.hints.push((rect, *action));
+            hits.hints.push((rect, action));
         }
     }
     frame.render_widget(Paragraph::new(line).style(theme.base()), inner);

@@ -11,6 +11,9 @@ use super::{FrameModel, HitMap, MobileDrawer, Theme, render_mobile_drawer};
 
 pub(super) struct FrameGeometry {
     pub terminal: Rect,
+    /// Where the sidebar, sheet and right panel are laid out. Equal to
+    /// `terminal` unless the Liquid desktop frames them in a window.
+    pub workspace: Rect,
     pub content: Rect,
     pub sidebar: Option<Rect>,
     pub narrow: bool,
@@ -18,9 +21,20 @@ pub(super) struct FrameGeometry {
     pub drawer: MobileDrawer,
 }
 
+#[cfg(test)]
 pub(super) fn geometry(area: Rect, model: &FrameModel<'_>) -> FrameGeometry {
-    let narrow = area.width < 100 || area.height < 18;
-    let right_narrow = area.width < 124 || area.height < 18;
+    geometry_in(area, area, model)
+}
+
+/// Responsive thresholds follow the terminal; regions follow the workspace.
+pub(super) fn geometry_in(
+    terminal: Rect,
+    workspace: Rect,
+    model: &FrameModel<'_>,
+) -> FrameGeometry {
+    let area = workspace;
+    let narrow = terminal.width < 100 || terminal.height < 18;
+    let right_narrow = terminal.width < 124 || terminal.height < 18;
     let drawer = match model.mobile_drawer {
         MobileDrawer::Left if narrow => MobileDrawer::Left,
         MobileDrawer::Right if right_narrow => MobileDrawer::Right,
@@ -36,7 +50,8 @@ pub(super) fn geometry(area: Rect, model: &FrameModel<'_>) -> FrameGeometry {
     };
     content.width = main.right().saturating_sub(content.x);
     FrameGeometry {
-        terminal: area,
+        terminal,
+        workspace,
         content,
         sidebar,
         narrow,
@@ -56,7 +71,52 @@ pub(super) struct FrameRegions {
     pub hints: Rect,
 }
 
+#[cfg(test)]
 pub(super) fn split(area: Rect, tiny: bool, keep_approval: bool, extra: u16) -> FrameRegions {
+    split_in(area, tiny, keep_approval, extra, None)
+}
+
+/// Split the sheet. With `desktop` the header lives in the window title bar and
+/// the hints in the dock, so the sheet only keeps a top padding row, the
+/// transcript, the composer field (with rounded caps) and the status line.
+pub(super) fn split_in(
+    area: Rect,
+    tiny: bool,
+    keep_approval: bool,
+    extra: u16,
+    desktop: Option<(Rect, Rect)>,
+) -> FrameRegions {
+    if let Some((header, hints)) = desktop {
+        let mut constraints = vec![Constraint::Length(1), Constraint::Min(1)];
+        if keep_approval {
+            constraints.push(Constraint::Length(1));
+        }
+        if extra > 0 {
+            constraints.push(Constraint::Length(extra));
+        }
+        constraints.push(Constraint::Length(4));
+        constraints.push(Constraint::Length(1));
+        let chunks = Layout::vertical(constraints).split(area);
+        let mut index = 2;
+        let approval = keep_approval.then(|| {
+            index += 1;
+            chunks[index - 1]
+        });
+        let overlay = (extra > 0).then(|| {
+            index += 1;
+            chunks[index - 1]
+        });
+        return FrameRegions {
+            header,
+            rule: chunks[0],
+            transcript: chunks[1],
+            approval,
+            overlay,
+            composer: chunks[index],
+            status: chunks[index + 1],
+            hints,
+        };
+    }
     let mut constraints = vec![Constraint::Length(1)];
     if !tiny {
         constraints.push(Constraint::Length(1));
@@ -188,7 +248,7 @@ pub(super) fn render_panels(
 
 pub(super) fn render_sidebar_chrome(
     frame: &mut Frame<'_>,
-    terminal_area: Rect,
+    workspace: Rect,
     sidebar: Option<Rect>,
     narrow: bool,
     model: &FrameModel<'_>,
@@ -199,18 +259,32 @@ pub(super) fn render_sidebar_chrome(
         return;
     }
     let button = Rect::new(
-        sidebar.map_or(terminal_area.x, |rect| rect.right().saturating_sub(4)),
-        terminal_area.y + 1,
+        sidebar.map_or(workspace.x, |rect| rect.right().saturating_sub(4)),
+        workspace.y + 1,
         3,
         1,
     );
+    let hovered = model
+        .pointer
+        .is_some_and(|(col, row)| button.contains((col, row).into()));
+    let fill = if hovered {
+        theme.glass_select
+    } else {
+        theme.glass
+    };
     frame.render_widget(
         Paragraph::new(if model.sidebar.collapsed {
             " › "
         } else {
             " ‹ "
         })
-        .style(theme.rose_bold().bg(theme.bg_raised)),
+        .style(theme.fg(theme.text_dim).bg(fill).add_modifier(
+            if hovered {
+                ratatui::style::Modifier::BOLD
+            } else {
+                ratatui::style::Modifier::empty()
+            },
+        )),
         button,
     );
     hits.sidebar_rows.push((button, super::Hit::SidebarToggle));
@@ -307,5 +381,24 @@ mod tests {
         assert_eq!(wide.drawer, MobileDrawer::None);
         assert_eq!(wide.terminal, Rect::new(0, 0, 124, 24));
         assert!(wide.content.width <= wide.terminal.width);
+        let terminal = Rect::new(0, 0, 160, 40);
+        let workspace = crate::view::liquid::workspace_area(terminal);
+        let framed = super::geometry_in(terminal, workspace, &model);
+        assert!(!framed.right_narrow && !framed.narrow);
+        assert!(framed.content.x >= workspace.x && framed.content.right() <= workspace.right());
+    }
+
+    #[test]
+    fn desktop_split_moves_header_and_hints_out_of_the_sheet() {
+        let area = Rect::new(4, 3, 100, 30);
+        let header = Rect::new(0, 2, 140, 1);
+        let dock = Rect::new(0, 39, 140, 1);
+        let regions = super::split_in(area, false, true, 2, Some((header, dock)));
+        assert_eq!(regions.header, header);
+        assert_eq!(regions.hints, dock);
+        assert_eq!(regions.rule.y, area.y);
+        assert_eq!(regions.composer.height, 4);
+        assert_eq!(regions.status.bottom(), area.bottom());
+        assert!(regions.approval.is_some() && regions.overlay.is_some());
     }
 }

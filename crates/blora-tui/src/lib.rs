@@ -510,8 +510,9 @@ fn run_main(
                             );
                             return;
                         }
-                        if view::canvas_regions(frame.area()).0.is_some() {
-                            sidebar.sync(&sessions, index, &active_workspace, frame.area().height);
+                        let canvas = view::workspace_area(frame.area());
+                        if view::canvas_regions(canvas).0.is_some() {
+                            sidebar.sync(&sessions, index, &active_workspace, canvas.height);
                         }
                         hits = view::draw_animated(
                             frame,

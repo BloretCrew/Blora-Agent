@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-//! Palettes copied from `@bloret-crew/blora-design` theme tokens.
+//! Palettes for the TUI.
 //!
-//! Hex values come from `blora-design/packages/tokens/src/themes/*.tokens.json`.
-//! Names and blurbs match `packages/blora-design/src/locales/zh-CN.ts`.
+//! The six 晶液 (Liquid) palettes come from the BloraDesign3 Liquid skin: its
+//! OKLCH recipe (`--hue` / `--chroma` per palette) is flattened to sRGB for the
+//! wallpaper, glass, sheet, field and accent layers. The classic presets are
+//! copied from `@bloret-crew/blora-design` theme tokens
+//! (`blora-design/packages/tokens/src/themes/*.tokens.json`); their glass and
+//! wallpaper layers are derived from those tokens.
 
 // The palette literals are written as `0xRRGG_BB` to mirror the token files.
 #![allow(clippy::unusual_byte_groupings, clippy::mistyped_literal_suffixes)]
@@ -24,6 +28,12 @@ const fn hex(n: u32) -> Color {
 /// Blora Design `data-blora-theme` presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Palette {
+    Mineral,
+    Ice,
+    Sand,
+    Sage,
+    Iris,
+    Rose,
     Coral,
     Indigo,
     Graphite,
@@ -33,7 +43,13 @@ pub enum Palette {
 }
 
 impl Palette {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 12] = [
+        Self::Mineral,
+        Self::Ice,
+        Self::Sand,
+        Self::Sage,
+        Self::Iris,
+        Self::Rose,
         Self::Coral,
         Self::Indigo,
         Self::Graphite,
@@ -45,6 +61,12 @@ impl Palette {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Mineral => "mineral",
+            Self::Ice => "ice",
+            Self::Sand => "sand",
+            Self::Sage => "sage",
+            Self::Iris => "iris",
+            Self::Rose => "rose",
             Self::Coral => "coral",
             Self::Indigo => "indigo",
             Self::Graphite => "graphite",
@@ -57,6 +79,12 @@ impl Palette {
     #[must_use]
     pub fn name_zh(self) -> &'static str {
         match self {
+            Self::Mineral => "青灰",
+            Self::Ice => "冰蓝",
+            Self::Sand => "暖砂",
+            Self::Sage => "苔绿",
+            Self::Iris => "雾紫",
+            Self::Rose => "烟粉",
             Self::Coral => "珊瑚",
             Self::Indigo => "靛蓝",
             Self::Graphite => "石墨",
@@ -69,6 +97,12 @@ impl Palette {
     #[must_use]
     pub fn about_zh(self) -> &'static str {
         match self {
+            Self::Mineral => "晶液 · 青灰玻璃与雾蓝壁纸",
+            Self::Ice => "晶液 · 冰蓝玻璃与清透蓝",
+            Self::Sand => "晶液 · 暖砂玻璃与琥珀",
+            Self::Sage => "晶液 · 苔绿玻璃与草木色",
+            Self::Iris => "晶液 · 雾紫玻璃与薰衣草",
+            Self::Rose => "晶液 · 烟粉玻璃与玫瑰色",
             Self::Coral => "深靛灰与柔和珊瑚红",
             Self::Indigo => "冷灰基底与沉静蓝",
             Self::Graphite => "冷灰界面与低饱和钢蓝",
@@ -82,6 +116,48 @@ impl Palette {
     #[must_use]
     pub fn swatches(self) -> [Color; 5] {
         match self {
+            Self::Mineral => [
+                hex(0xDCE6_E7),
+                hex(0x3788_8C),
+                hex(0x2129_2A),
+                hex(0x4195_99),
+                hex(0x168B_49),
+            ],
+            Self::Ice => [
+                hex(0xDCE4_F4),
+                hex(0x3177_DC),
+                hex(0x2227_34),
+                hex(0x3A83_ED),
+                hex(0x168B_49),
+            ],
+            Self::Sand => [
+                hex(0xEAE3_DA),
+                hex(0xA06F_34),
+                hex(0x2B26_1F),
+                hex(0xAE7A_3D),
+                hex(0x168B_49),
+            ],
+            Self::Sage => [
+                hex(0xDEE7_DE),
+                hex(0x558A_49),
+                hex(0x2229_23),
+                hex(0x5F97_53),
+                hex(0x168B_49),
+            ],
+            Self::Iris => [
+                hex(0xE5E2_EF),
+                hex(0x7D6A_C0),
+                hex(0x2925_2F),
+                hex(0x8975_D0),
+                hex(0x168B_49),
+            ],
+            Self::Rose => [
+                hex(0xEEDF_E5),
+                hex(0xAF59_85),
+                hex(0x2F24_27),
+                hex(0xBE63_91),
+                hex(0x168B_49),
+            ],
             Self::Coral => [
                 hex(0xFAF7_F8),
                 hex(0x3031_43),
@@ -130,6 +206,12 @@ impl Palette {
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "mineral" | "liquid" | "青灰" | "晶液" => Some(Self::Mineral),
+            "ice" | "冰蓝" => Some(Self::Ice),
+            "sand" | "暖砂" => Some(Self::Sand),
+            "sage" | "苔绿" => Some(Self::Sage),
+            "iris" | "雾紫" => Some(Self::Iris),
+            "rose" | "烟粉" => Some(Self::Rose),
             "coral" | "珊瑚" => Some(Self::Coral),
             "indigo" | "靛蓝" => Some(Self::Indigo),
             "graphite" | "石墨" => Some(Self::Graphite),
@@ -233,7 +315,7 @@ pub fn palette() -> Palette {
     std::env::var("BLORA_THEME")
         .ok()
         .and_then(|value| Palette::parse(value.split('-').next().unwrap_or(&value)))
-        .unwrap_or(Palette::Coral)
+        .unwrap_or(Palette::Mineral)
 }
 
 #[must_use]
@@ -274,7 +356,71 @@ pub struct Theme {
     pub amber: Color,
     pub rust: Color,
     pub hairline: Color,
+    /// Solid accent fill (primary buttons, avatar, droplet dots).
+    pub accent: Color,
+    /// Text drawn on top of `accent`.
+    pub on_accent: Color,
+    /// Glass control layer: window frames, sidebar, topbar capsules, dock.
+    pub glass: Color,
+    /// Droplet highlight sitting on the glass layer.
+    pub glass_select: Color,
+    /// Desktop wallpaper behind the windows.
+    pub wallpaper: Color,
+    /// Wallpaper band colors used for the soft diagonal waves.
+    pub wallpaper_band: Color,
+    pub wallpaper_glow: Color,
+    /// Soft shadow cast by floating windows on the wallpaper.
+    pub shadow: Color,
     dark: bool,
+}
+
+/// macOS-style window controls, shared by every palette.
+pub const TRAFFIC_RED: Color = hex(0xFF5F_57);
+pub const TRAFFIC_YELLOW: Color = hex(0xFEBC_2E);
+pub const TRAFFIC_GREEN: Color = hex(0x28C8_40);
+
+const fn channels(n: u32) -> (u32, u32, u32) {
+    ((n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff)
+}
+
+/// Mix `a` toward `b` by `t / 100`.
+const fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let (ar, ag, ab) = channels(a);
+    let (br, bg, bb) = channels(b);
+    (lerp(ar, br, t) << 16) | (lerp(ag, bg, t) << 8) | lerp(ab, bb, t)
+}
+
+const fn lerp(x: u32, y: u32, t: u32) -> u32 {
+    (x * (100 - t) + y * t + 50) / 100
+}
+
+const fn scale(a: u32, t: u32) -> u32 {
+    mix(a, 0, 100 - t)
+}
+
+const fn liquid(v: [u32; 18], dark: bool) -> Theme {
+    Theme {
+        bg: hex(v[0]),
+        bg_raised: hex(v[1]),
+        bg_select: hex(v[2]),
+        text: hex(v[3]),
+        text_dim: hex(v[4]),
+        text_mute: hex(v[5]),
+        rose: hex(v[6]),
+        sage: hex(v[7]),
+        amber: hex(v[8]),
+        rust: hex(v[9]),
+        hairline: hex(v[10]),
+        wallpaper: hex(v[11]),
+        wallpaper_band: hex(v[12]),
+        wallpaper_glow: hex(v[13]),
+        glass: hex(v[14]),
+        glass_select: hex(v[15]),
+        accent: hex(v[16]),
+        shadow: hex(v[17]),
+        on_accent: hex(0xFFFF_FF),
+        dark,
+    }
 }
 
 const fn tokens(
@@ -291,7 +437,39 @@ const fn tokens(
     hairline: u32,
     dark: bool,
 ) -> Theme {
+    let (glass, glass_select, wallpaper, band, glow, shadow, on_accent) = if dark {
+        let glass = mix(bg, text, 6);
+        let wallpaper = mix(mix(bg, rose, 14), text, 8);
+        (
+            glass,
+            mix(glass, text, 10),
+            wallpaper,
+            mix(wallpaper, rose, 22),
+            mix(wallpaper, rose, 36),
+            scale(bg, 70),
+            bg,
+        )
+    } else {
+        let wallpaper = mix(select, rose, 12);
+        (
+            raised,
+            mix(raised, 0xFFFF_FF, 60),
+            wallpaper,
+            mix(wallpaper, rose, 24),
+            mix(wallpaper, rose, 12),
+            scale(wallpaper, 86),
+            0xFFFF_FF,
+        )
+    };
     Theme {
+        accent: hex(rose),
+        on_accent: hex(on_accent),
+        glass: hex(glass),
+        glass_select: hex(glass_select),
+        wallpaper: hex(wallpaper),
+        wallpaper_band: hex(band),
+        wallpaper_glow: hex(glow),
+        shadow: hex(shadow),
         bg: hex(bg),
         bg_raised: hex(raised),
         bg_select: hex(select),
@@ -311,6 +489,18 @@ impl Theme {
     #[must_use]
     pub const fn of(palette: Palette, dark: bool) -> Self {
         match (palette, dark) {
+            (Palette::Mineral, false) => liquid([0xFCFE_FE, 0xECF2_F2, 0xD7E7_E8, 0x0A19_1A, 0x616B_6C, 0x9199_99, 0x1F70_74, 0x168B_49, 0xB46D_10, 0xCC33_36, 0xDBE0_E0, 0xDCE6_E7, 0xA1BE_C1, 0xC4D5_D7, 0xE4ED_EE, 0xF4F8_F8, 0x3788_8C, 0xBDC6_C7], false),
+            (Palette::Mineral, true) => liquid([0x0D15_15, 0x1C26_26, 0x253E_3F, 0xF2F6_F6, 0xA4A9_AA, 0x7278_78, 0x90D2_D5, 0x69D9_8D, 0xF9BF_60, 0xFF7E_76, 0x2C33_34, 0x2129_2A, 0x3B4A_4D, 0x5063_67, 0x1922_23, 0x3038_39, 0x4195_99, 0x1419_1A], true),
+            (Palette::Ice, false) => liquid([0xFCFD_FF, 0xEEF1_F5, 0xD6E4_F8, 0x1016_1F, 0x6569_70, 0x9498_9C, 0x1B5F_BD, 0x168B_49, 0xB46D_10, 0xCC33_36, 0xDDDF_E2, 0xDCE4_F4, 0xA0B8_E5, 0xC4D2_ED, 0xE4EB_F7, 0xF4F7_FC, 0x3177_DC, 0xBDC4_D2], false),
+            (Palette::Ice, true) => liquid([0x1013_19, 0x2024_2A, 0x2639_55, 0xF3F5_F8, 0xA6A8_AC, 0x7477_7B, 0x88C5_FF, 0x69D9_8D, 0xF9BF_60, 0xFF7E_76, 0x2F32_37, 0x2227_34, 0x3D46_5E, 0x535E_7D, 0x1B20_2A, 0x3236_3F, 0x3A83_ED, 0x1518_20], true),
+            (Palette::Sand, false) => liquid([0xFEFD_FC, 0xF3F0_EC, 0xECE2_D6, 0x1C14_0C, 0x6E68_62, 0x9B97_92, 0x8658_1F, 0x168B_49, 0xB46D_10, 0xCC33_36, 0xE1DF_DC, 0xEAE3_DA, 0xC8B4_9C, 0xDBCF_C1, 0xF0EA_E3, 0xF9F7_F4, 0xA06F_34, 0xC9C3_BC], false),
+            (Palette::Sand, true) => liquid([0x1712_0D, 0x2823_1D, 0x4636_24, 0xF7F5_F2, 0xABA8_A4, 0x7976_72, 0xE8BB_8A, 0x69D9_8D, 0xF9BF_60, 0xFF7E_76, 0x3531_2D, 0x2B26_1F, 0x4E46_38, 0x685D_4C, 0x241F_18, 0x3A35_2F, 0xAE7A_3D, 0x1B18_13], true),
+            (Palette::Sage, false) => liquid([0xFCFE_FC, 0xEEF2_EE, 0xDDE7_DA, 0x1118_10, 0x666B_65, 0x9599_94, 0x4072_35, 0x168B_49, 0xB46D_10, 0xCC33_36, 0xDDE0_DD, 0xDEE7_DE, 0xA7C0_A6, 0xC7D6_C7, 0xE6ED_E6, 0xF5F8_F5, 0x558A_49, 0xBFC6_BF], false),
+            (Palette::Sage, true) => liquid([0x1015_0F, 0x2025_1F, 0x2E3E_2A, 0xF4F6_F3, 0xA6A9_A6, 0x7478_74, 0xA4D3_9A, 0x69D9_8D, 0xF9BF_60, 0xFF7E_76, 0x2F33_2F, 0x2229_23, 0x3C4B_3F, 0x5165_56, 0x1B22_1C, 0x3238_32, 0x5F97_53, 0x151A_16], true),
+            (Palette::Iris, false) => liquid([0xFDFD_FF, 0xF0F0_F5, 0xE5E1_F2, 0x1614_1E, 0x6968_6F, 0x9797_9C, 0x6653_A4, 0x168B_49, 0xB46D_10, 0xCC33_36, 0xDFDF_E2, 0xE5E2_EF, 0xBAB1_D6, 0xD3CD_E4, 0xEBE9_F4, 0xF7F6_FA, 0x7D6A_C0, 0xC5C2_CD], false),
+            (Palette::Iris, true) => liquid([0x1312_18, 0x2423_2A, 0x3935_4F, 0xF5F5_F8, 0xA8A8_AC, 0x7776_7B, 0xC5B7_FF, 0x69D9_8D, 0xF9BF_60, 0xFF7E_76, 0x3231_36, 0x2925_2F, 0x4A43_56, 0x645A_72, 0x211E_27, 0x3735_3D, 0x8975_D0, 0x1917_1D], true),
+            (Palette::Rose, false) => liquid([0xFEFD_FD, 0xF4EF_F1, 0xEFDE_E6, 0x1D12_17, 0x6E67_6A, 0x9B95_98, 0x9343_6D, 0x168B_49, 0xB46D_10, 0xCC33_36, 0xE2DE_DF, 0xEEDF_E5, 0xD3AB_BA, 0xE2CA_D2, 0xF3E7_EC, 0xFAF6_F7, 0xAF59_85, 0xCDC0_C5], false),
+            (Palette::Rose, true) => liquid([0x1811_14, 0x2921_25, 0x4A2F_3C, 0xF7F4_F5, 0xABA7_A9, 0x7A75_77, 0xF8A8_CE, 0x69D9_8D, 0xF9BF_60, 0xFF7E_76, 0x3630_32, 0x2F24_27, 0x5640_46, 0x7256_5D, 0x271D_20, 0x3C33_36, 0xBE63_91, 0x1D16_18], true),
             (Palette::Coral, false) => tokens(
                 0xFAF7_F8, 0xF4EC_EE, 0xE9DE_E1, 0x3031_43, 0x5555_65, 0x7471_7C, 0x9F59_64,
                 0x5B75_6B, 0x806C_4F, 0x9E55_59, 0xD9D2_D6, false,
@@ -385,6 +575,14 @@ impl Theme {
             amber: Color::Reset,
             rust: Color::Reset,
             hairline: Color::Reset,
+            accent: Color::Reset,
+            on_accent: Color::Reset,
+            glass: Color::Reset,
+            glass_select: Color::Reset,
+            wallpaper: Color::Reset,
+            wallpaper_band: Color::Reset,
+            wallpaper_glow: Color::Reset,
+            shadow: Color::Reset,
             dark: false,
         }
     }
@@ -460,6 +658,44 @@ impl Theme {
     #[must_use]
     pub fn sage_bold(self) -> Style {
         self.fg(self.sage).add_modifier(Modifier::BOLD)
+    }
+
+    /// Text sitting directly on the glass layer.
+    #[must_use]
+    pub fn on_glass(self) -> Style {
+        Style::default().fg(self.text).bg(self.glass)
+    }
+
+    /// Whether the theme paints its own colors (not the plain terminal scheme).
+    #[must_use]
+    pub fn painted(self) -> bool {
+        self.bg != Color::Reset
+    }
+
+    /// Every semantic color, in a stable order, for re-theming cached layers.
+    #[must_use]
+    pub fn colors(self) -> [Color; 19] {
+        [
+            self.bg,
+            self.bg_raised,
+            self.bg_select,
+            self.text,
+            self.text_dim,
+            self.text_mute,
+            self.rose,
+            self.sage,
+            self.amber,
+            self.rust,
+            self.hairline,
+            self.accent,
+            self.on_accent,
+            self.glass,
+            self.glass_select,
+            self.wallpaper,
+            self.wallpaper_band,
+            self.wallpaper_glow,
+            self.shadow,
+        ]
     }
 }
 
@@ -547,8 +783,25 @@ mod tests {
     }
 
     #[test]
-    fn every_preset_has_six_zh_names() {
-        assert_eq!(Palette::ALL.len(), 6);
+    fn liquid_layers_stack_wallpaper_glass_and_sheet() {
+        let dark = Theme::of(Palette::Iris, true);
+        assert_eq!(dark.wallpaper, hex(0x2925_2F));
+        assert_eq!(dark.glass, hex(0x211E_27));
+        assert_eq!(dark.bg, hex(0x1312_18));
+        let light = Theme::of(Palette::Mineral, false);
+        assert_eq!(light.bg, hex(0xFCFE_FE));
+        assert_eq!(light.on_accent, hex(0xFFFF_FF));
+        assert_ne!(light.glass, light.bg);
+        let classic = Theme::of(Palette::Coral, true);
+        assert_ne!(classic.glass, classic.bg);
+        assert_ne!(classic.wallpaper, classic.glass);
+    }
+
+    #[test]
+    fn every_preset_has_zh_names() {
+        assert_eq!(Palette::ALL.len(), 12);
+        assert_eq!(Palette::parse("青灰"), Some(Palette::Mineral));
+        assert_eq!(Palette::parse("liquid"), Some(Palette::Mineral));
         assert_eq!(Palette::parse("暮色"), Some(Palette::Dusk));
         assert_eq!(Palette::parse("indigo"), Some(Palette::Indigo));
     }

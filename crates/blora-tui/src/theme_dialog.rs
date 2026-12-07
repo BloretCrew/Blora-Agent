@@ -146,7 +146,7 @@ fn preview_theme_dialog(dialog: &view::ThemeDialog) {
         .options
         .get(dialog.selected)
         .and_then(|option| theme::Palette::parse(&option.id))
-        .unwrap_or(theme::Palette::Coral);
+        .unwrap_or(theme::Palette::Mineral);
     theme::set_pref(theme::ThemePref {
         palette,
         scheme: dialog.scheme,
@@ -161,7 +161,7 @@ fn commit_theme_dialog(dialog: &view::ThemeDialog) -> String {
             .options
             .get(dialog.selected)
             .and_then(|option| theme::Palette::parse(&option.id))
-            .unwrap_or(theme::Palette::Coral),
+            .unwrap_or(theme::Palette::Mineral),
         scheme: dialog.scheme,
     })
 }

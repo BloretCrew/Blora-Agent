@@ -6,9 +6,14 @@
 use super::*;
 
 pub(super) fn render_rule(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+    // Liquid has no outlines: a faint hairline only where the compact layout
+    // needs to separate the header from the conversation.
     let inner = inset(area);
     let line = "─".repeat(inner.width as usize);
-    frame.render_widget(Paragraph::new(line).style(theme.fg(theme.hairline)), inner);
+    frame.render_widget(
+        Paragraph::new(line).style(theme.fg(liquid::mix(theme.hairline, theme.bg, 0.4))),
+        inner,
+    );
 }
 
 pub(super) fn render_approval(
@@ -131,7 +136,7 @@ pub(super) fn render_slash(
                 let abs = start + idx;
                 let selected = abs == model.slash_selected;
                 let hovered = hover_row == Some(idx);
-                let prefix = if selected { "▌ " } else { "  " };
+                let prefix = "  ";
                 let label = pad_right(&slash_label(cmd), label_w);
                 hits.slash_rows.push((
                     Rect {
@@ -142,13 +147,17 @@ pub(super) fn render_slash(
                     },
                     abs,
                 ));
-                let bg = if selected || hovered {
-                    theme.bg_select
+                // Liquid menu: glass rows, the selection filled with the accent.
+                let (bg, fg) = if selected {
+                    (theme.accent, theme.on_accent)
+                } else if hovered {
+                    (theme.glass_select, theme.text)
                 } else {
-                    theme.bg_raised
+                    (theme.glass, theme.text)
                 };
-                let prefix_style = if selected {
-                    theme.rose_bold().bg(bg)
+                let prefix_style = Style::default().fg(fg).bg(bg);
+                let about_style = if selected {
+                    Style::default().fg(fg).bg(bg)
                 } else {
                     theme.mute().bg(bg)
                 };
@@ -156,10 +165,10 @@ pub(super) fn render_slash(
                     Span::styled(prefix, prefix_style),
                     Span::styled(
                         label,
-                        theme.fg(theme.sage).add_modifier(Modifier::BOLD).bg(bg),
+                        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled("  ", Style::default().bg(bg)),
-                    Span::styled(cmd.about, theme.mute().bg(bg)),
+                    Span::styled(cmd.about, about_style),
                 ]))
             })
             .collect()
@@ -170,11 +179,11 @@ pub(super) fn render_slash(
     }
     frame.render_stateful_widget(
         List::new(items)
-            .style(Style::default().bg(theme.bg_raised).fg(theme.text))
+            .style(Style::default().bg(theme.glass).fg(theme.text))
             .highlight_style(
                 Style::default()
-                    .bg(theme.bg_select)
-                    .fg(theme.text)
+                    .bg(theme.accent)
+                    .fg(theme.on_accent)
                     .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol(""),
@@ -197,13 +206,13 @@ pub(crate) fn render_notice(frame: &mut Frame<'_>, area: Rect, body: &str, theme
         .lines()
         .map(|line| {
             Line::from(vec![
-                Span::styled("│ ", theme.fg(theme.sage)),
+                Span::styled("  ", theme.fg(theme.sage)),
                 Span::styled(line.to_owned(), theme.dim()),
             ])
         })
         .collect();
     frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(theme.bg_raised)),
+        Paragraph::new(lines).style(Style::default().bg(theme.glass)),
         inner,
     );
 }
@@ -250,7 +259,7 @@ pub(super) fn render_scrollable_notice(
         .map(|line| Line::styled(line.clone(), theme.dim()))
         .collect::<Vec<_>>();
     frame.render_widget(
-        Paragraph::new(visible).style(Style::default().bg(theme.bg_raised)),
+        Paragraph::new(visible).style(Style::default().bg(theme.glass)),
         Rect::new(inner.x, inner.y, inner.width, capacity as u16),
     );
     frame.render_widget(

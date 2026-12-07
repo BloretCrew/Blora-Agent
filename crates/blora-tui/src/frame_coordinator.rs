@@ -168,10 +168,12 @@ pub(super) fn sync_right_panel_frame(
         now,
         projection,
     } = input;
+    // The panel lives inside the Liquid window when the desktop is shown.
+    let panel_area = crate::view::workspace_area(terminal);
     if let Some(runtime) = runtime {
-        panel.sync(runtime, workspace, terminal);
+        panel.sync(runtime, workspace, panel_area);
     } else {
-        panel.sync_daemon_geometry(terminal);
+        panel.sync_daemon_geometry(panel_area);
         drawer_animation.set(f64::from(drawer_open), now);
     }
     if panel.visibility_action(terminal.width, terminal.height)
@@ -440,7 +442,7 @@ where
             Ok(DividerCommit::ResumeLoop)
         }
         DividerAction::Resize(divider, column) => {
-            let screen = (targets.screen)()?;
+            let screen = crate::view::workspace_area((targets.screen)()?);
             match divider {
                 Divider::Left => targets
                     .sidebar

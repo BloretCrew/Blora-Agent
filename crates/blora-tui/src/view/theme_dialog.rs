@@ -192,24 +192,30 @@ fn paint_theme_tabs(
             .map(|(col, row)| contains(rect, col, row))
             .unwrap_or(false);
         let selected = dialog.scheme == *scheme;
-        if selected || hovered {
-            frame.render_widget(
-                Block::default().style(Style::default().bg(theme.bg_select)),
-                rect,
-            );
-        }
-        let style = if selected {
-            theme.fg(theme.text).add_modifier(Modifier::BOLD)
+        // Segmented control: a raised track with the selected segment as the
+        // droplet in the soft accent.
+        let fill = if selected {
+            theme.bg_select
+        } else if hovered {
+            liquid::mix(theme.bg_raised, theme.bg_select, 0.5)
         } else {
-            theme.mute()
+            theme.bg_raised
+        };
+        let style = if selected {
+            theme.fg(theme.text).bg(fill).add_modifier(Modifier::BOLD)
+        } else {
+            theme.fg(theme.text_dim).bg(fill)
         };
         let marker = if selected { "▸ " } else { "  " };
+        let label_width = (*label).width() + marker.width();
+        let pad = usize::from(rect.width).saturating_sub(label_width) / 2;
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(marker.to_owned(), theme.fg(theme.rose)),
+                Span::styled(" ".repeat(pad), style),
+                Span::styled(marker.to_owned(), theme.fg(theme.accent).bg(fill)),
                 Span::styled((*label).to_owned(), style),
             ]))
-            .style(theme.base()),
+            .style(Style::default().bg(fill)),
             rect,
         );
     }

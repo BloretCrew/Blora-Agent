@@ -238,6 +238,8 @@ fn reveal_sidebar_row(offset: &mut usize, position: usize, height: usize) {
     }
 }
 
+/// One sidebar row sitting on the glass. Selected rows carry the droplet: a
+/// capsule that is lighter than the glass; hovered rows get a fainter one.
 fn sidebar_row(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -252,27 +254,48 @@ fn sidebar_row(
         && model
             .pointer
             .is_some_and(|(col, row)| contains(area, col, row));
-    let style = if selected {
-        theme.rose_bold().bg(theme.bg_select)
+    let caption = hit.is_none() || matches!(hit, Some(Hit::ProjectPicker));
+    let fill = if selected {
+        theme.glass_select
     } else if hovered {
-        theme.base().bg(theme.bg_select)
-    } else if hit.is_none() || matches!(hit, Some(Hit::ProjectPicker)) {
-        theme.dim().bg(theme.bg_raised)
+        liquid::mix(theme.glass, theme.glass_select, 0.55)
     } else {
-        theme.base().bg(theme.bg_raised)
+        theme.glass
     };
-    let text = ellipsize(&sanitize_title(text), area.width.saturating_sub(3) as usize);
-    let marker = if selected && model.running && matches!(hit, Some(Hit::SidebarSession(_))) {
-        spinner(model.tick).to_string()
-    } else if selected {
-        "▸".to_owned()
-    } else if hovered {
-        "·".to_owned()
+    let style = if selected {
+        theme.fg(theme.text).bg(fill).add_modifier(Modifier::BOLD)
+    } else if caption {
+        theme.fg(theme.text_mute).bg(fill)
     } else {
-        " ".to_owned()
+        theme.fg(theme.text).bg(fill)
+    };
+    let text = ellipsize(&sanitize_title(text), area.width.saturating_sub(4) as usize);
+    let marker = if selected && model.running && matches!(hit, Some(Hit::SidebarSession(_))) {
+        Span::styled(format!("{} ", spinner(model.tick)), theme.rose_bold().bg(fill))
+    } else if selected {
+        Span::styled("● ", theme.fg(theme.accent).bg(fill))
+    } else {
+        Span::styled("  ", style)
+    };
+    let body = vec![marker, Span::styled(text, style)];
+    let spans = if selected || hovered {
+        let mut spans = liquid::capsule(body, fill, theme.glass, theme);
+        let used = liquid::spans_width(&spans);
+        if let Some(cap) = spans.pop() {
+            spans.push(Span::styled(
+                " ".repeat(area.width.saturating_sub(used) as usize),
+                theme.fg(theme.text).bg(fill),
+            ));
+            spans.push(cap);
+        }
+        spans
+    } else {
+        let mut spans = vec![Span::styled(" ", theme.on_glass())];
+        spans.extend(body);
+        spans
     };
     frame.render_widget(
-        Paragraph::new(format!("{marker} {text}")).style(style),
+        Paragraph::new(Line::from(spans)).style(theme.on_glass()),
         area,
     );
     if let Some(hit) = hit {
@@ -288,16 +311,7 @@ pub fn render_sidebar(
     hits: &mut HitMap,
 ) {
     hits.sidebar = Some(area);
-    frame.render_widget(
-        Block::default().style(theme.base().bg(theme.bg_raised)),
-        area,
-    );
-    for y in area.y..area.bottom() {
-        frame.render_widget(
-            Paragraph::new("│").style(theme.fg(theme.hairline)),
-            Rect::new(area.right() - 1, y, 1, 1),
-        );
-    }
+    frame.render_widget(Block::default().style(theme.on_glass()), area);
     let row = |y| Rect::new(area.x + 1, area.y + y, area.width - 3, 1);
     let brand_glyph = if model.running {
         spinner(model.tick)
@@ -305,14 +319,19 @@ pub fn render_sidebar(
         '✦'
     };
     frame.render_widget(
-        Paragraph::new(format!("  {brand_glyph} Blora"))
-            .style(theme.rose_bold().bg(theme.bg_raised)),
+        Paragraph::new(Line::from(vec![
+            Span::styled(" ", theme.on_glass()),
+            Span::styled(
+                format!(" {brand_glyph} "),
+                Style::default()
+                    .fg(theme.on_accent)
+                    .bg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Blora", theme.on_glass().add_modifier(Modifier::BOLD)),
+        ]))
+        .style(theme.on_glass()),
         row(1),
-    );
-    let divider = "─".repeat(row(2).width as usize);
-    frame.render_widget(
-        Paragraph::new(divider).style(theme.fg(theme.hairline).bg(theme.bg_raised)),
-        row(2),
     );
     sidebar_row(
         frame,
@@ -475,23 +494,34 @@ pub fn render_sidebar(
         hits,
     );
     let is_guest = model.user_label.trim().is_empty() || model.user_label == "you";
-    let user_text = if is_guest {
-        format!("○ {}", i18n::tr("sidebar.guest", "未登录"))
-    } else {
-        format!("● {}", model.user_label)
-    };
-    let user_style = if is_guest {
-        theme.mute().bg(theme.bg_raised)
-    } else {
-        theme.fg(theme.sage).bg(theme.bg_raised)
-    };
     let user_area = row(area.height - 1);
-    let clipped_user = ellipsize(
-        &sanitize_title(&user_text),
-        user_area.width.saturating_sub(2) as usize,
-    );
+    let user_spans = if is_guest {
+        vec![
+            Span::styled("  ○ ", theme.fg(theme.text_mute).bg(theme.glass)),
+            Span::styled(
+                ellipsize(
+                    &i18n::tr("sidebar.guest", "未登录"),
+                    user_area.width.saturating_sub(5) as usize,
+                ),
+                theme.fg(theme.text_mute).bg(theme.glass),
+            ),
+        ]
+    } else {
+        vec![
+            Span::styled(" ", theme.on_glass()),
+            liquid::avatar(model.user_label, theme),
+            Span::styled(" ", theme.on_glass()),
+            Span::styled(
+                ellipsize(
+                    &sanitize_title(model.user_label),
+                    user_area.width.saturating_sub(6) as usize,
+                ),
+                theme.on_glass(),
+            ),
+        ]
+    };
     frame.render_widget(
-        Paragraph::new(format!("  {clipped_user}")).style(user_style),
+        Paragraph::new(Line::from(user_spans)).style(theme.on_glass()),
         user_area,
     );
 }
@@ -556,10 +586,7 @@ pub fn render_mobile_drawer(
             hits.mobile_left_rows.clear();
             let sidebar_area = area;
             let mut left_hits = HitMap::default();
-            frame.render_widget(
-                Block::default().style(theme.base().bg(theme.bg_raised)),
-                area,
-            );
+            frame.render_widget(Block::default().style(theme.on_glass()), area);
             render_sidebar(frame, sidebar_area, model, theme, &mut left_hits);
             hits.mobile_left_rows = left_hits.sidebar_rows;
             let close = Rect::new(area.x, area.y, 1, 1);

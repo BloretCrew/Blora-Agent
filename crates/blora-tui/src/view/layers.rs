@@ -89,23 +89,8 @@ pub fn paint_drop_shadow(
 }
 
 pub fn retheme_layer(buffer: &mut ratatui::buffer::Buffer, old: Theme, new: Theme) {
-    let colors = |t: Theme| {
-        [
-            t.bg,
-            t.bg_raised,
-            t.bg_select,
-            t.text,
-            t.text_dim,
-            t.text_mute,
-            t.rose,
-            t.sage,
-            t.amber,
-            t.rust,
-            t.hairline,
-        ]
-    };
-    let before = colors(old);
-    let after = colors(new);
+    let before = old.colors();
+    let after = new.colors();
     for cell in &mut buffer.content {
         if let Some(i) = before.iter().position(|color| *color == cell.fg) {
             cell.fg = after[i];

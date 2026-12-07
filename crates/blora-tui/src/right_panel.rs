@@ -46,7 +46,7 @@ use crossterm::event::{
 use ratatui::{
     Frame,
     layout::Rect,
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Paragraph},
 };
 use std::{
     collections::VecDeque,
@@ -314,6 +314,16 @@ impl RightPanel {
             self.workspace_state.queue(&self.files);
         }
         self.workspace_state.persist(&self.files, runtime);
+    }
+    /// Wire the main window's green traffic light: hide the panel when it is
+    /// shown, bring it back when it is collapsed.
+    pub(crate) fn push_window_toggle(&self, rect: Rect) {
+        let action = if self.area.get().is_some() {
+            Action::Collapse
+        } else {
+            Action::Restore
+        };
+        self.hits.borrow_mut().insert(0, (rect, action));
     }
     pub fn draw(&self, frame: &mut Frame<'_>, model: &FrameModel<'_>, canvas: Rect) {
         draw::render(self, frame, model, canvas);

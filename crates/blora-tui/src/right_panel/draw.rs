@@ -51,12 +51,11 @@ pub(super) fn render(
         area
     };
     if !full_editor {
+        // A separate sheet beside the conversation, divided by a glass rail.
+        frame.render_widget(Block::default().style(theme.base()), editor_area);
         frame.render_widget(
-            Block::default()
-                .borders(Borders::LEFT)
-                .border_style(theme.fg(theme.hairline))
-                .style(theme.base()),
-            editor_area,
+            Block::default().style(theme.base().bg(theme.glass)),
+            Rect::new(editor_area.x, editor_area.y, 1, editor_area.height),
         );
     }
     let mobile = panel.mobile_drawer.get();
@@ -184,6 +183,9 @@ pub(super) fn render(
         Tab::Agents => {
             panel.render_agents(frame, body, model, &mut hits, &theme);
         }
+    }
+    if !full_editor && !mobile {
+        crate::view::liquid::round_sheet(frame.buffer_mut(), inner, &theme);
     }
     if let Some(start) = panel.transitions.page_started() {
         if let Some(dim) =
