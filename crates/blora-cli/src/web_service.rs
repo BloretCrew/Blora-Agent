@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blora_runtime::Runtime;
+use tokio::net::TcpListener;
 
 pub(super) fn check_bind(addr: SocketAddr, require_auth: bool) -> Result<(), std::io::Error> {
     if !require_auth && !addr.ip().is_loopback() {
@@ -30,16 +32,48 @@ pub(super) fn serve(
     let workspace = workspace.unwrap_or(std::env::current_dir()?);
     let addr: SocketAddr = bind.parse()?;
     check_bind(addr, require_auth)?;
-    let url = format!("http://{addr}");
+    let rt = tokio::runtime::Runtime::new()?;
+    let listener = rt.block_on(bind_listener(addr, !require_auth))?;
+    let bound_addr = listener.local_addr()?;
+    let url = format!("http://{bound_addr}");
     if require_auth {
         println!("Blora Agent gateway: {url}  (token auth required)");
     } else {
         println!("Blora Agent web: {url}");
         blora_runtime::open_url(&url);
     }
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(blora_server::serve(runtime, addr, workspace, require_auth))?;
+    rt.block_on(blora_server::serve_with_listener(
+        runtime,
+        listener,
+        workspace,
+        require_auth,
+    ))?;
     Ok(())
+}
+
+/// Bind the requested address. For the single-user web UI, fall back to an
+/// OS-assigned port when the requested one is already taken so a second
+/// `blora --web` still starts and prints its actual URL.
+async fn bind_listener(
+    addr: SocketAddr,
+    random_port_on_conflict: bool,
+) -> std::io::Result<TcpListener> {
+    match TcpListener::bind(addr).await {
+        Ok(listener) => Ok(listener),
+        Err(error)
+            if random_port_on_conflict
+                && addr.port() != 0
+                && error.kind() == ErrorKind::AddrInUse =>
+        {
+            let listener = TcpListener::bind(SocketAddr::new(addr.ip(), 0)).await?;
+            eprintln!(
+                "Blora Agent web: {addr} is already in use; using {} instead",
+                listener.local_addr()?
+            );
+            Ok(listener)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn serve_sdk_gateway(
@@ -102,8 +136,31 @@ pub(super) fn serve_gateway(
 
 #[cfg(test)]
 mod tests {
-    use super::check_bind;
+    use super::{bind_listener, check_bind};
+    use std::io::ErrorKind;
     use std::net::SocketAddr;
+
+    #[tokio::test]
+    async fn occupied_web_port_falls_back_to_an_os_assigned_port() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap();
+
+        let listener = bind_listener(addr, true).await.unwrap();
+        let bound = listener.local_addr().unwrap();
+
+        assert_eq!(bound.ip(), addr.ip());
+        assert_ne!(bound.port(), addr.port());
+    }
+
+    #[tokio::test]
+    async fn gateway_conflict_keeps_the_requested_port() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap();
+
+        let error = bind_listener(addr, false).await.unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::AddrInUse);
+    }
 
     #[test]
     fn single_user_web_rejects_non_loopback_binds_but_gateway_allows_authentication() {

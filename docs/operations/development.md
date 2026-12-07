@@ -8,7 +8,7 @@ cargo run -p blora-cli -- run --session ses_… --mock --yes "list files"
 cargo run -p blora-cli -- run --session ses_… --permission plan "how should we add caching?"
 cargo run -p blora-cli -- run --session ses_… --permission auto-edit "fix the failing test"
 cargo run -p blora-cli --
-cargo run -p blora-cli -- web --bind 127.0.0.1:8787
+cargo run -p blora-cli -- web --bind 127.0.0.1:8787   # 端口占用时自动改用随机端口
 cargo run -p blora-cli -- session fork ses_…
 cargo run -p blora-cli -- session export ses_…
 ```

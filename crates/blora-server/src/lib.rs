@@ -121,6 +121,24 @@ where
     server_runtime::serve_with_shutdown(runtime, bind, workspace, require_auth, shutdown).await
 }
 
+pub async fn serve_with_listener(
+    runtime: Arc<Runtime>,
+    listener: TcpListener,
+    workspace: PathBuf,
+    require_auth: bool,
+) -> Result<(), String> {
+    server_runtime::serve_with_listener_and_control(
+        runtime,
+        listener,
+        workspace,
+        require_auth,
+        std::future::pending(),
+        None::<String>,
+        None::<String>,
+    )
+    .await
+}
+
 pub async fn serve_with_listener_and_control<F>(
     runtime: Arc<Runtime>,
     listener: TcpListener,

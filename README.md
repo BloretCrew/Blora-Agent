@@ -35,7 +35,7 @@
 ```bash
 cargo test --workspace
 cargo run -p blora-cli --                  # TUI
-cargo run -p blora-cli -- --web            # Web UI，默认 http://127.0.0.1:8787（仅回环）
+cargo run -p blora-cli -- --web            # Web UI，默认 http://127.0.0.1:8787（仅回环；端口占用时自动改用随机端口）
 cargo run -p blora-cli -- web              # 同上
 cargo run -p blora-cli -- user add me      # 创建网关用户，打印一次性令牌 blt_…
 cargo run -p blora-cli -- gateway          # 多用户网关，默认 0.0.0.0:8787，需令牌

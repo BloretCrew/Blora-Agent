@@ -31,7 +31,7 @@ pub(crate) struct Cli {
     /// Open the local Web UI instead of the TUI.
     #[arg(long)]
     pub(crate) web: bool,
-    /// Bind address used with `--web` (default: 127.0.0.1:8787; loopback only).
+    /// Bind address used with `--web` (default: 127.0.0.1:8787; a random port is used if it is taken).
     #[arg(long, default_value = "127.0.0.1:8787")]
     pub(crate) bind: String,
     /// Headless one-shot. Creates a session, runs the prompt, prints the result, and exits.
