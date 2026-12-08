@@ -432,15 +432,55 @@ impl ContextDialog {
     }
 }
 
+/// Daemon runtime snapshot shown on the settings page.
+#[derive(Clone, Debug, Default)]
+pub struct DaemonSettings {
+    pub available: bool,
+    pub endpoint: String,
+    pub active_runs: usize,
+    pub waiting_sessions: usize,
+    pub interrupted_requests: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SettingsDialog {
     pub page: usize,
     pub selected: usize,
     pub fullscreen: bool,
     pub minimized: bool,
+    pub daemon: DaemonSettings,
+    /// Row waiting for a second Enter press before a destructive action runs.
+    pub daemon_confirm: Option<usize>,
+}
+
+impl Default for SettingsDialog {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl SettingsDialog {
+    pub fn new(page: usize) -> Self {
+        Self {
+            page,
+            selected: 0,
+            fullscreen: false,
+            minimized: false,
+            daemon: DaemonSettings::default(),
+            daemon_confirm: None,
+        }
+    }
+
+    /// Settings opened from a daemon-attached TUI can manage the running daemon.
+    pub fn with_daemon(page: usize, endpoint: String) -> Self {
+        let mut dialog = Self::new(page);
+        dialog.daemon.available = true;
+        dialog.daemon.endpoint = endpoint;
+        dialog
+    }
+
     pub fn move_selection(&mut self, down: bool, count: usize) {
         let maximum = count.saturating_sub(1);
         self.selected = if down {
@@ -523,10 +563,8 @@ mod settings_tests {
     #[test]
     fn settings_navigation_clamps_rows_and_resets_page_selection() {
         let mut dialog = SettingsDialog {
-            page: 0,
             selected: usize::MAX,
-            fullscreen: false,
-            minimized: false,
+            ..SettingsDialog::new(0)
         };
         dialog.move_selection(true, 5);
         assert_eq!(dialog.selected, 4);

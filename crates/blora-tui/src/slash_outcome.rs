@@ -227,12 +227,7 @@ pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>)
         }
         SlashOutcome::SettingsDialog => {
             dialog_stack.activate(DialogId::Settings);
-            *settings_dialog = Some(view::SettingsDialog {
-                page: 0,
-                selected: 0,
-                fullscreen: false,
-                minimized: false,
-            });
+            *settings_dialog = Some(view::SettingsDialog::new(0));
             false
         }
         SlashOutcome::AgentsPanel { show_all } => {

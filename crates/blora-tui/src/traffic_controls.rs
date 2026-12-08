@@ -458,12 +458,7 @@ mod tests {
     #[test]
     fn traffic_light_owner_consumes_only_control_hits() {
         let mut folder = None;
-        let mut settings = Some(view::SettingsDialog {
-            page: 0,
-            selected: 0,
-            fullscreen: false,
-            minimized: false,
-        });
+        let mut settings = Some(view::SettingsDialog::new(0));
         let mut project = None;
         let mut session = None;
         let mut mode = None;

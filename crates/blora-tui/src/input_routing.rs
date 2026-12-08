@@ -1156,10 +1156,8 @@ mod tests {
     fn traffic_controls_only_mutate_top_and_preserve_parent() {
         let mut folder = None;
         let mut settings = Some(view::SettingsDialog {
-            page: 2,
             selected: 3,
-            fullscreen: false,
-            minimized: false,
+            ..view::SettingsDialog::new(2)
         });
         let mut project = Some(view::ProjectPicker {
             selected: 4,

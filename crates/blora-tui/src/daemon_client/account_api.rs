@@ -1,6 +1,6 @@
 use super::{
-    DaemonClient, DaemonClientError, DaemonTask, DaemonUsage, DaemonUsageActivity, TuiPreferences,
-    encode_query_component,
+    DaemonClient, DaemonClientError, DaemonRuntimeStatus, DaemonTask, DaemonUsage,
+    DaemonUsageActivity, TuiPreferences, encode_query_component,
 };
 
 use serde::Deserialize;
@@ -17,6 +17,12 @@ impl DaemonClient {
             .get(&format!("{}/daemon/status", self.base_url))
             .set("X-Blora-Daemon-Control", token);
         self.decode(request.call())
+    }
+
+    /// Typed view of the runtime work reported by `/daemon/status`.
+    pub fn runtime_status(&self) -> Result<DaemonRuntimeStatus, DaemonClientError> {
+        let value = self.daemon_status()?;
+        serde_json::from_value(value).map_err(|error| DaemonClientError::Decode(error.to_string()))
     }
 
     pub fn stop_daemon(&self, stop_running: bool) -> Result<Value, DaemonClientError> {

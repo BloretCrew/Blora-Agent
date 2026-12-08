@@ -278,6 +278,7 @@ fn run_main(
                     &mut cached,
                     &mut status,
                     &mut notice,
+                    &mut settings_dialog,
                     &mut right_panel,
                     &mut sidebar,
                     &mut context_dialog,

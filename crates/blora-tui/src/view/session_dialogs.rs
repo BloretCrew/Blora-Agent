@@ -213,12 +213,20 @@ pub fn render_permission_dialog(
     if inner.height >= 2 {
         let detail = Rect::new(inner.x, inner.bottom() - 2, inner.width, 1);
         frame.render_widget(
-            Paragraph::new(if model.projection.is_some_and(|p| p.harness != blora_types::HarnessKind::Blora) {
-                i18n::tr("harness.permission_scope", "外部内核使用自身权限体系，此处映射到对应模式。")
-            } else {
-                permission_description(PermissionMode::ALL[dialog.selected])
-            })
-                .style(theme.mute()),
+            Paragraph::new(
+                if model
+                    .projection
+                    .is_some_and(|p| p.harness != blora_types::HarnessKind::Blora)
+                {
+                    i18n::tr(
+                        "harness.permission_scope",
+                        "外部内核使用自身权限体系，此处映射到对应模式。",
+                    )
+                } else {
+                    permission_description(PermissionMode::ALL[dialog.selected])
+                },
+            )
+            .style(theme.mute()),
             detail,
         );
         let hint = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
@@ -301,7 +309,8 @@ fn render_settings_body(
     hits: &mut HitMap,
 ) {
     let native_settings = i18n::tr("harness.native_settings", "Blora 原生设置");
-    let pages = ["常规", "外观", native_settings.as_str()];
+    let pages = ["常规", "外观", native_settings.as_str(), "Daemon"];
+    debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
     let tab_width = (tabs.width / pages.len() as u16).max(1);
     for (index, label) in pages.iter().enumerate() {
         let rect = Rect {
@@ -343,59 +352,106 @@ fn render_settings_body(
         Some(limit) if limit > 0 => format!("{}K", limit / 1000),
         _ => "自动".to_owned(),
     };
-    let rows: &[(&str, &str)] = match dialog.page {
-        0 => &[
-            (&permission_label, &permission_name),
+    let rows: Vec<(String, String)> = match dialog.page {
+        0 => vec![
+            (permission_label.to_owned(), permission_name.clone()),
             (
-                "隐藏工具调用",
-                if model.hide_tools { "开启" } else { "关闭" },
+                "隐藏工具调用".to_owned(),
+                if model.hide_tools { "开启" } else { "关闭" }.to_owned(),
             ),
-            ("确认提示", "始终显示"),
-            ("终端标题", "启用"),
-            ("首次使用引导", "打开"),
+            ("确认提示".to_owned(), "始终显示".to_owned()),
+            ("终端标题".to_owned(), "启用".to_owned()),
+            ("首次使用引导".to_owned(), "打开".to_owned()),
         ],
-        1 => &[
-            ("主题", model.theme_name()),
-            ("配色模式", theme::scheme().as_str()),
+        1 => vec![
+            ("主题".to_owned(), model.theme_name().to_owned()),
+            ("配色模式".to_owned(), theme::scheme().as_str().to_owned()),
             (
-                "减少编辑器动画",
+                "减少编辑器动画".to_owned(),
                 if model.right_panel.is_some_and(|panel| panel.reduce_motion) {
                     "开启"
                 } else {
                     "关闭"
-                },
+                }
+                .to_owned(),
             ),
-            ("界面语言", "简体中文"),
+            ("界面语言".to_owned(), "简体中文".to_owned()),
             (
-                "消息角色标记",
+                "消息角色标记".to_owned(),
                 if model.message_roles {
                     "开启"
                 } else {
                     "关闭"
-                },
+                }
+                .to_owned(),
             ),
         ],
-        _ => &[
+        2 => vec![
             (
-                "供应商",
+                "供应商".to_owned(),
                 if model.provider.is_empty() {
                     "默认"
                 } else {
                     model.provider
-                },
+                }
+                .to_owned(),
             ),
             (
-                "模型",
+                "模型".to_owned(),
                 if model.model.is_empty() {
                     "默认"
                 } else {
                     model.model
-                },
+                }
+                .to_owned(),
             ),
-            ("上下文窗口", &context_label),
-            ("响应方式", "流式"),
+            ("上下文窗口".to_owned(), context_label.clone()),
+            ("响应方式".to_owned(), "流式".to_owned()),
         ],
+        _ => {
+            let daemon = &dialog.daemon;
+            let status = if let Some(error) = &daemon.error {
+                format!("错误：{error}")
+            } else if daemon.loading {
+                "读取中…".to_owned()
+            } else if daemon.available {
+                "运行中".to_owned()
+            } else {
+                "未连接（本地模式）".to_owned()
+            };
+            let endpoint = if daemon.endpoint.is_empty() {
+                "-".to_owned()
+            } else {
+                daemon.endpoint.clone()
+            };
+            let action = |row: usize| {
+                if !daemon.available {
+                    "不可用".to_owned()
+                } else if daemon.loading {
+                    "处理中…".to_owned()
+                } else if dialog.daemon_confirm == Some(row) {
+                    "再次 Enter 确认".to_owned()
+                } else {
+                    "Enter 执行".to_owned()
+                }
+            };
+            vec![
+                ("Daemon 状态".to_owned(), status),
+                ("监听地址".to_owned(), endpoint),
+                ("活动运行".to_owned(), daemon.active_runs.to_string()),
+                ("等待处理".to_owned(), daemon.waiting_sessions.to_string()),
+                (
+                    "中断请求".to_owned(),
+                    daemon.interrupted_requests.to_string(),
+                ),
+                ("刷新状态".to_owned(), action(5)),
+                ("重启 Daemon".to_owned(), action(6)),
+                ("停止 Daemon".to_owned(), action(7)),
+                ("强制停止（取消运行）".to_owned(), action(8)),
+            ]
+        }
     };
+    debug_assert_eq!(rows.len(), crate::settings::settings_page_len(dialog.page));
     let rows_area = split_n_rows(body, rows.len() as u16);
     for (index, (label, value)) in rows.iter().enumerate() {
         let rect = rows_area[index];
@@ -408,24 +464,31 @@ fn render_settings_body(
         } else {
             theme.base()
         };
-        let (val_display, val_style) = match *value {
+        let (val_display, val_style) = match value.as_str() {
             "开启" => (
                 "● 开启".to_owned(),
                 theme.fg(theme.sage).add_modifier(Modifier::BOLD),
             ),
             "关闭" => ("○ 关闭".to_owned(), theme.mute()),
+            "运行中" => (
+                "● 运行中".to_owned(),
+                theme.fg(theme.sage).add_modifier(Modifier::BOLD),
+            ),
+            "不可用" | "未连接（本地模式）" => (value.clone(), theme.mute()),
+            value if value.starts_with("错误") => (value.to_owned(), theme.fg(theme.rose)),
             other => (other.to_owned(), theme.fg(theme.sage)),
         };
         let mut spans = vec![
             Span::styled(if selected { "❯ " } else { "  " }, theme.fg(theme.rose)),
-            Span::styled(format!("{label:<14}"), theme.fg(theme.text)),
+            Span::styled(pad_right(label, 16), theme.fg(theme.text)),
             Span::styled(val_display, val_style),
         ];
         if selected {
             let suffix = match (dialog.page, index) {
                 (0, 0..=1) | (1, 0..=2 | 4) => Some("  ‹ ›"),
                 (0, 4) => Some("  Enter ↗"),
-                (2, 0..=1) if *value != "默认" => Some("  ← 重置"),
+                (2, 0..=1) if value != "默认" => Some("  ← 重置"),
+                (3, 5..=8) if dialog.daemon.available => Some("  Enter"),
                 _ => None,
             };
             if let Some(suffix) = suffix {
@@ -435,9 +498,20 @@ fn render_settings_body(
         frame.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
         hits.settings_rows.push((rect, index));
     }
+    let hint_text = if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
+        if dialog.daemon_confirm.is_some() {
+            "再次 Enter 确认操作 · Esc 取消"
+        } else if dialog.daemon.available {
+            "↑↓ 选择 · Enter 执行 · Tab 切换分类 · Esc 返回对话"
+        } else {
+            "Daemon 管理仅在附着 daemon 时可用 · Tab 切换分类 · Esc 返回对话"
+        }
+    } else {
+        "↑↓ 选择 · ←→ 修改 · Tab 切换分类 · Enter 确认 · Esc 返回对话"
+    };
+    let hint_pad = usize::from(hint.width).saturating_sub(hint_text.width()) / 2;
     frame.render_widget(
-        Paragraph::new("↑↓ 选择 · ←→ 修改 · Tab 切换分类 · Enter 确认 · Esc 返回对话")
-            .style(theme.mute()),
+        Paragraph::new(format!("{}{hint_text}", " ".repeat(hint_pad))).style(theme.mute()),
         hint,
     );
 }
@@ -450,7 +524,7 @@ pub fn render_settings_dialog(
     theme: &Theme,
 ) -> HitMap {
     let mut hits = HitMap::default();
-    let Some(modal) = dialog_outer(area, 76, 15, dialog.fullscreen, dialog.minimized) else {
+    let Some(modal) = dialog_outer(area, 76, 18, dialog.fullscreen, dialog.minimized) else {
         return hits;
     };
     let inner = paint_dialog_frame(frame, modal, "设置", model.pointer, theme, &mut hits);

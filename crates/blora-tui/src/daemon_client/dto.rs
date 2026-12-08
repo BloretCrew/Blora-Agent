@@ -133,6 +133,33 @@ pub struct DaemonUsage {
     pub cached_tokens: u64,
 }
 
+/// Runtime work reported by the daemon control endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DaemonRuntimeStatus {
+    #[serde(default)]
+    pub active_runs: Vec<String>,
+    #[serde(default)]
+    pub waiting_sessions: Vec<String>,
+    #[serde(default)]
+    pub active_sessions: Vec<DaemonActiveSession>,
+    #[serde(default)]
+    pub interrupted_requests: Vec<DaemonInterruptedRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DaemonActiveSession {
+    pub session_id: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DaemonInterruptedRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub request_id: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct DaemonTask {
     pub id: String,

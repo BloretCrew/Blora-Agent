@@ -13,11 +13,11 @@ pub(super) use composer::{
 pub use composer::{fmt_tokens, wrap_text};
 mod add_provider_dialog;
 mod animated;
+mod desktop;
 mod dialog_context;
 mod dialog_dispatch;
 mod dialog_render;
 mod dialog_state;
-mod desktop;
 mod frame_layout;
 mod frame_model;
 mod frame_renderer;
@@ -1772,12 +1772,7 @@ mod tests {
     fn sidebar_modal_uses_full_terminal_and_blocks_background() {
         let state = SidebarState::default();
         let mut model = sidebar_model(&[], &state);
-        let dialog = SettingsDialog {
-            page: 0,
-            selected: 0,
-            fullscreen: false,
-            minimized: false,
-        };
+        let dialog = SettingsDialog::new(0);
         model.settings_dialog = Some(&dialog);
         model.dialog_stack = &[DialogId::Settings];
         let (settings_buf, hits) = sidebar_frame(120, 30, &model);
@@ -3559,12 +3554,7 @@ mod dialog_layer_tests {
             fullscreen: false,
             minimized: false,
         };
-        let settings = SettingsDialog {
-            page: 0,
-            selected: 0,
-            fullscreen: false,
-            minimized: false,
-        };
+        let settings = SettingsDialog::new(0);
         let theme_dlg = ThemeDialog {
             options: vec![crate::view::theme_dialog::ThemeOption {
                 id: "coral".into(),

@@ -77,10 +77,13 @@ pub(super) fn connect_discovered(home: &Path) -> Result<DaemonClient, DaemonClie
         return Ok(DaemonClient {
             bearer_token: Some(token.clone()),
             control_token: Some(token),
+            home: Some(home.to_path_buf()),
             ..probe
         });
     }
-    connect_with_tokens(endpoint, Some(token.clone()), Some(token))
+    let mut client = connect_with_tokens(endpoint, Some(token.clone()), Some(token))?;
+    client.home = Some(home.to_path_buf());
+    Ok(client)
 }
 
 pub(super) fn connect_with_tokens(
@@ -101,6 +104,7 @@ pub(super) fn connect_with_tokens(
         instance_id: None,
         control_token,
         bearer_token,
+        home: None,
     };
     let health: Health = client.get_json("/health")?;
     if health.protocol_version != API_VERSION {

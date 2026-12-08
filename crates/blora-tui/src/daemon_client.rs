@@ -23,9 +23,10 @@ pub use agent_api::{AgentCancelOutcome, AgentCancelResponse, AgentMutationRespon
 use connection::API_VERSION;
 pub(crate) use dto::DirectoryListing;
 pub use dto::{
-    AgentListEntry, AgentListResponse, ClientLease, DaemonSessionSummary, DaemonTask, DaemonUsage,
-    DaemonUsageActivity, Health, RecordedToolEvidence, RecoveryGuidance, RunReceipt,
-    RunRequestStatus, SessionPreview, SessionSearchPage, TuiPreferences,
+    AgentListEntry, AgentListResponse, ClientLease, DaemonActiveSession, DaemonInterruptedRequest,
+    DaemonRuntimeStatus, DaemonSessionSummary, DaemonTask, DaemonUsage, DaemonUsageActivity,
+    Health, RecordedToolEvidence, RecoveryGuidance, RunReceipt, RunRequestStatus, SessionPreview,
+    SessionSearchPage, TuiPreferences,
 };
 #[cfg(test)]
 use events_api::{EventDelivery, deliver_event};
@@ -42,6 +43,7 @@ pub struct DaemonClient {
     instance_id: Option<String>,
     bearer_token: Option<String>,
     control_token: Option<String>,
+    home: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +74,18 @@ impl DaemonClient {
         bearer_token: Option<String>,
     ) -> Result<Self, DaemonClientError> {
         connection::connect_with_tokens(endpoint, bearer_token, None)
+    }
+
+    /// Loopback `host:port` of the daemon this client talks to.
+    pub fn endpoint(&self) -> &str {
+        self.base_url
+            .strip_prefix("http://")
+            .unwrap_or(&self.base_url)
+    }
+
+    /// Discovery home used to attach, when the client was built from `daemon.json`.
+    pub fn home(&self) -> Option<&std::path::Path> {
+        self.home.as_deref()
     }
 }
 
@@ -204,6 +218,58 @@ mod tests {
         assert_eq!(rows[0].workspace_path, "/project/a");
         assert_eq!(rows[0].last_sequence, 4);
         assert_eq!(rows[1].status, "archived");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn daemon_control_lists_runtime_work_and_stops_with_the_control_token() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            assert!(request.starts_with("GET /daemon/status HTTP/1.1"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("x-blora-daemon-control: control-token")
+            );
+            let body = r#"{"active_runs":["ses_a"],"waiting_sessions":["ses_b"],"active_sessions":[{"session_id":"ses_a","status":"running"}],"interrupted_requests":[{"session_id":"ses_c","request_id":"req_1"}]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            assert!(request.starts_with("POST /daemon/stop HTTP/1.1"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("x-blora-daemon-control: control-token")
+            );
+            assert!(request.contains(r#"{"stop_running":true}"#));
+            let body = r#"{"stopping":true}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let client = DaemonClient {
+            base_url: format!("http://{endpoint}"),
+            agent: ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(2))
+                .timeout_read(Duration::from_secs(5))
+                .build(),
+            instance_id: None,
+            bearer_token: None,
+            control_token: Some("control-token".to_owned()),
+            home: None,
+        };
+        let status = client.runtime_status().unwrap();
+        assert_eq!(status.active_runs, vec!["ses_a"]);
+        assert_eq!(status.waiting_sessions, vec!["ses_b"]);
+        assert_eq!(status.active_sessions[0].status, "running");
+        assert_eq!(status.interrupted_requests[0].request_id, "req_1");
+        assert_eq!(client.endpoint(), endpoint.to_string());
+        client.stop_daemon(true).unwrap();
         server.join().unwrap();
     }
 

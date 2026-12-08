@@ -5,6 +5,16 @@
 
 use super::*;
 
+pub(crate) const SETTINGS_PAGE_COUNT: usize = 4;
+pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DaemonAction {
+    Refresh,
+    Restart,
+    Stop { stop_running: bool },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InputAction {
     Move(bool),
@@ -24,12 +34,7 @@ pub(super) fn open_from_pointer(
     if !matches!(hit, Some(view::Hit::SidebarSettings)) {
         return false;
     }
-    *dialog = Some(view::SettingsDialog {
-        page: 0,
-        selected: 0,
-        fullscreen: false,
-        minimized: false,
-    });
+    *dialog = Some(view::SettingsDialog::new(0));
     stack.activate(crate::dialogs::DialogId::Settings);
     true
 }
@@ -40,6 +45,7 @@ pub(super) enum InputOutcome {
     Saved,
     OpenOnboarding,
     Adjust { increase: bool },
+    Daemon(DaemonAction),
 }
 
 impl InputAction {
@@ -63,11 +69,14 @@ impl InputAction {
     }
 
     fn apply(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        if dialog.page == SETTINGS_DAEMON_PAGE {
+            return self.apply_daemon(dialog);
+        }
         let onboarding_row = |row| dialog.page == 0 && row == 4;
         match self {
             Self::Move(down) => dialog.move_selection(down, settings_page_len(dialog.page)),
-            Self::NextPage => dialog.next_page(3),
-            Self::SelectPage(page) => dialog.select_page(page, 3),
+            Self::NextPage => dialog.next_page(SETTINGS_PAGE_COUNT),
+            Self::SelectPage(page) => dialog.select_page(page, SETTINGS_PAGE_COUNT),
             Self::Adjust(_) | Self::Confirm if onboarding_row(dialog.selected) => {
                 return InputOutcome::OpenOnboarding;
             }
@@ -80,6 +89,85 @@ impl InputAction {
             Self::Confirm => return InputOutcome::Saved,
             Self::Cancel => return InputOutcome::Close,
         }
+        InputOutcome::Stay
+    }
+
+    fn apply_daemon(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        let count = settings_page_len(SETTINGS_DAEMON_PAGE);
+        match self {
+            Self::Move(down) => {
+                dialog.daemon_confirm = None;
+                dialog.move_selection(down, count);
+                InputOutcome::Stay
+            }
+            Self::NextPage => {
+                dialog.daemon_confirm = None;
+                dialog.next_page(SETTINGS_PAGE_COUNT);
+                InputOutcome::Stay
+            }
+            Self::SelectPage(page) => {
+                dialog.daemon_confirm = None;
+                dialog.select_page(page, SETTINGS_PAGE_COUNT);
+                InputOutcome::Stay
+            }
+            Self::SelectRow(row) => {
+                let armed = dialog.daemon_confirm == Some(row);
+                dialog.daemon_confirm = None;
+                dialog.select_row(row, count);
+                if !dialog.daemon.available || dialog.daemon.loading {
+                    return InputOutcome::Stay;
+                }
+                match row {
+                    5 => InputOutcome::Daemon(DaemonAction::Refresh),
+                    6..=8 if armed => InputOutcome::Daemon(daemon_action_for_row(row)),
+                    6..=8 => {
+                        dialog.daemon_confirm = Some(row);
+                        InputOutcome::Stay
+                    }
+                    _ => InputOutcome::Stay,
+                }
+            }
+            Self::Adjust(_) => InputOutcome::Stay,
+            Self::Confirm if dialog.daemon.available && !dialog.daemon.loading => {
+                let row = dialog.selected;
+                match row {
+                    5 => InputOutcome::Daemon(DaemonAction::Refresh),
+                    6..=8 => confirm_daemon_action(dialog, row, daemon_action_for_row(row)),
+                    _ => InputOutcome::Stay,
+                }
+            }
+            Self::Cancel => {
+                if dialog.daemon_confirm.take().is_some() {
+                    InputOutcome::Stay
+                } else {
+                    InputOutcome::Close
+                }
+            }
+            Self::Confirm => InputOutcome::Stay,
+        }
+    }
+}
+
+fn daemon_action_for_row(row: usize) -> DaemonAction {
+    match row {
+        6 => DaemonAction::Restart,
+        8 => DaemonAction::Stop { stop_running: true },
+        _ => DaemonAction::Stop {
+            stop_running: false,
+        },
+    }
+}
+
+fn confirm_daemon_action(
+    dialog: &mut view::SettingsDialog,
+    row: usize,
+    action: DaemonAction,
+) -> InputOutcome {
+    if dialog.daemon_confirm == Some(row) {
+        dialog.daemon_confirm = None;
+        InputOutcome::Daemon(action)
+    } else {
+        dialog.daemon_confirm = Some(row);
         InputOutcome::Stay
     }
 }
@@ -99,6 +187,7 @@ pub(super) fn handle_input(
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
     values: Values<'_>,
     status: &mut String,
+    daemon_action: &mut Option<DaemonAction>,
 ) -> bool {
     let Some(dialog) = slot.as_mut() else {
         return false;
@@ -111,6 +200,7 @@ pub(super) fn handle_input(
             *status = "设置已保存".to_owned();
         }
         InputOutcome::OpenOnboarding => return true,
+        InputOutcome::Daemon(action) => *daemon_action = Some(action),
         InputOutcome::Adjust { increase } => {
             if let Err(error) = apply_settings_row(
                 preferences,
@@ -141,10 +231,36 @@ pub(super) fn dispatch_input(
     values: Values<'_>,
     status: &mut String,
 ) -> bool {
+    let mut daemon_action = None;
+    dispatch_input_with(
+        action,
+        top,
+        slot,
+        stack,
+        onboarding,
+        preferences,
+        values,
+        status,
+        &mut daemon_action,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_input_with(
+    action: InputAction,
+    top: Option<crate::dialogs::DialogId>,
+    slot: &mut Option<view::SettingsDialog>,
+    stack: &mut crate::dialogs::DialogStack,
+    onboarding: &mut Option<crate::onboarding::Onboarding>,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    values: Values<'_>,
+    status: &mut String,
+    daemon_action: &mut Option<DaemonAction>,
+) -> bool {
     if top != Some(crate::dialogs::DialogId::Settings) || slot.is_none() {
         return false;
     }
-    if handle_input(action, slot, preferences, values, status) {
+    if handle_input(action, slot, preferences, values, status, daemon_action) {
         stack.activate(crate::dialogs::DialogId::Onboarding);
         *onboarding = Some(crate::onboarding::Onboarding::new(false));
     }
@@ -161,10 +277,36 @@ pub(super) fn dispatch_pointer(
     values: Values<'_>,
     status: &mut String,
 ) -> bool {
+    let mut daemon_action = None;
+    dispatch_pointer_with(
+        hit,
+        top,
+        slot,
+        stack,
+        onboarding,
+        preferences,
+        values,
+        status,
+        &mut daemon_action,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_pointer_with(
+    hit: Option<&view::Hit>,
+    top: Option<crate::dialogs::DialogId>,
+    slot: &mut Option<view::SettingsDialog>,
+    stack: &mut crate::dialogs::DialogStack,
+    onboarding: &mut Option<crate::onboarding::Onboarding>,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    values: Values<'_>,
+    status: &mut String,
+    daemon_action: &mut Option<DaemonAction>,
+) -> bool {
     let Some(action) = InputAction::hit(hit) else {
         return false;
     };
-    dispatch_input(
+    dispatch_input_with(
         action,
         top,
         slot,
@@ -173,11 +315,16 @@ pub(super) fn dispatch_pointer(
         preferences,
         values,
         status,
+        daemon_action,
     )
 }
 
-fn settings_page_len(page: usize) -> usize {
-    if page <= 1 { 5 } else { 4 }
+pub(crate) fn settings_page_len(page: usize) -> usize {
+    match page {
+        0 | 1 => 5,
+        SETTINGS_DAEMON_PAGE => 9,
+        _ => 4,
+    }
 }
 
 #[cfg(test)]
@@ -207,10 +354,8 @@ mod input_tests {
     #[test]
     fn onboarding_activation_does_not_change_settings_selection() {
         let mut dialog = view::SettingsDialog {
-            page: 0,
             selected: 1,
-            fullscreen: false,
-            minimized: false,
+            ..view::SettingsDialog::new(0)
         };
         let action = InputAction::hit(Some(&view::Hit::SettingsRow(4))).unwrap();
         assert!(matches!(
@@ -241,12 +386,7 @@ mod input_tests {
     fn settings_dispatch_gates_modal_and_commits_onboarding_transition() {
         let runtime =
             blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
-        let mut settings = Some(view::SettingsDialog {
-            page: 0,
-            selected: 0,
-            fullscreen: false,
-            minimized: false,
-        });
+        let mut settings = Some(view::SettingsDialog::new(0));
         let mut stack = crate::dialogs::DialogStack::default();
         stack.activate(crate::dialogs::DialogId::Settings);
         let mut onboarding = None;
@@ -295,6 +435,73 @@ mod input_tests {
         assert_eq!(stack.top(), Some(crate::dialogs::DialogId::Onboarding));
         assert!(onboarding.is_some());
         assert_eq!(settings.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn daemon_stop_requires_a_second_enter_and_escape_cancels_it() {
+        let mut dialog = view::SettingsDialog::with_daemon(3, "127.0.0.1:8787".to_owned());
+        dialog.selected = 7;
+        assert!(matches!(
+            InputAction::Confirm.apply(&mut dialog),
+            InputOutcome::Stay
+        ));
+        assert_eq!(dialog.daemon_confirm, Some(7));
+        assert!(matches!(
+            InputAction::Cancel.apply(&mut dialog),
+            InputOutcome::Stay
+        ));
+        assert_eq!(dialog.daemon_confirm, None);
+        assert!(matches!(
+            InputAction::Cancel.apply(&mut dialog),
+            InputOutcome::Close
+        ));
+        InputAction::Confirm.apply(&mut dialog);
+        assert!(matches!(
+            InputAction::Confirm.apply(&mut dialog),
+            InputOutcome::Daemon(DaemonAction::Stop {
+                stop_running: false
+            })
+        ));
+        assert_eq!(dialog.daemon_confirm, None);
+    }
+
+    #[test]
+    fn daemon_actions_are_ignored_when_the_tui_has_no_client() {
+        let mut dialog = view::SettingsDialog::new(SETTINGS_DAEMON_PAGE);
+        dialog.selected = 7;
+        assert!(matches!(
+            InputAction::Confirm.apply(&mut dialog),
+            InputOutcome::Stay
+        ));
+        assert_eq!(dialog.daemon_confirm, None);
+    }
+
+    #[test]
+    fn daemon_page_refresh_and_restart_dispatch_actions() {
+        let mut dialog = view::SettingsDialog::with_daemon(SETTINGS_DAEMON_PAGE, "x".to_owned());
+        dialog.selected = 5;
+        assert!(matches!(
+            InputAction::Confirm.apply(&mut dialog),
+            InputOutcome::Daemon(DaemonAction::Refresh)
+        ));
+        dialog.selected = 6;
+        InputAction::Confirm.apply(&mut dialog);
+        assert!(matches!(
+            InputAction::Confirm.apply(&mut dialog),
+            InputOutcome::Daemon(DaemonAction::Restart)
+        ));
+        assert_eq!(settings_page_len(SETTINGS_DAEMON_PAGE), 9);
+    }
+
+    #[test]
+    fn moving_selection_clears_pending_daemon_confirmation() {
+        let mut dialog = view::SettingsDialog::with_daemon(SETTINGS_DAEMON_PAGE, "x".to_owned());
+        dialog.selected = 8;
+        InputAction::Confirm.apply(&mut dialog);
+        assert_eq!(dialog.daemon_confirm, Some(8));
+        InputAction::Move(false).apply(&mut dialog);
+        assert_eq!(dialog.daemon_confirm, None);
+        assert_eq!(dialog.selected, 7);
     }
 }
 

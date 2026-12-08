@@ -45,6 +45,9 @@ pub(crate) enum Command {
     GitSync(SessionId, &'static str),
     Usage(SessionId),
     LoadSettings,
+    DaemonStatus,
+    RestartDaemon(std::path::PathBuf),
+    StopDaemon { stop_running: bool },
 }
 
 pub(crate) enum Reply {
@@ -64,6 +67,9 @@ pub(crate) enum Reply {
     Usage(SessionId, blora_storage::UsageActivity),
     GitPanel(SessionId, Box<Result<git::Response, String>>),
     GitIndicator(SessionId, Option<crate::view::GitStatusInfo>),
+    DaemonStatus(Box<Result<crate::daemon_client::DaemonRuntimeStatus, String>>),
+    DaemonRestarted(Result<(), String>),
+    DaemonStopped(Result<(), String>),
 }
 
 struct Attached {
@@ -80,12 +86,14 @@ struct Attached {
 }
 
 pub(crate) struct MainDaemon {
+    pub client: DaemonClient,
     pub commands: SyncSender<Command>,
     pub replies: Receiver<Reply>,
 }
 
 impl MainDaemon {
     pub fn spawn(client: DaemonClient) -> Self {
+        let client_handle = client.clone();
         let (commands, cmd_rx) = mpsc::sync_channel(16);
         let (reply_tx, replies) = mpsc::sync_channel(16);
         std::thread::spawn(move || {
@@ -128,7 +136,11 @@ impl MainDaemon {
                 );
             }
         });
-        Self { commands, replies }
+        Self {
+            client: client_handle,
+            commands,
+            replies,
+        }
     }
 }
 
@@ -315,7 +327,10 @@ impl Worker {
             sessions.len(),
             agent_control_error.clone(),
         );
-        if self.last_view.as_ref() != Some(&fingerprint) || terminal_notice.is_some() || agent_notice.is_some() {
+        if self.last_view.as_ref() != Some(&fingerprint)
+            || terminal_notice.is_some()
+            || agent_notice.is_some()
+        {
             self.last_view = Some(fingerprint);
             let update = ViewUpdate {
                 active: active.id.clone(),
@@ -634,6 +649,28 @@ impl Worker {
                     let settings = self.client.settings().map_err(text)?;
                     self.send(Reply::SettingsSnapshot(settings));
                 }
+                Command::DaemonStatus => {
+                    let status = self.client.runtime_status().map_err(text);
+                    self.send(Reply::DaemonStatus(Box::new(status)));
+                }
+                Command::StopDaemon { stop_running } => {
+                    match self.client.stop_daemon(stop_running) {
+                        Ok(_) => {
+                            self.attached = None;
+                            self.send(Reply::DaemonStopped(Ok(())));
+                        }
+                        Err(error) => {
+                            self.send(Reply::DaemonStopped(Err(text(error))));
+                        }
+                    }
+                }
+                Command::RestartDaemon(workspace) => {
+                    let result = restart_daemon(&self.client, &workspace);
+                    if result.is_ok() {
+                        self.attached = None;
+                    }
+                    self.send(Reply::DaemonRestarted(result));
+                }
                 Command::Query(id, query, args) => {
                     self.active(&id)?;
                     let result = match query.as_str() {
@@ -808,16 +845,16 @@ impl Worker {
                             format!("{result}")
                         }
                         "timeline" => {
-                            let page = self
-                                .client
-                                .canonical_event_page(&id, 0, 30)
-                                .map_err(text)?;
+                            let page =
+                                self.client.canonical_event_page(&id, 0, 30).map_err(text)?;
                             if page.events.is_empty() {
                                 "暂无会话事件".into()
                             } else {
                                 page.events
                                     .iter()
-                                    .map(|item| format!("#{:<4} {}", item.sequence, item.event_type))
+                                    .map(|item| {
+                                        format!("#{:<4} {}", item.sequence, item.event_type)
+                                    })
                                     .collect::<Vec<_>>()
                                     .join("\n")
                             }
@@ -895,6 +932,44 @@ pub(crate) struct Ui {
 }
 
 impl Ui {
+    fn open_settings(&mut self, daemon: &MainDaemon, dialogs: &mut DaemonDialogTargets<'_>) {
+        dialogs
+            .dialog_stack
+            .activate(crate::dialogs::DialogId::Settings);
+        let mut dialog =
+            crate::view::SettingsDialog::with_daemon(0, daemon.client.endpoint().to_owned());
+        dialog.daemon.loading = true;
+        *dialogs.settings_dialog = Some(dialog);
+        let _ = self.dispatch(daemon, Command::DaemonStatus);
+        if !self.settings_loaded {
+            let _ = self.dispatch(daemon, Command::LoadSettings);
+        }
+    }
+
+    fn apply_daemon_action(
+        &mut self,
+        daemon: &MainDaemon,
+        action: crate::settings::DaemonAction,
+        settings: &mut Option<crate::view::SettingsDialog>,
+        workspace: &std::path::Path,
+    ) {
+        let Some(dialog) = settings.as_mut() else {
+            return;
+        };
+        dialog.daemon.error = None;
+        dialog.daemon.loading = true;
+        let command = match action {
+            crate::settings::DaemonAction::Refresh => Command::DaemonStatus,
+            crate::settings::DaemonAction::Restart => {
+                Command::RestartDaemon(workspace.to_path_buf())
+            }
+            crate::settings::DaemonAction::Stop { stop_running } => {
+                Command::StopDaemon { stop_running }
+            }
+        };
+        let _ = self.dispatch(daemon, command);
+    }
+
     fn dispatch_git(
         &mut self,
         daemon: &MainDaemon,
@@ -928,6 +1003,7 @@ impl Ui {
         cached: &mut Option<(SessionId, SessionProjection)>,
         status: &mut String,
         notice: &mut Option<String>,
+        settings_dialog: &mut Option<crate::view::SettingsDialog>,
         right: &mut crate::right_panel::RightPanel,
         sidebar: &mut crate::view::SidebarState,
         context: &mut Option<crate::view::ContextDialog>,
@@ -1012,6 +1088,59 @@ impl Ui {
                         && model != "-"
                     {
                         *model_override = model.to_owned();
+                    }
+                }
+                Ok(Reply::DaemonStatus(result)) => {
+                    changed = true;
+                    if let Some(dialog) = settings_dialog.as_mut() {
+                        dialog.daemon.loading = false;
+                        match *result {
+                            Ok(status) => {
+                                dialog.daemon.error = None;
+                                dialog.daemon.active_runs = status.active_runs.len();
+                                dialog.daemon.waiting_sessions = status.waiting_sessions.len();
+                                dialog.daemon.interrupted_requests =
+                                    status.interrupted_requests.len();
+                            }
+                            Err(error) => dialog.daemon.error = Some(error),
+                        }
+                    }
+                }
+                Ok(Reply::DaemonRestarted(result)) => {
+                    changed = true;
+                    match result {
+                        Ok(()) => {
+                            *status = "daemon 已重启；请重新打开界面".to_owned();
+                            return DrainResult {
+                                exit: true,
+                                changed: true,
+                            };
+                        }
+                        Err(error) => {
+                            if let Some(dialog) = settings_dialog.as_mut() {
+                                dialog.daemon.loading = false;
+                                dialog.daemon.error = Some(error.clone());
+                            }
+                            *status = error;
+                        }
+                    }
+                }
+                Ok(Reply::DaemonStopped(result)) => {
+                    changed = true;
+                    match result {
+                        Ok(()) => {
+                            return DrainResult {
+                                exit: true,
+                                changed: true,
+                            };
+                        }
+                        Err(error) => {
+                            if let Some(dialog) = settings_dialog.as_mut() {
+                                dialog.daemon.loading = false;
+                                dialog.daemon.error = Some(error.clone());
+                            }
+                            *status = error;
+                        }
                     }
                 }
                 Ok(Reply::GitPanel(id, result)) => {
@@ -1139,7 +1268,7 @@ impl Ui {
         context: &mut Option<crate::view::ContextDialog>,
         git_dialog: &mut Option<crate::view::GitDialog>,
         slash_selected: &mut usize,
-        dialogs: DaemonDialogTargets<'_>,
+        mut dialogs: DaemonDialogTargets<'_>,
     ) {
         use crate::view::{HintAction, Hit, MODE_OPTIONS, MobileDrawer};
         use crossterm::event::{
@@ -1149,11 +1278,7 @@ impl Ui {
             return;
         }
         let quit = crate::global_quit(&event);
-        if !quit
-            && !self.confirm_exit
-            && !self.switching
-            && question.is_none()
-        {
+        if !quit && !self.confirm_exit && !self.switching && question.is_none() {
             let hit_for_dialog = match &event {
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
                     hits.hit(mouse.column, mouse.row)
@@ -1205,7 +1330,8 @@ impl Ui {
                 if let Some(code) = key_for_dialog
                     && let Some(action) = crate::settings::InputAction::key(code)
                 {
-                    crate::settings::dispatch_input(
+                    let mut daemon_action = None;
+                    crate::settings::dispatch_input_with(
                         action,
                         dialogs.top_dialog,
                         dialogs.settings_dialog,
@@ -1214,11 +1340,21 @@ impl Ui {
                         dialogs.preferences,
                         values,
                         status,
+                        &mut daemon_action,
                     );
+                    if let Some(action) = daemon_action {
+                        self.apply_daemon_action(
+                            daemon,
+                            action,
+                            dialogs.settings_dialog,
+                            workspace,
+                        );
+                    }
                     return;
                 }
+                let mut daemon_action = None;
                 if hit_for_dialog.is_some()
-                    && crate::settings::dispatch_pointer(
+                    && crate::settings::dispatch_pointer_with(
                         hit_for_dialog.as_ref(),
                         dialogs.top_dialog,
                         dialogs.settings_dialog,
@@ -1227,8 +1363,17 @@ impl Ui {
                         dialogs.preferences,
                         values,
                         status,
+                        &mut daemon_action,
                     )
                 {
+                    if let Some(action) = daemon_action {
+                        self.apply_daemon_action(
+                            daemon,
+                            action,
+                            dialogs.settings_dialog,
+                            workspace,
+                        );
+                    }
                     return;
                 }
                 if key_for_dialog.is_some() || hit_for_dialog.is_some() {
@@ -1615,18 +1760,7 @@ impl Ui {
                     .clone()
                     .map(|id| Command::GitPanel(id, git::Request::Open)),
                 (_, Some(Hit::SidebarSettings)) => {
-                    dialogs
-                        .dialog_stack
-                        .activate(crate::dialogs::DialogId::Settings);
-                    *dialogs.settings_dialog = Some(crate::view::SettingsDialog {
-                        page: 0,
-                        selected: 0,
-                        fullscreen: false,
-                        minimized: false,
-                    });
-                    if !self.settings_loaded {
-                        let _ = self.dispatch(daemon, Command::LoadSettings);
-                    }
+                    self.open_settings(daemon, &mut dialogs);
                     None
                 }
                 (_, Some(Hit::ToggleApprove)) => {
@@ -1641,12 +1775,7 @@ impl Ui {
                     dialogs
                         .dialog_stack
                         .activate(crate::dialogs::DialogId::Settings);
-                    *dialogs.settings_dialog = Some(crate::view::SettingsDialog {
-                        page: 2,
-                        selected: 0,
-                        fullscreen: false,
-                        minimized: false,
-                    });
+                    *dialogs.settings_dialog = Some(crate::view::SettingsDialog::new(2));
                     if !self.settings_loaded {
                         let _ = self.dispatch(daemon, Command::LoadSettings);
                     }
@@ -1725,18 +1854,7 @@ impl Ui {
                             }
                         }
                         "settings" if args.is_empty() => {
-                            dialogs
-                                .dialog_stack
-                                .activate(crate::dialogs::DialogId::Settings);
-                            *dialogs.settings_dialog = Some(crate::view::SettingsDialog {
-                                page: 0,
-                                selected: 0,
-                                fullscreen: false,
-                                minimized: false,
-                            });
-                            if !self.settings_loaded {
-                                let _ = self.dispatch(daemon, Command::LoadSettings);
-                            }
+                            self.open_settings(daemon, &mut dialogs);
                             None
                         }
                         "settings" => {
@@ -1758,7 +1876,9 @@ impl Ui {
                         }
                         "theme" => {
                             if args.is_empty() {
-                                dialogs.dialog_stack.activate(crate::dialogs::DialogId::Theme);
+                                dialogs
+                                    .dialog_stack
+                                    .activate(crate::dialogs::DialogId::Theme);
                                 *dialogs.theme_dialog = Some(crate::open_theme_dialog());
                             } else {
                                 match crate::theme::ThemePref::parse(args) {
@@ -1781,7 +1901,9 @@ impl Ui {
                                 *permission = mode;
                                 *status = crate::i18n::permission_changed(mode);
                             } else {
-                                *status = "可用权限模式：default、acceptEdits、plan、bypassPermissions".into();
+                                *status =
+                                    "可用权限模式：default、acceptEdits、plan、bypassPermissions"
+                                        .into();
                             }
                             None
                         }
@@ -1852,10 +1974,8 @@ impl Ui {
                                     .dialog_stack
                                     .activate(crate::dialogs::DialogId::Settings);
                                 *dialogs.settings_dialog = Some(crate::view::SettingsDialog {
-                                    page: 2,
                                     selected: usize::from(name == "model"),
-                                    fullscreen: false,
-                                    minimized: false,
+                                    ..crate::view::SettingsDialog::new(2)
                                 });
                                 if !self.settings_loaded {
                                     let _ = self.dispatch(daemon, Command::LoadSettings);
@@ -1954,7 +2074,8 @@ impl Ui {
                             dialogs
                                 .dialog_stack
                                 .activate(crate::dialogs::DialogId::Harness);
-                            *dialogs.harness_dialog = Some(crate::view::HarnessDialog::new(current));
+                            *dialogs.harness_dialog =
+                                Some(crate::view::HarnessDialog::new(current));
                             None
                         }
                         "harness" => match blora_types::HarnessKind::all()
@@ -2064,4 +2185,48 @@ fn hits_for_event(
 
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+fn restart_daemon(client: &DaemonClient, workspace: &std::path::Path) -> Result<(), String> {
+    let home = client
+        .home()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| "无法确定 daemon 数据目录".to_owned())?;
+    client.stop_daemon(false).map_err(text)?;
+    let discovery = home.join("daemon.json");
+    let deadline = Instant::now() + Duration::from_secs(35);
+    while discovery.exists() {
+        if Instant::now() >= deadline {
+            return Err("daemon 未能在 35 秒内停止".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The process removes discovery before releasing the home lock.
+    std::thread::sleep(Duration::from_millis(200));
+    let executable = std::env::current_exe().map_err(text)?;
+    let mut last_error = String::new();
+    for _ in 0..3 {
+        let output = std::process::Command::new(&executable)
+            .arg("--home")
+            .arg(&home)
+            .arg("--workspace")
+            .arg(workspace)
+            .arg("daemon")
+            .arg("start")
+            .arg("--background")
+            .arg("--bind")
+            .arg("127.0.0.1:0")
+            .output()
+            .map_err(text)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        last_error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Err(if last_error.is_empty() {
+        "重启 daemon 失败".to_owned()
+    } else {
+        format!("重启 daemon 失败：{last_error}")
+    })
 }
