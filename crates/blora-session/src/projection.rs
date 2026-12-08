@@ -211,6 +211,47 @@ mod tests {
     }
 
     #[test]
+    fn run_failure_is_visible_in_the_transcript() {
+        let session_id = SessionId::generate();
+        let created = envelope(
+            &session_id,
+            1,
+            KnownPayload::SessionCreated(SessionCreated {
+                title: None,
+                workspace_path: "/tmp/ws".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            }),
+        );
+        let run_id = RunId::generate();
+        let mut run_event = envelope(
+            &session_id,
+            2,
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: None,
+            }),
+        );
+        run_event.run_id = Some(run_id.clone());
+        let mut failed = envelope(
+            &session_id,
+            3,
+            KnownPayload::RunFailed(blora_events::RunFailed {
+                error: "provider error: HTTP 404".to_owned(),
+            }),
+        );
+        failed.run_id = Some(run_id);
+
+        let projection = rebuild(&[created, run_event, failed]).unwrap();
+        assert!(projection.transcript.iter().any(|item| matches!(
+            item,
+            TranscriptItem::System { summary, .. }
+                if summary == "run failed: provider error: HTTP 404"
+        )));
+    }
+
+    #[test]
     fn unknown_events_do_not_break_replay() {
         let session_id = SessionId::generate();
         let created = envelope(

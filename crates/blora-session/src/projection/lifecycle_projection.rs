@@ -22,6 +22,12 @@ pub(super) fn apply_lifecycle_event(
         projection.pending_input = None;
     }
     apply_run_transition(projection, event, payload)?;
+    if let KnownPayload::RunFailed(failed) = payload {
+        projection.transcript.push(TranscriptItem::System {
+            summary: format!("run failed: {}", failed.error),
+            event_id: event.event_id.clone(),
+        });
+    }
     if matches!(
         payload,
         KnownPayload::ContextCompactionCompleted(_) | KnownPayload::CheckpointCreated(_)

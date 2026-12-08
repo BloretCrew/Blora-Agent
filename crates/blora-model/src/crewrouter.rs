@@ -44,10 +44,7 @@ impl CrewRouterProvider {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
     ) -> Result<Completion> {
-        let url = format!(
-            "{}/chat/completions",
-            self.connection.base_url.trim_end_matches('/')
-        );
+        let url = chat_completions_url(&self.connection.base_url);
         let response = http::agent()
             .post(&url)
             .set(
@@ -65,5 +62,39 @@ impl CrewRouterProvider {
             .map(str::to_owned);
         let _signature = response.header("x-crewrouter-signature").map(str::to_owned);
         openai::parse_sse(BufReader::new(response.into_reader()), cancel, on_event)
+    }
+}
+
+fn chat_completions_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if base.ends_with("/v1") || base.contains("/v1/") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chat_completions_url;
+
+    #[test]
+    fn instance_root_uses_the_versioned_gateway_path() {
+        assert_eq!(
+            chat_completions_url("https://router.example.com"),
+            "https://router.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://router.example.com/"),
+            "https://router.example.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn versioned_base_is_not_duplicated() {
+        assert_eq!(
+            chat_completions_url("https://router.example.com/v1"),
+            "https://router.example.com/v1/chat/completions"
+        );
     }
 }
