@@ -2366,6 +2366,39 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_and_tools_fold_into_one_activity_line() {
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::Reasoning {
+            text: "先看看项目结构".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "search".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: Some("{\"pattern\":\"foo\"}".to_owned()),
+            output: None,
+            call_id: None,
+            attachments: Vec::new(),
+        });
+        let area = Rect::new(0, 0, 78, 8);
+        let rendered =
+            transcript_lines(&projection, None, false, true, 78, "you", &Theme::current());
+        let text = rendered
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(rendered.lines.len(), 1, "{text}");
+        assert!(text.contains("搜索了 1 次"), "{text}");
+        assert!(text.contains("思考过程 7 字"), "{text}");
+        let rows = tool_summary_hit_rows(&rendered.marks, rendered.lines.len(), area, 0);
+        assert_eq!(rows.len(), 1, "{text}");
+        assert_eq!(rows[0].1, vec![1]);
+    }
+
+    #[test]
     fn transcript_cache_keeps_layout_until_content_inputs_change() {
         let mut projection = SessionProjection::new();
         projection.transcript.push(TranscriptItem::User {

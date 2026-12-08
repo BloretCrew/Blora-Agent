@@ -372,6 +372,132 @@ fn image_path_token(line: &str) -> Option<&str> {
     Some(rest[..end].trim_end_matches(|ch: char| matches!(ch, ',' | ')' | ']' | '.')))
 }
 
+/// Reasoning and tool calls form one collapsible block so each round of
+/// thinking and tool use costs a single transcript line.
+fn is_activity(item: &TranscriptItem) -> bool {
+    matches!(
+        item,
+        TranscriptItem::Tool { .. } | TranscriptItem::Reasoning { .. }
+    )
+}
+
+fn push_activity_group(
+    out: &mut Vec<Line<'static>>,
+    marks: &mut Vec<ToolSummaryMark>,
+    group: &[(usize, &TranscriptItem)],
+    show_reasoning: bool,
+    width: usize,
+    theme: &Theme,
+) {
+    let tools = group
+        .iter()
+        .filter(|(_, item)| matches!(item, TranscriptItem::Tool { .. }))
+        .copied()
+        .collect::<Vec<_>>();
+    let reasoning = group
+        .iter()
+        .filter_map(|(_, item)| match item {
+            TranscriptItem::Reasoning { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let words = reasoning
+        .iter()
+        .map(|text| text.chars().filter(|ch| !ch.is_whitespace()).count())
+        .sum::<usize>();
+
+    if show_reasoning {
+        for (index, text) in reasoning.iter().enumerate() {
+            if index > 0 {
+                out.push(Line::default());
+            }
+            push_expanded_reasoning(out, text, width, theme);
+        }
+        if !tools.is_empty() {
+            if !reasoning.is_empty() && !out.is_empty() {
+                out.push(Line::default());
+            }
+            push_tool_summary(out, marks, &tools, None, theme);
+        }
+        return;
+    }
+
+    if tools.is_empty() {
+        out.push(Line::from(vec![Span::styled(
+            format!(
+                "  ◇ {} · {words} {}",
+                crate::i18n::tr("reasoning.label", "思考过程"),
+                crate::i18n::tr("reasoning.chars", "字"),
+            ),
+            theme.fg(theme.text_dim).add_modifier(Modifier::ITALIC),
+        )]));
+        return;
+    }
+
+    push_tool_summary(out, marks, &tools, Some(words), theme);
+}
+
+fn push_expanded_reasoning(out: &mut Vec<Line<'static>>, text: &str, width: usize, theme: &Theme) {
+    out.push(Line::from(vec![Span::styled(
+        format!("  {}", crate::i18n::tr("reasoning.label", "思考过程")),
+        theme.mute().add_modifier(Modifier::ITALIC),
+    )]));
+    let body_width = width.saturating_sub(4).max(8);
+    for line in wrap_text(text, body_width) {
+        out.push(Line::from(vec![
+            Span::styled("  │ ", theme.mute()),
+            Span::styled(line, theme.mute().add_modifier(Modifier::ITALIC)),
+        ]));
+    }
+}
+
+fn push_tool_summary(
+    out: &mut Vec<Line<'static>>,
+    marks: &mut Vec<ToolSummaryMark>,
+    group: &[(usize, &TranscriptItem)],
+    reasoning_words: Option<usize>,
+    theme: &Theme,
+) {
+    let items = group.iter().map(|(_, item)| *item).collect::<Vec<_>>();
+    let mut summary = blora_session::summarize_tool_run(&items, false);
+    if let Some(words) = reasoning_words.filter(|words| *words > 0) {
+        let body = summary.trim_end_matches('。');
+        summary = format!(
+            "{body}，{} {words} {}。",
+            crate::i18n::tr("reasoning.label", "思考过程"),
+            crate::i18n::tr("reasoning.chars", "字"),
+        );
+    }
+    let failed = group.iter().any(|(_, item)| {
+        matches!(item, TranscriptItem::Tool { status, .. } if status == "failed" || status == "error")
+    });
+    let running = group.iter().any(|(_, item)| {
+        matches!(item, TranscriptItem::Tool { status, .. } if status == "running" || status == "requested")
+    });
+    let (icon, color) = if failed {
+        ("✕ ", theme.rust)
+    } else if running {
+        ("⋯ ", theme.amber)
+    } else {
+        ("✓ ", theme.sage)
+    };
+    marks.push(ToolSummaryMark {
+        line: out.len(),
+        width: summary.width(),
+        indices: group.iter().map(|(item_index, _)| *item_index).collect(),
+    });
+    let chip = theme.bg_raised;
+    let cap = if theme.painted() { "▐" } else { " " };
+    let end_cap = if theme.painted() { "▌" } else { " " };
+    out.push(Line::from(vec![
+        Span::styled(cap, theme.fg(chip)),
+        Span::styled(icon, theme.fg(color).bg(chip)),
+        Span::styled(summary, theme.fg(theme.text_dim).bg(chip)),
+        Span::styled(" ", theme.fg(theme.text).bg(chip)),
+        Span::styled(end_cap, theme.fg(chip)),
+    ]));
+}
+
 pub(super) fn transcript_lines(
     projection: &SessionProjection,
     search: Option<&str>,
@@ -406,43 +532,20 @@ pub(super) fn transcript_lines(
         if !out.is_empty() {
             out.push(Line::default());
         }
-        if matches!(visible[index].1, TranscriptItem::Tool { .. }) {
+        if is_activity(visible[index].1) {
             let start = index;
             index += 1;
-            while index < visible.len() && matches!(visible[index].1, TranscriptItem::Tool { .. }) {
+            while index < visible.len() && is_activity(visible[index].1) {
                 index += 1;
             }
-            let group = &visible[start..index];
-            let items = group.iter().map(|(_, item)| *item).collect::<Vec<_>>();
-            let summary = blora_session::summarize_tool_run(&items, false);
-            let failed = group.iter().any(|(_, item)| {
-                matches!(item, TranscriptItem::Tool { status, .. } if status == "failed" || status == "error")
-            });
-            let running = group.iter().any(|(_, item)| {
-                matches!(item, TranscriptItem::Tool { status, .. } if status == "running" || status == "requested")
-            });
-            let (icon, color) = if failed {
-                ("✕ ", theme.rust)
-            } else if running {
-                ("⋯ ", theme.amber)
-            } else {
-                ("✓ ", theme.sage)
-            };
-            marks.push(ToolSummaryMark {
-                line: out.len(),
-                width: summary.width(),
-                indices: group.iter().map(|(item_index, _)| *item_index).collect(),
-            });
-            let chip = theme.bg_raised;
-            let cap = if theme.painted() { "▐" } else { " " };
-            let end_cap = if theme.painted() { "▌" } else { " " };
-            out.push(Line::from(vec![
-                Span::styled(cap, theme.fg(chip)),
-                Span::styled(icon, theme.fg(color).bg(chip)),
-                Span::styled(summary, theme.fg(theme.text_dim).bg(chip)),
-                Span::styled(" ", theme.fg(theme.text).bg(chip)),
-                Span::styled(end_cap, theme.fg(chip)),
-            ]));
+            push_activity_group(
+                &mut out,
+                &mut marks,
+                &visible[start..index],
+                show_reasoning,
+                width,
+                theme,
+            );
             continue;
         }
         let item = visible[index].1;
@@ -477,52 +580,9 @@ pub(super) fn transcript_lines(
                     theme,
                 );
             }
-            TranscriptItem::Tool {
-                name,
-                status,
-                arguments,
-                output,
-                attachments,
-                ..
-            } => {
-                let (color, icon) = if status == "failed" || status == "error" {
-                    (theme.rust, "✗ ")
-                } else if status == "running" || status == "requested" {
-                    (theme.amber, "◔ ")
-                } else {
-                    (theme.sage, "✓ ")
-                };
-                out.push(Line::from(vec![
-                    Span::styled("┃ ", theme.fg(color)),
-                    Span::styled(icon, theme.fg(color)),
-                    Span::styled(name.clone(), theme.fg(color).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!(" · {status}"), theme.mute()),
-                ]));
-                let body_width = width.saturating_sub(2).max(8);
-                if let Some(arguments) = arguments {
-                    for line in wrap_text(arguments, body_width).into_iter().take(3) {
-                        out.push(Line::from(vec![
-                            Span::styled("│ ", theme.fg(theme.hairline)),
-                            Span::styled(line, theme.mute()),
-                        ]));
-                    }
-                }
-                if let Some(output) = output {
-                    for line in wrap_text(output, body_width).into_iter().take(12) {
-                        let mut spans = vec![Span::styled("│ ", theme.fg(theme.hairline))];
-                        spans.extend(highlight_spans(&line, needle.as_deref(), theme));
-                        out.push(Line::from(spans));
-                    }
-                }
-                for attachment in attachments {
-                    out.push(Line::from(vec![
-                        Span::styled("│ ", theme.fg(theme.hairline)),
-                        Span::styled(
-                            format!("[{}] {}", attachment.kind, attachment.path),
-                            theme.mute(),
-                        ),
-                    ]));
-                }
+            TranscriptItem::Tool { .. } => {
+                // Tool runs and reasoning are rendered together by the
+                // activity group above.
             }
             TranscriptItem::System { summary, .. } => {
                 if !summary.starts_with("checkpoint.") && !summary.starts_with("approval required:")
@@ -533,30 +593,8 @@ pub(super) fn transcript_lines(
                     ]));
                 }
             }
-            TranscriptItem::Reasoning { text, .. } => {
-                let body_width = width.saturating_sub(4).max(8);
-                if show_reasoning {
-                    out.push(Line::from(vec![Span::styled(
-                        format!("  {}", crate::i18n::tr("reasoning.label", "思考过程")),
-                        theme.mute().add_modifier(Modifier::ITALIC),
-                    )]));
-                    for line in wrap_text(text, body_width) {
-                        out.push(Line::from(vec![
-                            Span::styled("  │ ", theme.mute()),
-                            Span::styled(line, theme.mute().add_modifier(Modifier::ITALIC)),
-                        ]));
-                    }
-                } else {
-                    let words = text.chars().filter(|ch| !ch.is_whitespace()).count();
-                    out.push(Line::from(vec![Span::styled(
-                        format!(
-                            "  ◇ {} · {words} {}",
-                            crate::i18n::tr("reasoning.label", "思考过程"),
-                            crate::i18n::tr("reasoning.chars", "字"),
-                        ),
-                        theme.fg(theme.text_dim).add_modifier(Modifier::ITALIC),
-                    )]));
-                }
+            TranscriptItem::Reasoning { .. } => {
+                // Folded into the activity group above.
             }
             TranscriptItem::Question {
                 question,
