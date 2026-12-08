@@ -2752,6 +2752,45 @@ mod tests {
     }
 
     #[test]
+    fn crewrouter_picker_exposes_clickable_back_control_after_team_stage() {
+        let mut dialog = sample_crewrouter_dialog();
+        let (_, team_hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+        assert!(team_hits.crew_back.is_none());
+
+        for nav in [CrewNav::Providers, CrewNav::Models] {
+            dialog.crew_nav = nav;
+            let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+            let back = hits.crew_back.expect("back control is clickable");
+            assert_eq!(hits.hit(back.x, back.y), Some(Hit::CrewBack));
+            assert!(
+                lines.iter().any(|line| flatten(line).contains("返回")),
+                "back label is rendered"
+            );
+        }
+    }
+
+    #[test]
+    fn crewrouter_confirmation_exposes_clickable_confirm_and_cancel() {
+        let mut dialog = sample_crewrouter_dialog();
+        dialog.crew_nav = CrewNav::Models;
+        dialog.confirmation = Some(RoutingConfirmation {
+            model_id: "gpt-one".to_owned(),
+            queue: vec!["gpt-one".to_owned(), "gpt-two".to_owned()],
+            key_name: "work".to_owned(),
+            key_id: "key-1".to_owned(),
+            harness: None,
+        });
+        let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+        let confirm = hits.provider_confirm.expect("confirm button is clickable");
+        let cancel = hits.provider_cancel.expect("cancel button is clickable");
+        assert_eq!(hits.hit(confirm.x, confirm.y), Some(Hit::ProviderConfirm));
+        assert_eq!(hits.hit(cancel.x, cancel.y), Some(Hit::ProviderCancel));
+        let text = lines.iter().map(|line| flatten(line)).collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line.contains("确认更新")));
+        assert!(text.iter().any(|line| line.contains("取消")));
+    }
+
+    #[test]
     fn provider_dialog_hover_highlights_row() {
         let dialog = sample_provider_dialog();
         let area = Rect::new(0, 0, 80, 24);

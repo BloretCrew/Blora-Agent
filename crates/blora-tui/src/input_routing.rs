@@ -403,7 +403,15 @@ pub(super) fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>)
             | (Some(DialogId::Tool), Some(Hit::ToolDetailRow(_)))
             | (
                 Some(DialogId::Provider),
-                Some(Hit::ProviderRow(_) | Hit::ProviderModelRow(_))
+                Some(
+                    Hit::ProviderRow(_)
+                        | Hit::ProviderModelRow(_)
+                        | Hit::CrewTeamRow(_)
+                        | Hit::CrewProviderRow(_)
+                        | Hit::CrewBack
+                        | Hit::ProviderConfirm
+                        | Hit::ProviderCancel
+                )
             )
             | (
                 Some(DialogId::AddProvider),
@@ -1112,6 +1120,15 @@ mod tests {
             Some(DialogId::Provider),
             Some(&view::Hit::ProviderRow(0))
         ));
+        for hit in [
+            view::Hit::CrewTeamRow(0),
+            view::Hit::CrewProviderRow(0),
+            view::Hit::CrewBack,
+            view::Hit::ProviderConfirm,
+            view::Hit::ProviderCancel,
+        ] {
+            assert!(dialog_accepts_hit(Some(DialogId::Provider), Some(&hit)));
+        }
         assert!(dialog_accepts_hit(
             Some(DialogId::Question),
             Some(&view::Hit::QuestionOption(0, 1))

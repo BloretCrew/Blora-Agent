@@ -40,6 +40,8 @@ pub(super) enum PointerAction {
     SetupCrew,
     Login,
     AwaitCrewConfirmation,
+    ConfirmCrew,
+    CancelCrew,
     CommitModel,
 }
 
@@ -66,7 +68,10 @@ pub(super) fn dispatch_pointer(
         hit @ (view::Hit::ProviderRow(_)
         | view::Hit::ProviderModelRow(_)
         | view::Hit::CrewProviderRow(_)
-        | view::Hit::CrewTeamRow(_)),
+        | view::Hit::CrewTeamRow(_)
+        | view::Hit::CrewBack
+        | view::Hit::ProviderConfirm
+        | view::Hit::ProviderCancel),
     ) = hit
     else {
         return false;
@@ -98,7 +103,18 @@ pub(super) fn dispatch_pointer(
                 .load_models(dialog, team, provider, context.scope);
         }
         Some(PointerAction::AwaitCrewConfirmation) => {
-            *context.status = "CrewRouter 模型已选中，请按 Enter 确认更新队列".to_owned();
+            *context.status = "CrewRouter 模型已选中，请确认更新队列".to_owned();
+        }
+        Some(PointerAction::ConfirmCrew) => {
+            if let Some(message) =
+                confirm_pending_route(context.dialog, context.runtime, context.session_id)
+            {
+                *context.status = message;
+            }
+        }
+        Some(PointerAction::CancelCrew) => {
+            dialog.confirmation = None;
+            *context.status = "已取消 CrewRouter 路由变更".to_owned();
         }
         Some(PointerAction::CommitModel) => {
             if let Some(message) = commit_owned_provider_dialog(
@@ -187,6 +203,14 @@ pub(super) fn pointer_action(
         Hit::ProviderModelRow(index) => {
             if click {
                 if dialog.is_crewrouter() {
+                    let unavailable = dialog
+                        .filtered_crew_models()
+                        .nth(index)
+                        .is_some_and(|model| !model.provider_enabled || model.is_hidden);
+                    if unavailable {
+                        dialog.error = Some("该模型已停用或隐藏，无法切换".to_owned());
+                        return Some(PointerAction::Stay);
+                    }
                     if !dialog.select_crew_model(index) {
                         return Some(PointerAction::Stay);
                     }
@@ -202,6 +226,27 @@ pub(super) fn pointer_action(
                 PointerAction::Stay
             } else {
                 dialog.select_model(index);
+                PointerAction::Stay
+            }
+        }
+        Hit::CrewBack => {
+            if click && dialog.is_crewrouter() {
+                crew_back_action(dialog);
+                dialog.error = None;
+            }
+            PointerAction::Stay
+        }
+        Hit::ProviderConfirm => {
+            if click && dialog.confirmation.is_some() {
+                PointerAction::ConfirmCrew
+            } else {
+                PointerAction::Stay
+            }
+        }
+        Hit::ProviderCancel => {
+            if click && dialog.confirmation.is_some() {
+                PointerAction::CancelCrew
+            } else {
                 PointerAction::Stay
             }
         }
@@ -1094,6 +1139,69 @@ mod escape_tests {
             })
         );
         assert_eq!(dialog.crew_nav, CrewNav::Models);
+    }
+
+    #[test]
+    fn crew_pointer_back_and_confirmation_controls_are_click_only() {
+        let mut dialog = dialog();
+        dialog.crew_library = Some(library());
+        dialog.crew_nav = CrewNav::Models;
+        dialog.crew_filter = "model".to_owned();
+
+        let back = crate::view::Hit::CrewBack;
+        assert_eq!(
+            pointer_action(&mut dialog, &back, false),
+            Some(PointerAction::Stay)
+        );
+        assert_eq!(dialog.crew_nav, CrewNav::Models);
+
+        assert_eq!(
+            pointer_action(&mut dialog, &back, true),
+            Some(PointerAction::Stay)
+        );
+        assert_eq!(dialog.crew_nav, CrewNav::Providers);
+        assert!(dialog.crew_filter.is_empty());
+
+        assert_eq!(
+            pointer_action(&mut dialog, &back, true),
+            Some(PointerAction::Stay)
+        );
+        assert_eq!(dialog.crew_nav, CrewNav::Teams);
+
+        dialog.confirmation = Some(crate::view::RoutingConfirmation {
+            model_id: "model".to_owned(),
+            queue: vec!["model".to_owned()],
+            key_name: "key".to_owned(),
+            key_id: "id".to_owned(),
+            harness: None,
+        });
+        assert_eq!(
+            pointer_action(&mut dialog, &crate::view::Hit::ProviderConfirm, false),
+            Some(PointerAction::Stay)
+        );
+        assert_eq!(
+            pointer_action(&mut dialog, &crate::view::Hit::ProviderConfirm, true),
+            Some(PointerAction::ConfirmCrew)
+        );
+        assert_eq!(
+            pointer_action(&mut dialog, &crate::view::Hit::ProviderCancel, true),
+            Some(PointerAction::CancelCrew)
+        );
+    }
+
+    #[test]
+    fn crew_pointer_rejects_hidden_models_without_starting_confirmation() {
+        let mut dialog = dialog();
+        dialog.crew_library = Some(library());
+        dialog.crew_nav = CrewNav::Models;
+        dialog.crew_library.as_mut().unwrap().teams[0].providers[0].models[0].is_hidden = true;
+
+        assert_eq!(
+            pointer_action(&mut dialog, &crate::view::Hit::ProviderModelRow(0), true),
+            Some(PointerAction::Stay)
+        );
+        assert!(dialog.confirmation.is_none());
+        assert!(dialog.error.is_some());
     }
 
     #[test]

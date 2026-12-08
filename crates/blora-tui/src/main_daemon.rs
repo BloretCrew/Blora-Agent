@@ -1607,7 +1607,30 @@ impl Ui {
                             );
                         }
                         Some(crate::provider_dialog::PointerAction::AwaitCrewConfirmation) => {
-                            *status = "CrewRouter 模型已选中，请按 Enter 确认更新队列".to_owned();
+                            *status = "CrewRouter 模型已选中，请确认更新队列".to_owned();
+                        }
+                        Some(crate::provider_dialog::PointerAction::ConfirmCrew) => {
+                            let Some(confirmation) = dialog.confirmation.take() else {
+                                return;
+                            };
+                            let model_id = confirmation.model_id;
+                            *dialogs.provider_dialog = None;
+                            if let Some(id) = self.active.clone() {
+                                *status = "正在更新 CrewRouter 模型路由…".to_owned();
+                                if let Err(error) =
+                                    self.dispatch(daemon, Command::CrewRoute(id, model_id))
+                                {
+                                    *status = format!("无法提交 CrewRouter 路由切换：{error}");
+                                }
+                            } else {
+                                *dialogs.provider = "crewrouter".to_owned();
+                                *dialogs.model = model_id;
+                                *status = "已切换为 CrewRouter".to_owned();
+                            }
+                        }
+                        Some(crate::provider_dialog::PointerAction::CancelCrew) => {
+                            dialog.confirmation = None;
+                            *status = "已取消 CrewRouter 路由变更".to_owned();
                         }
                         Some(crate::provider_dialog::PointerAction::CommitModel) => {
                             if let Some(option) = dialog.current() {

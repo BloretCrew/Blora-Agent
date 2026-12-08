@@ -72,6 +72,9 @@ pub struct HitMap {
     pub crew_team_rows: Vec<(Rect, usize)>,
     pub crew_provider_rows: Vec<(Rect, usize)>,
     pub crew_model_rows: Vec<(Rect, usize)>,
+    pub crew_back: Option<Rect>,
+    pub provider_confirm: Option<Rect>,
+    pub provider_cancel: Option<Rect>,
     pub tool_detail_rows: Vec<(Rect, usize)>,
     /// Catalog rows of the add-provider wizard.
     pub add_provider_rows: Vec<(Rect, usize)>,
@@ -219,6 +222,21 @@ impl HitMap {
             if contains(*rect, col, row) {
                 return Some(Hit::Slash(*idx));
             }
+        }
+        if self
+            .provider_confirm
+            .is_some_and(|rect| contains(rect, col, row))
+        {
+            return Some(Hit::ProviderConfirm);
+        }
+        if self
+            .provider_cancel
+            .is_some_and(|rect| contains(rect, col, row))
+        {
+            return Some(Hit::ProviderCancel);
+        }
+        if self.crew_back.is_some_and(|rect| contains(rect, col, row)) {
+            return Some(Hit::CrewBack);
         }
         for (rect, idx) in &self.crew_model_rows {
             if contains(*rect, col, row) {

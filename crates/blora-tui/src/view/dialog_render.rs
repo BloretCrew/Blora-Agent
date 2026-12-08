@@ -175,10 +175,63 @@ pub fn render_provider_dialog(
             .style(theme.base()),
             queue,
         );
+        let confirm_label = " 确认更新 ";
+        let confirm_width = confirm_label.width() as u16;
+        let confirm_rect = Rect::new(choices.x, choices.y, confirm_width, 1).intersection(choices);
+        let mut x = choices.x.saturating_add(confirm_width + 2);
+        let cancel_label = " 取消 ";
+        let cancel_width = cancel_label.width() as u16;
+        let cancel_rect = Rect::new(x, choices.y, cancel_width, 1).intersection(choices);
+        x = x.saturating_add(cancel_width + 2);
+
+        let confirm_hovered = pointer.is_some_and(|(col, row)| contains(confirm_rect, col, row));
+        let confirm_style = if confirm_hovered {
+            theme
+                .fg(theme.text)
+                .bg(theme.bg_select)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme
+                .fg(theme.accent)
+                .bg(theme.bg_raised)
+                .add_modifier(Modifier::BOLD)
+        };
         frame.render_widget(
-            Paragraph::new("Enter 确认更新 · Esc 取消".to_owned()).style(theme.mute()),
-            choices,
+            Paragraph::new(confirm_label).style(confirm_style),
+            confirm_rect,
         );
+        if confirm_rect.width == confirm_width {
+            hits.provider_confirm = Some(confirm_rect);
+        }
+
+        let cancel_hovered = pointer.is_some_and(|(col, row)| contains(cancel_rect, col, row));
+        let cancel_style = if cancel_hovered {
+            theme
+                .fg(theme.text)
+                .bg(theme.bg_select)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme.fg(theme.text_dim).bg(theme.bg_raised)
+        };
+        frame.render_widget(
+            Paragraph::new(cancel_label).style(cancel_style),
+            cancel_rect,
+        );
+        if cancel_rect.width == cancel_width {
+            hits.provider_cancel = Some(cancel_rect);
+        }
+
+        let hint_rect = Rect::new(x, choices.y, choices.right().saturating_sub(x), 1);
+        if hint_rect.width > 0 {
+            frame.render_widget(
+                Paragraph::new(ellipsize(
+                    " Enter 确认 · Esc 取消",
+                    usize::from(hint_rect.width),
+                ))
+                .style(theme.mute()),
+                hint_rect,
+            );
+        }
         return hits;
     }
     if crewrouter {
@@ -483,21 +536,53 @@ fn render_crewrouter_picker(
     let provider_name = provider.map_or("—", |provider| provider.name.as_str());
     let [crumb, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
     let crumb_text = match dialog.crew_nav {
-        CrewNav::Teams => format!(" CrewRouter  ›  {}  ›  选择 Team", team.name),
+        CrewNav::Teams => format!("CrewRouter  ›  {}  ›  选择 Team", team.name),
         CrewNav::Providers => {
-            format!(" CrewRouter  ›  {}  ›  选择供应商", team.name)
+            format!("CrewRouter  ›  {}  ›  选择供应商", team.name)
         }
         CrewNav::Models => {
             format!(
-                " CrewRouter  ›  {}  ›  {}  ›  选择模型",
+                "CrewRouter  ›  {}  ›  {}  ›  选择模型",
                 team.name, provider_name
             )
         }
     };
-    frame.render_widget(
-        Paragraph::new(ellipsize(&crumb_text, width)).style(theme.mute()),
-        crumb,
-    );
+    if dialog.crew_nav == CrewNav::Teams {
+        frame.render_widget(
+            Paragraph::new(ellipsize(&format!(" {crumb_text}"), width)).style(theme.mute()),
+            crumb,
+        );
+    } else {
+        let back_label = " ← 返回 ";
+        let back_width = back_label.width() as u16;
+        let back_rect = Rect::new(crumb.x, crumb.y, back_width.min(crumb.width), 1);
+        let back_hovered = pointer.is_some_and(|(col, row)| contains(back_rect, col, row));
+        let back_style = if back_hovered {
+            theme.fg(theme.text).bg(theme.bg_select)
+        } else {
+            theme.fg(theme.accent)
+        };
+        frame.render_widget(Paragraph::new(back_label).style(back_style), back_rect);
+        if back_rect.width == back_width {
+            hits.crew_back = Some(back_rect);
+        }
+        let rest_rect = Rect::new(
+            crumb.x.saturating_add(back_width),
+            crumb.y,
+            crumb.width.saturating_sub(back_width),
+            1,
+        );
+        if rest_rect.width > 0 {
+            frame.render_widget(
+                Paragraph::new(ellipsize(
+                    &format!(" {crumb_text}"),
+                    usize::from(rest_rect.width),
+                ))
+                .style(theme.mute()),
+                rest_rect,
+            );
+        }
+    }
     let filter_height = u16::from(dialog.crew_nav == CrewNav::Models);
     let [filter, list, hint_row] = Layout::vertical([
         Constraint::Length(filter_height),
@@ -792,12 +877,12 @@ fn render_crewrouter_hint(
         (format!(" {error}"), theme.fg(theme.rust))
     } else {
         let text = match dialog.crew_nav {
-            CrewNav::Teams => " ↑↓ 选择 Team · Enter 查看供应商 · Esc 关闭",
-            CrewNav::Providers => " ↑↓ 选择供应商 · Enter 查看模型 · Esc 返回 Team",
+            CrewNav::Teams => " ↑↓ 或点击选择 Team · Enter 查看供应商 · Esc 关闭",
+            CrewNav::Providers => " ↑↓ 或点击选择供应商 · Enter 查看模型 · Esc 返回 Team",
             CrewNav::Models if !dialog.crew_filter.is_empty() => {
                 " ↑↓ 选择 · 输入筛选 · Enter 使用 · Esc 清空筛选"
             }
-            CrewNav::Models => " ↑↓ 选择 · 输入筛选 · Enter 使用 · Esc 返回供应商",
+            CrewNav::Models => " ↑↓ 或点击选择 · 输入筛选 · Enter 使用 · Esc 返回供应商",
         };
         (text.to_owned(), theme.mute())
     };
