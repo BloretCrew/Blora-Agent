@@ -179,6 +179,10 @@ impl Worker {
 
     fn select(&mut self, id: SessionId) -> Result<(), String> {
         if self.attached.as_ref().is_some_and(|active| active.id == id) {
+            // Re-selecting the active session still needs a reply: the UI sets
+            // its switching flag when dispatching and only clears it on a
+            // reply. Without a forced view the whole UI stays blocked.
+            self.last_view = None;
             return self.update();
         }
         let snapshot = self.client.show_session(id.as_str()).map_err(text)?;

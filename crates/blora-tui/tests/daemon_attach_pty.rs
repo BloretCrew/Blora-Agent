@@ -1729,6 +1729,181 @@ fn agent_403_pty() {
     }
 }
 
+#[test]
+#[ignore = "requires cargo build -p blora-cli; clicks the active sidebar row before another session"]
+fn sidebar_click_after_active_row_still_switches_session() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap()
+        .join("blora");
+    let mut daemon = DaemonChild(
+        Command::new(&binary)
+            .arg("--home")
+            .arg(&home)
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(["daemon", "start", "--bind", "127.0.0.1:0"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let discovery = home.join("daemon.json");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !discovery.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not publish discovery"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&discovery).unwrap()).unwrap();
+    let endpoint = record["endpoint"].as_str().unwrap().to_owned();
+    let token = std::fs::read_to_string(home.join("daemon.control")).unwrap();
+    for title in ["alpha-session", "beta-session"] {
+        ureq::post(&format!("http://{endpoint}/api/sessions"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .send_json(serde_json::json!({
+                "title": title,
+                "workspace": workspace.display().to_string()
+            }))
+            .unwrap();
+    }
+
+    let pair = portable_pty::native_pty_system()
+        .openpty(PtySize {
+            rows: 30,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut command = CommandBuilder::new(&binary);
+    command.arg("--home");
+    command.arg(&home);
+    command.arg("--workspace");
+    command.arg(&workspace);
+    command.env("TERM", "xterm-256color");
+    let mut viewer = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(size) = reader.read(&mut buffer) {
+            if size == 0 || tx.send(buffer[..size].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut parser = vt100::Parser::new(30, 100, 0);
+    let drain = |parser: &mut vt100::Parser, duration: Duration| {
+        let until = Instant::now() + duration;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(bytes) => parser.process(&bytes),
+                Err(_) => break,
+            }
+        }
+    };
+    let wait_for = |needle: &str, parser: &mut vt100::Parser| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            drain(parser, Duration::from_millis(100));
+            if parser.screen().contents().contains(needle) {
+                return;
+            }
+        }
+        panic!("missing {needle:?}:\n{}", parser.screen().contents());
+    };
+    let header = |parser: &vt100::Parser| {
+        parser
+            .screen()
+            .contents()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    fn position(parser: &vt100::Parser, text: &str, nth: usize) -> (u16, u16) {
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        let mut seen = 0usize;
+        for row in 0..rows {
+            for col in 0..cols {
+                if screen
+                    .contents_between(row, col, row, cols)
+                    .starts_with(text)
+                {
+                    if seen == nth {
+                        return (col, row);
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        panic!("missing click target {text} #{nth}:\n{}", screen.contents());
+    }
+    let click = |writer: &mut Box<dyn Write + Send>, col: u16, row: u16| {
+        let escape = format!(
+            "\x1b[<0;{};{}M\x1b[<0;{};{}m",
+            col + 1,
+            row + 1,
+            col + 1,
+            row + 1
+        );
+        writer.write_all(escape.as_bytes()).unwrap();
+        writer.flush().unwrap();
+    };
+
+    wait_for("beta-session", &mut parser);
+    let title_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        drain(&mut parser, Duration::from_millis(100));
+        if header(&parser).contains("beta-session") {
+            break;
+        }
+        assert!(
+            Instant::now() < title_deadline,
+            "header never showed beta-session:\n{}",
+            parser.screen().contents()
+        );
+    }
+    let before = header(&parser);
+    // Click the already-active session first. This used to leave the UI in a
+    // permanent switching state because the worker sent no reply at all.
+    let (col, row) = position(&parser, "▸ beta-session", 0);
+    click(&mut writer, col, row);
+    drain(&mut parser, Duration::from_millis(800));
+    // The next click must still switch sessions.
+    let (col, row) = position(&parser, "alpha-session", 0);
+    click(&mut writer, col, row);
+    drain(&mut parser, Duration::from_secs(2));
+    let after = header(&parser);
+    eprintln!(
+        "BEFORE: {before}\nAFTER: {after}\n{}",
+        parser.screen().contents()
+    );
+    assert!(
+        after.contains("alpha-session"),
+        "sidebar click was ignored after selecting the active row: {after}"
+    );
+    viewer.kill().unwrap();
+    ureq::post(&format!("http://{endpoint}/daemon/stop"))
+        .set("X-Blora-Daemon-Control", &token)
+        .send_json(serde_json::json!({"stop_running":false}))
+        .ok();
+    let _ = daemon.0.wait();
+}
+
 fn send_to_pty(writer: &mut Box<dyn Write + Send>, bytes: &[u8]) {
     writer.write_all(bytes).unwrap();
     writer.flush().unwrap();
