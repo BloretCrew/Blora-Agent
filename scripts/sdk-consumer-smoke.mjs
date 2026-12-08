@@ -33,7 +33,7 @@ try {
   assert.ok(approvals.length >= 1);
   assert.ok((await session.events()).some(event => event.type === "tool.completed" && event.payload.tool === "shell" && event.payload.ok));
   await agent.close();
-  agent = await openAgent({ ...options, provider: { kind: "mock" } });
+  agent = await openAgent({ ...options, provider: { kind: "scripted", completions: [] } });
   const reopened = await agent.openSession(session.id);
   assert.equal((await reopened.events(0, { limit: 1 })).length, 1);
   assert.ok((await reopened.events()).some(event => event.type === "run.completed"));

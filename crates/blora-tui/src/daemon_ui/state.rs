@@ -384,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn session_input_shortcuts_reset_prompt_and_answer_with_mode_specific_mock_state() {
+    fn session_input_shortcuts_reset_prompt_and_answer_with_mode_specific_state() {
         let mut input_mode = InputMode::Answer;
 
         let mut pending_answer = Some("ask_1".to_owned());

@@ -85,7 +85,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> std::io::Result<String
 }
 
 /// A minimal OpenAI-compatible SSE endpoint so PTY tests exercise the real
-/// provider path instead of a built-in mock.
+/// provider path instead of a built-in fake.
 struct ScriptedModelServer {
     address: std::net::SocketAddr,
     stop: Arc<AtomicBool>,

@@ -82,7 +82,7 @@ const url = process.env.BLORA_TEST_URL || 'http://127.0.0.1:18787';
         await page.evaluate(view => { location.hash = `#/${view}`; }, view);
         await page.locator(`#view-${view}`).waitFor({ state: 'visible' });
       }
-      await page.evaluate(() => window.BloraWeb.store('blora-provider', 'mock'));
+      await page.evaluate(() => window.BloraWeb.store('blora-provider', 'openai'));
       await command('浏览器运行测试');
       await page.waitForFunction(() => window.BloraWeb.getState().session?.transcript?.some(row => row.kind === 'assistant'), { timeout: 20000 });
       assert.equal(await page.evaluate(() => window.BloraWeb.getState().sessionId), original);

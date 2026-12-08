@@ -6,10 +6,12 @@ import os
 import shlex
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
 BINARY = Path("target/debug/blora").resolve()
 
 
@@ -19,7 +21,18 @@ def run(root, locale):
     (project / "panel-marker.txt").write_text("FILE_PREVIEW_MARKER\n")
     (project / "directory").mkdir(exist_ok=True)
     (project / "directory" / "nested.txt").write_text("NESTED_MARKER\n")
-    env = dict(os.environ, BLORA_HOME=str(home), BLORA_PROVIDER="mock",
+    turns = root / f"turns-{locale}.json"
+    turns.write_text(json.dumps([{"text": "SIDE_REPLY"}, {"text": "MAIN_REPLY"}]))
+    port_file = root / f"port-{locale}"
+    server = subprocess.Popen([sys.executable, str(ROOT / "scripts/fake_openai.py"),
+                               str(port_file), str(turns)])
+    for _ in range(100):
+        if port_file.exists() and port_file.read_text():
+            break
+        time.sleep(0.05)
+    port = port_file.read_text()
+    env = dict(os.environ, BLORA_HOME=str(home), BLORA_PROVIDER="openai", BLORA_API_KEY="test",
+               BLORA_API_BASE=f"http://127.0.0.1:{port}/v1", BLORA_MODEL="fake-model",
                BLORA_LOCALE=locale, BLORA_TRANSLATION_BASE_URL="http://127.0.0.1:1",
                TERM="xterm-256color")
     subprocess.run([str(BINARY), "session", "create", "--workspace", str(project),
@@ -77,7 +90,7 @@ def run(root, locale):
         time.sleep(2)
         keys("Escape")
         assert "Main session" in screen(), screen()
-        literal("/provider mock")
+        literal("/provider openai")
         keys("Enter")
         literal("MAIN_DRAFT")
         click(label["files"])
@@ -158,6 +171,8 @@ def run(root, locale):
         print(f"PASS right panel {locale}: file preview, shell input/interrupt/cleanup, independent session and drafts, resizing")
     finally:
         subprocess.run(["tmux", "-S", socket, "kill-server"], capture_output=True)
+        server.terminate()
+        server.wait(timeout=5)
 
 
 with tempfile.TemporaryDirectory(prefix="blora-right-panel-") as directory:

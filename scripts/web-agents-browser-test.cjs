@@ -47,7 +47,7 @@ async function verifyAgents(browser, viewport, proxy) {
   try {
     await context.addInitScript(() => {
       localStorage.setItem('blora-web-onboarding-version', '1');
-      localStorage.setItem('blora-provider', 'mock');
+      localStorage.setItem('blora-provider', 'openai');
     });
     const page = await context.newPage();
     page.setDefaultTimeout(15000);

@@ -25,7 +25,9 @@ def text(output):
 def exercise(home, keys, expected, size=(100, 30)):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', size[1], size[0], 0, 0))
-    env = dict(os.environ, BLORA_HOME=str(home), TERM='xterm-256color', NO_COLOR='1', BLORA_PROVIDER='mock')
+    env = dict(os.environ, BLORA_HOME=str(home), TERM='xterm-256color', NO_COLOR='1',
+               BLORA_PROVIDER='openai', BLORA_API_KEY='test',
+               BLORA_API_BASE='http://127.0.0.1:1/v1', BLORA_MODEL='fake-model')
     proc = subprocess.Popen(['target/debug/blora'], stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True)
     os.close(slave)
     output = bytearray()

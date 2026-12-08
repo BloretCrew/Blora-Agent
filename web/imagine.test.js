@@ -9,7 +9,7 @@ const board = imagineBoard([
     kind: "tools",
     text: `.blora/images/${session}/${hash}.png image/png 16x9`,
   },
-  { kind: "routing", text: "openai → mock" },
+  { kind: "routing", text: "openai → anthropic" },
   { kind: "tools", text: "image API HTTP 401: unauthorized" },
 ]);
 

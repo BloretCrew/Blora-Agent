@@ -25,7 +25,10 @@ def check(root):
     env = dict(
         os.environ,
         BLORA_HOME=str(home),
-        BLORA_PROVIDER="mock",
+        BLORA_PROVIDER="openai",
+        BLORA_API_KEY="test",
+        BLORA_API_BASE="http://127.0.0.1:1/v1",
+        BLORA_MODEL="fake-model",
         BLORA_LOCALE="en",
         BLORA_TRANSLATION_BASE_URL="http://127.0.0.1:1",
         TERM="xterm-256color",

@@ -22,7 +22,9 @@ def plain(data):
 
 with tempfile.TemporaryDirectory(prefix="blora-canvas-tui-") as home:
     master, slave = pty.openpty()
-    env = dict(os.environ, BLORA_HOME=home, BLORA_PROVIDER="mock", TERM="xterm-256color", NO_COLOR="1")
+    env = dict(os.environ, BLORA_HOME=home, BLORA_PROVIDER="openai", BLORA_API_KEY="test",
+               BLORA_API_BASE="http://127.0.0.1:1/v1", BLORA_MODEL="fake-model",
+               TERM="xterm-256color", NO_COLOR="1")
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
     proc = subprocess.Popen(["target/debug/blora"], stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True)
     os.close(slave)

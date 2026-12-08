@@ -30,5 +30,5 @@ with TemporaryDirectory(prefix="blora-wheel-smoke-") as workspace:
         assert (Path(workspace) / "hello.txt").read_text(encoding="utf-8") == "managed runtime"
         assert any(event["type"] == "tool.completed" and event["payload"]["tool"] == "shell"
                    and event["payload"]["ok"] for event in session.events())
-    with open_agent(mode="managed", **options, provider={"kind": "mock"}) as resumed:
+    with open_agent(mode="managed", **options, provider={"kind": "scripted", "completions": []}) as resumed:
         assert any(event["type"] == "run.completed" for event in resumed.open_session(session.id).events())

@@ -12,11 +12,14 @@ import signal
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import time
 import unicodedata
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class Screen:
@@ -100,15 +103,27 @@ with tempfile.TemporaryDirectory(prefix="blora-session-tui-") as directory:
     workspace = root / "project"
     workspace.mkdir()
     binary = Path("target/debug/blora").resolve()
-    env = dict(os.environ, BLORA_HOME=str(home), BLORA_PROVIDER="mock", TERM="xterm-256color",
-               NO_COLOR="1", BLORA_LOCALE="zh-CN", BLORA_TRANSLATION_BASE_URL="http://127.0.0.1:1")
+    turns = root / "turns.json"
+    turns.write_text(json.dumps([{"text": "BODY_REPLY"}]))
+    port_file = root / "port"
+    server = subprocess.Popen([sys.executable, str(ROOT / "scripts/fake_openai.py"),
+                               str(port_file), str(turns)])
+    for _ in range(100):
+        if port_file.exists() and port_file.read_text():
+            break
+        time.sleep(0.05)
+    port = port_file.read_text()
+    env = dict(os.environ, BLORA_HOME=str(home), BLORA_PROVIDER="openai", BLORA_API_KEY="test",
+               BLORA_API_BASE=f"http://127.0.0.1:{port}/v1", BLORA_MODEL="fake-model",
+               TERM="xterm-256color", NO_COLOR="1", BLORA_LOCALE="zh-CN",
+               BLORA_TRANSLATION_BASE_URL="http://127.0.0.1:1")
 
     def cli(*args):
         return subprocess.check_output([str(binary), *args], cwd=workspace, env=env, text=True).strip()
 
     title_id = cli("session", "create", "--workspace", str(workspace), "--title", "标题目标Alpha")
     body_id = cli("session", "create", "--workspace", str(workspace), "--title", "正文目标Beta")
-    cli("run", "--session", body_id, "--mock", "bodyneedle 中文部署")
+    cli("run", "--session", body_id, "bodyneedle 中文部署")
     for n in range(18):
         cli("session", "create", "--workspace", str(workspace), "--title", f"ordinary-{n:02}")
     cli("session", "create", "--workspace", str(workspace), "--title", "CurrentSession")
@@ -218,3 +233,5 @@ with tempfile.TemporaryDirectory(prefix="blora-session-tui-") as directory:
             os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=5)
         os.close(master)
+        server.terminate()
+        server.wait(timeout=5)
