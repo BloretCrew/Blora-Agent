@@ -23,6 +23,35 @@ pub fn make_providers(name: &str) -> Vec<Box<dyn Provider>> {
     resolve_provider_chain(name, None)
 }
 
+/// Model a provider spec uses when the caller does not choose one.
+///
+/// Passport keeps its canonical model name even before login. Other providers
+/// report the default of the concrete provider they resolve to, so callers
+/// never need to invent a model name.
+#[must_use]
+pub fn default_model_for_provider(spec: &str) -> Option<String> {
+    let spec = spec.trim();
+    let resolved = if spec.is_empty() {
+        std::env::var("BLORA_PROVIDER").unwrap_or_else(|_| "blora".to_owned())
+    } else {
+        spec.to_owned()
+    };
+    let first = resolved.split(',').next().unwrap_or("").trim();
+    if first.is_empty() {
+        return None;
+    }
+    if is_passport_alias(first) {
+        return Some(crate::PASSPORT_MODEL_NAME.to_owned());
+    }
+    make_provider(first).default_model().map(str::to_owned)
+}
+
+/// Whether `name` selects Bloret PassPort.
+#[must_use]
+pub fn is_passport_provider(name: &str) -> bool {
+    is_passport_alias(name)
+}
+
 fn is_passport_alias(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -178,11 +207,15 @@ impl Provider for InvalidCrewRouterProvider {
 }
 
 fn saved_provider(saved: &blora_catalog::SavedProvider) -> Box<dyn Provider> {
-    let model = saved
-        .models
-        .first()
-        .map(|m| m.id.as_str())
-        .unwrap_or("gpt-4o-mini");
+    let Some(model) = saved.models.first().map(|model| model.id.clone()) else {
+        return Box::new(UnconfiguredProvider::new(
+            saved.id.clone(),
+            format!(
+                "供应商 {} 尚未获取模型列表，请重新选择并刷新模型",
+                saved.name
+            ),
+        ));
+    };
     let openai_base = blora_catalog::openai_base_candidates(&saved.base_url)
         .into_iter()
         .find(|base| base.ends_with("/v1"))
@@ -223,6 +256,12 @@ impl Provider for FallbackProvider {
             .map(AsRef::as_ref)
             .map(Provider::name)
             .unwrap_or("none")
+    }
+
+    fn default_model(&self) -> Option<&str> {
+        self.inner
+            .first()
+            .and_then(|provider| provider.default_model())
     }
 
     fn complete(
@@ -280,6 +319,18 @@ mod tests {
             );
             assert!(error.to_string().contains("mock"), "{error}");
         }
+    }
+
+    #[test]
+    fn passport_spec_reports_its_canonical_model() {
+        assert_eq!(
+            default_model_for_provider("passport").as_deref(),
+            Some(crate::PASSPORT_MODEL_NAME)
+        );
+        assert_eq!(
+            default_model_for_provider("blora").as_deref(),
+            Some(crate::PASSPORT_MODEL_NAME)
+        );
     }
 
     #[test]

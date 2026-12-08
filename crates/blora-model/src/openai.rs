@@ -210,6 +210,10 @@ impl Provider for OpenAiProvider {
         &self.name
     }
 
+    fn default_model(&self) -> Option<&str> {
+        (!self.model.trim().is_empty()).then_some(self.model.as_str())
+    }
+
     fn complete(
         &self,
         request: &CompletionRequest,

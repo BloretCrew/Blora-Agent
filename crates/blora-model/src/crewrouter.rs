@@ -14,10 +14,18 @@ pub struct CrewRouterProvider {
     pub connection: Connection,
 }
 
+/// CrewRouter routes an unspecified model through the Key queue.
+const DEFAULT_MODEL: &str = "auto";
+
 impl Provider for CrewRouterProvider {
     fn name(&self) -> &str {
         "crewrouter"
     }
+
+    fn default_model(&self) -> Option<&str> {
+        Some(DEFAULT_MODEL)
+    }
+
     fn complete(
         &self,
         request: &CompletionRequest,
@@ -28,7 +36,7 @@ impl Provider for CrewRouterProvider {
             return Err(BloraError::Cancelled);
         }
         let model = if request.model.is_empty() {
-            "auto"
+            DEFAULT_MODEL
         } else {
             request.model.as_str()
         };
@@ -76,7 +84,20 @@ fn chat_completions_url(base_url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::chat_completions_url;
+    use super::{Provider, chat_completions_url};
+
+    #[test]
+    fn default_model_uses_the_key_queue() {
+        let provider = super::CrewRouterProvider {
+            connection: blora_crewrouter::Connection {
+                base_url: "https://router.example.com".to_owned(),
+                api_key: "key".to_owned(),
+                key_id: None,
+                oauth: None,
+            },
+        };
+        assert_eq!(provider.default_model(), Some("auto"));
+    }
 
     #[test]
     fn instance_root_uses_the_versioned_gateway_path() {

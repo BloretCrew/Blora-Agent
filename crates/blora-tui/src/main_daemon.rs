@@ -28,7 +28,13 @@ pub(crate) struct ViewUpdate {
 pub(crate) enum Command {
     Select(SessionId),
     Create(Option<SessionId>, Mode),
-    Submit(SessionId, String, blora_policy::PermissionMode),
+    Submit(
+        SessionId,
+        String,
+        blora_policy::PermissionMode,
+        String,
+        String,
+    ),
     Mode(SessionId, Mode),
     Harness(SessionId, blora_types::HarnessKind),
     Approval(SessionId, String, bool),
@@ -434,7 +440,7 @@ impl Worker {
                         .map_err(text)?;
                     self.select(id)?;
                 }
-                Command::Submit(id, prompt, permission) => {
+                Command::Submit(id, prompt, permission, provider, model) => {
                     let active = self.active(&id)?;
                     let snapshot = self.client.show_session(id.as_str()).map_err(text)?;
                     if snapshot.id != id.as_str() {
@@ -464,7 +470,7 @@ impl Worker {
                         self.attached.as_mut().unwrap().pending_request = Some(request.clone());
                         match self
                             .client
-                            .submit_main_run(&id, &request, &prompt, permission)
+                            .submit_main_run(&id, &request, &prompt, permission, &provider, &model)
                         {
                             Ok(receipt)
                                 if receipt.session_id == id.as_str()
@@ -2680,8 +2686,15 @@ impl Ui {
                         *status = "中断会话必须先用 /recovery 核对历史与外部副作用".into();
                         None
                     } else {
-                        id.clone()
-                            .map(|id| Command::Submit(id, input.clone(), *permission))
+                        id.clone().map(|id| {
+                            Command::Submit(
+                                id,
+                                input.clone(),
+                                *permission,
+                                dialogs.provider.clone(),
+                                dialogs.model.clone(),
+                            )
+                        })
                     }
                 }
                 (Some(KeyCode::Backspace), _) => {

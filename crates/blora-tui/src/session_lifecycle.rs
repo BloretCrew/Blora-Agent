@@ -329,12 +329,21 @@ pub(crate) fn sync_session_routing_overrides(
         return false;
     }
     *previous_session = selected_session.cloned();
+    // A session without routing inherits the user's current provider/model.
+    // Only sessions that already declare routing replace the global choice.
     if let Some(projection) = projection {
-        *provider_override = projection.provider.clone().unwrap_or_default();
-        *model_override = projection.model.clone().unwrap_or_default();
-    } else {
-        provider_override.clear();
-        model_override.clear();
+        let routed = projection
+            .provider
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            || projection
+                .model
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty());
+        if routed {
+            *provider_override = projection.provider.clone().unwrap_or_default();
+            *model_override = projection.model.clone().unwrap_or_default();
+        }
     }
     true
 }
@@ -966,12 +975,31 @@ mod tests {
             &mut provider,
             &mut model,
         ));
-        assert!(provider.is_empty());
-        assert!(model.is_empty());
+        assert_eq!(provider, "provider-a");
+        assert_eq!(model, "model-a");
     }
 
     #[test]
-    fn selected_session_frame_clears_runtime_projection_and_overrides_without_runtime() {
+    fn unrouted_new_session_keeps_the_selected_provider_and_model() {
+        let first = SessionId::generate();
+        let second = SessionId::generate();
+        let mut previous = Some(first);
+        let mut provider = "crewrouter".to_owned();
+        let mut model = "model-from-menu".to_owned();
+
+        assert!(sync_session_routing_overrides(
+            &mut previous,
+            Some(&second),
+            Some(&blora_session::SessionProjection::new()),
+            &mut provider,
+            &mut model,
+        ));
+        assert_eq!(provider, "crewrouter");
+        assert_eq!(model, "model-from-menu");
+    }
+
+    #[test]
+    fn selected_session_frame_keeps_overrides_without_runtime_projection() {
         let selected = SessionId::generate();
         let cached_id = SessionId::generate();
         let mut cached = Some((cached_id, blora_session::SessionProjection::new()));
@@ -990,8 +1018,8 @@ mod tests {
 
         assert!(cached.is_none());
         assert_eq!(previous_routing_session, Some(selected));
-        assert!(provider.is_empty());
-        assert!(model.is_empty());
+        assert_eq!(provider, "provider-from-old-session");
+        assert_eq!(model, "model-from-old-session");
     }
 
     #[test]

@@ -279,6 +279,8 @@ impl RightPanel {
                     &request_id,
                     &request.prompt,
                     run_permission,
+                    provider,
+                    model,
                 ) {
                     Ok(_) => self.daemon_chat_request = Some(request_id),
                     Err(error) => {

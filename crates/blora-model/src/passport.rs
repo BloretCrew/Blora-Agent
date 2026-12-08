@@ -51,6 +51,10 @@ impl Provider for PassportProvider {
         "blora"
     }
 
+    fn default_model(&self) -> Option<&str> {
+        Some(PASSPORT_MODEL_NAME)
+    }
+
     fn complete(
         &self,
         request: &CompletionRequest,
@@ -97,6 +101,7 @@ mod tests {
     fn name_is_blora_and_key_is_three_part() {
         let provider = PassportProvider::from_parts("bp_app", "bs_secret", "tok");
         assert_eq!(provider.name(), "blora");
+        assert_eq!(provider.default_model(), Some(PASSPORT_MODEL_NAME));
         assert_eq!(provider.api_key, "bp_app;bs_secret;tok");
         assert_eq!(PassportProvider::display_name(), "Blora");
     }

@@ -133,7 +133,7 @@ impl Runtime {
         let model = config::resolve_run_model(
             options,
             &projection,
-            providers[0].name(),
+            providers[0].as_ref(),
             self.config.default_model(),
         );
         Ok(RunSetup {

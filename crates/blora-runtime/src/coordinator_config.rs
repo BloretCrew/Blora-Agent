@@ -8,7 +8,7 @@ use super::*;
 pub(super) fn resolve_run_model(
     options: &RunOptions,
     projection: &SessionProjection,
-    provider_name: &str,
+    provider: &dyn Provider,
     configured_default: Option<String>,
 ) -> String {
     if !options.model.trim().is_empty() {
@@ -19,10 +19,13 @@ pub(super) fn resolve_run_model(
         .filter(|model| !model.trim().is_empty())
     {
         saved.to_owned()
-    } else if provider_name == "blora" {
+    } else if let Some(default) = configured_default.filter(|model| !model.trim().is_empty()) {
+        default
+    } else if blora_model::is_passport_provider(provider.name()) {
+        // PassPort pins one upstream model, including before login.
         blora_model::PASSPORT_MODEL_NAME.to_owned()
     } else {
-        configured_default.unwrap_or_else(|| "gpt-4o-mini".to_owned())
+        provider.default_model().unwrap_or_default().to_owned()
     }
 }
 
@@ -98,11 +101,21 @@ mod tests {
         }
     }
 
+    fn openai(model: &str) -> blora_model::OpenAiProvider {
+        blora_model::OpenAiProvider::with_identity(
+            "openai",
+            "https://api.example.com/v1",
+            "test-key",
+            model,
+        )
+    }
+
     #[test]
     fn run_model_prefers_explicit_then_session_then_provider_defaults() {
         let mut projection = SessionProjection::default();
+        let provider = openai("provider-model");
         assert_eq!(
-            resolve_run_model(&options("explicit"), &projection, "openai", None),
+            resolve_run_model(&options("explicit"), &projection, &provider, None),
             "explicit"
         );
         projection.model = Some("saved".to_owned());
@@ -110,28 +123,39 @@ mod tests {
             resolve_run_model(
                 &options(""),
                 &projection,
-                "openai",
-                Some("default".to_owned())
+                &provider,
+                Some("configured-model".to_owned())
             ),
             "saved"
         );
         projection.model = None;
         assert_eq!(
-            resolve_run_model(&options(""), &projection, "blora", None),
-            blora_model::PASSPORT_MODEL_NAME
-        );
-        assert_eq!(
             resolve_run_model(
                 &options(""),
                 &projection,
-                "openai",
-                Some("default".to_owned())
+                &provider,
+                Some("configured-model".to_owned())
             ),
-            "default"
+            "configured-model"
         );
         assert_eq!(
-            resolve_run_model(&options(""), &projection, "openai", None),
-            "gpt-4o-mini"
+            resolve_run_model(&options(""), &projection, &provider, None),
+            "provider-model"
+        );
+        assert_eq!(
+            resolve_run_model(&options(""), &projection, &provider, Some("  ".to_owned())),
+            "provider-model"
+        );
+
+        let passport = blora_model::PassportProvider::from_bearer("token");
+        assert_eq!(
+            resolve_run_model(&options(""), &projection, &passport, None),
+            blora_model::PASSPORT_MODEL_NAME
+        );
+        let unconfigured = blora_model::resolve_provider_chain("blora", None).remove(0);
+        assert_eq!(
+            resolve_run_model(&options(""), &projection, unconfigured.as_ref(), None),
+            blora_model::PASSPORT_MODEL_NAME
         );
     }
 }

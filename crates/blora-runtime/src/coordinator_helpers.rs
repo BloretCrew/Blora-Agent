@@ -67,6 +67,10 @@ impl Provider for SharedProvider {
         self.0.name()
     }
 
+    fn default_model(&self) -> Option<&str> {
+        self.0.default_model()
+    }
+
     fn complete(
         &self,
         request: &CompletionRequest,

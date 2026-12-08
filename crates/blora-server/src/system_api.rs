@@ -49,30 +49,61 @@ pub(super) async fn plugins(State(state): State<AppState>) -> Json<serde_json::V
     }))
 }
 
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
+/// Default routing shown before a session has chosen its own provider/model.
+///
+/// This mirrors `blora_model::resolve_provider_chain`: PassPort is the default
+/// provider, `BLORA_PROVIDER` can override it, and the model comes from explicit
+/// configuration or the resolved provider's real default.
+fn default_routing(
+    logged_in: bool,
+    provider_env: Option<String>,
+    model_env: Option<String>,
+) -> (String, String) {
+    let provider = if logged_in {
+        blora_model::PASSPORT_MODEL_NAME.to_owned()
+    } else {
+        non_empty(provider_env).unwrap_or_else(|| blora_model::PASSPORT_MODEL_NAME.to_owned())
+    };
+    let provider = if blora_model::is_passport_provider(&provider) {
+        blora_model::PASSPORT_MODEL_NAME.to_owned()
+    } else {
+        provider
+    };
+    let model = non_empty(model_env)
+        .or_else(|| blora_model::default_model_for_provider(&provider))
+        .unwrap_or_default();
+    (provider, model)
+}
+
 pub(super) async fn settings(
     State(state): State<AppState>,
     headers: HttpHeaderMap,
 ) -> Json<serde_json::Value> {
     let plugins = state.runtime.list_plugins(&state.workspace);
     let logged_in = current_user(&state, &headers).ok().flatten().is_some();
-    let default_provider = if logged_in {
-        blora_model::PASSPORT_MODEL_NAME.to_owned()
-    } else {
-        std::env::var("BLORA_PROVIDER").unwrap_or_else(|_| "openai".to_owned())
-    };
+    let (default_provider, default_model) = default_routing(
+        logged_in,
+        std::env::var("BLORA_PROVIDER").ok(),
+        std::env::var("BLORA_MODEL").ok(),
+    );
     let has_api_key = logged_in
         || std::env::var("BLORA_API_KEY").is_ok()
         || std::env::var("OPENAI_API_KEY").is_ok()
         || std::env::var("ANTHROPIC_API_KEY").is_ok()
         || std::env::var("GEMINI_API_KEY").is_ok();
+    let provider_display = if default_provider == blora_model::PASSPORT_MODEL_NAME {
+        blora_model::PASSPORT_PROVIDER_DISPLAY_NAME.to_owned()
+    } else {
+        default_provider.clone()
+    };
     Json(serde_json::json!({
         "provider": default_provider,
-        "provider_display": if logged_in {
-            blora_model::PASSPORT_PROVIDER_DISPLAY_NAME.to_owned()
-        } else {
-            default_provider.clone()
-        },
-        "model": std::env::var("BLORA_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_owned()),
+        "provider_display": provider_display,
+        "model": default_model,
         "has_api_key": has_api_key,
         "mcp": std::env::var("BLORA_MCP_COMMAND").is_ok(),
         "worktree": std::env::var("BLORA_WORKTREE").is_ok(),
@@ -87,6 +118,35 @@ pub(super) async fn settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_routing_uses_real_provider_defaults() {
+        assert_eq!(
+            default_routing(true, None, None),
+            (
+                blora_model::PASSPORT_MODEL_NAME.to_owned(),
+                blora_model::PASSPORT_MODEL_NAME.to_owned()
+            )
+        );
+        assert_eq!(
+            default_routing(false, Some("passport".to_owned()), None),
+            (
+                blora_model::PASSPORT_MODEL_NAME.to_owned(),
+                blora_model::PASSPORT_MODEL_NAME.to_owned()
+            )
+        );
+        assert_eq!(
+            default_routing(
+                false,
+                Some("  ".to_owned()),
+                Some("configured-model".to_owned())
+            ),
+            (
+                blora_model::PASSPORT_MODEL_NAME.to_owned(),
+                "configured-model".to_owned()
+            )
+        );
+    }
 
     #[tokio::test]
     async fn health_advertises_connector_capabilities() {

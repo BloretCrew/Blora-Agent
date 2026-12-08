@@ -23,6 +23,8 @@ impl DaemonClient {
         request_id: &str,
         prompt: &str,
         permission: blora_policy::PermissionMode,
+        provider: &str,
+        model: &str,
     ) -> Result<RunReceipt, DaemonClientError> {
         self.post_json(
             &format!("/api/sessions/{session_id}/runs"),
@@ -31,6 +33,8 @@ impl DaemonClient {
                 "prompt": prompt,
                 "permission_mode": permission.as_str(),
                 "confirmed": permission == blora_policy::PermissionMode::Yolo,
+                "provider": (!provider.is_empty()).then_some(provider),
+                "model": (!model.is_empty()).then_some(model),
             }),
         )
     }

@@ -22,7 +22,10 @@ use serde_json::Value;
 
 pub use anthropic::AnthropicProvider;
 pub use crewrouter::CrewRouterProvider;
-pub use factory::{make_provider, make_providers, resolve_provider_chain};
+pub use factory::{
+    default_model_for_provider, is_passport_provider, make_provider, make_providers,
+    resolve_provider_chain,
+};
 pub use gemini::GeminiProvider;
 pub use openai::OpenAiProvider;
 pub use passport::{
@@ -226,6 +229,14 @@ pub trait Provider: Send + Sync {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
     ) -> Result<Completion>;
+
+    /// Model this provider uses when the caller does not choose one.
+    ///
+    /// Runtime and settings surfaces use this instead of inventing a model
+    /// name, so a new session always shows a model the provider can serve.
+    fn default_model(&self) -> Option<&str> {
+        None
+    }
 
     /// Best-effort capabilities for `model`.
     fn capabilities(&self, model: &str) -> ModelCapabilities {
