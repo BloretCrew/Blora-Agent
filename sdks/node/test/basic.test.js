@@ -19,6 +19,27 @@ test("missing executable reports an SDK error instead of an unhandled child erro
   await assert.rejects(Agent.start({ binaryPath: join(tmpdir(), "blora-sdk-nonexistent", "blora") }), /CLI not found/);
 });
 
+test("default provider initializes from the environment", async () => {
+  const { PassThrough } = await import("node:stream");
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  let initialize;
+  stdin.on("data", chunk => {
+    const message = JSON.parse(String(chunk));
+    initialize = message;
+    stdout.write(`${JSON.stringify({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: { protocolVersion: "1.0", eventSchemaVersion: 1 },
+    })}\n`);
+  });
+  const child = { stdin, stdout, pid: 1, kill() {}, on() {}, once() {} };
+  const agent = new Agent(child, {});
+  const result = await agent.initialize();
+  assert.equal(result.protocolVersion, "1.0");
+  assert.deepEqual(initialize.params.provider, { kind: "env" });
+});
+
 test("basic scripted chat", async () => {
   const agent = await Agent.start({
     binaryPath,

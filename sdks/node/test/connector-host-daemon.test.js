@@ -11,10 +11,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createConnectorHost } from "../connector-host.js";
 import { DaemonAgent } from "../local.js";
+import { modelEnv, startFakeModelServer } from "./fake-model-server.js";
 
 const binary = process.env.BLORA_DAEMON_BIN;
 
-test("ConnectorHost bridges a real mock-provider daemon", {
+test("ConnectorHost bridges a real daemon-backed provider", {
   skip: !binary || process.platform === "win32",
   timeout: 20_000,
 }, async t => {
@@ -23,8 +24,12 @@ test("ConnectorHost bridges a real mock-provider daemon", {
   const workspace = join(root, "workspace");
   await mkdir(workspace);
 
+  const modelBaseUrl = await startFakeModelServer(t);
   const child = spawn(binary, ["--home", home, "--workspace", workspace,
-    "daemon", "start", "--bind", "127.0.0.1:0"], { stdio: ["ignore", "ignore", "inherit"] });
+    "daemon", "start", "--bind", "127.0.0.1:0"], {
+    env: { ...process.env, ...modelEnv(modelBaseUrl) },
+    stdio: ["ignore", "ignore", "inherit"],
+  });
   const done = once(child, "exit");
   t.after(async () => {
     child.kill("SIGKILL");
@@ -78,11 +83,18 @@ test("ConnectorHost bridges a real mock-provider daemon", {
   const sessionId = created.result.sessionId;
 
   await rpc("2", "events.subscribe", { sessionId, after: 0 });
-  const started = await rpc("3", "runs.start", {
+  const rejected = await rpc("3", "runs.start", {
+    sessionId,
+    requestId: "req_mock",
+    prompt: "Say hello",
+    options: { mock: true },
+  });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error.message, /Unsupported run option: mock/);
+  const started = await rpc("4", "runs.start", {
     sessionId,
     requestId: "req_real_1",
     prompt: "Say hello",
-    options: { mock: true },
   });
   assert.equal(started.ok, true);
 

@@ -4447,6 +4447,15 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         )
         .await;
     assert_eq!(invalid_id_status, 400);
+    let (removed_option_status, _, _) = h
+        .request(
+            "/api/sessions/not-a-session/runs",
+            "",
+            Some(serde_json::json!({"prompt":"must not run", "mock":true})),
+            "",
+        )
+        .await;
+    assert_eq!(removed_option_status, 422);
     let (status, _, created) = h
         .request(
             "/api/sessions",

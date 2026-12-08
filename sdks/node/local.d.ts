@@ -96,7 +96,7 @@ export interface DaemonRun {
 export interface DaemonSession {
   readonly id: string;
   snapshot(): Promise<DaemonSessionSnapshot>;
-  run(prompt: string, options?: { requestId?: string; mock?: boolean }): Promise<DaemonRun>;
+  run(prompt: string, options?: { requestId?: string }): Promise<DaemonRun>;
   runByRequestId(requestId: string): DaemonRun;
   /** Legacy: cancels the session's current run, not a specific historical run. */
   cancelActiveRun(): Promise<{ cancelled: string }>;

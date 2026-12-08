@@ -253,9 +253,9 @@ export class DaemonAgent {
     return Object.freeze({
       id,
       snapshot: () => this.#json(path),
-      run: async (prompt, { requestId = randomUUID(), mock = false } = {}) => {
+      run: async (prompt, { requestId = randomUUID() } = {}) => {
         const run = this.#run(path, requestId);
-        await this.#json(`${path}/runs`, { method: "POST", body: { request_id: requestId, prompt, mock } });
+        await this.#json(`${path}/runs`, { method: "POST", body: { request_id: requestId, prompt } });
         return run;
       },
       runByRequestId: requestId => this.#run(path, requestId),

@@ -151,13 +151,11 @@ class DaemonSession:
     def snapshot(self) -> dict[str, Any]:
         return self.agent._json(self._path)
 
-    def run(self, prompt: str, *, request_id: Optional[str] = None, mock: bool = False) -> "DaemonRun":
-        if mock and "runs.mock" not in self.agent.capabilities:
-            raise BloraError("daemon does not support mock runs")
+    def run(self, prompt: str, *, request_id: Optional[str] = None) -> "DaemonRun":
         request_id = request_id or str(uuid.uuid4())
         self.agent._segment(request_id)
         run = DaemonRun(self, request_id)
-        self.agent._json(self._path + "/runs", "POST", {"request_id": request_id, "prompt": prompt, "mock": mock})
+        self.agent._json(self._path + "/runs", "POST", {"request_id": request_id, "prompt": prompt})
         return run
 
     def run_by_request_id(self, request_id: str) -> "DaemonRun":

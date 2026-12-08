@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { DaemonAgent } from "../index.js";
+import { modelEnv, startFakeModelServer } from "./fake-model-server.js";
 
 const binary = process.env.BLORA_DAEMON_BIN;
 
@@ -38,8 +39,12 @@ test("HTTPS client uses the dedicated gateway and refuses untrusted certificates
   const reserve = tcpServer();
   const upstream = await listen(reserve);
   await new Promise(resolve => reserve.close(resolve));
+  const modelBaseUrl = await startFakeModelServer(t);
   const gateway = spawn(binary, ["--home", home, "gateway", "--sdk-only", "--workspace", workspace,
-    "--bind", `127.0.0.1:${upstream}`], { stdio: ["ignore", "ignore", "inherit"] });
+    "--bind", `127.0.0.1:${upstream}`], {
+    env: { ...process.env, ...modelEnv(modelBaseUrl) },
+    stdio: ["ignore", "ignore", "inherit"],
+  });
   const exited = once(gateway, "exit");
   t.after(async () => { gateway.kill("SIGKILL"); await exited; });
   for (let attempt = 0; ; attempt++) {
@@ -76,7 +81,7 @@ test("HTTPS client uses the dedicated gateway and refuses untrusted certificates
     try {
       const session = await alice.createSession({ title: 'TLS SDK test' });
       await assert.rejects(bob.openSession(session.id), { status: 403 });
-      const run = await session.run('hello', { mock: true });
+      const run = await session.run('hello');
       assert.equal((await run.wait()).status, 'succeeded');
       let cursor = 0;
       for await (const frame of session.events()) {

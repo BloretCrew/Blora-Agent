@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Blora Agent contributors
 
+import json
 import os
 import unittest
 from pathlib import Path
@@ -17,6 +18,62 @@ class AgentTests(unittest.TestCase):
             open_agent()
         with TemporaryDirectory() as root, self.assertRaisesRegex(BloraError, "CLI could not start"):
             Agent.start(binary_path=str(Path(root) / "missing"))
+
+    def test_default_provider_uses_environment(self):
+        import queue
+
+        class Stdout:
+            def __init__(self):
+                self.lines = queue.Queue()
+
+            def __iter__(self):
+                while True:
+                    line = self.lines.get()
+                    if line is None:
+                        return
+                    yield line
+
+            def close(self):
+                self.lines.put(None)
+
+        class Stdin:
+            def __init__(self, stdout):
+                self.stdout = stdout
+                self.last = None
+
+            def write(self, text):
+                message = json.loads(text)
+                self.last = message
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {"protocolVersion": "1.0", "eventSchemaVersion": 1},
+                }
+                self.stdout.lines.put(json.dumps(response) + "\n")
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        class Process:
+            def __init__(self):
+                self.stdout = Stdout()
+                self.stdin = Stdin(self.stdout)
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        process = Process()
+        agent = Agent(process, {})
+        result = agent._initialize()
+        self.assertEqual(result["protocolVersion"], "1.0")
+        self.assertEqual(process.stdin.last["params"]["provider"], {"kind": "env"})
+        agent.close()
 
     def test_scripted_chat(self):
         agent = Agent.start(

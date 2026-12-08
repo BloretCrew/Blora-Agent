@@ -531,21 +531,13 @@ export class ConnectorHost {
     const sessionId = assertSafeId(params.sessionId, "sessionId");
     const requestId = assertSafeId(params.requestId, "requestId");
     const prompt = assertRequiredString(params.prompt, "prompt", this.#limits.maxPromptBytes);
-    let mock = false;
     if (params.options !== undefined) {
       if (!isPlainObject(params.options)) {
         throw new ProtocolError("invalid_request", "options must be an object");
       }
-      for (const key of Object.keys(params.options)) {
-        if (key !== "mock") {
-          throw new ProtocolError("invalid_request", `Unsupported run option: ${key}`);
-        }
-      }
-      if (params.options.mock !== undefined) {
-        if (typeof params.options.mock !== "boolean") {
-          throw new ProtocolError("invalid_request", "options.mock must be a boolean");
-        }
-        mock = params.options.mock;
+      const unsupported = Object.keys(params.options)[0];
+      if (unsupported !== undefined) {
+        throw new ProtocolError("invalid_request", `Unsupported run option: ${unsupported}`);
       }
     }
 
@@ -573,7 +565,7 @@ export class ConnectorHost {
       const session = await this.#openSession(sessionId);
       let daemonRun;
       try {
-        daemonRun = await session.run(prompt, mock ? { requestId, mock: true } : { requestId });
+        daemonRun = await session.run(prompt, { requestId });
       } catch (error) {
         if (error instanceof DaemonError && error.status === 409) {
           if (error.kind === "request_conflict") {
