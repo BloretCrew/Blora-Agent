@@ -35,6 +35,7 @@ pub(crate) enum Command {
     Answer(SessionId, String, Option<String>),
     Exit(&'static str),
     Query(SessionId, String, String),
+    CrewRoute(SessionId, String),
     Review(SessionId),
     Acknowledge(SessionId, String),
     Open(SessionId, String),
@@ -53,6 +54,7 @@ pub(crate) enum Command {
 pub(crate) enum Reply {
     View(Box<ViewUpdate>),
     Status(String),
+    CrewRouted(String, Result<String, String>),
     Panel(String),
     SettingsSnapshot(serde_json::Value),
     Exited,
@@ -386,6 +388,24 @@ impl Worker {
                     self.send(Reply::Exited);
                 }
                 Command::Select(id) => self.select(id)?,
+                Command::CrewRoute(id, model_id) => {
+                    let result = (|| -> Result<String, String> {
+                        let sequence = self.active(&id)?.projection.last_sequence;
+                        let status = crate::provider_dialog::apply_crew_route(&model_id)?;
+                        match self.client.set_session_routing_at(
+                            id.as_str(),
+                            "crewrouter",
+                            &model_id,
+                            Some(sequence),
+                        ) {
+                            Ok(_) => Ok(status),
+                            Err(error) => {
+                                Ok(format!("{status}，但会话路由更新失败：{}", text(error)))
+                            }
+                        }
+                    })();
+                    self.send(Reply::CrewRouted(model_id, result));
+                }
                 Command::Create(id, mode) => {
                     let workspace = if let Some(id) = id {
                         self.active(&id)?;
@@ -1083,6 +1103,19 @@ impl Ui {
                     *status = message;
                     self.switching = false;
                 }
+                Ok(Reply::CrewRouted(model_id, result)) => {
+                    changed = true;
+                    match result {
+                        Ok(message) => {
+                            *provider_override = "crewrouter".to_owned();
+                            *model_override = model_id;
+                            *status = message;
+                        }
+                        Err(error) => {
+                            *status = format!("切换 CrewRouter 模型失败：{error}");
+                        }
+                    }
+                }
                 Ok(Reply::Panel(message)) => {
                     changed = true;
                     *notice = Some(message);
@@ -1465,13 +1498,15 @@ impl Ui {
                                 return;
                             }
                             if dialog.is_crewrouter() {
-                                dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
-                                dialog.crew_nav = crate::view::CrewNav::Teams;
+                                if dialog.crew_library.is_none() {
+                                    dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
+                                    dialog.crew_nav = crate::view::CrewNav::Teams;
+                                    return;
+                                }
+                            } else {
                                 dialog.show_models();
                                 return;
                             }
-                            dialog.show_models();
-                            return;
                         } else if !dialog.is_crewrouter()
                             && let Some(option) = dialog.current()
                         {
@@ -1501,9 +1536,26 @@ impl Ui {
                                 dialogs.scope,
                             );
                         }
-                        crate::provider_dialog::KeyAction::Confirm
-                        | crate::provider_dialog::KeyAction::CommitCrewModel => {
-                            if let Some(option) = dialog.current() {
+                        crate::provider_dialog::KeyAction::Confirm => {
+                            if dialog.is_crewrouter() {
+                                if let Some(confirmation) = dialog.confirmation.take() {
+                                    let model_id = confirmation.model_id;
+                                    *dialogs.provider_dialog = None;
+                                    if let Some(id) = self.active.clone() {
+                                        *status = "正在更新 CrewRouter 模型路由…".to_owned();
+                                        if let Err(error) =
+                                            self.dispatch(daemon, Command::CrewRoute(id, model_id))
+                                        {
+                                            *status =
+                                                format!("无法提交 CrewRouter 路由切换：{error}");
+                                        }
+                                    } else {
+                                        *dialogs.provider = "crewrouter".to_owned();
+                                        *dialogs.model = model_id;
+                                        *status = "已切换为 CrewRouter".to_owned();
+                                    }
+                                }
+                            } else if let Some(option) = dialog.current() {
                                 let provider_id = option.id.clone();
                                 let model_id = dialog
                                     .current_models()
@@ -1514,6 +1566,34 @@ impl Ui {
                                 *dialogs.model = model_id.clone();
                                 *dialogs.provider_dialog = None;
                                 *status = format!("已切换为 {provider_id} / {model_id}");
+                            }
+                        }
+                        crate::provider_dialog::KeyAction::CommitCrewModel => {
+                            let selected = dialog
+                                .filtered_crew_models()
+                                .nth(dialog.crew_model_selected)
+                                .map(|model| (model.model_id.clone(), model.name.clone()));
+                            let Some((model_id, name)) = selected else {
+                                *status = "没有可用的匹配模型".to_owned();
+                                return;
+                            };
+                            let display = if name.is_empty() {
+                                model_id.clone()
+                            } else {
+                                name
+                            };
+                            *dialogs.provider_dialog = None;
+                            if let Some(id) = self.active.clone() {
+                                *status = format!("正在切换 CrewRouter 模型：{display}");
+                                if let Err(error) =
+                                    self.dispatch(daemon, Command::CrewRoute(id, model_id))
+                                {
+                                    *status = format!("无法提交 CrewRouter 路由切换：{error}");
+                                }
+                            } else {
+                                *dialogs.provider = "crewrouter".to_owned();
+                                *dialogs.model = model_id;
+                                *status = format!("已切换为 CrewRouter / {display}");
                             }
                         }
                     }

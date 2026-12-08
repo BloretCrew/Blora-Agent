@@ -5,6 +5,7 @@
 
 mod routing;
 mod startup;
+pub(crate) use routing::apply_crew_route;
 pub(crate) use startup::fallback_username;
 pub(super) use startup::startup_passport;
 
@@ -729,83 +730,13 @@ pub(super) fn commit_provider_dialog(
                     .get(dialog.model_selected)
                     .map(|m| m.id.clone())
             })?;
-        let connection = match blora_crewrouter::load_connection().ok().flatten() {
-            Some(connection) => connection,
-            None => return Some("请先连接 CrewRouter".to_owned()),
+        let confirmation = match routing::prepare_crew_confirmation(model_id) {
+            Ok(confirmation) => confirmation,
+            Err(error) => return Some(error),
         };
-        let client = blora_crewrouter::Client::new(connection.clone());
-        let keys = match client.list_keys() {
-            Ok(keys) => keys,
-            Err(error) => {
-                return Some(format!(
-                    "无法读取 CrewRouter API Key（需 keys.read）：{error}"
-                ));
-            }
-        };
-        let oauth_key_id = connection
-            .oauth
-            .as_ref()
-            .and_then(|o| o.api_key_id.as_deref());
-        let key = keys
-            .iter()
-            .find(|key| {
-                key.is_owner
-                    && (connection.key_id.as_deref() == Some(key.id.as_str())
-                        || oauth_key_id == Some(key.id.as_str()))
-            })
-            .or_else(|| {
-                keys.iter().find(|key| {
-                    key.is_owner && key.key_value.as_deref() == Some(connection.api_key.as_str())
-                })
-            });
-        let Some(key) = key else {
-            return Some("当前 CrewRouter 凭据无法确定可管理的本人 Key；请使用具备 keys.read/keys.write 权限的 Key".to_owned());
-        };
-        let direct_key_match = key.key_value.as_deref() == Some(connection.api_key.as_str());
-        let oauth_scoped = oauth_key_id == Some(key.id.as_str());
-        let harness_scoped = !direct_key_match
-            && !oauth_scoped
-            && connection.key_id.as_deref() == Some(key.id.as_str());
-        if !direct_key_match && !oauth_scoped && !harness_scoped {
-            return Some(
-                "当前 CrewRouter Key 无法安全绑定到本人 API Key；请用本人 Key 重新连接".to_owned(),
-            );
-        }
-        if harness_scoped {
-            dialog.confirmation = Some(view::RoutingConfirmation {
-                model_id: model_id.clone(),
-                queue: Vec::new(),
-                key_name: key.name.clone(),
-                key_id: key.id.clone(),
-                harness: Some("deepseek_harness".to_owned()),
-            });
-        } else if oauth_scoped {
-            dialog.confirmation = Some(view::RoutingConfirmation {
-                model_id: model_id.clone(),
-                queue: Vec::new(),
-                key_name: key.name.clone(),
-                key_id: key.id.clone(),
-                harness: None,
-            });
-        } else {
-            let mut queue = key.model_ids.clone();
-            if queue.is_empty() {
-                if let Some(current) = &key.current_model_id {
-                    queue.push(current.clone());
-                }
-            }
-            queue.retain(|item| item != &model_id);
-            queue.insert(0, model_id.clone());
-            queue.truncate(10);
-            dialog.confirmation = Some(view::RoutingConfirmation {
-                model_id,
-                queue,
-                key_name: key.name.clone(),
-                key_id: key.id.clone(),
-                harness: None,
-            });
-        }
-        return Some(format!("请确认 CrewRouter Key「{}」路由队列变更", key.name));
+        let key_name = confirmation.key_name.clone();
+        dialog.confirmation = Some(confirmation);
+        return Some(format!("请确认 CrewRouter Key「{key_name}」路由队列变更"));
     }
     *provider_override = option.id.clone();
     if let Some(model) = option.models.get(dialog.model_selected) {

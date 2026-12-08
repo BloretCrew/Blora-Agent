@@ -364,8 +364,9 @@ impl Client {
         limit: usize,
         search: &str,
     ) -> std::result::Result<ModelPage, CrewError> {
+        // The provider models endpoint rejects include_hidden=1 with HTTP 500.
         let path = format!(
-            "/api/user/team/{}/provider/{}/models?page={}&limit={}&search={}&include_hidden=1",
+            "/api/user/team/{}/provider/{}/models?page={}&limit={}&search={}",
             url_encode(team_id),
             url_encode(provider_id),
             page.max(1),

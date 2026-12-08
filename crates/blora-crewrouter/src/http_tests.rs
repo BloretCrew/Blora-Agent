@@ -37,7 +37,11 @@ fn provider_model_page_uses_real_pagination_contract_and_prices() {
         let mut req = [0u8; 4096];
         let n = stream.read(&mut req).unwrap();
         let head = String::from_utf8_lossy(&req[..n]);
-        assert!(head.contains("GET /api/user/team/7/provider/9/models?page=2&limit=50&search=&include_hidden=1 HTTP/1.1"));
+        assert!(
+            head.contains(
+                "GET /api/user/team/7/provider/9/models?page=2&limit=50&search= HTTP/1.1"
+            )
+        );
         let body = r#"{"models":[{"model_id":"claude-4","name":"Claude 4","alias":"opus","provider_id":"9","provider_name":"Anthropic","team_id":7,"team_name":"Personal","input_price_per_1k_tokens":0.015,"output_price_per_1k_tokens":0.075,"test_ok":true,"test_latency_ms":420,"test_tokens_per_second":73.2}],"pagination":{"page":2,"limit":50,"total":51,"has_next":true}}"#;
         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
     });
