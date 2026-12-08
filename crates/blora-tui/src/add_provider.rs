@@ -190,15 +190,14 @@ impl OAuthPoll {
         });
     }
 
-    pub(super) fn drain(
-        &mut self,
-        mut dialog: Option<&mut view::AddProviderDialog>,
-    ) -> Option<blora_crewrouter::Connection> {
+    pub(super) fn drain(&mut self, mut dialog: Option<&mut view::AddProviderDialog>) -> OAuthDrain {
         let mut connected = None;
+        let mut changed = false;
         while let Ok((generation, update)) = self.receiver.try_recv() {
             if generation != self.generation {
                 continue;
             }
+            changed = true;
             let Some(dialog) = dialog.as_deref_mut() else {
                 self.active = false;
                 continue;
@@ -266,8 +265,16 @@ impl OAuthPoll {
                 }
             }
         }
-        connected
+        OAuthDrain {
+            connection: connected,
+            changed,
+        }
     }
+}
+
+pub(super) struct OAuthDrain {
+    pub connection: Option<blora_crewrouter::Connection>,
+    pub changed: bool,
 }
 
 type ConnectJobResult = (usize, String, crewrouter::ConnectResult);
@@ -324,19 +331,16 @@ impl ConnectPoll {
         });
     }
 
-    pub(super) fn drain(
-        &mut self,
-        dialog: Option<&mut view::AddProviderDialog>,
-    ) -> Option<blora_catalog::SavedProvider> {
+    pub(super) fn drain(&mut self, dialog: Option<&mut view::AddProviderDialog>) -> ConnectDrain {
         let Ok((generation, base, result)) = self.receiver.try_recv() else {
-            return None;
+            return ConnectDrain::default();
         };
         if generation != self.generation {
-            return None;
+            return ConnectDrain::default();
         }
         self.active = false;
         let Some(dialog) = dialog else {
-            return None;
+            return ConnectDrain::default();
         };
         dialog.loading = false;
         match result {
@@ -346,25 +350,37 @@ impl ConnectPoll {
                     .flatten()
                     .map(|c| c.base_url)
                     .unwrap_or(base);
-                Some(blora_catalog::SavedProvider {
-                    id: "crewrouter".into(),
-                    name: "CrewRouter".into(),
-                    api_key: String::new(),
-                    base_url: resolved_base,
-                    format: blora_catalog::MessageFormat::Openai,
-                    models: vec![blora_catalog::CatalogModel {
-                        id: "auto".into(),
-                        name: format!("已连接 · {model_count} 个可用模型"),
-                        context: None,
-                    }],
-                })
+                ConnectDrain {
+                    saved: Some(blora_catalog::SavedProvider {
+                        id: "crewrouter".into(),
+                        name: "CrewRouter".into(),
+                        api_key: String::new(),
+                        base_url: resolved_base,
+                        format: blora_catalog::MessageFormat::Openai,
+                        models: vec![blora_catalog::CatalogModel {
+                            id: "auto".into(),
+                            name: format!("已连接 · {model_count} 个可用模型"),
+                            context: None,
+                        }],
+                    }),
+                    changed: true,
+                }
             }
             crewrouter::ConnectResult::Failed(error) => {
                 dialog.error = Some(error);
-                None
+                ConnectDrain {
+                    saved: None,
+                    changed: true,
+                }
             }
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct ConnectDrain {
+    pub saved: Option<blora_catalog::SavedProvider>,
+    pub changed: bool,
 }
 
 pub(super) fn poll_device_code(dialog: &mut view::AddProviderDialog, localized: bool) {
@@ -1098,7 +1114,7 @@ mod tests {
             .send((1, OAuthUpdate::Failed("stale".into())))
             .unwrap();
 
-        assert!(poll.drain(Some(&mut dialog)).is_none());
+        assert!(poll.drain(Some(&mut dialog)).connection.is_none());
         assert!(dialog.oauth_waiting);
         assert_eq!(dialog.error.as_deref(), Some("current request"));
     }

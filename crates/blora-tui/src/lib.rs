@@ -299,11 +299,15 @@ fn run_main(
             } else {
                 refresh_sessions_from(picker_backend, &mut sessions, &mut index);
             }
-            if let Some(saved) = provider_jobs.drain(
+            let provider_drain = provider_jobs.drain(
                 scope,
                 add_provider_dialog.as_mut(),
                 provider_dialog.as_mut(),
-            ) {
+            );
+            if provider_drain.changed {
+                needs_redraw = true;
+            }
+            if let Some(saved) = provider_drain.saved {
                 status = accept_saved_provider(
                     saved,
                     &mut provider_override,

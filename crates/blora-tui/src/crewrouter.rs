@@ -94,24 +94,27 @@ impl ModelLoads {
         }
     }
 
-    pub(super) fn drain(&mut self, dialog: Option<&mut view::ProviderDialog>) -> usize {
-        let Some(dialog) = dialog else {
-            return 0;
-        };
+    pub(super) fn drain(&mut self, mut dialog: Option<&mut view::ProviderDialog>) -> usize {
         let mut applied = 0;
-        if let Ok((generation, result)) = self.library.1.try_recv()
-            && generation == self.library_generation
-        {
+        while let Ok((generation, result)) = self.library.1.try_recv() {
+            if generation != self.library_generation {
+                continue;
+            }
             self.loading_library = false;
-            apply_model_library(dialog, result);
-            applied += 1;
+            if let Some(dialog) = dialog.as_deref_mut() {
+                apply_model_library(dialog, result);
+                applied += 1;
+            }
         }
-        if let Ok((generation, team, provider, result)) = self.models.1.try_recv()
-            && generation == self.models_generation
-        {
+        while let Ok((generation, team, provider, result)) = self.models.1.try_recv() {
+            if generation != self.models_generation {
+                continue;
+            }
             self.loading_models = false;
-            apply_provider_models(dialog, team, provider, result);
-            applied += 1;
+            if let Some(dialog) = dialog.as_deref_mut() {
+                apply_provider_models(dialog, team, provider, result);
+                applied += 1;
+            }
         }
         applied
     }
@@ -303,11 +306,47 @@ mod tests {
         )
         .unwrap();
         loads.library.0.send((5, Ok(library))).unwrap();
-        assert_eq!(loads.drain(None), 0);
         let applied = loads.drain(Some(&mut dialog));
         assert_eq!(applied, 1);
         assert!(dialog.crew_library.is_some());
         assert!(!dialog.loading);
+    }
+
+    #[test]
+    fn drain_without_dialog_clears_loading_and_consumes_results() {
+        let mut loads = ModelLoads {
+            library_generation: 2,
+            models_generation: 3,
+            loading_library: true,
+            loading_models: true,
+            ..Default::default()
+        };
+        let library = serde_json::from_value(
+            serde_json::json!({"teams":[],"starred_models":[],"total_models":0}),
+        )
+        .unwrap();
+        loads.library.0.send((2, Ok(library))).unwrap();
+        loads.models.0.send((3, 0, 0, Ok(Vec::new()))).unwrap();
+
+        assert_eq!(loads.drain(None), 0);
+        assert!(!loads.loading());
+    }
+
+    #[test]
+    fn stale_results_keep_loading_until_current_request_completes() {
+        let mut loads = ModelLoads {
+            library_generation: 2,
+            loading_library: true,
+            ..Default::default()
+        };
+        let library = serde_json::from_value(
+            serde_json::json!({"teams":[],"starred_models":[],"total_models":0}),
+        )
+        .unwrap();
+        loads.library.0.send((1, Ok(library))).unwrap();
+
+        assert_eq!(loads.drain(None), 0);
+        assert!(loads.loading_library);
     }
 }
 

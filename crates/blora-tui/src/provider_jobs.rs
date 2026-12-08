@@ -5,6 +5,11 @@ use std::thread::Scope;
 
 use crate::{add_provider, crewrouter, view};
 
+pub(super) struct ProviderDrain {
+    pub saved: Option<blora_catalog::SavedProvider>,
+    pub changed: bool,
+}
+
 #[derive(Default)]
 pub(super) struct ProviderJobs {
     catalog: add_provider::CatalogLoad,
@@ -19,15 +24,21 @@ impl ProviderJobs {
         scope: &'scope Scope<'scope, '_>,
         mut add_dialog: Option<&mut view::AddProviderDialog>,
         provider_dialog: Option<&mut view::ProviderDialog>,
-    ) -> Option<blora_catalog::SavedProvider> {
-        self.catalog.drain(add_dialog.as_deref_mut());
-        let connection = self.oauth.drain(add_dialog.as_deref_mut());
-        if let Some(connection) = connection.as_ref() {
-            self.models.load_library(connection.clone(), scope);
+    ) -> ProviderDrain {
+        let mut changed = self.catalog.drain(add_dialog.as_deref_mut());
+        let oauth = self.oauth.drain(add_dialog.as_deref_mut());
+        changed |= oauth.changed;
+        if let Some(connection) = oauth.connection {
+            self.models.load_library(connection, scope);
+            changed = true;
         }
-        let saved = self.connect.drain(add_dialog);
-        self.models.drain(provider_dialog);
-        saved
+        let connect = self.connect.drain(add_dialog);
+        changed |= connect.changed;
+        changed |= self.models.drain(provider_dialog) > 0;
+        ProviderDrain {
+            saved: connect.saved,
+            changed,
+        }
     }
 
     pub(super) fn catalog_loading(&self) -> bool {
