@@ -74,16 +74,19 @@ impl ProviderDialog {
     pub fn filter_crew_models(&mut self, character: char) {
         self.crew_filter.push(character);
         self.crew_model_selected = 0;
+        self.error = None;
     }
 
     pub fn backspace_crew_filter(&mut self) {
         self.crew_filter.pop();
         self.crew_model_selected = 0;
+        self.error = None;
     }
 
     pub fn clear_crew_filter(&mut self) {
         self.crew_filter.clear();
         self.crew_model_selected = 0;
+        self.error = None;
     }
 
     pub fn show_providers(&mut self) {
@@ -99,15 +102,6 @@ impl ProviderDialog {
 
     pub fn set_models_pane(&mut self) {
         self.pane = ProviderPane::Models;
-    }
-
-    pub fn select_crew_filtered_model(&mut self) -> bool {
-        if self.crew_nav != CrewNav::Models || self.crew_filter.is_empty() {
-            return false;
-        }
-        self.crew_model_selected = 0;
-        self.search.clear();
-        true
     }
 
     pub fn select_crew_model_for_routing(&mut self) -> bool {
@@ -129,8 +123,10 @@ impl ProviderDialog {
         self.selected = index;
         self.model_selected = 0;
         self.confirmation = None;
+        self.error = None;
         if self.is_crewrouter() {
             self.crew_nav = CrewNav::Teams;
+            self.crew_filter.clear();
         } else {
             self.pane = ProviderPane::Providers;
         }
@@ -160,6 +156,7 @@ impl ProviderDialog {
         self.crew_provider_selected = 0;
         self.crew_model_selected = 0;
         self.crew_nav = CrewNav::Teams;
+        self.error = None;
         true
     }
 
@@ -175,7 +172,9 @@ impl ProviderDialog {
         }
         self.crew_provider_selected = index;
         self.crew_model_selected = 0;
+        self.crew_filter.clear();
         self.crew_nav = CrewNav::Providers;
+        self.error = None;
         true
     }
 
@@ -185,6 +184,7 @@ impl ProviderDialog {
         }
         self.crew_model_selected = index;
         self.crew_nav = CrewNav::Models;
+        self.error = None;
         true
     }
 
@@ -194,6 +194,7 @@ impl ProviderDialog {
     }
 
     pub fn move_crew_selection(&mut self, down: bool) {
+        self.error = None;
         match (self.crew_nav, down) {
             (CrewNav::Teams, false) => {
                 let maximum = self
@@ -236,20 +237,6 @@ impl ProviderDialog {
                 self.crew_model_selected = self.crew_model_selected.saturating_add(1).min(maximum);
             }
         }
-    }
-
-    pub fn move_crew_navigation(&mut self, right: bool) {
-        self.crew_nav = match (self.crew_nav, right) {
-            (CrewNav::Teams, true) => CrewNav::Providers,
-            (CrewNav::Providers, true) => CrewNav::Models,
-            (CrewNav::Models, true) => CrewNav::Models,
-            (CrewNav::Models, false) => CrewNav::Providers,
-            (CrewNav::Providers, false) => CrewNav::Teams,
-            (CrewNav::Teams, false) => {
-                self.pane = ProviderPane::Providers;
-                CrewNav::Teams
-            }
-        };
     }
 
     pub fn move_selection(&mut self, down: bool) {
@@ -461,20 +448,25 @@ mod tests {
     }
 
     #[test]
-    fn crew_navigation_moves_between_columns_and_restores_provider_pane() {
+    fn crew_selection_clears_stale_filters_and_errors() {
         let mut dialog = dialog(ProviderPane::Models);
-        dialog.crew_nav = CrewNav::Teams;
-        dialog.move_crew_navigation(false);
-        assert_eq!(dialog.crew_nav, CrewNav::Teams);
-        assert_eq!(dialog.pane, ProviderPane::Providers);
-        dialog.move_crew_navigation(true);
+        dialog.options[0].id = "crewrouter".to_owned();
+        dialog.crew_library = Some(
+            serde_json::from_value(serde_json::json!({
+                "teams": [{"id":"team","name":"Team","description":"","is_personal":false,"is_default":false,"providers":[
+                    {"id":"provider","name":"Provider","notes":"","enabled":true,"hidden":false,"model_count":1,"visible_model_count":1,"tags":[],"models":[],"models_loaded":false}
+                ]}],
+                "starred_models": [], "total_models": 1
+            }))
+            .unwrap(),
+        );
+        dialog.crew_filter = "stale".to_owned();
+        dialog.error = Some("stale error".to_owned());
+        dialog.crew_nav = CrewNav::Models;
+        assert!(dialog.select_crew_provider(0));
         assert_eq!(dialog.crew_nav, CrewNav::Providers);
-        dialog.move_crew_navigation(true);
-        assert_eq!(dialog.crew_nav, CrewNav::Models);
-        dialog.move_crew_navigation(true);
-        assert_eq!(dialog.crew_nav, CrewNav::Models);
-        dialog.move_crew_navigation(false);
-        assert_eq!(dialog.crew_nav, CrewNav::Providers);
+        assert!(dialog.crew_filter.is_empty());
+        assert!(dialog.error.is_none());
     }
 
     #[test]

@@ -6,6 +6,7 @@
 mod routing;
 mod startup;
 pub(crate) use routing::apply_crew_route;
+pub(crate) use routing::prepare_crew_confirmation;
 pub(crate) use startup::fallback_username;
 pub(super) use startup::startup_passport;
 
@@ -18,16 +19,23 @@ use crossterm::event::KeyCode;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum KeyAction {
     Stay,
+    Close,
     CancelConfirmation,
     Confirm,
+    LoadLibrary,
     LoadModels { team: usize, provider: usize },
+    CommitModel,
     CommitCrewModel,
+    OpenCatalog,
+    SetupCrew,
+    Login,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PointerAction {
     Stay,
     LoadLibrary,
+    LoadModels { team: usize, provider: usize },
     OpenCatalog,
     SetupCrew,
     Login,
@@ -54,7 +62,13 @@ pub(super) fn dispatch_pointer(
     hit: Option<&view::Hit>,
     context: PointerContext<'_, '_, '_>,
 ) -> bool {
-    let Some(hit @ (view::Hit::ProviderRow(_) | view::Hit::ProviderModelRow(_))) = hit else {
+    let Some(
+        hit @ (view::Hit::ProviderRow(_)
+        | view::Hit::ProviderModelRow(_)
+        | view::Hit::CrewProviderRow(_)
+        | view::Hit::CrewTeamRow(_)),
+    ) = hit
+    else {
         return false;
     };
     let Some(dialog) = context.dialog.as_mut() else {
@@ -78,6 +92,11 @@ pub(super) fn dispatch_pointer(
             *context.onboarding = Some(crate::onboarding::Onboarding::new(true));
         }
         Some(PointerAction::LoadLibrary) => context.jobs.ensure_library(dialog, context.scope),
+        Some(PointerAction::LoadModels { team, provider }) => {
+            context
+                .jobs
+                .load_models(dialog, team, provider, context.scope);
+        }
         Some(PointerAction::AwaitCrewConfirmation) => {
             *context.status = "CrewRouter 模型已选中，请按 Enter 确认更新队列".to_owned();
         }
@@ -152,41 +171,86 @@ pub(super) fn pointer_action(
                 }
             } else if dialog.is_crewrouter() {
                 dialog.crew_nav = view::CrewNav::Teams;
-                PointerAction::LoadLibrary
-            } else {
-                if click {
-                    dialog.show_models();
+                if dialog.crew_library.is_some() {
+                    PointerAction::Stay
                 } else {
-                    dialog.show_providers();
+                    PointerAction::LoadLibrary
                 }
+            } else if click {
+                dialog.show_models();
+                PointerAction::Stay
+            } else {
+                dialog.show_providers();
                 PointerAction::Stay
             }
         }
         Hit::ProviderModelRow(index) => {
             if click {
-                dialog.model_selected = index;
-                dialog.set_models_pane();
                 if dialog.is_crewrouter() {
+                    if !dialog.select_crew_model(index) {
+                        return Some(PointerAction::Stay);
+                    }
+                    dialog.model_selected = index;
+                    dialog.set_models_pane();
                     PointerAction::AwaitCrewConfirmation
                 } else {
+                    dialog.select_model(index);
                     PointerAction::CommitModel
                 }
+            } else if dialog.is_crewrouter() {
+                dialog.select_crew_model(index);
+                PointerAction::Stay
             } else {
-                if dialog.is_crewrouter() {
-                    dialog.select_crew_model(index);
-                } else {
-                    dialog.select_model(index);
-                }
+                dialog.select_model(index);
                 PointerAction::Stay
             }
         }
-        Hit::CrewProviderRow(index) if !click => {
-            dialog.select_crew_provider(index);
+        Hit::CrewTeamRow(index) => {
+            if !dialog.select_crew_team(index) {
+                return Some(PointerAction::Stay);
+            }
+            if click {
+                let has_providers = dialog
+                    .crew_library
+                    .as_ref()
+                    .and_then(|library| library.teams.get(index))
+                    .is_some_and(|team| !team.providers.is_empty());
+                if has_providers {
+                    dialog.crew_nav = view::CrewNav::Providers;
+                }
+            }
             PointerAction::Stay
         }
-        Hit::CrewTeamRow(index) if !click => {
-            dialog.select_crew_team(index);
-            PointerAction::Stay
+        Hit::CrewProviderRow(index) => {
+            if !dialog.select_crew_provider(index) {
+                return Some(PointerAction::Stay);
+            }
+            if !click {
+                return Some(PointerAction::Stay);
+            }
+            let team = dialog.crew_team_selected;
+            let Some(provider) = dialog
+                .crew_library
+                .as_ref()
+                .and_then(|library| library.teams.get(team))
+                .and_then(|team| team.providers.get(index))
+            else {
+                return Some(PointerAction::Stay);
+            };
+            if !provider.enabled || provider.hidden || provider.visible_model_count == 0 {
+                dialog.error = Some("该供应商已禁用或没有可用模型，无法选择".to_owned());
+                return Some(PointerAction::Stay);
+            }
+            dialog.crew_nav = view::CrewNav::Models;
+            dialog.crew_model_selected = 0;
+            if provider.models_loaded {
+                PointerAction::Stay
+            } else {
+                PointerAction::LoadModels {
+                    team,
+                    provider: index,
+                }
+            }
         }
         _ => return None,
     };
@@ -197,7 +261,8 @@ pub(super) fn key_action(dialog: &mut view::ProviderDialog, key: KeyCode) -> Key
     if key == KeyCode::Esc {
         return match escape_action(dialog) {
             ProviderEscapeAction::CancelConfirmation => KeyAction::CancelConfirmation,
-            _ => KeyAction::Stay,
+            ProviderEscapeAction::Close => KeyAction::Close,
+            ProviderEscapeAction::Navigation => KeyAction::Stay,
         };
     }
     if dialog.confirmation.is_some() {
@@ -212,27 +277,80 @@ pub(super) fn key_action(dialog: &mut view::ProviderDialog, key: KeyCode) -> Key
     match key {
         KeyCode::Backspace if filtering => dialog.backspace_crew_filter(),
         KeyCode::Char(character) if filtering => dialog.filter_crew_models(character),
-        KeyCode::Left | KeyCode::Right if crew => {
-            dialog.move_crew_navigation(key == KeyCode::Right)
+        KeyCode::Left if crew => return crew_back_action(dialog),
+        KeyCode::Right if crew => {
+            if dialog.crew_nav != view::CrewNav::Models {
+                return crew_enter_key(dialog);
+            }
         }
         KeyCode::Left => dialog.show_providers(),
         KeyCode::Right => dialog.show_models(),
         KeyCode::Up | KeyCode::Down if crew => dialog.move_crew_selection(key == KeyCode::Down),
         KeyCode::Up | KeyCode::Down => dialog.move_selection(key == KeyCode::Down),
-        KeyCode::Enter if filtering && !dialog.crew_filter.is_empty() => {
-            dialog.select_crew_filtered_model();
-        }
-        KeyCode::Enter if crew => match crew_enter_action(dialog) {
-            CrewEnterAction::LoadModels { team, provider } => {
-                return KeyAction::LoadModels { team, provider };
-            }
-            CrewEnterAction::CommitModel => return KeyAction::CommitCrewModel,
-            CrewEnterAction::RejectModel => {
-                dialog.error = Some("Provider/model disabled or hidden; cannot route".into())
-            }
-            CrewEnterAction::Navigate | CrewEnterAction::Ignore => {}
-        },
+        KeyCode::Enter => return enter_action(dialog),
         _ => {}
+    }
+    KeyAction::Stay
+}
+
+fn enter_action(dialog: &mut view::ProviderDialog) -> KeyAction {
+    if dialog.is_add() {
+        return KeyAction::OpenCatalog;
+    }
+    if dialog.current().is_some_and(|option| !option.available) {
+        return if dialog.is_crewrouter() {
+            KeyAction::SetupCrew
+        } else {
+            KeyAction::Login
+        };
+    }
+    if dialog.is_crewrouter() {
+        if dialog.crew_library.is_none() {
+            return if dialog.loading {
+                KeyAction::Stay
+            } else {
+                KeyAction::LoadLibrary
+            };
+        }
+        return crew_enter_key(dialog);
+    }
+    if dialog.pane == view::ProviderPane::Providers {
+        if !dialog.current_models().is_empty() {
+            dialog.show_models();
+        }
+        return KeyAction::Stay;
+    }
+    if dialog.current_models().get(dialog.model_selected).is_some() {
+        KeyAction::CommitModel
+    } else {
+        KeyAction::Stay
+    }
+}
+
+fn crew_enter_key(dialog: &mut view::ProviderDialog) -> KeyAction {
+    match crew_enter_action(dialog) {
+        CrewEnterAction::LoadModels { team, provider } => KeyAction::LoadModels { team, provider },
+        CrewEnterAction::CommitModel => KeyAction::CommitCrewModel,
+        CrewEnterAction::RejectProvider => {
+            dialog.error = Some("该供应商已禁用或没有可用模型，无法选择".to_owned());
+            KeyAction::Stay
+        }
+        CrewEnterAction::RejectModel => {
+            dialog.error = Some("该模型已停用或隐藏，无法切换".to_owned());
+            KeyAction::Stay
+        }
+        CrewEnterAction::Navigate | CrewEnterAction::Ignore => KeyAction::Stay,
+    }
+}
+
+fn crew_back_action(dialog: &mut view::ProviderDialog) -> KeyAction {
+    match dialog.crew_nav {
+        view::CrewNav::Models => {
+            dialog.clear_crew_filter();
+            dialog.crew_nav = view::CrewNav::Providers;
+        }
+        view::CrewNav::Providers => dialog.crew_nav = view::CrewNav::Teams,
+        view::CrewNav::Teams => {}
     }
     KeyAction::Stay
 }
@@ -256,15 +374,16 @@ pub(super) fn confirm_pending_route(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ProviderEscapeAction {
-    CrewNavigation,
+    Navigation,
     CancelConfirmation,
-    Ignore,
+    Close,
 }
 
 pub(super) enum CrewEnterAction {
     Navigate,
     LoadModels { team: usize, provider: usize },
     CommitModel,
+    RejectProvider,
     RejectModel,
     Ignore,
 }
@@ -273,24 +392,44 @@ pub(super) fn crew_enter_action(dialog: &mut view::ProviderDialog) -> CrewEnterA
     if !dialog.is_crewrouter() || dialog.confirmation.is_some() {
         return CrewEnterAction::Ignore;
     }
+    let Some(library) = dialog.crew_library.as_ref() else {
+        return CrewEnterAction::Ignore;
+    };
+    let team_index = dialog.crew_team_selected;
+    let Some(team) = library.teams.get(team_index) else {
+        return CrewEnterAction::Ignore;
+    };
     match dialog.crew_nav {
         view::CrewNav::Teams => {
-            dialog.move_crew_navigation(true);
+            if team.providers.is_empty() {
+                dialog.error = Some("该 Team 没有可用供应商".to_owned());
+                return CrewEnterAction::Ignore;
+            }
+            dialog.crew_provider_selected = dialog
+                .crew_provider_selected
+                .min(team.providers.len().saturating_sub(1));
+            dialog.crew_nav = view::CrewNav::Providers;
+            dialog.error = None;
             CrewEnterAction::Navigate
         }
         view::CrewNav::Providers => {
-            let team = dialog.crew_team_selected;
-            let provider = dialog.crew_provider_selected;
-            let needs_load = dialog
-                .crew_library
-                .as_ref()
-                .and_then(|library| library.teams.get(team))
-                .and_then(|team| team.providers.get(provider))
-                .is_some_and(|provider| !provider.models_loaded);
+            let provider_index = dialog.crew_provider_selected;
+            let Some(provider) = team.providers.get(provider_index) else {
+                return CrewEnterAction::Ignore;
+            };
+            if !provider.enabled || provider.hidden || provider.visible_model_count == 0 {
+                return CrewEnterAction::RejectProvider;
+            }
+            let needs_load = !provider.models_loaded;
             dialog.crew_nav = view::CrewNav::Models;
             dialog.crew_model_selected = 0;
+            dialog.crew_filter.clear();
+            dialog.error = None;
             if needs_load {
-                CrewEnterAction::LoadModels { team, provider }
+                CrewEnterAction::LoadModels {
+                    team: team_index,
+                    provider: provider_index,
+                }
             } else {
                 CrewEnterAction::Navigate
             }
@@ -315,20 +454,28 @@ pub(super) fn escape_action(dialog: &mut view::ProviderDialog) -> ProviderEscape
     if dialog.confirmation.is_some() {
         dialog.confirmation = None;
         ProviderEscapeAction::CancelConfirmation
-    } else if dialog
-        .current()
-        .is_some_and(|option| option.id == "crewrouter")
-        && dialog.crew_nav != view::CrewNav::Teams
-    {
-        if dialog.crew_nav == view::CrewNav::Models {
-            dialog.clear_crew_filter();
-            dialog.crew_nav = view::CrewNav::Providers;
-        } else {
-            dialog.crew_nav = view::CrewNav::Teams;
+    } else if dialog.is_crewrouter() {
+        match dialog.crew_nav {
+            view::CrewNav::Models if !dialog.crew_filter.is_empty() => {
+                dialog.clear_crew_filter();
+                ProviderEscapeAction::Navigation
+            }
+            view::CrewNav::Models => {
+                dialog.clear_crew_filter();
+                dialog.crew_nav = view::CrewNav::Providers;
+                ProviderEscapeAction::Navigation
+            }
+            view::CrewNav::Providers => {
+                dialog.crew_nav = view::CrewNav::Teams;
+                ProviderEscapeAction::Navigation
+            }
+            view::CrewNav::Teams => ProviderEscapeAction::Close,
         }
-        ProviderEscapeAction::CrewNavigation
+    } else if dialog.pane == view::ProviderPane::Models {
+        dialog.show_providers();
+        ProviderEscapeAction::Navigation
     } else {
-        ProviderEscapeAction::Ignore
+        ProviderEscapeAction::Close
     }
 }
 
@@ -348,6 +495,10 @@ pub(super) fn refresh_preserving_navigation(
     updated.model_selected = current
         .model_selected
         .min(updated.current_models().len().saturating_sub(1));
+    if updated.is_crewrouter() {
+        updated.crew_nav = current.crew_nav;
+        updated.crew_filter = current.crew_filter.clone();
+    }
     updated.fullscreen = current.fullscreen;
     updated.minimized = current.minimized;
     updated
@@ -849,51 +1000,113 @@ mod escape_tests {
         }
     }
 
+    fn library() -> blora_crewrouter::ModelLibrary {
+        serde_json::from_value(serde_json::json!({
+            "teams": [{"id":"team","name":"Team","description":"","is_personal":false,"is_default":false,"providers":[
+                {"id":"provider","name":"Provider","notes":"","enabled":true,"hidden":false,"model_count":2,"visible_model_count":2,"tags":[],"models":[
+                    {"id":"model","name":"Model","series":"fast","input_price":0.5,"output_price":1.5,"test_ok":true,"test_latency_ms":120,"test_tokens_per_second":42.0,"provider_enabled":true},
+                    {"id":"model-two","name":"Second Model","series":"balanced","input_price":1.0,"output_price":2.0,"provider_enabled":true}
+                ],"models_loaded":true}
+            ]}],
+            "starred_models": [], "total_models": 1
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn provider_input_preserves_escape_and_routes_unavailable_rows_only_on_click() {
-        let mut dialog = dialog();
-        dialog.crew_nav = CrewNav::Teams;
+        let mut team_stage = dialog();
+        team_stage.crew_nav = CrewNav::Teams;
         assert_eq!(
-            key_action(&mut dialog, super::KeyCode::Esc),
+            key_action(&mut team_stage, super::KeyCode::Esc),
+            KeyAction::Close
+        );
+
+        let mut loading = dialog_with_library_none();
+        loading.crew_nav = CrewNav::Teams;
+        assert_eq!(
+            key_action(&mut loading, super::KeyCode::Enter),
+            KeyAction::LoadLibrary
+        );
+
+        let mut loaded = dialog();
+        loaded.crew_library = Some(library());
+        loaded.crew_nav = CrewNav::Teams;
+        assert_eq!(
+            key_action(&mut loaded, super::KeyCode::Enter),
             KeyAction::Stay
         );
-        assert_eq!(
-            key_action(&mut dialog, super::KeyCode::Enter),
-            KeyAction::Stay
-        );
-        assert_eq!(dialog.crew_nav, CrewNav::Providers);
-        dialog.options[0].available = false;
+        assert_eq!(loaded.crew_nav, CrewNav::Providers);
+        loaded.options[0].available = false;
         let row = crate::view::Hit::ProviderRow(0);
         assert_eq!(
-            pointer_action(&mut dialog, &row, false),
-            Some(PointerAction::LoadLibrary)
+            pointer_action(&mut loaded, &row, false),
+            Some(PointerAction::Stay)
         );
         assert_eq!(
-            pointer_action(&mut dialog, &row, true),
+            pointer_action(&mut loaded, &row, true),
             Some(PointerAction::SetupCrew)
         );
         let row = crate::view::Hit::ProviderModelRow(0);
+        loaded.crew_nav = CrewNav::Models;
         assert_eq!(
-            pointer_action(&mut dialog, &row, true),
+            pointer_action(&mut loaded, &row, true),
             Some(PointerAction::AwaitCrewConfirmation)
         );
     }
 
-    #[test]
-    fn escape_unwinds_crew_navigation_and_clears_filter_at_model_boundary() {
+    fn dialog_with_library_none() -> ProviderDialog {
         let mut dialog = dialog();
+        dialog.crew_library = None;
+        dialog
+    }
+
+    #[test]
+    fn crew_pointer_drills_into_providers_and_requests_unloaded_models() {
+        let mut dialog = dialog();
+        dialog.crew_library = Some(library());
+        dialog.crew_nav = CrewNav::Teams;
+
+        let team = crate::view::Hit::CrewTeamRow(0);
         assert_eq!(
-            escape_action(&mut dialog),
-            ProviderEscapeAction::CrewNavigation
-        );
-        assert_eq!(dialog.crew_nav, CrewNav::Providers);
-        assert!(dialog.crew_filter.is_empty());
-        assert_eq!(
-            escape_action(&mut dialog),
-            ProviderEscapeAction::CrewNavigation
+            pointer_action(&mut dialog, &team, false),
+            Some(PointerAction::Stay)
         );
         assert_eq!(dialog.crew_nav, CrewNav::Teams);
-        assert_eq!(escape_action(&mut dialog), ProviderEscapeAction::Ignore);
+        assert_eq!(
+            pointer_action(&mut dialog, &team, true),
+            Some(PointerAction::Stay)
+        );
+        assert_eq!(dialog.crew_nav, CrewNav::Providers);
+
+        let provider = crate::view::Hit::CrewProviderRow(0);
+        assert_eq!(
+            pointer_action(&mut dialog, &provider, false),
+            Some(PointerAction::Stay)
+        );
+        assert_eq!(dialog.crew_nav, CrewNav::Providers);
+        dialog.crew_library.as_mut().unwrap().teams[0].providers[0].models_loaded = false;
+        assert_eq!(
+            pointer_action(&mut dialog, &provider, true),
+            Some(PointerAction::LoadModels {
+                team: 0,
+                provider: 0
+            })
+        );
+        assert_eq!(dialog.crew_nav, CrewNav::Models);
+    }
+
+    #[test]
+    fn escape_clears_filter_then_unwinds_crew_navigation_then_closes() {
+        let mut dialog = dialog();
+        assert_eq!(escape_action(&mut dialog), ProviderEscapeAction::Navigation);
+        assert_eq!(dialog.crew_nav, CrewNav::Models);
+        assert!(dialog.crew_filter.is_empty());
+        assert_eq!(escape_action(&mut dialog), ProviderEscapeAction::Navigation);
+        assert_eq!(dialog.crew_nav, CrewNav::Providers);
+        assert_eq!(escape_action(&mut dialog), ProviderEscapeAction::Navigation);
+        assert_eq!(dialog.crew_nav, CrewNav::Teams);
+        assert_eq!(escape_action(&mut dialog), ProviderEscapeAction::Close);
     }
 
     #[test]
@@ -955,13 +1168,6 @@ mod escape_tests {
     #[test]
     fn crew_enter_advances_navigation_and_projects_load_or_commit() {
         let mut dialog = dialog();
-        dialog.crew_nav = CrewNav::Teams;
-        assert!(matches!(
-            crew_enter_action(&mut dialog),
-            CrewEnterAction::Navigate
-        ));
-        assert_eq!(dialog.crew_nav, CrewNav::Providers);
-
         dialog.crew_library = Some(blora_crewrouter::ModelLibrary {
             teams: vec![blora_crewrouter::CrewTeam {
                 id: "team".to_owned(),
@@ -976,7 +1182,7 @@ mod escape_tests {
                     enabled: true,
                     hidden: false,
                     model_count: 0,
-                    visible_model_count: 0,
+                    visible_model_count: 1,
                     tags: Vec::new(),
                     models: Vec::new(),
                     models_loaded: false,
@@ -985,6 +1191,12 @@ mod escape_tests {
             starred_models: Vec::new(),
             total_models: 0,
         });
+        dialog.crew_nav = CrewNav::Teams;
+        assert!(matches!(
+            crew_enter_action(&mut dialog),
+            CrewEnterAction::Navigate
+        ));
+        assert_eq!(dialog.crew_nav, CrewNav::Providers);
         assert!(matches!(
             crew_enter_action(&mut dialog),
             CrewEnterAction::LoadModels {
@@ -994,6 +1206,15 @@ mod escape_tests {
         ));
         assert_eq!(dialog.crew_nav, CrewNav::Models);
         assert_eq!(dialog.crew_model_selected, 0);
+        dialog.crew_library.as_mut().unwrap().teams[0].providers[0].models_loaded = true;
+        dialog.crew_library.as_mut().unwrap().teams[0].providers[0].models =
+            library().teams[0].providers[0].models.clone();
+        dialog.crew_nav = CrewNav::Providers;
+        assert!(matches!(
+            crew_enter_action(&mut dialog),
+            CrewEnterAction::Navigate
+        ));
+        assert_eq!(dialog.crew_nav, CrewNav::Models);
     }
 
     #[test]
@@ -1056,6 +1277,25 @@ mod escape_tests {
             CrewEnterAction::RejectModel
         ));
         assert_eq!(dialog.pane, ProviderPane::Providers);
+    }
+
+    #[test]
+    fn crew_enter_commits_filtered_model_when_filter_is_active() {
+        let mut dialog = dialog();
+        dialog.crew_library = Some(library());
+        dialog.crew_nav = CrewNav::Models;
+        dialog.crew_filter = "second".to_owned();
+        dialog.crew_model_selected = 0;
+
+        assert_eq!(
+            key_action(&mut dialog, super::KeyCode::Enter),
+            KeyAction::CommitCrewModel
+        );
+        let selected = dialog
+            .filtered_crew_models()
+            .nth(dialog.crew_model_selected)
+            .expect("filtered model");
+        assert_eq!(selected.model_id, "model-two");
     }
 
     #[test]

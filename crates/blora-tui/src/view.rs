@@ -2667,6 +2667,90 @@ mod tests {
         }
     }
 
+    fn sample_crewrouter_dialog() -> ProviderDialog {
+        let mut dialog = sample_provider_dialog();
+        dialog.options = vec![ProviderOption {
+            id: "crewrouter".to_owned(),
+            display: "CrewRouter".to_owned(),
+            hint: "https://router.example".to_owned(),
+            available: true,
+            models: Vec::new(),
+        }];
+        dialog.selected = 0;
+        dialog.crew_library = Some(
+            serde_json::from_value(serde_json::json!({
+                "teams": [
+                    {"id":"alpha","name":"Alpha","description":"","is_personal":true,"is_default":true,"providers":[
+                        {"id":"openai","name":"OpenAI","notes":"","enabled":true,"hidden":false,"model_count":3,"visible_model_count":3,"tags":["fast"],"models":[
+                            {"id":"gpt-one","name":"GPT One","alias":"gpt-one","provider_id":"openai","provider_name":"OpenAI","team_id":"alpha","team_name":"Alpha","series":"balanced","description":"general model","input_price":0.5,"output_price":1.5,"test_ok":true,"test_latency_ms":120,"test_tokens_per_second":42.5,"is_hidden":false,"is_starred":true,"provider_enabled":true},
+                            {"id":"gpt-two","name":"GPT Two","alias":"","provider_id":"openai","provider_name":"OpenAI","team_id":"alpha","team_name":"Alpha","series":"reasoning","description":"","input_price":2.0,"output_price":8.0,"test_ok":null,"is_hidden":false,"is_starred":false,"provider_enabled":true},
+                            {"id":"gpt-deep","name":"GPT Deep","alias":"gpt-deep","provider_id":"openai","provider_name":"OpenAI","team_id":"alpha","team_name":"Alpha","series":"cheap","description":"","input_price":0.1,"output_price":0.2,"test_ok":null,"is_hidden":false,"is_starred":false,"provider_enabled":true}
+                        ],"models_loaded":true}
+                    ]},
+                    {"id":"beta","name":"Beta","description":"","is_personal":false,"is_default":false,"providers":[]}
+                ],
+                "starred_models": [], "total_models": 3
+            }))
+            .unwrap(),
+        );
+        dialog.crew_nav = CrewNav::Teams;
+        dialog
+    }
+
+    #[test]
+    fn crewrouter_picker_renders_one_stage_with_breadcrumb_and_team_hits() {
+        let dialog = sample_crewrouter_dialog();
+        let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+        let text = lines.iter().map(|line| flatten(line)).collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line.contains("CrewRouter·选择Team")));
+        assert!(text.iter().any(|line| line.contains("Alpha")));
+        assert!(text.iter().any(|line| line.contains("Beta")));
+        assert!(text.iter().any(|line| line.contains("个人")));
+        assert!(
+            text.iter().all(|line| !line.contains("BloretPassPort")),
+            "the provider column must not compete with the CrewRouter stage"
+        );
+        assert!(hits.provider_rows.is_empty());
+        assert_eq!(hits.crew_team_rows.len(), 2);
+        for (rect, index) in &hits.crew_team_rows {
+            assert_eq!(hits.hit(rect.x, rect.y), Some(Hit::CrewTeamRow(*index)));
+        }
+    }
+
+    #[test]
+    fn crewrouter_model_stage_shows_filter_details_and_filtered_hits() {
+        let mut dialog = sample_crewrouter_dialog();
+        dialog.crew_nav = CrewNav::Models;
+        let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+        let text = lines.iter().map(|line| flatten(line)).collect::<Vec<_>>();
+        assert!(
+            text.iter()
+                .any(|line| line.contains("CrewRouter›Alpha›OpenAI›选择模型"))
+        );
+        assert!(text.iter().any(|line| line.contains("筛选")));
+        assert!(text.iter().any(|line| line.contains("gpt-one")));
+        assert!(text.iter().any(|line| line.contains("gpt-two")));
+        assert!(text.iter().any(|line| line.contains("gpt-deep")));
+        assert!(
+            text.iter()
+                .all(|line| !line.contains("gpt-deep · gpt-deep"))
+        );
+        assert!(text.iter().any(|line| line.contains("$0.5")));
+        assert!(text.iter().any(|line| line.contains("42.5t/s")));
+        assert_eq!(hits.crew_model_rows.len(), 3);
+        assert_eq!(
+            hits.hit(hits.crew_model_rows[0].0.x, hits.crew_model_rows[0].0.y),
+            Some(Hit::ProviderModelRow(0))
+        );
+
+        dialog.crew_filter = "two".to_owned();
+        let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+        let text = lines.iter().map(|line| flatten(line)).collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line.contains("gpt-two")));
+        assert!(text.iter().all(|line| !line.contains("gpt-one")));
+        assert_eq!(hits.crew_model_rows.len(), 1);
+    }
+
     #[test]
     fn provider_dialog_hover_highlights_row() {
         let dialog = sample_provider_dialog();

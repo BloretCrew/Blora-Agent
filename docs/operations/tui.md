@@ -44,7 +44,7 @@
 
 ## CrewRouter 模型连接
 
-在 `/provider` 供应商列表选择“连接 CrewRouter…”，输入实例 HTTPS 地址和 API Key；仅验证并保存在用户配置目录的 `blora/crewrouter.json`（Unix `0600`），不写入 session 事件。已连接后列表显示 CrewRouter 的搜索模型库。选择模型会先显示目标 Key 与完整有序回退队列，Enter 明确确认后才调用 CrewRouter 队列更新；`Esc` 取消时不改远端 Key 或会话路由。只更新本人 Key 且需 `models.read`、`keys.read`、`keys.secret`、`keys.write`；不可安全识别本人 Key 时拒绝切换。修改队列会影响共享该 Key 的其他客户端。
+在 `/provider` 供应商列表选择“连接 CrewRouter…”，输入实例 HTTPS 地址和 API Key；仅验证并保存在用户配置目录的 `blora/crewrouter.json`（Unix `0600`），不写入 session 事件。已连接后选择 CrewRouter 会进入全宽单步选择器：先在 Team 列表选择工作区，再进入供应商列表，最后进入模型列表，顶部面包屑显示当前层级。模型页可输入文本筛选（匹配模型 ID、名称、别名或系列），Backspace 修改；`Esc` 先清空筛选，再逐级返回，Team 页按 `Esc` 关闭。模型行显示名称、模型 ID、价格、测试延迟/吞吐以及隐藏或停用状态。选中模型后先显示目标 Key 与完整有序回退队列（或 DeepSeek Harness 绑定），再次按 `Enter` 明确确认后才调用 CrewRouter 队列更新；`Esc` 取消时不改远端 Key 或会话路由。只更新本人 Key 且需 `models.read`、`keys.read`、`keys.secret`、`keys.write`；不可安全识别本人 Key 时拒绝切换。修改队列会影响共享该 Key 的其他客户端。
 
 ## 执行内核（Harness）
 
@@ -156,7 +156,7 @@ Git 窗口默认打开“操作”页。单击文件行选中并查看差异，�
 
 运行：`/compact` `/checkpoint` `/cancel` `/steer` `/yes` `/no` `/permissions` `/approvals` `/model` `/provider` `/exec` `/worktree`
 
-**CrewRouter TUI 操作：**输入 `/provider` 并回车打开供应商/模型选择框；未连接时选中“连接 CrewRouter…”并回车，先看到专属说明，再输入实例根 URL，最后单独输入 API Key，之后才进入连接确认页。这个流程不会询问供应商 ID、消息格式或 models.dev。已连接时，向导还可用于重验（实例地址与 Key 均留空即可）或更新连接信息。连接成功后重开 `/provider`、选 CrewRouter，右侧模型库在后台加载；可在模型栏输入文本筛选，Backspace 修改，回车重新查询。加载失败会显示权限/错误提示。选中模型后 Enter 先显示队列或 Harness scope，第二次 Enter 才确认远端修改，Esc 取消。
+**CrewRouter TUI 操作：**输入 `/provider` 并回车打开供应商/模型选择框；未连接时选中“连接 CrewRouter…”并回车，先看到专属说明，再输入实例根 URL，最后单独输入 API Key，之后才进入连接确认页。这个流程不会询问供应商 ID、消息格式或 models.dev。已连接时，向导还可用于重验（实例地址与 Key 均留空即可）或更新连接信息。连接成功后重开 `/provider`、选 CrewRouter，模型库在后台加载，加载完成自动刷新。选择器一次只显示一个层级：Team → 供应商 → 模型；`Enter` 进入下一层或选择模型，`←` 返回上一层，`Esc` 按“清空筛选 → 返回上一层 → 关闭”的顺序退出。鼠标可点击 Team、供应商和模型行完成同样的下钻与选择。模型页的文本输入直接筛选当前列表，`Backspace` 修改。加载失败会显示权限/错误提示。选中模型后 `Enter` 先显示队列或 Harness scope，第二次 `Enter` 才确认远端修改，`Esc` 取消。
 
 模型开关在选择器中明确显示：直接拥有的本人 Key 可更新全局有序回退队列；如果 API Key 不公开自身 secret，但该连接已在 CrewRouter 侧绑定为本人 Key，则只更新 `deepseek_harness` 专属模型，不碰默认队列。两种更新都要求 `keys.read`、`keys.write`、`keys.secret` 并会影响共享该 Key 的客户端（专属绑定只影响 DeepSeek Harness 流量）。没有安全匹配到 Key/权限不足时拒绝切换并显示错误。`/model`（别名 `/m`）和 `/provider` 均打开这个 TUI 选择器；`/model <name>` 仍可设置会话模型覆盖。
 

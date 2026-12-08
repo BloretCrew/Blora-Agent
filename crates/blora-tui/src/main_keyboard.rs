@@ -553,6 +553,7 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
     use provider_dialog::KeyAction;
     match provider_dialog::key_action(dialog, code) {
         KeyAction::Stay => {}
+        KeyAction::Close => *context.modal_presence.provider_dialog = None,
         KeyAction::CancelConfirmation => {
             *context.values.status = "已取消 CrewRouter 路由变更".to_owned()
         }
@@ -565,13 +566,19 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
                 *context.values.status = message;
             }
         }
+        KeyAction::LoadLibrary => {
+            context
+                .values
+                .provider_jobs
+                .ensure_library(dialog, context.scope);
+        }
         KeyAction::LoadModels { team, provider } => {
             context
                 .values
                 .provider_jobs
                 .load_models(dialog, team, provider, context.scope)
         }
-        KeyAction::CommitCrewModel => {
+        KeyAction::CommitModel | KeyAction::CommitCrewModel => {
             if let Some(message) = provider_dialog::commit_provider_dialog(
                 dialog,
                 context.values.provider,
@@ -581,6 +588,29 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
             ) {
                 *context.values.status = message;
             }
+        }
+        KeyAction::OpenCatalog => {
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::AddProvider);
+            *context.modal_presence.add_provider_dialog =
+                Some(context.values.provider_jobs.open_catalog(context.scope));
+        }
+        KeyAction::SetupCrew => {
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::AddProvider);
+            *context.modal_presence.add_provider_dialog =
+                Some(crate::add_provider::open_crewrouter_setup_dialog());
+        }
+        KeyAction::Login => {
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::Onboarding);
+            *context.modal_presence.onboarding = Some(crate::onboarding::Onboarding::new(true));
         }
     }
 }

@@ -104,39 +104,40 @@ pub fn render_provider_dialog(
     let mut hits = HitMap::default();
     let crewrouter = dialog.current().is_some_and(|o| o.id == "crewrouter");
     let crewrouter_available = crewrouter && dialog.current().is_some_and(|o| o.available);
-    let teams = dialog
-        .crew_library
-        .as_ref()
-        .map(|l| l.teams.as_slice())
-        .unwrap_or(&[]);
     let generic_models = dialog.current_models();
-    let row_count = (if crewrouter_available {
-        teams.len().max(dialog.options.len()).max(8)
+    let row_count = (dialog.options.len().max(generic_models.len())).clamp(1, 8) as u16;
+    let compact_height = if crewrouter {
+        if dialog.crew_nav == CrewNav::Models {
+            30
+        } else {
+            22
+        }
     } else {
-        dialog.options.len().max(generic_models.len())
-    })
-    .clamp(1, 8) as u16;
+        (row_count * 2 + 6).max(12)
+    };
     let Some(frame_area) = dialog_outer(
         area,
-        if crewrouter_available { 108 } else { 92 },
-        (row_count * 2 + 6).max(12),
+        if crewrouter { 96 } else { 92 },
+        compact_height,
         dialog.fullscreen,
         dialog.minimized,
     ) else {
         return hits;
     };
-    let inner = paint_dialog_frame(
-        frame,
-        frame_area,
-        &format!(
+    let title = if crewrouter {
+        match dialog.crew_nav {
+            CrewNav::Teams => "CrewRouter · 选择 Team".to_owned(),
+            CrewNav::Providers => "CrewRouter · 选择供应商".to_owned(),
+            CrewNav::Models => "CrewRouter · 选择模型".to_owned(),
+        }
+    } else {
+        format!(
             "{} · {}",
             i18n::tr("dialog.provider_model", "选择供应商与模型"),
             i18n::tr("harness.native_settings", "Blora 原生设置")
-        ),
-        pointer,
-        theme,
-        &mut hits,
-    );
+        )
+    };
+    let inner = paint_dialog_frame(frame, frame_area, &title, pointer, theme, &mut hits);
     if dialog.minimized || inner.height <= 1 {
         return hits;
     }
@@ -179,6 +180,18 @@ pub fn render_provider_dialog(
             choices,
         );
         return hits;
+    }
+    if crewrouter {
+        return render_crewrouter_picker(
+            frame,
+            inner,
+            dialog,
+            pointer,
+            theme,
+            tick,
+            hits,
+            crewrouter_available,
+        );
     }
     let show_filter = !dialog.search.is_empty() || dialog.loading || dialog.error.is_some();
     let [filter, body] = Layout::vertical([
@@ -333,25 +346,6 @@ pub fn render_provider_dialog(
                 .style(theme.mute()),
             right,
         );
-    } else if crewrouter {
-        if !crewrouter_available {
-            frame.render_widget(
-                Paragraph::new(ellipsize(" 回车连接 CrewRouter", right.width as usize))
-                    .style(theme.mute()),
-                right,
-            );
-        } else if dialog.crew_library.is_none() {
-            frame.render_widget(
-                Paragraph::new(ellipsize(
-                    " 正在读取 CrewRouter Team 目录…",
-                    right.width as usize,
-                ))
-                .style(theme.mute()),
-                right,
-            );
-        } else {
-            hits = render_crewrouter_tree(frame, right, dialog, theme, tick, hits);
-        }
     } else if models.is_empty() {
         let text = i18n::tr("provider.no_models", " 没有可列出的模型");
         frame.render_widget(
@@ -405,13 +399,7 @@ pub fn render_provider_dialog(
             );
         }
     }
-    let hint = if crewrouter_available && dialog.crew_library.is_some() {
-        match dialog.crew_nav {
-            CrewNav::Teams => " ↑↓ Team · Enter Providers · ← 供应商 · Esc 关闭",
-            CrewNav::Providers => " ↑↓ Providers · Enter Load · ← Team · Esc 关闭",
-            CrewNav::Models => " ↑↓ Models · 输入筛选 · Enter 选择 · Esc 返回",
-        }
-    } else if hint_row.width >= 58 {
+    let hint = if hint_row.width >= 58 {
         " ↑/↓ 选择 · ←/→ 切换栏 · Enter 确认 · Esc 关闭"
     } else {
         " ↑↓ 选择 · ←→ 切换 · Enter 确认 · Esc"
@@ -423,191 +411,400 @@ pub fn render_provider_dialog(
     hits
 }
 
-fn render_crewrouter_tree(
+fn render_crewrouter_picker(
     frame: &mut Frame<'_>,
     body: Rect,
     dialog: &ProviderDialog,
+    pointer: Option<(u16, u16)>,
     theme: &Theme,
     tick: u64,
     mut hits: HitMap,
+    available: bool,
 ) -> HitMap {
-    let [ta, pa, ma] = Layout::vertical([
-        Constraint::Percentage(25),
-        Constraint::Percentage(25),
-        Constraint::Min(1),
-    ])
-    .areas(body);
-    let Some(lib) = dialog.crew_library.as_ref() else {
-        frame.render_widget(
-            Paragraph::new(format!(" {} 正在读取 CrewRouter Team 目录…", spinner(tick)))
-                .style(theme.fg(theme.sage)),
-            ta,
-        );
-        return hits;
-    };
-    if lib.teams.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No available Team".to_owned()).style(theme.mute()),
-            ta,
-        );
+    if body.height == 0 {
         return hits;
     }
-    let ti = dialog.crew_team_selected.min(lib.teams.len() - 1);
-    let team = &lib.teams[ti];
-    for (i, t) in lib.teams.iter().enumerate().take(ta.height as usize) {
-        let r = Rect::new(ta.x, ta.y + i as u16, ta.width, 1);
-        hits.crew_team_rows.push((r, i));
-        let s = format!(
-            "{} {}{}{}",
-            if i == ti { "❯" } else { " " },
-            t.name,
-            if t.is_personal { " · Personal" } else { "" },
-            if t.is_default { " · Default" } else { "" }
-        );
-        frame.render_widget(
-            Paragraph::new(ellipsize(&s, r.width as usize)).style(if i == ti {
-                theme.rose_bold()
-            } else {
-                theme.base()
-            }),
-            r,
-        );
-    }
-    if team.providers.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No providers in this Team".to_owned()).style(theme.mute()),
-            pa,
-        );
+    let width = usize::from(body.width);
+    if !available {
+        let hint = dialog
+            .current()
+            .map(|option| option.hint.as_str())
+            .unwrap_or("请在设置中填写实例 URL 与 API Key");
+        let lines = vec![
+            Line::from(Span::styled(" CrewRouter 尚未连接", theme.rose_bold())),
+            Line::from(Span::styled(
+                format!(" {}", ellipsize(hint, width.saturating_sub(1))),
+                theme.mute(),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                " Enter 连接 CrewRouter · Esc 关闭",
+                theme.mute(),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines).style(theme.base()), body);
         return hits;
     }
-    let pi = dialog.crew_provider_selected.min(team.providers.len() - 1);
-    let provider = &team.providers[pi];
-    for (i, p) in team.providers.iter().enumerate().take(pa.height as usize) {
-        let r = Rect::new(pa.x, pa.y + i as u16, pa.width, 1);
-        hits.crew_provider_rows.push((r, i));
-        let s = format!(
-            "{} {} · {}{}",
-            if i == pi { "❯" } else { " " },
-            p.name,
-            p.visible_model_count,
-            if !p.enabled {
-                " · Disabled"
-            } else if p.hidden {
-                " · Hidden"
+    let Some(library) = dialog.crew_library.as_ref() else {
+        let mut lines = vec![Line::from(Span::styled(
+            if dialog.loading {
+                format!(" {} 正在读取 CrewRouter Team 目录…", spinner(tick))
             } else {
-                ""
-            }
-        );
-        frame.render_widget(
-            Paragraph::new(ellipsize(&s, r.width as usize)).style(if !p.enabled {
-                theme.mute()
-            } else if i == pi {
-                theme.rose_bold()
-            } else {
-                theme.base()
-            }),
-            r,
-        );
-    }
-    if !provider.models_loaded {
-        frame.render_widget(
-            Paragraph::new(if dialog.loading {
-                format!("{} 正在加载供应商模型…", spinner(tick))
-            } else {
-                "选择供应商后按 Enter 加载模型".to_owned()
-            })
-            .style(if dialog.loading {
+                " 按 Enter 读取 CrewRouter Team 目录".to_owned()
+            },
+            if dialog.loading {
                 theme.fg(theme.sage)
             } else {
                 theme.mute()
-            }),
-            ma,
+            },
+        ))];
+        if let Some(error) = dialog.error.as_deref() {
+            lines.push(Line::from(Span::styled(
+                format!(" {}", ellipsize(error, width.saturating_sub(1))),
+                theme.rust,
+            )));
+        }
+        frame.render_widget(Paragraph::new(lines).style(theme.base()), body);
+        return hits;
+    };
+    if library.teams.is_empty() {
+        frame.render_widget(
+            Paragraph::new(" 当前账户没有可用的 CrewRouter Team").style(theme.mute()),
+            body,
         );
-    } else {
-        let models: Vec<_> = dialog.filtered_crew_models().collect();
-        if models.is_empty() {
-            frame.render_widget(
-                Paragraph::new("No matching models · type to filter".to_owned())
-                    .style(theme.mute()),
-                ma,
-            );
+        return hits;
+    }
+    let team_index = dialog.crew_team_selected.min(library.teams.len() - 1);
+    let team = &library.teams[team_index];
+    let provider_index = dialog
+        .crew_provider_selected
+        .min(team.providers.len().saturating_sub(1));
+    let provider = team.providers.get(provider_index);
+    let provider_name = provider.map_or("—", |provider| provider.name.as_str());
+    let [crumb, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
+    let crumb_text = match dialog.crew_nav {
+        CrewNav::Teams => format!(" CrewRouter  ›  {}  ›  选择 Team", team.name),
+        CrewNav::Providers => {
+            format!(" CrewRouter  ›  {}  ›  选择供应商", team.name)
+        }
+        CrewNav::Models => {
+            format!(
+                " CrewRouter  ›  {}  ›  {}  ›  选择模型",
+                team.name, provider_name
+            )
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(ellipsize(&crumb_text, width)).style(theme.mute()),
+        crumb,
+    );
+    let filter_height = u16::from(dialog.crew_nav == CrewNav::Models);
+    let [filter, list, hint_row] = Layout::vertical([
+        Constraint::Length(filter_height),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(rest);
+    if dialog.crew_nav == CrewNav::Models {
+        let (text, style) = if dialog.crew_filter.is_empty() {
+            (" 筛选：输入模型名称、系列或 ID…".to_owned(), theme.mute())
         } else {
-            let cap = usize::from(ma.height / 3).max(1);
-            let start = dialog
-                .crew_model_selected
-                .saturating_sub(cap.saturating_sub(1));
-            for (pos, m) in models.iter().enumerate().skip(start).take(cap) {
-                let y = ma.y + ((pos - start) * 3) as u16;
-                if y >= ma.bottom() {
+            (
+                format!(" 筛选：{}", dialog.crew_filter),
+                theme.fg(theme.text),
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(ellipsize(&text, usize::from(filter.width))).style(style),
+            filter,
+        );
+    }
+    match dialog.crew_nav {
+        CrewNav::Teams => {
+            let capacity = usize::from(list.height).max(1);
+            let start = team_index.saturating_sub(capacity.saturating_sub(1));
+            for (index, entry) in library.teams.iter().enumerate().skip(start).take(capacity) {
+                let y = list.y + (index - start) as u16;
+                if y >= list.bottom() {
                     break;
                 }
-                let r = Rect::new(ma.x, y, ma.width, 3.min(ma.bottom() - y));
-                hits.crew_model_rows.push((r, pos));
-                let selected = pos == dialog.crew_model_selected;
-                let name = if m.alias.is_empty() {
-                    &m.name
-                } else {
-                    &m.alias
-                };
-                let title = format!(
-                    "{} {}{}",
+                let row = Rect::new(list.x, y, list.width, 1);
+                hits.crew_team_rows.push((row, index));
+                let selected = index == team_index;
+                let hovered = pointer.is_some_and(|(col, row_y)| contains(row, col, row_y));
+                let mut tags = String::new();
+                if entry.is_personal {
+                    tags.push_str(" · 个人");
+                }
+                if entry.is_default {
+                    tags.push_str(" · 默认");
+                }
+                if entry.providers.is_empty() {
+                    tags.push_str(" · 无供应商");
+                }
+                let text = format!(
+                    " {} {}{}",
                     if selected { "❯" } else { " " },
-                    name,
-                    if m.is_starred { " ★" } else { "" }
+                    entry.name,
+                    tags
                 );
-                let price = format!(
-                    "{} · Input {} · Output {} /1K",
-                    m.series,
-                    m.input_price
-                        .map(|v| format!("${v}"))
-                        .unwrap_or_else(|| "—".into()),
-                    m.output_price
-                        .map(|v| format!("${v}"))
-                        .unwrap_or_else(|| "—".into())
-                );
-                let quality = match m.test_ok {
-                    Some(ok) => format!(
-                        "Test {} · {}ms · {}t/s",
-                        if ok { "✓" } else { "✗" },
-                        m.test_latency_ms
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "?".into()),
-                        m.test_tokens_per_second
-                            .map(|v| format!("{v:.1}"))
-                            .unwrap_or_else(|| "?".into())
-                    ),
-                    None => ellipsize(&m.description, r.width as usize),
-                };
-                let style = if !m.provider_enabled || m.is_hidden {
-                    theme.mute()
-                } else if selected {
-                    theme.rose_bold()
-                } else {
-                    theme.base()
-                };
                 frame.render_widget(
-                    Paragraph::new(vec![
-                        Line::from(Span::styled(ellipsize(&title, r.width as usize), style)),
-                        Line::from(Span::styled(
-                            ellipsize(&price, r.width as usize),
-                            theme.fg(theme.text_dim),
-                        )),
-                        Line::from(Span::styled(
-                            ellipsize(&quality, r.width as usize),
-                            theme.mute(),
-                        )),
-                    ])
-                    .style(if selected {
-                        theme.base().bg(theme.bg_select)
-                    } else {
-                        theme.base()
-                    }),
-                    r,
+                    Paragraph::new(ellipsize(&text, usize::from(row.width))).style(
+                        if selected {
+                            theme.rose_bold()
+                        } else if hovered {
+                            theme.fg(theme.text)
+                        } else {
+                            theme.base()
+                        }
+                        .bg(if selected || hovered {
+                            theme.bg_select
+                        } else {
+                            theme.bg
+                        }),
+                    ),
+                    row,
                 );
             }
         }
+        CrewNav::Providers => {
+            if team.providers.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(" 该 Team 没有可用供应商").style(theme.mute()),
+                    list,
+                );
+            } else {
+                let capacity = usize::from(list.height).max(1);
+                let start = provider_index.saturating_sub(capacity.saturating_sub(1));
+                for (index, entry) in team.providers.iter().enumerate().skip(start).take(capacity) {
+                    let y = list.y + (index - start) as u16;
+                    if y >= list.bottom() {
+                        break;
+                    }
+                    let row = Rect::new(list.x, y, list.width, 1);
+                    hits.crew_provider_rows.push((row, index));
+                    let selected = index == provider_index;
+                    let hovered = pointer.is_some_and(|(col, row_y)| contains(row, col, row_y));
+                    let status = if !entry.enabled {
+                        " · 已禁用"
+                    } else if entry.hidden {
+                        " · 已隐藏"
+                    } else {
+                        ""
+                    };
+                    let text = format!(
+                        " {} {}  ·  {} 个模型{}",
+                        if selected { "❯" } else { " " },
+                        entry.name,
+                        entry.visible_model_count,
+                        status
+                    );
+                    let style = if !entry.enabled {
+                        theme.mute()
+                    } else if selected {
+                        theme.rose_bold()
+                    } else if hovered {
+                        theme.fg(theme.text)
+                    } else {
+                        theme.base()
+                    };
+                    frame.render_widget(
+                        Paragraph::new(ellipsize(&text, usize::from(row.width))).style(style.bg(
+                            if selected || hovered {
+                                theme.bg_select
+                            } else {
+                                theme.bg
+                            },
+                        )),
+                        row,
+                    );
+                }
+            }
+        }
+        CrewNav::Models => {
+            let Some(provider) = provider else {
+                frame.render_widget(
+                    Paragraph::new(" 没有可用的供应商").style(theme.mute()),
+                    list,
+                );
+                render_crewrouter_hint(frame, hint_row, dialog, theme);
+                return hits;
+            };
+            if !provider.models_loaded {
+                frame.render_widget(
+                    Paragraph::new(if dialog.loading {
+                        format!(" {} 正在加载 {} 的模型…", spinner(tick), provider.name)
+                    } else {
+                        format!(" 按 Enter 读取 {} 的模型", provider.name)
+                    })
+                    .style(if dialog.loading {
+                        theme.fg(theme.sage)
+                    } else {
+                        theme.mute()
+                    }),
+                    list,
+                );
+                render_crewrouter_hint(frame, hint_row, dialog, theme);
+                return hits;
+            }
+            let models: Vec<_> = dialog.filtered_crew_models().collect();
+            if models.is_empty() {
+                let text = if dialog.crew_filter.is_empty() {
+                    " 该供应商没有可用模型".to_owned()
+                } else {
+                    format!(" 没有匹配“{}”的模型", dialog.crew_filter)
+                };
+                frame.render_widget(
+                    Paragraph::new(ellipsize(&text, usize::from(list.width))).style(theme.mute()),
+                    list,
+                );
+            } else {
+                let selected = dialog
+                    .crew_model_selected
+                    .min(models.len().saturating_sub(1));
+                let capacity = usize::from(list.height / 2).max(1);
+                let start = selected.saturating_sub(capacity.saturating_sub(1));
+                for (position, model) in models.iter().enumerate().skip(start).take(capacity) {
+                    let y = list.y + ((position - start) * 2) as u16;
+                    if y >= list.bottom() {
+                        break;
+                    }
+                    let row = Rect::new(
+                        list.x,
+                        y,
+                        list.width,
+                        2.min(list.bottom().saturating_sub(y)),
+                    );
+                    hits.crew_model_rows.push((row, position));
+                    let is_selected = position == selected;
+                    let hovered = pointer.is_some_and(|(col, row_y)| contains(row, col, row_y));
+                    let primary = if !model.name.is_empty() {
+                        model.name.as_str()
+                    } else if !model.alias.is_empty() {
+                        model.alias.as_str()
+                    } else {
+                        model.model_id.as_str()
+                    };
+                    let mut badges = String::new();
+                    if model.is_starred {
+                        badges.push_str(" ★");
+                    }
+                    if model.is_hidden {
+                        badges.push_str(" · 已隐藏");
+                    }
+                    if !model.provider_enabled {
+                        badges.push_str(" · 供应商已禁用");
+                    }
+                    let mut suffix: Vec<&str> = Vec::new();
+                    for value in [model.alias.as_str(), model.model_id.as_str()] {
+                        if value.is_empty() || value == primary || suffix.contains(&value) {
+                            continue;
+                        }
+                        suffix.push(value);
+                    }
+                    let id_suffix = if suffix.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", suffix.join(" · "))
+                    };
+                    let title = format!(
+                        " {} {}{}{}",
+                        if is_selected { "❯" } else { " " },
+                        primary,
+                        id_suffix,
+                        badges
+                    );
+                    let mut meta = Vec::new();
+                    if !model.series.is_empty() {
+                        meta.push(model.series.clone());
+                    }
+                    if model.input_price.is_some() || model.output_price.is_some() {
+                        meta.push(format!(
+                            "入 {} · 出 {} /1K",
+                            model
+                                .input_price
+                                .map(|value| format!("${value}"))
+                                .unwrap_or_else(|| "—".to_owned()),
+                            model
+                                .output_price
+                                .map(|value| format!("${value}"))
+                                .unwrap_or_else(|| "—".to_owned())
+                        ));
+                    }
+                    if let Some(ok) = model.test_ok {
+                        let mut probe = vec![format!("测试 {}", if ok { "✓" } else { "✗" })];
+                        if let Some(latency) = model.test_latency_ms {
+                            probe.push(format!("{latency}ms"));
+                        }
+                        if let Some(speed) = model.test_tokens_per_second {
+                            probe.push(format!("{speed:.1}t/s"));
+                        }
+                        meta.push(probe.join(" · "));
+                    } else if !model.description.is_empty() {
+                        meta.push(model.description.clone());
+                    }
+                    let meta = format!("  {}", meta.join(" · "));
+                    let unavailable = !model.provider_enabled || model.is_hidden;
+                    let title_style = if unavailable {
+                        theme.mute()
+                    } else if is_selected {
+                        theme.rose_bold()
+                    } else {
+                        theme.base()
+                    };
+                    frame.render_widget(
+                        Paragraph::new(vec![
+                            Line::from(Span::styled(
+                                ellipsize(&title, usize::from(row.width)),
+                                title_style,
+                            )),
+                            Line::from(Span::styled(
+                                ellipsize(&meta, usize::from(row.width)),
+                                if is_selected {
+                                    theme.fg(theme.text_dim)
+                                } else {
+                                    theme.mute()
+                                },
+                            )),
+                        ])
+                        .style(if is_selected || hovered {
+                            theme.base().bg(theme.bg_select)
+                        } else {
+                            theme.base()
+                        }),
+                        row,
+                    );
+                }
+            }
+        }
     }
+    render_crewrouter_hint(frame, hint_row, dialog, theme);
     hits
+}
+
+fn render_crewrouter_hint(
+    frame: &mut Frame<'_>,
+    row: Rect,
+    dialog: &ProviderDialog,
+    theme: &Theme,
+) {
+    let (text, style) = if let Some(error) = dialog.error.as_deref() {
+        (format!(" {error}"), theme.fg(theme.rust))
+    } else {
+        let text = match dialog.crew_nav {
+            CrewNav::Teams => " ↑↓ 选择 Team · Enter 查看供应商 · Esc 关闭",
+            CrewNav::Providers => " ↑↓ 选择供应商 · Enter 查看模型 · Esc 返回 Team",
+            CrewNav::Models if !dialog.crew_filter.is_empty() => {
+                " ↑↓ 选择 · 输入筛选 · Enter 使用 · Esc 清空筛选"
+            }
+            CrewNav::Models => " ↑↓ 选择 · 输入筛选 · Enter 使用 · Esc 返回供应商",
+        };
+        (text.to_owned(), theme.mute())
+    };
+    frame.render_widget(
+        Paragraph::new(ellipsize(&text, usize::from(row.width))).style(style),
+        row,
+    );
 }
 
 pub fn render_git_dialog(

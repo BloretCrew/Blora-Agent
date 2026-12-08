@@ -1460,73 +1460,16 @@ impl Ui {
                 && let Some(dialog) = dialogs.provider_dialog.as_mut()
             {
                 if let Some(code) = key_for_dialog {
-                    if code == KeyCode::Esc {
-                        match crate::provider_dialog::escape_action(dialog) {
-                            crate::provider_dialog::ProviderEscapeAction::CancelConfirmation => {
-                                dialog.confirmation = None;
-                            }
-                            _ => {
-                                *dialogs.provider_dialog = None;
-                            }
-                        }
-                        return;
-                    }
-                    if code == KeyCode::Enter && dialog.confirmation.is_none() {
-                        if dialog.pane == crate::view::ProviderPane::Providers {
-                            if dialog.is_add() {
-                                dialogs
-                                    .dialog_stack
-                                    .activate(crate::dialogs::DialogId::AddProvider);
-                                *dialogs.add_dialog =
-                                    Some(dialogs.provider_jobs.open_catalog(dialogs.scope));
-                                return;
-                            }
-                            if dialog.current().is_some_and(|option| !option.available) {
-                                if dialog.is_crewrouter() {
-                                    dialogs
-                                        .dialog_stack
-                                        .activate(crate::dialogs::DialogId::AddProvider);
-                                    *dialogs.add_dialog =
-                                        Some(crate::add_provider::open_crewrouter_setup_dialog());
-                                } else {
-                                    dialogs
-                                        .dialog_stack
-                                        .activate(crate::dialogs::DialogId::Onboarding);
-                                    *dialogs.onboarding =
-                                        Some(crate::onboarding::Onboarding::new(true));
-                                }
-                                return;
-                            }
-                            if dialog.is_crewrouter() {
-                                if dialog.crew_library.is_none() {
-                                    dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
-                                    dialog.crew_nav = crate::view::CrewNav::Teams;
-                                    return;
-                                }
-                            } else {
-                                dialog.show_models();
-                                return;
-                            }
-                        } else if !dialog.is_crewrouter()
-                            && let Some(option) = dialog.current()
-                        {
-                            let provider_id = option.id.clone();
-                            let model_id = dialog
-                                .current_models()
-                                .get(dialog.model_selected)
-                                .map(|item| item.id.clone())
-                                .unwrap_or_default();
-                            *dialogs.provider = provider_id.clone();
-                            *dialogs.model = model_id.clone();
-                            *dialogs.provider_dialog = None;
-                            *status = format!("已切换为 {provider_id} / {model_id}");
-                            return;
-                        }
-                    }
                     match crate::provider_dialog::key_action(dialog, code) {
                         crate::provider_dialog::KeyAction::Stay => {}
+                        crate::provider_dialog::KeyAction::Close => {
+                            *dialogs.provider_dialog = None;
+                        }
                         crate::provider_dialog::KeyAction::CancelConfirmation => {
                             *status = "已取消 CrewRouter 路由变更".to_owned();
+                        }
+                        crate::provider_dialog::KeyAction::LoadLibrary => {
+                            dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
                         }
                         crate::provider_dialog::KeyAction::LoadModels { team, provider } => {
                             dialogs.provider_jobs.load_models(
@@ -1535,6 +1478,61 @@ impl Ui {
                                 provider,
                                 dialogs.scope,
                             );
+                        }
+                        crate::provider_dialog::KeyAction::CommitModel => {
+                            if let Some(option) = dialog.current() {
+                                let provider_id = option.id.clone();
+                                let model_id = dialog
+                                    .current_models()
+                                    .get(dialog.model_selected)
+                                    .map(|item| item.id.clone())
+                                    .unwrap_or_default();
+                                *dialogs.provider = provider_id.clone();
+                                *dialogs.model = model_id.clone();
+                                *dialogs.provider_dialog = None;
+                                *status = format!("已切换为 {provider_id} / {model_id}");
+                            }
+                        }
+                        crate::provider_dialog::KeyAction::CommitCrewModel => {
+                            let selected = dialog
+                                .filtered_crew_models()
+                                .nth(dialog.crew_model_selected)
+                                .map(|model| model.model_id.clone());
+                            let Some(model_id) = selected else {
+                                *status = "没有可用的匹配模型".to_owned();
+                                return;
+                            };
+                            match crate::provider_dialog::prepare_crew_confirmation(model_id) {
+                                Ok(confirmation) => {
+                                    let key_name = confirmation.key_name.clone();
+                                    dialog.confirmation = Some(confirmation);
+                                    *status =
+                                        format!("请确认 CrewRouter Key「{key_name}」路由队列变更");
+                                }
+                                Err(error) => {
+                                    *status = format!("无法准备 CrewRouter 路由切换：{error}");
+                                }
+                            }
+                        }
+                        crate::provider_dialog::KeyAction::OpenCatalog => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::AddProvider);
+                            *dialogs.add_dialog =
+                                Some(dialogs.provider_jobs.open_catalog(dialogs.scope));
+                        }
+                        crate::provider_dialog::KeyAction::SetupCrew => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::AddProvider);
+                            *dialogs.add_dialog =
+                                Some(crate::add_provider::open_crewrouter_setup_dialog());
+                        }
+                        crate::provider_dialog::KeyAction::Login => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::Onboarding);
+                            *dialogs.onboarding = Some(crate::onboarding::Onboarding::new(true));
                         }
                         crate::provider_dialog::KeyAction::Confirm => {
                             if dialog.is_crewrouter() {
@@ -1568,34 +1566,6 @@ impl Ui {
                                 *status = format!("已切换为 {provider_id} / {model_id}");
                             }
                         }
-                        crate::provider_dialog::KeyAction::CommitCrewModel => {
-                            let selected = dialog
-                                .filtered_crew_models()
-                                .nth(dialog.crew_model_selected)
-                                .map(|model| (model.model_id.clone(), model.name.clone()));
-                            let Some((model_id, name)) = selected else {
-                                *status = "没有可用的匹配模型".to_owned();
-                                return;
-                            };
-                            let display = if name.is_empty() {
-                                model_id.clone()
-                            } else {
-                                name
-                            };
-                            *dialogs.provider_dialog = None;
-                            if let Some(id) = self.active.clone() {
-                                *status = format!("正在切换 CrewRouter 模型：{display}");
-                                if let Err(error) =
-                                    self.dispatch(daemon, Command::CrewRoute(id, model_id))
-                                {
-                                    *status = format!("无法提交 CrewRouter 路由切换：{error}");
-                                }
-                            } else {
-                                *dialogs.provider = "crewrouter".to_owned();
-                                *dialogs.model = model_id;
-                                *status = format!("已切换为 CrewRouter / {display}");
-                            }
-                        }
                     }
                     return;
                 }
@@ -1623,6 +1593,17 @@ impl Ui {
                         }
                         Some(crate::provider_dialog::PointerAction::LoadLibrary) => {
                             dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
+                        }
+                        Some(crate::provider_dialog::PointerAction::LoadModels {
+                            team,
+                            provider,
+                        }) => {
+                            dialogs.provider_jobs.load_models(
+                                dialog,
+                                team,
+                                provider,
+                                dialogs.scope,
+                            );
                         }
                         Some(crate::provider_dialog::PointerAction::AwaitCrewConfirmation) => {
                             *status = "CrewRouter 模型已选中，请按 Enter 确认更新队列".to_owned();
