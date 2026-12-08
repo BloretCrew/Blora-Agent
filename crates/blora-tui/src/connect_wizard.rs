@@ -3,7 +3,7 @@
 
 //! `/connect` CrewRouter connector wizard state, daemon sync, pointer, and key handling.
 
-use super::daemon_client::{ConnectorStatus, DaemonClient};
+use super::daemon_client::{ConnectorStatus, DaemonClient, DaemonClientError};
 use super::dialogs::DialogId;
 use super::view::{ConnectAction, ConnectDialog, ConnectOverviewActionId, ConnectWizardStep, Hit};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -163,6 +163,17 @@ pub(super) fn apply_connector_status(dialog: &mut ConnectDialog, snap: &Connecto
     dialog.clamp_selection();
 }
 
+fn unsupported_connector_message() -> String {
+    "后台服务版本过旧，不支持 CrewRouter 连接器；请重启后台服务（运行 `blora daemon stop` 后重新打开 `blora`）再试".to_owned()
+}
+
+fn connector_error_text(err: &DaemonClientError) -> String {
+    match err {
+        DaemonClientError::UnsupportedCapability { .. } => unsupported_connector_message(),
+        _ => err.to_string(),
+    }
+}
+
 pub(super) fn refresh_connect_dialog(dialog: &mut ConnectDialog, client: Option<&DaemonClient>) {
     dialog.daemon_attached = client.is_some();
     if let Some(client) = client {
@@ -171,7 +182,10 @@ pub(super) fn refresh_connect_dialog(dialog: &mut ConnectDialog, client: Option<
                 apply_connector_status(dialog, &snap);
             }
             Err(err) => {
-                dialog.error = Some(format!("获取后台连接器状态失败: {err}"));
+                dialog.error = Some(format!(
+                    "获取后台连接器状态失败: {}",
+                    connector_error_text(&err)
+                ));
             }
         }
         return;
@@ -239,7 +253,7 @@ fn submit_pair(dialog: &mut ConnectDialog, client: Option<&DaemonClient>) -> Res
             dialog.code_input.clear();
             Ok(())
         }
-        Err(err) => Err(format!("配对失败: {err}")),
+        Err(err) => Err(format!("配对失败: {}", connector_error_text(&err))),
     }
 }
 
@@ -259,6 +273,10 @@ fn execute_overview_action(
 
     match item.id {
         ConnectOverviewActionId::Pair => {
+            if client.is_some_and(|client| !client.supports("connector.pair")) {
+                dialog.error = Some(unsupported_connector_message());
+                return;
+            }
             dialog.step = ConnectWizardStep::PairServer;
         }
         ConnectOverviewActionId::Reconnect => {
@@ -274,7 +292,7 @@ fn execute_overview_action(
                         *status = msg;
                     }
                     Err(err) => {
-                        dialog.error = Some(format!("重连失败: {err}"));
+                        dialog.error = Some(format!("重连失败: {}", connector_error_text(&err)));
                     }
                 }
             } else {
@@ -298,7 +316,8 @@ fn execute_overview_action(
                         *status = msg;
                     }
                     Err(err) => {
-                        dialog.error = Some(format!("注销凭据失败: {err}"));
+                        dialog.error =
+                            Some(format!("注销凭据失败: {}", connector_error_text(&err)));
                     }
                 }
             } else {
@@ -523,6 +542,16 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
+
+    #[test]
+    fn unsupported_connector_capability_reports_restart_guidance() {
+        let error = DaemonClientError::UnsupportedCapability {
+            capability: "connector.pair",
+        };
+        let text = connector_error_text(&error);
+        assert!(text.contains("版本过旧"), "{text}");
+        assert!(text.contains("blora daemon stop"), "{text}");
+    }
 
     #[test]
     fn validates_server_urls_and_redacts_tokens() {

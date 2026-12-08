@@ -11,7 +11,7 @@ pub(super) async fn health(instance_id: Option<String>) -> Json<serde_json::Valu
         "protocol_version": 1,
         "status": "ready",
         "instance_id": instance_id,
-        "capabilities": ["sessions.read", "sessions.create", "sessions.search", "sessions.previews", "runs.status", "runs.cancel_by_request", "events.history", "clients.lease", "daemon.atomic_stop", "runs.interrupted", "runs.recovery_checklist"],
+        "capabilities": ["sessions.read", "sessions.create", "sessions.search", "sessions.previews", "runs.status", "runs.cancel_by_request", "events.history", "clients.lease", "daemon.atomic_stop", "runs.interrupted", "runs.recovery_checklist", "connector.status", "connector.pair", "connector.reconnect", "connector.unpair"],
     }))
 }
 
@@ -82,4 +82,28 @@ pub(super) async fn settings(
         "remote_configured": std::env::var_os("BLORA_REMOTE").is_some(),
         "plugins": plugins.iter().map(|plugin| plugin.name.clone()).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn health_advertises_connector_capabilities() {
+        let Json(value) = health(None).await;
+        let capabilities = value["capabilities"].as_array().unwrap();
+        for capability in [
+            "connector.status",
+            "connector.pair",
+            "connector.reconnect",
+            "connector.unpair",
+        ] {
+            assert!(
+                capabilities
+                    .iter()
+                    .any(|item| item.as_str() == Some(capability)),
+                "health is missing {capability}"
+            );
+        }
+    }
 }

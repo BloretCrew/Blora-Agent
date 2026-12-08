@@ -39,7 +39,19 @@ pub struct ConnectorStatus {
 }
 
 impl DaemonClient {
+    fn require_connector_capability(
+        &self,
+        capability: &'static str,
+    ) -> Result<(), DaemonClientError> {
+        if self.supports(capability) {
+            Ok(())
+        } else {
+            Err(DaemonClientError::UnsupportedCapability { capability })
+        }
+    }
+
     pub fn connector_status(&self) -> Result<ConnectorStatus, DaemonClientError> {
+        self.require_connector_capability("connector.status")?;
         self.get_json("/api/connector/status")
     }
 
@@ -49,6 +61,7 @@ impl DaemonClient {
         code: &str,
         name: Option<&str>,
     ) -> Result<ConnectorStatus, DaemonClientError> {
+        self.require_connector_capability("connector.pair")?;
         self.post_json(
             "/api/connector/pair",
             &serde_json::json!({
@@ -60,10 +73,12 @@ impl DaemonClient {
     }
 
     pub fn connector_reconnect(&self) -> Result<ConnectorStatus, DaemonClientError> {
+        self.require_connector_capability("connector.reconnect")?;
         self.post_empty_json("/api/connector/reconnect")
     }
 
     pub fn connector_unpair(&self) -> Result<ConnectorStatus, DaemonClientError> {
+        self.require_connector_capability("connector.unpair")?;
         self.delete_json("/api/connector/pair")
     }
 }

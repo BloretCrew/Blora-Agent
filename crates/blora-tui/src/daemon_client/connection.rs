@@ -102,6 +102,7 @@ pub(super) fn connect_with_tokens(
             .timeout_read(Duration::from_secs(30))
             .build(),
         instance_id: None,
+        capabilities: Vec::new(),
         control_token,
         bearer_token,
         home: None,
@@ -139,5 +140,6 @@ pub(super) fn connect_with_tokens(
         )));
     }
     client.instance_id = health.instance_id;
+    client.capabilities = health.capabilities;
     Ok(client)
 }

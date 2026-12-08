@@ -43,6 +43,7 @@ pub struct DaemonClient {
     base_url: String,
     agent: ureq::Agent,
     instance_id: Option<String>,
+    capabilities: Vec<String>,
     bearer_token: Option<String>,
     control_token: Option<String>,
     home: Option<std::path::PathBuf>,
@@ -56,6 +57,8 @@ pub enum DaemonClientError {
     VersionMismatch { expected: u64, actual: u64 },
     #[error("daemon returned HTTP {status}: {message}")]
     Http { status: u16, message: String },
+    #[error("daemon lacks the {capability} capability")]
+    UnsupportedCapability { capability: &'static str },
     #[error("daemon request failed: {0}")]
     Transport(String),
     #[error("daemon returned invalid data: {0}")]
@@ -88,6 +91,11 @@ impl DaemonClient {
     /// Discovery home used to attach, when the client was built from `daemon.json`.
     pub fn home(&self) -> Option<&std::path::Path> {
         self.home.as_deref()
+    }
+
+    /// Whether the daemon advertised support for a capability in `/health`.
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|item| item == capability)
     }
 }
 
@@ -261,6 +269,7 @@ mod tests {
                 .timeout_read(Duration::from_secs(5))
                 .build(),
             instance_id: None,
+            capabilities: Vec::new(),
             bearer_token: None,
             control_token: Some("control-token".to_owned()),
             home: None,
@@ -959,6 +968,30 @@ mod tests {
             )
             .is_err()
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connector_routes_require_advertised_capability() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let client = DaemonClient::connect_with_token(endpoint, None).unwrap();
+        let error = client.connector_status().unwrap_err();
+        assert!(matches!(
+            error,
+            DaemonClientError::UnsupportedCapability {
+                capability: "connector.status"
+            }
+        ));
         server.join().unwrap();
     }
 
