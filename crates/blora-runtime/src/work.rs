@@ -69,7 +69,6 @@ impl Runtime {
             delay_until,
             max_attempts: 3,
             auto_approve: options.auto_approve,
-            mock: options.mock,
             cron: arguments
                 .get("cron")
                 .and_then(Value::as_str)
@@ -155,7 +154,6 @@ impl Runtime {
                         .and_then(Value::as_u64)
                         .map_or(3, |value| u32::try_from(value).unwrap_or(3).clamp(1, 10)),
                     auto_approve: options.auto_approve,
-                    mock: options.mock,
                     cron: arguments
                         .get("cron")
                         .and_then(Value::as_str)
@@ -380,7 +378,6 @@ impl Runtime {
             .and_then(|cron| crate::next_cron(cron, Utc::now()).ok());
         let prompt = format!("[background-task] {}\n\n{}", task.title, task.prompt);
         let options = RunOptions {
-            mock: task.mock,
             auto_approve: task.auto_approve,
             max_turns: 8,
             ..RunOptions::default()

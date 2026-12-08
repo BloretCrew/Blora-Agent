@@ -346,8 +346,8 @@ mod tests {
             message_roles: true,
             scroll: 0,
             permission_mode: PermissionMode::Ask,
-            model: "mock",
-            provider: "mock",
+            model: "scripted",
+            provider: "scripted",
             mode_menu: None,
             project_picker: None,
             folder_picker: None,
@@ -493,8 +493,8 @@ mod tests {
                 message_roles: true,
                 scroll: 0,
                 permission_mode: PermissionMode::Ask,
-                model: "mock",
-                provider: "mock",
+                model: "scripted",
+                provider: "scripted",
                 mode_menu: None,
                 project_picker: None,
                 folder_picker: None,
@@ -1382,8 +1382,8 @@ mod tests {
             message_roles: true,
             scroll: 0,
             permission_mode: PermissionMode::Ask,
-            model: "mock",
-            provider: "mock",
+            model: "scripted",
+            provider: "scripted",
             mode_menu: None,
             project_picker: None,
             folder_picker: None,
@@ -2254,7 +2254,7 @@ mod tests {
         .unwrap();
         projection.apply(&event).unwrap();
         for width in [20, 80] {
-            let theme = Theme::current();
+            let theme = Theme::dark();
             let mut cache = TranscriptCache::default();
             cache.ensure(
                 &projection,

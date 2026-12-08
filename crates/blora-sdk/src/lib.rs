@@ -15,7 +15,7 @@
 //!     .profile(Profile::full())
 //!     .workspace(".")
 //!     .storage(Storage::memory())
-//!     .provider(ProviderConfig::mock())
+//!     .provider(ProviderConfig::from_env())
 //!     .build()?;
 //! let session = agent.create_session()?;
 //! let outcome = session.run_blocking("hello")?;

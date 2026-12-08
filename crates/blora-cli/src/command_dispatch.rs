@@ -34,14 +34,13 @@ pub(crate) fn dispatch(
         Commands::Run {
             session,
             prompt,
-            mock,
             yes,
             permission,
             model,
             provider,
             worktree,
         } => run_commands::dispatch(
-            &runtime, session, prompt, mock, yes, permission, model, provider, worktree,
+            &runtime, session, prompt, yes, permission, model, provider, worktree,
         )?,
     }
     Ok(())

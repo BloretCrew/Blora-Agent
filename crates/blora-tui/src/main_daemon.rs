@@ -28,7 +28,7 @@ pub(crate) struct ViewUpdate {
 pub(crate) enum Command {
     Select(SessionId),
     Create(Option<SessionId>, Mode),
-    Submit(SessionId, String, blora_policy::PermissionMode, bool),
+    Submit(SessionId, String, blora_policy::PermissionMode),
     Mode(SessionId, Mode),
     Harness(SessionId, blora_types::HarnessKind),
     Approval(SessionId, String, bool),
@@ -430,7 +430,7 @@ impl Worker {
                         .map_err(text)?;
                     self.select(id)?;
                 }
-                Command::Submit(id, prompt, permission, mock) => {
+                Command::Submit(id, prompt, permission) => {
                     let active = self.active(&id)?;
                     let snapshot = self.client.show_session(id.as_str()).map_err(text)?;
                     if snapshot.id != id.as_str() {
@@ -460,7 +460,7 @@ impl Worker {
                         self.attached.as_mut().unwrap().pending_request = Some(request.clone());
                         match self
                             .client
-                            .submit_main_run(&id, &request, &prompt, permission, mock)
+                            .submit_main_run(&id, &request, &prompt, permission)
                         {
                             Ok(receipt)
                                 if receipt.session_id == id.as_str()
@@ -949,7 +949,6 @@ pub(crate) struct Ui {
     confirm_exit: bool,
     confirm_exit_selected: usize,
     switching: bool,
-    mock: bool,
     recovery_review: Option<(SessionId, String)>,
     revisions: std::collections::HashMap<String, String>,
     confirmation: Option<Command>,
@@ -2531,11 +2530,6 @@ impl Ui {
                             *menu = Some(mode_menu(projection));
                             None
                         }
-                        "mock" => {
-                            self.mock = !self.mock;
-                            *status = format!("Mock: {}", self.mock);
-                            None
-                        }
                         "harness" if args.is_empty() => {
                             let current = projection.map(|p| p.harness).unwrap_or_default();
                             dialogs
@@ -2578,7 +2572,7 @@ impl Ui {
                         None
                     } else {
                         id.clone()
-                            .map(|id| Command::Submit(id, input.clone(), *permission, self.mock))
+                            .map(|id| Command::Submit(id, input.clone(), *permission))
                     }
                 }
                 (Some(KeyCode::Backspace), _) => {

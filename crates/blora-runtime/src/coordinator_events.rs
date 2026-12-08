@@ -166,14 +166,7 @@ mod tests {
                 .refresh_projection(&session, &mut projection)
                 .unwrap()
         );
-        runtime
-            .run_mock(
-                &session,
-                "hello",
-                &CancelToken::new(),
-                &MockRunOptions::default(),
-            )
-            .unwrap();
+        crate::test_support::run_text(&runtime, &session, "hello", &["Hello, world."]).unwrap();
         assert!(
             runtime
                 .refresh_projection(&session, &mut projection)

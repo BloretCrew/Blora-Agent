@@ -1419,7 +1419,7 @@ mod passport_login_tests {
     #[test]
     fn allows_explicit_provider_without_passport_token() {
         assert!(!passport_login_required("crewrouter", None));
-        assert!(!passport_login_required("mock", None));
+        assert!(!passport_login_required("scripted", None));
     }
 }
 

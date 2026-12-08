@@ -43,7 +43,10 @@ pub(crate) fn resolve_config_path() -> PathBuf {
     if let Some(path) = std::env::var_os("BLORA_CONNECTOR_CONFIG").filter(|v| !v.is_empty()) {
         return PathBuf::from(path);
     }
-    home_dir().join(".config").join("blora").join("connector.json")
+    home_dir()
+        .join(".config")
+        .join("blora")
+        .join("connector.json")
 }
 
 pub(crate) fn is_loopback_host(host: &str) -> bool {
@@ -138,7 +141,8 @@ pub(crate) fn read_config_file(config_path: &Path) -> Result<Option<ConnectorCon
             return Err("连接器配置文件权限过宽（应为 0600）".to_owned());
         }
     }
-    let raw = fs::read_to_string(config_path).map_err(|err| format!("读取连接器配置失败: {err}"))?;
+    let raw =
+        fs::read_to_string(config_path).map_err(|err| format!("读取连接器配置失败: {err}"))?;
     let parsed: ConnectorConfigFile =
         serde_json::from_str(&raw).map_err(|err| format!("解析连接器配置失败: {err}"))?;
     Ok(Some(parsed))

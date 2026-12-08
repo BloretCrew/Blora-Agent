@@ -440,7 +440,7 @@ pub(super) fn project_attach_result(
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
                     format!(
-                        "已附着 {}；SSE cursor={}。r=run，p=mock，a=审批，i=回答，s=steer，h=补历史，q=退出。",
+                        "已附着 {}；SSE cursor={}。r=run，a=审批，i=回答，s=steer，h=补历史，q=退出。",
                         session_id, cursor
                     )
                 }),
@@ -1309,7 +1309,6 @@ pub(super) enum SessionListAction {
     ResolveApproval(bool),
     AnswerQuestion,
     Steer,
-    MockRun,
     Run,
     Ignore,
 }
@@ -1373,7 +1372,6 @@ pub(super) fn session_list_action_for(
         KeyCode::Char('n') if has_pending_approval => SessionListAction::ResolveApproval(false),
         KeyCode::Char('i') if has_lease => SessionListAction::AnswerQuestion,
         KeyCode::Char('s') if has_lease => SessionListAction::Steer,
-        KeyCode::Char('p') if has_lease && !run_pending => SessionListAction::MockRun,
         KeyCode::Char('r') if has_lease && !run_pending => SessionListAction::Run,
         _ => SessionListAction::Ignore,
     }

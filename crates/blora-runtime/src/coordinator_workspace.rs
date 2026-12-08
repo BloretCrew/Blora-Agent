@@ -105,11 +105,6 @@ impl Runtime {
     ) -> Result<String> {
         let providers = self.provider_chain(options, &options.provider)?;
         let provider = &providers[0];
-        if provider.name() == "mock" {
-            return Err(BloraError::Provider(
-                "请先配置可用的模型以生成提交信息".to_owned(),
-            ));
-        }
         let model = if !options.model.trim().is_empty() {
             options.model.clone()
         } else if provider.name() == "blora" {

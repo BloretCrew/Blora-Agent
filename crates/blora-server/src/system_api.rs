@@ -11,7 +11,7 @@ pub(super) async fn health(instance_id: Option<String>) -> Json<serde_json::Valu
         "protocol_version": 1,
         "status": "ready",
         "instance_id": instance_id,
-        "capabilities": ["sessions.read", "sessions.create", "sessions.search", "sessions.previews", "runs.mock", "runs.status", "runs.cancel_by_request", "events.history", "clients.lease", "daemon.atomic_stop", "runs.interrupted", "runs.recovery_checklist"],
+        "capabilities": ["sessions.read", "sessions.create", "sessions.search", "sessions.previews", "runs.status", "runs.cancel_by_request", "events.history", "clients.lease", "daemon.atomic_stop", "runs.interrupted", "runs.recovery_checklist"],
     }))
 }
 

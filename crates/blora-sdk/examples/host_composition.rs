@@ -4,7 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use blora_model::{Completion, MockProvider, ToolCall};
+use blora_model::{Completion, ToolCall};
+use blora_model_test::ScriptedProvider;
 use blora_sdk::{Agent, ApprovalPolicy, Profile, ProviderConfig, ToolOutcome, tool};
 use blora_storage::SqliteStore;
 use serde_json::json;
@@ -14,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&state_dir)?;
     let store = Arc::new(SqliteStore::open(state_dir.join("agent.sqlite"))?);
 
-    let provider = Arc::new(MockProvider::new());
+    let provider = Arc::new(ScriptedProvider::new());
     provider.push(Completion {
         tool_calls: vec![ToolCall {
             id: "call_write".to_owned(),

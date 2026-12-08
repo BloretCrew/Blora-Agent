@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::coordinator_helpers::clean_generated_title;
-use blora_events::NewEvent;
-use blora_model::MockProvider;
+use blora_events::{NewEvent, UserInput};
+use blora_model_test::ScriptedProvider;
 use blora_session::TranscriptItem;
 use blora_storage::{CreateTask, SqliteStore};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,14 +20,14 @@ fn cleans_model_generated_title() {
 
 #[test]
 fn generates_title_with_provider() {
-    let provider = MockProvider::new();
+    let provider = ScriptedProvider::new();
     provider.push(Completion {
         text: "修复登录问题：刷新令牌失败".to_owned(),
         ..Completion::default()
     });
     let title = generate_session_title(
         &provider,
-        "mock",
+        "scripted",
         "登录后刷新令牌失败，请修复",
         &CancelToken::new(),
     )
@@ -460,6 +460,10 @@ fn restart_after_tool_output_or_completion_never_replays_the_tool() {
 #[test]
 fn run_generates_title_for_untitled_root_session() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let id = runtime
         .create_session(CreateSession {
             title: None,
@@ -474,7 +478,6 @@ fn run_generates_title_for_untitled_root_session() {
             "整理 README",
             &CancelToken::new(),
             &RunOptions {
-                mock: true,
                 auto_approve: true,
                 ..RunOptions::default()
             },
@@ -498,6 +501,10 @@ fn run_titles_sessions_with_existing_transcript_and_legacy_names() {
         Some("Side conversation"),
     ] {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        crate::test_support::install(
+            &runtime,
+            std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+        );
         let id = runtime
             .create_session(CreateSession {
                 title: initial_title.map(str::to_owned),
@@ -538,7 +545,6 @@ fn run_titles_sessions_with_existing_transcript_and_legacy_names() {
                     prompt,
                     &CancelToken::new(),
                     &RunOptions {
-                        mock: true,
                         auto_approve: true,
                         ..RunOptions::default()
                     },
@@ -574,6 +580,10 @@ fn run_titles_sessions_with_existing_transcript_and_legacy_names() {
 #[test]
 fn generated_titles_preserve_explicit_names_and_child_sessions() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let parent = session(&runtime, Mode::Code, ".");
     for (initial_title, explicit_title, child) in [
         (Some("自定义标题"), None, false),
@@ -598,7 +608,6 @@ fn generated_titles_preserve_explicit_names_and_child_sessions() {
                 "整理 README",
                 &CancelToken::new(),
                 &RunOptions {
-                    mock: true,
                     auto_approve: true,
                     ..RunOptions::default()
                 },
@@ -633,14 +642,7 @@ fn session(runtime: &Runtime, mode: Mode, workspace: &str) -> SessionId {
 fn mock_run_persists_transcript() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, "/tmp");
-    runtime
-        .run_mock(
-            &session,
-            "hello",
-            &CancelToken::new(),
-            &MockRunOptions::default(),
-        )
-        .unwrap();
+    crate::test_support::run_text(&runtime, &session, "hello", &["Hello, world."]).unwrap();
     let projection = runtime.show_session(&session).unwrap();
     assert!(
         projection
@@ -696,9 +698,14 @@ fn cancel_before_stream_is_idempotent() {
     let session = session(&runtime, Mode::Code, "/tmp");
     let cancel = CancelToken::new();
     cancel.cancel();
-    let err = runtime
-        .run_mock(&session, "hello", &cancel, &MockRunOptions::default())
-        .unwrap_err();
+    let err = crate::test_support::run_text_cancelled(
+        &runtime,
+        &session,
+        "hello",
+        &["Hello, world."],
+        &cancel,
+    )
+    .unwrap_err();
     assert!(matches!(err, BloraError::Cancelled));
     let projection = runtime.show_session(&session).unwrap();
     assert!(
@@ -715,6 +722,10 @@ fn pumps_due_background_task() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("hello.txt"), "hi").unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Work, dir.path().to_str().unwrap());
     let task_id = runtime
         .create_task(CreateTask {
@@ -724,7 +735,6 @@ fn pumps_due_background_task() {
             delay_until: None,
             max_attempts: 1,
             auto_approve: true,
-            mock: true,
             cron: None,
         })
         .unwrap();
@@ -749,7 +759,6 @@ fn cron_task_advances_and_never_double_fires() {
             delay_until: None,
             max_attempts: 1,
             auto_approve: true,
-            mock: true,
             cron: Some("* * * * *".to_owned()),
         })
         .unwrap();
@@ -769,7 +778,6 @@ fn cron_task_advances_and_never_double_fires() {
                 delay_until: None,
                 max_attempts: 1,
                 auto_approve: true,
-                mock: true,
                 cron: Some("not a cron".to_owned()),
             })
             .is_err()
@@ -794,6 +802,10 @@ fn agent_mode_spawns_code_child_with_usage_rollup() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("hello.txt"), "hi").unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Agent, dir.path().to_str().unwrap());
     runtime
         .run(
@@ -801,7 +813,6 @@ fn agent_mode_spawns_code_child_with_usage_rollup() {
             "delegate a workspace listing",
             &CancelToken::new(),
             &RunOptions {
-                mock: true,
                 auto_approve: true,
                 ..RunOptions::default()
             },
@@ -834,21 +845,20 @@ fn compact_uses_model_and_keeps_tail() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, "/tmp");
     for i in 0..4 {
-        runtime
-            .run_mock(
-                &session,
-                &format!("question {i} {}", "detail ".repeat(200)),
-                &CancelToken::new(),
-                &MockRunOptions::default(),
-            )
-            .unwrap();
+        crate::test_support::run_text(
+            &runtime,
+            &session,
+            &format!("question {i} {}", "detail ".repeat(200)),
+            &["acknowledged"],
+        )
+        .unwrap();
     }
-    let mock = MockProvider::new();
-    let provider: &dyn Provider = &mock;
+    let scripted = ScriptedProvider::new();
+    let provider: &dyn Provider = &scripted;
     let report = runtime
         .compact_with(
             &session,
-            Some((provider, "mock")),
+            Some((provider, "scripted")),
             &CancelToken::new(),
             "auto",
         )
@@ -875,6 +885,10 @@ fn compact_uses_model_and_keeps_tail() {
 fn interactive_write_waits_for_approval() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
     std::thread::scope(|scope| {
         let session_for_run = session.clone();
@@ -890,7 +904,6 @@ fn interactive_write_waits_for_approval() {
                 "WRITE_FILE please",
                 &CancelToken::new(),
                 &RunOptions {
-                    mock: true,
                     interactive: true,
                     auto_approve: false,
                     ..RunOptions::default()
@@ -907,6 +920,10 @@ fn tool_loop_lists_workspace_and_records_cached_usage() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("hello.txt"), "hi").unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
     runtime
         .run(
@@ -914,7 +931,6 @@ fn tool_loop_lists_workspace_and_records_cached_usage() {
             "list files",
             &CancelToken::new(),
             &RunOptions {
-                mock: true,
                 auto_approve: true,
                 ..RunOptions::default()
             },
@@ -949,6 +965,10 @@ fn foreground_runs_record_canonical_permission_names() {
     for mode in PermissionMode::ALL {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        crate::test_support::install(
+            &runtime,
+            std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+        );
         let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
         runtime
             .run(
@@ -956,7 +976,6 @@ fn foreground_runs_record_canonical_permission_names() {
                 "hello",
                 &CancelToken::new(),
                 &RunOptions {
-                    mock: true,
                     permission: Some(mode),
                     ..RunOptions::default()
                 },
@@ -977,6 +996,10 @@ fn foreground_runs_record_canonical_permission_names() {
 fn plan_mode_blocks_workspace_writes_but_records_the_mode() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
     runtime
         .run(
@@ -984,7 +1007,6 @@ fn plan_mode_blocks_workspace_writes_but_records_the_mode() {
             "WRITE_FILE please",
             &CancelToken::new(),
             &RunOptions {
-                mock: true,
                 permission: Some(PermissionMode::Plan),
                 ..RunOptions::default()
             },
@@ -1036,7 +1058,7 @@ impl Recorder {
 
 impl Provider for Recorder {
     fn name(&self) -> &str {
-        "mock"
+        "scripted"
     }
 
     fn complete(
@@ -1232,7 +1254,7 @@ fn synchronous_subagent_spawns_overlap_and_record_results_in_call_order() {
     }
     impl Provider for ConcurrentChildren {
         fn name(&self) -> &str {
-            "mock"
+            "scripted"
         }
 
         fn complete(
@@ -1310,7 +1332,7 @@ fn cancelling_subagent_does_not_cancel_parent_run_token() {
     struct WaitCancel;
     impl Provider for WaitCancel {
         fn name(&self) -> &str {
-            "mock"
+            "scripted"
         }
         fn complete(
             &self,
@@ -1361,7 +1383,7 @@ fn cross_process_agent_cancel_is_polled_by_owner() {
     struct WaitCancel;
     impl Provider for WaitCancel {
         fn name(&self) -> &str {
-            "mock"
+            "scripted"
         }
         fn complete(
             &self,
@@ -2385,9 +2407,12 @@ fn structured_output_is_recorded_and_validated() {
 fn background_subagent_runs_and_reports_status() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
-    let mut options = yolo();
-    options.mock = true;
+    let options = yolo();
     let id = runtime
         .spawn_subagent_background(&session, "research", "look around", &options)
         .unwrap();
@@ -2683,7 +2708,7 @@ fn update_plan_tool_emits_plan_updated() {
             Some(&turn_id),
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: Some("ask".to_owned()),
             }),
         )
@@ -2748,7 +2773,7 @@ fn shell_cwd_persists_across_calls() {
             Some(&turn_id),
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: Some("yolo".to_owned()),
             }),
         )
@@ -2828,7 +2853,7 @@ fn git_worktree_session_cwd_uses_canonical_events_and_rejects_escape() {
             Some(&turn_id),
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: Some("yolo".to_owned()),
             }),
         )
@@ -2901,7 +2926,7 @@ fn oversized_tool_output_is_spilled_to_disk() {
             Some(&turn_id),
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         )
@@ -2946,6 +2971,10 @@ fn oversized_tool_output_is_spilled_to_disk() {
 fn steer_is_delivered_between_turns() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
     runtime.queue_steer(&session, "also check README").unwrap();
     runtime
@@ -2954,7 +2983,6 @@ fn steer_is_delivered_between_turns() {
             "list files",
             &CancelToken::new(),
             &RunOptions {
-                mock: true,
                 auto_approve: true,
                 ..RunOptions::default()
             },
@@ -2969,7 +2997,7 @@ fn steer_is_delivered_between_turns() {
 
 struct FlakyProvider {
     failures: AtomicU32,
-    inner: MockProvider,
+    inner: ScriptedProvider,
 }
 
 impl Provider for FlakyProvider {
@@ -3003,18 +3031,18 @@ fn retries_transient_provider_errors_then_succeeds() {
             Some(&turn_id),
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         )
         .unwrap();
     let providers: Vec<Box<dyn Provider>> = vec![Box::new(FlakyProvider {
         failures: AtomicU32::new(1),
-        inner: MockProvider::new(),
+        inner: ScriptedProvider::new(),
     })];
     let mut index = 0;
     let request = CompletionRequest {
-        model: "mock".to_owned(),
+        model: "scripted".to_owned(),
         messages: vec![blora_model::ChatMessage::text("user", "hi")],
         ..CompletionRequest::default()
     };
@@ -3025,7 +3053,7 @@ fn retries_transient_provider_errors_then_succeeds() {
             &turn_id,
             &providers,
             &mut index,
-            "mock",
+            "scripted",
             &request,
             &CancelToken::new(),
         )
@@ -3038,9 +3066,9 @@ fn retries_transient_provider_errors_then_succeeds() {
     let fatal: Vec<Box<dyn Provider>> = vec![
         Box::new(FlakyProvider {
             failures: AtomicU32::new(u32::MAX / 2),
-            inner: MockProvider::new(),
+            inner: ScriptedProvider::new(),
         }),
-        Box::new(MockProvider::new()),
+        Box::new(ScriptedProvider::new()),
     ];
     let mut index = 0;
     // Retries are exhausted quickly because retry-after=0.
@@ -3051,7 +3079,7 @@ fn retries_transient_provider_errors_then_succeeds() {
             &turn_id,
             &fatal,
             &mut index,
-            "mock",
+            "scripted",
             &request,
             &CancelToken::new(),
         )
@@ -3093,7 +3121,6 @@ fn pause_and_resume_task() {
             delay_until: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
             max_attempts: 1,
             auto_approve: true,
-            mock: true,
             cron: None,
         })
         .unwrap();
@@ -3131,14 +3158,7 @@ fn remembers_and_recalls() {
 fn searches_session_transcript() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, "/tmp");
-    runtime
-        .run_mock(
-            &session,
-            "unique-needle-xyz",
-            &CancelToken::new(),
-            &MockRunOptions::default(),
-        )
-        .unwrap();
+    crate::test_support::run_text(&runtime, &session, "unique-needle-xyz", &["found"]).unwrap();
     let hits = runtime.search_sessions("unique-needle-xyz").unwrap();
     assert_eq!(hits.len(), 1);
     assert!(runtime.search_sessions("no-such-text").unwrap().is_empty());

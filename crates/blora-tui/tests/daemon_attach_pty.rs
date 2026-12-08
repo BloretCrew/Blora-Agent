@@ -7,7 +7,8 @@ use blora_types::Mode;
 use portable_pty::{CommandBuilder, PtySize};
 use std::io::{Read, Write};
 use std::process::{Child, Command};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 struct DaemonChild(Child);
@@ -81,6 +82,133 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> std::io::Result<String
         bytes.extend_from_slice(&buffer[..size]);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A minimal OpenAI-compatible SSE endpoint so PTY tests exercise the real
+/// provider path instead of a built-in mock.
+struct ScriptedModelServer {
+    address: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ScriptedModelServer {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let delegated = Arc::new(AtomicBool::new(false));
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let request = read_http_request(&mut stream).unwrap_or_default();
+                        let body = request
+                            .split_once("\r\n\r\n")
+                            .map(|(_, body)| body)
+                            .unwrap_or_default();
+                        let prompt = last_user_prompt(body);
+                        let delegate = prompt.to_ascii_lowercase().contains("delegate")
+                            && !delegated.swap(true, Ordering::SeqCst);
+                        let event = if delegate {
+                            delegate_completion(&prompt)
+                        } else {
+                            text_completion("scripted reply")
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{event}"
+                        );
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            address,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/v1", self.address)
+    }
+
+    fn configure(&self, command: &mut Command) {
+        command
+            .env("BLORA_PROVIDER", "openai")
+            .env("BLORA_API_BASE", self.base_url())
+            .env("BLORA_API_KEY", "pty-test-key")
+            .env("BLORA_MODEL", "pty-test-model");
+    }
+}
+
+impl Drop for ScriptedModelServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.address);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn last_user_prompt(body: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return String::new();
+    };
+    value["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+        })
+        .map(|message| match &message["content"] {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        })
+        .unwrap_or_default()
+}
+
+fn text_completion(text: &str) -> String {
+    let delta = serde_json::json!({"choices":[{"delta":{"content":text}}]});
+    let stop = serde_json::json!({
+        "choices":[{"delta":{},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1}
+    });
+    format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n")
+}
+
+fn delegate_completion(prompt: &str) -> String {
+    let arguments = serde_json::json!({"role":"worker","prompt":prompt}).to_string();
+    let delta = serde_json::json!({
+        "choices":[{"delta":{"tool_calls":[{
+            "index":0,
+            "id":"call_delegate",
+            "type":"function",
+            "function":{"name":"delegate","arguments":arguments}
+        }]}}]
+    });
+    let stop = serde_json::json!({
+        "choices":[{"delta":{},"finish_reason":"tool_calls"}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1}
+    });
+    format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n")
 }
 
 fn forward_http_response(
@@ -564,13 +692,16 @@ fn recovery_pty(main_tui: bool) {
             .unwrap();
         session.to_string()
     };
+    let server = ScriptedModelServer::start();
     let binary = std::env::current_exe()
         .unwrap()
         .parent()
         .and_then(std::path::Path::parent)
         .unwrap()
         .join("blora");
-    let daemon = Command::new(&binary)
+    let mut daemon_command = Command::new(&binary);
+    server.configure(&mut daemon_command);
+    let daemon = daemon_command
         .arg("--home")
         .arg(&home)
         .arg("--workspace")
@@ -628,6 +759,10 @@ fn recovery_pty(main_tui: bool) {
         command.arg("attach");
     }
     command.env("TERM", "xterm-256color");
+    command.env("BLORA_PROVIDER", "openai");
+    command.env("BLORA_API_BASE", server.base_url());
+    command.env("BLORA_API_KEY", "pty-test-key");
+    command.env("BLORA_MODEL", "pty-test-model");
     let mut viewer = pair.slave.spawn_command(command).unwrap();
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().unwrap();
@@ -656,8 +791,6 @@ fn recovery_pty(main_tui: bool) {
     };
     if main_tui {
         wait_for("中断结果未知", &mut parser);
-        send_to_pty(&mut writer, b"/mock\r");
-        wait_for("Mock: true", &mut parser);
         send_to_pty(&mut writer, b"must not run\r");
         wait_for("必须先用 /recovery", &mut parser);
         send_to_pty(&mut writer, &[127; 12]);
@@ -685,7 +818,7 @@ fn recovery_pty(main_tui: bool) {
         writer.write_all(b"y").unwrap();
         writer.flush().unwrap();
         wait_for("已记录你声明检查过", &mut parser);
-        writer.write_all(b"p").unwrap();
+        writer.write_all(b"r").unwrap();
         writer.write_all(b"reviewed replacement run").unwrap();
         writer.write_all(b"\r").unwrap();
         writer.flush().unwrap();
@@ -818,6 +951,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         std::fs::write(workspace.join(".git/info/exclude"), "/.blora/\n").unwrap();
     }
 
+    let server = ScriptedModelServer::start();
     let binary = std::env::current_exe()
         .unwrap()
         .parent()
@@ -826,6 +960,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         .join("blora");
 
     let mut daemon_command = Command::new(&binary);
+    server.configure(&mut daemon_command);
     if agents_only {
         use std::os::unix::fs::PermissionsExt;
         let hooks = root.path().join("hooks");
@@ -911,6 +1046,10 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         command.arg(arg);
     }
     command.env("TERM", "xterm-256color");
+    command.env("BLORA_PROVIDER", "openai");
+    command.env("BLORA_API_BASE", server.base_url());
+    command.env("BLORA_API_KEY", "pty-test-key");
+    command.env("BLORA_MODEL", "pty-test-model");
     let mut viewer = pair.slave.spawn_command(command).unwrap();
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().unwrap();
@@ -947,7 +1086,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         .unwrap();
         if agents_only {
             client
-                .submit_run(session_id, "req_agents_pty", "delegate a PTY test", true)
+                .submit_run(session_id, "req_agents_pty", "delegate a PTY test")
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
@@ -1069,8 +1208,6 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
             viewer.wait().unwrap();
             return;
         }
-        send_to_pty(&mut writer, b"/mock\r");
-        wait_for("Mock: true", &mut parser);
         send_to_pty(&mut writer, b"main daemon transcript\r");
         wait_for("succeeded", &mut parser);
         let snapshot = client.show_session(session_id).unwrap();
@@ -1081,7 +1218,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
                 .any(|item| item.text.contains("main daemon transcript"))
         );
         client
-            .submit_run(session_id, "req_other_client", "other client event", true)
+            .submit_run(session_id, "req_other_client", "other client event")
             .unwrap();
         wait_for("other client event", &mut parser);
         send_to_pty(&mut writer, b"/edit edit.txt\r");
@@ -1265,7 +1402,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
     wait_for("暂无模型用量", &mut parser);
     send_to_pty(&mut writer, b"\x1b");
     wait_for("Session ·", &mut parser);
-    send_to_pty(&mut writer, b"p");
+    send_to_pty(&mut writer, b"r");
     send_to_pty(&mut writer, b"default viewer run");
     send_to_pty(&mut writer, b"\r");
     wait_for("succeeded", &mut parser);
@@ -1396,7 +1533,7 @@ fn agent_403_pty() {
     )
     .unwrap();
     client
-        .submit_run(&session_id, "req_agent_403", "delegate a PTY test", true)
+        .submit_run(&session_id, "req_agent_403", "delegate a PTY test")
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     let agent = loop {

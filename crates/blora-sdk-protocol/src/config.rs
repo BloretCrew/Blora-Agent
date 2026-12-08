@@ -6,11 +6,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use blora_model::{Completion, MockProvider, ToolCall};
+use blora_model::{Completion, CompletionRequest, Provider, StreamEvent, ToolCall};
 use blora_sdk::{
     ApprovalPolicy, FetchOptions, Profile, ProviderConfig, QuestionPolicy, SearchBackend,
     SearchConfig, Storage,
 };
+use blora_types::{CancelToken, Result as BloraResult};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -31,13 +32,12 @@ pub(super) fn parse_provider(value: &Value) -> std::result::Result<ProviderConfi
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_config("provider.kind is required"))?;
     match kind {
-        "mock" => Ok(ProviderConfig::mock()),
         "scripted" => {
             let list = value
                 .get("completions")
                 .and_then(Value::as_array)
                 .ok_or_else(|| invalid_config("completions is required"))?;
-            let provider = Arc::new(MockProvider::new());
+            let provider = Arc::new(ScriptedProvider::default());
             for item in list {
                 let scripted: ScriptedCompletion = serde_json::from_value(item.clone())
                     .map_err(|error| invalid_config(&error.to_string()))?;
@@ -212,6 +212,53 @@ impl From<ScriptedCompletion> for Completion {
                 value.finish_reason
             },
         }
+    }
+}
+
+/// Offline provider used by the cross-language SDK test transport. It is only
+/// reachable when the caller passes `--allow-test-provider`.
+#[derive(Default)]
+struct ScriptedProvider {
+    scripted: std::sync::Mutex<std::collections::VecDeque<Completion>>,
+}
+
+impl ScriptedProvider {
+    fn push(&self, completion: Completion) {
+        self.scripted.lock().unwrap().push_back(completion);
+    }
+}
+
+impl Provider for ScriptedProvider {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn complete(
+        &self,
+        _: &CompletionRequest,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(StreamEvent) -> BloraResult<()>,
+    ) -> BloraResult<Completion> {
+        if cancel.is_cancelled() {
+            return Err(blora_types::BloraError::Cancelled);
+        }
+        let completion = self
+            .scripted
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Completion {
+                text: "scripted provider finished".to_owned(),
+                finish_reason: "stop".to_owned(),
+                ..Completion::default()
+            });
+        if !completion.text.is_empty() {
+            on_event(StreamEvent::TextDelta(completion.text.clone()))?;
+        }
+        for call in &completion.tool_calls {
+            on_event(StreamEvent::ToolCall(call.clone()))?;
+        }
+        Ok(completion)
     }
 }
 

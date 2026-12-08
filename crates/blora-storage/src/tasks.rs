@@ -38,7 +38,6 @@ pub struct CreateTask {
     pub delay_until: Option<DateTime<Utc>>,
     pub max_attempts: u32,
     pub auto_approve: bool,
-    pub mock: bool,
     pub cron: Option<String>,
 }
 
@@ -54,7 +53,6 @@ pub struct TaskRecord {
     pub attempt: u32,
     pub max_attempts: u32,
     pub auto_approve: bool,
-    pub mock: bool,
     pub cron: Option<String>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,

@@ -119,7 +119,6 @@ CREATE TABLE IF NOT EXISTS tasks (
     attempt INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3,
     auto_approve INTEGER NOT NULL DEFAULT 0,
-    mock INTEGER NOT NULL DEFAULT 1,
     cron TEXT,
     error TEXT,
     created_at TEXT NOT NULL,

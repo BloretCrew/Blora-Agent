@@ -20,8 +20,6 @@ pub(crate) enum TaskCommands {
         #[arg(long)]
         cron: Option<String>,
         #[arg(long)]
-        mock: bool,
-        #[arg(long)]
         yes: bool,
     },
     List {
@@ -55,7 +53,6 @@ pub(super) fn dispatch(
             prompt,
             r#in,
             cron,
-            mock,
             yes,
         } => {
             let delay_until = r#in.as_deref().map(parse_delay).transpose()?;
@@ -66,7 +63,6 @@ pub(super) fn dispatch(
                 delay_until,
                 max_attempts: 3,
                 auto_approve: yes,
-                mock,
                 cron,
             })?;
             println!("{id}");

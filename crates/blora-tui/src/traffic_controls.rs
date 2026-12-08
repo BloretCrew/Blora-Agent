@@ -964,7 +964,7 @@ mod tests {
     #[test]
     fn all_foreground_run_options_keep_explicit_permission() {
         for mode in PermissionMode::ALL {
-            let options = tui_run_options(mode, "model", "mock", None);
+            let options = tui_run_options(mode, "model", "scripted", None);
             assert_eq!(options.permission, Some(mode));
             assert_eq!(options.permission_mode(), mode);
             assert_eq!(options.auto_approve, mode == PermissionMode::Yolo);

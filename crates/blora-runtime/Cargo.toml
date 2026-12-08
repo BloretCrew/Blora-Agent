@@ -33,6 +33,7 @@ ureq.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 blora-model.workspace = true
+blora-model-test.workspace = true
 blora-sdk.workspace = true
 blora-tools.workspace = true
 blora-web.workspace = true

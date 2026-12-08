@@ -669,7 +669,6 @@ impl Session {
                 .model
                 .clone()
                 .unwrap_or_else(|| config.default_model().unwrap_or_default()),
-            mock: false,
             auto_approve: false,
             interactive: true,
             can_ask: true,

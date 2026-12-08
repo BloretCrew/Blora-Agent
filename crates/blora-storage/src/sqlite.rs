@@ -60,7 +60,7 @@ impl SqliteStore {
     }
 
     /// Current storage schema version written by this build.
-    pub const STORE_VERSION: u32 = 23;
+    pub const STORE_VERSION: u32 = 24;
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn
@@ -78,6 +78,36 @@ mod tests {
     use blora_events::UserInput;
     use blora_session::TranscriptItem;
     use std::sync::Arc;
+
+    #[test]
+    fn opening_legacy_store_removes_task_mock_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, title TEXT NOT NULL,
+                    prompt TEXT NOT NULL, status TEXT NOT NULL, run_id TEXT, delay_until TEXT,
+                    attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3,
+                    auto_approve INTEGER NOT NULL DEFAULT 0,
+                    mock INTEGER NOT NULL DEFAULT 0, cron TEXT, error TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let conn = store.lock();
+        let has_mock: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'mock')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!has_mock);
+    }
 
     #[test]
     fn child_session_creation_commits_owner_and_event_together() {

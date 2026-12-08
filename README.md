@@ -18,12 +18,12 @@
 - 项目规则从仓库根逐级向下发现 `AGENTS.md` / `CLAUDE.md`，外加全局 `~/.blora/rules.md`
 - 工作区路径沙箱；权限模式 `plan` / `ask` / `auto-edit` / `yolo`（`--permission`，`--yes` = yolo），shell 命令按只读 / 改动 / 危险分级，危险命令永远要确认
 - 模型用 `update_plan` 维护清单，`plan.updated` 事件进投影，CLI 与 Web API 可见
-- Mock Provider 与 OpenAI Chat / Responses / Anthropic 流式接口
+- 真实 Provider 的 OpenAI Chat / Responses / Anthropic 流式接口
 - CLI、TUI、本地 Web UI（Blora Design；会话 / 任务 / 审批 / 工作区 / 设置）
 - Work 模式：延迟任务、cron、暂停/恢复、`blora task pump`
 - Agent 模式：`delegate` / `handoff`，深度/并发预算；research/review/plan 只读
 - TUI/Web 交互审批、Git 工具、worktree 执行、上下文压缩、checkpoint、artifact
-- Provider：`openai` / `responses` / `anthropic` / `mock`，逗号分隔回退
+- Provider：`openai` / `responses` / `anthropic` / `crewrouter`，逗号分隔回退
 - `blora session fork|export|archive`、MCP（`BLORA_MCP_COMMAND`）、`blora acp`、`BLORA_HOOKS_DIR`
 - 插件 JSON、显式记忆、sandbox/container 执行、`blora backup` / `usage`
 - 会话搜索、事件时间线、产物与工作区文件只读查看
@@ -40,8 +40,8 @@ cargo run -p blora-cli -- web              # 同上
 cargo run -p blora-cli -- user add me      # 创建网关用户，打印一次性令牌 blt_…
 cargo run -p blora-cli -- gateway          # 多用户网关，默认 0.0.0.0:8787，需令牌
 cargo run -p blora-cli -- session create --workspace .
-cargo run -p blora-cli -- run --session ses_… --mock --yes "list files"
-cargo run -p blora-cli -- task create --session ses_… --title scan --prompt "list files" --cron "0 * * * *" --mock --yes
+cargo run -p blora-cli -- run --session ses_… --yes "list files"
+cargo run -p blora-cli -- task create --session ses_… --title scan --prompt "list files" --cron "0 * * * *" --yes
 cargo run -p blora-cli -- task pump
 cargo run -p blora-cli -- acp
 ```

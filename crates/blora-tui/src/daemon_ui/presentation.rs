@@ -32,7 +32,7 @@ pub(super) fn page_title(state: &PageState) -> &'static str {
     } else if state.file_browser {
         "Workspace · ↑/↓ select · Enter open · r refresh · Esc back"
     } else if state.session_attached {
-        "Session · M mode · f files · g Git · r run · p mock · u check request · ! acknowledge recovery review · R refresh · a approve · i answer · s steer · h history · q exit"
+        "Session · M mode · f files · g Git · r run · u check request · ! acknowledge recovery review · R refresh · a approve · i answer · s steer · h history · q exit"
     } else if state.search_mode {
         "Search sessions · Enter search · n next page · Esc cancel"
     } else if state.selected_session_archived {
@@ -52,7 +52,6 @@ pub(super) struct InputState {
     pub checking_request: bool,
     pub pending_answer: bool,
     pub steer_mode: bool,
-    pub mock_run: bool,
 }
 
 pub(super) fn input_text(state: &InputState, query: &str, prompt: &str, message: &str) -> String {
@@ -75,8 +74,6 @@ pub(super) fn input_text(state: &InputState, query: &str, prompt: &str, message:
             "回答"
         } else if state.steer_mode {
             "追加指导"
-        } else if state.mock_run {
-            "Mock run prompt"
         } else {
             "Run prompt"
         };
@@ -195,7 +192,6 @@ mod tests {
             checking_request: false,
             pending_answer: false,
             steer_mode: false,
-            mock_run: true,
         };
         assert_eq!(
             input_text(&state, "needle", "body", "status"),

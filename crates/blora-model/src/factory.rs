@@ -2,15 +2,15 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use crate::{
-    AnthropicProvider, CrewRouterProvider, GeminiProvider, MockProvider, OpenAiProvider,
-    PassportProvider, Provider, ResponsesProvider,
+    AnthropicProvider, CrewRouterProvider, GeminiProvider, OpenAiProvider, PassportProvider,
+    Provider, ResponsesProvider,
 };
 
 /// Build a provider from `BLORA_PROVIDER` or an explicit name.
 /// Comma-separated names become a fallback chain (`openai,anthropic`).
 #[must_use]
-pub fn make_provider(force_mock: bool, name: &str) -> Box<dyn Provider> {
-    let mut chain = make_providers(force_mock, name);
+pub fn make_provider(name: &str) -> Box<dyn Provider> {
+    let mut chain = make_providers(name);
     if chain.len() == 1 {
         chain.remove(0)
     } else {
@@ -19,18 +19,8 @@ pub fn make_provider(force_mock: bool, name: &str) -> Box<dyn Provider> {
 }
 
 #[must_use]
-pub fn make_providers(force_mock: bool, name: &str) -> Vec<Box<dyn Provider>> {
-    resolve_provider_chain(force_mock, name, None)
-}
-
-/// Whether the TUI/server should use the mock adapter.
-///
-/// Only enabled when the caller explicitly selects the `mock` provider.
-/// Unauthenticated or unconfigured real providers must fail explicitly
-/// instead of silently falling back to mock responses.
-#[must_use]
-pub fn should_auto_mock(requested: &str, _user_token: Option<&str>) -> bool {
-    requested.trim().eq_ignore_ascii_case("mock")
+pub fn make_providers(name: &str) -> Vec<Box<dyn Provider>> {
+    resolve_provider_chain(name, None)
 }
 
 fn is_passport_alias(name: &str) -> bool {
@@ -43,16 +33,11 @@ fn is_passport_alias(name: &str) -> bool {
 /// Resolve the provider chain for an optional logged-in PassPort user.
 ///
 /// Default provider is Bloret PassPort (`blora`). An explicit request or
-/// `BLORA_PROVIDER` overrides it.
+/// `BLORA_PROVIDER` overrides it. A missing credential or an unconfigured
+/// provider resolves to an erroring provider so a run fails with an explicit
+/// configuration error instead of a synthetic reply.
 #[must_use]
-pub fn resolve_provider_chain(
-    force_mock: bool,
-    requested: &str,
-    user_token: Option<&str>,
-) -> Vec<Box<dyn Provider>> {
-    if force_mock {
-        return vec![Box::new(MockProvider::new())];
-    }
+pub fn resolve_provider_chain(requested: &str, user_token: Option<&str>) -> Vec<Box<dyn Provider>> {
     let explicit = !requested.trim().is_empty();
     let spec = if explicit {
         requested.to_owned()
@@ -66,6 +51,10 @@ pub fn resolve_provider_chain(
             continue;
         }
         match part.to_ascii_lowercase().as_str() {
+            "mock" => out.push(Box::new(UnconfiguredProvider::new(
+                "none",
+                "mock 供应商已移除；请使用真实供应商（/login 或 /provider）",
+            )) as Box<dyn Provider>),
             name if is_passport_alias(name) => out.push(
                 user_token
                     .and_then(passport_provider)
@@ -107,7 +96,6 @@ fn one(kind: &str) -> Box<dyn Provider> {
         return saved_provider(&saved);
     }
     match kind.to_ascii_lowercase().as_str() {
-        "mock" => Box::new(MockProvider::new()),
         "anthropic" | "claude" => AnthropicProvider::from_env()
             .map(|provider| Box::new(provider) as Box<dyn Provider>)
             .unwrap_or_else(|err| {
@@ -262,21 +250,48 @@ impl Provider for FallbackProvider {
 mod tests {
     use super::*;
 
+    fn empty_request() -> crate::CompletionRequest {
+        crate::CompletionRequest {
+            model: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            cache_key: None,
+            response_format: None,
+            tool_choice: None,
+            capabilities: Default::default(),
+        }
+    }
+
     #[test]
-    fn mock_force_wins() {
-        assert_eq!(make_provider(true, "openai").name(), "mock");
+    fn mock_provider_is_rejected_with_a_configuration_error() {
+        for requested in ["mock", "MOCK"] {
+            let chain = resolve_provider_chain(requested, None);
+            let error = chain[0]
+                .complete(
+                    &empty_request(),
+                    &blora_types::CancelToken::new(),
+                    &mut |_| Ok(()),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, blora_types::BloraError::Provider(_)),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("mock"), "{error}");
+        }
     }
 
     #[test]
     fn comma_chain_uses_first_name() {
-        assert_eq!(make_provider(true, "openai,anthropic").name(), "mock");
-        let chain = make_providers(true, "openai,anthropic");
-        assert_eq!(chain.len(), 1);
+        let chain = make_providers("openai,anthropic");
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].name(), "openai");
     }
 
     #[test]
     fn logged_in_user_defaults_to_blora() {
-        let chain = resolve_provider_chain(false, "", Some("tok"));
+        let chain = resolve_provider_chain("", Some("tok"));
         assert_eq!(chain.len(), 1);
         assert_eq!(chain[0].name(), "blora");
     }
@@ -284,50 +299,31 @@ mod tests {
     #[test]
     fn logged_in_user_keeps_explicit_provider() {
         // Explicit non-blora request wins over the login default.
-        let chain = resolve_provider_chain(false, "mock", Some("tok"));
-        assert_eq!(chain[0].name(), "mock");
+        let chain = resolve_provider_chain("openai", Some("tok"));
+        assert_eq!(chain[0].name(), "openai");
     }
 
     #[test]
-    fn anonymous_session_does_not_auto_mock() {
-        let chain = resolve_provider_chain(false, "", None);
+    fn anonymous_session_reports_configuration_error_instead_of_a_synthetic_reply() {
+        let chain = resolve_provider_chain("blora", None);
         assert_eq!(chain[0].name(), "blora");
         let err = chain[0]
             .complete(
-                &crate::CompletionRequest {
-                    model: String::new(),
-                    messages: Vec::new(),
-                    tools: Vec::new(),
-                    max_output_tokens: None,
-                    cache_key: None,
-                    response_format: None,
-                    tool_choice: None,
-                    capabilities: Default::default(),
-                },
+                &empty_request(),
                 &blora_types::CancelToken::new(),
                 &mut |_| Ok(()),
             )
             .unwrap_err();
-        assert!(matches!(err, blora_types::BloraError::Provider(_)), "{err:?}");
-        let logged_in = resolve_provider_chain(false, "", Some("tok"));
-        assert_eq!(logged_in[0].name(), "blora");
-    }
-
-    #[test]
-    fn auto_mock_only_triggers_for_explicit_mock() {
-        assert!(!should_auto_mock("", None));
-        assert!(!should_auto_mock("blora", None));
-        assert!(!should_auto_mock("crewrouter", None));
-        assert!(!should_auto_mock("openai", None));
-        assert!(!should_auto_mock("", Some("tok")));
-        assert!(should_auto_mock("mock", None));
-        assert!(should_auto_mock("MOCK", Some("tok")));
+        assert!(
+            matches!(err, blora_types::BloraError::Provider(_)),
+            "{err:?}"
+        );
     }
 
     #[test]
     fn blora_alias_names_resolve() {
         for name in ["blora", "passport", "bloret-passport"] {
-            let chain = resolve_provider_chain(false, name, Some("tok"));
+            let chain = resolve_provider_chain(name, Some("tok"));
             assert_eq!(chain[0].name(), "blora", "alias {name}");
         }
     }

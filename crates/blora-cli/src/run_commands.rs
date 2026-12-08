@@ -90,7 +90,6 @@ pub(super) fn headless(
         &CancelToken::new(),
         &RunOptions {
             model: cli.model.clone().unwrap_or_default(),
-            mock: cli.mock,
             auto_approve,
             interactive: false,
             can_ask: false,
@@ -169,7 +168,6 @@ pub(super) fn dispatch(
     runtime: &Runtime,
     session: String,
     prompt: String,
-    mock: bool,
     yes: bool,
     permission: Option<PermissionMode>,
     model: Option<String>,
@@ -184,7 +182,6 @@ pub(super) fn dispatch(
         &CancelToken::new(),
         &RunOptions {
             model: model.unwrap_or_default(),
-            mock,
             auto_approve,
             interactive: false,
             can_ask: false,

@@ -748,25 +748,14 @@ mod tests {
 
     #[test]
     fn agent_resume_command_parses() {
-        let cli = Cli::try_parse_from([
-            "blora",
-            "agent",
-            "resume",
-            "agt_x",
-            "continue work",
-            "--mock",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["blora", "agent", "resume", "agt_x", "continue work"]).unwrap();
         match cli.command {
             Some(Commands::Agent {
-                command:
-                    AgentCommands::Resume {
-                        id, prompt, mock, ..
-                    },
+                command: AgentCommands::Resume { id, prompt, .. },
             }) => {
                 assert_eq!(id, "agt_x");
                 assert_eq!(prompt, "continue work");
-                assert!(mock);
             }
             other => panic!("expected agent resume, got {other:?}"),
         }

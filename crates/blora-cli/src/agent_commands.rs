@@ -8,8 +8,6 @@ pub(crate) enum AgentCommands {
         id: String,
         prompt: String,
         #[arg(long)]
-        mock: bool,
-        #[arg(long)]
         yes: bool,
     },
     List {
@@ -52,15 +50,9 @@ pub(super) fn dispatch(
             runtime.cancel_subagent(&id)?;
             println!("cancel requested for {id}");
         }
-        AgentCommands::Resume {
-            id,
-            prompt,
-            mock,
-            yes,
-        } => {
+        AgentCommands::Resume { id, prompt, yes } => {
             let agent_id = AgentId::parse(&id)?;
             let options = RunOptions {
-                mock,
                 auto_approve: yes,
                 ..RunOptions::default()
             };

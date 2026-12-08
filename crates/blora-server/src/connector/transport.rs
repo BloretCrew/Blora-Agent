@@ -117,7 +117,10 @@ fn connect_stream(ws_url: &str) -> Result<(WsStream, TcpStream), String> {
     let tls_conn = rustls::ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("初始化 TLS 失败: {e}"))?;
     let clone = tcp.try_clone().map_err(|e| e.to_string())?;
-    Ok((WsStream::Tls(Box::new(rustls::StreamOwned::new(tls_conn, tcp))), clone))
+    Ok((
+        WsStream::Tls(Box::new(rustls::StreamOwned::new(tls_conn, tcp))),
+        clone,
+    ))
 }
 
 pub(crate) fn run_ws_session(
@@ -263,13 +266,16 @@ pub(crate) fn run_ws_session(
                         let req_id = val.get("id").and_then(Value::as_str).unwrap_or("");
                         let method = val.get("method").and_then(Value::as_str).unwrap_or("");
                         let params = val.get("params").cloned().unwrap_or_else(|| json!({}));
-                        let (response, immediate_events) = rpc.handle_request(req_id, method, params);
+                        let (response, immediate_events) =
+                            rpc.handle_request(req_id, method, params);
                         if let Err(err) = ws.send(Message::Text(response.to_string().into())) {
                             return SessionOutcome::Disconnected(format!("发送响应失败: {err}"));
                         }
                         for ev in immediate_events {
                             if let Err(err) = ws.send(Message::Text(ev.to_string().into())) {
-                                return SessionOutcome::Disconnected(format!("推送事件失败: {err}"));
+                                return SessionOutcome::Disconnected(format!(
+                                    "推送事件失败: {err}"
+                                ));
                             }
                         }
                     }

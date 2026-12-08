@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 
-use blora_model::{Completion, MockProvider};
+use blora_model::Completion;
+use blora_model_test::ScriptedProvider;
 use blora_sdk::{Agent, Profile, ProviderConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = Arc::new(MockProvider::new());
+    let provider = Arc::new(ScriptedProvider::new());
     provider.push(Completion {
         text: "Open Settings, then choose Reset password.".to_owned(),
         finish_reason: "stop".to_owned(),

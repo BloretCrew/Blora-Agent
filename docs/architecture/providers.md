@@ -5,7 +5,6 @@
 | Provider | 环境变量 | 协议 | 流式 | 工具调用 | Fixture |
 |---|---|---|---|---|---|
 | blora (Bloret PassPort) | 登录 PassPort 后默认，或 `BLORA_PROVIDER=blora` | Chat Completions | SSE | tool_calls | `passport.rs` |
-| mock | `--mock` 或无密钥 | 内部 | 模拟 delta | 是 | runtime 测试 |
 | openai | `BLORA_PROVIDER=openai` | Chat Completions | SSE | tool_calls | `crates/blora-model` |
 | responses | `BLORA_PROVIDER=responses` | OpenAI Responses | SSE | function_call | `responses.rs` |
 | anthropic | `BLORA_PROVIDER=anthropic` | Messages | SSE | tool_use | `anthropic.rs` |
@@ -20,7 +19,7 @@
 
 CrewRouter 客户端在独立 `blora-crewrouter` crate 中按公开 HTTP API 契约实现，不依赖 Node SDK（官方 SDK 仅提供 Node/Python/Go 客户端）。连接的 URL 与 API Key 保存于用户配置目录 `blora/crewrouter.json`，Unix 权限为 `0600`；远端必须 HTTPS，loopback 可用 HTTP。Key 不写入 session events、日志或 Web 响应。
 
-CrewRouter 的 `model` 请求字段通常不决定上游路由。完整用户可见模型库使用模型库/搜索 API；切换模型会在用户确认后更新可识别的本人 Key 的 `api_key_models` 有序队列（最多 10 项），需要 `models.read`、`keys.read`、`keys.secret`、`keys.write`。因此会影响复用此 Key 的其他客户端；BA 不会用管理员 API 或 OAuth token 提权，未取得权限时不回退到 mock。
+CrewRouter 的 `model` 请求字段通常不决定上游路由。完整用户可见模型库使用模型库/搜索 API；切换模型会在用户确认后更新可识别的本人 Key 的 `api_key_models` 有序队列（最多 10 项），需要 `models.read`、`keys.read`、`keys.secret`、`keys.write`。因此会影响复用此 Key 的其他客户端；BA 不会用管理员 API 或 OAuth token 提权，未取得权限时不回退到其他供应商。
 
 ## Bloret PassPort（blora）
 

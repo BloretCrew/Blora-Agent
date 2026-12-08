@@ -58,7 +58,7 @@ MCP 工具默认**不**直接进入声明。模型调用 `tool_search`（可按 
 ## 手动验证
 
 ```sh
-BLORA_MCP_CONFIG=/tmp/mcp.json cargo run -p blora-cli -- run --mock "list mcp tools"
+BLORA_MCP_CONFIG=/tmp/mcp.json cargo run -p blora-cli -- run --provider openai "list mcp tools"
 ```
 
 仓库内 `scripts/fake_mcp_server.py` 提供 tools/resources/prompts 的最小实现：

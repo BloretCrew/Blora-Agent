@@ -135,7 +135,7 @@ fn initialize_rejects_unknown_protocol_version() {
     let mut peer = Peer::start();
     let response = initialize(
         &mut peer,
-        json!({"protocolVersion":"2.0","profile":"web","provider":{"kind":"mock"}}),
+        json!({"protocolVersion":"2.0","profile":"web","provider":{"kind":"scripted","completions":[{"text":"ok"}]}}),
     );
     assert_eq!(
         response["error"]["data"]["kind"],
@@ -143,7 +143,7 @@ fn initialize_rejects_unknown_protocol_version() {
     );
     let response = initialize(
         &mut peer,
-        json!({"protocolVersion":"1.0","profile":"web","provider":{"kind":"mock"}}),
+        json!({"protocolVersion":"1.0","profile":"web","provider":{"kind":"scripted","completions":[{"text":"ok"}]}}),
     );
     assert_eq!(response["result"]["protocolVersion"], "1.0");
     peer.shutdown();
@@ -255,7 +255,7 @@ fn session_archive_and_subscribe_methods_are_implemented() {
     let mut peer = Peer::start();
     initialize(
         &mut peer,
-        json!({"protocolVersion":"1.0","profile":"web","provider":{"kind":"mock"}}),
+        json!({"protocolVersion":"1.0","profile":"web","provider":{"kind":"scripted","completions":[{"text":"ok"}]}}),
     );
     peer.send(json!({"jsonrpc":"2.0","id":2,"method":"session.create","params":{}}));
     let session = peer.response(2)["result"]["sessionId"]

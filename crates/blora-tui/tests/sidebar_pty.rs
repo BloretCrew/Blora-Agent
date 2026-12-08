@@ -35,7 +35,6 @@ fn sidebar_editor_save_conflict_and_resize() {
     command.arg("--workspace");
     command.arg(&project);
     command.env("BLORA_HOME", root.path().join("home"));
-    command.env("BLORA_PROVIDER", "mock");
     command.env("BLORA_LOCALE", "zh-CN");
     command.env("BLORA_TRANSLATION_BASE_URL", "http://127.0.0.1:1");
     command.env("TERM", "xterm-256color");

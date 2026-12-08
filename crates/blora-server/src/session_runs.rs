@@ -13,8 +13,6 @@ pub(crate) struct RunBody {
     #[serde(default)]
     confirmed: bool,
     #[serde(default)]
-    mock: bool,
-    #[serde(default)]
     auto_approve: bool,
     #[serde(default)]
     permission_mode: Option<String>,
@@ -358,11 +356,6 @@ pub(super) async fn start_session_run(
         ));
     }
     let options = RunOptions {
-        mock: body.mock
-            || blora_model::should_auto_mock(
-                body.provider.as_deref().unwrap_or(""),
-                passport_user_token.as_deref(),
-            ),
         auto_approve,
         interactive: !auto_approve,
         can_ask: true,
@@ -416,7 +409,6 @@ pub(crate) fn submit_run(
                 "operation": "local.run.submit",
                 "subject": subject,
                 "prompt": prompt,
-                "mock": options.mock,
                 "interactive": options.interactive,
                 "provider": options.provider,
                 "model": options.model,
@@ -428,7 +420,8 @@ pub(crate) fn submit_run(
             .map_err(|error| ApiError(error.to_string()))?,
         );
     } else {
-        hasher.update([u8::from(options.mock)]);
+        hasher.update(options.provider.as_bytes());
+        hasher.update(options.model.as_bytes());
         hasher.update(prompt.as_bytes());
     }
     let prompt_hash = format!("{:x}", hasher.finalize());
@@ -622,8 +615,7 @@ pub(super) async fn run_session(
     }
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
     ensure_session(&state, &headers, &session_id)?;
-    // Logged-in PassPort users run on the PassPort provider by default, so
-    // they never fall back to the mock provider for lack of an API key.
+    // Logged-in PassPort users run on the PassPort provider by default.
     let passport_user_token = current_user(&state, &headers)?.and_then(|user| {
         let token = user
             .passport_app_token
@@ -654,7 +646,6 @@ pub(super) async fn run_session(
         ));
     }
     let options = RunOptions {
-        mock: body.mock || blora_model::should_auto_mock(&provider, passport_user_token.as_deref()),
         auto_approve,
         interactive: !auto_approve,
         can_ask: true,

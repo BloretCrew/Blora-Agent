@@ -25,6 +25,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 blora-model.workspace = true
+blora-model-test.workspace = true
 blora-tools.workspace = true
 tempfile.workspace = true
 

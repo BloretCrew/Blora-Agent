@@ -191,7 +191,7 @@ mod tests {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
         let id = session(&runtime, "/tmp");
         runtime
-            .set_session_routing(&id, "mock", "native-model")
+            .set_session_routing(&id, "scripted", "native-model")
             .unwrap();
         runtime
             .emit(
@@ -206,7 +206,7 @@ mod tests {
             .unwrap();
         let projection = runtime.show_session(&id).unwrap();
         assert_eq!(projection.model.as_deref(), Some("native-model"));
-        assert_eq!(projection.provider.as_deref(), Some("mock"));
+        assert_eq!(projection.provider.as_deref(), Some("scripted"));
         assert_eq!(projection.external_model.as_deref(), Some("external-model"));
     }
 
@@ -214,14 +214,7 @@ mod tests {
     fn context_cursor_only_sends_missing_history() {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
         let id = session(&runtime, "/tmp");
-        runtime
-            .run_mock(
-                &id,
-                "old-user",
-                &CancelToken::new(),
-                &crate::MockRunOptions::default(),
-            )
-            .unwrap();
+        crate::test_support::run_text(&runtime, &id, "old-user", &["old reply"]).unwrap();
         let cursor = runtime.show_session(&id).unwrap().last_sequence;
         let all = context_prompt(&runtime.events(&id).unwrap(), 0, "new-user");
         assert!(all.contains("old-user"));
@@ -236,6 +229,10 @@ mod tests {
     fn foreground_native_and_external_imagine_boundary() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        crate::test_support::install(
+            &runtime,
+            std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+        );
         let id = session(&runtime, dir.path().to_str().unwrap());
         runtime
             .run_foreground(
@@ -243,7 +240,6 @@ mod tests {
                 "hello",
                 &CancelToken::new(),
                 &RunOptions {
-                    mock: true,
                     ..Default::default()
                 },
             )
@@ -342,14 +338,7 @@ mod tests {
             runtime
                 .set_session_harness(&id, HarnessKind::Blora)
                 .unwrap();
-            runtime
-                .run_mock(
-                    &id,
-                    "native-extra",
-                    &CancelToken::new(),
-                    &crate::MockRunOptions::default(),
-                )
-                .unwrap();
+            crate::test_support::run_text(&runtime, &id, "native-extra", &["extra reply"]).unwrap();
             runtime
                 .set_session_harness(&id, HarnessKind::Codex)
                 .unwrap();

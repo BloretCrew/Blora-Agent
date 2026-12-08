@@ -8,7 +8,6 @@ pub(super) struct InputSubmission<'a> {
     pub(super) pending_answer: Option<&'a str>,
     pub(super) input_mode: super::state::InputMode,
     pub(super) prompt: &'a str,
-    pub(super) mock_run: bool,
     pub(super) can_submit_run: bool,
     pub(super) request_id: &'a str,
 }
@@ -28,7 +27,6 @@ pub(super) fn apply_input_submission(
     prompt: &mut String,
     recovery: &mut super::recovery::RecoveryState,
     run_monitor: &mut super::run_monitor::RunMonitor,
-    mock_run: bool,
     now: std::time::Instant,
 ) -> String {
     match result {
@@ -45,7 +43,7 @@ pub(super) fn apply_input_submission(
             super::view::run_request_notice(&status)
         }
         InputSubmissionResult::RunSubmitted(receipt) => {
-            run_monitor.apply_submission(recovery, receipt, mock_run, input_mode, prompt, now)
+            run_monitor.apply_submission(recovery, receipt, input_mode, prompt, now)
         }
         InputSubmissionResult::Notice(notice) => notice,
     }
@@ -105,12 +103,7 @@ pub(super) fn submit_input(
             Err(error) => InputSubmissionResult::Notice(format!("查询 run request 失败：{error}")),
         };
     }
-    match client.submit_run(
-        input.session_id,
-        input.request_id,
-        input.prompt,
-        input.mock_run,
-    ) {
+    match client.submit_run(input.session_id, input.request_id, input.prompt) {
         Ok(receipt) => InputSubmissionResult::RunSubmitted(receipt),
         Err(error) => InputSubmissionResult::Notice(format!("提交失败：{error}")),
     }
@@ -130,7 +123,6 @@ mod submission_tests {
             pending_answer: None,
             input_mode: mode,
             prompt,
-            mock_run: false,
             can_submit_run,
             request_id: "request",
         }
@@ -180,7 +172,6 @@ mod submission_tests {
                 &mut prompt,
                 &mut recovery,
                 &mut monitor,
-                false,
                 std::time::Instant::now(),
             ),
             "已提交用户回答。"
@@ -199,7 +190,6 @@ mod submission_tests {
                 &mut prompt,
                 &mut recovery,
                 &mut monitor,
-                false,
                 std::time::Instant::now(),
             ),
             "failed"

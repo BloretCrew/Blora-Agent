@@ -49,5 +49,8 @@ serde.workspace = true
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["fs", "signal", "process"] }
 
+[dev-dependencies]
+blora-model-test.workspace = true
+
 [lints]
 workspace = true

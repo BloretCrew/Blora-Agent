@@ -4,7 +4,7 @@
 scripts/check.sh
 cargo test --workspace
 cargo run -p blora-cli -- session create --workspace .
-cargo run -p blora-cli -- run --session ses_… --mock --yes "list files"
+cargo run -p blora-cli -- run --session ses_… --yes "list files"
 cargo run -p blora-cli -- run --session ses_… --permission plan "how should we add caching?"
 cargo run -p blora-cli -- run --session ses_… --permission auto-edit "fix the failing test"
 cargo run -p blora-cli --

@@ -3,9 +3,7 @@
 
 use std::sync::Arc;
 
-use blora_model::{
-    AnthropicProvider, GeminiProvider, MockProvider, OpenAiProvider, Provider, ResponsesProvider,
-};
+use blora_model::{AnthropicProvider, GeminiProvider, OpenAiProvider, Provider, ResponsesProvider};
 use blora_runtime::ProviderSource;
 
 /// How the SDK obtains a model provider.
@@ -15,8 +13,6 @@ pub enum ProviderConfig {
     FromEnvironment,
     /// Use a caller-supplied provider.
     Custom(Arc<dyn Provider>),
-    /// Deterministic provider for tests and examples.
-    Mock,
     /// Any OpenAI Chat Completions compatible endpoint.
     OpenAiCompatible {
         base_url: String,
@@ -49,11 +45,6 @@ impl ProviderConfig {
     #[must_use]
     pub fn custom(provider: Arc<dyn Provider>) -> Self {
         Self::Custom(provider)
-    }
-
-    #[must_use]
-    pub fn mock() -> Self {
-        Self::Mock
     }
 
     #[must_use]
@@ -105,7 +96,6 @@ impl ProviderConfig {
         match self {
             Self::FromEnvironment => ProviderSource::FromEnvironment,
             Self::Custom(provider) => ProviderSource::Explicit(provider),
-            Self::Mock => ProviderSource::Explicit(Arc::new(MockProvider::new())),
             Self::OpenAiCompatible {
                 base_url,
                 api_key,
@@ -156,7 +146,7 @@ impl ProviderConfig {
             | Self::Anthropic { model, .. }
             | Self::Responses { model, .. }
             | Self::Gemini { model, .. } => Some(model.clone()),
-            Self::FromEnvironment | Self::Custom(_) | Self::Mock => None,
+            Self::FromEnvironment | Self::Custom(_) => None,
         }
     }
 }

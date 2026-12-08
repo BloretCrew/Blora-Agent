@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .profile(Profile::full())
         .workspace(".")
         .memory()
-        .provider(ProviderConfig::mock())
+        .provider(ProviderConfig::from_env())
         .auto_title(false)
         .build()?;
     let session = agent.create_session()?;

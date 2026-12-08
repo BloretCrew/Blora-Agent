@@ -79,7 +79,6 @@ pub(super) fn child_run_options(
     tool_denylist.extend(parent.tool_denylist.iter().cloned());
     RunOptions {
         model: parent.model.clone(),
-        mock: parent.mock,
         auto_approve: parent.auto_approve && !read_only,
         interactive: parent.interactive,
         can_ask: false,

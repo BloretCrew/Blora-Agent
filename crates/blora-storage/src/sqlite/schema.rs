@@ -101,6 +101,18 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             .map_err(BloraError::storage)?;
     }
     record_migration(&tx, 23, &now)?;
+    let has_task_mock = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'mock')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(BloraError::storage)?;
+    if has_task_mock {
+        tx.execute("ALTER TABLE tasks DROP COLUMN mock", [])
+            .map_err(BloraError::storage)?;
+    }
+    record_migration(&tx, 24, &now)?;
     tx.commit().map_err(BloraError::storage)
 }
 

@@ -4,7 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use blora_model::{Completion, MockProvider, StreamEvent, ToolCall};
+use blora_model::{Completion, StreamEvent, ToolCall};
+use blora_model_test::ScriptedProvider;
 use blora_sdk::{
     Agent, ApprovalPolicy, ChatMessage, CompletionRequestSpec, KnownPayload, ModelClient, Profile,
     ProviderConfig, RunStatus, SdkError, Storage, ToolDeclaration, ToolOutcome, tool,
@@ -35,8 +36,8 @@ fn walk(root: &std::path::Path) -> Vec<String> {
     out
 }
 
-fn mock_with(completions: Vec<Completion>) -> Arc<MockProvider> {
-    let provider = Arc::new(MockProvider::new());
+fn mock_with(completions: Vec<Completion>) -> Arc<ScriptedProvider> {
+    let provider = Arc::new(ScriptedProvider::new());
     for completion in completions {
         provider.push(completion);
     }
@@ -159,7 +160,9 @@ fn persistent_store_reopens_session_and_event_history() {
     let reopened_store = Arc::new(SqliteStore::open(&path).unwrap());
     let reopened = Agent::builder()
         .profile(Profile::web())
-        .provider(ProviderConfig::mock())
+        .provider(ProviderConfig::custom(mock_with(vec![text_completion(
+            "reopened",
+        )])))
         .store(reopened_store)
         .auto_title(false)
         .build()

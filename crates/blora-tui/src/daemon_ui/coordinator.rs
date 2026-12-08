@@ -97,7 +97,6 @@ impl Coordinator {
             checking_request: self.composer.mode() == InputMode::CheckRequest,
             pending_answer: self.composer.has_pending_answer(),
             steer_mode: self.composer.mode() == InputMode::Steer,
-            mock_run: self.composer.mock_run(),
             search_query: self.sessions.search_query(),
             prompt: self.composer.prompt(),
             message: &self.message,
@@ -334,13 +333,8 @@ impl Coordinator {
                     SessionListAction::Steer => {
                         composer.begin_run_input(SessionInputModeAction::Steer);
                     }
-                    action @ (SessionListAction::MockRun | SessionListAction::Run) => {
-                        let action = if matches!(action, SessionListAction::MockRun) {
-                            SessionInputModeAction::MockRun
-                        } else {
-                            SessionInputModeAction::Run
-                        };
-                        composer.begin_run_input(action);
+                    SessionListAction::Run => {
+                        composer.begin_run_input(SessionInputModeAction::Run);
                     }
                     SessionListAction::Select(_)
                     | SessionListAction::Consume

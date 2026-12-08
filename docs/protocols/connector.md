@@ -237,12 +237,10 @@ Starts a run on a session with idempotency and single-active-run enforcement.
   {
     "sessionId": "ses_1",
     "requestId": "req_uuid",
-    "prompt": "Explain this module",
-    "options": { "mock": false }
+    "prompt": "Explain this module"
   }
   ```
   - `prompt`: non-empty string, `<= maxPromptBytes`.
-  - `options`: optional object; only `mock` (boolean) is permitted.
 - **Result:**
   ```json
   {

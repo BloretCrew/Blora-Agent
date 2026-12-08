@@ -213,7 +213,6 @@ impl AgentDriver for RuntimeAgent<'_> {
                 &CancelToken::new(),
                 &RunOptions {
                     model: request.model.to_string(),
-                    mock: false,
                     auto_approve: permission.auto_approve(),
                     interactive: false,
                     can_ask: false,

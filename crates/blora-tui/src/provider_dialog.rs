@@ -106,9 +106,13 @@ pub(super) fn dispatch_pointer(
             *context.status = "CrewRouter 模型已选中，请确认更新队列".to_owned();
         }
         Some(PointerAction::ConfirmCrew) => {
-            if let Some(message) =
-                confirm_pending_route(context.dialog, context.runtime, context.session_id)
-            {
+            if let Some(message) = confirm_pending_route(
+                context.dialog,
+                context.runtime,
+                context.session_id,
+                context.provider,
+                context.model,
+            ) {
                 *context.status = message;
             }
         }
@@ -404,17 +408,38 @@ pub(super) fn confirm_pending_route(
     slot: &mut Option<view::ProviderDialog>,
     runtime: &Runtime,
     session: Option<&SessionId>,
+    provider: &mut String,
+    model: &mut String,
+) -> Option<String> {
+    confirm_pending_route_with(slot, provider, model, |confirmation| {
+        routing::confirm_route(confirmation, runtime, session)
+    })
+}
+
+/// Apply an already-confirmed route result to the in-memory selection used by
+/// the next local run. Kept separate so tests can drive the commit without a
+/// live CrewRouter account while exercising the same commit code.
+fn confirm_pending_route_with(
+    slot: &mut Option<view::ProviderDialog>,
+    provider: &mut String,
+    model: &mut String,
+    confirm: impl FnOnce(view::RoutingConfirmation) -> std::result::Result<String, String>,
 ) -> Option<String> {
     let confirmation = slot.as_mut()?.confirmation.take()?;
-    Some(
-        match routing::confirm_route(confirmation, runtime, session) {
-            Ok(status) => {
-                *slot = None;
-                status
-            }
-            Err(status) => status,
-        },
-    )
+    let model_id = confirmation.model_id.clone();
+    Some(match confirm(confirmation) {
+        Ok(status) => {
+            // The next run in the local TUI builds its options from these
+            // in-memory values; leaving the old provider here reproduced
+            // the "route says crewrouter, run still uses the old provider"
+            // mismatch.
+            *provider = "crewrouter".to_owned();
+            *model = model_id;
+            *slot = None;
+            status
+        }
+        Err(status) => status,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1423,5 +1448,86 @@ mod escape_tests {
         assert!(dialog.confirmation.is_none());
         assert_eq!(dialog.crew_nav, CrewNav::Models);
         assert_eq!(dialog.crew_filter, "model");
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::confirm_pending_route_with;
+    use crate::run_policy::tui_run_options;
+    use crate::view::{CrewNav, ProviderDialog, ProviderOption, ProviderPane, RoutingConfirmation};
+
+    fn dialog(model_id: &str) -> ProviderDialog {
+        ProviderDialog {
+            options: vec![ProviderOption {
+                id: "crewrouter".to_owned(),
+                display: "CrewRouter".to_owned(),
+                hint: String::new(),
+                available: true,
+                models: Vec::new(),
+            }],
+            crew_library: None,
+            crew_team_selected: 0,
+            crew_provider_selected: 0,
+            crew_model_selected: 0,
+            crew_nav: CrewNav::Models,
+            crew_filter: String::new(),
+            selected: 0,
+            search: String::new(),
+            search_cursor: 0,
+            loading: false,
+            error: None,
+            pane: ProviderPane::Providers,
+            model_selected: 0,
+            confirmation: Some(RoutingConfirmation {
+                model_id: model_id.to_owned(),
+                queue: Vec::new(),
+                key_name: "work".to_owned(),
+                key_id: "key-1".to_owned(),
+                harness: None,
+            }),
+            fullscreen: false,
+            minimized: false,
+        }
+    }
+
+    #[test]
+    fn confirmed_crew_route_updates_the_next_run_selection() {
+        let mut slot = Some(dialog("crew-model"));
+        let mut provider = "old-provider".to_owned();
+        let mut model = "old-model".to_owned();
+
+        let notice =
+            confirm_pending_route_with(&mut slot, &mut provider, &mut model, |confirmation| {
+                assert_eq!(confirmation.model_id, "crew-model");
+                Ok("已更新 CrewRouter Key「work」的默认模型队列".to_owned())
+            })
+            .expect("route commit runs");
+
+        assert!(notice.contains("已更新 CrewRouter Key"));
+        assert_eq!(provider, "crewrouter");
+        assert_eq!(model, "crew-model");
+        assert!(slot.is_none(), "dialog closes after a successful commit");
+
+        let options = tui_run_options(blora_policy::PermissionMode::Ask, &model, &provider, None);
+        assert_eq!(options.provider, "crewrouter");
+        assert_eq!(options.model, "crew-model");
+        assert!(!options.provider.eq_ignore_ascii_case("mock"));
+    }
+
+    #[test]
+    fn failed_crew_route_keeps_the_previous_selection() {
+        let mut slot = Some(dialog("crew-model"));
+        let mut provider = "old-provider".to_owned();
+        let mut model = "old-model".to_owned();
+
+        let notice = confirm_pending_route_with(&mut slot, &mut provider, &mut model, |_| {
+            Err("CrewRouter 模型队列更新失败".to_owned())
+        })
+        .expect("route commit runs");
+
+        assert!(notice.contains("更新失败"));
+        assert_eq!(provider, "old-provider");
+        assert_eq!(model, "old-model");
     }
 }

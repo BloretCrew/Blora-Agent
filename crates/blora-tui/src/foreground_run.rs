@@ -224,7 +224,16 @@ mod tests {
 
     #[test]
     fn keyboard_submission_remembers_history_but_mouse_submission_does_not() {
-        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let config = blora_runtime::RuntimeConfig {
+            provider: blora_runtime::ProviderSource::Explicit(std::sync::Arc::new(
+                blora_model_test::ScriptedProvider::new(),
+            )),
+            ..blora_runtime::RuntimeConfig::legacy()
+        };
+        let runtime = Runtime::with_config(
+            blora_storage::SqliteStore::open_in_memory().unwrap(),
+            config,
+        );
         let workspace = tempfile::tempdir().unwrap();
         for source in [SubmitSource::Keyboard, SubmitSource::Mouse] {
             let remembers = matches!(source, SubmitSource::Keyboard);
@@ -247,7 +256,7 @@ mod tests {
                             harness: HarnessKind::Blora,
                             permission: PermissionMode::Ask,
                             model: "",
-                            provider: "mock",
+                            provider: "scripted",
                             passport_token: None,
                         },
                         Draft {

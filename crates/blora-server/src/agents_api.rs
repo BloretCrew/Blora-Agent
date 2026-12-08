@@ -147,8 +147,6 @@ pub(super) async fn list_agents(
 pub(super) struct ResumeAgentBody {
     prompt: String,
     #[serde(default)]
-    mock: bool,
-    #[serde(default)]
     auto_approve: bool,
     #[serde(default)]
     confirmed: bool,
@@ -182,7 +180,6 @@ pub(super) async fn resume_agent(
         ));
     }
     let options = RunOptions {
-        mock: body.mock,
         auto_approve: body.auto_approve,
         interactive: !body.auto_approve,
         provider: body.provider.unwrap_or_default(),

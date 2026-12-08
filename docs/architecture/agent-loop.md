@@ -17,7 +17,7 @@ Provider 的推理流（reasoning）在每次调用结束时汇总为一条 `ass
 
 `ask_user` 写 `input.requested` 并让 Run 进入 `waiting_input`，回答写 `input.provided` 后恢复 `running`。`RunOptions::can_ask` 表示有人在场（TUI、Web）；无人值守的运行直接得到“请自行判断”的工具结果，不会阻塞。模式与工具集的划分见 [modes.md](modes.md)。
 
-事件序列（mock）：
+事件序列（示例）：
 
 ```text
 run.created

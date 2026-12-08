@@ -113,7 +113,10 @@ impl RpcContext {
             "input.answer" => self.input_answer(&params),
             "events.subscribe" => self.events_subscribe(&params, &mut events),
             "events.unsubscribe" => self.events_unsubscribe(&params),
-            _ => Err(("unsupported_capability", format!("Unsupported method: {method}"))),
+            _ => Err((
+                "unsupported_capability",
+                format!("Unsupported method: {method}"),
+            )),
         };
         let envelope = match res {
             Ok(result) => ok_response(id, result),
@@ -235,10 +238,7 @@ impl RpcContext {
                 && let Some(run) = projection.runs.iter().find(|r| r.id.as_str() == run_id)
             {
                 let status = run.status.as_str();
-                if matches!(
-                    status,
-                    "succeeded" | "failed" | "cancelled" | "interrupted"
-                ) {
+                if matches!(status, "succeeded" | "failed" | "cancelled" | "interrupted") {
                     sub.last_terminal_runs.insert(run_id.to_owned());
                     let last_seq = events.last().map_or(0, |e| e.sequence);
                     out.push(json!({
@@ -316,8 +316,8 @@ impl RpcContext {
 
     fn sessions_open(&self, params: &Value) -> Result<Value, (&'static str, String)> {
         let sid_str = req_id(params, "sessionId")?;
-        let session_id =
-            SessionId::parse(sid_str).map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
         let projection = self
             .app
             .runtime
@@ -365,13 +365,7 @@ impl RpcContext {
             return Err(("session_not_found", "Session not found".to_owned()));
         }
 
-        let mock = params
-            .get("options")
-            .and_then(|o| o.get("mock"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let options = RunOptions {
-            mock,
             auto_approve: false,
             interactive: true,
             can_ask: true,
@@ -515,7 +509,8 @@ impl RpcContext {
             .collect();
         let mut inputs = Vec::new();
         if let Some(pending) = projection.pending_input {
-            let run_ok = filter_run.is_none_or(|f| pending.run_id.as_ref().map(|id| id.as_str()) == Some(f));
+            let run_ok =
+                filter_run.is_none_or(|f| pending.run_id.as_ref().map(|id| id.as_str()) == Some(f));
             if run_ok {
                 inputs.push(json!({
                     "inputRequestId": pending.request_id,
@@ -549,7 +544,12 @@ impl RpcContext {
             .map_err(|e| ("internal_error", e.to_string()))?
             .into_iter()
             .find(|row| row.id.as_str() == approval_id_str)
-            .ok_or_else(|| ("approval_expired", "Approval is no longer pending".to_owned()))?;
+            .ok_or_else(|| {
+                (
+                    "approval_expired",
+                    "Approval is no longer pending".to_owned(),
+                )
+            })?;
         if approval.run_id.as_ref().map(|r| r.as_str()) != Some(run_id_str) {
             return Err(("approval_expired", "Approval runId mismatch".to_owned()));
         }
@@ -572,7 +572,12 @@ impl RpcContext {
         let answer = match params.get("answer") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.clone()),
-            Some(_) => return Err(("invalid_request", "answer must be string or null".to_owned())),
+            Some(_) => {
+                return Err((
+                    "invalid_request",
+                    "answer must be string or null".to_owned(),
+                ));
+            }
         };
         let session_id = SessionId::parse(sid_str)
             .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
@@ -595,10 +600,12 @@ impl RpcContext {
         let run_id = opt_id(params, "runId")?.map(str::to_owned);
         let after = match params.get("after") {
             None | Some(Value::Null) => 0i64,
-            Some(v) => v
-                .as_i64()
-                .filter(|n| *n >= 0)
-                .ok_or_else(|| ("invalid_request", "after must be a non-negative integer".to_owned()))?,
+            Some(v) => v.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+                (
+                    "invalid_request",
+                    "after must be a non-negative integer".to_owned(),
+                )
+            })?,
         };
         let session_id = SessionId::parse(sid_str)
             .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;

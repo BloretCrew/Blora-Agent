@@ -30,6 +30,9 @@ mod team;
 mod work;
 mod workflow;
 
+#[cfg(test)]
+mod test_support;
+
 pub use agents::{
     MAX_RUNNING_CHILDREN, MAX_SUBAGENT_DEPTH, SUBAGENT_TURNS, SubagentCancel, SubagentDetails,
     SubagentMetricsSnapshot,
@@ -52,7 +55,5 @@ pub use market::{
     Marketplace, install as install_plugin, load_index, uninstall as uninstall_plugin,
 };
 pub use plugins::PluginSpec;
-pub use run_options::{
-    DEFAULT_MAX_TURNS, MockRunOptions, ModelTokenLimits, RunOptions, WorkspaceInfo,
-};
+pub use run_options::{DEFAULT_MAX_TURNS, ModelTokenLimits, RunOptions, WorkspaceInfo};
 pub use skills::MAX_SKILL_BYTES;

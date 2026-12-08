@@ -39,6 +39,7 @@ url.workspace = true
 webpki-roots = "1"
 
 [dev-dependencies]
+blora-model-test.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 

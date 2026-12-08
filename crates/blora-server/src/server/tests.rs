@@ -87,6 +87,14 @@ async fn mock_user(headers: HttpHeaderMap) -> Json<serde_json::Value> {
     Json(serde_json::json!({"username":"alice","nickname":"Alice","email":"alice@example.test"}))
 }
 
+fn test_runtime(store: blora_storage::SqliteStore) -> Runtime {
+    let mut config = blora_runtime::RuntimeConfig::legacy();
+    config.provider = blora_runtime::ProviderSource::Explicit(std::sync::Arc::new(
+        blora_model_test::ScriptedProvider::new(),
+    ));
+    Runtime::with_config(store, config)
+}
+
 struct OAuthHarness {
     _dir: tempfile::TempDir,
     state: AppState,
@@ -134,7 +142,7 @@ impl OAuthHarness {
             axum::serve(listener, oauth).await.unwrap();
         });
         let dir = tempfile::tempdir().unwrap();
-        let runtime = Arc::new(Runtime::new(
+        let runtime = Arc::new(test_runtime(
             blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
         ));
         let state = AppState {
@@ -151,7 +159,7 @@ impl OAuthHarness {
             control_token: None,
             daemon_mode: false,
             stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        connector: crate::connector::ConnectorManager::from_env(false),
+            connector: crate::connector::ConnectorManager::from_env(false),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -437,7 +445,7 @@ async fn daemon_control_server_rejects_non_loopback_listener() {
         Err(_) => return,
     };
     let dir = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(Runtime::new(
+    let runtime = Arc::new(test_runtime(
         blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
     ));
     let error = serve_with_listener_and_control(
@@ -640,7 +648,7 @@ async fn daemon_stop_times_out_with_unfinished_subagents_and_can_be_retried() {
 async fn agent_cancel_route_distinguishes_requested_and_terminal() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState {
-        runtime: Arc::new(Runtime::new(
+        runtime: Arc::new(test_runtime(
             blora_storage::SqliteStore::open_in_memory().unwrap(),
         )),
         workspace: dir.path().to_path_buf(),
@@ -785,7 +793,7 @@ async fn agent_resume_route_returns_run_id_and_maps_transition_errors() {
     };
     store.insert_agent(&completed).unwrap();
 
-    let resume_body = serde_json::json!({"prompt":"continue","mock":true});
+    let resume_body = serde_json::json!({"prompt":"continue"});
     let (status, _, body) = h
         .request(
             &format!("/api/agents/{}/resume", completed.id),
@@ -814,7 +822,7 @@ async fn agent_resume_route_returns_run_id_and_maps_transition_errors() {
         .request(
             &format!("/api/agents/{missing}/resume"),
             "",
-            Some(serde_json::json!({"prompt":"continue","mock":true})),
+            Some(serde_json::json!({"prompt":"continue"})),
             "",
         )
         .await;
@@ -843,15 +851,7 @@ async fn session_agents_route_is_owned_filtered_and_returns_safe_metadata() {
     let agent_id = blora_types::AgentId::parse(
         &h.state
             .runtime
-            .spawn_subagent_background(
-                &parent,
-                "worker",
-                "safe progress",
-                &RunOptions {
-                    mock: true,
-                    ..RunOptions::default()
-                },
-            )
+            .spawn_subagent_background(&parent, "worker", "safe progress", &RunOptions::default())
             .unwrap(),
     )
     .unwrap();
@@ -894,7 +894,7 @@ async fn session_agents_route_is_owned_filtered_and_returns_safe_metadata() {
     for (action, body) in [
         ("steer", json!({"message": "out of scope"})),
         ("cancel", json!({})),
-        ("resume", json!({"prompt": "out of scope", "mock": true})),
+        ("resume", json!({"prompt": "out of scope"})),
     ] {
         assert_eq!(
             h.request(
@@ -988,7 +988,6 @@ async fn daemon_stop_route_rejects_new_run_after_stopping_is_latched() {
             Some(serde_json::json!({
                 "request_id":"late-run",
                 "prompt":"must be rejected",
-                "mock":true
             })),
             "stop-route-token",
         )
@@ -1216,11 +1215,11 @@ async fn daemon_projection_marks_interrupted_ledger_run_without_rewriting_events
     let run_id = h
         .state
         .runtime
-        .run_mock(
+        .run(
             &session_id,
             "recovery probe",
             &CancelToken::new(),
-            &blora_runtime::MockRunOptions::default(),
+            &blora_runtime::RunOptions::default(),
         )
         .unwrap();
     h.state
@@ -1314,11 +1313,11 @@ async fn daemon_projection_marks_interrupted_ledger_run_without_rewriting_events
     let old_run_id = h
         .state
         .runtime
-        .run_mock(
+        .run(
             &pre_run_id,
             "completed before crash window",
             &CancelToken::new(),
-            &blora_runtime::MockRunOptions::default(),
+            &blora_runtime::RunOptions::default(),
         )
         .unwrap();
     h.state
@@ -1382,7 +1381,6 @@ async fn interrupted_pending_approval_is_visible_but_cannot_be_resolved() {
             Some(serde_json::json!({
                 "request_id":"approval-recovery-request",
                 "prompt":"WRITE_FILE please",
-                "mock":true
             })),
             "",
         )
@@ -1612,7 +1610,7 @@ async fn interrupted_pending_input_remains_visible_but_cannot_be_answered() {
             Some(&run_id),
             blora_events::KnownPayload::RunCreated(blora_events::RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         )
@@ -1705,7 +1703,7 @@ async fn interrupted_run_guidance_lists_only_safe_tool_lifecycle_evidence() {
             Some(&run_id),
             blora_events::KnownPayload::RunCreated(blora_events::RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         )
@@ -2674,7 +2672,17 @@ async fn workbench_api_rejects_unsafe_paths_and_unconfirmed_mutations() {
         .0,
         403
     );
-    assert_eq!(h.request(&format!("/api/sessions/{id}/run"), "", Some(serde_json::json!({"prompt":"hello", "mock":true, "permission_mode":"bypassPermissions"})), "").await.0, 400);
+    assert_eq!(
+        h.request(
+            &format!("/api/sessions/{id}/run"),
+            "",
+            Some(serde_json::json!({"prompt":"hello", "permission_mode":"bypassPermissions"})),
+            ""
+        )
+        .await
+        .0,
+        400
+    );
     assert!(h.state.cancels.lock().unwrap().is_empty());
     assert_eq!(
         h.request(
@@ -3496,7 +3504,7 @@ async fn workbench_session_workspace_and_actions_protocol() {
         .request(
             &format!("/api/sessions/{id}/run"),
             "",
-            Some(serde_json::json!({"prompt":"hello","mock":true})),
+            Some(serde_json::json!({"prompt":"hello"})),
             "",
         )
         .await;
@@ -3889,7 +3897,7 @@ fn serves_foundation_imports_and_addons() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_client_leases_cover_two_clients_and_atomic_last_leave() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(Runtime::new(
+    let runtime = Arc::new(test_runtime(
         blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
     ));
     let id = runtime
@@ -4075,7 +4083,7 @@ async fn session_client_leases_cover_two_clients_and_atomic_last_leave() {
 async fn event_history_is_bounded_and_ordered() {
     let dir = tempfile::tempdir().unwrap();
     let runtime =
-        Runtime::new(blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap());
+        test_runtime(blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap());
     let id = runtime
         .create_session(CreateSession {
             title: Some("history".into()),
@@ -4425,7 +4433,7 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         .request(
             "/api/sessions/ses_missing/runs",
             "",
-            Some(serde_json::json!({"prompt":"must not run","mock":true})),
+            Some(serde_json::json!({"prompt":"must not run"})),
             "",
         )
         .await;
@@ -4434,7 +4442,7 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         .request(
             "/api/sessions/not-a-session/runs",
             "",
-            Some(serde_json::json!({"prompt":"must not run","mock":true})),
+            Some(serde_json::json!({"prompt":"must not run"})),
             "",
         )
         .await;
@@ -4456,7 +4464,6 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
             "",
             Some(serde_json::json!({
                 "prompt":"must not run",
-                "mock":true,
                 "auto_approve":true,
                 "confirmed":false,
                 "request_id":"unconfirmed-request"
@@ -4473,7 +4480,14 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
             .unwrap()
             .is_none()
     );
-    let (status, _, body) = h.request(&format!("/api/sessions/{id}/runs"), "", Some(serde_json::json!({"prompt":"hello", "mock":true, "auto_approve":true, "confirmed":true})), "").await;
+    let (status, _, body) = h
+        .request(
+            &format!("/api/sessions/{id}/runs"),
+            "",
+            Some(serde_json::json!({"prompt":"hello", "auto_approve":true, "confirmed":true})),
+            "",
+        )
+        .await;
     assert_eq!(status, 202, "{body}");
     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["status"], "accepted");
@@ -4497,7 +4511,14 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
             .as_str()
             .is_some_and(|value| !value.is_empty())
     );
-    let (second_status, _, second_body) = h.request(&format!("/api/sessions/{id}/runs"), "", Some(serde_json::json!({"prompt":"again", "mock":true, "auto_approve":true, "confirmed":true})), "").await;
+    let (second_status, _, second_body) = h
+        .request(
+            &format!("/api/sessions/{id}/runs"),
+            "",
+            Some(serde_json::json!({"prompt":"again", "auto_approve":true, "confirmed":true})),
+            "",
+        )
+        .await;
     assert_eq!(second_status, 409, "{second_body}");
     for _ in 0..100 {
         if !h.state.cancels.lock().unwrap().contains_key(id) {
@@ -4517,7 +4538,7 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let request_id = "retry-req-1";
-    let request = serde_json::json!({"prompt":"idempotent", "mock":true, "auto_approve":true, "confirmed":true, "request_id":request_id});
+    let request = serde_json::json!({"prompt":"idempotent", "auto_approve":true, "confirmed":true, "request_id":request_id});
     let (first_status, _, first_body) = h
         .request(
             &format!("/api/sessions/{id}/runs"),
@@ -4591,7 +4612,7 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         persisted["status"].as_str(),
         Some("running" | "succeeded")
     ));
-    let (mismatch_status, _, mismatch_body) = h.request(&format!("/api/sessions/{id}/runs"), "", Some(serde_json::json!({"prompt":"different", "mock":true, "auto_approve":true, "confirmed":true, "request_id":request_id})), "").await;
+    let (mismatch_status, _, mismatch_body) = h.request(&format!("/api/sessions/{id}/runs"), "", Some(serde_json::json!({"prompt":"different", "auto_approve":true, "confirmed":true, "request_id":request_id})), "").await;
     assert_eq!(mismatch_status, 409, "{mismatch_body}");
     for _ in 0..100 {
         let (status_code, _, body) = h
@@ -4645,7 +4666,6 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
             "",
             Some(serde_json::json!({
                 "prompt":"idempotent",
-                "mock":true,
                 "auto_approve":true,
                 "confirmed":true,
                 "request_id":request_id
@@ -4662,7 +4682,7 @@ async fn http_serves_css_and_sessions() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("README.md"), "hello").unwrap();
     let store = blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap();
-    let runtime = Arc::new(Runtime::new(store));
+    let runtime = Arc::new(test_runtime(store));
     let state = AppState {
         runtime,
         workspace: dir.path().to_path_buf(),

@@ -1132,6 +1132,10 @@ mod tests {
     #[test]
     fn resume_subagent_reuses_child_session_and_completes() {
         let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        crate::test_support::install(
+            &runtime,
+            std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+        );
         let workspace = tempfile::tempdir().unwrap();
         let parent = runtime
             .create_session(CreateSession {
@@ -1142,7 +1146,6 @@ mod tests {
             })
             .unwrap();
         let options = RunOptions {
-            mock: true,
             auto_approve: true,
             ..RunOptions::default()
         };
@@ -1213,7 +1216,6 @@ mod tests {
             })
             .unwrap();
         let options = RunOptions {
-            mock: true,
             ..RunOptions::default()
         };
         let prepared = runtime
@@ -1251,7 +1253,6 @@ mod tests {
                 "worker",
                 "must roll back",
                 &RunOptions {
-                    mock: true,
                     ..RunOptions::default()
                 },
                 &CancelToken::new(),
@@ -1273,6 +1274,10 @@ mod tests {
     #[test]
     fn thread_launch_failure_records_one_terminal_event_and_releases_admission() {
         let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        crate::test_support::install(
+            &runtime,
+            std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+        );
         let parent = runtime
             .create_session(CreateSession {
                 title: None,
@@ -1283,7 +1288,6 @@ mod tests {
             .unwrap();
         *runtime.subagent_spawn_fault.lock().unwrap() = SubagentSpawnFault::WorkerLaunch;
         let options = RunOptions {
-            mock: true,
             ..RunOptions::default()
         };
         let error = runtime
@@ -1352,7 +1356,6 @@ mod tests {
                     "worker",
                     "panic test",
                     &RunOptions {
-                        mock: true,
                         ..RunOptions::default()
                     },
                 )
@@ -1418,7 +1421,6 @@ mod tests {
             })
             .unwrap();
         let options = RunOptions {
-            mock: true,
             ..RunOptions::default()
         };
         let held = runtime
@@ -1450,7 +1452,7 @@ mod tests {
         struct WaitForShutdown;
         impl blora_model::Provider for WaitForShutdown {
             fn name(&self) -> &str {
-                "mock"
+                "scripted"
             }
 
             fn complete(
@@ -1483,7 +1485,6 @@ mod tests {
                     "code",
                     "wait",
                     &RunOptions {
-                        mock: true,
                         auto_approve: true,
                         ..RunOptions::default()
                     },
@@ -1508,7 +1509,6 @@ mod tests {
                     "worker",
                     "after shutdown",
                     &RunOptions {
-                        mock: true,
                         auto_approve: true,
                         ..RunOptions::default()
                     },
@@ -1572,7 +1572,7 @@ mod tests {
 
         impl blora_model::Provider for BlockedProvider {
             fn name(&self) -> &str {
-                "mock"
+                "scripted"
             }
 
             fn complete(
@@ -1611,7 +1611,6 @@ mod tests {
                     "worker",
                     "wait for provider release",
                     &RunOptions {
-                        mock: true,
                         ..RunOptions::default()
                     },
                 )
@@ -1729,6 +1728,10 @@ mod tests {
     #[test]
     fn crash_before_resumed_run_starts_does_not_reuse_old_completion() {
         let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        crate::test_support::install(
+            &runtime,
+            std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+        );
         let workspace = tempfile::tempdir().unwrap();
         let parent = runtime
             .create_session(CreateSession {
@@ -1744,7 +1747,6 @@ mod tests {
                 "research",
                 "initial task",
                 &RunOptions {
-                    mock: true,
                     ..RunOptions::default()
                 },
                 &CancelToken::new(),
@@ -1773,7 +1775,6 @@ mod tests {
                 "independent child session run",
                 &CancelToken::new(),
                 &RunOptions {
-                    mock: true,
                     ..RunOptions::default()
                 },
             )
@@ -1997,7 +1998,6 @@ mod tests {
             .unwrap();
         let credential = "test-only-passport-credential";
         let options = RunOptions {
-            mock: true,
             passport_user_token: Some(credential.to_owned()),
             ..RunOptions::default()
         };

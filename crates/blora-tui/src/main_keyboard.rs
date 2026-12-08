@@ -562,6 +562,8 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
                 context.modal_presence.provider_dialog,
                 context.runtime,
                 context.session_id,
+                context.values.provider,
+                context.values.model,
             ) {
                 *context.values.status = message;
             }

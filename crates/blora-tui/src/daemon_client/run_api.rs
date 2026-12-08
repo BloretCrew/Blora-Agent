@@ -10,11 +10,10 @@ impl DaemonClient {
         session_id: &str,
         request_id: &str,
         prompt: &str,
-        mock: bool,
     ) -> Result<RunReceipt, DaemonClientError> {
         self.post_json(
             &format!("/api/sessions/{session_id}/runs"),
-            &serde_json::json!({"request_id":request_id,"prompt":prompt,"mock":mock}),
+            &serde_json::json!({"request_id":request_id,"prompt":prompt}),
         )
     }
 
@@ -24,14 +23,12 @@ impl DaemonClient {
         request_id: &str,
         prompt: &str,
         permission: blora_policy::PermissionMode,
-        mock: bool,
     ) -> Result<RunReceipt, DaemonClientError> {
         self.post_json(
             &format!("/api/sessions/{session_id}/runs"),
             &serde_json::json!({
                 "request_id": request_id,
                 "prompt": prompt,
-                "mock": mock,
                 "permission_mode": permission.as_str(),
                 "confirmed": permission == blora_policy::PermissionMode::Yolo,
             }),

@@ -279,7 +279,6 @@ impl RightPanel {
                     &request_id,
                     &request.prompt,
                     run_permission,
-                    request.options.mock,
                 ) {
                     Ok(_) => self.daemon_chat_request = Some(request_id),
                     Err(error) => {

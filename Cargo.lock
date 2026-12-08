@@ -426,6 +426,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blora-model-test"
+version = "27.0.0-beta.5"
+dependencies = [
+ "blora-model",
+ "blora-types",
+ "serde_json",
+]
+
+[[package]]
 name = "blora-policy"
 version = "27.0.0-beta.5"
 dependencies = [
@@ -455,6 +464,7 @@ dependencies = [
  "blora-harness",
  "blora-imagine",
  "blora-model",
+ "blora-model-test",
  "blora-policy",
  "blora-ptc",
  "blora-sdk",
@@ -481,6 +491,7 @@ dependencies = [
  "blora-events",
  "blora-exec",
  "blora-model",
+ "blora-model-test",
  "blora-policy",
  "blora-runtime",
  "blora-session",
@@ -521,6 +532,7 @@ dependencies = [
  "blora-exec",
  "blora-harness",
  "blora-model",
+ "blora-model-test",
  "blora-runtime",
  "blora-session",
  "blora-storage",
@@ -608,6 +620,7 @@ dependencies = [
  "blora-exec",
  "blora-harness",
  "blora-model",
+ "blora-model-test",
  "blora-policy",
  "blora-runtime",
  "blora-session",

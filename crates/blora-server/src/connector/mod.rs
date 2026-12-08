@@ -219,7 +219,10 @@ fn reload_inner_from_disk(inner: &mut ConnectorInner) {
     match read_config_file(&inner.config_path) {
         Ok(Some(cfg)) if cfg.token.as_deref().is_some_and(|t| !t.is_empty()) => {
             inner.config = Some(cfg);
-            if matches!(inner.state, ConnectorState::Unpaired | ConnectorState::Error) {
+            if matches!(
+                inner.state,
+                ConnectorState::Unpaired | ConnectorState::Error
+            ) {
                 inner.state = ConnectorState::Connecting;
             }
             inner.last_error = None;
@@ -279,8 +282,7 @@ pub(crate) fn spawn_connector_task(
                             Some((
                                 ws,
                                 token,
-                                cfg.connector_id
-                                    .unwrap_or_else(|| "conn_local".to_owned()),
+                                cfg.connector_id.unwrap_or_else(|| "conn_local".to_owned()),
                                 cfg.name.unwrap_or_else(|| "blora-workstation".to_owned()),
                                 stop_flag,
                             ))
@@ -380,9 +382,8 @@ pub(crate) fn spawn_connector_task(
                             inner.last_error = Some(reason);
                             let shift = inner.reconnect_attempt.saturating_sub(1).min(5);
                             let base_ms = 1000u64.saturating_mul(1u64 << shift).min(30_000);
-                            let jitter_ms = u64::from(
-                                (chrono::Utc::now().timestamp_subsec_millis()) % 500,
-                            );
+                            let jitter_ms =
+                                u64::from((chrono::Utc::now().timestamp_subsec_millis()) % 500);
                             Some(Duration::from_millis(base_ms + jitter_ms))
                         }
                     }
@@ -407,10 +408,7 @@ pub(crate) fn spawn_connector_task(
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route(
-            "/api/connector/status",
-            get(status_handler),
-        )
+        .route("/api/connector/status", get(status_handler))
         .route(
             "/api/connector/pair",
             post(pair_handler).delete(unpair_handler),
@@ -697,7 +695,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(became_online, "connector did not come online and handle RPC");
+        assert!(
+            became_online,
+            "connector did not come online and handle RPC"
+        );
         assert_eq!(
             saw_auth.lock().unwrap().as_deref(),
             Some("Bearer crc_test_secret_token")

@@ -8,7 +8,6 @@ pub(super) fn tui_run_options(
     passport_user_token: Option<String>,
 ) -> RunOptions {
     RunOptions {
-        mock: blora_model::should_auto_mock(provider, passport_user_token.as_deref()),
         permission: Some(permission_mode),
         auto_approve: permission_mode.auto_approve(),
         interactive: true,

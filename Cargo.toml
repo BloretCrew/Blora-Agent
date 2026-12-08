@@ -17,6 +17,7 @@ members = [
     "crates/blora-catalog",
     "crates/blora-crewrouter",
     "crates/blora-model",
+    "crates/blora-model-test",
     "crates/blora-ptc",
     "crates/blora-runtime",
     "crates/blora-agent-worker",
@@ -58,6 +59,7 @@ blora-web = { path = "crates/blora-web" }
 blora-catalog = { path = "crates/blora-catalog" }
 blora-crewrouter = { path = "crates/blora-crewrouter" }
 blora-model = { path = "crates/blora-model" }
+blora-model-test = { path = "crates/blora-model-test" }
 blora-ptc = { path = "crates/blora-ptc" }
 blora-runtime = { path = "crates/blora-runtime" }
 blora-sdk = { path = "crates/blora-sdk" }

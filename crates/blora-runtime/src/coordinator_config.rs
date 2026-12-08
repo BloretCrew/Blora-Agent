@@ -19,8 +19,6 @@ pub(super) fn resolve_run_model(
         .filter(|model| !model.trim().is_empty())
     {
         saved.to_owned()
-    } else if options.mock || provider_name == "mock" {
-        "mock".to_owned()
     } else if provider_name == "blora" {
         blora_model::PASSPORT_MODEL_NAME.to_owned()
     } else {
@@ -35,12 +33,11 @@ impl Runtime {
         requested: &str,
     ) -> Result<Vec<Box<dyn Provider>>> {
         #[cfg(test)]
-        if let Some(mock) = self.test_provider.lock().unwrap().clone() {
-            return Ok(vec![Box::new(SharedProvider(mock))]);
+        if let Some(provider) = self.test_provider.lock().unwrap().clone() {
+            return Ok(vec![Box::new(SharedProvider(provider))]);
         }
         match &self.config.provider {
             ProviderSource::FromEnvironment => Ok(resolve_provider_chain(
-                options.mock,
                 requested,
                 options.passport_user_token.as_deref(),
             )),
@@ -81,10 +78,9 @@ impl Runtime {
 mod tests {
     use super::*;
 
-    fn options(model: &str, mock: bool) -> RunOptions {
+    fn options(model: &str) -> RunOptions {
         RunOptions {
             model: model.to_owned(),
-            mock,
             auto_approve: false,
             interactive: false,
             max_turns: DEFAULT_MAX_TURNS,
@@ -106,13 +102,13 @@ mod tests {
     fn run_model_prefers_explicit_then_session_then_provider_defaults() {
         let mut projection = SessionProjection::default();
         assert_eq!(
-            resolve_run_model(&options("explicit", false), &projection, "mock", None),
+            resolve_run_model(&options("explicit"), &projection, "openai", None),
             "explicit"
         );
         projection.model = Some("saved".to_owned());
         assert_eq!(
             resolve_run_model(
-                &options("", false),
+                &options(""),
                 &projection,
                 "openai",
                 Some("default".to_owned())
@@ -121,12 +117,12 @@ mod tests {
         );
         projection.model = None;
         assert_eq!(
-            resolve_run_model(&options("", true), &projection, "openai", None),
-            "mock"
+            resolve_run_model(&options(""), &projection, "blora", None),
+            blora_model::PASSPORT_MODEL_NAME
         );
         assert_eq!(
             resolve_run_model(
-                &options("", false),
+                &options(""),
                 &projection,
                 "openai",
                 Some("default".to_owned())
@@ -134,7 +130,7 @@ mod tests {
             "default"
         );
         assert_eq!(
-            resolve_run_model(&options("", false), &projection, "openai", None),
+            resolve_run_model(&options(""), &projection, "openai", None),
             "gpt-4o-mini"
         );
     }

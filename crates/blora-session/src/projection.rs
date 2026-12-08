@@ -185,7 +185,7 @@ mod tests {
             2,
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         );
@@ -370,7 +370,7 @@ mod tests {
             2,
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         );

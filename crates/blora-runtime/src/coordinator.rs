@@ -12,7 +12,7 @@ use blora_events::{
     ProviderChanged, RetryStarted, RoutingChanged, RunCompleted, RunCreated, RunFailed, RunStarted,
     SessionArchived, SessionCwdChanged, SessionResumed, SessionTitleChanged, StructuredOutput,
     ToolCompleted, ToolDiscovered, ToolFailed, ToolOutput, ToolRequested, ToolStarted,
-    UsageRecorded, UserInput,
+    UsageRecorded,
 };
 use blora_exec::{LocalBackend, WorktreeHandle};
 use blora_model::retry::{self, RetryClass};
@@ -107,7 +107,7 @@ use turn_policy::{ToolBatchPolicy, TurnPolicy};
 
 #[cfg(test)]
 pub(crate) use crate::run_options::DEFAULT_MAX_TURNS;
-pub(crate) use crate::run_options::{MockRunOptions, RunOptions, WorkspaceInfo};
+pub(crate) use crate::run_options::{RunOptions, WorkspaceInfo};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

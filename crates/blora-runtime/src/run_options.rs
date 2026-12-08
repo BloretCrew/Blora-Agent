@@ -8,21 +8,6 @@ use std::collections::BTreeSet;
 /// Default model turns per run. Each turn is one model call plus its tool batch.
 pub const DEFAULT_MAX_TURNS: u32 = 40;
 
-#[derive(Clone, Debug)]
-pub struct MockRunOptions {
-    pub model: String,
-    pub chunks: Vec<String>,
-}
-
-impl Default for MockRunOptions {
-    fn default() -> Self {
-        Self {
-            model: "mock".to_owned(),
-            chunks: vec!["Hello".to_owned(), ", ".to_owned(), "world.".to_owned()],
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceInfo {
     pub path: String,
@@ -40,7 +25,6 @@ pub struct WorkspaceInfo {
 #[derive(Clone, Debug)]
 pub struct RunOptions {
     pub model: String,
-    pub mock: bool,
     /// Legacy switch: `true` means [`PermissionMode::Yolo`] unless `permission`
     /// is set explicitly.
     pub auto_approve: bool,
@@ -107,7 +91,6 @@ impl Default for RunOptions {
     fn default() -> Self {
         Self {
             model: String::new(),
-            mock: false,
             auto_approve: false,
             interactive: false,
             max_turns: DEFAULT_MAX_TURNS,

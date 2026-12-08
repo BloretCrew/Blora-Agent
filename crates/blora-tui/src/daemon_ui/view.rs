@@ -38,7 +38,6 @@ pub(super) struct DaemonViewState<'a> {
     pub checking_request: bool,
     pub pending_answer: bool,
     pub steer_mode: bool,
-    pub mock_run: bool,
     pub search_query: &'a str,
     pub prompt: &'a str,
     pub message: &'a str,
@@ -197,7 +196,6 @@ pub(super) fn draw_page(frame: &mut ratatui::Frame<'_>, state: &DaemonViewState<
         checking_request: state.checking_request,
         pending_answer: state.pending_answer,
         steer_mode: state.steer_mode,
-        mock_run: state.mock_run,
     };
     frame.render_widget(
         Paragraph::new(input_text(
@@ -249,7 +247,6 @@ mod tests {
                         checking_request: false,
                         pending_answer: false,
                         steer_mode: false,
-                        mock_run: true,
                         search_query: "",
                         prompt: "",
                         message: "empty",

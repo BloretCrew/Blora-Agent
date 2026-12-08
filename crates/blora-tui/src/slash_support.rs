@@ -122,7 +122,6 @@ pub(super) fn queue_task(
                 delay_until,
                 max_attempts: 3,
                 auto_approve: permission_mode.auto_approve(),
-                mock: std::env::var("BLORA_API_KEY").is_err(),
                 cron,
             })
             .map(|id| {

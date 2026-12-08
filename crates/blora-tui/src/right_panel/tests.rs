@@ -292,7 +292,16 @@ fn stale_file_generations_are_discarded() {
     assert!(files.preview.is_none());
 }
 fn runtime() -> Runtime {
-    Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap())
+    let config = blora_runtime::RuntimeConfig {
+        provider: blora_runtime::ProviderSource::Explicit(std::sync::Arc::new(
+            blora_model_test::ScriptedProvider::new(),
+        )),
+        ..blora_runtime::RuntimeConfig::legacy()
+    };
+    Runtime::with_config(
+        blora_storage::SqliteStore::open_in_memory().unwrap(),
+        config,
+    )
 }
 #[test]
 fn new_side_session_leaves_title_to_runtime_and_preserves_explicit_titles() {
@@ -316,7 +325,7 @@ fn control_owner_permissions_and_run_options_are_independent() {
     let runtime = runtime();
     let mut panel = RightPanel::default();
     panel.open(Tab::Chat, &runtime, Path::new("/tmp"));
-    panel.inherit_controls(Ask, "side-model", "mock");
+    panel.inherit_controls(Ask, "side-model", "scripted");
     let id = panel.chat.as_ref().unwrap().id.clone();
     let mut main = Ask;
     panel.control_owner = ControlOwner::Side(id.clone());
@@ -324,7 +333,7 @@ fn control_owner_permissions_and_run_options_are_independent() {
     assert_eq!(main, Ask);
     assert_eq!(panel.control_chat().unwrap().permission(main), Plan);
     panel.chat.as_mut().unwrap().queue.push_back("first".into());
-    let request = panel.request(main, "main-model", "mock", None).unwrap();
+    let request = panel.request(main, "main-model", "scripted", None).unwrap();
     panel.apply_permission(Yolo, &mut main);
     panel
         .chat
@@ -333,7 +342,7 @@ fn control_owner_permissions_and_run_options_are_independent() {
         .set_route("next-model".into(), "next-provider".into());
     assert_eq!(request.options.permission, Some(Plan));
     assert_eq!(request.options.model, "side-model");
-    assert_eq!(request.options.provider, "mock");
+    assert_eq!(request.options.provider, "scripted");
     panel.inherit_controls(Ask, "main-changed", "main-provider");
     assert_eq!(panel.control_chat().unwrap().permission(main), Yolo);
     assert_eq!(
@@ -470,7 +479,12 @@ fn request_permissions_login_queue_and_completion_are_session_scoped() {
         .queue
         .push_back("second".into());
     let request = panel
-        .request(blora_policy::PermissionMode::Plan, "model", "mock", None)
+        .request(
+            blora_policy::PermissionMode::Plan,
+            "model",
+            "scripted",
+            None,
+        )
         .unwrap();
     assert_eq!(
         request.options.permission,
@@ -480,7 +494,7 @@ fn request_permissions_login_queue_and_completion_are_session_scoped() {
     assert!(request.options.interactive);
     assert!(
         panel
-            .request(blora_policy::PermissionMode::Ask, "model", "mock", None)
+            .request(blora_policy::PermissionMode::Ask, "model", "scripted", None)
             .is_none()
     );
     panel
@@ -495,7 +509,7 @@ fn request_permissions_login_queue_and_completion_are_session_scoped() {
         .unwrap();
     panel.sync(&runtime, Path::new("/tmp"), Rect::new(0, 0, 124, 18));
     let next = panel
-        .request(blora_policy::PermissionMode::Ask, "model", "mock", None)
+        .request(blora_policy::PermissionMode::Ask, "model", "scripted", None)
         .unwrap();
     assert_eq!(next.prompt, "second");
     panel.close(Tab::Chat);
@@ -514,14 +528,14 @@ fn guard_cancels_side_without_touching_main_token() {
         .queue
         .push_back("prompt".into());
     let request = panel
-        .request(blora_policy::PermissionMode::Ask, "model", "mock", None)
+        .request(blora_policy::PermissionMode::Ask, "model", "scripted", None)
         .unwrap();
     drop(panel.cancel_guard());
     assert!(request.cancel.is_cancelled());
     assert!(!main.is_cancelled());
 }
 #[test]
-fn mock_runs_have_separate_canonical_transcripts() {
+fn scripted_runs_have_separate_canonical_transcripts() {
     let runtime = runtime();
     let main = runtime
         .create_session(CreateSession {
@@ -534,7 +548,12 @@ fn mock_runs_have_separate_canonical_transcripts() {
     let mut panel = RightPanel::default();
     panel.open(Tab::Chat, &runtime, Path::new("/tmp"));
     let side = panel.chat.as_ref().unwrap().id.clone();
-    let options = crate::tui_run_options(blora_policy::PermissionMode::Ask, "mock", "mock", None);
+    let options = crate::tui_run_options(
+        blora_policy::PermissionMode::Ask,
+        "scripted",
+        "scripted",
+        None,
+    );
     thread::scope(|scope| {
         let runtime = &runtime;
         let options = &options;
@@ -1081,8 +1100,8 @@ fn drawn_chat_cursor_tabs_controls_and_info_expand_hit_regions() {
         message_roles: true,
         scroll: 0,
         permission_mode: blora_policy::PermissionMode::Ask,
-        model: "mock",
-        provider: "mock",
+        model: "scripted",
+        provider: "scripted",
         mode_menu: None,
         project_picker: None,
         folder_picker: None,
@@ -1168,8 +1187,8 @@ fn drawn_chat_cursor_tabs_controls_and_info_expand_hit_regions() {
         message_roles: true,
         scroll: 0,
         permission_mode: blora_policy::PermissionMode::Ask,
-        model: "mock",
-        provider: "mock",
+        model: "scripted",
+        provider: "scripted",
         mode_menu: None,
         project_picker: None,
         folder_picker: None,

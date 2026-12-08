@@ -54,13 +54,10 @@ pub(crate) struct Cli {
     /// Same as `--permission bypassPermissions` for `--print`.
     #[arg(long)]
     pub(crate) yes: bool,
-    /// Force the mock provider for `--print`.
-    #[arg(long)]
-    pub(crate) mock: bool,
     /// Model override for `--print`.
     #[arg(long)]
     pub(crate) model: Option<String>,
-    /// Provider for `--print`: openai, responses, anthropic, or mock.
+    /// Provider for `--print`: openai, responses, anthropic, or a saved provider.
     #[arg(long)]
     pub(crate) provider: Option<String>,
     #[command(subcommand)]
@@ -83,9 +80,6 @@ pub(crate) enum Commands {
         session: String,
         /// User prompt.
         prompt: String,
-        /// Force the mock provider.
-        #[arg(long)]
-        mock: bool,
         /// Auto-approve write_file and shell (same as `--permission bypassPermissions`).
         #[arg(long)]
         yes: bool,
@@ -95,7 +89,7 @@ pub(crate) enum Commands {
         /// Model name override.
         #[arg(long)]
         model: Option<String>,
-        /// Provider: openai, responses, anthropic, or mock.
+        /// Provider: openai, responses, anthropic, or a saved provider.
         #[arg(long)]
         provider: Option<String>,
         /// Run tools in a detached git worktree.
