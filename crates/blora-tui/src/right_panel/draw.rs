@@ -12,6 +12,7 @@ pub(super) fn render(
     panel.controls.borrow_mut().clear();
     let restore = Rect::new(canvas.right().saturating_sub(4), canvas.y, 4, 1);
     if panel.area.get().is_none() {
+        panel.clear_text_area();
         let hovered = layout::hovered(restore, model.pointer);
         let style = if hovered {
             theme.fg(theme.text).bg(theme.bg_select)
@@ -24,6 +25,7 @@ pub(super) fn render(
     }
     let area = panel.area.get().unwrap();
     if area.is_empty() {
+        panel.clear_text_area();
         return;
     }
     let full_editor = false;
@@ -96,6 +98,7 @@ pub(super) fn render(
         )
     };
     if body.is_empty() {
+        panel.clear_text_area();
         return;
     }
     hits.push((body, Action::Focus));
@@ -168,6 +171,7 @@ pub(super) fn render(
             panel.render_agents(frame, body, model, &mut hits, &theme);
         }
     }
+    panel.capture_text_rows(frame, body);
     if let Some(start) = panel.transitions.page_started() {
         if let Some(dim) =
             animation::page_dim(panel.reduce_motion, start, std::time::Instant::now())
@@ -183,4 +187,5 @@ pub(super) fn render(
             panel.transitions.clear_page();
         }
     }
+    panel.highlight_text_selection(frame, body, &theme);
 }

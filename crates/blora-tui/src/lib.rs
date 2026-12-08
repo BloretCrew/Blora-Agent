@@ -703,6 +703,29 @@ fn run_main(
                     frame_coordinator::DividerCommit::Continue => {}
                     frame_coordinator::DividerCommit::ResumeLoop => continue,
                 }
+                if let Event::Mouse(mouse) = &event {
+                    let selection_allowed = top_dialog.is_none()
+                        && !dialog_visuals.active(Instant::now())
+                        && sidebar.drawer() == view::MobileDrawer::None;
+                    match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            right_panel
+                                .note_text_press((mouse.column, mouse.row), selection_allowed);
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            if right_panel.drag_text_selection((mouse.column, mouse.row)) {
+                                continue;
+                            }
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            if let Some(text) = right_panel.finish_text_selection() {
+                                status = copy_text_to_clipboard(&text);
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 let Some(runtime) = runtime else {
                     if let Some(daemon) = &daemon {
                         if top_dialog.is_none()
