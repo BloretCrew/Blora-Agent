@@ -4467,6 +4467,20 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
     assert_eq!(status, 200, "{created}");
     let created: serde_json::Value = serde_json::from_str(&created).unwrap();
     let id = created["id"].as_str().unwrap();
+    let (task_mock_status, _, _) = h
+        .request(
+            "/api/tasks",
+            "",
+            Some(serde_json::json!({
+                "session_id": id,
+                "title": "must not queue",
+                "prompt": "must not run",
+                "mock": true
+            })),
+            "",
+        )
+        .await;
+    assert_eq!(task_mock_status, 422);
     let (permission_status, _, permission_body) = h
         .request(
             &format!("/api/sessions/{id}/runs"),
