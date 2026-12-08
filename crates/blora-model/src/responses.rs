@@ -194,7 +194,7 @@ pub fn parse_responses_sse(
         if cancel.is_cancelled() {
             return Err(BloraError::Cancelled);
         }
-        let line = line.map_err(BloraError::provider)?;
+        let line = line.map_err(http::stream_read_error)?;
         let Some(data) = line.strip_prefix("data:") else {
             continue;
         };

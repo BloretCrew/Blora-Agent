@@ -243,7 +243,7 @@ pub fn parse_sse(
         if cancel.is_cancelled() {
             return Err(BloraError::Cancelled);
         }
-        let line = line.map_err(BloraError::provider)?;
+        let line = line.map_err(http::stream_read_error)?;
         let Some(data) = line.strip_prefix("data:") else {
             continue;
         };
@@ -425,5 +425,35 @@ data: [DONE]\n";
     fn empty_stream_is_an_error() {
         let err = parse_sse(Cursor::new(""), &CancelToken::new(), &mut |_| Ok(())).unwrap_err();
         assert!(err.to_string().contains("stream ended before"));
+    }
+
+    #[test]
+    fn stream_read_errors_are_retryable_transport_errors() {
+        struct FailingReader {
+            body: Cursor<&'static [u8]>,
+            failed: bool,
+        }
+
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.body.read(buf)?;
+                if read == 0 && !self.failed {
+                    self.failed = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Error while decoding chunks",
+                    ));
+                }
+                Ok(read)
+            }
+        }
+
+        let reader = std::io::BufReader::new(FailingReader {
+            body: Cursor::new(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n"),
+            failed: false,
+        });
+        let err = parse_sse(reader, &CancelToken::new(), &mut |_| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("transport: Error while decoding chunks"));
+        assert_eq!(crate::retry::classify(&err), crate::retry::RetryClass::Retry);
     }
 }
