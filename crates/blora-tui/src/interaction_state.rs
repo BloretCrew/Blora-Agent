@@ -1458,24 +1458,17 @@ impl DrawerAnimation {
 }
 
 #[derive(Default)]
-pub(super) struct ToolSummaryClick {
-    pending: Option<(view::Hit, Instant)>,
-}
+pub(super) struct ToolSummaryClick;
 
 impl ToolSummaryClick {
-    pub(super) fn register(&mut self, hit: Option<&view::Hit>, now: Instant) -> bool {
-        let Some(hit @ (view::Hit::ToolSummary(_) | view::Hit::SideToolSummary(_, _))) = hit else {
-            self.pending = None;
-            return false;
-        };
-        if self.pending.as_ref().is_some_and(|(previous, time)| {
-            previous == hit && now.saturating_duration_since(*time) <= TOOL_SUMMARY_DOUBLE_CLICK
-        }) {
-            self.pending = None;
-            return true;
-        }
-        self.pending = Some((hit.clone(), now));
-        false
+    /// A single click on a tool-summary chip opens its detail dialog. The
+    /// owner stays a unit type so callers keep one place to gate on whether a
+    /// tool modal is already showing.
+    pub(super) fn register(&mut self, hit: Option<&view::Hit>, _now: Instant) -> bool {
+        matches!(
+            hit,
+            Some(view::Hit::ToolSummary(_) | view::Hit::SideToolSummary(_, _))
+        )
     }
 }
 

@@ -812,6 +812,8 @@ fn run_main(
                                 connect_dialog: &mut connect_dialog,
                                 permission_dialog: &mut permission_dialog,
                                 harness_dialog: &mut harness_dialog,
+                                tool_dialog: &mut tool_dialog,
+                                tool_detail_dialog: &mut tool_detail_dialog,
                                 onboarding: &mut onboarding,
                                 logged_in,
                                 preferences: client.as_ref().expect("daemon client"),

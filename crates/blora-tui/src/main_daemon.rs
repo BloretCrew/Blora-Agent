@@ -913,6 +913,93 @@ impl Worker {
     }
 }
 
+pub(super) struct ToolDialogTargets<'a> {
+    pub stack: &'a mut crate::dialogs::DialogStack,
+    pub dialog: &'a mut Option<crate::view::ToolDialog>,
+    pub detail: &'a mut Option<crate::view::ToolDetailDialog>,
+}
+
+/// Route tool-summary clicks and tool-dialog keys/clicks in the daemon-backed
+/// main TUI. Returns true when the event was handled here.
+pub(super) fn route_tool_event(
+    event: &crossterm::event::Event,
+    hits: &crate::view::HitMap,
+    projection: Option<&SessionProjection>,
+    side_chat: Option<(&SessionId, &SessionProjection)>,
+    targets: ToolDialogTargets<'_>,
+) -> bool {
+    use crossterm::event::{KeyEventKind, MouseButton, MouseEventKind};
+
+    let top = targets.stack.top();
+    let tool_modal = matches!(
+        top,
+        Some(crate::dialogs::DialogId::Tool | crate::dialogs::DialogId::ToolDetail)
+    );
+    if !tool_modal {
+        if top.is_some() {
+            return false;
+        }
+        let crossterm::event::Event::Mouse(mouse) = event else {
+            return false;
+        };
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return false;
+        }
+        let hit = hits.hit(mouse.column, mouse.row);
+        return crate::input_routing::dispatch_tool_summary_pointer(
+            top,
+            hit.as_ref(),
+            true,
+            projection,
+            side_chat,
+            targets.stack,
+            targets.dialog,
+        );
+    }
+
+    let top = top.expect("tool modal has a top id");
+    match event {
+        crossterm::event::Event::Key(key) if key.kind == KeyEventKind::Press => {
+            crate::input_routing::tool_key(top, targets.dialog, targets.detail, key.code);
+            true
+        }
+        crossterm::event::Event::Mouse(mouse) => {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                let hit = hits.hit(mouse.column, mouse.row);
+                if hit == Some(crate::view::Hit::TrafficClose) {
+                    match top {
+                        crate::dialogs::DialogId::Tool => *targets.dialog = None,
+                        crate::dialogs::DialogId::ToolDetail => *targets.detail = None,
+                        _ => {}
+                    }
+                    return true;
+                }
+                if top == crate::dialogs::DialogId::Tool {
+                    crate::input_routing::dispatch_tool_detail_pointer(
+                        Some(top),
+                        hit.as_ref(),
+                        &*targets.dialog,
+                        targets.stack,
+                        targets.detail,
+                    );
+                }
+            } else if matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) {
+                let code = if mouse.kind == MouseEventKind::ScrollUp {
+                    crossterm::event::KeyCode::Up
+                } else {
+                    crossterm::event::KeyCode::Down
+                };
+                crate::input_routing::tool_key(top, targets.dialog, targets.detail, code);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DrainResult {
     pub exit: bool,
@@ -931,6 +1018,8 @@ pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
     pub connect_dialog: &'a mut Option<crate::view::ConnectDialog>,
     pub permission_dialog: &'a mut Option<crate::view::PermissionDialog>,
     pub harness_dialog: &'a mut Option<crate::view::HarnessDialog>,
+    pub tool_dialog: &'a mut Option<crate::view::ToolDialog>,
+    pub tool_detail_dialog: &'a mut Option<crate::view::ToolDetailDialog>,
     pub onboarding: &'a mut Option<crate::onboarding::Onboarding>,
     pub logged_in: bool,
     pub preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
@@ -1330,6 +1419,22 @@ impl Ui {
             return;
         }
         let quit = crate::global_quit(&event);
+        if !quit && !self.confirm_exit && !self.switching && question.is_none() {
+            let side_chat = right.chat.as_ref().map(|chat| (&chat.id, &chat.projection));
+            if route_tool_event(
+                &event,
+                hits,
+                projection,
+                side_chat,
+                ToolDialogTargets {
+                    stack: &mut *dialogs.dialog_stack,
+                    dialog: &mut *dialogs.tool_dialog,
+                    detail: &mut *dialogs.tool_detail_dialog,
+                },
+            ) {
+                return;
+            }
+        }
         if !quit && !self.confirm_exit && !self.switching && question.is_none() {
             let hit_for_dialog = match &event {
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
@@ -2694,4 +2799,202 @@ fn restart_daemon(client: &DaemonClient, workspace: &std::path::Path) -> Result<
     } else {
         format!("重启 daemon 失败：{last_error}")
     })
+}
+
+#[cfg(test)]
+mod tool_event_tests {
+    use super::*;
+    use crate::dialogs::{DialogId, DialogStack};
+    use crate::view::{Hit, HitMap, ToolDetailDialog, ToolDialog};
+    use blora_session::TranscriptItem;
+    use crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::layout::Rect;
+
+    fn projection_with_tool() -> SessionProjection {
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "read_file".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: Some("{\"path\":\"a.txt\"}".to_owned()),
+            output: Some("hello".to_owned()),
+            call_id: None,
+            attachments: Vec::new(),
+        });
+        projection
+    }
+
+    fn summary_hits() -> HitMap {
+        let mut hits = HitMap::default();
+        hits.tool_summary_rows = vec![(Rect::new(0, 0, 40, 1), vec![0])];
+        hits
+    }
+
+    fn left_down(column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn esc() -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+    }
+
+    fn targets<'a>(
+        stack: &'a mut DialogStack,
+        dialog: &'a mut Option<ToolDialog>,
+        detail: &'a mut Option<ToolDetailDialog>,
+    ) -> ToolDialogTargets<'a> {
+        ToolDialogTargets {
+            stack,
+            dialog,
+            detail,
+        }
+    }
+
+    #[test]
+    fn single_summary_click_opens_the_daemon_tool_dialog() {
+        let projection = projection_with_tool();
+        let hits = summary_hits();
+        let mut stack = DialogStack::default();
+        let mut dialog = None;
+        let mut detail = None;
+        assert!(route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert_eq!(stack.top(), Some(DialogId::Tool));
+        assert_eq!(dialog.as_ref().map(|dialog| dialog.tools.len()), Some(1));
+        assert!(detail.is_none());
+    }
+
+    #[test]
+    fn tool_dialog_row_click_opens_detail_and_escape_closes_both() {
+        let projection = projection_with_tool();
+        let mut hits = summary_hits();
+        let mut stack = DialogStack::default();
+        let mut dialog = None;
+        let mut detail = None;
+        assert!(route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+
+        hits.tool_detail_rows = vec![(Rect::new(0, 0, 40, 1), 0)];
+        assert!(route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert_eq!(stack.top(), Some(DialogId::ToolDetail));
+        assert_eq!(
+            detail.as_ref().map(|dialog| dialog.tool.name.as_str()),
+            Some("read_file")
+        );
+
+        assert!(route_tool_event(
+            &esc(),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(detail.is_none());
+        stack.sync(&[DialogId::Tool]);
+        assert!(route_tool_event(
+            &esc(),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(dialog.is_none());
+    }
+
+    #[test]
+    fn another_modal_blocks_summary_clicks() {
+        let projection = projection_with_tool();
+        let hits = summary_hits();
+        let mut stack = DialogStack::default();
+        stack.activate(DialogId::Settings);
+        let mut dialog = None;
+        let mut detail = None;
+        assert!(!route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(dialog.is_none());
+    }
+
+    #[test]
+    fn an_open_tool_dialog_consumes_keys_and_clicks_outside_its_rows() {
+        let projection = projection_with_tool();
+        let hits = summary_hits();
+        let mut stack = DialogStack::default();
+        stack.activate(DialogId::Tool);
+        let mut dialog = Some(ToolDialog {
+            tools: vec![],
+            scroll: 0,
+            fullscreen: false,
+            minimized: false,
+        });
+        let mut detail = None;
+        assert!(route_tool_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(route_tool_event(
+            &left_down(90, 20),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(dialog.is_some());
+    }
+
+    #[test]
+    fn side_summary_click_without_its_projection_opens_an_empty_dialog() {
+        let projection = projection_with_tool();
+        let mut hits = HitMap::default();
+        hits.side_tool_summary_rows =
+            vec![(Rect::new(0, 0, 40, 1), SessionId::generate(), vec![0])];
+        let mut stack = DialogStack::default();
+        let mut dialog = None;
+        let mut detail = None;
+        assert!(route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert_eq!(dialog.as_ref().map(|dialog| dialog.tools.len()), Some(0));
+        assert!(matches!(dialog, Some(_)));
+    }
+
+    #[test]
+    fn summary_hit_is_not_a_tool_detail_row() {
+        let hits = summary_hits();
+        assert_eq!(hits.hit(3, 0), Some(Hit::ToolSummary(vec![0])));
+    }
 }

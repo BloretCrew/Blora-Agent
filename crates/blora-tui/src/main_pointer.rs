@@ -669,8 +669,8 @@ fn is_quit_hit(hit: Option<&view::Hit>) -> bool {
     hit == Some(&view::Hit::Hint(view::HintAction::Quit))
 }
 
-/// Register a transcript summary click even while another tool modal is open.
-/// This preserves double-click progress while the modal-routed open step is blocked.
+/// Report whether a transcript summary click should open its tool dialog. A
+/// click is ignored while a tool modal is already open.
 pub(super) fn register_tool_summary_click(
     click: &mut ToolSummaryClick,
     hit: Option<&view::Hit>,
@@ -717,26 +717,11 @@ mod tests {
     }
 
     #[test]
-    fn summary_clicks_register_without_a_tool_modal_and_reset_behind_one() {
+    fn summary_clicks_open_without_a_tool_modal_and_stay_blocked_behind_one() {
         let now = Instant::now();
         let hit = view::Hit::ToolSummary(vec![0]);
         let mut click = ToolSummaryClick::default();
-        assert!(!register_tool_summary_click(
-            &mut click,
-            Some(&hit),
-            false,
-            false,
-            now,
-        ));
         assert!(register_tool_summary_click(
-            &mut click,
-            Some(&hit),
-            false,
-            false,
-            now + std::time::Duration::from_millis(1),
-        ));
-
-        assert!(!register_tool_summary_click(
             &mut click,
             Some(&hit),
             false,
@@ -748,14 +733,24 @@ mod tests {
             Some(&hit),
             true,
             false,
-            now + std::time::Duration::from_millis(1),
+            now,
         ));
         assert!(!register_tool_summary_click(
             &mut click,
             Some(&hit),
             false,
+            true,
+            now,
+        ));
+        assert!(register_tool_summary_click(
+            &mut click,
+            Some(&hit),
             false,
-            now + std::time::Duration::from_millis(2),
+            false,
+            now,
+        ));
+        assert!(!register_tool_summary_click(
+            &mut click, None, false, false, now
         ));
     }
 
