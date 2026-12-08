@@ -304,6 +304,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         "system",
     ),
     cmd(
+        "connect",
+        &[],
+        "",
+        "Open CrewRouter connector wizard",
+        "system",
+    ),
+    cmd(
         "settings",
         &[],
         "[key=value]",

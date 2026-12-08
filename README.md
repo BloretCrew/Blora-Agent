@@ -35,7 +35,7 @@
 ```bash
 cargo test --workspace
 cargo run -p blora-cli --                  # TUI
-cargo run -p blora-cli -- --web            # Web UI，默认 http://127.0.0.1:8787（仅回环；端口占用时自动改用随机端口）
+cargo run -p blora-cli -- --web            # Web UI，默认 http://127.0.0.1:8787（仅回环；端口占用时可释放端口/随机端口/强行打开，默认随机端口）
 cargo run -p blora-cli -- web              # 同上
 cargo run -p blora-cli -- user add me      # 创建网关用户，打印一次性令牌 blt_…
 cargo run -p blora-cli -- gateway          # 多用户网关，默认 0.0.0.0:8787，需令牌
@@ -53,9 +53,20 @@ cargo run -p blora-cli -- acp
 GitHub 测试版和 npm 安装器发布后，可以这样安装：
 
 ```bash
-npm install -g @bloret-crew/blora-agent@beta
+npm install -g @bloret-crew/blora-agent
 blora --version
 ```
+
+端到端连接 CrewRouter（单包安装，仅需 `blora` 命令）：
+
+```bash
+npm install -g @bloret-crew/blora-agent
+blora daemon start --background
+blora connect pair --server https://crew.example.com --code <PAIRING_CODE> --name my-workstation
+blora connect start --background
+```
+
+常用连接器管理命令：`blora connect status`、`blora connect doctor`、`blora connect stop`、`blora connect logout`（`blora-connector` 作为兼容别名保留）。配对成功后默认不自动外连；本地 Daemon 仅监听回环地址，`crc_` 连接器令牌与 Daemon 控制令牌分离保存（配置文件权限 `0600`）。
 
 npm 安装器会从对应的 GitHub Release 下载 Linux x86_64、macOS x86_64/Apple Silicon 或 Windows x86_64 二进制。源代码构建仍使用 Rust：
 

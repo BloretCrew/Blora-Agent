@@ -42,6 +42,8 @@ struct TranscriptCacheKey {
     hide_tools: bool,
     message_roles: bool,
     show_reasoning: bool,
+    user_message_tint: bool,
+    markdown_block_spacing: bool,
     user_label: String,
     theme: Theme,
 }
@@ -95,6 +97,8 @@ impl TranscriptCache {
             hide_tools,
             message_roles,
             show_reasoning: show_reasoning(),
+            user_message_tint: crate::settings::user_message_tint(),
+            markdown_block_spacing: crate::settings::markdown_block_spacing(),
             user_label: user_label.to_owned(),
             theme: *theme,
         };
@@ -207,15 +211,23 @@ pub(crate) fn welcome_lines(width: usize, height: usize, theme: &Theme) -> Vec<L
         vec![
             Span::styled(
                 format!(" {key} "),
-                theme.fg(theme.text).bg(theme.bg_raised).add_modifier(Modifier::BOLD),
+                theme
+                    .fg(theme.text)
+                    .bg(theme.bg_raised)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" {label}"), theme.dim()),
         ]
     };
     let mut shortcuts = Vec::new();
-    for (index, (key, label)) in [("Enter", "发送"), ("/", "命令"), ("@", "文件"), ("Ctrl+N", "新会话")]
-        .into_iter()
-        .enumerate()
+    for (index, (key, label)) in [
+        ("Enter", "发送"),
+        ("/", "命令"),
+        ("@", "文件"),
+        ("Ctrl+N", "新会话"),
+    ]
+    .into_iter()
+    .enumerate()
     {
         if index > 0 {
             shortcuts.push(Span::raw("   "));
@@ -513,10 +525,13 @@ pub(super) fn transcript_lines(
                 }
             }
             TranscriptItem::System { summary, .. } => {
-                out.push(Line::from(vec![
-                    Span::styled("  ", theme.mute()),
-                    Span::styled(summary.clone(), theme.mute().add_modifier(Modifier::ITALIC)),
-                ]));
+                if !summary.starts_with("checkpoint.") && !summary.starts_with("approval required:")
+                {
+                    out.push(Line::from(vec![
+                        Span::styled("  ", theme.mute()),
+                        Span::styled(summary.clone(), theme.mute().add_modifier(Modifier::ITALIC)),
+                    ]));
+                }
             }
             TranscriptItem::Reasoning { text, .. } => {
                 let body_width = width.saturating_sub(4).max(8);
@@ -651,8 +666,6 @@ pub(super) fn transcript_lines(
 }
 
 pub(crate) fn spinner_line(tick: u64, theme: &Theme) -> Line<'static> {
-    const BRAILLE: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    let braille = BRAILLE[(tick as usize) % BRAILLE.len()];
     let pulse = (tick as usize / 2) % 4;
     let label = crate::i18n::tr("status.thinking", "正在处理 ");
     let chars: Vec<char> = label.chars().collect();
@@ -664,7 +677,6 @@ pub(crate) fn spinner_line(tick: u64, theme: &Theme) -> Line<'static> {
     let mut spans = vec![
         Span::styled("  ", theme.mute()),
         Span::styled(format!("{} ", spinner(tick)), theme.rose_bold()),
-        Span::styled(format!("{braille} "), theme.fg(theme.sage)),
     ];
     for (idx, ch) in chars.into_iter().enumerate() {
         let style = if idx == wave || idx + 1 == wave {
@@ -873,8 +885,11 @@ fn push_block(
 /// Column where a tool-summary chip's text starts (after `▐✓ `).
 pub(super) const TOOL_SUMMARY_TEXT_OFFSET: u16 = 3;
 
-/// A chat message rendered as a bubble: the user's on the right in the soft
-/// accent, Blora's on the left on the raised field color.
+/// A chat message rendered in the transcript.
+/// When `message_roles` is enabled, both user (`● <role>`) and Blora (`✦ Blora`)
+/// render their role header and `│ ` rail; when `user_message_tint` is enabled,
+/// user blocks also receive a subtle full-width background tint (and a compact `>`
+/// prompt when `message_roles` is off).
 pub(crate) fn role_block_lines(
     role: &str,
     accent: ratatui::style::Color,
@@ -885,69 +900,99 @@ pub(crate) fn role_block_lines(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let user = accent == theme.rose;
-    let mut lines = Vec::new();
-    if message_roles {
-        if user {
-            let label = format!("{role} ");
-            let pad = width.saturating_sub(label.width() + 2);
-            lines.push(Line::from(vec![
-                Span::raw(" ".repeat(pad)),
-                Span::styled(label, theme.fg(theme.text_dim).add_modifier(Modifier::BOLD)),
-                Span::styled("●", theme.fg(theme.accent)),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled("✦ ", theme.fg(accent).add_modifier(Modifier::BOLD)),
+    if user {
+        let tint = crate::settings::user_message_tint();
+        let bg = tint.then(|| theme.user_message_bg());
+        let pad_style = match bg {
+            Some(bg) => Style::default().bg(bg),
+            None => Style::default(),
+        };
+        let finish_line = |mut spans: Vec<Span<'static>>| -> Line<'static> {
+            if let Some(bg) = bg {
+                for s in &mut spans {
+                    if s.style.bg.is_none() {
+                        s.style = s.style.bg(bg);
+                    }
+                }
+                let used: usize = spans.iter().map(|s| s.content.width()).sum();
+                if width > used {
+                    spans.push(Span::styled(" ".repeat(width - used), pad_style));
+                }
+                Line::from(spans).style(pad_style)
+            } else {
+                Line::from(spans)
+            }
+        };
+
+        let mut lines = Vec::new();
+        if message_roles {
+            lines.push(finish_line(vec![
+                Span::styled("● ", theme.fg(theme.accent)),
                 Span::styled(
                     role.to_owned(),
                     theme.fg(theme.text).add_modifier(Modifier::BOLD),
                 ),
             ]));
+            if width < 16 {
+                let rendered = crate::markdown::render(text, width.max(8), needle, theme);
+                lines.extend(rendered.into_iter().map(|l| finish_line(l.spans)));
+                return lines;
+            }
+            let body_width = width.saturating_sub(4).max(8);
+            let rendered = crate::markdown::render(text, body_width, needle, theme);
+            let rail = theme.fg(theme.accent);
+            for line in rendered {
+                let mut spans = vec![Span::styled("│ ", rail)];
+                spans.extend(line.spans);
+                lines.push(finish_line(spans));
+            }
+            return lines;
         }
+
+        let body_width = width.saturating_sub(2).max(8);
+        let rendered = crate::markdown::render(text, body_width, needle, theme);
+        let prompt_style = theme.fg(theme.accent).add_modifier(Modifier::BOLD);
+        for (idx, line) in rendered.into_iter().enumerate() {
+            let mut spans = Vec::new();
+            let lead = if idx == 0 {
+                Span::styled("> ", prompt_style)
+            } else {
+                Span::styled("  ", pad_style)
+            };
+            spans.push(lead);
+            let mut body_spans = line.spans.into_iter();
+            if let Some(first) = body_spans.next()
+                && first.content != "  "
+            {
+                spans.push(first);
+            }
+            spans.extend(body_spans);
+            lines.push(finish_line(spans));
+        }
+        return lines;
+    }
+
+    let mut lines = Vec::new();
+    if message_roles {
+        lines.push(Line::from(vec![
+            Span::styled("✦ ", theme.fg(accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                role.to_owned(),
+                theme.fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ]));
     }
     if width < 16 {
         let rendered = crate::markdown::render(text, width.max(8), needle, theme);
         lines.extend(rendered);
         return lines;
     }
-    let max_bubble = if user { width * 4 / 5 } else { width - 2 };
-    let body_width = max_bubble.saturating_sub(4).max(8);
+    let body_width = width.saturating_sub(4).max(8);
     let rendered = crate::markdown::render(text, body_width, needle, theme);
-    let content = rendered
-        .iter()
-        .map(Line::width)
-        .max()
-        .unwrap_or(0)
-        .min(body_width);
-    let bubble = content + 4;
-    let fill = if user { theme.bg_select } else { theme.bg_raised };
-    let indent = if user {
-        width.saturating_sub(bubble + 1)
-    } else {
-        0
-    };
-    let painted = theme.painted();
-    let (left_cap, right_cap) = if painted { ("▐", "▌") } else { (" ", " ") };
+    let rail = theme.fg(theme.hairline);
     for line in rendered {
-        let used = line.width().min(content);
-        let mut spans = vec![
-            Span::raw(" ".repeat(indent)),
-            Span::styled(left_cap, theme.fg(fill)),
-            Span::styled(" ", theme.fg(theme.text).bg(fill)),
-        ];
-        spans.extend(line.spans.into_iter().map(|span| {
-            let style = if span.style.bg.is_none() {
-                span.style.bg(fill)
-            } else {
-                span.style
-            };
-            Span::styled(span.content, style)
-        }));
-        spans.push(Span::styled(
-            " ".repeat(content - used + 1),
-            theme.fg(theme.text).bg(fill),
-        ));
-        spans.push(Span::styled(right_cap, theme.fg(fill)));
+        let mut spans = vec![Span::styled("│ ", rail)];
+        spans.extend(line.spans);
         lines.push(Line::from(spans));
     }
     lines

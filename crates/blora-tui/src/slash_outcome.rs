@@ -106,8 +106,12 @@ pub(super) enum SlashOutcome {
     ProviderDialog,
     /// Open the color-scheme picker.
     ThemeDialog,
+    /// Open the CrewRouter connector wizard.
+    ConnectDialog,
     /// Open the settings dialog.
     SettingsDialog,
+    /// Open the centered session picker palette.
+    SessionPicker,
     /// Open the current session's subagent activity panel.
     AgentsPanel {
         show_all: bool,
@@ -180,6 +184,7 @@ pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>)
         model_override,
         logged_in,
         theme_dialog,
+        connect_dialog,
         passport_user_token,
         passport_username,
         passport_needs_login,
@@ -225,11 +230,17 @@ pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>)
             *theme_dialog = Some(open_theme_dialog());
             false
         }
+        SlashOutcome::ConnectDialog => {
+            dialog_stack.activate(DialogId::Connect);
+            *connect_dialog = Some(connect_wizard::open_connect_dialog(None));
+            false
+        }
         SlashOutcome::SettingsDialog => {
             dialog_stack.activate(DialogId::Settings);
             *settings_dialog = Some(view::SettingsDialog::new(0));
             false
         }
+        SlashOutcome::SessionPicker => false,
         SlashOutcome::AgentsPanel { show_all } => {
             right_panel.open_agents(show_all);
             *status = i18n::tr("right.agents", "子代理");
@@ -239,7 +250,9 @@ pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>)
             *notice = None;
             *status = text;
             *passport_user_token = None;
-            *passport_username = "you".to_owned();
+            *passport_username = crate::provider_dialog::fallback_username(
+                &std::env::current_dir().unwrap_or_default(),
+            );
             *passport_needs_login = true;
             false
         }
@@ -258,6 +271,7 @@ pub(super) struct SlashApplyContext<'a> {
     pub model_override: &'a str,
     pub logged_in: bool,
     pub theme_dialog: &'a mut Option<view::ThemeDialog>,
+    pub connect_dialog: &'a mut Option<view::ConnectDialog>,
     pub passport_user_token: &'a mut Option<String>,
     pub passport_username: &'a mut String,
     pub passport_needs_login: &'a mut bool,
@@ -399,6 +413,7 @@ mod harness_command_tests {
         let mut status = String::new();
         let mut provider_dialog = None;
         let mut theme_dialog = None;
+        let mut connect_dialog = None;
         let mut passport_user_token = None;
         let mut passport_username = "you".to_owned();
         let mut passport_needs_login = true;
@@ -419,6 +434,7 @@ mod harness_command_tests {
                     model_override: "",
                     logged_in: false,
                     theme_dialog: &mut theme_dialog,
+                    connect_dialog: &mut connect_dialog,
                     passport_user_token: &mut passport_user_token,
                     passport_username: &mut passport_username,
                     passport_needs_login: &mut passport_needs_login,

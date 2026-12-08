@@ -487,13 +487,8 @@ mod divider_commit_tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            panel
-                .regions(ratatui::layout::Rect::new(0, 0, 160, 40))
-                .0
-                .width,
-            130
-        );
+        let workspace = crate::view::workspace_area(ratatui::layout::Rect::new(0, 0, 160, 40));
+        assert_eq!(panel.regions(workspace).0.width, 130);
 
         sidebar.collapsed = false;
         commit_divider_action(
@@ -505,14 +500,7 @@ mod divider_commit_tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            sidebar
-                .regions(ratatui::layout::Rect::new(0, 0, 160, 40))
-                .0
-                .unwrap()
-                .width,
-            31
-        );
+        assert_eq!(sidebar.regions(workspace).0.unwrap().width, 31);
     }
 
     #[test]

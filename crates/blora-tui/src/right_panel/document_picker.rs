@@ -368,7 +368,7 @@ impl DocumentPicker {
         }
         let picker = self;
         let theme = Theme::current();
-        frame.render_widget(ratatui::widgets::Clear, body);
+        frame.render_widget(ratatui::widgets::Block::default().style(theme.base()), body);
         hits.retain(|(area, _)| !area.intersects(body));
         draw_search_field(
             frame,

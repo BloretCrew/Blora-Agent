@@ -5,6 +5,14 @@
 
 use super::*;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static FOCUS_MODE: AtomicBool = AtomicBool::new(false);
+static USER_MESSAGE_TINT: AtomicBool = AtomicBool::new(true);
+static MARKDOWN_BLOCK_SPACING: AtomicBool = AtomicBool::new(true);
+static HIDE_EMPTY_SESSIONS: AtomicBool = AtomicBool::new(true);
+static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
+
 pub(crate) const SETTINGS_PAGE_COUNT: usize = 4;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
 
@@ -13,6 +21,26 @@ pub(crate) enum DaemonAction {
     Refresh,
     Restart,
     Stop { stop_running: bool },
+}
+
+pub(crate) fn focus_mode() -> bool {
+    FOCUS_MODE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn user_message_tint() -> bool {
+    USER_MESSAGE_TINT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn markdown_block_spacing() -> bool {
+    MARKDOWN_BLOCK_SPACING.load(Ordering::Relaxed)
+}
+
+pub(crate) fn hide_empty_sessions() -> bool {
+    HIDE_EMPTY_SESSIONS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn info_panel_bars() -> bool {
+    INFO_PANEL_BARS.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,7 +349,8 @@ pub(super) fn dispatch_pointer_with(
 
 pub(crate) fn settings_page_len(page: usize) -> usize {
     match page {
-        0 | 1 => 5,
+        0 => 5,
+        1 => 10,
         SETTINGS_DAEMON_PAGE => 9,
         _ => 4,
     }
@@ -569,6 +598,26 @@ pub(super) fn apply_settings_row(
                 .map_err(blora_types::BloraError::Other)?;
             *message_roles = enabled;
         }
+        (1, 5) => {
+            let next = !focus_mode();
+            FOCUS_MODE.store(next, Ordering::Relaxed);
+        }
+        (1, 6) => {
+            let next = !user_message_tint();
+            USER_MESSAGE_TINT.store(next, Ordering::Relaxed);
+        }
+        (1, 7) => {
+            let next = !markdown_block_spacing();
+            MARKDOWN_BLOCK_SPACING.store(next, Ordering::Relaxed);
+        }
+        (1, 8) => {
+            let next = !hide_empty_sessions();
+            HIDE_EMPTY_SESSIONS.store(next, Ordering::Relaxed);
+        }
+        (1, 9) => {
+            let next = !info_panel_bars();
+            INFO_PANEL_BARS.store(next, Ordering::Relaxed);
+        }
         (0, 0) => {
             *permission_mode = if increase {
                 permission_mode.cycle()
@@ -719,4 +768,58 @@ pub(super) fn settings_text(
         },
         if model.is_empty() { "(默认)" } else { model },
     )
+}
+
+#[cfg(test)]
+mod appearance_settings_tests {
+    use super::*;
+
+    #[test]
+    fn appearance_toggles_flip_ui_preferences() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let initial_focus = focus_mode();
+        let initial_tint = user_message_tint();
+        let initial_spacing = markdown_block_spacing();
+        let initial_hide = hide_empty_sessions();
+        let initial_bars = info_panel_bars();
+
+        for (row, expected) in [
+            (5, !initial_focus),
+            (6, !initial_tint),
+            (7, !initial_spacing),
+            (8, !initial_hide),
+            (9, !initial_bars),
+        ] {
+            apply_settings_row(
+                &runtime,
+                &mut false,
+                &mut true,
+                1,
+                row,
+                true,
+                &mut PermissionMode::Ask,
+                &mut false,
+                &mut String::new(),
+                &mut String::new(),
+            )
+            .unwrap();
+            let actual = match row {
+                5 => focus_mode(),
+                6 => user_message_tint(),
+                7 => markdown_block_spacing(),
+                8 => hide_empty_sessions(),
+                9 => info_panel_bars(),
+                _ => unreachable!(),
+            };
+            assert_eq!(actual, expected, "row {row}");
+        }
+
+        // Restore defaults so parallel tests see the standard state.
+        FOCUS_MODE.store(initial_focus, Ordering::Relaxed);
+        USER_MESSAGE_TINT.store(initial_tint, Ordering::Relaxed);
+        MARKDOWN_BLOCK_SPACING.store(initial_spacing, Ordering::Relaxed);
+        HIDE_EMPTY_SESSIONS.store(initial_hide, Ordering::Relaxed);
+        INFO_PANEL_BARS.store(initial_bars, Ordering::Relaxed);
+    }
 }

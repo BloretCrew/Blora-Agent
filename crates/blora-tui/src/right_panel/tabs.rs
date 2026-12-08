@@ -8,7 +8,7 @@ pub(super) fn draw(
     frame: &mut Frame<'_>,
     tabs: &[Tab],
     active: Tab,
-    focused: bool,
+    _focused: bool,
     mobile: bool,
     inner: Rect,
     pointer: Option<(u16, u16)>,
@@ -33,16 +33,14 @@ pub(super) fn draw(
         let selected = *tab == active;
         let hovered = layout::hovered(rect, pointer);
         let style = if selected {
-            theme.fg(theme.rose).bg(theme.hairline)
+            theme
+                .fg(theme.text)
+                .bg(theme.bg_raised)
+                .add_modifier(ratatui::style::Modifier::BOLD)
         } else if hovered {
-            theme.fg(theme.text).bg(theme.bg_raised)
+            theme.fg(theme.text).bg(theme.bg_select)
         } else {
             theme.fg(theme.text_dim)
-        };
-        let style = if selected && focused {
-            style.add_modifier(ratatui::style::Modifier::BOLD)
-        } else {
-            style
         };
         let reserve = if *tab == Tab::Info { 0 } else { 2 };
         let icon = match tab {

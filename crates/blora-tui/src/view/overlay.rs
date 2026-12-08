@@ -98,7 +98,18 @@ pub(super) fn render_slash(
     hits: &mut HitMap,
 ) {
     let inner = inset(area);
-    let capacity = usize::from(inner.height).min(slash::MAX_VISIBLE);
+    let list_area = if inner.height >= 4 && inner.width >= 8 {
+        let block = Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(theme.fg(theme.hairline))
+            .style(theme.base());
+        let inner_box = block.inner(inner);
+        frame.render_widget(block, inner);
+        inner_box
+    } else {
+        inner
+    };
+    let capacity = usize::from(list_area.height).min(slash::MAX_VISIBLE);
     if capacity == 0 {
         return;
     }
@@ -114,11 +125,11 @@ pub(super) fn render_slash(
         .map(|cmd| slash_label(cmd).width())
         .max()
         .unwrap_or(8)
-        .min((inner.width as usize).saturating_mul(3) / 5)
+        .min((list_area.width as usize).saturating_mul(3) / 5)
         .max(6);
     let hover_row = model.pointer.and_then(|(col, row)| {
-        if contains(inner, col, row) {
-            Some(usize::from(row.saturating_sub(inner.y)))
+        if contains(list_area, col, row) {
+            Some(usize::from(row.saturating_sub(list_area.y)))
         } else {
             None
         }
@@ -140,20 +151,19 @@ pub(super) fn render_slash(
                 let label = pad_right(&slash_label(cmd), label_w);
                 hits.slash_rows.push((
                     Rect {
-                        x: inner.x,
-                        y: inner.y.saturating_add(u16::try_from(idx).unwrap_or(0)),
-                        width: inner.width,
+                        x: list_area.x,
+                        y: list_area.y.saturating_add(u16::try_from(idx).unwrap_or(0)),
+                        width: list_area.width,
                         height: 1,
                     },
                     abs,
                 ));
-                // Liquid menu: glass rows, the selection filled with the accent.
                 let (bg, fg) = if selected {
                     (theme.accent, theme.on_accent)
                 } else if hovered {
-                    (theme.glass_select, theme.text)
+                    (theme.bg_select, theme.text)
                 } else {
-                    (theme.glass, theme.text)
+                    (theme.bg, theme.text)
                 };
                 let prefix_style = Style::default().fg(fg).bg(bg);
                 let about_style = if selected {
@@ -179,7 +189,7 @@ pub(super) fn render_slash(
     }
     frame.render_stateful_widget(
         List::new(items)
-            .style(Style::default().bg(theme.glass).fg(theme.text))
+            .style(theme.base())
             .highlight_style(
                 Style::default()
                     .bg(theme.accent)
@@ -187,7 +197,7 @@ pub(super) fn render_slash(
                     .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol(""),
-        inner,
+        list_area,
         &mut state,
     );
 }
@@ -211,10 +221,18 @@ pub(crate) fn render_notice(frame: &mut Frame<'_>, area: Rect, body: &str, theme
             ])
         })
         .collect();
-    frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(theme.glass)),
-        inner,
-    );
+    let content_area = if inner.height >= 3 && inner.width >= 8 {
+        let block = Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(theme.fg(theme.hairline))
+            .style(theme.base());
+        let inner_box = block.inner(inner);
+        frame.render_widget(block, inner);
+        inner_box
+    } else {
+        inner
+    };
+    frame.render_widget(Paragraph::new(lines).style(theme.base()), content_area);
 }
 
 pub(super) fn render_scrollable_notice(
@@ -247,7 +265,18 @@ pub(super) fn render_scrollable_notice(
         }
         lines.push(current);
     }
-    let capacity = inner.height.saturating_sub(1) as usize;
+    let box_inner = if inner.height >= 3 && inner.width >= 8 {
+        let block = Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(theme.fg(theme.hairline))
+            .style(theme.base());
+        let inner_box = block.inner(inner);
+        frame.render_widget(block, inner);
+        inner_box
+    } else {
+        inner
+    };
+    let capacity = box_inner.height.saturating_sub(1) as usize;
     let max = lines.len().saturating_sub(capacity);
     state.notice_max.set(max);
     let offset = state.notice_scroll.get().min(max);
@@ -259,11 +288,11 @@ pub(super) fn render_scrollable_notice(
         .map(|line| Line::styled(line.clone(), theme.dim()))
         .collect::<Vec<_>>();
     frame.render_widget(
-        Paragraph::new(visible).style(Style::default().bg(theme.glass)),
-        Rect::new(inner.x, inner.y, inner.width, capacity as u16),
+        Paragraph::new(visible).style(theme.base()),
+        Rect::new(box_inner.x, box_inner.y, box_inner.width, capacity as u16),
     );
     frame.render_widget(
         Paragraph::new(format!("{}/{} PgUp/PgDn · Esc", offset + 1, max + 1)).style(theme.dim()),
-        Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+        Rect::new(box_inner.x, box_inner.bottom() - 1, box_inner.width, 1),
     );
 }

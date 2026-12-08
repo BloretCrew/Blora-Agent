@@ -1,9 +1,114 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
+import { readFileSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+
+export function resolvePidPath(configPath, env = process.env) {
+  if (env.BLORA_CONNECTOR_PID_FILE) {
+    return env.BLORA_CONNECTOR_PID_FILE;
+  }
+  return join(dirname(configPath), "connector.pid");
+}
+
+export function resolveLogPath(configPath, env = process.env) {
+  if (env.BLORA_CONNECTOR_LOG_FILE) {
+    return env.BLORA_CONNECTOR_LOG_FILE;
+  }
+  return join(dirname(configPath), "connector.log");
+}
+
+export async function ensurePrivateDir(dirPath) {
+  await mkdir(dirPath, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    await chmod(dirPath, 0o700).catch(() => {});
+  }
+}
+
+export function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const rparen = stat.lastIndexOf(")");
+      if (rparen !== -1 && stat[rparen + 2] === "Z") {
+        return false;
+      }
+    } catch {}
+  }
+  return true;
+}
+
+export async function readPidFile(pidPath) {
+  let stat;
+  try {
+    stat = await lstat(pidPath);
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Connector PID file is not a regular file: ${pidPath}`);
+  }
+  if (process.platform !== "win32" && typeof process.getuid === "function") {
+    if (stat.uid !== process.getuid()) {
+      throw new Error(`Connector PID file must be owned by current user: ${pidPath}`);
+    }
+  }
+  const raw = (await readFile(pidPath, "utf8")).trim();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+      return parsed;
+    }
+  } catch {
+    const pid = Number.parseInt(raw, 10);
+    if (Number.isInteger(pid) && pid > 0) {
+      return { pid };
+    }
+  }
+  return null;
+}
+
+export async function writePidFile(pidPath, info) {
+  await ensurePrivateDir(dirname(pidPath));
+  try {
+    const stat = await lstat(pidPath);
+    if (!stat.isFile()) {
+      throw new Error(`Connector PID file is not a regular file: ${pidPath}`);
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  const payload = JSON.stringify(info, null, 2) + "\n";
+  await writeFile(pidPath, payload, { encoding: "utf8", mode: 0o600 });
+  if (process.platform !== "win32") {
+    await chmod(pidPath, 0o600);
+  }
+}
+
+export async function removePidFile(pidPath, expectedPid = null) {
+  try {
+    if (expectedPid !== null) {
+      const current = await readPidFile(pidPath).catch(() => null);
+      if (current && current.pid !== expectedPid) {
+        return false;
+      }
+    }
+    await rm(pidPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function redactToken(token) {
   if (typeof token !== "string" || token.length === 0) return "<none>";

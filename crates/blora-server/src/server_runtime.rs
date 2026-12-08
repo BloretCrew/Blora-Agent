@@ -3,7 +3,7 @@
 
 //! HTTP server binding, runtime pump, shared state initialization, and shutdown.
 
-use crate::{AppState, app_routes, auth_api, daemon_api};
+use crate::{AppState, app_routes, auth_api, connector, daemon_api};
 use blora_runtime::Runtime;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -91,7 +91,9 @@ where
         daemon_mode,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         control_token,
+        connector: connector::ConnectorManager::from_env(true),
     };
+    let connector_task = connector::spawn_connector_task(state.clone(), shutdown_rx.clone());
     tracing::info!(
         "listening on {}",
         listener.local_addr().map_err(|err| err.to_string())?
@@ -120,13 +122,15 @@ where
             _ = async { let _ = shutdown_rx.wait_for(|stopping| *stopping).await; } => {},
         }
     };
-    let router = app_routes::build(state, instance_id);
+    let router = app_routes::build(state.clone(), instance_id);
     let result = axum::serve(listener, router)
         .with_graceful_shutdown(combined_shutdown)
         .await
         .map_err(|err| err.to_string());
     pump.abort();
     let _ = pump.await;
+    state.connector.stop_active();
+    let _ = connector_task.await;
     if !daemon_mode {
         runtime_for_shutdown.request_subagent_shutdown();
         let stopped = tokio::time::timeout(Duration::from_secs(30), async {

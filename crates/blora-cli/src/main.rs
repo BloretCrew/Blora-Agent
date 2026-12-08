@@ -14,6 +14,7 @@ mod github;
 mod memory_commands;
 mod output;
 mod plugin_commands;
+mod port_conflict;
 mod run_commands;
 mod session_commands;
 mod startup;

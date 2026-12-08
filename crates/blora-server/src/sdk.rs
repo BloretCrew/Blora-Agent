@@ -95,6 +95,7 @@ fn sdk_state(runtime: Arc<Runtime>, workspace: PathBuf, stop: watch::Sender<bool
         control_token: None,
         daemon_mode: false,
         stopping: Arc::new(AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
     }
 }
 

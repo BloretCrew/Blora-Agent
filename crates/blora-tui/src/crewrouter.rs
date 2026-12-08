@@ -20,6 +20,8 @@ pub(super) struct ModelLoads {
     models: (Sender<ModelsResult>, Receiver<ModelsResult>),
     library_generation: u64,
     models_generation: u64,
+    loading_library: bool,
+    loading_models: bool,
 }
 
 impl Default for ModelLoads {
@@ -29,16 +31,23 @@ impl Default for ModelLoads {
             models: mpsc::channel(),
             library_generation: 0,
             models_generation: 0,
+            loading_library: false,
+            loading_models: false,
         }
     }
 }
 
 impl ModelLoads {
+    pub(super) fn loading(&self) -> bool {
+        self.loading_library || self.loading_models
+    }
+
     pub(super) fn load_library<'scope>(
         &mut self,
         connection: blora_crewrouter::Connection,
         scope: &'scope Scope<'scope, '_>,
     ) {
+        self.loading_library = true;
         start_model_library_load(
             connection,
             &mut self.library_generation,
@@ -70,6 +79,7 @@ impl ModelLoads {
     ) {
         if let Ok(Some(connection)) = blora_crewrouter::load_connection() {
             self.models_generation = self.models_generation.wrapping_add(1);
+            self.loading_models = true;
             dialog.loading = true;
             dialog.error = None;
             start_provider_models_load(
@@ -84,7 +94,7 @@ impl ModelLoads {
         }
     }
 
-    pub(super) fn drain(&self, dialog: Option<&mut view::ProviderDialog>) -> usize {
+    pub(super) fn drain(&mut self, dialog: Option<&mut view::ProviderDialog>) -> usize {
         let Some(dialog) = dialog else {
             return 0;
         };
@@ -92,12 +102,14 @@ impl ModelLoads {
         if let Ok((generation, result)) = self.library.1.try_recv()
             && generation == self.library_generation
         {
+            self.loading_library = false;
             apply_model_library(dialog, result);
             applied += 1;
         }
         if let Ok((generation, team, provider, result)) = self.models.1.try_recv()
             && generation == self.models_generation
         {
+            self.loading_models = false;
             apply_provider_models(dialog, team, provider, result);
             applied += 1;
         }
@@ -250,19 +262,20 @@ mod tests {
     }
 
     #[test]
-    fn connection_dialog_skips_models_dev_and_starts_at_intro() {
+    fn connection_dialog_skips_models_dev_and_starts_at_base_step() {
         let dialog = open_connection_dialog();
         assert_eq!(dialog.auth_mode, view::CrewAuthMode::Choose);
         assert_eq!(dialog.custom_id, "crewrouter");
         assert!(dialog.catalog.is_empty());
         assert!(dialog.api_key.is_empty());
-        assert_eq!(dialog.step, view::AddProviderStep::Catalog);
-        assert!(dialog.error.as_deref().unwrap().contains("选择 OAuth"));
+        assert_eq!(dialog.step, view::AddProviderStep::CustomBase);
+        assert!(!dialog.custom_base.is_empty());
+        assert!(dialog.error.is_none());
     }
 
     #[test]
     fn model_result_drain_ignores_stale_generations_and_applies_current_tree() {
-        let loads = ModelLoads {
+        let mut loads = ModelLoads {
             library_generation: 5,
             models_generation: 7,
             ..Default::default()
@@ -304,14 +317,52 @@ pub enum ConnectResult {
     Failed(String),
 }
 
+pub fn normalize_base_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut base = if trimmed.is_empty() {
+        blora_crewrouter::load_connection()
+            .ok()
+            .flatten()
+            .map(|connection| connection.base_url)
+            .unwrap_or_else(|| "https://crewrouter.com".to_owned())
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else if trimmed.starts_with("localhost")
+        || trimmed.starts_with("127.0.0.1")
+        || trimmed.starts_with("[::1]")
+    {
+        format!("http://{trimmed}")
+    } else {
+        format!("https://{trimmed}")
+    };
+    loop {
+        let next = base
+            .trim_end_matches('/')
+            .trim_end_matches("/chat/completions")
+            .trim_end_matches("/models")
+            .trim_end_matches("/v1")
+            .trim_end_matches('/');
+        if next.len() == base.len() {
+            break;
+        }
+        base = next.to_owned();
+    }
+    base
+}
+
 pub fn open_connection_dialog() -> view::AddProviderDialog {
+    let default_base = blora_crewrouter::load_connection()
+        .ok()
+        .flatten()
+        .map(|connection| connection.base_url)
+        .unwrap_or_else(|| "https://crewrouter.com".to_owned());
     view::AddProviderDialog {
-        step: view::AddProviderStep::Catalog,
+        step: view::AddProviderStep::CustomBase,
         catalog: Vec::new(),
         selected: 0,
         filter: String::new(),
         custom_id: "crewrouter".to_owned(),
-        custom_base: String::new(),
+        custom_base: default_base,
         api_key: String::new(),
         auth_mode: view::CrewAuthMode::Choose,
         cancel_token: None,
@@ -320,7 +371,7 @@ pub fn open_connection_dialog() -> view::AddProviderDialog {
         format: blora_catalog::MessageFormat::Openai,
         preview_models: Vec::new(),
         resolved_base: String::new(),
-        error: Some("CrewRouter 连接：选择 OAuth 设备授权（推荐）或本人 API Key。".to_owned()),
+        error: None,
         loading: false,
         fullscreen: false,
         minimized: false,
@@ -328,7 +379,8 @@ pub fn open_connection_dialog() -> view::AddProviderDialog {
 }
 
 pub fn connect(base: &str, api_key: &str) -> ConnectResult {
-    let mut connection = match blora_crewrouter::Connection::new(base, api_key) {
+    let normalized_base = normalize_base_input(base);
+    let mut connection = match blora_crewrouter::Connection::new(&normalized_base, api_key.trim()) {
         Ok(value) => value,
         Err(error) => return ConnectResult::Failed(error.to_string()),
     };

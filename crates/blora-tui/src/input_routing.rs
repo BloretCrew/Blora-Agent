@@ -407,7 +407,9 @@ pub(super) fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>)
             )
             | (
                 Some(DialogId::AddProvider),
-                Some(Hit::AddProviderRow(_) | Hit::AddProviderFormat(_))
+                Some(
+                    Hit::AddProviderRow(_) | Hit::AddProviderFormat(_) | Hit::AddProviderAction(_)
+                )
             )
             | (
                 Some(DialogId::Theme),
@@ -1195,6 +1197,7 @@ mod tests {
                 &mut detail,
                 &mut git,
                 &mut theme,
+                &mut None,
                 &mut add_provider,
                 &mut provider,
                 &mut context,

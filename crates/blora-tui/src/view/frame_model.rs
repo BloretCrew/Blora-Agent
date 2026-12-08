@@ -4,9 +4,10 @@
 //! Borrowed input snapshot shared by the main-frame and dialog renderers.
 
 use super::{
-    AddProviderDialog, ContextDialog, FolderPicker, GitDialog, GitStatusInfo, HarnessDialog,
-    MobileDrawer, ModeMenu, PassportDialog, PermissionDialog, ProjectPicker, ProviderDialog,
-    SessionPicker, SettingsDialog, SidebarState, ThemeDialog, ToolDetailDialog, ToolDialog,
+    AddProviderDialog, ConnectDialog, ContextDialog, FolderPicker, GitDialog, GitStatusInfo,
+    HarnessDialog, MobileDrawer, ModeMenu, PassportDialog, PermissionDialog, ProjectPicker,
+    ProviderDialog, SessionPicker, SettingsDialog, SidebarState, ThemeDialog, ToolDetailDialog,
+    ToolDialog,
 };
 use crate::dialogs::DialogId;
 use crate::selection::Selection;
@@ -37,6 +38,7 @@ pub struct FrameModel<'a> {
     pub provider_dialog: Option<&'a ProviderDialog>,
     pub add_provider_dialog: Option<&'a AddProviderDialog>,
     pub theme_dialog: Option<&'a ThemeDialog>,
+    pub connect_dialog: Option<&'a ConnectDialog>,
     pub context_dialog: Option<&'a ContextDialog>,
     pub harness_dialog: Option<&'a HarnessDialog>,
     pub permission_dialog: Option<&'a PermissionDialog>,

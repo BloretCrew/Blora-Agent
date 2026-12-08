@@ -264,6 +264,42 @@ impl RightPanel {
     pub fn collapsed(&self) -> bool {
         self.collapsed
     }
+    pub(crate) fn set_collapsed(&mut self, collapsed: bool) {
+        self.collapsed = collapsed;
+        if collapsed {
+            self.focused = false;
+        }
+    }
+    pub(crate) fn toggle_info(&mut self) {
+        if self.collapsed || self.active != Tab::Info {
+            self.active = Tab::Info;
+            self.collapsed = false;
+        } else {
+            self.collapsed = true;
+            self.focused = false;
+        }
+    }
+    pub(crate) fn open_info(&mut self) {
+        self.active = Tab::Info;
+        self.collapsed = false;
+    }
+    pub(crate) fn toggle_info_in(
+        &mut self,
+        sidebar: &crate::view::SidebarState,
+        width: u16,
+        height: u16,
+    ) {
+        if width < 124 || height < 18 {
+            if sidebar.drawer() == crate::view::MobileDrawer::Right {
+                sidebar.set_drawer(crate::view::MobileDrawer::None);
+            } else {
+                self.open_info();
+                sidebar.set_drawer(crate::view::MobileDrawer::Right);
+            }
+        } else {
+            self.toggle_info();
+        }
+    }
     pub(crate) fn open_agents(&mut self, show_all: bool) {
         if !self.tabs.contains(&Tab::Agents) {
             self.tabs.push(Tab::Agents);

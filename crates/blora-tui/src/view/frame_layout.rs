@@ -73,7 +73,7 @@ pub(super) struct FrameRegions {
 
 #[cfg(test)]
 pub(super) fn split(area: Rect, tiny: bool, keep_approval: bool, extra: u16) -> FrameRegions {
-    split_in(area, tiny, keep_approval, extra, None)
+    split_in(area, tiny, keep_approval, extra, true, None)
 }
 
 /// Split the sheet. With `desktop` the header lives in the window title bar and
@@ -84,6 +84,7 @@ pub(super) fn split_in(
     tiny: bool,
     keep_approval: bool,
     extra: u16,
+    show_hints: bool,
     desktop: Option<(Rect, Rect)>,
 ) -> FrameRegions {
     if let Some((header, hints)) = desktop {
@@ -128,11 +129,17 @@ pub(super) fn split_in(
     if extra > 0 {
         constraints.push(Constraint::Length(extra));
     }
-    constraints.push(Constraint::Length(2));
+    constraints.push(Constraint::Length(if tiny || area.height < 22 {
+        2
+    } else {
+        4
+    }));
     if !tiny {
         constraints.push(Constraint::Length(1));
     }
-    constraints.push(Constraint::Length(1));
+    if show_hints {
+        constraints.push(Constraint::Length(1));
+    }
 
     let chunks = Layout::vertical(constraints).split(area);
     let mut index = 0;
@@ -170,7 +177,11 @@ pub(super) fn split_in(
         index += 1;
         rect
     };
-    let hints = chunks[index];
+    let hints = if show_hints {
+        chunks[index]
+    } else {
+        Rect::new(area.x, area.bottom(), 0, 0)
+    };
 
     FrameRegions {
         header,
@@ -267,24 +278,18 @@ pub(super) fn render_sidebar_chrome(
     let hovered = model
         .pointer
         .is_some_and(|(col, row)| button.contains((col, row).into()));
-    let fill = if hovered {
-        theme.glass_select
-    } else {
-        theme.glass
-    };
+    let fill = if hovered { theme.bg_select } else { theme.bg };
     frame.render_widget(
         Paragraph::new(if model.sidebar.collapsed {
             " › "
         } else {
             " ‹ "
         })
-        .style(theme.fg(theme.text_dim).bg(fill).add_modifier(
-            if hovered {
-                ratatui::style::Modifier::BOLD
-            } else {
-                ratatui::style::Modifier::empty()
-            },
-        )),
+        .style(theme.fg(theme.text_dim).bg(fill).add_modifier(if hovered {
+            ratatui::style::Modifier::BOLD
+        } else {
+            ratatui::style::Modifier::empty()
+        })),
         button,
     );
     hits.sidebar_rows.push((button, super::Hit::SidebarToggle));
@@ -343,6 +348,7 @@ mod tests {
             provider_dialog: None,
             add_provider_dialog: None,
             theme_dialog: None,
+            connect_dialog: None,
             context_dialog: None,
             harness_dialog: None,
             permission_dialog: None,
@@ -393,7 +399,7 @@ mod tests {
         let area = Rect::new(4, 3, 100, 30);
         let header = Rect::new(0, 2, 140, 1);
         let dock = Rect::new(0, 39, 140, 1);
-        let regions = super::split_in(area, false, true, 2, Some((header, dock)));
+        let regions = super::split_in(area, false, true, 2, true, Some((header, dock)));
         assert_eq!(regions.header, header);
         assert_eq!(regions.hints, dock);
         assert_eq!(regions.rule.y, area.y);

@@ -5,6 +5,7 @@
 
 mod routing;
 mod startup;
+pub(crate) use startup::fallback_username;
 pub(super) use startup::startup_passport;
 
 use crate::right_panel;

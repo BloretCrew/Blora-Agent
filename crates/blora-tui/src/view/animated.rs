@@ -4,8 +4,8 @@
 //! Animated modal rendering and cached layer composition.
 
 use super::{
-    DialogId, FrameModel, HitMap, Theme, TranscriptCache, blend_region, copy_region,
-    copy_region_offset, dim_region, draw, ease_backdrop_weight, paint_drop_shadow, render_layer,
+    DialogId, FrameModel, HitMap, Theme, TranscriptCache, blend_region, composite_fade,
+    copy_region, dim_region, draw, ease_backdrop_weight, paint_drop_shadow, render_layer,
     retheme_layer, snapshot_region,
 };
 use ratatui::Frame;
@@ -44,17 +44,12 @@ pub fn draw_animated(
     let depth: f64 = visuals
         .layers
         .iter()
-        .filter(|layer| layer.id != DialogId::Settings)
         .map(|layer| ease_backdrop_weight(layer.weight(now)))
         .sum();
     dim_region(frame.buffer_mut(), area, depth, &theme);
     for index in 0..count {
-        if visuals.layers[index].id == DialogId::Settings {
-            continue;
-        }
         let above: f64 = visuals.layers[index + 1..]
             .iter()
-            .filter(|layer| layer.id != DialogId::Settings)
             .map(|layer| layer.weight(now))
             .sum();
         let visual = &mut visuals.layers[index];
@@ -95,19 +90,12 @@ pub fn draw_animated(
             }
             let rect: Rect = layer.area;
             let weight = visual.weight(now).clamp(0.0, 1.0);
-            let dy = ((1.0 - weight) * 2.0).round() as i16;
-            let shifted_rect = Rect::new(
-                rect.x,
-                rect.y.saturating_add(dy.max(0) as u16),
-                rect.width,
-                rect.height,
-            );
-            paint_drop_shadow(frame.buffer_mut(), shifted_rect, weight, &theme);
-            let retain = (0.72_f64.powf(above.max(0.0)) * (0.35 + 0.65 * weight)).max(0.35);
-            if retain < 0.999 {
-                blend_region(&mut layer, rect, retain, &theme);
+            paint_drop_shadow(frame.buffer_mut(), rect, weight, &theme);
+            let stack_retain = 0.72_f64.powf(above.max(0.0)).max(0.35);
+            if stack_retain < 0.999 {
+                blend_region(&mut layer, rect, stack_retain, &theme);
             }
-            copy_region_offset(&layer, frame.buffer_mut(), dy);
+            composite_fade(&layer, frame.buffer_mut(), weight, &theme);
         }
         hits = layer_hits;
     }

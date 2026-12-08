@@ -76,12 +76,27 @@ pub fn render_composer(
     hits: &mut HitMap,
 ) {
     let inner = inset(area);
-    // With room for it the composer is a rounded field: half-block caps above
-    // and below, one column of padding on each side.
-    let rounded = inner.height >= 4 && inner.width >= 8 && theme.painted();
-    let body = if rounded {
-        Rect::new(inner.x + 1, inner.y + 1, inner.width - 2, 2)
+    let boxed = inner.height >= 4 && inner.width >= 8;
+    let body = if boxed {
+        let focused =
+            model.dialog_stack.is_empty() && !model.right_panel.is_some_and(|panel| panel.focused);
+        let border_color = if focused {
+            theme.accent
+        } else {
+            theme.hairline
+        };
+        let block = Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(theme.fg(border_color))
+            .style(theme.base());
+        let inner_box = block.inner(inner);
+        frame.render_widget(block, inner);
+        inner_box
     } else {
+        frame.render_widget(
+            Block::default().style(theme.base().bg(theme.bg_raised)),
+            inner,
+        );
         inner
     };
     let prompt = Rect {
@@ -98,43 +113,6 @@ pub fn render_composer(
     };
     if prompt.height == 0 {
         return;
-    }
-    if rounded {
-        let field = Rect::new(inner.x, inner.y, inner.width, 4);
-        let focused = model.dialog_stack.is_empty()
-            && !model.right_panel.is_some_and(|panel| panel.focused);
-        let rim = if focused {
-            liquid::mix(theme.bg_raised, theme.accent, 0.18)
-        } else {
-            theme.bg_raised
-        };
-        let edge = |left: &str, mid: &str, right: &str| {
-            Line::from(vec![
-                Span::styled(left.to_owned(), theme.fg(rim)),
-                Span::styled(mid.repeat(usize::from(field.width - 2)), theme.fg(rim)),
-                Span::styled(right.to_owned(), theme.fg(rim)),
-            ])
-        };
-        frame.render_widget(
-            Paragraph::new(vec![
-                edge("▗", "▄", "▖"),
-                Line::default(),
-                Line::default(),
-                edge("▝", "▀", "▘"),
-            ])
-            .style(theme.base()),
-            field,
-        );
-        frame.render_widget(
-            Block::default().style(theme.base().bg(rim)),
-            Rect::new(field.x, field.y + 1, field.width, 2),
-        );
-        frame.render_widget(Block::default().style(theme.base().bg(theme.bg_raised)), body);
-    } else {
-        frame.render_widget(
-            Block::default().style(theme.base().bg(theme.bg_raised)),
-            inner,
-        );
     }
     let cursor_col = crate::conversation::render_composer(frame, prompt, model, theme);
 
@@ -162,16 +140,18 @@ pub fn render_composer(
         PermissionMode::Plan => theme.dim(),
         _ => theme.fg(theme.sage),
     };
-    let model_label = if inner.width < 60 {
+    let model_label = if provider.is_empty()
+        || provider == "—"
+        || provider.eq_ignore_ascii_case(model_name)
+        || model_name
+            .to_ascii_lowercase()
+            .starts_with(&format!("{}/", provider.to_ascii_lowercase()))
+    {
         model_name.to_owned()
     } else {
-        format!("◈ {model_name}")
+        format!("{provider}/{model_name}")
     };
-    let perm_label = if inner.width < 60 {
-        perm
-    } else {
-        format!("◎ {perm}")
-    };
+    let perm_label = perm;
     let hovered = |rect: Option<Rect>| {
         rect.is_some_and(|r| {
             model
@@ -192,13 +172,13 @@ pub fn render_composer(
             info,
             " · ",
             &model_label,
-            theme.fg(theme.sage),
+            theme.fg(theme.text_dim),
             true,
         );
         if hovered(model_hit) {
             if let Some(last) = line.spans.last_mut() {
                 last.style = theme
-                    .fg(theme.sage)
+                    .fg(theme.text)
                     .bg(theme.bg_select)
                     .add_modifier(Modifier::BOLD);
             }
@@ -216,7 +196,7 @@ pub fn render_composer(
             model_area,
             "",
             &model_label,
-            theme.fg(theme.sage),
+            theme.fg(theme.text_dim),
             true,
         );
         let model_span_idx = line.spans.len().saturating_sub(1);
@@ -226,15 +206,6 @@ pub fn render_composer(
                 last.style = perm_style.bg(theme.bg_select).add_modifier(Modifier::BOLD);
             }
         }
-        if let Some(provider_hit) =
-            chrome_item(&mut line, info, " · ", provider, theme.mute(), true)
-        {
-            if let Some(target) = hits.provider_target.as_mut() {
-                target.width = provider_hit.right().saturating_sub(target.x);
-            } else {
-                hits.provider_target = Some(provider_hit);
-            }
-        }
         if hovered(hits.provider_target) {
             if let Some(span) = line.spans.get_mut(model_span_idx) {
                 span.style = span.style.bg(theme.bg_select).add_modifier(Modifier::BOLD);
@@ -242,7 +213,11 @@ pub fn render_composer(
         }
     }
     frame.render_widget(
-        Paragraph::new(line).style(theme.base().bg(theme.bg_raised)),
+        Paragraph::new(line).style(if boxed {
+            theme.base()
+        } else {
+            theme.base().bg(theme.bg_raised)
+        }),
         info,
     );
 
@@ -256,9 +231,20 @@ pub fn render_composer(
     }
 }
 
+fn compact_status_text(status: &str) -> String {
+    if let Some((prefix, rest)) = status.split_once("ses_") {
+        let short: String = rest.chars().take(6).collect();
+        if rest.chars().count() > 6 {
+            return format!("{prefix}ses_{short}…");
+        }
+    }
+    status.to_owned()
+}
+
 pub fn render_status(frame: &mut Frame<'_>, area: Rect, model: &FrameModel<'_>, theme: &Theme) {
     let inner = inset(area);
-    let left = workspace_status(model.workspace, model.status, inner.width as usize);
+    let compact = compact_status_text(model.status);
+    let left = workspace_status(model.workspace, &compact, inner.width as usize);
     let status_lower = model.status.to_ascii_lowercase();
     let style = if model.status.contains("失败")
         || model.status.contains("错误")

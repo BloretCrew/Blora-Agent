@@ -6,7 +6,6 @@
 
 use super::liquid::{self, Desktop};
 use super::*;
-use chrono::{Datelike, Timelike};
 
 /// Header area inside the window title bar, right of the traffic lights.
 pub(super) fn header_rect(desk: Desktop) -> Rect {
@@ -48,20 +47,8 @@ pub(super) fn render_window_controls(
     }
 }
 
-fn weekday_zh(day: chrono::Weekday) -> &'static str {
-    match day {
-        chrono::Weekday::Mon => "周一",
-        chrono::Weekday::Tue => "周二",
-        chrono::Weekday::Wed => "周三",
-        chrono::Weekday::Thu => "周四",
-        chrono::Weekday::Fri => "周五",
-        chrono::Weekday::Sat => "周六",
-        chrono::Weekday::Sun => "周日",
-    }
-}
-
-/// Two floating capsules on the wallpaper: brand · session on the left,
-/// activity · clock · account on the right.
+/// Two floating capsules on the wallpaper: brand on the left,
+/// activity · account on the right.
 pub(super) fn render_topbar(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -75,14 +62,6 @@ pub(super) fn render_topbar(
             .cell((x, area.y))
             .map_or(theme.wallpaper, |cell| cell.bg)
     };
-    let session_title = model
-        .projection
-        .and_then(|projection| projection.session.as_ref())
-        .and_then(|session| session.title.as_deref())
-        .map(str::trim)
-        .filter(|title| !title.is_empty() && *title != "tui")
-        .map(sanitize_title)
-        .unwrap_or_else(|| i18n::tr("session.untitled", "未命名会话"));
     let logo = if model.running {
         format!(" {} ", spinner(model.tick))
     } else {
@@ -100,12 +79,6 @@ pub(super) fn render_topbar(
             " Blora ",
             theme.on_glass().add_modifier(Modifier::BOLD),
         ),
-        Span::styled("│ ", theme.fg(theme.hairline).bg(glass)),
-        Span::styled(
-            ellipsize(&session_title, usize::from(area.width / 3)),
-            theme.fg(theme.text_dim).bg(glass),
-        ),
-        Span::styled(" ", theme.on_glass()),
     ];
     let left = liquid::capsule(left_body, glass, wallpaper_at(frame, area.x), theme);
     let left_width = liquid::spans_width(&left);
@@ -114,21 +87,13 @@ pub(super) fn render_topbar(
         Rect::new(area.x, area.y, left_width.min(area.width), 1),
     );
 
-    let now = chrono::Local::now();
-    let clock = format!(
-        "{}月{}日 {}  ",
-        now.month(),
-        now.day(),
-        weekday_zh(now.weekday())
-    );
-    let time = format!("{:02}:{:02} ", now.hour(), now.minute());
     let activity = if model.running {
         Span::styled(
-            format!("{} 运行中  ", spinner(model.tick)),
+            format!("{} 运行中 ", spinner(model.tick)),
             theme.fg(theme.sage).bg(glass).add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled("● 就绪  ", theme.fg(theme.sage).bg(glass))
+        Span::styled("● 就绪 ", theme.fg(theme.text_dim).bg(glass))
     };
     let user = if model.user_label.trim().is_empty() || model.user_label == "you" {
         "访"
@@ -138,8 +103,6 @@ pub(super) fn render_topbar(
     let right_body = vec![
         Span::styled(" ", theme.on_glass()),
         activity,
-        Span::styled(clock, theme.fg(theme.text_dim).bg(glass)),
-        Span::styled(time, theme.on_glass().add_modifier(Modifier::BOLD)),
         liquid::avatar(user, theme),
     ];
     let right_width = liquid::spans_width(&right_body) + 2;

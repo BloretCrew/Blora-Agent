@@ -4,11 +4,11 @@
 //! Modal dialog routing to their dedicated renderers.
 
 use super::{
-    FrameModel, HitMap, ModeMenu, render_add_provider_dialog, render_context_dialog,
-    render_folder_picker, render_git_dialog, render_harness_dialog, render_passport_dialog,
-    render_permission_dialog, render_project_picker, render_provider_dialog,
-    render_question_dialog, render_session_picker, render_settings_dialog, render_theme_dialog,
-    render_tool_detail_dialog, render_tool_dialog,
+    FrameModel, HitMap, ModeMenu, render_add_provider_dialog, render_connect_dialog,
+    render_context_dialog, render_folder_picker, render_git_dialog, render_harness_dialog,
+    render_passport_dialog, render_permission_dialog, render_project_picker,
+    render_provider_dialog, render_question_dialog, render_session_picker, render_settings_dialog,
+    render_theme_dialog, render_tool_detail_dialog, render_tool_dialog,
 };
 use crate::dialogs::DialogId;
 use crate::question::QuestionForm;
@@ -52,10 +52,15 @@ pub(super) fn render_dialog(
             .theme_dialog
             .map(|dialog| render_theme_dialog(frame, area, dialog, model.pointer, theme));
     }
-    if id == DialogId::Provider {
+    if id == DialogId::Connect {
         return model
-            .provider_dialog
-            .map(|dialog| render_provider_dialog(frame, area, dialog, model.pointer, theme));
+            .connect_dialog
+            .map(|dialog| render_connect_dialog(frame, area, dialog, model.pointer, theme));
+    }
+    if id == DialogId::Provider {
+        return model.provider_dialog.map(|dialog| {
+            render_provider_dialog(frame, area, dialog, model.pointer, theme, model.tick)
+        });
     }
     if id == DialogId::Context {
         return model.context_dialog.map(|dialog| {

@@ -65,6 +65,7 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub settings_dialog: &'a mut Option<view::SettingsDialog>,
     pub onboarding: &'a mut Option<crate::onboarding::Onboarding>,
     pub theme_dialog: &'a mut Option<view::ThemeDialog>,
+    pub connect_dialog: &'a mut Option<view::ConnectDialog>,
     pub provider_dialog: &'a mut Option<view::ProviderDialog>,
     pub add_provider_dialog: &'a mut Option<view::AddProviderDialog>,
     pub provider_jobs: &'a mut crate::provider_jobs::ProviderJobs,
@@ -211,6 +212,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.tool_detail_dialog,
         context.git_dialog,
         context.theme_dialog,
+        context.connect_dialog,
         context.add_provider_dialog,
         context.provider_dialog,
         context.context_dialog,
@@ -219,6 +221,15 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.passport_url,
         context.cancel,
         context.status,
+    ) {
+        return PointerOutcome::Consumed;
+    }
+    if crate::connect_wizard::dispatch_pointer(
+        top_dialog,
+        context.connect_dialog,
+        context.hit.as_ref(),
+        context.status,
+        None,
     ) {
         return PointerOutcome::Consumed;
     }
@@ -303,12 +314,9 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         .dialog_presence
         .with_question(context.question.is_some())
         .blocks_transcript_selection_with_question();
-    if input_routing::open_context_from_pointer(
-        context.hit.as_ref(),
-        context.dialog_stack,
-        context.context_dialog,
-        context.runtime,
-    ) {
+    if matches!(context.hit.as_ref(), Some(view::Hit::ContextUsage)) {
+        let (w, h) = crossterm::terminal::size().unwrap_or((124, 24));
+        context.right_panel.toggle_info_in(context.sidebar, w, h);
         return PointerOutcome::Consumed;
     }
     if input_routing::open_provider_from_pointer(
@@ -330,6 +338,19 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
             context.index,
             context.cached,
         );
+        if let Some(active) = context.sessions.get(*context.index).map(|s| s.id.clone())
+            && context
+                .runtime
+                .prune_empty_sessions(Some(&active))
+                .unwrap_or(0)
+                > 0
+        {
+            session_lifecycle::refresh_sessions_from(
+                context.settings_values.picker_backend,
+                context.sessions,
+                context.index,
+            );
+        }
         return PointerOutcome::Consumed;
     }
     if settings::open_from_pointer(
@@ -412,6 +433,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     ) {
         return PointerOutcome::Consumed;
     }
+    let was_focus = settings::focus_mode();
     if settings::dispatch_pointer(
         context.hit.as_ref(),
         top_dialog,
@@ -429,6 +451,11 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         },
         context.status,
     ) {
+        let now_focus = settings::focus_mode();
+        if now_focus != was_focus {
+            context.sidebar.collapsed = now_focus;
+            context.right_panel.set_collapsed(now_focus);
+        }
         return PointerOutcome::Consumed;
     }
     if theme_dialog::dispatch_pointer(
@@ -459,6 +486,31 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     ) {
         return PointerOutcome::Consumed;
     }
+    if let Some(view::Hit::AddProviderAction(action)) = context.hit
+        && let Some(dialog) = context.add_provider_dialog.as_mut()
+    {
+        match context
+            .provider_jobs
+            .handle_add_action(dialog, action, context.scope)
+        {
+            add_provider::KeyOutcome::Stay => {}
+            add_provider::KeyOutcome::Close => *context.add_provider_dialog = None,
+            add_provider::KeyOutcome::OpenBrowser(url) => blora_runtime::open_url(&url),
+            add_provider::KeyOutcome::Saved(saved) => {
+                *context.status = crate::accept_saved_provider(
+                    saved,
+                    context.settings_values.provider,
+                    context.settings_values.model,
+                    context.provider_dialog,
+                    context.dialogue.logged_in,
+                    Some(context.runtime),
+                    context.session_id,
+                );
+                *context.add_provider_dialog = None;
+            }
+        }
+        return PointerOutcome::Consumed;
+    }
     if add_provider::dispatch_pointer(
         context.hit.as_ref(),
         add_provider::PointerContext {
@@ -467,7 +519,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
             model_override: context.settings_values.model,
             provider_dialog: context.provider_dialog,
             logged_in: context.dialogue.logged_in,
-            runtime: context.runtime,
+            runtime: Some(context.runtime),
             session_id: context.session_id,
             status: context.status,
         },
@@ -528,14 +580,18 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         return PointerOutcome::Consumed;
     }
     if context.hit == Some(view::Hit::Hint(view::HintAction::New)) {
-        session_lifecycle::create_new_session(
-            context.runtime,
-            context.settings_values.picker_backend,
-            context.workspace,
-            context.sessions,
-            context.index,
-            context.status,
-        );
+        if view::is_empty_session(context.projection, context.sessions.get(*context.index)) {
+            *context.status = "当前已是新对话".to_owned();
+        } else {
+            session_lifecycle::create_new_session(
+                context.runtime,
+                context.settings_values.picker_backend,
+                context.workspace,
+                context.sessions,
+                context.index,
+                context.status,
+            );
+        }
         return PointerOutcome::Consumed;
     }
     if let Some(action) = conversation::dispatch_composer_hint(

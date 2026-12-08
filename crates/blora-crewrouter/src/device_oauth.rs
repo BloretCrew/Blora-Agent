@@ -75,6 +75,8 @@ fn post_form(base: &str, path: &str, body: &str) -> std::result::Result<Value, C
     let result = ureq::post(&url)
         .set("Content-Type", "application/x-www-form-urlencoded")
         .set("Accept", "application/json")
+        .set("Origin", base)
+        .set("Referer", &format!("{base}/"))
         .timeout(std::time::Duration::from_secs(10))
         .send_string(body);
     json_response(result)

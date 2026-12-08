@@ -3,6 +3,29 @@
 
 use super::*;
 
+pub(crate) fn fallback_username(workspace: &std::path::Path) -> String {
+    if let Ok(output) = std::process::Command::new("git")
+        .args(["config", "user.name"])
+        .current_dir(workspace)
+        .output()
+        && output.status.success()
+    {
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    ["USER", "USERNAME", "LOGNAME"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| "you".to_owned())
+}
+
 pub(crate) struct PassportStartup {
     pub(crate) token: Option<String>,
     pub(crate) username: String,

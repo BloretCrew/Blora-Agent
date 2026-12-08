@@ -104,7 +104,7 @@ pub fn render_header(
     let counter = format!("{mode_position}/{mode_count}");
     let mode_title = mode_label(mode);
     let compact = inner.width < 80;
-    let separator = if compact { " · " } else { "  ·  " };
+    let separator = " · ";
     let compactions = model.projection.map_or(0, |p| p.compaction_count);
     let compaction_badge = (compactions > 0).then(|| {
         let color = if compactions >= blora_context::COMPACTION_WARNING {
@@ -115,24 +115,13 @@ pub fn render_header(
         Span::styled(format!("⟲{compactions} "), theme.fg(color))
     });
     let right = if model.running {
-        const BRAILLE: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-        let braille = BRAILLE[(model.tick as usize) % BRAILLE.len()];
-        let pulse = (model.tick as usize / 2) % 3;
-        let dots = match pulse {
-            0 => "·  ",
-            1 => "•· ",
-            _ => " •·",
-        };
+        let star = spinner(model.tick);
         let mut line = if compact {
-            Line::from(Span::styled(
-                format!("{}{braille}", spinner(model.tick)),
-                theme.sage_bold(),
-            ))
+            Line::from(Span::styled(star.to_string(), theme.rose_bold()))
         } else {
             Line::from(vec![
-                Span::styled(format!("{} ", spinner(model.tick)), theme.rose_bold()),
-                Span::styled(format!("{braille} 运行中 "), theme.sage_bold()),
-                Span::styled(dots, theme.fg(theme.amber)),
+                Span::styled(format!("{star} "), theme.rose_bold()),
+                Span::styled("运行中", theme.sage_bold()),
             ])
         };
         if let Some(badge) = compaction_badge.clone() {
@@ -148,7 +137,16 @@ pub fn render_header(
                     .saturating_add(projection.output_tokens)
             })
             .unwrap_or(0);
-        let window = blora_context::context_window_for(blora_catalog::context_limit(model.model));
+        let effective_model = if !model.model.is_empty() {
+            model.model
+        } else {
+            model
+                .projection
+                .and_then(|p| p.external_model.as_deref().or(p.model.as_deref()))
+                .unwrap_or("")
+        };
+        let window =
+            blora_context::context_window_for(blora_catalog::context_limit(effective_model));
         let mut usage = context_usage_line(used, window, theme);
         if let Some(badge) = compaction_badge {
             usage.spans.insert(0, badge);
@@ -193,17 +191,14 @@ pub fn render_header(
         }
     };
     let harness = model.projection.map(|p| p.harness).unwrap_or_default();
-    let harness_label = if compact {
-        harness.display_name().to_owned()
-    } else {
-        format!("✦ {}", harness.display_name())
-    };
+    let harness_label = harness.display_name().to_owned();
+    let harness_style = theme.fg(theme.text).add_modifier(Modifier::BOLD);
     hits.harness = header_item(
         &mut left,
         left_area,
         separator,
         &harness_label,
-        theme.rose_bold(),
+        harness_style,
         true,
     );
     if hits.harness.is_some_and(|r| {
@@ -212,7 +207,7 @@ pub fn render_header(
             .is_some_and(|(col, row)| contains(r, col, row))
     }) {
         if let Some(last) = left.spans.last_mut() {
-            last.style = hover_bg(hits.harness, theme.rose_bold());
+            last.style = hover_bg(hits.harness, harness_style);
         }
     }
     if inner.width < 60 {
@@ -273,17 +268,13 @@ pub fn render_header(
             }
         }
     }
-    let project_label = if compact {
-        project_name.to_owned()
-    } else {
-        format!("⌂ {project_name}")
-    };
+    let project_label = project_name.to_owned();
     hits.project_picker = header_item(
         &mut left,
         left_area,
         separator,
         &project_label,
-        theme.fg(theme.sage),
+        theme.fg(theme.text_dim),
         true,
     );
     if hits.project_picker.is_some_and(|r| {
@@ -292,7 +283,7 @@ pub fn render_header(
             .is_some_and(|(col, row)| contains(r, col, row))
     }) {
         if let Some(last) = left.spans.last_mut() {
-            last.style = hover_bg(hits.project_picker, theme.fg(theme.sage));
+            last.style = hover_bg(hits.project_picker, theme.fg(theme.text_dim));
         }
     }
     if hits.session_picker.is_none() {
@@ -328,7 +319,7 @@ pub fn render_header(
             if let Some(git_rect) = git_header_rect(inner, rect, git_text.width()) {
                 if usize::from(git_rect.x - inner.x) >= left.width() + 2 {
                     hits.git_status = Some(git_rect);
-                    let git_style = hover_bg(hits.git_status, theme.fg(theme.sage));
+                    let git_style = hover_bg(hits.git_status, theme.fg(theme.text_dim));
                     frame.render_widget(
                         Paragraph::new(Line::from(Span::styled(git_text, git_style)))
                             .style(theme.base()),

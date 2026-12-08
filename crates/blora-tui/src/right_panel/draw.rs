@@ -26,36 +26,17 @@ pub(super) fn render(
     if area.is_empty() {
         return;
     }
-    let motion = panel.editor_motion_value(std::time::Instant::now());
-    let full_editor = panel.editor_focus && panel.active == Tab::Files;
-    let editor_area = if panel.active == Tab::Files
-        && !panel.reduce_motion
-        && panel.transitions.editor_active()
-    {
-        let width = (f64::from(area.width) * (1.0 - motion) + f64::from(canvas.width) * motion)
-            .round()
-            .clamp(1.0, f64::from(canvas.width)) as u16;
-        panel.transitions.set_editor_progress(motion);
-        panel
-            .transitions
-            .finish_editor_if_due(std::time::Instant::now());
-        Rect::new(
-            canvas.right().saturating_sub(width),
-            area.y,
-            width,
-            area.height,
-        )
-    } else if full_editor {
-        Rect::new(canvas.x, area.y, canvas.width, area.height)
-    } else {
-        area
-    };
-    if !full_editor {
-        // A separate sheet beside the conversation, divided by a glass rail.
+    let full_editor = false;
+    let editor_area = area;
+    if full_editor {
         frame.render_widget(Block::default().style(theme.base()), editor_area);
+    } else {
         frame.render_widget(
-            Block::default().style(theme.base().bg(theme.glass)),
-            Rect::new(editor_area.x, editor_area.y, 1, editor_area.height),
+            Block::default()
+                .borders(ratatui::widgets::Borders::LEFT)
+                .border_style(theme.fg(theme.hairline))
+                .style(theme.base()),
+            editor_area,
         );
     }
     let mobile = panel.mobile_drawer.get();
@@ -95,12 +76,8 @@ pub(super) fn render(
         frame.render_widget(Paragraph::new("›").style(collapse_style), collapse);
         hits.insert(0, (collapse, Action::Collapse));
     }
-    let hint = if panel.focused {
-        i18n::tr("right.focused", "● 焦点 · Ctrl+G 返回 · Ctrl+W 关闭")
-    } else {
-        i18n::tr("right.focus", "点击聚焦 · Ctrl+Q 退出")
-    };
-    if !full_editor {
+    if !full_editor && panel.focused {
+        let hint = i18n::tr("right.focused", "● 焦点 · Ctrl+G 返回 · Ctrl+W 关闭");
         frame.render_widget(
             Paragraph::new(hint).style(theme.fg(theme.text_mute)),
             Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
@@ -108,8 +85,15 @@ pub(super) fn render(
     }
     let body = if full_editor {
         inner
-    } else {
+    } else if panel.focused {
         layout::body(inner)
+    } else {
+        Rect::new(
+            inner.x,
+            inner.y.saturating_add(1),
+            inner.width,
+            inner.height.saturating_sub(1),
+        )
     };
     if body.is_empty() {
         return;
@@ -183,9 +167,6 @@ pub(super) fn render(
         Tab::Agents => {
             panel.render_agents(frame, body, model, &mut hits, &theme);
         }
-    }
-    if !full_editor && !mobile {
-        crate::view::liquid::round_sheet(frame.buffer_mut(), inner, &theme);
     }
     if let Some(start) = panel.transitions.page_started() {
         if let Some(dim) =

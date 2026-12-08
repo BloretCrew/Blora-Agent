@@ -232,6 +232,7 @@ export function connectWebSocket(wsUrl, { token, rejectUnauthorized = true, time
           closed = true;
           try { socket.write(encodeFrame(0x8, Buffer.alloc(0))); } catch {}
           socket.end();
+          setTimeout(() => socket.destroy(), 150).unref();
         },
       });
     });

@@ -13,6 +13,7 @@ pub enum DialogId {
     Passport,
     AddProvider,
     Theme,
+    Connect,
     Provider,
     Context,
     Settings,
@@ -34,6 +35,7 @@ pub(crate) struct DialogPresence {
     pub passport: bool,
     pub add_provider: bool,
     pub theme: bool,
+    pub connect: bool,
     pub provider: bool,
     pub context: bool,
     pub harness: bool,
@@ -54,6 +56,7 @@ impl DialogPresence {
             || self.session
             || self.mode
             || self.theme
+            || self.connect
             || self.add_provider
             || self.provider
             || self.context
@@ -81,6 +84,7 @@ pub(crate) fn live_dialogs(presence: DialogPresence) -> Vec<DialogId> {
         (presence.passport, DialogId::Passport),
         (presence.add_provider, DialogId::AddProvider),
         (presence.theme, DialogId::Theme),
+        (presence.connect, DialogId::Connect),
         (presence.provider, DialogId::Provider),
         (presence.context, DialogId::Context),
         (presence.harness, DialogId::Harness),
@@ -290,6 +294,7 @@ mod tests {
                 passport: true,
                 add_provider: true,
                 theme: true,
+                connect: false,
                 provider: true,
                 context: true,
                 harness: true,

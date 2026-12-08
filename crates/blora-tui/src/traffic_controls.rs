@@ -105,6 +105,7 @@ impl MinimizedWindows<'_> {
             Some(DialogId::Tool) => self.tool,
             Some(DialogId::AddProvider) => self.add_provider,
             Some(DialogId::Theme) => self.theme,
+            Some(DialogId::Connect) => None,
             Some(DialogId::Provider) => self.provider,
             Some(DialogId::Context) => self.context,
             Some(DialogId::Settings) => self.settings,
@@ -363,6 +364,7 @@ pub(super) fn handle_traffic_light(
     tool_detail_dialog: &mut Option<view::ToolDetailDialog>,
     git_dialog: &mut Option<view::GitDialog>,
     theme_dialog: &mut Option<view::ThemeDialog>,
+    connect_dialog: &mut Option<view::ConnectDialog>,
     add_provider_dialog: &mut Option<view::AddProviderDialog>,
     provider_dialog: &mut Option<view::ProviderDialog>,
     context_dialog: &mut Option<view::ContextDialog>,
@@ -428,6 +430,7 @@ pub(super) fn handle_traffic_light(
                 control!(theme_dialog);
             }
         }
+        Some(DialogId::Connect) => control!(connect_dialog),
         Some(DialogId::Passport) => match hit {
             Some(view::Hit::TrafficClose) => {
                 *passport_dialog = None;
@@ -466,6 +469,7 @@ mod tests {
         let mut detail = None;
         let mut git = None;
         let mut theme = None;
+        let mut connect = None;
         let mut add_provider = None;
         let mut provider = None;
         let mut context = None;
@@ -486,6 +490,7 @@ mod tests {
                 &mut detail,
                 &mut git,
                 &mut theme,
+                &mut connect,
                 &mut add_provider,
                 &mut provider,
                 &mut context,

@@ -67,7 +67,7 @@ pub(crate) fn desktop(area: Rect) -> Option<Desktop> {
 /// must go through this so the hit regions match what is painted.
 #[must_use]
 pub(crate) fn workspace_area(area: Rect) -> Rect {
-    desktop(area).map_or(area, |desktop| desktop.workspace)
+    area
 }
 
 fn rgb(color: Color, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
@@ -160,10 +160,8 @@ pub(crate) fn paint_glass(buf: &mut Buffer, rect: Rect, edge: Edge, theme: &Them
     if rect.is_empty() {
         return;
     }
-    let backdrop = |buf: &Buffer, x: u16, y: u16| {
-        buf.cell((x, y))
-            .map_or(theme.wallpaper, |cell| cell.bg)
-    };
+    let backdrop =
+        |buf: &Buffer, x: u16, y: u16| buf.cell((x, y)).map_or(theme.wallpaper, |cell| cell.bg);
     let top_backdrop: Vec<Color> = (rect.x..rect.right())
         .map(|x| backdrop(buf, x, rect.y))
         .collect();
@@ -358,7 +356,10 @@ mod tests {
         assert!(desk.workspace.height >= 18);
         assert_eq!(desk.dock.y, DESKTOP_MIN_HEIGHT - 1);
         assert!(desk.window.bottom() < desk.dock.y);
-        assert_eq!(workspace_area(Rect::new(0, 0, 80, 24)), Rect::new(0, 0, 80, 24));
+        assert_eq!(
+            workspace_area(Rect::new(0, 0, 80, 24)),
+            Rect::new(0, 0, 80, 24)
+        );
     }
 
     #[test]

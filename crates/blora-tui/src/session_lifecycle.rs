@@ -458,11 +458,15 @@ pub(crate) fn initialize_sessions(
     } else {
         None
     };
-    if let Some(runtime) = runtime
-        && sessions.is_empty()
-    {
-        create_session(runtime, workspace, Mode::Code, None)?;
-        sessions = runtime.list_sessions()?;
+    if let Some(runtime) = runtime {
+        let keep = sessions.first().map(|row| row.id.clone());
+        if runtime.prune_empty_sessions(keep.as_ref()).unwrap_or(0) > 0 {
+            sessions = runtime.list_sessions()?;
+        }
+        if sessions.is_empty() {
+            create_session(runtime, workspace, Mode::Code, None)?;
+            sessions = runtime.list_sessions()?;
+        }
     }
     Ok((sessions, initial_command))
 }

@@ -67,6 +67,23 @@ pub enum MobileDrawer {
     Right,
 }
 
+pub(crate) fn is_empty_session(
+    projection: Option<&blora_session::SessionProjection>,
+    summary: Option<&SessionSummary>,
+) -> bool {
+    projection.map_or_else(
+        || {
+            summary.is_some_and(|session| {
+                session.last_sequence <= 1
+                    && session.title.is_none()
+                    && session.latest_run_status.is_none()
+                    && session.parent_session_id.is_none()
+            })
+        },
+        |proj| proj.transcript.is_empty() && proj.runs.is_empty(),
+    )
+}
+
 pub(crate) fn canvas_regions(area: Rect) -> (Option<Rect>, Rect) {
     if area.width < 100 || area.height < 18 {
         return (None, area);
@@ -83,11 +100,34 @@ fn sidebar_list_heights(height: u16) -> (usize, usize) {
     (projects, available.saturating_sub(projects))
 }
 
-fn sidebar_session_indices(sessions: &[SessionSummary], workspace: &Path) -> Vec<usize> {
+pub(crate) fn fallback_title_from_text(text: &str) -> Option<String> {
+    let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in first_line.chars() {
+        if count >= 15 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn sidebar_session_indices(
+    sessions: &[SessionSummary],
+    workspace: &Path,
+    active_index: usize,
+) -> Vec<usize> {
+    let hide_empty = crate::settings::hide_empty_sessions();
     sessions
         .iter()
         .enumerate()
-        .filter(|(_, session)| Path::new(&session.workspace_path) == workspace)
+        .filter(|(index, session)| {
+            Path::new(&session.workspace_path) == workspace
+                && (!hide_empty || *index == active_index || !is_empty_session(None, Some(session)))
+        })
         .map(|(index, _)| index)
         .collect()
 }
@@ -159,7 +199,7 @@ impl SidebarState {
         let path = active_workspace.display().to_string();
         let (project_height, session_height) = sidebar_list_heights(height);
         let projects = crate::project_paths(sessions);
-        let indices = sidebar_session_indices(sessions, active_workspace);
+        let indices = sidebar_session_indices(sessions, active_workspace, index);
         if self.workspace.as_ref() != Some(&path) {
             self.sessions = 0;
             if let Some(position) = projects.iter().position(|project| project == &path) {
@@ -255,12 +295,10 @@ fn sidebar_row(
             .pointer
             .is_some_and(|(col, row)| contains(area, col, row));
     let caption = hit.is_none() || matches!(hit, Some(Hit::ProjectPicker));
-    let fill = if selected {
-        theme.glass_select
-    } else if hovered {
-        liquid::mix(theme.glass, theme.glass_select, 0.55)
+    let fill = if selected || hovered {
+        theme.bg_select
     } else {
-        theme.glass
+        theme.bg
     };
     let style = if selected {
         theme.fg(theme.text).bg(fill).add_modifier(Modifier::BOLD)
@@ -269,33 +307,22 @@ fn sidebar_row(
     } else {
         theme.fg(theme.text).bg(fill)
     };
-    let text = ellipsize(&sanitize_title(text), area.width.saturating_sub(4) as usize);
+    let text = ellipsize(&sanitize_title(text), area.width.saturating_sub(3) as usize);
     let marker = if selected && model.running && matches!(hit, Some(Hit::SidebarSession(_))) {
-        Span::styled(format!("{} ", spinner(model.tick)), theme.rose_bold().bg(fill))
+        Span::styled(
+            format!("{} ", spinner(model.tick)),
+            theme.rose_bold().bg(fill),
+        )
     } else if selected {
-        Span::styled("● ", theme.fg(theme.accent).bg(fill))
+        Span::styled("▸ ", theme.fg(theme.accent).bg(fill))
+    } else if hovered {
+        Span::styled("· ", theme.fg(theme.text_dim).bg(fill))
     } else {
         Span::styled("  ", style)
     };
-    let body = vec![marker, Span::styled(text, style)];
-    let spans = if selected || hovered {
-        let mut spans = liquid::capsule(body, fill, theme.glass, theme);
-        let used = liquid::spans_width(&spans);
-        if let Some(cap) = spans.pop() {
-            spans.push(Span::styled(
-                " ".repeat(area.width.saturating_sub(used) as usize),
-                theme.fg(theme.text).bg(fill),
-            ));
-            spans.push(cap);
-        }
-        spans
-    } else {
-        let mut spans = vec![Span::styled(" ", theme.on_glass())];
-        spans.extend(body);
-        spans
-    };
+    let spans = vec![marker, Span::styled(text, style)];
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(theme.on_glass()),
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(fill)),
         area,
     );
     if let Some(hit) = hit {
@@ -311,7 +338,13 @@ pub fn render_sidebar(
     hits: &mut HitMap,
 ) {
     hits.sidebar = Some(area);
-    frame.render_widget(Block::default().style(theme.on_glass()), area);
+    frame.render_widget(
+        Block::default()
+            .borders(ratatui::widgets::Borders::RIGHT)
+            .border_style(theme.fg(theme.hairline))
+            .style(theme.base()),
+        area,
+    );
     let row = |y| Rect::new(area.x + 1, area.y + y, area.width - 3, 1);
     let brand_glyph = if model.running {
         spinner(model.tick)
@@ -320,29 +353,35 @@ pub fn render_sidebar(
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(" ", theme.on_glass()),
-            Span::styled(
-                format!(" {brand_glyph} "),
-                Style::default()
-                    .fg(theme.on_accent)
-                    .bg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" Blora", theme.on_glass().add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{brand_glyph} "), theme.rose_bold()),
+            Span::styled("Blora", theme.fg(theme.text).add_modifier(Modifier::BOLD)),
         ]))
-        .style(theme.on_glass()),
+        .style(theme.base()),
         row(1),
     );
-    sidebar_row(
-        frame,
-        row(3),
-        &format!("+ {}", i18n::tr("sidebar.new", "新建会话")),
-        Some(Hit::Hint(HintAction::New)),
-        false,
-        model,
-        theme,
-        hits,
-    );
+    let new_disabled = is_empty_session(model.projection, model.sessions.get(model.index));
+    let new_area = row(3);
+    if new_disabled {
+        frame.render_widget(
+            Paragraph::new(ellipsize(
+                &format!(" + {}", i18n::tr("sidebar.new", "新建会话")),
+                new_area.width as usize,
+            ))
+            .style(theme.mute()),
+            new_area,
+        );
+    } else {
+        sidebar_row(
+            frame,
+            new_area,
+            &format!("+ {}", i18n::tr("sidebar.new", "新建会话")),
+            Some(Hit::Hint(HintAction::New)),
+            false,
+            model,
+            theme,
+            hits,
+        );
+    }
     sidebar_row(
         frame,
         row(4),
@@ -359,7 +398,7 @@ pub fn render_sidebar(
         .map(|session| Path::new(&session.workspace_path))
         .unwrap_or(model.workspace);
     let projects = crate::project_paths(model.sessions);
-    let indices = sidebar_session_indices(model.sessions, active_workspace);
+    let indices = sidebar_session_indices(model.sessions, active_workspace, model.index);
     let (project_height, session_height) = sidebar_list_heights(area.height);
     hits.sidebar_projects = Some(Rect::new(
         area.x,
@@ -462,6 +501,18 @@ pub fn render_sidebar(
         .take(session_height)
         .enumerate()
     {
+        let projection_fallback =
+            model
+                .projection
+                .filter(|_| *index == model.index)
+                .and_then(|projection| {
+                    projection.transcript.iter().find_map(|item| match item {
+                        blora_session::TranscriptItem::User { text, .. } => {
+                            fallback_title_from_text(text)
+                        }
+                        _ => None,
+                    })
+                });
         let title = model
             .projection
             .filter(|_| *index == model.index)
@@ -471,6 +522,7 @@ pub fn render_sidebar(
             .map(str::trim)
             .filter(|title| !title.is_empty() && *title != "tui")
             .map(str::to_owned)
+            .or(projection_fallback)
             .unwrap_or_else(|| i18n::tr("session.untitled", "未命名会话"));
         sidebar_row(
             frame,
@@ -497,31 +549,29 @@ pub fn render_sidebar(
     let user_area = row(area.height - 1);
     let user_spans = if is_guest {
         vec![
-            Span::styled("  ○ ", theme.fg(theme.text_mute).bg(theme.glass)),
+            Span::styled("○ ", theme.mute()),
             Span::styled(
                 ellipsize(
                     &i18n::tr("sidebar.guest", "未登录"),
-                    user_area.width.saturating_sub(5) as usize,
+                    user_area.width.saturating_sub(3) as usize,
                 ),
-                theme.fg(theme.text_mute).bg(theme.glass),
+                theme.mute(),
             ),
         ]
     } else {
         vec![
-            Span::styled(" ", theme.on_glass()),
-            liquid::avatar(model.user_label, theme),
-            Span::styled(" ", theme.on_glass()),
+            Span::styled("● ", theme.fg(theme.sage)),
             Span::styled(
                 ellipsize(
                     &sanitize_title(model.user_label),
-                    user_area.width.saturating_sub(6) as usize,
+                    user_area.width.saturating_sub(3) as usize,
                 ),
-                theme.on_glass(),
+                theme.fg(theme.text),
             ),
         ]
     };
     frame.render_widget(
-        Paragraph::new(Line::from(user_spans)).style(theme.on_glass()),
+        Paragraph::new(Line::from(user_spans)).style(theme.base()),
         user_area,
     );
 }

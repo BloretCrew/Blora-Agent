@@ -11,6 +11,7 @@ mod attachments;
 mod auth_api;
 mod auth_policy;
 mod client_state_api;
+mod connector;
 mod daemon_api;
 mod error;
 pub(crate) use api_types::{RunAccepted, TaskQuery};
@@ -90,6 +91,7 @@ pub(crate) struct AppState {
     control_token: Option<String>,
     daemon_mode: bool,
     stopping: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) connector: Arc<connector::ConnectorManager>,
 }
 
 pub async fn serve(

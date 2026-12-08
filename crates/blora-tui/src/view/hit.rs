@@ -67,6 +67,8 @@ pub enum Hit {
     /// A row in the add-provider catalog list.
     AddProviderRow(usize),
     AddProviderFormat(i8),
+    AddProviderAction(AddProviderAction),
+    ConnectAction(ConnectAction),
     /// A scheme row inside the theme picker.
     ThemeRow(usize),
     /// Auto / light / dark section tab (`0` auto, `1` light, `2` dark).
@@ -79,6 +81,23 @@ pub enum Hit {
     QuestionOption(usize, usize),
     /// Picker row inside the focused file or folder question.
     QuestionRow(usize),
+    /// Option row inside the daemon exit-confirmation dialog (`0` stop, `1` continue, `2` stay).
+    ExitConfirmRow(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddProviderAction {
+    Next,
+    Back,
+    ChooseOAuth,
+    ChooseApiKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectAction {
+    OverviewRow(usize),
+    Next,
+    Back,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

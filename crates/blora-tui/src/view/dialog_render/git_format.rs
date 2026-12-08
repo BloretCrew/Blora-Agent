@@ -51,22 +51,57 @@ pub(super) fn graph_lines(log: &str, theme: &Theme) -> Vec<Line<'static>> {
                         '\\' => '╲',
                         ch => ch,
                     };
-                    Span::styled(
-                        glyph.to_string(),
-                        theme.fg(colors[(column / 2) % colors.len()]),
-                    )
+                    let style = if ch == '*' {
+                        theme
+                            .fg(colors[(column / 2) % colors.len()])
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        theme.fg(colors[(column / 2) % colors.len()])
+                    };
+                    Span::styled(glyph.to_string(), style)
                 })
                 .collect();
             if let Some((hash, subject)) = text.split_once(' ') {
-                spans.push(Span::styled(hash.to_owned(), theme.mute()));
+                spans.push(Span::styled(hash.to_owned(), theme.fg(theme.amber)));
                 spans.push(Span::raw(" "));
                 if subject.starts_with('(')
                     && let Some(end) = subject.find(") ")
                 {
-                    spans.push(Span::styled(
-                        subject[..end + 1].to_owned(),
-                        theme.fg(theme.sage),
-                    ));
+                    let refs = &subject[1..end];
+                    spans.push(Span::styled("(", theme.mute()));
+                    for (idx, item) in refs.split(", ").enumerate() {
+                        if idx > 0 {
+                            spans.push(Span::styled(", ", theme.mute()));
+                        }
+                        if let Some(branch) = item.strip_prefix("HEAD -> ") {
+                            spans.push(Span::styled(
+                                "HEAD -> ".to_owned(),
+                                theme.fg(theme.accent).add_modifier(Modifier::BOLD),
+                            ));
+                            spans.push(Span::styled(
+                                branch.to_owned(),
+                                theme.fg(theme.sage).add_modifier(Modifier::BOLD),
+                            ));
+                        } else if item == "HEAD" {
+                            spans.push(Span::styled(
+                                item.to_owned(),
+                                theme.fg(theme.accent).add_modifier(Modifier::BOLD),
+                            ));
+                        } else if item.starts_with("tag: ") {
+                            spans.push(Span::styled(
+                                item.to_owned(),
+                                theme.fg(theme.amber).add_modifier(Modifier::BOLD),
+                            ));
+                        } else if item.contains('/') {
+                            spans.push(Span::styled(item.to_owned(), theme.fg(theme.text_dim)));
+                        } else {
+                            spans.push(Span::styled(
+                                item.to_owned(),
+                                theme.fg(theme.sage).add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                    }
+                    spans.push(Span::styled(")", theme.mute()));
                     spans.push(Span::styled(
                         subject[end + 1..].to_owned(),
                         theme.fg(theme.text),

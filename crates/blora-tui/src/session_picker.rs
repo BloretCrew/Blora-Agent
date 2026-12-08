@@ -108,9 +108,13 @@ impl SessionPicker {
             .get(self.selected)
             .map(|row| (row.id.clone(), row.content.is_some()));
         let needle = self.query.trim().to_lowercase();
+        let hide_empty = crate::settings::hide_empty_sessions();
         self.rows = sessions
             .iter()
             .filter(|session| {
+                if hide_empty && crate::view::is_empty_session(None, Some(session)) {
+                    return false;
+                }
                 let project = std::path::Path::new(&session.workspace_path)
                     .file_name()
                     .unwrap_or_default()
@@ -367,7 +371,7 @@ mod tests {
                 workspace_path: format!("/workspace/{index}"),
                 mode: Mode::Code,
                 status: blora_types::SessionStatus::Active,
-                last_sequence: 0,
+                last_sequence: 2,
                 updated_at: chrono::Utc::now(),
                 latest_run_status: None,
             })
@@ -414,7 +418,7 @@ mod tests {
                 workspace_path: format!("/workspace/{index}"),
                 mode: Mode::Code,
                 status: blora_types::SessionStatus::Active,
-                last_sequence: 0,
+                last_sequence: 2,
                 updated_at: chrono::Utc::now(),
                 latest_run_status: None,
             })
@@ -1293,7 +1297,7 @@ mod coordinator_tests {
                 workspace_path: "/workspace".to_owned(),
                 mode: blora_types::Mode::Code,
                 status: blora_types::SessionStatus::Active,
-                last_sequence: 0,
+                last_sequence: 2,
                 updated_at: chrono::Utc::now(),
                 latest_run_status: None,
             })

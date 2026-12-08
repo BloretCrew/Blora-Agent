@@ -227,17 +227,19 @@ await host.start();
 
 ### Connector CLI
 
-The SDK ships a `blora-connector` executable for pairing and running the host:
+For end-user installation, install `@bloret-crew/blora-agent` and use `blora connect`:
 
 ```bash
-npm install -g @bloret-crew/blora-agent-sdk@beta
-blora-connector pair --server https://crew.example.com --code <PAIRING_CODE> --name my-workstation
-blora-connector start
+npm install -g @bloret-crew/blora-agent
+blora daemon start --background
+blora connect pair --server https://crew.example.com --code <PAIRING_CODE> --name my-workstation
+blora connect start --background
 ```
 
-`blora-connector status`, `doctor`, and `logout` manage the saved pairing in
-`~/.config/blora/connector.json` (mode `0600`). The standalone
-`@bloret-crew/blora-connector` package is a deprecated forwarding wrapper.
+`blora connect status`, `doctor`, `stop`, and `logout` manage the saved pairing in
+`~/.config/blora/connector.json` (mode `0600`) and background process.
+`blora-connector` is retained as a compatibility alias. The standalone
+`@bloret-crew/blora-connector` package is deprecated.
 
 See [docs/protocols/connector.md](https://github.com/BloretCrew/Blora-Agent/blob/main/docs/protocols/connector.md)
 for the wire protocol. The connector host never exposes the local Daemon token

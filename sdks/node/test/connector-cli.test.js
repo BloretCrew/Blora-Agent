@@ -246,3 +246,71 @@ test("start sends Bearer token in Authorization header only, reconnects with bac
   assert.equal(b0, 500);
   assert.equal(b2, 4000);
 });
+
+test("pair prompts whether to start and does not auto-connect by default", async t => {
+  const home = await mkdtemp(join(tmpdir(), "blora-conn-prompt-"));
+  t.after(() => rm(home, { force: true, recursive: true }));
+
+  const env = { HOME: home };
+  let wsAttempted = false;
+  const io = makeIo();
+
+  const code = await runCli([
+    "pair",
+    "--server", "http://127.0.0.1:8443",
+    "--code", "CODE-123",
+    "--name", "prompt-box",
+  ], {
+    env,
+    stdout: io.stdout,
+    stderr: io.stderr,
+    promptConfirm: async (question) => {
+      assert.ok(question.includes("启动"));
+      return false;
+    },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { connectorId: "conn_prompt", token: "crc_prompt_secret_123456" };
+      },
+    }),
+    connectWs: async () => {
+      wsAttempted = true;
+      throw new Error("should not connect");
+    },
+  });
+
+  assert.equal(code, 0);
+  assert.equal(wsAttempted, false);
+  assert.ok(io.allText().includes("默认不自动外连"));
+});
+
+test("start stops immediately when token is revoked (HTTP 401 or WS 1008)", async t => {
+  const home = await mkdtemp(join(tmpdir(), "blora-conn-revoked-"));
+  t.after(() => rm(home, { force: true, recursive: true }));
+
+  const env = {
+    HOME: home,
+    BLORA_CONNECTOR_TOKEN: "crc_revoked_token_999",
+    BLORA_CONNECTOR_ID: "conn_revoked",
+    BLORA_CONNECTOR_WS_URL: "ws://127.0.0.1:1/api/connectors/ws",
+  };
+
+  let attempts = 0;
+  const io401 = makeIo();
+  const { WebSocketConnectError } = await import("../connector-cli/ws-client.js");
+  const code401 = await runCli(["start"], {
+    env,
+    stdout: io401.stdout,
+    stderr: io401.stderr,
+    connectDaemon: async () => makeMockDaemon(),
+    connectWs: async () => {
+      attempts++;
+      throw new WebSocketConnectError("HTTP 401", 401);
+    },
+  });
+  assert.equal(code401, 1);
+  assert.equal(attempts, 1, "401 must not trigger reconnect");
+  assert.ok(io401.allText().includes("401"));
+});

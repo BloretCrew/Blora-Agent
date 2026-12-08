@@ -24,6 +24,8 @@ blora-session.workspace = true
 blora-storage.workspace = true
 blora-types.workspace = true
 blora-tools.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 serde.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
@@ -31,11 +33,14 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+tungstenite.workspace = true
+ureq.workspace = true
+url.workspace = true
+webpki-roots = "1"
 
 [dev-dependencies]
 tempfile.workspace = true
 tower.workspace = true
-ureq.workspace = true
 
 [lints]
 workspace = true

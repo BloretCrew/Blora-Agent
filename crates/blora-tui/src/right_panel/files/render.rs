@@ -664,7 +664,7 @@ impl RightPanel {
         }
         if let Some(comparison) = &files.comparison {
             hits.clear();
-            frame.render_widget(ratatui::widgets::Clear, body);
+            frame.render_widget(Block::default().style(theme.base()), body);
             let header = Rect::new(body.x, body.y, body.width, body.height.min(2));
             frame.render_widget(
                 Paragraph::new("磁盘差异 · Esc保留草稿\nR重新加载并丢弃草稿 · ↑↓滚动")
@@ -711,7 +711,7 @@ impl RightPanel {
             return None;
         }
         if files.pending_leave.is_some() {
-            frame.render_widget(ratatui::widgets::Clear, content);
+            frame.render_widget(Block::default().style(theme.base()), content);
             frame.render_widget(
                 Paragraph::new("有未保存修改").style(theme.fg(theme.rose)),
                 Rect::new(content.x, content.y, content.width, content.height.min(1)),

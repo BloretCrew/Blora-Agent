@@ -30,21 +30,13 @@ pub(super) fn git_graph_lines(log: &str, theme: &Theme) -> Vec<Line<'static>> {
 }
 
 fn paint_dialog_chrome(frame: &mut Frame<'_>, area: Rect, theme: &Theme) -> Rect {
-    // A floating glass window: half-height glass edges, a glass title bar and
-    // glass side rails around the content sheet.
-    let buf = frame.buffer_mut();
-    liquid::paint_glass(buf, area, liquid::Edge::Half, theme);
-    let inner = Rect::new(
-        area.x.saturating_add(1),
-        area.y.saturating_add(1),
-        area.width.saturating_sub(2),
-        area.height.saturating_sub(2),
-    );
-    if inner.height > 1 {
-        let sheet = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
-        frame.render_widget(Block::default().style(theme.base()), sheet);
-        liquid::round_sheet(frame.buffer_mut(), sheet, theme);
-    }
+    frame.render_widget(ratatui::widgets::Clear, area);
+    let block = Block::bordered()
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .style(theme.base())
+        .border_style(theme.fg(theme.hairline).bg(theme.bg));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
     inner
 }
 
@@ -79,7 +71,7 @@ fn paint_traffic_title(
         title_row.x.saturating_add(1),
         title_row.y,
         pointer,
-        theme.glass,
+        theme.bg,
         theme,
     );
     for (slot, rect) in hits.traffic_lights.iter_mut().zip(rects) {
@@ -89,8 +81,12 @@ fn paint_traffic_title(
     let available = title_row.right().saturating_sub(title_x);
     if available > 2 {
         frame.render_widget(
-            Paragraph::new(ellipsize(title, usize::from(available - 1)))
-                .style(theme.on_glass().add_modifier(Modifier::BOLD)),
+            Paragraph::new(ellipsize(title, usize::from(available - 1))).style(
+                theme
+                    .fg(theme.text)
+                    .bg(theme.bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Rect::new(title_x, title_row.y, available, 1),
         );
     }
@@ -103,24 +99,26 @@ pub fn render_provider_dialog(
     dialog: &ProviderDialog,
     pointer: Option<(u16, u16)>,
     theme: &Theme,
+    tick: u64,
 ) -> HitMap {
     let mut hits = HitMap::default();
     let crewrouter = dialog.current().is_some_and(|o| o.id == "crewrouter");
+    let crewrouter_available = crewrouter && dialog.current().is_some_and(|o| o.available);
     let teams = dialog
         .crew_library
         .as_ref()
         .map(|l| l.teams.as_slice())
         .unwrap_or(&[]);
     let generic_models = dialog.current_models();
-    let row_count = (if crewrouter {
-        teams.len().max(8)
+    let row_count = (if crewrouter_available {
+        teams.len().max(dialog.options.len()).max(8)
     } else {
         dialog.options.len().max(generic_models.len())
     })
     .clamp(1, 8) as u16;
     let Some(frame_area) = dialog_outer(
         area,
-        if crewrouter { 132 } else { 96 },
+        if crewrouter_available { 108 } else { 92 },
         (row_count * 2 + 6).max(12),
         dialog.fullscreen,
         dialog.minimized,
@@ -143,9 +141,6 @@ pub fn render_provider_dialog(
         return hits;
     }
     let inner = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
-    if crewrouter && dialog.confirmation.is_none() {
-        return render_crewrouter_tree(frame, inner, dialog, theme, hits);
-    }
     if let Some(confirm) = &dialog.confirmation {
         let [message, queue, choices] = Layout::vertical([
             Constraint::Length(2),
@@ -200,7 +195,11 @@ pub fn render_provider_dialog(
                 format!(
                     "筛选：{}{}",
                     dialog.search,
-                    if dialog.loading { " 读取中…" } else { "" }
+                    if dialog.loading {
+                        format!(" {} 读取中…", spinner(tick))
+                    } else {
+                        String::new()
+                    }
                 )
             });
         frame.render_widget(
@@ -328,12 +327,33 @@ pub fn render_provider_dialog(
             rect,
         );
     }
-    if dialog.is_add() || models.is_empty() {
-        let text = if dialog.is_add() {
-            "回车打开添加供应商向导".to_owned()
+    if dialog.is_add() {
+        frame.render_widget(
+            Paragraph::new(ellipsize(" 回车打开添加供应商向导", right.width as usize))
+                .style(theme.mute()),
+            right,
+        );
+    } else if crewrouter {
+        if !crewrouter_available {
+            frame.render_widget(
+                Paragraph::new(ellipsize(" 回车连接 CrewRouter", right.width as usize))
+                    .style(theme.mute()),
+                right,
+            );
+        } else if dialog.crew_library.is_none() {
+            frame.render_widget(
+                Paragraph::new(ellipsize(
+                    " 正在读取 CrewRouter Team 目录…",
+                    right.width as usize,
+                ))
+                .style(theme.mute()),
+                right,
+            );
         } else {
-            i18n::tr("provider.no_models", "没有可列出的模型")
-        };
+            hits = render_crewrouter_tree(frame, right, dialog, theme, tick, hits);
+        }
+    } else if models.is_empty() {
+        let text = i18n::tr("provider.no_models", " 没有可列出的模型");
         frame.render_widget(
             Paragraph::new(ellipsize(&text, right.width as usize)).style(theme.mute()),
             right,
@@ -385,7 +405,13 @@ pub fn render_provider_dialog(
             );
         }
     }
-    let hint = if hint_row.width >= 58 {
+    let hint = if crewrouter_available && dialog.crew_library.is_some() {
+        match dialog.crew_nav {
+            CrewNav::Teams => " ↑↓ Team · Enter Providers · ← 供应商 · Esc 关闭",
+            CrewNav::Providers => " ↑↓ Providers · Enter Load · ← Team · Esc 关闭",
+            CrewNav::Models => " ↑↓ Models · 输入筛选 · Enter 选择 · Esc 返回",
+        }
+    } else if hint_row.width >= 58 {
         " ↑/↓ 选择 · ←/→ 切换栏 · Enter 确认 · Esc 关闭"
     } else {
         " ↑↓ 选择 · ←→ 切换 · Enter 确认 · Esc"
@@ -402,18 +428,19 @@ fn render_crewrouter_tree(
     body: Rect,
     dialog: &ProviderDialog,
     theme: &Theme,
+    tick: u64,
     mut hits: HitMap,
 ) -> HitMap {
-    let [ta, pa, ma, h] = Layout::vertical([
+    let [ta, pa, ma] = Layout::vertical([
         Constraint::Percentage(25),
         Constraint::Percentage(25),
         Constraint::Min(1),
-        Constraint::Length(1),
     ])
     .areas(body);
     let Some(lib) = dialog.crew_library.as_ref() else {
         frame.render_widget(
-            Paragraph::new("Loading CrewRouter Team directory…".to_owned()).style(theme.mute()),
+            Paragraph::new(format!(" {} 正在读取 CrewRouter Team 目录…", spinner(tick)))
+                .style(theme.fg(theme.sage)),
             ta,
         );
         return hits;
@@ -484,15 +511,16 @@ fn render_crewrouter_tree(
     }
     if !provider.models_loaded {
         frame.render_widget(
-            Paragraph::new(
-                if dialog.loading {
-                    "Loading provider models…"
-                } else {
-                    "Select provider, then Enter to load models"
-                }
-                .to_owned(),
-            )
-            .style(theme.mute()),
+            Paragraph::new(if dialog.loading {
+                format!("{} 正在加载供应商模型…", spinner(tick))
+            } else {
+                "选择供应商后按 Enter 加载模型".to_owned()
+            })
+            .style(if dialog.loading {
+                theme.fg(theme.sage)
+            } else {
+                theme.mute()
+            }),
             ma,
         );
     } else {
@@ -579,15 +607,6 @@ fn render_crewrouter_tree(
             }
         }
     }
-    let nav = match dialog.crew_nav {
-        CrewNav::Teams => "↑↓ Team · Enter Providers",
-        CrewNav::Providers => "↑↓ Providers · Enter Load · ← Team",
-        CrewNav::Models => "↑↓ Models · Type filter · Enter Select · Esc Back",
-    };
-    frame.render_widget(
-        Paragraph::new(ellipsize(nav, h.width as usize)).style(theme.mute()),
-        h,
-    );
     hits
 }
 
@@ -600,7 +619,7 @@ pub fn render_git_dialog(
     tick: u64,
 ) -> HitMap {
     let mut hits = HitMap::default();
-    let Some(frame_area) = dialog_outer(area, 132, 28, dialog.fullscreen, dialog.minimized) else {
+    let Some(frame_area) = dialog_outer(area, 108, 24, dialog.fullscreen, dialog.minimized) else {
         return hits;
     };
     let inner = paint_dialog_frame(frame, frame_area, "Git", pointer, theme, &mut hits);
@@ -641,22 +660,37 @@ pub fn render_git_dialog(
     match dialog.page {
         0 => render_git_commit_page(frame, body, dialog, theme, &mut hits, tick),
         1 => {
-            let lines = git_graph_lines(&dialog.info.log, theme);
-            frame.render_widget(
-                Paragraph::new(
-                    lines
-                        .into_iter()
-                        .skip(
-                            dialog
-                                .scroll
-                                .min(dialog.info.log.lines().count().saturating_sub(1)),
-                        )
-                        .take(body.height as usize)
-                        .collect::<Vec<_>>(),
-                )
-                .style(theme.base()),
-                body,
+            let graph_area = Rect::new(
+                body.x.saturating_add(1),
+                body.y,
+                body.width.saturating_sub(2),
+                body.height,
             );
+            if dialog.info.log.trim().is_empty() {
+                frame.render_widget(
+                    Paragraph::new("暂无提交记录").style(theme.mute()),
+                    graph_area,
+                );
+            } else {
+                let lines = git_graph_lines(&dialog.info.log, theme);
+                let total = lines.len();
+                let visible_rows = usize::from(graph_area.height);
+                let scroll = dialog.scroll.min(total.saturating_sub(visible_rows));
+                let visible: Vec<Line<'static>> = lines
+                    .into_iter()
+                    .skip(scroll)
+                    .take(visible_rows)
+                    .enumerate()
+                    .map(|(row, line)| {
+                        if row == 0 {
+                            line.style(Style::default().bg(theme.bg_select))
+                        } else {
+                            line
+                        }
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(visible).style(theme.base()), graph_area);
+            }
         }
         2 => {
             let lines = git_feedback_lines(dialog.feedback.as_deref(), body.width as usize);
@@ -943,10 +977,10 @@ pub fn render_add_provider_dialog(
 ) -> HitMap {
     let mut hits = HitMap::default();
     let crewrouter_setup = dialog.custom_id.eq_ignore_ascii_case("crewrouter");
-    let compact_height = if crewrouter_setup { 12 } else { 18 };
+    let compact_height = if crewrouter_setup { 15 } else { 18 };
     let Some(frame_y) = dialog_outer(
         area,
-        if crewrouter_setup { 58 } else { 64 },
+        if crewrouter_setup { 62 } else { 64 },
         compact_height,
         dialog.fullscreen,
         dialog.minimized,
@@ -984,9 +1018,10 @@ pub fn render_add_provider_dialog(
     // Validation and I/O failures can be long; give them two wrapped rows
     // instead of clipping the reason the user needs to act on.
     let hint_height = if dialog.error.is_some() { 3 } else { 1 };
-    let [_, body, hint_row] = Layout::vertical([
+    let [_, body, actions_row, hint_row] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
+        Constraint::Length(1),
         Constraint::Length(hint_height),
     ])
     .areas(inner);
@@ -1090,22 +1125,13 @@ pub fn render_add_provider_dialog(
             );
         }
         AddProviderStep::CustomBase if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
-            let existing = blora_crewrouter::load_connection().ok().flatten();
-            let url = if dialog.custom_base.is_empty() {
-                existing
-                    .as_ref()
-                    .map(|connection| connection.base_url.as_str())
-                    .unwrap_or("")
-            } else {
-                dialog.custom_base.as_str()
-            };
             paint_prompt_block(
                 frame,
                 body,
-                "CrewRouter 实例根 URL",
-                url,
-                "https://router.example.com",
-                "只填服务根地址；不要添加 /v1。远端必须 HTTPS。",
+                "CrewRouter 实例根地址",
+                &dialog.custom_base,
+                "https://crewrouter.com",
+                "可省略 https:// 或误贴的 /v1 后缀，留空直接回车将使用默认地址",
                 theme,
             );
         }
@@ -1135,7 +1161,55 @@ pub fn render_add_provider_dialog(
         }
         AddProviderStep::ApiKey if dialog.custom_id.eq_ignore_ascii_case("crewrouter") => {
             if dialog.auth_mode == CrewAuthMode::Choose {
-                frame.render_widget(Paragraph::new("CrewRouter sign-in\n\nEnter: authorize with OAuth device code (recommended)\nTab: connect with your API Key".to_owned()).style(theme.base()),body);
+                let inset = Rect::new(
+                    body.x.saturating_add(1),
+                    body.y,
+                    body.width.saturating_sub(2),
+                    body.height,
+                );
+                let title_rect =
+                    Rect::new(inset.x, inset.y, inset.width, u16::from(inset.height > 0));
+                frame.render_widget(
+                    Paragraph::new("选择 CrewRouter 登录方式").style(theme.base()),
+                    title_rect,
+                );
+                let options = [
+                    (
+                        AddProviderAction::ChooseOAuth,
+                        "Enter",
+                        "使用 OAuth 设备码授权（推荐）",
+                    ),
+                    (
+                        AddProviderAction::ChooseApiKey,
+                        "Tab  ",
+                        "改用本人 API Key 连接",
+                    ),
+                    (AddProviderAction::Back, "Esc  ", "返回修改实例地址"),
+                ];
+                for (offset, (action, key_label, desc)) in options.into_iter().enumerate() {
+                    let y = inset.y.saturating_add(2 + offset as u16);
+                    if y >= inset.bottom() {
+                        break;
+                    }
+                    let row_rect = Rect::new(inset.x, y, inset.width, 1);
+                    hits.add_provider_actions.push((row_rect, action));
+                    let hovered = pointer.is_some_and(|(col, row)| contains(row_rect, col, row));
+                    let row_style = if hovered {
+                        theme.base().bg(theme.bg_select)
+                    } else {
+                        theme.base()
+                    };
+                    let marker = if hovered { "❯ " } else { "  " };
+                    frame.render_widget(
+                        Paragraph::new(Line::from(vec![
+                            Span::styled(marker, theme.fg(theme.rose)),
+                            Span::styled(format!("{key_label}  "), theme.fg(theme.accent)),
+                            Span::styled(desc, theme.fg(theme.text)),
+                        ]))
+                        .style(row_style),
+                        row_rect,
+                    );
+                }
             } else if dialog.auth_mode == CrewAuthMode::ApiKey {
                 let masked = dialog.api_key.chars().map(|_| '•').collect::<String>();
                 paint_prompt_block(
@@ -1144,7 +1218,7 @@ pub fn render_add_provider_dialog(
                     "CrewRouter API Key",
                     &masked,
                     "cr-sk-…",
-                    "Stored only in the local private connection file",
+                    "仅保存在本机配置文件（权限 0600） · Tab 切换回 OAuth · Esc 返回",
                     theme,
                 );
             } else if let Some(device) = dialog.device_code.as_ref() {
@@ -1265,11 +1339,86 @@ pub fn render_add_provider_dialog(
             }
         }
     }
+    let mut buttons: Vec<(&str, AddProviderAction, bool)> = match dialog.step {
+        AddProviderStep::Catalog => vec![
+            (" 下一步 ", AddProviderAction::Next, true),
+            (" 关闭 ", AddProviderAction::Back, false),
+        ],
+        AddProviderStep::Review => vec![
+            (" 保存 ", AddProviderAction::Next, true),
+            (" 上一步 ", AddProviderAction::Back, false),
+        ],
+        AddProviderStep::ApiKey if crewrouter_setup && dialog.auth_mode == CrewAuthMode::Choose => {
+            vec![
+                (" OAuth 授权 ", AddProviderAction::ChooseOAuth, true),
+                (" API Key 连接 ", AddProviderAction::ChooseApiKey, false),
+                (" 返回 ", AddProviderAction::Back, false),
+            ]
+        }
+        AddProviderStep::ApiKey if crewrouter_setup && dialog.auth_mode == CrewAuthMode::ApiKey => {
+            vec![
+                (" 连接 ", AddProviderAction::Next, true),
+                (" 切换 OAuth ", AddProviderAction::ChooseOAuth, false),
+                (" 返回 ", AddProviderAction::Back, false),
+            ]
+        }
+        AddProviderStep::ApiKey
+            if crewrouter_setup && dialog.auth_mode == CrewAuthMode::OAuthDevice =>
+        {
+            let mut list = Vec::new();
+            if !dialog.oauth_waiting {
+                list.push((" 轮询状态 ", AddProviderAction::Next, true));
+            }
+            list.push((" 改用 API Key ", AddProviderAction::ChooseApiKey, false));
+            list.push((" 取消 ", AddProviderAction::Back, false));
+            list
+        }
+        _ => vec![
+            (" 下一步 ", AddProviderAction::Next, true),
+            (" 上一步 ", AddProviderAction::Back, false),
+        ],
+    };
+    let mut btn_x = actions_row.x.saturating_add(1);
+    for (label, action, primary) in buttons.drain(..) {
+        let w = label.width() as u16;
+        if btn_x.saturating_add(w) > actions_row.right() {
+            break;
+        }
+        let rect = Rect::new(btn_x, actions_row.y, w, 1);
+        hits.add_provider_actions.push((rect, action));
+        let hovered = pointer.is_some_and(|(col, row)| contains(rect, col, row));
+        let style = if hovered {
+            theme
+                .fg(theme.text)
+                .bg(theme.bg_select)
+                .add_modifier(Modifier::BOLD)
+        } else if primary {
+            theme
+                .fg(theme.accent)
+                .bg(theme.bg_raised)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme.fg(theme.text_dim).bg(theme.bg_raised)
+        };
+        frame.render_widget(Paragraph::new(label).style(style), rect);
+        btn_x = btn_x.saturating_add(w + 2);
+    }
+
     if let Some(err) = &dialog.error {
         frame.render_widget(
             Paragraph::new(err.clone())
                 .wrap(ratatui::widgets::Wrap { trim: true })
                 .style(theme.base().fg(theme.rust)),
+            hint_row,
+        );
+    } else if dialog.loading && dialog.step != AddProviderStep::Catalog {
+        let msg = if crewrouter_setup && dialog.auth_mode == CrewAuthMode::OAuthDevice {
+            format!("{} 正在请求 OAuth 授权…", spinner(tick))
+        } else {
+            format!("{} 正在连接 CrewRouter…", spinner(tick))
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(msg, theme.fg(theme.sage)))).style(theme.base()),
             hint_row,
         );
     } else {

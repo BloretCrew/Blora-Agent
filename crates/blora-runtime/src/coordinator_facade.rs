@@ -24,6 +24,10 @@ impl Runtime {
         self.store.list_sessions()
     }
 
+    pub fn prune_empty_sessions(&self, keep: Option<&SessionId>) -> Result<usize> {
+        self.store.prune_empty_sessions(keep)
+    }
+
     pub fn list_sessions_for_user(&self, user_id: Option<&str>) -> Result<Vec<SessionSummary>> {
         self.store.list_sessions_for_user(user_id)
     }

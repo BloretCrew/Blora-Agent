@@ -242,62 +242,6 @@ pub fn render_permission_dialog(
     hits
 }
 
-pub fn render_settings_page(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    model: &FrameModel<'_>,
-    dialog: &SettingsDialog,
-    theme: &Theme,
-    hits: &mut HitMap,
-) {
-    let inner = inset(area);
-    if inner.height < 4 || inner.width < 12 {
-        return;
-    }
-    let [header, rule, tabs, _, body, hint] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Min(4),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
-
-    let close_label = i18n::tr("settings.back", "[Esc 返回]");
-    let close_w = (close_label.width() as u16).min(header.width / 2);
-    let title_area = Rect::new(header.x, header.y, header.width.saturating_sub(close_w), 1);
-    let close_area = Rect::new(title_area.right(), header.y, close_w, 1);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("✦ ", theme.rose_bold()),
-            Span::styled(
-                i18n::tr("sidebar.settings", "设置"),
-                theme.fg(theme.text).add_modifier(Modifier::BOLD),
-            ),
-        ]))
-        .style(theme.base()),
-        title_area,
-    );
-    let close_hovered = model
-        .pointer
-        .is_some_and(|(col, row)| contains(close_area, col, row));
-    frame.render_widget(
-        Paragraph::new(close_label).style(if close_hovered {
-            theme
-                .fg(theme.rose)
-                .bg(theme.bg_select)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            theme.fg(theme.rose)
-        }),
-        close_area,
-    );
-    hits.traffic_lights[0] = Some(close_area);
-    render_rule(frame, rule, theme);
-    render_settings_body(frame, tabs, body, hint, model, dialog, theme, hits);
-}
-
 fn render_settings_body(
     frame: &mut Frame<'_>,
     tabs: Rect,
@@ -324,25 +268,32 @@ fn render_settings_body(
             height: tabs.height,
         };
         hits.settings_tabs.push((rect, index));
+        let selected = index == dialog.page;
         let tab_hovered = model
             .pointer
             .is_some_and(|(col, row)| contains(rect, col, row));
+        let fill = if selected {
+            theme.bg_select
+        } else if tab_hovered {
+            liquid::mix(theme.bg_raised, theme.bg_select, 0.5)
+        } else {
+            theme.bg_raised
+        };
+        let style = if selected {
+            theme.fg(theme.text).bg(fill).add_modifier(Modifier::BOLD)
+        } else {
+            theme.fg(theme.text_dim).bg(fill)
+        };
+        let marker = if selected { "▸ " } else { "  " };
+        let label_width = label.width() + marker.width();
+        let pad = usize::from(rect.width).saturating_sub(label_width) / 2;
         frame.render_widget(
-            Paragraph::new(if index == dialog.page {
-                format!("[ {label} ]")
-            } else {
-                format!("  {label}  ")
-            })
-            .style(if index == dialog.page {
-                theme
-                    .fg(theme.rose)
-                    .bg(theme.bg_select)
-                    .add_modifier(Modifier::BOLD)
-            } else if tab_hovered {
-                theme.fg(theme.text).bg(theme.bg_select)
-            } else {
-                theme.mute()
-            }),
+            Paragraph::new(Line::from(vec![
+                Span::styled(" ".repeat(pad), style),
+                Span::styled(marker, theme.fg(theme.accent).bg(fill)),
+                Span::styled((*label).to_owned(), style),
+            ]))
+            .style(Style::default().bg(fill)),
             rect,
         );
     }
@@ -352,13 +303,17 @@ fn render_settings_body(
         Some(limit) if limit > 0 => format!("{}K", limit / 1000),
         _ => "自动".to_owned(),
     };
+    let bool_label = |enabled: bool| {
+        if enabled {
+            "开启".to_owned()
+        } else {
+            "关闭".to_owned()
+        }
+    };
     let rows: Vec<(String, String)> = match dialog.page {
         0 => vec![
             (permission_label.to_owned(), permission_name.clone()),
-            (
-                "隐藏工具调用".to_owned(),
-                if model.hide_tools { "开启" } else { "关闭" }.to_owned(),
-            ),
+            ("隐藏工具调用".to_owned(), bool_label(model.hide_tools)),
             ("确认提示".to_owned(), "始终显示".to_owned()),
             ("终端标题".to_owned(), "启用".to_owned()),
             ("首次使用引导".to_owned(), "打开".to_owned()),
@@ -368,42 +323,47 @@ fn render_settings_body(
             ("配色模式".to_owned(), theme::scheme().as_str().to_owned()),
             (
                 "减少编辑器动画".to_owned(),
-                if model.right_panel.is_some_and(|panel| panel.reduce_motion) {
-                    "开启"
-                } else {
-                    "关闭"
-                }
-                .to_owned(),
+                bool_label(model.right_panel.is_some_and(|panel| panel.reduce_motion)),
             ),
             ("界面语言".to_owned(), "简体中文".to_owned()),
+            ("消息角色标记".to_owned(), bool_label(model.message_roles)),
             (
-                "消息角色标记".to_owned(),
-                if model.message_roles {
-                    "开启"
-                } else {
-                    "关闭"
-                }
-                .to_owned(),
+                "专注模式 (收起侧栏)".to_owned(),
+                bool_label(crate::settings::focus_mode()),
+            ),
+            (
+                "用户消息底色".to_owned(),
+                bool_label(crate::settings::user_message_tint()),
+            ),
+            (
+                "Markdown 块间距".to_owned(),
+                bool_label(crate::settings::markdown_block_spacing()),
+            ),
+            (
+                "隐藏空会话".to_owned(),
+                bool_label(crate::settings::hide_empty_sessions()),
+            ),
+            (
+                "信息栏进度条".to_owned(),
+                bool_label(crate::settings::info_panel_bars()),
             ),
         ],
         2 => vec![
             (
                 "供应商".to_owned(),
                 if model.provider.is_empty() {
-                    "默认"
+                    "默认".to_owned()
                 } else {
-                    model.provider
-                }
-                .to_owned(),
+                    model.provider.to_owned()
+                },
             ),
             (
                 "模型".to_owned(),
                 if model.model.is_empty() {
-                    "默认"
+                    "默认".to_owned()
                 } else {
-                    model.model
-                }
-                .to_owned(),
+                    model.model.to_owned()
+                },
             ),
             ("上下文窗口".to_owned(), context_label.clone()),
             ("响应方式".to_owned(), "流式".to_owned()),
@@ -485,7 +445,7 @@ fn render_settings_body(
         ];
         if selected {
             let suffix = match (dialog.page, index) {
-                (0, 0..=1) | (1, 0..=2 | 4) => Some("  ‹ ›"),
+                (0, 0..=1) | (1, 0..=2 | 4..=9) => Some("  ‹ ›"),
                 (0, 4) => Some("  Enter ↗"),
                 (2, 0..=1) if value != "默认" => Some("  ← 重置"),
                 (3, 5..=8) if dialog.daemon.available => Some("  Enter"),
@@ -531,13 +491,97 @@ pub fn render_settings_dialog(
     if dialog.minimized {
         return hits;
     }
-    let [_, tabs, body, hint] = Layout::vertical([
+    let [_, tabs, _, body, hint] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(4),
         Constraint::Length(1),
     ])
     .areas(inner);
+    let body = Rect::new(
+        body.x.saturating_add(1),
+        body.y,
+        body.width.saturating_sub(2),
+        body.height,
+    );
     render_settings_body(frame, tabs, body, hint, model, dialog, theme, &mut hits);
     hits
+}
+
+pub fn render_exit_confirm_dialog(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    pointer: Option<(u16, u16)>,
+    selected: usize,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let Some(modal) = dialog_outer(area, 58, 11, false, false) else {
+        return;
+    };
+    hits.modal = true;
+    hits.modal_area = Some(modal);
+    let inner = paint_dialog_frame(frame, modal, "退出确认", pointer, theme, hits);
+    if inner.height < 5 {
+        return;
+    }
+    let [_, prompt_row, _, options_area, hint_row] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let inset = |rect: Rect| {
+        Rect::new(
+            rect.x.saturating_add(1),
+            rect.y,
+            rect.width.saturating_sub(2),
+            rect.height,
+        )
+    };
+    frame.render_widget(
+        Paragraph::new("当前仍有任务正在运行，请选择退出方式：").style(theme.base()),
+        inset(prompt_row),
+    );
+    let options = [
+        ("1", "取消当前运行并退出"),
+        ("2", "保留后台运行并退出"),
+        ("3", "留在当前界面"),
+    ];
+    let rows = split_n_rows(inset(options_area), options.len() as u16);
+    for (index, (key_label, text)) in options.iter().enumerate() {
+        let Some(rect) = rows.get(index).copied() else {
+            break;
+        };
+        if rect.height == 0 {
+            continue;
+        }
+        hits.exit_confirm_rows.push((rect, index));
+        let hovered = pointer.is_some_and(|(col, row)| contains(rect, col, row));
+        let active = index == selected;
+        let fill = if active || hovered {
+            theme.base().bg(theme.bg_select)
+        } else {
+            theme.base()
+        };
+        let marker = if active || hovered { "❯ " } else { "  " };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(marker, theme.fg(theme.rose)),
+                Span::styled(format!("{key_label}  "), theme.fg(theme.accent)),
+                Span::styled((*text).to_owned(), theme.fg(theme.text)),
+            ]))
+            .style(fill),
+            rect,
+        );
+    }
+    let hint_text = "↑↓ 选择 · Enter 确认 · 1/2/3 快捷 · Esc 取消";
+    let pad = usize::from(hint_row.width).saturating_sub(hint_text.width()) / 2;
+    frame.render_widget(
+        Paragraph::new(format!("{}{hint_text}", " ".repeat(pad))).style(theme.mute()),
+        hint_row,
+    );
 }

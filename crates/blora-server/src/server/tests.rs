@@ -151,6 +151,7 @@ impl OAuthHarness {
             control_token: None,
             daemon_mode: false,
             stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -474,6 +475,7 @@ async fn daemon_control_routes_require_token_and_stop_gracefully() {
         control_token: Some("private-test-token".to_owned()),
         daemon_mode: true,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
     };
     let router = app(state);
     let response = daemon_status(State(h.state.clone()), HttpHeaderMap::new()).await;
@@ -556,6 +558,7 @@ fn shutdown_test_state(
         control_token: Some("private-test-token".to_owned()),
         daemon_mode: true,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
     }
 }
 
@@ -652,6 +655,7 @@ async fn agent_cancel_route_distinguishes_requested_and_terminal() {
         control_token: None,
         daemon_mode: false,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
     };
     let workspace = state.workspace.to_string_lossy().into_owned();
     let parent = state
@@ -1261,6 +1265,7 @@ async fn daemon_projection_marks_interrupted_ledger_run_without_rewriting_events
         control_token: Some("recovery-token".to_owned()),
         daemon_mode: true,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
     };
     let daemon_json = to_json(&daemon_state, &session_id).unwrap_or_else(|err| panic!("{}", err.0));
     assert_eq!(daemon_json.run_status.as_deref(), Some("interrupted"));
@@ -1436,6 +1441,7 @@ async fn interrupted_pending_approval_is_visible_but_cannot_be_resolved() {
         control_token: Some("approval-recovery-token".to_owned()),
         daemon_mode: true,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
     };
     let daemon_harness = OAuthHarness::with_state(daemon_state).await;
     let (list_status, _, list_body) = daemon_harness
@@ -2269,6 +2275,7 @@ async fn daemon_mode_requires_bearer_token_for_session_api() {
         control_token: Some("daemon-test-token".to_owned()),
         daemon_mode: true,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
     };
     let harness = OAuthHarness::with_state(state).await;
     assert_eq!(harness.request("/api/sessions", "", None, "").await.0, 401);
@@ -2368,6 +2375,7 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
         control_token: Some("prefs-test-token".to_owned()),
         daemon_mode: true,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
     };
     let harness = OAuthHarness::with_state(state).await;
     assert_eq!(
@@ -3906,6 +3914,7 @@ async fn session_client_leases_cover_two_clients_and_atomic_last_leave() {
         control_token: None,
         daemon_mode: false,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
     };
     let h = OAuthHarness::with_state(state).await;
     let (s1, _, c1) = h
@@ -4107,6 +4116,7 @@ async fn event_history_is_bounded_and_ordered() {
         control_token: None,
         daemon_mode: false,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
     };
     let h = OAuthHarness::with_state(state).await;
     let (status, _, page) = h
@@ -4667,6 +4677,7 @@ async fn http_serves_css_and_sessions() {
         control_token: None,
         daemon_mode: false,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

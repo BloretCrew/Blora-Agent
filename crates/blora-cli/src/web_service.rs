@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::port_conflict::{self, Choice};
 use blora_runtime::Runtime;
 use tokio::net::TcpListener;
 
@@ -33,7 +34,19 @@ pub(super) fn serve(
     let addr: SocketAddr = bind.parse()?;
     check_bind(addr, require_auth)?;
     let rt = tokio::runtime::Runtime::new()?;
-    let listener = rt.block_on(bind_listener(addr, !require_auth))?;
+    let listener = if require_auth {
+        rt.block_on(TcpListener::bind(addr))?
+    } else {
+        match bind_web_listener(addr, &rt)? {
+            BoundWeb::Listener(listener) => listener,
+            BoundWeb::Existing => {
+                let url = format!("http://{addr}");
+                println!("Blora Agent web: {url}  (已有服务)");
+                blora_runtime::open_url(&url);
+                return Ok(());
+            }
+        }
+    };
     let bound_addr = listener.local_addr()?;
     let url = format!("http://{bound_addr}");
     if require_auth {
@@ -51,28 +64,54 @@ pub(super) fn serve(
     Ok(())
 }
 
-/// Bind the requested address. For the single-user web UI, fall back to an
-/// OS-assigned port when the requested one is already taken so a second
-/// `blora --web` still starts and prints its actual URL.
-async fn bind_listener(
+pub(super) enum BoundWeb {
+    Listener(TcpListener),
+    Existing,
+}
+
+/// Bind the single-user web address. If it is taken, ask what to do: release
+/// the port, pick an OS-assigned port (the default), or open the existing
+/// service.
+fn bind_web_listener(
     addr: SocketAddr,
-    random_port_on_conflict: bool,
-) -> std::io::Result<TcpListener> {
-    match TcpListener::bind(addr).await {
-        Ok(listener) => Ok(listener),
-        Err(error)
-            if random_port_on_conflict
-                && addr.port() != 0
-                && error.kind() == ErrorKind::AddrInUse =>
-        {
-            let listener = TcpListener::bind(SocketAddr::new(addr.ip(), 0)).await?;
-            eprintln!(
-                "Blora Agent web: {addr} is already in use; using {} instead",
-                listener.local_addr()?
-            );
-            Ok(listener)
+    rt: &tokio::runtime::Runtime,
+) -> Result<BoundWeb, Box<dyn std::error::Error>> {
+    bind_web_listener_with(addr, rt, || port_conflict::choose(addr))
+}
+
+fn bind_web_listener_with<F>(
+    addr: SocketAddr,
+    rt: &tokio::runtime::Runtime,
+    mut choose: F,
+) -> Result<BoundWeb, Box<dyn std::error::Error>>
+where
+    F: FnMut() -> Choice,
+{
+    loop {
+        match rt.block_on(TcpListener::bind(addr)) {
+            Ok(listener) => return Ok(BoundWeb::Listener(listener)),
+            Err(error) if addr.port() != 0 && error.kind() == ErrorKind::AddrInUse => {
+                match choose() {
+                    Choice::Release => match port_conflict::release(addr) {
+                        Ok(pid) => {
+                            eprintln!("Blora Agent web: 已结束进程 {pid}，正在重试 {addr}");
+                        }
+                        Err(error) => eprintln!("Blora Agent web: 释放端口失败：{error}"),
+                    },
+                    Choice::Random => {
+                        let listener =
+                            rt.block_on(TcpListener::bind(SocketAddr::new(addr.ip(), 0)))?;
+                        eprintln!(
+                            "Blora Agent web: {addr} 已被占用；改用 {}",
+                            listener.local_addr()?
+                        );
+                        return Ok(BoundWeb::Listener(listener));
+                    }
+                    Choice::OpenExisting => return Ok(BoundWeb::Existing),
+                }
+            }
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -136,30 +175,37 @@ pub(super) fn serve_gateway(
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_listener, check_bind};
-    use std::io::ErrorKind;
+    use super::{BoundWeb, bind_web_listener_with, check_bind};
+    use crate::port_conflict::Choice;
     use std::net::SocketAddr;
 
-    #[tokio::test]
-    async fn occupied_web_port_falls_back_to_an_os_assigned_port() {
+    #[test]
+    fn occupied_web_port_uses_an_os_assigned_port_by_default() {
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = occupied.local_addr().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
 
-        let listener = bind_listener(addr, true).await.unwrap();
+        let BoundWeb::Listener(listener) =
+            bind_web_listener_with(addr, &rt, || Choice::Random).unwrap()
+        else {
+            panic!("expected a new listener");
+        };
         let bound = listener.local_addr().unwrap();
 
         assert_eq!(bound.ip(), addr.ip());
         assert_ne!(bound.port(), addr.port());
     }
 
-    #[tokio::test]
-    async fn gateway_conflict_keeps_the_requested_port() {
+    #[test]
+    fn force_open_leaves_the_existing_service_alone() {
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = occupied.local_addr().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
 
-        let error = bind_listener(addr, false).await.unwrap_err();
-
-        assert_eq!(error.kind(), ErrorKind::AddrInUse);
+        assert!(matches!(
+            bind_web_listener_with(addr, &rt, || Choice::OpenExisting).unwrap(),
+            BoundWeb::Existing
+        ));
     }
 
     #[test]

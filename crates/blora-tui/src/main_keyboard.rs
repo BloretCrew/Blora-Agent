@@ -32,6 +32,8 @@ pub(super) enum GlobalShortcut {
     NewSession,
     OpenSlashMenu,
     NextPermissionMode,
+    ToggleInfoPanel,
+    OpenSessionPicker,
 }
 
 /// Global shortcuts are resolved before dialog and composer routing.
@@ -42,6 +44,12 @@ pub(super) fn global_shortcut(
 ) -> Option<GlobalShortcut> {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
         return (top_dialog.is_none()).then_some(GlobalShortcut::NewSession);
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('i') {
+        return (top_dialog.is_none()).then_some(GlobalShortcut::ToggleInfoPanel);
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+        return (top_dialog.is_none()).then_some(GlobalShortcut::OpenSessionPicker);
     }
     if slash::open_action(
         input,
@@ -64,7 +72,10 @@ pub(super) fn apply_global_shortcut(
     status: &mut String,
 ) -> bool {
     match action {
-        GlobalShortcut::NewSession | GlobalShortcut::OpenSlashMenu => false,
+        GlobalShortcut::NewSession
+        | GlobalShortcut::OpenSlashMenu
+        | GlobalShortcut::ToggleInfoPanel
+        | GlobalShortcut::OpenSessionPicker => false,
         GlobalShortcut::NextPermissionMode => {
             let Some(next) =
                 input_routing::next_main_permission_mode(top_dialog, key, *permission_mode)
@@ -116,6 +127,7 @@ pub(super) struct KeyboardModalPresence<'a> {
     pub tool_dialog: &'a mut Option<view::ToolDialog>,
     pub add_provider_dialog: &'a mut Option<view::AddProviderDialog>,
     pub theme_dialog: &'a mut Option<view::ThemeDialog>,
+    pub connect_dialog: &'a mut Option<view::ConnectDialog>,
     pub provider_dialog: &'a mut Option<view::ProviderDialog>,
     pub context_dialog: &'a mut Option<view::ContextDialog>,
     pub settings_dialog: &'a mut Option<view::SettingsDialog>,
@@ -355,24 +367,40 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
             context.modal_presence.theme_dialog,
             context.values.status,
         ) => {}
+        _ if crate::connect_wizard::dispatch_key(
+            top_dialog,
+            context.modal_presence.connect_dialog,
+            key,
+            context.values.status,
+            None,
+        ) => {}
         code if let Some(action) = settings::InputAction::key(code)
-            && settings::dispatch_input(
-                action,
-                top_dialog,
-                context.modal_presence.settings_dialog,
-                context.modal_presence.dialog_stack,
-                context.modal_presence.onboarding,
-                context.runtime,
-                settings::Values {
-                    reduce_motion: context.values.reduce_motion,
-                    message_roles: context.values.message_roles,
-                    permission: context.values.permission_mode,
-                    hide_tools: context.values.hide_tools,
-                    model: context.values.model,
-                    provider: context.values.provider,
-                },
-                context.values.status,
-            ) => {}
+            && {
+                let was_focus = settings::focus_mode();
+                let handled = settings::dispatch_input(
+                    action,
+                    top_dialog,
+                    context.modal_presence.settings_dialog,
+                    context.modal_presence.dialog_stack,
+                    context.modal_presence.onboarding,
+                    context.runtime,
+                    settings::Values {
+                        reduce_motion: context.values.reduce_motion,
+                        message_roles: context.values.message_roles,
+                        permission: context.values.permission_mode,
+                        hide_tools: context.values.hide_tools,
+                        model: context.values.model,
+                        provider: context.values.provider,
+                    },
+                    context.values.status,
+                );
+                let now_focus = settings::focus_mode();
+                if now_focus != was_focus {
+                    context.sidebar.collapsed = now_focus;
+                    context.right_panel.set_collapsed(now_focus);
+                }
+                handled
+            } => {}
         KeyCode::Up | KeyCode::Down if top_dialog.is_none() => {
             conversation::dispatch_main_navigation(
                 conversation::MainNavigation {
@@ -576,7 +604,7 @@ fn dispatch_add_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_
                 context.values.model,
                 context.modal_presence.provider_dialog,
                 context.values.logged_in,
-                context.runtime,
+                Some(context.runtime),
                 context.session_id,
             );
             *context.modal_presence.add_provider_dialog = None;

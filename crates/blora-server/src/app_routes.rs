@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::{
-    AppState, agents_api, assets, attachments, auth_api, auth_policy, client_state_api, daemon_api,
-    marketplace_api, process_api, run_controls, session_clients, session_collection,
+    AppState, agents_api, assets, attachments, auth_api, auth_policy, client_state_api, connector,
+    daemon_api, marketplace_api, process_api, run_controls, session_clients, session_collection,
     session_controls, session_events, session_lifecycle_api, session_runs, system_api, tasks_api,
     teams_api, usage_api, websocket, workbench,
 };
@@ -15,6 +15,7 @@ use axum::Router;
 pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
     Router::new()
         .merge(workbench::routes())
+        .merge(connector::routes())
         .route(
             "/health",
             get(move || system_api::health(instance_id.clone())),

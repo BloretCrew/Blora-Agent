@@ -222,3 +222,76 @@ pub fn blend_region(buffer: &mut ratatui::buffer::Buffer, area: Rect, retain: f6
         }
     }
 }
+
+/// Composite `source` over `target` with opacity `alpha` (`0.0` = transparent, `1.0` = opaque).
+pub fn composite_fade(
+    source: &ratatui::buffer::Buffer,
+    target: &mut ratatui::buffer::Buffer,
+    alpha: f64,
+    theme: &Theme,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.01 {
+        return;
+    }
+    if alpha >= 0.999 {
+        copy_region(source, target);
+        return;
+    }
+    let default_fg = if theme.text == Color::Reset {
+        Color::Rgb(32, 32, 32)
+    } else {
+        theme.text
+    };
+    let default_bg = if theme.bg == Color::Reset {
+        Color::Rgb(250, 250, 250)
+    } else {
+        theme.bg
+    };
+    let lerp = |a: (u8, u8, u8), b: (u8, u8, u8), t: f64| -> Color {
+        let mix = |x: u8, y: u8| (f64::from(x) + (f64::from(y) - f64::from(x)) * t).round() as u8;
+        Color::Rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+    };
+    let normalize = |cell: &ratatui::buffer::Cell| {
+        let (fg, bg) = if cell.modifier.contains(Modifier::REVERSED) {
+            (cell.bg, cell.fg)
+        } else {
+            (cell.fg, cell.bg)
+        };
+        (color_rgb(fg, default_fg), color_rgb(bg, default_bg))
+    };
+    let overlap = source.area.intersection(target.area);
+    for y in overlap.y..overlap.bottom() {
+        for x in overlap.x..overlap.right() {
+            let src = &source[(x, y)];
+            let (src_fg, src_bg) = normalize(src);
+            let dst = &mut target[(x, y)];
+            let (dst_fg, dst_bg) = normalize(dst);
+            let out_bg = lerp(dst_bg, src_bg, alpha);
+            let out_bg_rgb = color_rgb(out_bg, default_bg);
+            if src.symbol() == " " {
+                if dst.symbol() != " " && alpha < 0.85 {
+                    dst.fg = lerp(out_bg_rgb, dst_fg, 1.0 - alpha);
+                    dst.bg = out_bg;
+                    dst.modifier.remove(Modifier::REVERSED | Modifier::BOLD);
+                } else {
+                    *dst = src.clone();
+                    dst.bg = out_bg;
+                    dst.modifier.remove(Modifier::REVERSED);
+                }
+            } else if alpha < 0.12 {
+                dst.fg = lerp(out_bg_rgb, dst_fg, 1.0 - alpha);
+                dst.bg = out_bg;
+                dst.modifier.remove(Modifier::REVERSED | Modifier::BOLD);
+            } else {
+                *dst = src.clone();
+                dst.bg = out_bg;
+                dst.fg = lerp(out_bg_rgb, src_fg, alpha);
+                dst.modifier.remove(Modifier::REVERSED);
+                if alpha < 0.5 {
+                    dst.modifier.remove(Modifier::BOLD);
+                }
+            }
+        }
+    }
+}

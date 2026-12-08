@@ -43,7 +43,7 @@ pub(crate) fn render_layer(
         let width = label.width() as u16;
         if width > 0 && rect.height > 2 {
             frame.render_widget(
-                Paragraph::new(Line::from(label)).style(theme.mute().bg(theme.glass)),
+                Paragraph::new(Line::from(label)).style(theme.mute()),
                 Rect::new(rect.right().saturating_sub(width + 3), rect.y + 1, width, 1),
             );
         }

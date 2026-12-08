@@ -83,3 +83,31 @@ fn search_models_reads_documented_page_and_preserves_user_scope_fields() {
     assert!(page.models[0].is_hidden);
     assert_eq!(page.models[0].team_name, "Personal");
 }
+
+#[test]
+fn device_authorize_sends_origin_and_referer_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let expected_origin = format!("origin: {base}");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 4096];
+        let n = stream.read(&mut request).unwrap();
+        let head = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
+        assert!(head.contains(&expected_origin), "{head}");
+        assert!(head.contains("referer: http://"), "{head}");
+        let body = r#"{"device_code":"dev_1","user_code":"ABCD-1234","verification_uri":"http://example/verify","verification_uri_complete":"http://example/verify?code=ABCD-1234","expires_in":600,"interval":5}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    let code = request_device_code(&base).unwrap();
+    server.join().unwrap();
+    assert_eq!(code.device_code, "dev_1");
+    assert_eq!(code.user_code, "ABCD-1234");
+}

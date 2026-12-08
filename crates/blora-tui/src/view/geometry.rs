@@ -27,17 +27,27 @@ pub(crate) fn dialog_outer(
     if area.width < 20 || area.height < 3 {
         return None;
     }
+    let max_h = if area.height >= 20 {
+        area.height.saturating_sub(4)
+    } else {
+        area.height.saturating_sub(2)
+    };
+    let max_w = if area.width >= 60 {
+        area.width.saturating_sub(6)
+    } else {
+        area.width.saturating_sub(4)
+    };
     let height = if minimized {
         3.min(area.height)
     } else if fullscreen {
         area.height.saturating_sub(2).max(5).min(area.height)
     } else {
-        compact_height.min(area.height.saturating_sub(2)).max(5)
+        compact_height.min(max_h).max(5)
     };
     let width = if fullscreen {
         area.width.saturating_sub(2).max(20).min(area.width)
     } else {
-        compact_width.clamp(24, area.width.saturating_sub(4).max(24))
+        compact_width.clamp(24, max_w.max(24))
     };
     let [_, frame_x, _] = Layout::horizontal([
         Constraint::Min(0),

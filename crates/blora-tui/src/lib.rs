@@ -78,6 +78,7 @@ mod slash_commands;
 mod slash_support;
 pub(crate) use slash_commands::split_slash;
 use slash_commands::{SlashContext, slash};
+mod connect_wizard;
 mod terminal_session;
 mod theme;
 mod theme_dialog;
@@ -134,6 +135,7 @@ fn run_main(
     let mut provider_dialog: Option<view::ProviderDialog> = None;
     let mut add_provider_dialog: Option<view::AddProviderDialog> = None;
     let mut theme_dialog: Option<view::ThemeDialog> = None;
+    let mut connect_dialog: Option<view::ConnectDialog> = None;
     let mut settings_dialog: Option<view::SettingsDialog> = None;
     let mut harness_dialog: Option<view::HarnessDialog> = None;
     let mut permission_dialog: Option<view::PermissionDialog> = None;
@@ -151,7 +153,7 @@ fn run_main(
     let mut provider_jobs = provider_jobs::ProviderJobs::default();
     // PassPort user token of the logged-in user; drives the default provider.
     let mut passport_user_token: Option<String> = None;
-    let mut passport_username = String::from("you");
+    let mut passport_username = provider_dialog::fallback_username(workspace);
     let mut passport_needs_login = true;
     let mut passport_startup_error = None;
     let preferences: &dyn display_preferences::DisplayPreferencesBackend =
@@ -165,7 +167,9 @@ fn run_main(
     if let Some(runtime) = runtime {
         let startup = startup_passport(runtime);
         passport_user_token = startup.token;
-        passport_username = startup.username;
+        if passport_user_token.is_some() {
+            passport_username = startup.username;
+        }
         passport_startup_error = startup.error;
         // Do not start an interactive login on every TUI launch. An expired
         // access token is reported as unavailable; the user can run /login.
@@ -176,7 +180,6 @@ fn run_main(
     let mut onboarding = if let Some(runtime) = runtime {
         onboarding::initialize(runtime, passport_user_token.is_some())?
     } else {
-        passport_username = "daemon".to_owned();
         None
     };
     if onboarding.is_some() {
@@ -296,11 +299,23 @@ fn run_main(
             } else {
                 refresh_sessions_from(picker_backend, &mut sessions, &mut index);
             }
-            provider_jobs.drain(
+            if let Some(saved) = provider_jobs.drain(
                 scope,
                 add_provider_dialog.as_mut(),
                 provider_dialog.as_mut(),
-            );
+            ) {
+                status = accept_saved_provider(
+                    saved,
+                    &mut provider_override,
+                    &mut model_override,
+                    &mut provider_dialog,
+                    passport_user_token.is_some(),
+                    runtime,
+                    sessions.get(index).map(|s| &s.id),
+                );
+                add_provider_dialog = None;
+                needs_redraw = true;
+            }
             session_picker::poll_picker_job(
                 &session_coordinator,
                 scope,
@@ -337,6 +352,7 @@ fn run_main(
                 passport: passport_dialog.is_some(),
                 add_provider: add_provider_dialog.is_some(),
                 theme: theme_dialog.is_some(),
+                connect: connect_dialog.is_some(),
                 provider: provider_dialog.is_some(),
                 context: context_dialog.is_some(),
                 harness: harness_dialog.is_some(),
@@ -537,6 +553,7 @@ fn run_main(
                                 provider_dialog: provider_dialog.as_ref(),
                                 add_provider_dialog: add_provider_dialog.as_ref(),
                                 theme_dialog: theme_dialog.as_ref(),
+                                connect_dialog: connect_dialog.as_ref(),
                                 settings_dialog: settings_dialog.as_ref(),
                                 harness_dialog: harness_dialog.as_ref(),
                                 permission_dialog: permission_dialog.as_ref(),
@@ -573,6 +590,17 @@ fn run_main(
                             &passport_username,
                             passport_user_token.is_some(),
                         );
+                        if let Some(selected) = daemon_ui.confirm_exit() {
+                            let theme = theme::Theme::current();
+                            view::render_exit_confirm_dialog(
+                                frame,
+                                frame.area(),
+                                pointer,
+                                selected,
+                                &theme,
+                                &mut hits,
+                            );
+                        }
                     })
                     .map_err(blora_types::BloraError::exec)?;
                 needs_redraw = false;
@@ -735,10 +763,16 @@ fn run_main(
                                 top_dialog,
                                 dialog_stack: &mut dialog_stack,
                                 settings_dialog: &mut settings_dialog,
+                                provider_dialog: &mut provider_dialog,
+                                add_dialog: &mut add_provider_dialog,
+                                provider_jobs: &mut provider_jobs,
+                                scope,
                                 theme_dialog: &mut theme_dialog,
+                                connect_dialog: &mut connect_dialog,
                                 permission_dialog: &mut permission_dialog,
                                 harness_dialog: &mut harness_dialog,
                                 onboarding: &mut onboarding,
+                                logged_in,
                                 preferences: client.as_ref().expect("daemon client"),
                                 reduce_motion: &mut reduce_motion,
                                 message_roles: &mut message_roles,
@@ -856,14 +890,18 @@ fn run_main(
                         {
                             match action {
                                 main_keyboard::GlobalShortcut::NewSession => {
-                                    session_lifecycle::create_new_session(
-                                        runtime,
-                                        picker_backend,
-                                        &active_workspace,
-                                        &mut sessions,
-                                        &mut index,
-                                        &mut status,
-                                    );
+                                    if view::is_empty_session(projection, sessions.get(index)) {
+                                        status = "当前已是新对话".to_owned();
+                                    } else {
+                                        session_lifecycle::create_new_session(
+                                            runtime,
+                                            picker_backend,
+                                            &active_workspace,
+                                            &mut sessions,
+                                            &mut index,
+                                            &mut status,
+                                        );
+                                    }
                                 }
                                 main_keyboard::GlobalShortcut::OpenSlashMenu => {
                                     slash::open(&mut input, &mut slash_selected);
@@ -875,6 +913,16 @@ fn run_main(
                                         &key,
                                         &mut permission_mode,
                                         &mut status,
+                                    );
+                                }
+                                main_keyboard::GlobalShortcut::ToggleInfoPanel => {
+                                    let (w, h) = crossterm::terminal::size().unwrap_or((124, 24));
+                                    right_panel.toggle_info_in(&sidebar, w, h);
+                                }
+                                main_keyboard::GlobalShortcut::OpenSessionPicker => {
+                                    dialog_stack.activate(dialogs::DialogId::Session);
+                                    session_picker = Some(
+                                        session_coordinator.open(&sessions, session_id.as_ref()),
                                     );
                                 }
                             }
@@ -914,6 +962,7 @@ fn run_main(
                                 tool_dialog: &mut tool_dialog,
                                 add_provider_dialog: &mut add_provider_dialog,
                                 theme_dialog: &mut theme_dialog,
+                                connect_dialog: &mut connect_dialog,
                                 provider_dialog: &mut provider_dialog,
                                 context_dialog: &mut context_dialog,
                                 settings_dialog: &mut settings_dialog,
@@ -1115,6 +1164,7 @@ fn run_main(
                                     settings_dialog: &mut settings_dialog,
                                     onboarding: &mut onboarding,
                                     theme_dialog: &mut theme_dialog,
+                                    connect_dialog: &mut connect_dialog,
                                     provider_dialog: &mut provider_dialog,
                                     add_provider_dialog: &mut add_provider_dialog,
                                     provider_jobs: &mut provider_jobs,
@@ -1184,6 +1234,12 @@ fn run_main(
                                 model: &mut model_override,
                                 provider: &mut provider_override,
                             });
+                            if matches!(outcome, slash_outcome::SlashOutcome::SessionPicker) {
+                                dialog_stack.activate(dialogs::DialogId::Session);
+                                session_picker =
+                                    Some(session_coordinator.open(&sessions, session_id.as_ref()));
+                                continue;
+                            }
                             let guard_allowed =
                                 if matches!(outcome, slash_outcome::SlashOutcome::Quit) {
                                     if matches!(source, foreground_run::SubmitSource::Mouse) {
@@ -1208,6 +1264,7 @@ fn run_main(
                                     model_override: &model_override,
                                     logged_in,
                                     theme_dialog: &mut theme_dialog,
+                                    connect_dialog: &mut connect_dialog,
                                     passport_user_token: &mut passport_user_token,
                                     passport_username: &mut passport_username,
                                     passport_needs_login: &mut passport_needs_login,
@@ -1221,6 +1278,21 @@ fn run_main(
                             }
                         }
                     } else {
+                        if let Some(active_id) = session_id.as_ref()
+                            && let Some(summary) = sessions.get_mut(index)
+                            && summary
+                                .title
+                                .as_deref()
+                                .is_none_or(|t| t.trim().is_empty() || t.trim() == "tui")
+                            && let Some(short_title) = view::fallback_title_from_text(&input)
+                        {
+                            if runtime
+                                .set_session_title(active_id, &short_title, true)
+                                .is_ok()
+                            {
+                                summary.title = Some(short_title);
+                            }
+                        }
                         let outcome = foreground.submit(
                             scope,
                             runtime,

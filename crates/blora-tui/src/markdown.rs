@@ -9,6 +9,17 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Theme;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    Paragraph,
+    Heading,
+    List,
+    Code,
+    Table,
+    Quote,
+    Hr,
+}
+
 /// Render Markdown into wrapped transcript body lines (already indented).
 #[must_use]
 pub fn render(text: &str, width: usize, needle: Option<&str>, theme: &Theme) -> Vec<Line<'static>> {
@@ -18,25 +29,56 @@ pub fn render(text: &str, width: usize, needle: Option<&str>, theme: &Theme) -> 
     let mut fence_buf: Vec<String> = Vec::new();
     let mut table_buf: Vec<String> = Vec::new();
     let mut paragraph: Vec<String> = Vec::new();
+    let mut last_block: Option<BlockKind> = None;
 
-    let flush_para = |out: &mut Vec<Line<'static>>, paragraph: &mut Vec<String>| {
+    let push_block = |out: &mut Vec<Line<'static>>,
+                      last_block: &mut Option<BlockKind>,
+                      kind: BlockKind,
+                      lines: Vec<Line<'static>>| {
+        if lines.is_empty() {
+            return;
+        }
+        let compact_same = matches!(
+            (*last_block, kind),
+            (Some(BlockKind::List), BlockKind::List) | (Some(BlockKind::Quote), BlockKind::Quote)
+        );
+        if crate::settings::markdown_block_spacing() && !out.is_empty() && !compact_same {
+            out.push(indent_line(Vec::new(), theme));
+        }
+        out.extend(lines);
+        *last_block = Some(kind);
+    };
+
+    let flush_para = |out: &mut Vec<Line<'static>>,
+                      last_block: &mut Option<BlockKind>,
+                      paragraph: &mut Vec<String>| {
         if paragraph.is_empty() {
             return;
         }
         let joined = paragraph.join("\n");
         paragraph.clear();
-        out.extend(render_block(&joined, width, needle, theme));
+        push_block(
+            out,
+            last_block,
+            BlockKind::Paragraph,
+            render_block(&joined, width, needle, theme),
+        );
     };
 
     for raw in text.split('\n') {
         let trimmed = raw.trim_end();
         if let Some(rest) = fence_marker(trimmed) {
             if in_fence {
-                out.extend(render_code_block(&fence_buf, width, needle, theme));
+                push_block(
+                    &mut out,
+                    &mut last_block,
+                    BlockKind::Code,
+                    render_code_block(&fence_buf, width, needle, theme),
+                );
                 fence_buf.clear();
                 in_fence = false;
             } else {
-                flush_para(&mut out, &mut paragraph);
+                flush_para(&mut out, &mut last_block, &mut paragraph);
                 let _lang = rest.trim();
                 in_fence = true;
             }
@@ -47,15 +89,20 @@ pub fn render(text: &str, width: usize, needle: Option<&str>, theme: &Theme) -> 
             continue;
         }
         if is_table_line(trimmed) {
-            flush_para(&mut out, &mut paragraph);
+            flush_para(&mut out, &mut last_block, &mut paragraph);
             table_buf.push(trimmed.to_owned());
             continue;
         }
         if !table_buf.is_empty() {
-            out.extend(flush_table(&mut table_buf, width, needle, theme));
+            push_block(
+                &mut out,
+                &mut last_block,
+                BlockKind::Table,
+                flush_table(&mut table_buf, width, needle, theme),
+            );
         }
         if trimmed.trim().is_empty() {
-            flush_para(&mut out, &mut paragraph);
+            flush_para(&mut out, &mut last_block, &mut paragraph);
             continue;
         }
         if heading_level(trimmed).is_some()
@@ -63,19 +110,43 @@ pub fn render(text: &str, width: usize, needle: Option<&str>, theme: &Theme) -> 
             || list_prefix(trimmed).is_some()
             || trimmed.starts_with('>')
         {
-            flush_para(&mut out, &mut paragraph);
-            out.extend(render_block(trimmed, width, needle, theme));
+            flush_para(&mut out, &mut last_block, &mut paragraph);
+            let kind = if heading_level(trimmed).is_some() {
+                BlockKind::Heading
+            } else if is_hr(trimmed) {
+                BlockKind::Hr
+            } else if list_prefix(trimmed).is_some() {
+                BlockKind::List
+            } else {
+                BlockKind::Quote
+            };
+            push_block(
+                &mut out,
+                &mut last_block,
+                kind,
+                render_block(trimmed, width, needle, theme),
+            );
             continue;
         }
         paragraph.push(trimmed.to_owned());
     }
     if in_fence {
-        out.extend(render_code_block(&fence_buf, width, needle, theme));
+        push_block(
+            &mut out,
+            &mut last_block,
+            BlockKind::Code,
+            render_code_block(&fence_buf, width, needle, theme),
+        );
     }
     if !table_buf.is_empty() {
-        out.extend(flush_table(&mut table_buf, width, needle, theme));
+        push_block(
+            &mut out,
+            &mut last_block,
+            BlockKind::Table,
+            flush_table(&mut table_buf, width, needle, theme),
+        );
     }
-    flush_para(&mut out, &mut paragraph);
+    flush_para(&mut out, &mut last_block, &mut paragraph);
     if out.is_empty() {
         out.push(indent_line(Vec::new(), theme));
     }
@@ -761,5 +832,27 @@ mod tests {
         assert!(has_bold, "cell markdown bold should apply");
         let text = flat(&lines);
         assert!(!text.contains("**"), "markers should be consumed: {text}");
+    }
+
+    #[test]
+    fn inserts_blank_lines_between_blocks_while_keeping_lists_compact() {
+        let md = "Intro paragraph.\n\n- first item\n- second item\n\nClosing paragraph.";
+        let lines = render(md, 40, None, &theme());
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(rendered.len(), 6, "{rendered:?}");
+        assert!(rendered[0].contains("Intro paragraph."));
+        assert_eq!(rendered[1].trim(), "");
+        assert!(rendered[2].contains("• first item"));
+        assert!(rendered[3].contains("• second item"));
+        assert_eq!(rendered[4].trim(), "");
+        assert!(rendered[5].contains("Closing paragraph."));
     }
 }

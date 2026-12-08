@@ -77,6 +77,9 @@ pub struct HitMap {
     pub add_provider_rows: Vec<(Rect, usize)>,
     /// Format-cycle arrows of the add-provider review step.
     pub add_provider_formats: Vec<(Rect, i8)>,
+    pub add_provider_actions: Vec<(Rect, AddProviderAction)>,
+    pub connect_actions: Vec<(Rect, ConnectAction)>,
+    pub exit_confirm_rows: Vec<(Rect, usize)>,
     /// Scheme rows of the theme picker.
     pub theme_rows: Vec<(Rect, usize)>,
     /// Auto / light / dark section tabs.
@@ -240,6 +243,21 @@ impl HitMap {
         for (rect, idx) in &self.provider_rows {
             if contains(*rect, col, row) {
                 return Some(Hit::ProviderRow(*idx));
+            }
+        }
+        for (rect, idx) in &self.exit_confirm_rows {
+            if contains(*rect, col, row) {
+                return Some(Hit::ExitConfirmRow(*idx));
+            }
+        }
+        for (rect, action) in &self.add_provider_actions {
+            if contains(*rect, col, row) {
+                return Some(Hit::AddProviderAction(*action));
+            }
+        }
+        for (rect, action) in &self.connect_actions {
+            if contains(*rect, col, row) {
+                return Some(Hit::ConnectAction(*action));
             }
         }
         for (rect, delta) in &self.add_provider_formats {

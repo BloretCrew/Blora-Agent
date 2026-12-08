@@ -14,16 +14,13 @@ pub(super) fn render(
     theme: &Theme,
     mut hits: HitMap,
 ) -> HitMap {
-    let modal_count = model
-        .dialog_stack
-        .iter()
-        .filter(|id| **id != DialogId::Settings)
-        .count();
-    dim_region(frame.buffer_mut(), area, modal_count as f64, theme);
+    dim_region(
+        frame.buffer_mut(),
+        area,
+        model.dialog_stack.len() as f64,
+        theme,
+    );
     for (index, id) in model.dialog_stack.iter().copied().enumerate() {
-        if id == DialogId::Settings {
-            continue;
-        }
         if id == DialogId::Onboarding {
             hits = HitMap {
                 modal: true,

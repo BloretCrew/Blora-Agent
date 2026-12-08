@@ -137,12 +137,17 @@ pub fn render_session_picker(
         let Some(session) = sessions.iter().find(|session| session.id == row.id) else {
             continue;
         };
+        let preview_fallback = picker
+            .previews
+            .get(session.id.as_str())
+            .and_then(|(_, text)| crate::view::sidebar::fallback_title_from_text(text));
         let title = session
             .title
             .as_deref()
             .map(str::trim)
             .filter(|title| !title.is_empty() && *title != "tui")
             .map(str::to_owned)
+            .or(preview_fallback)
             .unwrap_or_else(|| i18n::tr("session.untitled", "未命名会话"));
         let selected = index == picker.selected;
         let project = Path::new(&session.workspace_path)

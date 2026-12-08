@@ -14,8 +14,7 @@ use std::fmt::Write as _;
 fn projection() -> SessionProjection {
     use blora_events::{
         AssistantMessageCompleted, AssistantReasoning, EventEnvelope, KnownPayload, NewEvent,
-        SessionCreated, ToolCompleted, ToolOutput,
-        ToolRequested, UserInput,
+        SessionCreated, ToolCompleted, ToolOutput, ToolRequested, UserInput,
     };
     let id = blora_types::SessionId::generate();
     let payloads = vec![
@@ -71,20 +70,25 @@ fn projection() -> SessionProjection {
 }
 
 fn sessions() -> Vec<SessionSummary> {
-    ["重构终端界面", "修复 storage 锁", "SDK 发布流程", "调研晶液设计"]
-        .iter()
-        .map(|title| SessionSummary {
-            id: blora_types::SessionId::generate(),
-            parent_session_id: None,
-            title: Some((*title).to_owned()),
-            workspace_path: "/data/Blora-Agent".to_owned(),
-            mode: Mode::Agent,
-            status: blora_types::SessionStatus::Active,
-            updated_at: chrono::Utc::now(),
-            last_sequence: 1,
-            latest_run_status: None,
-        })
-        .collect()
+    [
+        "重构终端界面",
+        "修复 storage 锁",
+        "SDK 发布流程",
+        "调研晶液设计",
+    ]
+    .iter()
+    .map(|title| SessionSummary {
+        id: blora_types::SessionId::generate(),
+        parent_session_id: None,
+        title: Some((*title).to_owned()),
+        workspace_path: "/data/Blora-Agent".to_owned(),
+        mode: Mode::Agent,
+        status: blora_types::SessionStatus::Active,
+        updated_at: chrono::Utc::now(),
+        last_sequence: 1,
+        latest_run_status: None,
+    })
+    .collect()
 }
 
 fn base<'a>(
@@ -112,6 +116,7 @@ fn base<'a>(
         provider_dialog: None,
         add_provider_dialog: None,
         theme_dialog: None,
+        connect_dialog: None,
         context_dialog: None,
         settings_dialog: None,
         harness_dialog: None,

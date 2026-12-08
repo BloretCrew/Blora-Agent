@@ -152,6 +152,10 @@ pub trait RuntimeStore: Send + Sync {
     fn list_memories(&self, workspace_path: &str) -> Result<Vec<MemoryRecord>>;
     fn list_pending_approvals(&self, session_id: &SessionId) -> Result<Vec<ApprovalRecord>>;
     fn list_sessions(&self) -> Result<Vec<SessionSummary>>;
+    fn prune_empty_sessions(&self, keep: Option<&SessionId>) -> Result<usize> {
+        let _ = keep;
+        Ok(0)
+    }
     fn list_session_tools(&self, session_id: &SessionId) -> Result<Vec<String>>;
     fn list_sessions_for_user(&self, user_id: Option<&str>) -> Result<Vec<crate::SessionSummary>>;
     fn list_tasks(&self, session_id: Option<&SessionId>) -> Result<Vec<TaskRecord>>;
@@ -630,6 +634,9 @@ impl RuntimeStore for SqliteStore {
     }
     fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         SqliteStore::list_sessions(self)
+    }
+    fn prune_empty_sessions(&self, keep: Option<&SessionId>) -> Result<usize> {
+        SqliteStore::prune_empty_sessions(self, keep)
     }
     fn list_session_tools(&self, session_id: &SessionId) -> Result<Vec<String>> {
         SqliteStore::list_session_tools(self, session_id)

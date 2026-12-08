@@ -142,20 +142,22 @@ pub(super) fn render(
             ),
         );
     }
-    for (logical, percent) in content.gauge_rows {
-        if logical >= offset && logical - offset < content_area.height as usize {
-            frame.render_widget(
-                ratatui::widgets::Gauge::default()
-                    .ratio(percent as f64 / 100.0)
-                    .gauge_style(theme.fg(theme.sage).bg(theme.hairline))
-                    .style(theme.base()),
-                ratatui::layout::Rect::new(
-                    content_area.x,
-                    content_area.y + (logical - offset) as u16,
-                    content_area.width,
-                    1,
-                ),
-            );
+    if crate::settings::info_panel_bars() {
+        for (logical, percent) in content.gauge_rows {
+            if logical >= offset && logical - offset < content_area.height as usize {
+                frame.render_widget(
+                    ratatui::widgets::Gauge::default()
+                        .ratio(percent as f64 / 100.0)
+                        .gauge_style(theme.fg(theme.sage).bg(theme.hairline))
+                        .style(theme.base()),
+                    ratatui::layout::Rect::new(
+                        content_area.x,
+                        content_area.y + (logical - offset) as u16,
+                        content_area.width,
+                        1,
+                    ),
+                );
+            }
         }
     }
     for row in content.id_rows.0..content.id_rows.1 {
@@ -235,7 +237,8 @@ pub(super) fn build(
             .and_then(|projection| projection.model.clone())
             .unwrap_or_else(|| unknown.clone())
     };
-    let context_window = blora_context::context_window().max(1);
+    let context_window =
+        blora_context::context_window_for(blora_catalog::context_limit(&model_name)).max(1);
     let usage = UsageMetrics::new(
         projection
             .map(|projection| projection.input_tokens)
@@ -372,6 +375,7 @@ pub(super) fn build_lines(
     let cache_percent = usage.cache_percent;
     let mut lines = Vec::new();
     let mut id_rows = (0, 0);
+    let show_bars = crate::settings::info_panel_bars();
     let mut gauge_rows = Vec::new();
     for (section_index, section) in sections.into_iter().enumerate() {
         if section_index > 0 {
@@ -396,28 +400,67 @@ pub(super) fn build_lines(
                 None
             };
             if let Some((percent, amount)) = bar_value {
-                let caption = format!(
-                    "{label} · {percent}% · {} Token",
-                    super::format::format_tokens(amount)
-                );
-                lines.push(ratatui::text::Line::styled(
-                    super::layout::clip(&caption, width),
-                    theme.fg(theme.text_dim),
-                ));
-                gauge_rows.push((lines.len(), percent));
-                lines.push(ratatui::text::Line::styled(
-                    " ".repeat(width),
-                    theme.fg(theme.sage),
-                ));
+                if show_bars {
+                    let caption = format!(
+                        "{label} · {percent}% · {} Token",
+                        super::format::format_tokens(amount)
+                    );
+                    lines.push(ratatui::text::Line::styled(
+                        super::layout::clip(&caption, width),
+                        theme.fg(theme.text_dim),
+                    ));
+                    gauge_rows.push((lines.len(), percent));
+                    lines.push(ratatui::text::Line::styled(
+                        " ".repeat(width),
+                        theme.fg(theme.sage),
+                    ));
+                } else {
+                    let text = format!(
+                        "{percent}% · {} Token",
+                        super::format::format_tokens(amount)
+                    );
+                    let content = format!("{label} · {text}");
+                    let (wrapped, _) =
+                        super::chat::draft_lines(&content, content.len(), width.max(1));
+                    for (line_idx, line) in wrapped.into_iter().enumerate() {
+                        let clipped = super::layout::clip(&line, width);
+                        if line_idx == 0 {
+                            if let Some((head, tail)) = clipped.split_once(" · ") {
+                                lines.push(ratatui::text::Line::from(vec![
+                                    ratatui::text::Span::styled(
+                                        format!("{head} · "),
+                                        theme.fg(theme.text_dim),
+                                    ),
+                                    ratatui::text::Span::styled(
+                                        tail.to_owned(),
+                                        theme.fg(theme.text),
+                                    ),
+                                ]));
+                                continue;
+                            }
+                        }
+                        lines.push(ratatui::text::Line::styled(clipped, theme.fg(theme.text)));
+                    }
+                }
             } else {
                 let content = format!("{label} · {value}");
                 let (wrapped, _) = super::chat::draft_lines(&content, content.len(), width.max(1));
-                lines.extend(wrapped.into_iter().map(|line| {
-                    ratatui::text::Line::styled(
-                        super::layout::clip(&line, width),
-                        theme.fg(theme.text),
-                    )
-                }));
+                for (line_idx, line) in wrapped.into_iter().enumerate() {
+                    let clipped = super::layout::clip(&line, width);
+                    if line_idx == 0 {
+                        if let Some((head, tail)) = clipped.split_once(" · ") {
+                            lines.push(ratatui::text::Line::from(vec![
+                                ratatui::text::Span::styled(
+                                    format!("{head} · "),
+                                    theme.fg(theme.text_dim),
+                                ),
+                                ratatui::text::Span::styled(tail.to_owned(), theme.fg(theme.text)),
+                            ]));
+                            continue;
+                        }
+                    }
+                    lines.push(ratatui::text::Line::styled(clipped, theme.fg(theme.text)));
+                }
             }
             if label == "ID" {
                 id_rows = (begin, lines.len());
@@ -584,6 +627,7 @@ mod tests {
             provider_dialog: None,
             add_provider_dialog: None,
             theme_dialog: None,
+            connect_dialog: None,
             context_dialog: None,
             harness_dialog: None,
             permission_dialog: None,

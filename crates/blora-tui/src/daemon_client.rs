@@ -10,6 +10,7 @@ use serde_json::Value;
 mod account_api;
 mod agent_api;
 mod connection;
+mod connector_api;
 mod dto;
 mod events_api;
 mod preferences;
@@ -21,6 +22,7 @@ mod workspace_api;
 pub use agent_api::{AgentCancelOutcome, AgentCancelResponse, AgentMutationResponse};
 #[cfg(test)]
 use connection::API_VERSION;
+pub use connector_api::ConnectorStatus;
 pub(crate) use dto::DirectoryListing;
 pub use dto::{
     AgentListEntry, AgentListResponse, ClientLease, DaemonActiveSession, DaemonInterruptedRequest,

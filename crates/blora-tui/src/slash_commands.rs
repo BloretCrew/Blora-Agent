@@ -88,6 +88,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         ),
         "keymap" => panel("keymap", slash::keymap_text()),
         "theme" => apply_theme(args),
+        "connect" => SlashOutcome::ConnectDialog,
         "settings" if args.is_empty() => SlashOutcome::SettingsDialog,
         "settings" => apply_settings(
             display_preferences,
@@ -100,7 +101,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             provider,
         ),
         "new" => open_session(runtime, workspace, sessions, index, Mode::Code, "tui"),
-        "sessions" => panel("sessions", list_session_lines(sessions)),
+        "sessions" => SlashOutcome::SessionPicker,
         "goto" => goto_session(sessions, index, args),
         "status" => SlashOutcome::Status(session_status(runtime, session_id)),
         "id" => SlashOutcome::Status(session_id.to_string()),

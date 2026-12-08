@@ -107,15 +107,20 @@ impl CatalogLoad {
     }
 }
 
-type OAuthResult = (
-    usize,
-    blora_types::Result<blora_crewrouter::OAuthCredential>,
-);
+enum OAuthUpdate {
+    DeviceCode(blora_crewrouter::DeviceCode),
+    DeviceCodeFailed(String),
+    Authorized(blora_crewrouter::OAuthCredential),
+    Failed(String),
+}
+
+type OAuthResult = (usize, OAuthUpdate);
 
 pub(super) struct OAuthPoll {
     sender: Sender<OAuthResult>,
     receiver: Receiver<OAuthResult>,
     generation: usize,
+    active: bool,
 }
 
 impl Default for OAuthPoll {
@@ -125,17 +130,25 @@ impl Default for OAuthPoll {
             sender,
             receiver,
             generation: 0,
+            active: false,
         }
     }
 }
 
 impl OAuthPoll {
+    pub(super) fn loading(&self) -> bool {
+        self.active
+    }
+
     pub(super) fn cancel(&mut self, dialog: &mut view::AddProviderDialog) -> bool {
         let Some(token) = dialog.cancel_token.take() else {
+            self.active = false;
             return false;
         };
         token.store(true, Ordering::Relaxed);
         self.generation = self.generation.wrapping_add(1);
+        self.active = false;
+        dialog.loading = false;
         true
     }
 
@@ -143,76 +156,211 @@ impl OAuthPoll {
         &mut self,
         dialog: &mut view::AddProviderDialog,
         scope: &'scope std::thread::Scope<'scope, '_>,
-    ) -> Result<String, String> {
-        let base = if dialog.custom_base.is_empty() {
-            "https://crewrouter.com".to_owned()
-        } else {
-            dialog.custom_base.clone()
-        };
-        let device =
-            blora_crewrouter::request_device_code(&base).map_err(|error| error.to_string())?;
-        let url = device.verification_uri_complete.clone();
+    ) {
+        let base = crewrouter::normalize_base_input(&dialog.custom_base);
         dialog.custom_base = base.clone();
-        dialog.device_code = Some(device.clone());
+        dialog.device_code = None;
         dialog.oauth_waiting = true;
-        dialog.cancel_token = Some(std::sync::Arc::new(AtomicBool::new(false)));
-        dialog.error = Some("Requesting OAuth device code…".into());
+        dialog.loading = true;
+        dialog.error = None;
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        dialog.cancel_token = Some(cancel.clone());
         self.generation = self.generation.wrapping_add(1);
+        self.active = true;
         let current = self.generation;
-        let cancel = dialog.cancel_token.as_ref().unwrap().clone();
         let sender = self.sender.clone();
         scope.spawn(move || {
-            let result = blora_crewrouter::poll_until_authorized(&base, &device, &cancel)
-                .map_err(|error| blora_types::BloraError::provider(error.to_string()));
-            let _ = sender.send((current, result));
+            let device = match blora_crewrouter::request_device_code(&base) {
+                Ok(device) => device,
+                Err(error) => {
+                    let _ =
+                        sender.send((current, OAuthUpdate::DeviceCodeFailed(error.to_string())));
+                    return;
+                }
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = sender.send((current, OAuthUpdate::DeviceCode(device.clone())));
+            let update = match blora_crewrouter::poll_until_authorized(&base, &device, &cancel) {
+                Ok(credential) => OAuthUpdate::Authorized(credential),
+                Err(error) => OAuthUpdate::Failed(error.to_string()),
+            };
+            let _ = sender.send((current, update));
         });
-        Ok(url)
     }
 
     pub(super) fn drain(
-        &self,
-        dialog: Option<&mut view::AddProviderDialog>,
+        &mut self,
+        mut dialog: Option<&mut view::AddProviderDialog>,
     ) -> Option<blora_crewrouter::Connection> {
-        let Ok((generation, result)) = self.receiver.try_recv() else {
+        let mut connected = None;
+        while let Ok((generation, update)) = self.receiver.try_recv() {
+            if generation != self.generation {
+                continue;
+            }
+            let Some(dialog) = dialog.as_deref_mut() else {
+                self.active = false;
+                continue;
+            };
+            match update {
+                OAuthUpdate::DeviceCode(device) => {
+                    dialog.loading = false;
+                    let url = device.verification_uri_complete.clone();
+                    dialog.device_code = Some(device);
+                    blora_runtime::open_url(&url);
+                }
+                OAuthUpdate::DeviceCodeFailed(error) => {
+                    self.active = false;
+                    dialog.loading = false;
+                    dialog.oauth_waiting = false;
+                    dialog.auth_mode = view::CrewAuthMode::Choose;
+                    dialog.cancel_token = None;
+                    let lower = error.to_ascii_lowercase();
+                    dialog.error = Some(
+                        if error.contains("请先登录")
+                            || lower.contains("401")
+                            || lower.contains("unauthorized")
+                        {
+                            format!(
+                                "OAuth 设备码授权不可用（{error}），请点击下方「改用本人 API Key 连接」或按 Tab 输入 API Key。"
+                            )
+                        } else {
+                            format!("CrewRouter OAuth failed: {error}")
+                        },
+                    );
+                }
+                OAuthUpdate::Authorized(credential) => {
+                    self.active = false;
+                    dialog.loading = false;
+                    if let Some(cancel) = dialog.cancel_token.take() {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    let connection = blora_crewrouter::Connection {
+                        base_url: dialog.custom_base.clone(),
+                        api_key: String::new(),
+                        key_id: None,
+                        oauth: Some(credential),
+                    };
+                    match blora_crewrouter::save_connection(&connection) {
+                        Ok(()) => {
+                            dialog.oauth_waiting = false;
+                            dialog.auth_mode = view::CrewAuthMode::Choose;
+                            dialog.error = Some(
+                                "OAuth saved securely; authorization is bound to the selected API Key."
+                                    .into(),
+                            );
+                            dialog.device_code = None;
+                            connected = Some(connection);
+                        }
+                        Err(error) => {
+                            dialog.error = Some(error.to_string());
+                        }
+                    }
+                }
+                OAuthUpdate::Failed(error) => {
+                    self.active = false;
+                    dialog.loading = false;
+                    dialog.oauth_waiting = false;
+                    dialog.error = Some(format!("OAuth 轮询失败：{error}"));
+                }
+            }
+        }
+        connected
+    }
+}
+
+type ConnectJobResult = (usize, String, crewrouter::ConnectResult);
+
+pub(super) struct ConnectPoll {
+    sender: Sender<ConnectJobResult>,
+    receiver: Receiver<ConnectJobResult>,
+    generation: usize,
+    active: bool,
+}
+
+impl Default for ConnectPoll {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            sender,
+            receiver,
+            generation: 0,
+            active: false,
+        }
+    }
+}
+
+impl ConnectPoll {
+    pub(super) fn loading(&self) -> bool {
+        self.active
+    }
+
+    pub(super) fn cancel(&mut self, dialog: &mut view::AddProviderDialog) {
+        if self.active {
+            self.generation = self.generation.wrapping_add(1);
+            self.active = false;
+            dialog.loading = false;
+        }
+    }
+
+    pub(super) fn start<'scope>(
+        &mut self,
+        dialog: &mut view::AddProviderDialog,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+    ) {
+        let base = crewrouter::normalize_base_input(&dialog.custom_base);
+        let api_key = dialog.api_key.clone();
+        dialog.custom_base = base.clone();
+        dialog.loading = true;
+        dialog.error = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.active = true;
+        let current = self.generation;
+        let sender = self.sender.clone();
+        scope.spawn(move || {
+            let result = crewrouter::connect(&base, &api_key);
+            let _ = sender.send((current, base, result));
+        });
+    }
+
+    pub(super) fn drain(
+        &mut self,
+        dialog: Option<&mut view::AddProviderDialog>,
+    ) -> Option<blora_catalog::SavedProvider> {
+        let Ok((generation, base, result)) = self.receiver.try_recv() else {
             return None;
         };
         if generation != self.generation {
             return None;
         }
+        self.active = false;
         let Some(dialog) = dialog else {
             return None;
         };
+        dialog.loading = false;
         match result {
-            Ok(credential) => {
-                if let Some(cancel) = dialog.cancel_token.take() {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                let connection = blora_crewrouter::Connection {
-                    base_url: dialog.custom_base.clone(),
+            crewrouter::ConnectResult::Connected { model_count } => {
+                let resolved_base = blora_crewrouter::load_connection()
+                    .ok()
+                    .flatten()
+                    .map(|c| c.base_url)
+                    .unwrap_or(base);
+                Some(blora_catalog::SavedProvider {
+                    id: "crewrouter".into(),
+                    name: "CrewRouter".into(),
                     api_key: String::new(),
-                    key_id: None,
-                    oauth: Some(credential),
-                };
-                match blora_crewrouter::save_connection(&connection) {
-                    Ok(()) => {
-                        dialog.oauth_waiting = false;
-                        dialog.auth_mode = view::CrewAuthMode::Choose;
-                        dialog.error = Some(
-                            "OAuth saved securely; authorization is bound to the selected API Key."
-                                .into(),
-                        );
-                        dialog.device_code = None;
-                        Some(connection)
-                    }
-                    Err(error) => {
-                        dialog.error = Some(error.to_string());
-                        None
-                    }
-                }
+                    base_url: resolved_base,
+                    format: blora_catalog::MessageFormat::Openai,
+                    models: vec![blora_catalog::CatalogModel {
+                        id: "auto".into(),
+                        name: format!("已连接 · {model_count} 个可用模型"),
+                        context: None,
+                    }],
+                })
             }
-            Err(error) => {
-                dialog.oauth_waiting = false;
-                dialog.error = Some(format!("OAuth 轮询失败：{error}"));
+            crewrouter::ConnectResult::Failed(error) => {
+                dialog.error = Some(error);
                 None
             }
         }
@@ -282,7 +430,7 @@ pub(super) struct PointerContext<'a> {
     pub model_override: &'a mut String,
     pub provider_dialog: &'a mut Option<view::ProviderDialog>,
     pub logged_in: bool,
-    pub runtime: &'a Runtime,
+    pub runtime: Option<&'a Runtime>,
     pub session_id: Option<&'a SessionId>,
     pub status: &'a mut String,
 }
@@ -331,9 +479,46 @@ pub(super) enum KeyOutcome {
     Saved(blora_catalog::SavedProvider),
 }
 
+pub(super) fn handle_action<'scope>(
+    dialog: &mut view::AddProviderDialog,
+    oauth: &mut OAuthPoll,
+    connect: &mut ConnectPoll,
+    action: view::AddProviderAction,
+    scope: &'scope std::thread::Scope<'scope, '_>,
+) -> KeyOutcome {
+    use crossterm::event::KeyCode;
+    use view::{AddProviderAction, AddProviderStep, CrewAuthMode};
+
+    let crew_auth = dialog.custom_id == "crewrouter" && dialog.step == AddProviderStep::ApiKey;
+    match action {
+        AddProviderAction::Next => handle_key(dialog, oauth, connect, KeyCode::Enter, scope),
+        AddProviderAction::Back => handle_key(dialog, oauth, connect, KeyCode::Esc, scope),
+        AddProviderAction::ChooseApiKey => {
+            if crew_auth {
+                oauth.cancel(dialog);
+                connect.cancel(dialog);
+                dialog.oauth_waiting = false;
+                dialog.device_code = None;
+                select_api_key_auth(dialog);
+            }
+            KeyOutcome::Stay
+        }
+        AddProviderAction::ChooseOAuth => {
+            if crew_auth {
+                oauth.cancel(dialog);
+                connect.cancel(dialog);
+                dialog.auth_mode = CrewAuthMode::Choose;
+                return handle_key(dialog, oauth, connect, KeyCode::Enter, scope);
+            }
+            KeyOutcome::Stay
+        }
+    }
+}
+
 pub(super) fn handle_key<'scope>(
     dialog: &mut view::AddProviderDialog,
     oauth: &mut OAuthPoll,
+    connect: &mut ConnectPoll,
     key: crossterm::event::KeyCode,
     scope: &'scope std::thread::Scope<'scope, '_>,
 ) -> KeyOutcome {
@@ -345,6 +530,7 @@ pub(super) fn handle_key<'scope>(
     match key {
         KeyCode::Esc => {
             oauth.cancel(dialog);
+            connect.cancel(dialog);
             if crew && dialog.auth_mode == CrewAuthMode::OAuthDevice && dialog.oauth_waiting {
                 dialog.oauth_waiting = false;
                 dialog.device_code = None;
@@ -364,31 +550,22 @@ pub(super) fn handle_key<'scope>(
         }
         KeyCode::Tab if crew_auth => {
             oauth.cancel(dialog);
-            select_api_key_auth(dialog);
+            connect.cancel(dialog);
+            if dialog.auth_mode == CrewAuthMode::ApiKey {
+                dialog.auth_mode = CrewAuthMode::Choose;
+                dialog.error = None;
+            } else {
+                select_api_key_auth(dialog);
+            }
         }
         KeyCode::Enter if crew_auth && dialog.auth_mode == CrewAuthMode::ApiKey => {
+            if dialog.loading {
+                return KeyOutcome::Stay;
+            }
             if dialog.api_key.trim().is_empty() {
                 dialog.error = Some("API Key 不能为空。".into());
             } else {
-                match crewrouter::connect(&dialog.custom_base, &dialog.api_key) {
-                    crewrouter::ConnectResult::Connected { model_count } => {
-                        if let Ok(Some(connection)) = blora_crewrouter::load_connection() {
-                            return KeyOutcome::Saved(blora_catalog::SavedProvider {
-                                id: "crewrouter".into(),
-                                name: "CrewRouter".into(),
-                                api_key: String::new(),
-                                base_url: connection.base_url,
-                                format: blora_catalog::MessageFormat::Openai,
-                                models: vec![blora_catalog::CatalogModel {
-                                    id: "auto".into(),
-                                    name: format!("Connected · {model_count} available models"),
-                                    context: None,
-                                }],
-                            });
-                        }
-                    }
-                    crewrouter::ConnectResult::Failed(error) => dialog.error = Some(error),
-                }
+                connect.start(dialog, scope);
             }
         }
         KeyCode::Enter
@@ -400,15 +577,11 @@ pub(super) fn handle_key<'scope>(
             poll_device_code(dialog, false);
         }
         KeyCode::Enter if crew_auth && dialog.auth_mode == CrewAuthMode::Choose => {
-            dialog.auth_mode = CrewAuthMode::OAuthDevice;
-            match oauth.start(dialog, scope) {
-                Ok(url) => return KeyOutcome::OpenBrowser(url),
-                Err(error) => {
-                    dialog.auth_mode = CrewAuthMode::Choose;
-                    dialog.oauth_waiting = false;
-                    dialog.error = Some(format!("CrewRouter OAuth failed: {error}"));
-                }
+            if dialog.loading {
+                return KeyOutcome::Stay;
             }
+            dialog.auth_mode = CrewAuthMode::OAuthDevice;
+            oauth.start(dialog, scope);
         }
         KeyCode::Enter => match advance_add_provider(dialog) {
             AddAdvance::Stay => {}
@@ -462,7 +635,9 @@ pub(super) fn back_action(dialog: &mut view::AddProviderDialog) -> AddProviderBa
             AddProviderBackAction::Stay
         }
         view::AddProviderStep::CustomBase => {
-            dialog.step = if dialog.custom_id == "crewrouter" || dialog.is_custom() {
+            dialog.step = if dialog.custom_id == "crewrouter" {
+                return AddProviderBackAction::Close;
+            } else if dialog.is_custom() {
                 view::AddProviderStep::CustomId
             } else {
                 view::AddProviderStep::Catalog
@@ -471,6 +646,7 @@ pub(super) fn back_action(dialog: &mut view::AddProviderDialog) -> AddProviderBa
         }
         view::AddProviderStep::ApiKey if dialog.custom_id == "crewrouter" => {
             dialog.api_key.clear();
+            dialog.step = view::AddProviderStep::CustomBase;
             AddProviderBackAction::Stay
         }
         view::AddProviderStep::ApiKey => {
@@ -526,7 +702,12 @@ pub(super) fn paste_text(dialog: &mut view::AddProviderDialog, text: &str) -> bo
     if dialog.minimized || dialog.step == view::AddProviderStep::Review {
         return false;
     }
-    add_step_buffer(dialog).push_str(text.trim_end_matches(['\r', '\n']));
+    let cleaned = if dialog.step == view::AddProviderStep::Catalog {
+        text.trim_end_matches(['\r', '\n'])
+    } else {
+        text.trim()
+    };
+    add_step_buffer(dialog).push_str(cleaned);
     if dialog.step == view::AddProviderStep::Catalog {
         dialog.clamp_catalog_selected();
     }
@@ -587,7 +768,7 @@ pub(super) fn accept_saved_provider(
     model_override: &mut String,
     provider_dialog: &mut Option<view::ProviderDialog>,
     logged_in: bool,
-    runtime: &Runtime,
+    runtime: Option<&Runtime>,
     session_id: Option<&SessionId>,
 ) -> String {
     *provider_override = saved.id.clone();
@@ -598,7 +779,7 @@ pub(super) fn accept_saved_provider(
             model.id.clone()
         };
     }
-    if let Some(session_id) = session_id {
+    if let (Some(runtime), Some(session_id)) = (runtime, session_id) {
         let _ = runtime.set_session_routing(
             session_id,
             provider_override.clone(),
@@ -670,13 +851,10 @@ fn advance_add_provider(dialog: &mut view::AddProviderDialog) -> AddAdvance {
         view::AddProviderStep::CustomBase => {
             let base = dialog.custom_base.trim();
             if dialog.custom_id.eq_ignore_ascii_case("crewrouter") {
-                if !base.is_empty() {
-                    match blora_crewrouter::normalize_base_url(base) {
-                        Ok(value) => dialog.custom_base = value,
-                        Err(error) => return AddAdvance::Fail(error.to_string()),
-                    }
-                } else if blora_crewrouter::load_connection().ok().flatten().is_none() {
-                    return AddAdvance::Fail("首次连接必须填写 CrewRouter 实例根 URL".into());
+                let normalized = crewrouter::normalize_base_input(base);
+                match blora_crewrouter::normalize_base_url(&normalized) {
+                    Ok(value) => dialog.custom_base = value,
+                    Err(error) => return AddAdvance::Fail(error.to_string()),
                 }
                 dialog.step = view::AddProviderStep::ApiKey;
                 return AddAdvance::Stay;
@@ -869,9 +1047,10 @@ mod tests {
         let token = std::sync::Arc::new(AtomicBool::new(false));
         dialog.cancel_token = Some(token.clone());
         let mut oauth = OAuthPoll::default();
+        let mut connect = ConnectPoll::default();
         std::thread::scope(|scope| {
             assert!(matches!(
-                handle_key(&mut dialog, &mut oauth, KeyCode::Esc, scope),
+                handle_key(&mut dialog, &mut oauth, &mut connect, KeyCode::Esc, scope),
                 KeyOutcome::Stay
             ));
             assert!(token.load(Ordering::Relaxed));
@@ -879,12 +1058,12 @@ mod tests {
             assert_eq!(dialog.auth_mode, view::CrewAuthMode::Choose);
             assert!(!dialog.oauth_waiting);
             assert!(matches!(
-                handle_key(&mut dialog, &mut oauth, KeyCode::Tab, scope),
+                handle_key(&mut dialog, &mut oauth, &mut connect, KeyCode::Tab, scope),
                 KeyOutcome::Stay
             ));
             assert_eq!(dialog.auth_mode, view::CrewAuthMode::ApiKey);
             assert!(matches!(
-                handle_key(&mut dialog, &mut oauth, KeyCode::Enter, scope),
+                handle_key(&mut dialog, &mut oauth, &mut connect, KeyCode::Enter, scope),
                 KeyOutcome::Stay
             ));
             assert_eq!(dialog.error.as_deref(), Some("API Key 不能为空。"));
@@ -908,7 +1087,7 @@ mod tests {
 
     #[test]
     fn stale_oauth_result_does_not_mutate_the_current_dialog() {
-        let poll = OAuthPoll {
+        let mut poll = OAuthPoll {
             generation: 2,
             ..Default::default()
         };
@@ -916,7 +1095,7 @@ mod tests {
         dialog.oauth_waiting = true;
         dialog.error = Some("current request".to_owned());
         poll.sender
-            .send((1, Err(blora_types::BloraError::Other("stale".into()))))
+            .send((1, OAuthUpdate::Failed("stale".into())))
             .unwrap();
 
         assert!(poll.drain(Some(&mut dialog)).is_none());
@@ -994,7 +1173,7 @@ mod tests {
                     model_override: &mut model_override,
                     provider_dialog: &mut provider_dialog,
                     logged_in: false,
-                    runtime: &runtime,
+                    runtime: Some(&runtime),
                     session_id: None,
                     status: &mut status,
                 }
@@ -1151,7 +1330,8 @@ mod tests {
         dialog.api_key = "secret".to_owned();
         assert_eq!(back_action(&mut dialog), AddProviderBackAction::Stay);
         assert!(dialog.api_key.is_empty());
-        assert_eq!(dialog.step, view::AddProviderStep::ApiKey);
+        assert_eq!(dialog.step, view::AddProviderStep::CustomBase);
+        assert_eq!(back_action(&mut dialog), AddProviderBackAction::Close);
     }
 
     #[test]

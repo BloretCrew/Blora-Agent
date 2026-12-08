@@ -895,14 +895,20 @@ pub(crate) struct DrainResult {
     pub changed: bool,
 }
 
-pub(crate) struct DaemonDialogTargets<'a> {
+pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
     pub top_dialog: Option<crate::dialogs::DialogId>,
     pub dialog_stack: &'a mut crate::dialogs::DialogStack,
     pub settings_dialog: &'a mut Option<crate::view::SettingsDialog>,
+    pub provider_dialog: &'a mut Option<crate::view::ProviderDialog>,
+    pub add_dialog: &'a mut Option<crate::view::AddProviderDialog>,
+    pub provider_jobs: &'a mut crate::provider_jobs::ProviderJobs,
+    pub scope: &'scope std::thread::Scope<'scope, 'env>,
     pub theme_dialog: &'a mut Option<crate::view::ThemeDialog>,
+    pub connect_dialog: &'a mut Option<crate::view::ConnectDialog>,
     pub permission_dialog: &'a mut Option<crate::view::PermissionDialog>,
     pub harness_dialog: &'a mut Option<crate::view::HarnessDialog>,
     pub onboarding: &'a mut Option<crate::onboarding::Onboarding>,
+    pub logged_in: bool,
     pub preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
     pub reduce_motion: &'a mut bool,
     pub message_roles: &'a mut bool,
@@ -921,6 +927,7 @@ pub(crate) struct Ui {
     pub running: bool,
     exiting: bool,
     confirm_exit: bool,
+    confirm_exit_selected: usize,
     switching: bool,
     mock: bool,
     recovery_review: Option<(SessionId, String)>,
@@ -932,7 +939,25 @@ pub(crate) struct Ui {
 }
 
 impl Ui {
-    fn open_settings(&mut self, daemon: &MainDaemon, dialogs: &mut DaemonDialogTargets<'_>) {
+    pub(crate) fn confirm_exit(&self) -> Option<usize> {
+        self.confirm_exit.then_some(self.confirm_exit_selected)
+    }
+
+    fn dispatch_git(
+        &mut self,
+        daemon: &MainDaemon,
+        id: SessionId,
+        request: git::Request,
+        dialog: Option<&mut crate::view::GitDialog>,
+    ) -> Result<(), String> {
+        self.git.dispatch(&daemon.commands, id, request, dialog)
+    }
+
+    fn open_settings(
+        &mut self,
+        daemon: &MainDaemon,
+        dialogs: &mut DaemonDialogTargets<'_, '_, '_>,
+    ) {
         dialogs
             .dialog_stack
             .activate(crate::dialogs::DialogId::Settings);
@@ -968,16 +993,6 @@ impl Ui {
             }
         };
         let _ = self.dispatch(daemon, command);
-    }
-
-    fn dispatch_git(
-        &mut self,
-        daemon: &MainDaemon,
-        id: SessionId,
-        request: git::Request,
-        dialog: Option<&mut crate::view::GitDialog>,
-    ) -> Result<(), String> {
-        self.git.dispatch(&daemon.commands, id, request, dialog)
     }
 
     pub fn dispatch(&mut self, daemon: &MainDaemon, command: Command) -> Result<(), String> {
@@ -1045,7 +1060,7 @@ impl Ui {
                             sidebar.set_drawer(crate::view::MobileDrawer::None);
                             *cached = None;
                             *notice = None;
-                            *status = format!("已附着 daemon 会话 {active}");
+                            status.clear();
                         }
                         *index = target;
                         *sessions = list;
@@ -1268,7 +1283,7 @@ impl Ui {
         context: &mut Option<crate::view::ContextDialog>,
         git_dialog: &mut Option<crate::view::GitDialog>,
         slash_selected: &mut usize,
-        mut dialogs: DaemonDialogTargets<'_>,
+        mut dialogs: DaemonDialogTargets<'_, '_, '_>,
     ) {
         use crate::view::{HintAction, Hit, MODE_OPTIONS, MobileDrawer};
         use crossterm::event::{
@@ -1295,9 +1310,32 @@ impl Ui {
                         *dialogs.settings_dialog = None;
                         return;
                     }
+                    Some(crate::dialogs::DialogId::Provider) => {
+                        *dialogs.provider_dialog = None;
+                        return;
+                    }
+                    Some(crate::dialogs::DialogId::AddProvider) => {
+                        *dialogs.add_dialog = None;
+                        return;
+                    }
                     Some(crate::dialogs::DialogId::Theme) => {
                         if let Some(dialog) = dialogs.theme_dialog.take() {
                             crate::cancel_theme_dialog(&dialog);
+                        }
+                        return;
+                    }
+                    Some(crate::dialogs::DialogId::Connect) => {
+                        if !crate::connect_wizard::dispatch_key(
+                            dialogs.top_dialog,
+                            dialogs.connect_dialog,
+                            crossterm::event::KeyEvent::new(
+                                crossterm::event::KeyCode::Esc,
+                                crossterm::event::KeyModifiers::NONE,
+                            ),
+                            status,
+                            Some(&daemon.client),
+                        ) {
+                            *dialogs.connect_dialog = None;
                         }
                         return;
                     }
@@ -1316,6 +1354,218 @@ impl Ui {
                     _ => {}
                 }
             }
+            if dialogs.top_dialog == Some(crate::dialogs::DialogId::AddProvider)
+                && let Some(dialog) = dialogs.add_dialog.as_mut()
+            {
+                if let Some(code) = key_for_dialog {
+                    match dialogs
+                        .provider_jobs
+                        .handle_add_key(dialog, code, dialogs.scope)
+                    {
+                        crate::add_provider::KeyOutcome::Stay => {}
+                        crate::add_provider::KeyOutcome::Close => *dialogs.add_dialog = None,
+                        crate::add_provider::KeyOutcome::OpenBrowser(url) => {
+                            blora_runtime::open_url(&url)
+                        }
+                        crate::add_provider::KeyOutcome::Saved(saved) => {
+                            *status = crate::accept_saved_provider(
+                                saved,
+                                dialogs.provider,
+                                dialogs.model,
+                                dialogs.provider_dialog,
+                                dialogs.logged_in,
+                                None,
+                                None,
+                            );
+                            *dialogs.add_dialog = None;
+                        }
+                    }
+                    return;
+                }
+                if let Some(crate::view::Hit::AddProviderAction(action)) = hit_for_dialog {
+                    match dialogs
+                        .provider_jobs
+                        .handle_add_action(dialog, action, dialogs.scope)
+                    {
+                        crate::add_provider::KeyOutcome::Stay => {}
+                        crate::add_provider::KeyOutcome::Close => *dialogs.add_dialog = None,
+                        crate::add_provider::KeyOutcome::OpenBrowser(url) => {
+                            blora_runtime::open_url(&url)
+                        }
+                        crate::add_provider::KeyOutcome::Saved(saved) => {
+                            *status = crate::accept_saved_provider(
+                                saved,
+                                dialogs.provider,
+                                dialogs.model,
+                                dialogs.provider_dialog,
+                                dialogs.logged_in,
+                                None,
+                                None,
+                            );
+                            *dialogs.add_dialog = None;
+                        }
+                    }
+                    return;
+                }
+                if crate::add_provider::dispatch_pointer(
+                    hit_for_dialog.as_ref(),
+                    crate::add_provider::PointerContext {
+                        dialog: dialogs.add_dialog,
+                        provider_override: dialogs.provider,
+                        model_override: dialogs.model,
+                        provider_dialog: dialogs.provider_dialog,
+                        logged_in: dialogs.logged_in,
+                        runtime: None,
+                        session_id: None,
+                        status,
+                    },
+                ) {
+                    return;
+                }
+            }
+            if dialogs.top_dialog == Some(crate::dialogs::DialogId::Provider)
+                && let Some(dialog) = dialogs.provider_dialog.as_mut()
+            {
+                if let Some(code) = key_for_dialog {
+                    if code == KeyCode::Esc {
+                        match crate::provider_dialog::escape_action(dialog) {
+                            crate::provider_dialog::ProviderEscapeAction::CancelConfirmation => {
+                                dialog.confirmation = None;
+                            }
+                            _ => {
+                                *dialogs.provider_dialog = None;
+                            }
+                        }
+                        return;
+                    }
+                    if code == KeyCode::Enter && dialog.confirmation.is_none() {
+                        if dialog.pane == crate::view::ProviderPane::Providers {
+                            if dialog.is_add() {
+                                dialogs
+                                    .dialog_stack
+                                    .activate(crate::dialogs::DialogId::AddProvider);
+                                *dialogs.add_dialog =
+                                    Some(dialogs.provider_jobs.open_catalog(dialogs.scope));
+                                return;
+                            }
+                            if dialog.current().is_some_and(|option| !option.available) {
+                                if dialog.is_crewrouter() {
+                                    dialogs
+                                        .dialog_stack
+                                        .activate(crate::dialogs::DialogId::AddProvider);
+                                    *dialogs.add_dialog =
+                                        Some(crate::add_provider::open_crewrouter_setup_dialog());
+                                } else {
+                                    dialogs
+                                        .dialog_stack
+                                        .activate(crate::dialogs::DialogId::Onboarding);
+                                    *dialogs.onboarding =
+                                        Some(crate::onboarding::Onboarding::new(true));
+                                }
+                                return;
+                            }
+                            if dialog.is_crewrouter() {
+                                dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
+                                dialog.crew_nav = crate::view::CrewNav::Teams;
+                                dialog.show_models();
+                                return;
+                            }
+                            dialog.show_models();
+                            return;
+                        } else if !dialog.is_crewrouter()
+                            && let Some(option) = dialog.current()
+                        {
+                            let provider_id = option.id.clone();
+                            let model_id = dialog
+                                .current_models()
+                                .get(dialog.model_selected)
+                                .map(|item| item.id.clone())
+                                .unwrap_or_default();
+                            *dialogs.provider = provider_id.clone();
+                            *dialogs.model = model_id.clone();
+                            *dialogs.provider_dialog = None;
+                            *status = format!("已切换为 {provider_id} / {model_id}");
+                            return;
+                        }
+                    }
+                    match crate::provider_dialog::key_action(dialog, code) {
+                        crate::provider_dialog::KeyAction::Stay => {}
+                        crate::provider_dialog::KeyAction::CancelConfirmation => {
+                            *status = "已取消 CrewRouter 路由变更".to_owned();
+                        }
+                        crate::provider_dialog::KeyAction::LoadModels { team, provider } => {
+                            dialogs.provider_jobs.load_models(
+                                dialog,
+                                team,
+                                provider,
+                                dialogs.scope,
+                            );
+                        }
+                        crate::provider_dialog::KeyAction::Confirm
+                        | crate::provider_dialog::KeyAction::CommitCrewModel => {
+                            if let Some(option) = dialog.current() {
+                                let provider_id = option.id.clone();
+                                let model_id = dialog
+                                    .current_models()
+                                    .get(dialog.model_selected)
+                                    .map(|item| item.id.clone())
+                                    .unwrap_or_default();
+                                *dialogs.provider = provider_id.clone();
+                                *dialogs.model = model_id.clone();
+                                *dialogs.provider_dialog = None;
+                                *status = format!("已切换为 {provider_id} / {model_id}");
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(hit) = hit_for_dialog.as_ref() {
+                    match crate::provider_dialog::pointer_action(dialog, hit, true) {
+                        Some(crate::provider_dialog::PointerAction::OpenCatalog) => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::AddProvider);
+                            *dialogs.add_dialog =
+                                Some(dialogs.provider_jobs.open_catalog(dialogs.scope));
+                        }
+                        Some(crate::provider_dialog::PointerAction::SetupCrew) => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::AddProvider);
+                            *dialogs.add_dialog =
+                                Some(crate::add_provider::open_crewrouter_setup_dialog());
+                        }
+                        Some(crate::provider_dialog::PointerAction::Login) => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::Onboarding);
+                            *dialogs.onboarding = Some(crate::onboarding::Onboarding::new(true));
+                        }
+                        Some(crate::provider_dialog::PointerAction::LoadLibrary) => {
+                            dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
+                        }
+                        Some(crate::provider_dialog::PointerAction::AwaitCrewConfirmation) => {
+                            *status = "CrewRouter 模型已选中，请按 Enter 确认更新队列".to_owned();
+                        }
+                        Some(crate::provider_dialog::PointerAction::CommitModel) => {
+                            if let Some(option) = dialog.current() {
+                                let provider_id = option.id.clone();
+                                let model_id = dialog
+                                    .current_models()
+                                    .get(dialog.model_selected)
+                                    .map(|item| item.id.clone())
+                                    .unwrap_or_default();
+                                *dialogs.provider = provider_id.clone();
+                                *dialogs.model = model_id.clone();
+                                *dialogs.provider_dialog = None;
+                                *status = format!("已切换为 {provider_id} / {model_id}");
+                            }
+                        }
+                        Some(crate::provider_dialog::PointerAction::Stay) | None => {}
+                    }
+                    return;
+                }
+            }
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Settings)
                 && dialogs.settings_dialog.is_some()
             {
@@ -1331,6 +1581,7 @@ impl Ui {
                     && let Some(action) = crate::settings::InputAction::key(code)
                 {
                     let mut daemon_action = None;
+                    let was_focus = crate::settings::focus_mode();
                     crate::settings::dispatch_input_with(
                         action,
                         dialogs.top_dialog,
@@ -1342,6 +1593,11 @@ impl Ui {
                         status,
                         &mut daemon_action,
                     );
+                    let now_focus = crate::settings::focus_mode();
+                    if now_focus != was_focus {
+                        sidebar.collapsed = now_focus;
+                        right.set_collapsed(now_focus);
+                    }
                     if let Some(action) = daemon_action {
                         self.apply_daemon_action(
                             daemon,
@@ -1353,6 +1609,7 @@ impl Ui {
                     return;
                 }
                 let mut daemon_action = None;
+                let was_focus = crate::settings::focus_mode();
                 if hit_for_dialog.is_some()
                     && crate::settings::dispatch_pointer_with(
                         hit_for_dialog.as_ref(),
@@ -1366,6 +1623,11 @@ impl Ui {
                         &mut daemon_action,
                     )
                 {
+                    let now_focus = crate::settings::focus_mode();
+                    if now_focus != was_focus {
+                        sidebar.collapsed = now_focus;
+                        right.set_collapsed(now_focus);
+                    }
                     if let Some(action) = daemon_action {
                         self.apply_daemon_action(
                             daemon,
@@ -1402,6 +1664,33 @@ impl Ui {
                         status,
                     )
                 {
+                    return;
+                }
+                if key_for_dialog.is_some() || hit_for_dialog.is_some() {
+                    return;
+                }
+            }
+            if dialogs.top_dialog == Some(crate::dialogs::DialogId::Connect)
+                && dialogs.connect_dialog.is_some()
+            {
+                if let Some(code) = key_for_dialog
+                    && crate::connect_wizard::dispatch_key(
+                        dialogs.top_dialog,
+                        dialogs.connect_dialog,
+                        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
+                        status,
+                        Some(&daemon.client),
+                    )
+                {
+                    return;
+                }
+                if crate::connect_wizard::dispatch_pointer(
+                    dialogs.top_dialog,
+                    dialogs.connect_dialog,
+                    hit_for_dialog.as_ref(),
+                    status,
+                    Some(&daemon.client),
+                ) {
                     return;
                 }
                 if key_for_dialog.is_some() || hit_for_dialog.is_some() {
@@ -1590,15 +1879,50 @@ impl Ui {
             return;
         }
         if self.confirm_exit {
-            let decision = match key.map(|key| key.code) {
-                Some(KeyCode::Char('1')) => Some("stop"),
-                Some(KeyCode::Char('2')) => Some("continue"),
-                Some(KeyCode::Char('3') | KeyCode::Esc) => {
-                    self.confirm_exit = false;
-                    *status = "已留在会话".into();
-                    None
+            let decision = if quit {
+                Some("continue")
+            } else if matches!(hit, Some(Hit::TrafficClose)) {
+                self.confirm_exit = false;
+                *status = "已留在会话".into();
+                None
+            } else if let Some(Hit::ExitConfirmRow(row)) = hit {
+                match row {
+                    0 => Some("stop"),
+                    1 => Some("continue"),
+                    _ => {
+                        self.confirm_exit = false;
+                        *status = "已留在会话".into();
+                        None
+                    }
                 }
-                _ => None,
+            } else {
+                match key.map(|key| key.code) {
+                    Some(KeyCode::Up) => {
+                        self.confirm_exit_selected = self.confirm_exit_selected.saturating_sub(1);
+                        None
+                    }
+                    Some(KeyCode::Down) => {
+                        self.confirm_exit_selected = (self.confirm_exit_selected + 1).min(2);
+                        None
+                    }
+                    Some(KeyCode::Enter) => match self.confirm_exit_selected {
+                        0 => Some("stop"),
+                        1 => Some("continue"),
+                        _ => {
+                            self.confirm_exit = false;
+                            *status = "已留在会话".into();
+                            None
+                        }
+                    },
+                    Some(KeyCode::Char('1')) => Some("stop"),
+                    Some(KeyCode::Char('2')) => Some("continue"),
+                    Some(KeyCode::Char('3') | KeyCode::Esc) => {
+                        self.confirm_exit = false;
+                        *status = "已留在会话".into();
+                        None
+                    }
+                    _ => None,
+                }
             };
             if let Some(decision) = decision {
                 self.confirm_exit = false;
@@ -1624,7 +1948,7 @@ impl Ui {
         let cmd = if quit || matches!(hit, Some(Hit::Hint(HintAction::Quit))) {
             if self.running || self.switching {
                 self.confirm_exit = true;
-                *status = "退出 daemon：1 取消当前 run · 2 保留后台运行 · 3 留在当前界面".into();
+                self.confirm_exit_selected = 1;
                 None
             } else {
                 Some(Command::Exit("continue"))
@@ -1748,6 +2072,19 @@ impl Ui {
                 (_, Some(Hit::SidebarSession(row))) => {
                     sessions.get(row).map(|row| Command::Select(row.id.clone()))
                 }
+                (Some(KeyCode::Char('k')), _)
+                    if key.is_some_and(|k| k.modifiers.contains(KeyModifiers::CONTROL)) =>
+                {
+                    *picker = Some(open_picker());
+                    None
+                }
+                (Some(KeyCode::Char('i')), _)
+                    if key.is_some_and(|k| k.modifiers.contains(KeyModifiers::CONTROL)) =>
+                {
+                    let (w, h) = crossterm::terminal::size().unwrap_or((124, 24));
+                    right.toggle_info_in(sidebar, w, h);
+                    None
+                }
                 (_, Some(Hit::SessionPicker | Hit::SessionSearch)) => {
                     *picker = Some(open_picker());
                     None
@@ -1774,11 +2111,20 @@ impl Ui {
                 (_, Some(Hit::ProviderTarget)) => {
                     dialogs
                         .dialog_stack
-                        .activate(crate::dialogs::DialogId::Settings);
-                    *dialogs.settings_dialog = Some(crate::view::SettingsDialog::new(2));
-                    if !self.settings_loaded {
-                        let _ = self.dispatch(daemon, Command::LoadSettings);
+                        .activate(crate::dialogs::DialogId::Provider);
+                    let mut dialog = crate::provider_dialog::open_provider_dialog(
+                        dialogs.provider,
+                        dialogs.model,
+                        dialogs.logged_in,
+                    );
+                    if dialog.is_crewrouter()
+                        && dialog.current().is_some_and(|option| option.available)
+                    {
+                        dialogs
+                            .provider_jobs
+                            .ensure_library(&mut dialog, dialogs.scope);
                     }
+                    *dialogs.provider_dialog = Some(dialog);
                     None
                 }
                 (_, Some(Hit::MobileLeftToggle)) => {
@@ -1790,9 +2136,21 @@ impl Ui {
                     None
                 }
                 (_, Some(Hit::Hint(HintAction::New))) => {
-                    Some(Command::Create(id.clone(), Mode::Code))
+                    let current = id
+                        .as_ref()
+                        .and_then(|active| sessions.iter().find(|s| &s.id == active));
+                    if crate::view::is_empty_session(projection, current) {
+                        *status = "当前已是新对话".to_owned();
+                        None
+                    } else {
+                        Some(Command::Create(id.clone(), Mode::Code))
+                    }
                 }
-                (_, Some(Hit::ContextUsage)) => id.clone().map(Command::Usage),
+                (_, Some(Hit::ContextUsage)) => {
+                    let (w, h) = crossterm::terminal::size().unwrap_or((124, 24));
+                    right.toggle_info_in(sidebar, w, h);
+                    None
+                }
                 (_, Some(Hit::Mode)) => {
                     *menu = Some(mode_menu(projection));
                     None
@@ -1845,9 +2203,7 @@ impl Ui {
                         "quit" | "exit" => {
                             if self.running {
                                 self.confirm_exit = true;
-                                *status =
-                                    "退出 daemon：1 取消当前 run · 2 保留后台运行 · 3 留在当前界面"
-                                        .into();
+                                self.confirm_exit_selected = 1;
                                 None
                             } else {
                                 Some(Command::Exit("continue"))
@@ -1888,6 +2244,15 @@ impl Ui {
                                     }
                                 }
                             }
+                            None
+                        }
+                        "connect" => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::Connect);
+                            *dialogs.connect_dialog = Some(
+                                crate::connect_wizard::open_connect_dialog(Some(&daemon.client)),
+                            );
                             None
                         }
                         "permission" => {
@@ -1972,14 +2337,20 @@ impl Ui {
                             if args.is_empty() {
                                 dialogs
                                     .dialog_stack
-                                    .activate(crate::dialogs::DialogId::Settings);
-                                *dialogs.settings_dialog = Some(crate::view::SettingsDialog {
-                                    selected: usize::from(name == "model"),
-                                    ..crate::view::SettingsDialog::new(2)
-                                });
-                                if !self.settings_loaded {
-                                    let _ = self.dispatch(daemon, Command::LoadSettings);
+                                    .activate(crate::dialogs::DialogId::Provider);
+                                let mut dialog = crate::provider_dialog::open_provider_dialog(
+                                    dialogs.provider,
+                                    dialogs.model,
+                                    dialogs.logged_in,
+                                );
+                                if dialog.is_crewrouter()
+                                    && dialog.current().is_some_and(|option| option.available)
+                                {
+                                    dialogs
+                                        .provider_jobs
+                                        .ensure_library(&mut dialog, dialogs.scope);
                                 }
+                                *dialogs.provider_dialog = Some(dialog);
                             } else {
                                 if name == "model" {
                                     *dialogs.model = args.to_owned();

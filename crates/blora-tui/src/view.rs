@@ -7,13 +7,12 @@ mod composer;
 mod context_dialog;
 pub(crate) use composer::visible_input;
 pub(super) use composer::{
-    context_usage_line, hint_entries, render_composer, render_hints, render_status,
-    split_dialog_rows, split_n_rows,
+    context_usage_line, render_composer, render_hints, render_status, split_dialog_rows,
+    split_n_rows,
 };
 pub use composer::{fmt_tokens, wrap_text};
 mod add_provider_dialog;
 mod animated;
-mod desktop;
 mod dialog_context;
 mod dialog_dispatch;
 mod dialog_render;
@@ -39,8 +38,8 @@ use header::{git_header_rect, git_indicator_text, header_item};
 #[cfg(test)]
 use layers::dialog_backdrop_retain;
 pub(super) use layers::{
-    blend_region, copy_region, copy_region_offset, dim_region, ease_backdrop_weight,
-    paint_drop_shadow, retheme_layer, snapshot_region,
+    blend_region, composite_fade, copy_region, dim_region, ease_backdrop_weight, paint_drop_shadow,
+    retheme_layer, snapshot_region,
 };
 use layout_helpers::{catalog_window_offset, paint_prompt_block};
 pub use mode_dialog::{MODE_OPTIONS, ModeMenu, ModeOption};
@@ -58,7 +57,9 @@ mod question_dialog;
 mod session_dialogs;
 mod session_picker;
 pub(super) use session_picker::{render_folder_picker, render_project_picker};
+mod connect_dialog;
 mod theme_dialog;
+pub use session_dialogs::render_exit_confirm_dialog;
 pub(super) use session_dialogs::{
     render_harness_dialog, render_permission_dialog, render_settings_dialog,
 };
@@ -69,13 +70,17 @@ mod tool_dialog;
 mod transcript;
 pub(crate) use crate::git_status::git_primary_action;
 pub(crate) use crate::git_status::{GitChangedFile, GitPrimaryAction};
+pub(super) use connect_dialog::render_connect_dialog;
+pub use connect_dialog::{ConnectDialog, ConnectOverviewActionId, ConnectWizardStep};
 pub(super) use dialog_render::{
     paint_dialog_frame, render_add_provider_dialog, render_git_dialog, render_passport_dialog,
     render_provider_dialog,
 };
 pub(super) use question_dialog::render_question_dialog;
+pub(crate) use sidebar::fallback_title_from_text;
 pub(super) use sidebar::{
-    MobileDrawer, SidebarState, canvas_regions, render_mobile_drawer, render_sidebar,
+    MobileDrawer, SidebarState, canvas_regions, is_empty_session, render_mobile_drawer,
+    render_sidebar,
 };
 pub(super) use text_helpers::{display_model_name, mode_label, pretty_route_id};
 pub(crate) use text_helpers::{line_count, sanitize_title};
@@ -145,7 +150,7 @@ pub fn draw(
     frame_renderer::draw(frame, model, transcript_cache)
 }
 
-pub use hit::{HintAction, Hit};
+pub use hit::{AddProviderAction, ConnectAction, HintAction, Hit};
 pub(super) use modal_layer::render_layer;
 
 /// Render each live window before caching only its uncomposited rectangle.
@@ -326,6 +331,7 @@ mod tests {
             provider_dialog: None,
             add_provider_dialog: None,
             theme_dialog: None,
+            connect_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -472,6 +478,7 @@ mod tests {
                 provider_dialog: None,
                 add_provider_dialog: None,
                 theme_dialog: None,
+                connect_dialog: None,
                 context_dialog: None,
                 settings_dialog: None,
                 harness_dialog: None,
@@ -556,6 +563,7 @@ mod tests {
             provider_dialog: None,
             add_provider_dialog: None,
             theme_dialog: None,
+            connect_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -686,6 +694,7 @@ mod tests {
             provider_dialog: None,
             add_provider_dialog: None,
             theme_dialog: None,
+            connect_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -1314,7 +1323,7 @@ mod tests {
         let mut hits = HitMap::default();
         terminal
             .draw(|frame| {
-                hits = render_provider_dialog(frame, area, dialog, pointer, &Theme::current());
+                hits = render_provider_dialog(frame, area, dialog, pointer, &Theme::current(), 0);
             })
             .unwrap();
         let mut lines = Vec::new();
@@ -1358,6 +1367,7 @@ mod tests {
             provider_dialog: None,
             add_provider_dialog: None,
             theme_dialog: None,
+            connect_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -1434,7 +1444,8 @@ mod tests {
             if visible {
                 assert_eq!(hits.sidebar.unwrap().width, 28);
                 let buffer = terminal.backend().buffer();
-                assert_eq!(buffer[(3, 1)].bg, Theme::current().bg_raised);
+                assert_eq!(buffer[(1, 1)].bg, Theme::current().bg);
+                assert_eq!(buffer[(27, 1)].symbol(), "│");
                 let projects = hits.sidebar_projects.unwrap();
                 let recent = hits.sidebar_sessions.unwrap();
                 assert_eq!(recent.y, projects.bottom() + 2);
@@ -1626,6 +1637,7 @@ mod tests {
             provider_dialog: None,
             add_provider_dialog: None,
             theme_dialog: None,
+            connect_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -1775,26 +1787,24 @@ mod tests {
         let dialog = SettingsDialog::new(0);
         model.settings_dialog = Some(&dialog);
         model.dialog_stack = &[DialogId::Settings];
-        let (settings_buf, hits) = sidebar_frame(120, 30, &model);
-        assert!(!hits.modal);
-        assert!(hits.sidebar.is_some());
+        let (modal, hits) = sidebar_frame(120, 30, &model);
+        assert!(hits.modal);
+        assert_eq!(hits.hit(2, 3), None);
+        assert!(hits.sidebar.is_none());
+        let rect = hits.modal_area.unwrap();
+        assert!((i32::from(rect.x) * 2 + i32::from(rect.width) - 120).abs() <= 2);
         assert!(!hits.settings_tabs.is_empty());
         assert!(!hits.settings_rows.is_empty());
-        assert_eq!(hits.hit(2, 3), Some(Hit::Hint(HintAction::New)));
         model.settings_dialog = None;
         model.dialog_stack = &[];
         let (base, base_hits) = sidebar_frame(120, 30, &model);
         assert_ne!(
-            settings_buf.backend().buffer()[(30, 1)].symbol(),
-            base.backend().buffer()[(30, 1)].symbol()
+            modal.backend().buffer()[(2, 3)].fg,
+            base.backend().buffer()[(2, 3)].fg
         );
         let mut state = SidebarState::default();
-        assert!(state.scroll(&hits, 2, 10, false));
-        let mut blocked = base_hits;
-        blocked.modal = true;
-        blocked.modal_area = Some(Rect::new(22, 7, 76, 15));
-        assert_eq!(blocked.hit(2, 3), None);
-        assert!(!state.scroll(&blocked, 2, 10, false));
+        assert!(!state.scroll(&hits, 2, 10, false));
+        assert!(state.scroll(&base_hits, 2, 10, false));
     }
 
     fn picker_sessions(count: usize) -> Vec<SessionSummary> {
@@ -2260,7 +2270,7 @@ mod tests {
                 cache
                     .lines
                     .iter()
-                    .any(|line| line.to_string().contains("┃ you"))
+                    .any(|line| line.to_string().contains("● you"))
             );
             cache.ensure(
                 &projection,
@@ -2301,7 +2311,7 @@ mod tests {
                 cache
                     .lines
                     .iter()
-                    .any(|line| line.to_string().contains("┃ Blora"))
+                    .any(|line| line.to_string().contains("✦ Blora"))
             );
         }
     }
@@ -2327,7 +2337,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let (target, indices) = &rows[0];
         assert_eq!(indices, &vec![0, 1]);
-        assert_eq!(target.x, area.x + 2);
+        assert_eq!(target.x, area.x + 3);
         assert_eq!(
             target.width as usize,
             blora_session::summarize_tool_run(
@@ -2753,7 +2763,7 @@ mod tests {
             };
             let (_, hits) = render_add_provider_with_hits(area, &dialog, None);
             let modal = hits.modal_area.expect("modal frame");
-            assert_eq!(modal.height, 12, "{step:?} height");
+            assert_eq!(modal.height, 15, "{step:?} height");
             assert!(
                 modal.width < 64,
                 "CrewRouter dialog should be narrower than generic wizard"
@@ -2986,6 +2996,66 @@ mod tests {
     }
 
     #[test]
+    fn crewrouter_wizard_exposes_clickable_actions_across_steps() {
+        let mut dialog = AddProviderDialog {
+            step: AddProviderStep::CustomBase,
+            catalog: Vec::new(),
+            selected: 0,
+            filter: String::new(),
+            custom_id: "crewrouter".to_owned(),
+            custom_base: "https://crewrouter.com".to_owned(),
+            api_key: String::new(),
+            auth_mode: CrewAuthMode::Choose,
+            cancel_token: None,
+            device_code: None,
+            oauth_waiting: false,
+            loading: false,
+            format: blora_catalog::MessageFormat::Openai,
+            preview_models: Vec::new(),
+            resolved_base: String::new(),
+            error: None,
+            fullscreen: false,
+            minimized: false,
+        };
+        let (_, base_hits) = render_add_provider_with_hits(Rect::new(0, 0, 80, 24), &dialog, None);
+        assert!(
+            base_hits
+                .add_provider_actions
+                .iter()
+                .any(|(r, a)| *a == AddProviderAction::Next
+                    && base_hits.hit(r.x, r.y)
+                        == Some(Hit::AddProviderAction(AddProviderAction::Next)))
+        );
+        assert!(
+            base_hits
+                .add_provider_actions
+                .iter()
+                .any(|(r, a)| *a == AddProviderAction::Back
+                    && base_hits.hit(r.x, r.y)
+                        == Some(Hit::AddProviderAction(AddProviderAction::Back)))
+        );
+
+        dialog.step = AddProviderStep::ApiKey;
+        let (_, auth_hits) = render_add_provider_with_hits(Rect::new(0, 0, 80, 24), &dialog, None);
+        for expected in [
+            AddProviderAction::ChooseOAuth,
+            AddProviderAction::ChooseApiKey,
+            AddProviderAction::Back,
+        ] {
+            let rect = auth_hits
+                .add_provider_actions
+                .iter()
+                .find(|(_, action)| *action == expected)
+                .map(|(rect, _)| *rect)
+                .expect("expected clickable action");
+            assert_eq!(
+                auth_hits.hit(rect.x, rect.y),
+                Some(Hit::AddProviderAction(expected))
+            );
+        }
+    }
+
+    #[test]
     fn add_provider_long_error_wraps_instead_of_clipping() {
         let dialog = AddProviderDialog {
             step: AddProviderStep::Review,
@@ -3110,6 +3180,7 @@ mod tests {
             provider_dialog: None,
             add_provider_dialog: None,
             theme_dialog: None,
+            connect_dialog: None,
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
@@ -3588,6 +3659,7 @@ mod dialog_layer_tests {
             provider_dialog: Some(&provider),
             add_provider_dialog: None,
             theme_dialog: Some(&theme_dlg),
+            connect_dialog: None,
             context_dialog: None,
             settings_dialog: Some(&settings),
             harness_dialog: None,

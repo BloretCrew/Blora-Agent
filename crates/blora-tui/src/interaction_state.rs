@@ -1505,9 +1505,9 @@ pub(super) enum QuitAction {
 
 pub(super) fn global_quit(event: &Event) -> bool {
     matches!(event, Event::Key(key)
-        if key.kind == KeyEventKind::Press
+        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             && key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c' | 'q')))
+            && matches!(key.code, KeyCode::Char('c' | 'C' | 'q' | 'Q')))
 }
 
 pub(super) fn quit_action(
