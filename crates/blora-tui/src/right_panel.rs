@@ -8,6 +8,7 @@ mod agents;
 mod animation;
 mod chat;
 mod controls;
+mod daemon_chat;
 mod daemon_files;
 mod document_picker;
 mod document_picker_events;
@@ -115,6 +116,9 @@ pub struct RightPanel {
     done_tx: Sender<(SessionId, String)>,
     done_rx: Receiver<(SessionId, String)>,
     cancellations: lifecycle::CancellationRegistry,
+    daemon_chat_request: Option<String>,
+    daemon_chat_synced: Option<std::time::Instant>,
+    redraw_requested: std::cell::Cell<bool>,
 }
 impl Default for RightPanel {
     fn default() -> Self {
@@ -153,6 +157,9 @@ impl Default for RightPanel {
             done_tx,
             done_rx,
             cancellations: lifecycle::CancellationRegistry::default(),
+            daemon_chat_request: None,
+            daemon_chat_synced: None,
+            redraw_requested: false.into(),
         }
     }
 }
@@ -199,6 +206,9 @@ impl RightPanel {
             }) || self.transitions.page_started().is_some_and(|start| {
                 now.saturating_duration_since(start) < animation::PAGE_TRANSITION_DURATION
             }))
+    }
+    pub(crate) fn take_redraw_request(&self) -> bool {
+        self.redraw_requested.replace(false)
     }
     fn editor_motion_value(&self, now: std::time::Instant) -> f64 {
         self.transitions

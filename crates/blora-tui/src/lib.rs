@@ -395,6 +395,20 @@ fn run_main(
                     projection: cached.as_ref().map(|(_, projection)| projection),
                 },
             );
+            if runtime.is_none()
+                && let Some(client) = client.as_ref()
+            {
+                right_panel.sync_daemon(
+                    client,
+                    permission_mode,
+                    &model_override,
+                    &provider_override,
+                    passport_user_token.clone(),
+                );
+            }
+            if right_panel.take_redraw_request() {
+                needs_redraw = true;
+            }
             let session_id = sessions.get(index).map(|item| item.id.clone());
             session_lifecycle::reset_session_scoped_dialogs(
                 &mut dialog_session,

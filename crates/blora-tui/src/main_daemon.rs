@@ -1073,6 +1073,7 @@ impl Ui {
                             *git_status = None;
                             *context = None;
                             let agents_open = right.agents_focused();
+                            right.cancel_daemon_chat(Some(&daemon.client));
                             *right = crate::right_panel::RightPanel::default();
                             if agents_open {
                                 right.open_agents(true);
@@ -1850,6 +1851,14 @@ impl Ui {
             && menu.is_none()
         {
             use crate::right_panel::DaemonFileAction;
+            if let Event::Mouse(mouse) = &event
+                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            {
+                right.blur_if_outside(mouse.column, mouse.row);
+                if right.daemon_mouse_action(mouse.column, mouse.row, &daemon.client, workspace) {
+                    return;
+                }
+            }
             let save_key = matches!(&event, Event::Key(key) if right.editor_focus && key.kind == KeyEventKind::Press && key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL));
             let file_action = if save_key {
                 Some(DaemonFileAction::Save)
@@ -1901,6 +1910,9 @@ impl Ui {
                     sidebar.set_drawer(MobileDrawer::None);
                     *status = "已返回会话".into();
                 }
+                return;
+            }
+            if right.daemon_panel_event(&event, Some(&daemon.client)) {
                 return;
             }
         }

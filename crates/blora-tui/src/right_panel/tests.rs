@@ -1445,3 +1445,64 @@ fn page_transition_obeys_reduce_motion_and_info_tokens_format() {
     assert!(!panel.motion_active(now));
     assert_eq!(format_tokens(u64::MAX), "18,446,744,073,709,551,615");
 }
+
+#[test]
+fn daemon_panel_routes_typing_and_reports_unsupported_slash_commands() {
+    let mut panel = RightPanel::default();
+    panel.area.set(Some(Rect::new(0, 0, 40, 20)));
+    panel.chat = Some(SideChat::new(SessionId::generate(), Path::new("/tmp")));
+    panel.active = Tab::Chat;
+    panel.focused = true;
+
+    assert!(panel.daemon_panel_event(
+        &Event::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)),
+        None
+    ));
+    assert_eq!(panel.chat.as_ref().unwrap().draft, "h");
+
+    panel.chat.as_mut().unwrap().draft = "/id".to_owned();
+    assert!(panel.daemon_panel_event(
+        &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        None
+    ));
+    assert_eq!(
+        panel.chat.as_ref().unwrap().slash_notice.as_deref(),
+        Some("daemon 模式暂不支持侧聊命令")
+    );
+}
+
+#[test]
+fn daemon_panel_shortcuts_release_focus_and_close_chat() {
+    let mut panel = RightPanel::default();
+    panel.area.set(Some(Rect::new(0, 0, 40, 20)));
+    panel.chat = Some(SideChat::new(SessionId::generate(), Path::new("/tmp")));
+    panel.tabs.push(Tab::Chat);
+    panel.active = Tab::Chat;
+    panel.focused = true;
+
+    assert!(panel.daemon_panel_event(
+        &Event::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+        None
+    ));
+    assert!(!panel.focused);
+
+    panel.focused = true;
+    assert!(panel.daemon_panel_event(
+        &Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+        None
+    ));
+    assert!(panel.chat.is_none());
+    assert!(!panel.tabs.contains(&Tab::Chat));
+    assert_eq!(panel.active, Tab::Info);
+}
+
+#[test]
+fn daemon_blur_only_clears_focus_outside_the_panel() {
+    let mut panel = RightPanel::default();
+    panel.area.set(Some(Rect::new(10, 2, 30, 20)));
+    panel.focused = true;
+    panel.blur_if_outside(15, 5);
+    assert!(panel.focused);
+    panel.blur_if_outside(0, 0);
+    assert!(!panel.focused);
+}

@@ -7,7 +7,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 pub(in crate::right_panel) fn handle_event(
     chat: &mut SideChat,
     event: &Event,
-    runtime: &Runtime,
+    runtime: Option<&Runtime>,
 ) -> bool {
     if let Event::Key(key) = event
         && !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
@@ -64,14 +64,20 @@ pub(in crate::right_panel) fn handle_event(
                     chat.cursor = chat.draft.len();
                     chat.slash_selected = 0;
                 } else {
-                    chat.run_command(runtime, &format!("/{}", command.name));
+                    match runtime {
+                        Some(runtime) => chat.run_command(runtime, &format!("/{}", command.name)),
+                        None => daemon_command_notice(chat),
+                    }
                 }
             } else {
                 chat.slash_notice = Some("没有匹配的侧聊命令".to_owned());
             }
         }
         Event::Key(key) if key.code == KeyCode::Enter && chat.draft.starts_with('/') => {
-            chat.run_command(runtime, &chat.draft.clone());
+            match runtime {
+                Some(runtime) => chat.run_command(runtime, &chat.draft.clone()),
+                None => daemon_command_notice(chat),
+            }
         }
         Event::Key(key)
             if key.code == KeyCode::Esc
@@ -88,6 +94,10 @@ pub(in crate::right_panel) fn handle_event(
 
 fn paste_clipboard(chat: &mut SideChat) {
     insert_pasted_text(chat, &String::new());
+}
+
+fn daemon_command_notice(chat: &mut SideChat) {
+    chat.slash_notice = Some("daemon 模式暂不支持侧聊命令".to_owned());
 }
 
 fn insert_pasted_text(chat: &mut SideChat, text: &str) {

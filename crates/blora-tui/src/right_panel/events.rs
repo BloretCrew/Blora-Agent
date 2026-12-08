@@ -82,7 +82,7 @@ impl RightPanel {
             }
             Tab::Chat => {
                 if let Some(chat) = self.chat.as_mut()
-                    && chat::handle_event(chat, event, runtime)
+                    && chat::handle_event(chat, event, Some(runtime))
                 {
                     return true;
                 }
