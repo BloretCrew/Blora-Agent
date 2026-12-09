@@ -704,35 +704,10 @@ pub(super) fn transcript_lines(
 }
 
 pub(crate) fn spinner_line(tick: u64, theme: &Theme) -> Line<'static> {
-    let pulse = (tick as usize / 2) % 4;
-    let label = crate::i18n::tr("status.thinking", "正在处理 ");
-    let chars: Vec<char> = label.chars().collect();
-    let wave = if chars.is_empty() {
-        0
-    } else {
-        (tick as usize / 2) % (chars.len() + 2)
-    };
-    let mut spans = vec![
+    Line::from(vec![
         Span::styled("  ", theme.mute()),
-        Span::styled(format!("{} ", spinner(tick)), theme.rose_bold()),
-    ];
-    for (idx, ch) in chars.into_iter().enumerate() {
-        let style = if idx == wave || idx + 1 == wave {
-            theme.fg(theme.sage).add_modifier(Modifier::BOLD)
-        } else {
-            theme.fg(theme.text_dim)
-        };
-        spans.push(Span::styled(ch.to_string(), style));
-    }
-    for dot in 0..4 {
-        let (glyph, style) = if dot == pulse {
-            ("● ", theme.fg(theme.sage).add_modifier(Modifier::BOLD))
-        } else {
-            ("· ", theme.mute())
-        };
-        spans.push(Span::styled(glyph, style));
-    }
-    Line::from(spans)
+        Span::styled(spinner(tick).to_string(), theme.rose_bold()),
+    ])
 }
 
 /// Keep the latest lines in view. `scroll` is how many lines above the bottom
@@ -1067,4 +1042,36 @@ pub(super) fn highlight_spans(
         spans.push(Span::styled(text.to_owned(), theme.fg(theme.text)));
     }
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{spinner, spinner_line};
+    use crate::theme::Theme;
+
+    fn spinner_line_text(tick: u64) -> String {
+        let theme = Theme::dark();
+        spinner_line(tick, &theme)
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn spinner_line_shows_only_the_current_star() {
+        for tick in [0_u64, 1, 19, 20, 38, 39] {
+            let text = spinner_line_text(tick);
+            let trimmed = text.trim();
+            assert_eq!(trimmed, spinner(tick).to_string(), "tick {tick}: {text:?}");
+            assert_eq!(trimmed.chars().count(), 1, "tick {tick}: {text:?}");
+            assert!(!text.contains("正在处理"), "tick {tick}: {text:?}");
+            assert!(!text.contains('●'), "tick {tick}: {text:?}");
+            assert!(!text.contains('·'), "tick {tick}: {text:?}");
+        }
+        assert_eq!(spinner_line_text(0).trim(), "✦");
+        assert_eq!(spinner_line_text(19).trim(), "✽");
+        assert_eq!(spinner_line_text(20).trim(), "✼");
+        assert_eq!(spinner_line_text(38).trim(), "✦");
+    }
 }
