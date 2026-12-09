@@ -252,6 +252,12 @@ CREATE TABLE IF NOT EXISTS tui_preferences (
     value INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tui_workspace_defaults (
+    workspace TEXT PRIMARY KEY NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS goals (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,

@@ -24,4 +24,21 @@ impl Runtime {
     pub fn set_tui_message_roles(&self, enabled: bool) -> Result<()> {
         self.store.set_tui_message_roles(enabled)
     }
+
+    pub fn tui_workspace_default(
+        &self,
+        workspace: &str,
+    ) -> Result<Option<blora_storage::WorkspaceDefault>> {
+        self.store.tui_workspace_default(workspace)
+    }
+
+    pub fn set_tui_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<()> {
+        self.store
+            .set_tui_workspace_default(workspace, provider, model)
+    }
 }

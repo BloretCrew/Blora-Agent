@@ -242,6 +242,8 @@ fn run_main(
     let mut tick = 0u64;
     let mut window_title = terminal_session::WindowTitle::default();
     let mut last_routing_session: Option<SessionId> = None;
+    let mut last_workspace: Option<String> = None;
+    let mut workspace_sync_pending = true;
     let mut dialog_session: Option<SessionId> = None;
     let mut pointer: Option<(u16, u16)> = None;
     let mut transcript_selection = TranscriptSelection::default();
@@ -308,6 +310,12 @@ fn run_main(
                 needs_redraw = true;
             }
             if let Some(saved) = provider_drain.saved {
+                let workspace_key = sessions
+                    .get(index)
+                    .map(|session| {
+                        slash_support::workspace_preference_key(Path::new(&session.workspace_path))
+                    })
+                    .unwrap_or_else(|| slash_support::workspace_preference_key(workspace));
                 status = accept_saved_provider(
                     saved,
                     &mut provider_override,
@@ -316,6 +324,7 @@ fn run_main(
                     passport_user_token.is_some(),
                     runtime,
                     sessions.get(index).map(|s| &s.id),
+                    Some(&workspace_key),
                 );
                 add_provider_dialog = None;
                 needs_redraw = true;
@@ -425,7 +434,7 @@ fn run_main(
                 &mut dialog_stack,
                 &mut dialog_visuals,
             );
-            sync_selected_session_frame(
+            let session_changed = sync_selected_session_frame(
                 runtime,
                 session_id.as_ref(),
                 &mut cached,
@@ -433,6 +442,41 @@ fn run_main(
                 &mut provider_override,
                 &mut model_override,
             );
+            // New sessions in a workspace inherit that workspace's last
+            // explicit choice. Sessions that already declare routing keep it.
+            let workspace_key = slash_support::workspace_preference_key(&active_workspace);
+            if last_workspace.as_deref() != Some(workspace_key.as_str()) {
+                last_workspace = Some(workspace_key.clone());
+                workspace_sync_pending = true;
+            }
+            if session_changed {
+                workspace_sync_pending = true;
+            }
+            if workspace_sync_pending {
+                // Local backends read their own store; daemon backends use the
+                // worker's cached answer so the UI thread never blocks on HTTP.
+                let fetched = if runtime.is_some() {
+                    Some(preferences.workspace_default(&workspace_key).ok().flatten())
+                } else {
+                    daemon_ui.workspace_default_for(&workspace_key)
+                };
+                if let Some(default) = fetched {
+                    let outcome = session_lifecycle::apply_workspace_default(
+                        session_id.as_ref(),
+                        cached.as_ref(),
+                        default
+                            .as_ref()
+                            .map(|(provider, model)| (provider.as_str(), model.as_str())),
+                        &mut provider_override,
+                        &mut model_override,
+                    );
+                    workspace_sync_pending =
+                        outcome == session_lifecycle::WorkspaceDefaultApply::NotReady;
+                } else {
+                    // The daemon has not answered for this workspace yet.
+                    workspace_sync_pending = true;
+                }
+            }
             let projection = cached.as_ref().map(|(_, projection)| projection);
             let (question_opened, question_frame) = question::sync_for_frame(
                 &right_panel,
@@ -1502,6 +1546,7 @@ mod daemon_projection_update_tests {
             recovery_blocked: false,
             running: false,
             agent_error: None,
+            workspace_default: None,
         };
         assert_eq!(update.projection.unwrap().subagents[0].id, agent);
     }

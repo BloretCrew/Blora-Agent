@@ -126,7 +126,7 @@ impl OpenAiProvider {
         let base_url = std::env::var("BLORA_API_BASE")
             .or_else(|_| std::env::var("OPENAI_BASE_URL"))
             .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
-        let model = std::env::var("BLORA_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_owned());
+        let model = std::env::var("BLORA_MODEL").unwrap_or_default();
         Ok(Self {
             name: "openai".to_owned(),
             base_url: base_url.trim_end_matches('/').to_owned(),
@@ -228,6 +228,11 @@ impl Provider for OpenAiProvider {
         } else {
             request.model.clone()
         };
+        if model.trim().is_empty() {
+            return Err(BloraError::provider(
+                "未设置模型，请用 /model 或设置 BLORA_MODEL",
+            ));
+        }
         let body = chat_completions_body_with_tools(request, &model);
         let reader = post_chat_completions(&self.base_url, &self.api_key, body)?;
         parse_sse(reader, cancel, on_event)
@@ -384,6 +389,27 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn empty_model_fails_with_an_explicit_configuration_error() {
+        let provider =
+            OpenAiProvider::with_identity("openai", "https://example.invalid", "key", "");
+        assert_eq!(provider.default_model(), None);
+        let request = CompletionRequest {
+            model: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            cache_key: None,
+            response_format: None,
+            tool_choice: None,
+            capabilities: Default::default(),
+        };
+        let error = provider
+            .complete(&request, &CancelToken::new(), &mut |_| Ok(()))
+            .unwrap_err();
+        assert!(error.to_string().contains("未设置模型"), "{error}");
+    }
+
+    #[test]
     fn image_parts_use_data_urls() {
         let message = ChatMessage::with_parts(
             "user",
@@ -457,7 +483,13 @@ data: [DONE]\n";
             failed: false,
         });
         let err = parse_sse(reader, &CancelToken::new(), &mut |_| Ok(())).unwrap_err();
-        assert!(err.to_string().contains("transport: Error while decoding chunks"));
-        assert_eq!(crate::retry::classify(&err), crate::retry::RetryClass::Retry);
+        assert!(
+            err.to_string()
+                .contains("transport: Error while decoding chunks")
+        );
+        assert_eq!(
+            crate::retry::classify(&err),
+            crate::retry::RetryClass::Retry
+        );
     }
 }

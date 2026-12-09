@@ -118,6 +118,20 @@ pub struct TuiPreferences {
     pub reduce_motion: bool,
     pub message_roles: bool,
     pub onboarding_version: u32,
+    #[serde(default)]
+    pub workspace_provider: Option<String>,
+    #[serde(default)]
+    pub workspace_model: Option<String>,
+}
+
+impl TuiPreferences {
+    /// Remembered provider/model for the requested workspace, when both are set.
+    #[must_use]
+    pub fn workspace_default(&self) -> Option<(String, String)> {
+        let provider = self.workspace_provider.as_deref()?.trim();
+        let model = self.workspace_model.as_deref()?.trim();
+        (!provider.is_empty() && !model.is_empty()).then(|| (provider.to_owned(), model.to_owned()))
+    }
 }
 
 #[derive(Debug, Clone)]

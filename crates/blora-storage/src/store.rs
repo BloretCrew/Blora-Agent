@@ -272,6 +272,23 @@ pub trait RuntimeStore: Send + Sync {
     fn take_steers(&self, session_id: &SessionId) -> Result<Vec<String>>;
     fn tui_message_roles(&self) -> Result<bool>;
     fn tui_reduce_motion(&self) -> Result<bool>;
+    /// Provider/model remembered for new sessions in `workspace`.
+    ///
+    /// Defaulted so third-party `RuntimeStore` implementations (the SDK
+    /// re-exports this trait as `Store`) keep compiling.
+    fn tui_workspace_default(&self, workspace: &str) -> Result<Option<WorkspaceDefault>> {
+        let _ = workspace;
+        Ok(None)
+    }
+    fn set_tui_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<()> {
+        let _ = (workspace, provider, model);
+        Ok(())
+    }
     fn resume_agent_if_terminal(
         &self,
         id: &AgentId,
@@ -852,6 +869,17 @@ impl RuntimeStore for SqliteStore {
     }
     fn tui_reduce_motion(&self) -> Result<bool> {
         SqliteStore::tui_reduce_motion(self)
+    }
+    fn tui_workspace_default(&self, workspace: &str) -> Result<Option<WorkspaceDefault>> {
+        SqliteStore::tui_workspace_default(self, workspace)
+    }
+    fn set_tui_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<()> {
+        SqliteStore::set_tui_workspace_default(self, workspace, provider, model)
     }
     fn resume_agent_if_terminal(
         &self,

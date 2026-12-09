@@ -331,21 +331,77 @@ pub(crate) fn sync_session_routing_overrides(
     *previous_session = selected_session.cloned();
     // A session without routing inherits the user's current provider/model.
     // Only sessions that already declare routing replace the global choice.
-    if let Some(projection) = projection {
-        let routed = projection
-            .provider
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-            || projection
-                .model
-                .as_deref()
-                .is_some_and(|value| !value.trim().is_empty());
-        if routed {
-            *provider_override = projection.provider.clone().unwrap_or_default();
-            *model_override = projection.model.clone().unwrap_or_default();
-        }
+    if let Some(projection) = projection
+        && has_session_routing(projection)
+    {
+        *provider_override = projection.provider.clone().unwrap_or_default();
+        *model_override = projection.model.clone().unwrap_or_default();
     }
     true
+}
+
+/// Whether a session carries a usable routing pair. A provider alone (for
+/// example after a failed run recorded `model = ""`) is not routing; treating
+/// it as such would stop workspace defaults from ever applying.
+pub(crate) fn has_session_routing(projection: &blora_session::SessionProjection) -> bool {
+    projection
+        .provider
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        && projection
+            .model
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceDefaultApply {
+    /// The selected session's projection has not arrived yet; retry next frame.
+    NotReady,
+    Applied,
+    /// The workspace has no remembered routing; keep the current selection.
+    NoDefault,
+    /// The session owns its routing (or an external harness does); leave it.
+    SessionOwnsRouting,
+    /// External kernels manage their own model configuration.
+    ExternalHarness,
+}
+
+/// Pure decision for applying a workspace's remembered provider/model to the
+/// currently selected session.
+pub(crate) fn apply_workspace_default(
+    selected_session: Option<&SessionId>,
+    cached: Option<&(SessionId, blora_session::SessionProjection)>,
+    default: Option<(&str, &str)>,
+    provider: &mut String,
+    model: &mut String,
+) -> WorkspaceDefaultApply {
+    let Some(selected) = selected_session else {
+        return WorkspaceDefaultApply::NotReady;
+    };
+    let Some((cached_id, projection)) = cached else {
+        return WorkspaceDefaultApply::NotReady;
+    };
+    if cached_id != selected {
+        return WorkspaceDefaultApply::NotReady;
+    }
+    if projection.harness != blora_types::HarnessKind::Blora {
+        return WorkspaceDefaultApply::ExternalHarness;
+    }
+    if has_session_routing(projection) {
+        return WorkspaceDefaultApply::SessionOwnsRouting;
+    }
+    let Some((default_provider, default_model)) = default else {
+        return WorkspaceDefaultApply::NoDefault;
+    };
+    let default_provider = default_provider.trim();
+    let default_model = default_model.trim();
+    if default_provider.is_empty() || default_model.is_empty() {
+        return WorkspaceDefaultApply::NoDefault;
+    }
+    *provider = default_provider.to_owned();
+    *model = default_model.to_owned();
+    WorkspaceDefaultApply::Applied
 }
 
 pub(crate) fn sync_selected_session_frame(
@@ -355,7 +411,7 @@ pub(crate) fn sync_selected_session_frame(
     previous_routing_session: &mut Option<SessionId>,
     provider_override: &mut String,
     model_override: &mut String,
-) {
+) -> bool {
     refresh_selected_projection(runtime, selected_session, cached);
     let projection = cached.as_ref().map(|(_, projection)| projection);
     sync_session_routing_overrides(
@@ -364,7 +420,7 @@ pub(crate) fn sync_selected_session_frame(
         projection,
         provider_override,
         model_override,
-    );
+    )
 }
 
 pub(crate) fn apply_session_refresh(
@@ -996,6 +1052,130 @@ mod tests {
         ));
         assert_eq!(provider, "crewrouter");
         assert_eq!(model, "model-from-menu");
+    }
+
+    #[test]
+    fn workspace_default_applies_only_to_routeless_native_sessions() {
+        let selected = SessionId::generate();
+        let other = SessionId::generate();
+        let empty = blora_session::SessionProjection::new();
+        let mut provider = "current-provider".to_owned();
+        let mut model = "current-model".to_owned();
+
+        // Projection not aligned with the selection: wait for it.
+        assert_eq!(
+            apply_workspace_default(
+                Some(&selected),
+                Some(&(other.clone(), empty.clone())),
+                Some(("crewrouter", "model-a")),
+                &mut provider,
+                &mut model,
+            ),
+            WorkspaceDefaultApply::NotReady
+        );
+        assert_eq!(provider, "current-provider");
+        assert_eq!(model, "current-model");
+        assert_eq!(
+            apply_workspace_default(
+                None,
+                None,
+                Some(("crewrouter", "model-a")),
+                &mut provider,
+                &mut model
+            ),
+            WorkspaceDefaultApply::NotReady
+        );
+
+        // Routeless native session receives the workspace default.
+        assert_eq!(
+            apply_workspace_default(
+                Some(&selected),
+                Some(&(selected.clone(), empty.clone())),
+                Some(("crewrouter", "model-a")),
+                &mut provider,
+                &mut model,
+            ),
+            WorkspaceDefaultApply::Applied
+        );
+        assert_eq!(provider, "crewrouter");
+        assert_eq!(model, "model-a");
+
+        // A session with its own routing keeps it.
+        let mut routed = blora_session::SessionProjection::new();
+        routed.provider = Some("blora".to_owned());
+        routed.model = Some("blora".to_owned());
+        let mut keep_provider = "keep".to_owned();
+        let mut keep_model = "keep-model".to_owned();
+        assert_eq!(
+            apply_workspace_default(
+                Some(&selected),
+                Some(&(selected.clone(), routed)),
+                Some(("crewrouter", "model-a")),
+                &mut keep_provider,
+                &mut keep_model,
+            ),
+            WorkspaceDefaultApply::SessionOwnsRouting
+        );
+        assert_eq!(keep_provider, "keep");
+        assert_eq!(keep_model, "keep-model");
+
+        // A provider with an empty model (failed run) is not routing.
+        let mut polluted = blora_session::SessionProjection::new();
+        polluted.provider = Some("openai".to_owned());
+        polluted.model = Some(String::new());
+        let mut polluted_provider = "current-provider".to_owned();
+        let mut polluted_model = "current-model".to_owned();
+        assert_eq!(
+            apply_workspace_default(
+                Some(&selected),
+                Some(&(selected.clone(), polluted)),
+                Some(("crewrouter", "model-a")),
+                &mut polluted_provider,
+                &mut polluted_model,
+            ),
+            WorkspaceDefaultApply::Applied
+        );
+        assert_eq!(polluted_provider, "crewrouter");
+
+        // External harnesses own their model configuration.
+        let mut external = blora_session::SessionProjection::new();
+        external.harness = blora_types::HarnessKind::ClaudeCode;
+        assert_eq!(
+            apply_workspace_default(
+                Some(&selected),
+                Some(&(selected.clone(), external)),
+                Some(("crewrouter", "model-a")),
+                &mut provider,
+                &mut model,
+            ),
+            WorkspaceDefaultApply::ExternalHarness
+        );
+
+        // No default (or a blank one) leaves the current choice.
+        let mut blank_provider = "still".to_owned();
+        let mut blank_model = "still-model".to_owned();
+        assert_eq!(
+            apply_workspace_default(
+                Some(&selected),
+                Some(&(selected.clone(), empty.clone())),
+                None,
+                &mut blank_provider,
+                &mut blank_model,
+            ),
+            WorkspaceDefaultApply::NoDefault
+        );
+        assert_eq!(
+            apply_workspace_default(
+                Some(&selected),
+                Some(&(selected.clone(), empty)),
+                Some((" ", "model-a")),
+                &mut blank_provider,
+                &mut blank_model,
+            ),
+            WorkspaceDefaultApply::NoDefault
+        );
+        assert_eq!(blank_provider, "still");
+        assert_eq!(blank_model, "still-model");
     }
 
     #[test]

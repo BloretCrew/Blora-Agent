@@ -150,6 +150,23 @@ impl DaemonClient {
         self.get_json("/api/tui/preferences")
     }
 
+    /// Remembered provider/model for `workspace`. Daemons without the
+    /// `tui.workspace_routing` capability return `None` instead of failing.
+    pub fn tui_workspace_default(
+        &self,
+        workspace: &str,
+    ) -> Result<Option<(String, String)>, DaemonClientError> {
+        if !self.supports("tui.workspace_routing") {
+            return Ok(None);
+        }
+        let path = format!(
+            "/api/tui/preferences?workspace={}",
+            encode_query_component(workspace)
+        );
+        let preferences: TuiPreferences = self.get_json(&path)?;
+        Ok(preferences.workspace_default())
+    }
+
     pub fn list_tasks(
         &self,
         session_id: Option<&str>,

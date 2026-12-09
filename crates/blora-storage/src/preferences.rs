@@ -6,6 +6,13 @@ use rusqlite::OptionalExtension;
 
 use crate::SqliteStore;
 
+/// Provider/model a workspace remembers for its next new session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceDefault {
+    pub provider: String,
+    pub model: String,
+}
+
 impl SqliteStore {
     pub fn tui_editor_workspace(&self, workspace: &str) -> Result<Option<String>> {
         self.lock()
@@ -61,6 +68,34 @@ impl SqliteStore {
             .map_err(BloraError::storage)?;
         Ok(())
     }
+    pub fn tui_workspace_default(&self, workspace: &str) -> Result<Option<WorkspaceDefault>> {
+        self.lock()
+            .query_row(
+                "SELECT provider, model FROM tui_workspace_defaults WHERE workspace = ?1",
+                [workspace],
+                |row| {
+                    Ok(WorkspaceDefault {
+                        provider: row.get(0)?,
+                        model: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(BloraError::storage)
+    }
+    pub fn set_tui_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO tui_workspace_defaults (workspace, provider, model) VALUES (?1, ?2, ?3)
+             ON CONFLICT(workspace) DO UPDATE SET provider = excluded.provider, model = excluded.model",
+            [workspace, provider, model],
+        ).map_err(BloraError::storage)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +134,39 @@ mod tests {
         assert!(!store.tui_message_roles().unwrap());
         store.set_tui_message_roles(true).unwrap();
         assert!(store.tui_message_roles().unwrap());
+    }
+    #[test]
+    fn workspace_defaults_are_independent_and_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace-defaults.sqlite");
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.tui_workspace_default("a").unwrap(), None);
+        store
+            .set_tui_workspace_default("/work/a", "crewrouter", "model-one")
+            .unwrap();
+        store
+            .set_tui_workspace_default("/work/b", "blora", "blora")
+            .unwrap();
+        store
+            .set_tui_workspace_default("/work/a", "openai", "gpt-x")
+            .unwrap();
+        drop(store);
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            store.tui_workspace_default("/work/a").unwrap(),
+            Some(WorkspaceDefault {
+                provider: "openai".to_owned(),
+                model: "gpt-x".to_owned(),
+            })
+        );
+        assert_eq!(
+            store.tui_workspace_default("/work/b").unwrap(),
+            Some(WorkspaceDefault {
+                provider: "blora".to_owned(),
+                model: "blora".to_owned(),
+            })
+        );
+        assert_eq!(store.tui_workspace_default("/work/c").unwrap(), None);
     }
     #[test]
     fn reduced_editor_motion_survives_restart() {

@@ -448,6 +448,7 @@ pub(super) struct PointerContext<'a> {
     pub logged_in: bool,
     pub runtime: Option<&'a Runtime>,
     pub session_id: Option<&'a SessionId>,
+    pub workspace: Option<&'a str>,
     pub status: &'a mut String,
 }
 
@@ -468,6 +469,7 @@ pub(super) fn dispatch_pointer(hit: Option<&view::Hit>, context: PointerContext<
                             context.logged_in,
                             context.runtime,
                             context.session_id,
+                            context.workspace,
                         );
                         *context.dialog = None;
                     }
@@ -786,6 +788,7 @@ pub(super) fn accept_saved_provider(
     logged_in: bool,
     runtime: Option<&Runtime>,
     session_id: Option<&SessionId>,
+    workspace: Option<&str>,
 ) -> String {
     *provider_override = saved.id.clone();
     if let Some(model) = saved.models.first() {
@@ -800,6 +803,16 @@ pub(super) fn accept_saved_provider(
             session_id,
             provider_override.clone(),
             model_override.clone(),
+        );
+    }
+    if let (Some(runtime), Some(workspace)) = (runtime, workspace)
+        && !provider_override.trim().is_empty()
+        && !model_override.trim().is_empty()
+    {
+        let _ = runtime.set_tui_workspace_default(
+            workspace,
+            provider_override.trim(),
+            model_override.trim(),
         );
     }
     let chrome = provider_dialog
@@ -1191,6 +1204,7 @@ mod tests {
                     logged_in: false,
                     runtime: Some(&runtime),
                     session_id: None,
+                    workspace: None,
                     status: &mut status,
                 }
             };

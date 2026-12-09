@@ -8,6 +8,21 @@ pub trait DisplayPreferencesBackend {
     fn set_reduce_motion(&self, enabled: bool) -> Result<(), String>;
     fn message_roles(&self) -> Result<bool, String>;
     fn set_message_roles(&self, enabled: bool) -> Result<(), String>;
+    /// Provider/model new sessions in `workspace` should inherit. Backends
+    /// without persistence return `None`.
+    fn workspace_default(&self, workspace: &str) -> Result<Option<(String, String)>, String> {
+        let _ = workspace;
+        Ok(None)
+    }
+    fn set_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        let _ = (workspace, provider, model);
+        Ok(())
+    }
 }
 
 impl DisplayPreferencesBackend for blora_runtime::Runtime {
@@ -26,6 +41,22 @@ impl DisplayPreferencesBackend for blora_runtime::Runtime {
 
     fn set_message_roles(&self, enabled: bool) -> Result<(), String> {
         blora_runtime::Runtime::set_tui_message_roles(self, enabled)
+            .map_err(|error| error.to_string())
+    }
+
+    fn workspace_default(&self, workspace: &str) -> Result<Option<(String, String)>, String> {
+        blora_runtime::Runtime::tui_workspace_default(self, workspace)
+            .map(|default| default.map(|item| (item.provider, item.model)))
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        blora_runtime::Runtime::set_tui_workspace_default(self, workspace, provider, model)
             .map_err(|error| error.to_string())
     }
 }
@@ -51,6 +82,22 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
 
     fn set_message_roles(&self, enabled: bool) -> Result<(), String> {
         self.update_tui_preferences(None, Some(enabled), None)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn workspace_default(&self, workspace: &str) -> Result<Option<(String, String)>, String> {
+        self.tui_workspace_default(workspace)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        self.update_tui_workspace_default(workspace, provider, model)
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
@@ -165,5 +212,97 @@ mod tests {
         DisplayPreferencesBackend::set_message_roles(&runtime, false).unwrap();
         assert!(DisplayPreferencesBackend::reduce_motion(&runtime).unwrap());
         assert!(!DisplayPreferencesBackend::message_roles(&runtime).unwrap());
+    }
+
+    #[test]
+    fn runtime_display_preferences_round_trip_workspace_default() {
+        let runtime = blora_runtime::Runtime::new(SqliteStore::open_in_memory().unwrap());
+        assert_eq!(
+            DisplayPreferencesBackend::workspace_default(&runtime, "/work/a").unwrap(),
+            None
+        );
+        DisplayPreferencesBackend::set_workspace_default(&runtime, "/work/a", "crewrouter", "m1")
+            .unwrap();
+        assert_eq!(
+            DisplayPreferencesBackend::workspace_default(&runtime, "/work/a").unwrap(),
+            Some(("crewrouter".to_owned(), "m1".to_owned()))
+        );
+        assert_eq!(
+            DisplayPreferencesBackend::workspace_default(&runtime, "/work/b").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn daemon_workspace_default_round_trips_through_preferences_api() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let cases = [
+                (
+                    "GET /health",
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist","tui.workspace_routing"]}"#,
+                ),
+                (
+                    "GET /api/tui/preferences?workspace=%2Fwork%2Fa",
+                    r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":0,"workspace_provider":"crewrouter","workspace_model":"m1"}"#,
+                ),
+                (
+                    "POST /api/tui/preferences",
+                    r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":0,"workspace_provider":"blora","workspace_model":"blora"}"#,
+                ),
+            ];
+            for (path, response) in cases {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request(&mut stream);
+                assert!(request.starts_with(path), "{request}");
+                if path.starts_with("POST") {
+                    let body: serde_json::Value =
+                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    assert_eq!(body["workspace"], "/work/a");
+                    assert_eq!(body["provider"], "blora");
+                    assert_eq!(body["model"], "blora");
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        let client = crate::daemon_client::DaemonClient::connect_with_token(
+            endpoint,
+            Some("prefs-token".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            DisplayPreferencesBackend::workspace_default(&client, "/work/a").unwrap(),
+            Some(("crewrouter".to_owned(), "m1".to_owned()))
+        );
+        DisplayPreferencesBackend::set_workspace_default(&client, "/work/a", "blora", "blora")
+            .unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn daemon_without_workspace_capability_skips_preference_round_trip() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            assert!(request.starts_with("GET /health"), "{request}");
+            let response = r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        });
+        let client = crate::daemon_client::DaemonClient::connect_with_token(
+            endpoint,
+            Some("prefs-token".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            DisplayPreferencesBackend::workspace_default(&client, "/work/a").unwrap(),
+            None
+        );
+        assert!(
+            DisplayPreferencesBackend::set_workspace_default(&client, "/work/a", "p", "m").is_err()
+        );
+        server.join().unwrap();
     }
 }

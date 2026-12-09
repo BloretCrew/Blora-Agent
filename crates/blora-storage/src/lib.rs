@@ -17,6 +17,7 @@ mod workflows;
 
 pub use approvals::ApprovalRecord;
 pub use memory::InMemoryStore;
+pub use preferences::WorkspaceDefault;
 pub use search::{SearchMatch, SearchPage};
 pub use sqlite::{
     ArtifactRecord, CreateSession, GoalRecord, MemoryRecord, RunRequestRecord, SessionSpan,

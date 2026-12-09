@@ -107,6 +107,32 @@ fn exercise_core_store(store: &dyn RuntimeStore) {
         Some("state")
     );
 
+    assert_eq!(
+        store.tui_workspace_default("/memory/workspace").unwrap(),
+        None
+    );
+    store
+        .set_tui_workspace_default("/memory/workspace", "crewrouter", "model-a")
+        .unwrap();
+    assert_eq!(
+        store.tui_workspace_default("/memory/workspace").unwrap(),
+        Some(blora_storage::WorkspaceDefault {
+            provider: "crewrouter".to_owned(),
+            model: "model-a".to_owned(),
+        })
+    );
+    store
+        .set_tui_workspace_default("/memory/workspace", "blora", "blora")
+        .unwrap();
+    assert_eq!(
+        store
+            .tui_workspace_default("/memory/workspace")
+            .unwrap()
+            .map(|default| default.provider),
+        Some("blora".to_owned())
+    );
+    assert_eq!(store.tui_workspace_default("/memory/other").unwrap(), None);
+
     store.queue_steer(&session_id, "first").unwrap();
     store.queue_steer(&session_id, "second").unwrap();
     assert_eq!(store.take_steers(&session_id).unwrap(), ["first", "second"]);

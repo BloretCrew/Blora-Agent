@@ -44,4 +44,26 @@ impl DaemonClient {
             }),
         )
     }
+
+    /// Persist the provider/model a workspace should reuse for new sessions.
+    pub fn update_tui_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<TuiPreferences, DaemonClientError> {
+        if !self.supports("tui.workspace_routing") {
+            return Err(DaemonClientError::UnsupportedCapability {
+                capability: "tui.workspace_routing",
+            });
+        }
+        self.post_json(
+            "/api/tui/preferences",
+            &serde_json::json!({
+                "workspace": workspace,
+                "provider": provider,
+                "model": model,
+            }),
+        )
+    }
 }

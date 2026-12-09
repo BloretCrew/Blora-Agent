@@ -9,6 +9,17 @@ pub(super) fn workspace_key(workspace: &Path) -> String {
     workspace.display().to_string()
 }
 
+/// Stable key for per-workspace TUI preferences. Prefers the canonical path so
+/// the local runtime and the daemon (which canonicalizes workspace paths)
+/// agree on the same entry.
+pub(crate) fn workspace_preference_key(workspace: &Path) -> String {
+    workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
 pub(super) fn env_flag(name: &str, fallback: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| fallback.to_owned())
 }
@@ -296,5 +307,27 @@ pub(super) fn write_rules(workspace: &Path) -> String {
     ) {
         Ok(()) => format!("wrote {}", path.display()),
         Err(err) => err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_preference_key;
+
+    #[test]
+    fn workspace_preference_key_canonicalizes_and_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project");
+        std::fs::create_dir_all(&path).unwrap();
+        let with_slash = dir.path().join("project").join(".");
+        assert_eq!(
+            workspace_preference_key(&with_slash),
+            workspace_preference_key(&path)
+        );
+        let missing = dir.path().join("missing");
+        assert_eq!(
+            workspace_preference_key(&missing),
+            missing.display().to_string()
+        );
     }
 }

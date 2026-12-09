@@ -9,7 +9,7 @@ use super::slash_support::{
     queue_cron, queue_loop, queue_task, recall_cmd, remember_cmd, select_session, session_status,
     write_rules,
 };
-use super::slash_support::{list_skills, workspace_key};
+use super::slash_support::{list_skills, workspace_key, workspace_preference_key};
 use super::*;
 
 pub(super) fn apply_theme(args: &str) -> SlashOutcome {
@@ -30,6 +30,25 @@ pub(super) fn split_slash(input: &str) -> (&str, &str) {
         Some((name, args)) => (name, args.trim()),
         None => (rest, ""),
     }
+}
+
+/// An explicit `/model`, `/provider`, or `/settings provider=…` selection
+/// becomes the session's routing and the workspace's remembered default.
+fn persist_explicit_route(
+    runtime: &Runtime,
+    workspace: &Path,
+    session_id: &SessionId,
+    model: &str,
+    provider: &str,
+) {
+    let provider = provider.trim();
+    let model = model.trim();
+    if provider.is_empty() || model.is_empty() {
+        return;
+    }
+    let _ = runtime.set_session_routing(session_id, provider, model);
+    let _ =
+        runtime.set_tui_workspace_default(&workspace_preference_key(workspace), provider, model);
 }
 
 pub(super) struct SlashContext<'a> {
@@ -90,16 +109,20 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         "theme" => apply_theme(args),
         "connect" => SlashOutcome::ConnectDialog,
         "settings" if args.is_empty() => SlashOutcome::SettingsDialog,
-        "settings" => apply_settings(
-            display_preferences,
-            reduce_motion,
-            message_roles,
-            args,
-            permission_mode,
-            hide_tools,
-            model,
-            provider,
-        ),
+        "settings" => {
+            let outcome = apply_settings(
+                display_preferences,
+                reduce_motion,
+                message_roles,
+                args,
+                permission_mode,
+                hide_tools,
+                model,
+                provider,
+            );
+            persist_explicit_route(runtime, workspace, session_id, model, provider);
+            outcome
+        }
         "new" => open_session(runtime, workspace, sessions, index, Mode::Code, "tui"),
         "sessions" => SlashOutcome::SessionPicker,
         "goto" => goto_session(sessions, index, args),
@@ -238,6 +261,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
                 SlashOutcome::ProviderDialog
             } else {
                 *model = args.to_owned();
+                persist_explicit_route(runtime, workspace, session_id, model, provider);
                 SlashOutcome::Status(format!(
                     "{}: {}",
                     i18n::tr("harness.native_settings", "Blora 原生设置"),
@@ -250,6 +274,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
                 SlashOutcome::ProviderDialog
             } else {
                 *provider = args.to_owned();
+                persist_explicit_route(runtime, workspace, session_id, model, provider);
                 SlashOutcome::Status(format!(
                     "{}: provider={}",
                     i18n::tr("harness.native_settings", "Blora 原生设置"),
@@ -620,7 +645,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             "doctor",
             format!(
                 "provider={} (override={})\nmodel={} (override={})\ntheme={}\nexec={}\nworktree={}\nnetwork={}\npty={}\nmcp={}\nhooks={}\npermission={permission_mode}",
-                env_flag("BLORA_PROVIDER", "openai"),
+                env_flag("BLORA_PROVIDER", "-"),
                 if provider.is_empty() {
                     "-"
                 } else {

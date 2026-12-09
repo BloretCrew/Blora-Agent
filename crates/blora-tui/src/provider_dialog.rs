@@ -57,6 +57,7 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub model: &'a mut String,
     pub runtime: &'a Runtime,
     pub session_id: Option<&'a SessionId>,
+    pub workspace: Option<&'a str>,
     pub status: &'a mut String,
 }
 
@@ -112,6 +113,7 @@ pub(super) fn dispatch_pointer(
                 context.session_id,
                 context.provider,
                 context.model,
+                context.workspace,
             ) {
                 *context.status = message;
             }
@@ -128,6 +130,7 @@ pub(super) fn dispatch_pointer(
                 context.model,
                 context.runtime,
                 context.session_id,
+                context.workspace,
             ) {
                 *context.dialog = None;
                 *context.status = message;
@@ -410,10 +413,25 @@ pub(super) fn confirm_pending_route(
     session: Option<&SessionId>,
     provider: &mut String,
     model: &mut String,
+    workspace: Option<&str>,
 ) -> Option<String> {
-    confirm_pending_route_with(slot, provider, model, |confirmation| {
+    let had_confirmation = slot
+        .as_ref()
+        .is_some_and(|dialog| dialog.confirmation.is_some());
+    let message = confirm_pending_route_with(slot, provider, model, |confirmation| {
         routing::confirm_route(confirmation, runtime, session)
-    })
+    });
+    // A successful confirmation closes the dialog and rewrites the selection;
+    // remember that explicit choice for the workspace's next new session.
+    if had_confirmation
+        && slot.is_none()
+        && let Some(workspace) = workspace
+        && !provider.trim().is_empty()
+        && !model.trim().is_empty()
+    {
+        let _ = runtime.set_tui_workspace_default(workspace, provider.trim(), model.trim());
+    }
+    message
 }
 
 /// Apply an already-confirmed route result to the in-memory selection used by
@@ -686,7 +704,7 @@ pub(super) fn provider_options(
 }
 
 pub(super) fn models_for_provider(id: &str) -> Vec<view::ModelOption> {
-    let catalog_id = if id.is_empty() { "openai" } else { id };
+    let catalog_id = id.trim();
     let from_catalog = blora_catalog::cached_catalog()
         .into_iter()
         .find(|entry| entry.id.eq_ignore_ascii_case(catalog_id))
@@ -785,50 +803,10 @@ pub(super) fn models_for_provider(id: &str) -> Vec<view::ModelOption> {
 
             model: None,
         }],
-        _ => vec![
-            view::ModelOption {
-                id: "gpt-4o".to_owned(),
-                display: "gpt-4o".to_owned(),
-                hint: String::new(),
-
-                selectable: true,
-
-                team_id: None,
-
-                provider_id: None,
-
-                price_hint: String::new(),
-
-                performance_hint: String::new(),
-
-                description: String::new(),
-
-                starred: false,
-
-                model: None,
-            },
-            view::ModelOption {
-                id: "gpt-4o-mini".to_owned(),
-                display: "gpt-4o-mini".to_owned(),
-                hint: String::new(),
-
-                selectable: true,
-
-                team_id: None,
-
-                provider_id: None,
-
-                price_hint: String::new(),
-
-                performance_hint: String::new(),
-
-                description: String::new(),
-
-                starred: false,
-
-                model: None,
-            },
-        ],
+        // Unknown providers list only models from the live catalog (above).
+        // Inventing a vendor default here would hand the user a model name the
+        // provider may not serve; the dialog shows "没有可列出的模型" instead.
+        _ => Vec::new(),
     }
 }
 
@@ -891,22 +869,26 @@ pub(super) fn commit_owned_provider_dialog(
     model: &mut String,
     runtime: &Runtime,
     main: Option<&SessionId>,
+    workspace: Option<&str>,
 ) -> Option<String> {
     match panel.control_owner.clone() {
         right_panel::ControlOwner::Main => {
-            commit_provider_dialog(dialog, provider, model, runtime, main)
+            commit_provider_dialog(dialog, provider, model, runtime, main, workspace)
         }
         right_panel::ControlOwner::Side(id) => {
             let chat = panel.chat.as_mut().filter(|chat| chat.id == id)?;
             let (old_model, old_provider) = chat.route().unwrap_or((model, provider));
             let mut side_model = old_model.to_owned();
             let mut side_provider = old_provider.to_owned();
+            // A side conversation's temporary route must not become the
+            // workspace default.
             let status = commit_provider_dialog(
                 dialog,
                 &mut side_provider,
                 &mut side_model,
                 runtime,
                 Some(&id),
+                None,
             )?;
             chat.set_route(side_model, side_provider);
             Some(status)
@@ -920,6 +902,7 @@ pub(super) fn commit_provider_dialog(
     model_override: &mut String,
     runtime: &Runtime,
     session_id: Option<&SessionId>,
+    workspace: Option<&str>,
 ) -> Option<String> {
     if dialog.confirmation.is_some() {
         return Some("请先完成 CrewRouter 模型切换确认".to_owned());
@@ -969,6 +952,17 @@ pub(super) fn commit_provider_dialog(
         {
             return Some(err.to_string());
         }
+    }
+    if let Some(workspace) = workspace
+        && !provider_override.trim().is_empty()
+        && !model_override.trim().is_empty()
+    {
+        // Best effort: failing to remember the choice must not fail the switch.
+        let _ = runtime.set_tui_workspace_default(
+            workspace,
+            provider_override.trim(),
+            model_override.trim(),
+        );
     }
     Some(if model_override.is_empty() {
         format!("provider={}", option.display)
@@ -1513,6 +1507,72 @@ mod commit_tests {
         assert_eq!(options.provider, "crewrouter");
         assert_eq!(options.model, "crew-model");
         assert!(!options.provider.eq_ignore_ascii_case("mock"));
+    }
+
+    #[test]
+    fn explicit_commit_remembers_the_workspace_default() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut slot = crate::view::ProviderDialog {
+            options: vec![crate::view::ProviderOption {
+                id: "openai".to_owned(),
+                display: "OpenAI".to_owned(),
+                hint: String::new(),
+                available: true,
+                models: vec![crate::view::ModelOption {
+                    id: "gpt-x".to_owned(),
+                    display: "gpt-x".to_owned(),
+                    hint: String::new(),
+                    selectable: true,
+                    team_id: None,
+                    provider_id: None,
+                    price_hint: String::new(),
+                    performance_hint: String::new(),
+                    description: String::new(),
+                    starred: false,
+                    model: None,
+                }],
+            }],
+            crew_library: None,
+            crew_team_selected: 0,
+            crew_provider_selected: 0,
+            crew_model_selected: 0,
+            crew_nav: CrewNav::Teams,
+            crew_filter: String::new(),
+            selected: 0,
+            search: String::new(),
+            search_cursor: 0,
+            loading: false,
+            error: None,
+            pane: ProviderPane::Models,
+            model_selected: 0,
+            confirmation: None,
+            fullscreen: false,
+            minimized: false,
+        };
+        let mut dialog = Some(slot);
+        let mut provider = String::new();
+        let mut model = String::new();
+        let status = super::commit_owned_provider_dialog(
+            &mut crate::right_panel::RightPanel::default(),
+            dialog.as_mut().unwrap(),
+            &mut provider,
+            &mut model,
+            &runtime,
+            None,
+            Some("/work/a"),
+        )
+        .expect("commit runs");
+        assert!(status.contains("gpt-x"), "{status}");
+        assert_eq!(
+            runtime
+                .tui_workspace_default("/work/a")
+                .unwrap()
+                .map(|default| (default.provider, default.model)),
+            Some(("openai".to_owned(), "gpt-x".to_owned()))
+        );
+        // Another workspace stays untouched.
+        assert!(runtime.tui_workspace_default("/work/b").unwrap().is_none());
     }
 
     #[test]

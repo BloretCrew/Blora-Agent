@@ -27,7 +27,7 @@ impl ResponsesProvider {
         let base_url = std::env::var("BLORA_API_BASE")
             .or_else(|_| std::env::var("OPENAI_BASE_URL"))
             .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
-        let model = std::env::var("BLORA_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_owned());
+        let model = std::env::var("BLORA_MODEL").unwrap_or_default();
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
             api_key,
@@ -59,6 +59,11 @@ impl Provider for ResponsesProvider {
         } else {
             request.model.clone()
         };
+        if model.trim().is_empty() {
+            return Err(BloraError::provider(
+                "未设置模型，请用 /model 或设置 BLORA_MODEL",
+            ));
+        }
         let (instructions, input) = split_input(&request.messages);
         let tools: Vec<Value> = request
             .tools

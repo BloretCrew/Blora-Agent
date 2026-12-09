@@ -518,6 +518,18 @@ impl RuntimeStore for InMemoryStore {
     fn tui_reduce_motion(&self) -> Result<bool> {
         self.inner.tui_reduce_motion()
     }
+    fn tui_workspace_default(&self, workspace: &str) -> Result<Option<WorkspaceDefault>> {
+        self.inner.tui_workspace_default(workspace)
+    }
+    fn set_tui_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<()> {
+        self.inner
+            .set_tui_workspace_default(workspace, provider, model)
+    }
     fn resume_agent_if_terminal(
         &self,
         id: &AgentId,

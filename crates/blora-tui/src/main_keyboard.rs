@@ -559,12 +559,15 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
             *context.values.status = "已取消 CrewRouter 路由变更".to_owned()
         }
         KeyAction::Confirm => {
+            let workspace =
+                crate::slash_support::workspace_preference_key(context.active_workspace);
             if let Some(message) = provider_dialog::confirm_pending_route(
                 context.modal_presence.provider_dialog,
                 context.runtime,
                 context.session_id,
                 context.values.provider,
                 context.values.model,
+                Some(&workspace),
             ) {
                 *context.values.status = message;
             }
@@ -582,12 +585,15 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
                 .load_models(dialog, team, provider, context.scope)
         }
         KeyAction::CommitModel | KeyAction::CommitCrewModel => {
+            let workspace =
+                crate::slash_support::workspace_preference_key(context.active_workspace);
             if let Some(message) = provider_dialog::commit_provider_dialog(
                 dialog,
                 context.values.provider,
                 context.values.model,
                 context.runtime,
                 context.session_id,
+                Some(&workspace),
             ) {
                 *context.values.status = message;
             }
@@ -631,6 +637,8 @@ fn dispatch_add_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_
         add_provider::KeyOutcome::Close => *context.modal_presence.add_provider_dialog = None,
         add_provider::KeyOutcome::OpenBrowser(url) => blora_runtime::open_url(&url),
         add_provider::KeyOutcome::Saved(saved) => {
+            let workspace =
+                crate::slash_support::workspace_preference_key(context.active_workspace);
             *context.values.status = crate::accept_saved_provider(
                 saved,
                 context.values.provider,
@@ -639,6 +647,7 @@ fn dispatch_add_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_
                 context.values.logged_in,
                 Some(context.runtime),
                 context.session_id,
+                Some(&workspace),
             );
             *context.modal_presence.add_provider_dialog = None;
         }

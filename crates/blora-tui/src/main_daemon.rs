@@ -23,6 +23,9 @@ pub(crate) struct ViewUpdate {
     pub recovery_blocked: bool,
     pub running: bool,
     pub agent_error: Option<String>,
+    /// Remembered provider/model for the active session's workspace, keyed by
+    /// workspace; `None` while the daemon has not answered yet.
+    pub workspace_default: Option<(String, Option<(String, String)>)>,
 }
 
 pub(crate) enum Command {
@@ -41,7 +44,15 @@ pub(crate) enum Command {
     Answer(SessionId, String, Option<String>),
     Exit(&'static str),
     Query(SessionId, String, String),
-    CrewRoute(SessionId, String),
+    CrewRoute(SessionId, String, String),
+    /// Persist an explicit provider/model choice: the active session's routing
+    /// (when one is attached) and the workspace default that new sessions inherit.
+    CommitRouting {
+        session: Option<SessionId>,
+        workspace: String,
+        provider: String,
+        model: String,
+    },
     Review(SessionId),
     Acknowledge(SessionId, String),
     Open(SessionId, String),
@@ -54,7 +65,9 @@ pub(crate) enum Command {
     LoadSettings,
     DaemonStatus,
     RestartDaemon(std::path::PathBuf),
-    StopDaemon { stop_running: bool },
+    StopDaemon {
+        stop_running: bool,
+    },
 }
 
 pub(crate) enum Reply {
@@ -110,6 +123,7 @@ impl MainDaemon {
                 tx: reply_tx,
                 attached: None,
                 last_view: None,
+                workspace_default: None,
             };
             let mut checked = Instant::now();
             loop {
@@ -156,7 +170,19 @@ struct Worker {
     client: DaemonClient,
     tx: SyncSender<Reply>,
     attached: Option<Attached>,
-    last_view: Option<(SessionId, u64, bool, bool, usize, usize, Option<String>)>,
+    last_view: Option<(
+        SessionId,
+        u64,
+        bool,
+        bool,
+        usize,
+        usize,
+        Option<String>,
+        Option<(String, Option<(String, String)>)>,
+    )>,
+    /// Workspace key and the default fetched for it. `None` value means the
+    /// daemon has no default (or could not answer) for this workspace.
+    workspace_default: Option<(String, Option<(String, String)>)>,
 }
 
 impl Worker {
@@ -255,6 +281,19 @@ impl Worker {
             .iter()
             .find(|row| row.id == active.id)
             .ok_or("会话已不可访问")?;
+        let workspace_key = row.workspace_path.clone();
+        if self.workspace_default.as_ref().map(|(key, _)| key.as_str())
+            != Some(workspace_key.as_str())
+        {
+            // Reading the workspace default is best-effort: a daemon without
+            // the capability (or a transient failure) simply keeps the cached
+            // selection rather than blocking the UI thread.
+            let default = self
+                .client
+                .tui_workspace_default(&workspace_key)
+                .unwrap_or(None);
+            self.workspace_default = Some((workspace_key, default));
+        }
         let interrupted = row.latest_run_status.as_deref() == Some("interrupted");
         active.interrupted = interrupted;
         let mut terminal_notice = None;
@@ -338,6 +377,7 @@ impl Worker {
             approvals.len(),
             sessions.len(),
             agent_control_error.clone(),
+            self.workspace_default.clone(),
         );
         if self.last_view.as_ref() != Some(&fingerprint)
             || terminal_notice.is_some()
@@ -353,6 +393,7 @@ impl Worker {
                 running,
                 sessions,
                 agent_error: agent_control_error,
+                workspace_default: self.workspace_default.clone(),
             };
             if !self.send(Reply::View(Box::new(update))) {
                 return Err("terminal closed".into());
@@ -398,16 +439,32 @@ impl Worker {
                     self.send(Reply::Exited);
                 }
                 Command::Select(id) => self.select(id)?,
-                Command::CrewRoute(id, model_id) => {
+                Command::CrewRoute(id, model_id, workspace) => {
                     let result = (|| -> Result<String, String> {
                         let sequence = self.active(&id)?.projection.last_sequence;
                         let status = crate::provider_dialog::apply_crew_route(&model_id)?;
-                        match self.client.set_session_routing_at(
+                        let routed = self.client.set_session_routing_at(
                             id.as_str(),
                             "crewrouter",
                             &model_id,
                             Some(sequence),
-                        ) {
+                        );
+                        if routed.is_ok() {
+                            // Remember the explicit choice for the workspace's
+                            // next new session; routing already succeeded, so a
+                            // preferences failure must not fail the switch.
+                            if self
+                                .client
+                                .update_tui_workspace_default(&workspace, "crewrouter", &model_id)
+                                .is_ok()
+                            {
+                                self.workspace_default = Some((
+                                    workspace,
+                                    Some(("crewrouter".to_owned(), model_id.clone())),
+                                ));
+                            }
+                        }
+                        match routed {
                             Ok(_) => Ok(status),
                             Err(error) => {
                                 Ok(format!("{status}，但会话路由更新失败：{}", text(error)))
@@ -415,6 +472,44 @@ impl Worker {
                         }
                     })();
                     self.send(Reply::CrewRouted(model_id, result));
+                }
+                Command::CommitRouting {
+                    session,
+                    workspace,
+                    provider,
+                    model,
+                } => {
+                    let mut failures = Vec::new();
+                    let provider = provider.trim().to_owned();
+                    let model = model.trim().to_owned();
+                    if provider.is_empty() || model.is_empty() {
+                        self.send(Reply::Status(
+                            "未能记住模型选择：供应商与模型必须都已选择".to_owned(),
+                        ));
+                        return Ok(());
+                    }
+                    if let Some(id) = session {
+                        if let Err(error) =
+                            self.client
+                                .set_session_routing(id.as_str(), &provider, &model)
+                        {
+                            failures.push(format!("会话路由更新失败：{}", text(error)));
+                        }
+                    }
+                    match self
+                        .client
+                        .update_tui_workspace_default(&workspace, &provider, &model)
+                    {
+                        Ok(_) => {
+                            self.workspace_default = Some((workspace, Some((provider, model))));
+                        }
+                        Err(error) => {
+                            failures.push(format!("工作区默认模型保存失败：{}", text(error)));
+                        }
+                    }
+                    if !failures.is_empty() {
+                        self.send(Reply::Status(failures.join("；")));
+                    }
                 }
                 Command::Create(id, mode) => {
                     let workspace = if let Some(id) = id {
@@ -1156,9 +1251,22 @@ pub(crate) struct Ui {
     git: git::Ui,
     browsing: bool,
     settings_loaded: bool,
+    workspace_default: Option<(String, Option<(String, String)>)>,
 }
 
 impl Ui {
+    /// Cached workspace default from the worker. `None` means the daemon has
+    /// not answered for this workspace yet; `Some(None)` means no default.
+    pub(crate) fn workspace_default_for(
+        &self,
+        workspace: &str,
+    ) -> Option<Option<(String, String)>> {
+        self.workspace_default
+            .as_ref()
+            .filter(|(key, _)| key == workspace)
+            .map(|(_, default)| default.clone())
+    }
+
     pub(crate) fn confirm_exit(&self) -> Option<usize> {
         self.confirm_exit.then_some(self.confirm_exit_selected)
     }
@@ -1261,7 +1369,9 @@ impl Ui {
                         recovery_blocked,
                         running,
                         agent_error,
+                        workspace_default,
                     } = *update;
+                    self.workspace_default = workspace_default;
                     if let Some(target) = list.iter().position(|row| row.id == active) {
                         if self.active.as_ref() != Some(&active) {
                             self.active = Some(active.clone());
@@ -1626,8 +1736,24 @@ impl Ui {
                                 dialogs.logged_in,
                                 None,
                                 None,
+                                None,
                             );
                             *dialogs.add_dialog = None;
+                            let provider = dialogs.provider.clone();
+                            let model = dialogs.model.clone();
+                            if !provider.trim().is_empty() && !model.trim().is_empty() {
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider,
+                                        model,
+                                    },
+                                );
+                            }
                         }
                     }
                     return;
@@ -1651,8 +1777,24 @@ impl Ui {
                                 dialogs.logged_in,
                                 None,
                                 None,
+                                None,
                             );
                             *dialogs.add_dialog = None;
+                            let provider = dialogs.provider.clone();
+                            let model = dialogs.model.clone();
+                            if !provider.trim().is_empty() && !model.trim().is_empty() {
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider,
+                                        model,
+                                    },
+                                );
+                            }
                         }
                     }
                     return;
@@ -1667,6 +1809,7 @@ impl Ui {
                         logged_in: dialogs.logged_in,
                         runtime: None,
                         session_id: None,
+                        workspace: None,
                         status,
                     },
                 ) {
@@ -1708,6 +1851,17 @@ impl Ui {
                                 *dialogs.model = model_id.clone();
                                 *dialogs.provider_dialog = None;
                                 *status = format!("已切换为 {provider_id} / {model_id}");
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider: provider_id,
+                                        model: model_id,
+                                    },
+                                );
                             }
                         }
                         crate::provider_dialog::KeyAction::CommitCrewModel => {
@@ -1758,16 +1912,35 @@ impl Ui {
                                     *dialogs.provider_dialog = None;
                                     if let Some(id) = self.active.clone() {
                                         *status = "正在更新 CrewRouter 模型路由…".to_owned();
-                                        if let Err(error) =
-                                            self.dispatch(daemon, Command::CrewRoute(id, model_id))
-                                        {
+                                        if let Err(error) = self.dispatch(
+                                            daemon,
+                                            Command::CrewRoute(
+                                                id,
+                                                model_id,
+                                                crate::slash_support::workspace_preference_key(
+                                                    workspace,
+                                                ),
+                                            ),
+                                        ) {
                                             *status =
                                                 format!("无法提交 CrewRouter 路由切换：{error}");
                                         }
                                     } else {
                                         *dialogs.provider = "crewrouter".to_owned();
-                                        *dialogs.model = model_id;
+                                        *dialogs.model = model_id.clone();
                                         *status = "已切换为 CrewRouter".to_owned();
+                                        let _ = self.dispatch(
+                                            daemon,
+                                            Command::CommitRouting {
+                                                session: None,
+                                                workspace:
+                                                    crate::slash_support::workspace_preference_key(
+                                                        workspace,
+                                                    ),
+                                                provider: "crewrouter".to_owned(),
+                                                model: model_id,
+                                            },
+                                        );
                                     }
                                 }
                             } else if let Some(option) = dialog.current() {
@@ -1781,6 +1954,17 @@ impl Ui {
                                 *dialogs.model = model_id.clone();
                                 *dialogs.provider_dialog = None;
                                 *status = format!("已切换为 {provider_id} / {model_id}");
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider: provider_id,
+                                        model: model_id,
+                                    },
+                                );
                             }
                         }
                     }
@@ -1833,15 +2017,31 @@ impl Ui {
                             *dialogs.provider_dialog = None;
                             if let Some(id) = self.active.clone() {
                                 *status = "正在更新 CrewRouter 模型路由…".to_owned();
-                                if let Err(error) =
-                                    self.dispatch(daemon, Command::CrewRoute(id, model_id))
-                                {
+                                if let Err(error) = self.dispatch(
+                                    daemon,
+                                    Command::CrewRoute(
+                                        id,
+                                        model_id,
+                                        crate::slash_support::workspace_preference_key(workspace),
+                                    ),
+                                ) {
                                     *status = format!("无法提交 CrewRouter 路由切换：{error}");
                                 }
                             } else {
                                 *dialogs.provider = "crewrouter".to_owned();
-                                *dialogs.model = model_id;
+                                *dialogs.model = model_id.clone();
                                 *status = "已切换为 CrewRouter".to_owned();
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: None,
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider: "crewrouter".to_owned(),
+                                        model: model_id,
+                                    },
+                                );
                             }
                         }
                         Some(crate::provider_dialog::PointerAction::CancelCrew) => {
@@ -1860,6 +2060,17 @@ impl Ui {
                                 *dialogs.model = model_id.clone();
                                 *dialogs.provider_dialog = None;
                                 *status = format!("已切换为 {provider_id} / {model_id}");
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider: provider_id,
+                                        model: model_id,
+                                    },
+                                );
                             }
                         }
                         Some(crate::provider_dialog::PointerAction::Stay) | None => {}
@@ -2540,7 +2751,20 @@ impl Ui {
                                 crate::SlashOutcome::Panel { body, .. } => *notice = Some(body),
                                 _ => {}
                             }
-                            None
+                            let provider = dialogs.provider.trim().to_owned();
+                            let model = dialogs.model.trim().to_owned();
+                            if provider.is_empty() || model.is_empty() {
+                                None
+                            } else {
+                                Some(Command::CommitRouting {
+                                    session: self.active.clone(),
+                                    workspace: crate::slash_support::workspace_preference_key(
+                                        workspace,
+                                    ),
+                                    provider,
+                                    model,
+                                })
+                            }
                         }
                         "theme" => {
                             if args.is_empty() {
@@ -2663,6 +2887,7 @@ impl Ui {
                                         .ensure_library(&mut dialog, dialogs.scope);
                                 }
                                 *dialogs.provider_dialog = Some(dialog);
+                                None
                             } else {
                                 if name == "model" {
                                     *dialogs.model = args.to_owned();
@@ -2671,8 +2896,21 @@ impl Ui {
                                     *dialogs.provider = args.to_owned();
                                     *status = format!("供应商已设为 {args}");
                                 }
+                                let provider = dialogs.provider.trim().to_owned();
+                                let model = dialogs.model.trim().to_owned();
+                                if provider.is_empty() || model.is_empty() {
+                                    None
+                                } else {
+                                    Some(Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider,
+                                        model,
+                                    })
+                                }
                             }
-                            None
                         }
                         "sessions" | "session" | "find" => {
                             let mut open = open_picker();

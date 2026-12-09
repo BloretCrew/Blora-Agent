@@ -2427,6 +2427,98 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_defaults_round_trip_through_tui_preferences() {
+    let h = OAuthHarness::new(false).await;
+    let state = AppState {
+        runtime: h.state.runtime.clone(),
+        workspace: h.state.workspace.clone(),
+        cancels: Arc::new(Mutex::new(HashMap::new())),
+        require_auth: false,
+        passport: None,
+        device_attempts: Arc::new(Mutex::new(HashMap::new())),
+        passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+        clients: Arc::new(Mutex::new(HashMap::new())),
+        run_admission: Arc::new(Mutex::new(())),
+        shutdown: None,
+        control_token: Some("workspace-defaults-token".to_owned()),
+        daemon_mode: true,
+        stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
+    };
+    let harness = OAuthHarness::with_state(state).await;
+
+    // No workspace: the route fields stay absent instead of inventing a model.
+    let (status, _, body) = harness
+        .request("/api/tui/preferences", "", None, "workspace-defaults-token")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let initial: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(initial["workspace_provider"].is_null());
+    assert!(initial["workspace_model"].is_null());
+
+    // Unknown workspace reads as empty.
+    let (status, _, body) = harness
+        .request(
+            "/api/tui/preferences?workspace=%2Fwork%2Fmissing",
+            "",
+            None,
+            "workspace-defaults-token",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let missing: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(missing["workspace_provider"].is_null());
+
+    // Writing the pair persists it and echoes it back.
+    let (status, _, body) = harness
+        .request(
+            "/api/tui/preferences",
+            "",
+            Some(serde_json::json!({
+                "workspace":"/work/project",
+                "provider":"crewrouter",
+                "model":"model-one"
+            })),
+            "workspace-defaults-token",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let saved: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["workspace_provider"], "crewrouter");
+    assert_eq!(saved["workspace_model"], "model-one");
+
+    let (status, _, body) = harness
+        .request(
+            "/api/tui/preferences?workspace=%2Fwork%2Fproject",
+            "",
+            None,
+            "workspace-defaults-token",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let read_back: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(read_back["workspace_provider"], "crewrouter");
+    assert_eq!(read_back["workspace_model"], "model-one");
+
+    // Partial pairs are rejected instead of silently ignored.
+    for body in [
+        serde_json::json!({"workspace":"/work/project","provider":"openai"}),
+        serde_json::json!({"workspace":"/work/project","model":"gpt-x"}),
+        serde_json::json!({"provider":"openai","model":"gpt-x"}),
+    ] {
+        let (status, _, response) = harness
+            .request(
+                "/api/tui/preferences",
+                "",
+                Some(body),
+                "workspace-defaults-token",
+            )
+            .await;
+        assert_eq!(status, 400, "{response}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_editor_workspace_state_is_bearer_protected_session_scoped_and_bounded() {
     let h = OAuthHarness::new(false).await;
     let (_, _, first_body) = h

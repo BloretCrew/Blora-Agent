@@ -114,6 +114,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     }
 
     let left_drawer_was_open = context.sidebar.drawer() == view::MobileDrawer::Left;
+    let workspace_preference = crate::slash_support::workspace_preference_key(context.workspace);
     let drawer_action = match interaction_state::route_drawer_pointer(
         context.sidebar,
         context.drawer_animation,
@@ -481,6 +482,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
             model: context.settings_values.model,
             runtime: context.runtime,
             session_id: context.session_id,
+            workspace: Some(&workspace_preference),
             status: context.status,
         },
     ) {
@@ -505,6 +507,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
                     context.dialogue.logged_in,
                     Some(context.runtime),
                     context.session_id,
+                    Some(&workspace_preference),
                 );
                 *context.add_provider_dialog = None;
             }
@@ -521,6 +524,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
             logged_in: context.dialogue.logged_in,
             runtime: Some(context.runtime),
             session_id: context.session_id,
+            workspace: Some(&workspace_preference),
             status: context.status,
         },
     ) {
