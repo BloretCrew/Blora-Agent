@@ -9,6 +9,8 @@ use super::*;
 pub(super) struct TuiPreferencesBody {
     reduce_motion: Option<bool>,
     message_roles: Option<bool>,
+    sidebar_mode: Option<String>,
+    sidebar_attention_scope: Option<String>,
     onboarding_version: Option<u32>,
 }
 
@@ -18,6 +20,8 @@ pub(super) async fn tui_preferences(
     Ok(Json(serde_json::json!({
         "reduce_motion": state.runtime.tui_reduce_motion().map_err(ApiError::from)?,
         "message_roles": state.runtime.tui_message_roles().map_err(ApiError::from)?,
+        "sidebar_mode": state.runtime.tui_sidebar_mode().map_err(ApiError::from)?,
+        "sidebar_attention_scope": state.runtime.tui_sidebar_attention_scope().map_err(ApiError::from)?,
         "onboarding_version": state.runtime.tui_onboarding_version().map_err(ApiError::from)?,
     })))
 }
@@ -36,6 +40,18 @@ pub(super) async fn update_tui_preferences(
         state
             .runtime
             .set_tui_message_roles(enabled)
+            .map_err(ApiError::from)?;
+    }
+    if let Some(mode) = body.sidebar_mode {
+        state
+            .runtime
+            .set_tui_sidebar_mode(&mode)
+            .map_err(ApiError::from)?;
+    }
+    if let Some(scope) = body.sidebar_attention_scope {
+        state
+            .runtime
+            .set_tui_sidebar_attention_scope(&scope)
             .map_err(ApiError::from)?;
     }
     if let Some(version) = body.onboarding_version {

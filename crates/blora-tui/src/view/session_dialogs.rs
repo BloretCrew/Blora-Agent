@@ -347,6 +347,16 @@ fn render_settings_body(
                 "信息栏进度条".to_owned(),
                 bool_label(crate::settings::info_panel_bars()),
             ),
+            (
+                "侧边栏视图".to_owned(),
+                model.sidebar.mode.label_zh().to_owned(),
+            ),
+            (
+                "待处理跨项目".to_owned(),
+                bool_label(
+                    model.sidebar.attention_scope == crate::session_groups::AttentionScope::All,
+                ),
+            ),
         ],
         2 => vec![
             (

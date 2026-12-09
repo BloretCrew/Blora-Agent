@@ -164,6 +164,17 @@ impl DaemonClient {
         )
     }
 
+    pub fn set_session_pinned(
+        &self,
+        session_id: &str,
+        pinned: bool,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!("/api/sessions/{session_id}/pin"),
+            &serde_json::json!({"pinned": pinned}),
+        )
+    }
+
     pub fn search_sessions_page(
         &self,
         query: &str,

@@ -48,9 +48,13 @@ def check_locale(root, locale):
         tmux("resize-window", "-t", "sidebar", "-x", str(width), "-y", str(height))
         return screen()
 
-    labels = ({"new": "新建会话", "search": "搜索会话", "recent": "最近会话", "settings": "设置"}
+    labels = ({"new": "新建会话", "search": "搜索会话", "settings": "设置",
+               "view": "视图", "projects": "项目", "groups": ["置顶", "待处理", "最近会话", "子会话", "已归档"],
+               "group_mode": "状态", "tab_mode": "标签", "pinned": "置顶"}
               if locale == "zh-CN" else
-              {"new": "New session", "search": "Search sessions", "recent": "Recent sessions", "settings": "Settings"})
+              {"new": "New session", "search": "Search sessions", "settings": "Settings",
+               "view": "View", "projects": "Projects", "groups": ["Pinned", "Needs you", "Recent sessions", "Subagents", "Archived"],
+               "group_mode": "Status", "tab_mode": "Tabs", "pinned": "Pinned"})
     command = "env " + " ".join(shlex.quote(f"{key}={value}") for key, value in env.items())
     command += " " + shlex.quote(str(BINARY)) + " --workspace " + shlex.quote(str(workspace))
     try:
@@ -58,7 +62,8 @@ def check_locale(root, locale):
         time.sleep(2)
         keys("Escape")
         output = screen()
-        assert labels["new"] in output and labels["recent"] in output, output
+        assert labels["new"] in output and labels["view"] in output, output
+        assert any(label in output for label in labels["groups"]), output
         click("First conversation")
         assert "First conversation" in screen().splitlines()[0][28:], screen()
         click("Second conversation")
@@ -68,9 +73,21 @@ def check_locale(root, locale):
                                        (120, 17, False), (120, 18, True),
                                        (40, 24, False), (24, 10, False), (120, 30, True)]:
             output = resize(width, height)
-            assert (labels["recent"] in output) == visible, (width, height, output)
+            assert (labels["view"] in output) == visible, (width, height, output)
             assert "preserved-draft" in output, (width, height, output)
         keys(*(["BSpace"] * len("preserved-draft")))
+        # Pin the current session, then cycle the view status → projects → tabs.
+        keys("Escape")
+        literal("/pin")
+        keys("Enter")
+        assert labels["pinned"] in screen(), screen()
+        click(labels["view"])
+        output = screen()
+        assert labels["group_mode"] in output or labels["projects"] in output, output
+        click(labels["view"])
+        output = screen()
+        assert labels["tab_mode"] in output, output
+        click(labels["view"])
         click(labels["search"])
         literal("First conversation")
         output = screen()
@@ -91,7 +108,7 @@ def check_locale(root, locale):
         output = screen()
         assert "Other project" in output, output
         keys("C-q")
-        print(f"PASS sidebar PTY {locale}: sessions, search, projects, new, settings, modal isolation, responsive draft")
+        print(f"PASS sidebar PTY {locale}: groups, pin, view switch, search, projects, new, settings, modal isolation, responsive draft")
     finally:
         subprocess.run(["tmux", "-S", socket, "kill-server"], capture_output=True)
 

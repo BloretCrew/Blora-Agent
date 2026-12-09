@@ -2392,6 +2392,8 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
     let initial: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(initial["reduce_motion"], false);
     assert_eq!(initial["message_roles"], true);
+    assert_eq!(initial["sidebar_mode"], "status");
+    assert_eq!(initial["sidebar_attention_scope"], "all");
     assert_eq!(initial["onboarding_version"], 0);
 
     let (status, _, body) = harness
@@ -2411,6 +2413,38 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
     assert_eq!(updated["reduce_motion"], true);
     assert_eq!(updated["message_roles"], false);
     assert_eq!(updated["onboarding_version"], 2);
+
+    let (status, _, body) = harness
+        .request(
+            "/api/tui/preferences",
+            "",
+            Some(serde_json::json!({
+                "sidebar_mode":"tabs",
+                "sidebar_attention_scope":"current-project"
+            })),
+            "prefs-test-token",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let scoped: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(scoped["sidebar_mode"], "tabs");
+    assert_eq!(scoped["sidebar_attention_scope"], "current-project");
+
+    let (status, _, body) = harness
+        .request(
+            "/api/tui/preferences",
+            "",
+            Some(serde_json::json!({"sidebar_mode":"bogus"})),
+            "prefs-test-token",
+        )
+        .await;
+    assert!(status >= 400, "{body}");
+    let (status, _, body) = harness
+        .request("/api/tui/preferences", "", None, "prefs-test-token")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let preserved: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(preserved["sidebar_mode"], "tabs");
 
     let (status, _, body) = harness
         .request(
@@ -2840,6 +2874,63 @@ async fn session_fork_archive_resume_routes_persist_expected_events() {
         .collect::<Vec<_>>();
     assert!(event_types.contains(&"session.archived"));
     assert!(event_types.contains(&"session.resumed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_pin_route_persists_flag_and_validates_ownership() {
+    let h = OAuthHarness::new(false).await;
+    let (status, _, body) = h
+        .request(
+            "/api/sessions",
+            "",
+            Some(serde_json::json!({"title":"pin-target"})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = created["id"].as_str().unwrap();
+
+    let (_, _, list_body) = h.request("/api/sessions", "", None, "").await;
+    let listed: serde_json::Value = serde_json::from_str(&list_body).unwrap();
+    assert_eq!(listed[0]["pinned"], false);
+
+    let (status, _, body) = h
+        .request(
+            &format!("/api/sessions/{id}/pin"),
+            "",
+            Some(serde_json::json!({"pinned": true})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["pinned"],
+        true
+    );
+    let (_, _, list_body) = h.request("/api/sessions", "", None, "").await;
+    let listed: serde_json::Value = serde_json::from_str(&list_body).unwrap();
+    assert_eq!(listed[0]["pinned"], true);
+
+    let (status, _, _) = h
+        .request(
+            "/api/sessions/ses_missing/pin",
+            "",
+            Some(serde_json::json!({"pinned": true})),
+            "",
+        )
+        .await;
+    assert!(status >= 400);
+    // Bearer-required harness still scopes the call like archive/resume.
+    let (status, _, _) = h
+        .request(
+            &format!("/api/sessions/{id}/pin"),
+            "",
+            Some(serde_json::json!({"pinned": false})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 200);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

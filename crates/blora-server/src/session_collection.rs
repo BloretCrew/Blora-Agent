@@ -192,6 +192,7 @@ pub(super) async fn list_sessions(
             status: session.status.as_str().to_owned(),
             updated_at: session.updated_at.to_rfc3339(),
             last_sequence: session.last_sequence,
+            pinned: session.pinned,
             run_status: state
                 .daemon_mode
                 .then(|| session.latest_run_status.clone())

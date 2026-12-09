@@ -44,4 +44,18 @@ impl DaemonClient {
             }),
         )
     }
+
+    pub fn update_tui_sidebar_preferences(
+        &self,
+        sidebar_mode: Option<&str>,
+        sidebar_attention_scope: Option<&str>,
+    ) -> Result<TuiPreferences, DaemonClientError> {
+        self.post_json(
+            "/api/tui/preferences",
+            &serde_json::json!({
+                "sidebar_mode": sidebar_mode,
+                "sidebar_attention_scope": sidebar_attention_scope,
+            }),
+        )
+    }
 }

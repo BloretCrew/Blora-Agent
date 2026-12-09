@@ -235,5 +235,18 @@
   "right.replace_prompt": "替换:",
   "right.copied": "已复制",
   "right.copied_internal": "已复制到内部剪贴板",
-  "right.clipboard_empty": "剪贴板为空"
+  "right.clipboard_empty": "剪贴板为空",
+  "sidebar.projects_short": "项目",
+  "sidebar.view": "视图",
+  "sidebar.pinned": "置顶",
+  "sidebar.attention": "待处理",
+  "sidebar.child": "子会话",
+  "sidebar.archived": "已归档",
+  "sidebar.mode.status": "状态",
+  "sidebar.mode.projects": "项目",
+  "sidebar.mode.tabs": "标签",
+  "sidebar.tab.all": "全部",
+  "sidebar.tab.attention": "待处理",
+  "sidebar.tab.pinned": "置顶",
+  "sidebar.tab.archived": "归档"
 }

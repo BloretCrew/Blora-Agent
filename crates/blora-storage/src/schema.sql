@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     parent_session_id TEXT,
     user_id TEXT,
     permission_mode TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

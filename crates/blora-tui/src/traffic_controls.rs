@@ -900,6 +900,7 @@ mod tests {
                 hide_tools: &mut false,
                 model: &mut String::new(),
                 provider: &mut String::new(),
+                sidebar: &mut crate::view::SidebarState::default(),
             });
             assert!(matches!(outcome, SlashOutcome::Status(_)));
             assert_eq!(mode, expected, "{command}");
@@ -927,6 +928,7 @@ mod tests {
                 &mut false,
                 &mut String::new(),
                 &mut String::new(),
+                &mut crate::view::SidebarState::default(),
             )
             .unwrap();
             assert_eq!(

@@ -16,6 +16,8 @@ pub(super) struct SessionListItem {
     pub(crate) status: String,
     pub(crate) updated_at: String,
     pub(crate) last_sequence: u64,
+    #[serde(default)]
+    pub(crate) pinned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) run_status: Option<String>,
 }

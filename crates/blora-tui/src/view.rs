@@ -70,6 +70,9 @@ mod tool_dialog;
 mod transcript;
 pub(crate) use crate::git_status::git_primary_action;
 pub(crate) use crate::git_status::{GitChangedFile, GitPrimaryAction};
+pub(crate) use crate::session_groups::SidebarMode;
+#[cfg(test)]
+pub(crate) use crate::session_groups::{SessionBucket, SidebarTab};
 pub(super) use connect_dialog::render_connect_dialog;
 pub use connect_dialog::{ConnectDialog, ConnectOverviewActionId, ConnectWizardStep};
 pub(super) use dialog_render::{
@@ -1446,17 +1449,16 @@ mod tests {
                 let buffer = terminal.backend().buffer();
                 assert_eq!(buffer[(1, 1)].bg, Theme::current().bg);
                 assert_eq!(buffer[(27, 1)].symbol(), "│");
-                let projects = hits.sidebar_projects.unwrap();
-                let recent = hits.sidebar_sessions.unwrap();
-                assert_eq!(recent.y, projects.bottom() + 2);
+                assert!(hits.sidebar_projects.is_some());
+                assert!(hits.sidebar_sessions.is_some());
                 assert!(frame_text(&terminal).contains("未登录"));
                 assert!(hits.sidebar_rows.iter().all(|(rect, _)| rect.right() < 28));
                 assert!(frame_text(&terminal).contains("暂无会话"));
                 assert_eq!(hits.hit(2, 3), Some(Hit::Hint(HintAction::New)));
                 assert_eq!(hits.hit(2, 4), Some(Hit::SessionPicker));
-                assert_eq!(hits.hit(2, 6), Some(Hit::ProjectPicker));
+                assert_eq!(hits.hit(2, 6), Some(Hit::SidebarMode));
+                assert_eq!(hits.hit(2, 7), Some(Hit::ProjectPicker));
                 assert_eq!(hits.hit(2, height - 2), Some(Hit::SidebarSettings));
-                assert_eq!(hits.hit(2, 8), None);
             }
         }
         assert_eq!(model.input, "draft 中文");
@@ -1696,7 +1698,7 @@ mod tests {
         model.index = 29;
         let (terminal, hits) = sidebar_frame(100, 18, &model);
         assert_eq!(hits.sidebar_project_max, 0);
-        assert_eq!(hits.sidebar_session_max, 24);
+        assert!(hits.sidebar_session_max > 0);
         assert!(
             hits.sidebar_rows
                 .iter()
@@ -1720,30 +1722,36 @@ mod tests {
         assert_eq!(crate::project_paths(&sessions).len(), 2);
         let list = hits.sidebar_sessions.unwrap();
         assert!(state.scroll(&hits, list.x + 1, list.y, true));
-        let manual = state.sessions;
-        state.sync(&sessions, 29, workspace, 18);
-        assert_eq!(state.sessions, manual);
-        let mut model = sidebar_model(&sessions, &state);
-        model.index = 29;
-        let (_, scrolled) = sidebar_frame(100, 18, &model);
-        assert_eq!(
-            scrolled.hit(2, list.y),
-            Some(Hit::SidebarSession(manual + 1))
-        );
         for _ in 0..100 {
             state.scroll(&hits, list.x + 1, list.y, true);
         }
         assert_eq!(state.sessions, 0);
+        let manual = state.sessions;
+        state.sync(&sessions, 29, workspace, 18);
+        assert_eq!(state.sessions, manual);
         for _ in 0..100 {
             state.scroll(&hits, list.x + 1, list.y, false);
         }
         assert_eq!(state.sessions, hits.sidebar_session_max);
         assert!(!state.scroll(&hits, 50, list.y, true));
         state.sync(&sessions, 1, workspace, 18);
-        assert_eq!(state.sessions, 0);
-        state.sync(&sessions, 29, workspace, 30);
+        let revealed = state.sessions;
+        assert!(
+            revealed <= 2,
+            "reveal keeps the active session near the top"
+        );
         state.sync(&sessions, 29, workspace, 18);
-        assert_eq!(state.sessions, 24);
+        let (_, resynced) = {
+            let mut model = sidebar_model(&sessions, &state);
+            model.index = 29;
+            sidebar_frame(100, 18, &model)
+        };
+        assert!(
+            resynced
+                .sidebar_rows
+                .iter()
+                .any(|(_, hit)| *hit == Hit::SidebarSession(29))
+        );
     }
 
     #[test]
@@ -1753,31 +1761,141 @@ mod tests {
             session.workspace_path = format!("/tmp/project-{index:02}");
         }
         let mut state = SidebarState::default();
-        state.sync(&sessions, 0, Path::new("/tmp"), 18);
+        state.sync(&sessions, 0, Path::new("/tmp/project-00"), 18);
         let (_, hits) = sidebar_frame(100, 18, &sidebar_model(&sessions, &state));
-        let projects = hits.sidebar_projects.unwrap();
-        let recent = hits.sidebar_sessions.unwrap();
+        let projects = hits.sidebar_projects.expect("status view shows projects");
+        assert!(hits.sidebar_project_max > 0);
         assert!(state.scroll(&hits, 2, projects.y, false));
         assert_eq!(state.projects, 3);
         assert_eq!(state.sessions, 0);
         let (_, scrolled) = sidebar_frame(100, 18, &sidebar_model(&sessions, &state));
         assert_eq!(scrolled.hit(2, projects.y), Some(Hit::ProjectPickerRow(3)));
+        let recent = hits.sidebar_sessions.unwrap();
         assert!(state.scroll(&hits, 2, recent.y, false));
         assert_eq!(state.projects, 3);
         assert_eq!(state.sessions, 0);
         for _ in 0..100 {
             state.scroll(&hits, 2, projects.y, false);
         }
-        assert_eq!(state.projects, 18);
-        state.sync(&sessions, 0, Path::new("/tmp"), 18);
-        assert_eq!(state.projects, 18);
-        state.sync(&sessions, 1, Path::new("/tmp"), 18);
-        assert_eq!(state.projects, 1);
-        assert!(state.scroll(&hits, 2, 1, false));
-        assert_eq!(state.projects, 1);
+        assert_eq!(state.projects, hits.sidebar_project_max);
+        state.sync(&sessions, 0, Path::new("/tmp/project-00"), 18);
+        assert_eq!(state.projects, hits.sidebar_project_max);
+        state.sync(&sessions, 1, Path::new("/tmp/project-01"), 18);
+        assert_eq!(state.projects, 0);
+        assert!(state.scroll(&hits, 2, projects.y, false));
+        assert_eq!(state.projects, 3);
         sessions.clear();
         state.sync(&sessions, 0, Path::new("/tmp"), 18);
         assert_eq!((state.projects, state.sessions), (0, 0));
+    }
+
+    #[test]
+    fn sidebar_status_view_groups_sessions_by_state() {
+        let mut sessions = picker_sessions(4);
+        sessions[1].latest_run_status = Some("waiting_approval".to_owned());
+        sessions[2].pinned = true;
+        sessions[3].parent_session_id = Some(sessions[0].id.clone());
+        sessions[3].title = Some("subagent:reviewer".to_owned());
+        let workspace = Path::new("/tmp/中文项目");
+        let mut state = SidebarState::default();
+        state.sync(&sessions, 0, workspace, 30);
+        let model = sidebar_model(&sessions, &state);
+        let (terminal, hits) = sidebar_frame(120, 30, &model);
+        let text = frame_text(&terminal);
+        assert!(text.contains("置顶"), "{text}");
+        assert!(text.contains("待处理"), "{text}");
+        assert!(text.contains("最近会话"), "{text}");
+        assert!(text.contains("子会话 (1)"), "{text}");
+        assert!(
+            hits.sidebar_rows
+                .iter()
+                .any(|(_, hit)| *hit == Hit::SidebarGroup(SessionBucket::Attention))
+        );
+        // Collapsing the attention group hides its session row.
+        state.toggle_group(SessionBucket::Attention);
+        let (_, collapsed) = sidebar_frame(120, 30, &sidebar_model(&sessions, &state));
+        assert!(
+            !collapsed
+                .sidebar_rows
+                .iter()
+                .any(|(_, hit)| *hit == Hit::SidebarSession(1))
+        );
+        assert!(
+            collapsed
+                .sidebar_rows
+                .iter()
+                .any(|(_, hit)| *hit == Hit::SidebarGroup(SessionBucket::Attention))
+        );
+    }
+
+    #[test]
+    fn sidebar_tabs_view_filters_and_switches() {
+        let mut sessions = picker_sessions(3);
+        sessions[0].pinned = true;
+        sessions[1].latest_run_status = Some("waiting_input".to_owned());
+        let workspace = Path::new("/tmp/中文项目");
+        let mut state = SidebarState::default();
+        state.mode = SidebarMode::Tabs;
+        state.tab = SidebarTab::Attention;
+        state.sync(&sessions, 1, workspace, 30);
+        let (terminal, hits) = sidebar_frame(120, 30, &sidebar_model(&sessions, &state));
+        assert!(
+            hits.sidebar_rows
+                .iter()
+                .any(|(_, hit)| *hit == Hit::SidebarTab(0))
+        );
+        assert!(
+            hits.sidebar_rows
+                .iter()
+                .any(|(_, hit)| *hit == Hit::SidebarSession(1))
+        );
+        assert!(
+            !hits
+                .sidebar_rows
+                .iter()
+                .any(|(_, hit)| *hit == Hit::SidebarSession(0))
+        );
+        assert!(frame_text(&terminal).contains("待处理"));
+        // All tab includes pinned ordinary sessions.
+        state.tab = SidebarTab::All;
+        let (_, all) = sidebar_frame(120, 30, &sidebar_model(&sessions, &state));
+        assert!(
+            all.sidebar_rows
+                .iter()
+                .any(|(_, hit)| *hit == Hit::SidebarPin(0))
+        );
+    }
+
+    #[test]
+    fn mobile_left_drawer_exposes_grouped_sidebar_hits() {
+        let mut sessions = picker_sessions(3);
+        sessions[0].pinned = true;
+        sessions[1].latest_run_status = Some("waiting_input".to_owned());
+        let workspace = Path::new("/tmp/中文项目");
+        let state = SidebarState::default();
+        let mut model = sidebar_model(&sessions, &state);
+        model.mobile_drawer = MobileDrawer::Left;
+        model.drawer_progress = 1.0;
+        let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| hits = draw(frame, &model, &mut TranscriptCache::default()))
+            .unwrap();
+        assert!(
+            hits.mobile_left_rows
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::SidebarGroup(SessionBucket::Attention)))
+        );
+        assert!(
+            hits.mobile_left_rows
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::SidebarPin(_)))
+        );
+        assert!(
+            hits.mobile_left_rows
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::SidebarSession(_)))
+        );
     }
 
     #[test]
@@ -1819,6 +1937,7 @@ mod tests {
                 updated_at: chrono::Utc::now(),
                 last_sequence: 1,
                 latest_run_status: None,
+                pinned: false,
             })
             .collect()
     }

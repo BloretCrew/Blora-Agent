@@ -254,6 +254,7 @@ pub trait RuntimeStore: Send + Sync {
     fn session_user_id(&self, session_id: &SessionId) -> Result<Option<String>>;
     fn has_owned_sessions(&self) -> Result<bool>;
     fn set_session_setting(&self, session_id: &SessionId, key: &str, value: &str) -> Result<()>;
+    fn set_session_pinned(&self, session_id: &SessionId, pinned: bool) -> Result<()>;
     fn set_session_user(&self, session_id: &SessionId, user_id: &str) -> Result<()>;
     fn set_task_attempt(&self, task_id: &TaskId, attempt: u32, now: DateTime<Utc>) -> Result<()>;
     fn set_team_task_status(
@@ -269,6 +270,10 @@ pub trait RuntimeStore: Send + Sync {
     fn set_tui_editor_workspace(&self, workspace: &str, state: &str) -> Result<()>;
     fn set_tui_message_roles(&self, enabled: bool) -> Result<()>;
     fn set_tui_reduce_motion(&self, enabled: bool) -> Result<()>;
+    fn tui_sidebar_mode(&self) -> Result<String>;
+    fn set_tui_sidebar_mode(&self, mode: &str) -> Result<()>;
+    fn tui_sidebar_attention_scope(&self) -> Result<String>;
+    fn set_tui_sidebar_attention_scope(&self, scope: &str) -> Result<()>;
     fn take_steers(&self, session_id: &SessionId) -> Result<Vec<String>>;
     fn tui_message_roles(&self) -> Result<bool>;
     fn tui_reduce_motion(&self) -> Result<bool>;
@@ -807,6 +812,9 @@ impl RuntimeStore for SqliteStore {
     fn set_session_setting(&self, session_id: &SessionId, key: &str, value: &str) -> Result<()> {
         SqliteStore::set_session_setting(self, session_id, key, value)
     }
+    fn set_session_pinned(&self, session_id: &SessionId, pinned: bool) -> Result<()> {
+        SqliteStore::set_session_pinned(self, session_id, pinned)
+    }
     fn set_session_user(&self, session_id: &SessionId, user_id: &str) -> Result<()> {
         SqliteStore::set_session_user(self, session_id, user_id)
     }
@@ -843,6 +851,18 @@ impl RuntimeStore for SqliteStore {
     }
     fn set_tui_reduce_motion(&self, enabled: bool) -> Result<()> {
         SqliteStore::set_tui_reduce_motion(self, enabled)
+    }
+    fn tui_sidebar_mode(&self) -> Result<String> {
+        SqliteStore::tui_sidebar_mode(self)
+    }
+    fn set_tui_sidebar_mode(&self, mode: &str) -> Result<()> {
+        SqliteStore::set_tui_sidebar_mode(self, mode)
+    }
+    fn tui_sidebar_attention_scope(&self) -> Result<String> {
+        SqliteStore::tui_sidebar_attention_scope(self)
+    }
+    fn set_tui_sidebar_attention_scope(&self, scope: &str) -> Result<()> {
+        SqliteStore::set_tui_sidebar_attention_scope(self, scope)
     }
     fn take_steers(&self, session_id: &SessionId) -> Result<Vec<String>> {
         SqliteStore::take_steers(self, session_id)

@@ -101,6 +101,21 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             .map_err(BloraError::storage)?;
     }
     record_migration(&tx, 23, &now)?;
+    let has_pinned = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'pinned')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(BloraError::storage)?;
+    if !has_pinned {
+        tx.execute(
+            "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(BloraError::storage)?;
+    }
+    record_migration(&tx, 25, &now)?;
     tx.commit().map_err(BloraError::storage)
 }
 

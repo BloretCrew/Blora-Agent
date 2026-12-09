@@ -207,6 +207,7 @@ pub(super) struct Values<'a> {
     pub hide_tools: &'a mut bool,
     pub model: &'a mut String,
     pub provider: &'a mut String,
+    pub sidebar: &'a mut crate::view::SidebarState,
 }
 
 pub(super) fn handle_input(
@@ -241,6 +242,7 @@ pub(super) fn handle_input(
                 values.hide_tools,
                 values.model,
                 values.provider,
+                values.sidebar,
             ) {
                 *status = format!("保存设置失败：{error}");
             }
@@ -350,7 +352,7 @@ pub(super) fn dispatch_pointer_with(
 pub(crate) fn settings_page_len(page: usize) -> usize {
     match page {
         0 => 5,
-        1 => 10,
+        1 => 12,
         SETTINGS_DAEMON_PAGE => 9,
         _ => 4,
     }
@@ -440,6 +442,7 @@ mod input_tests {
                 hide_tools: &mut hide_tools,
                 model: &mut model,
                 provider: &mut provider,
+                sidebar: &mut crate::view::SidebarState::default(),
             },
             &mut status,
         ));
@@ -458,6 +461,7 @@ mod input_tests {
                 hide_tools: &mut hide_tools,
                 model: &mut model,
                 provider: &mut provider,
+                sidebar: &mut crate::view::SidebarState::default(),
             },
             &mut status,
         ));
@@ -534,6 +538,7 @@ mod input_tests {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_settings_row(
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
     reduce_motion: &mut bool,
@@ -545,6 +550,7 @@ pub(super) fn apply_settings_row(
     hide_tools: &mut bool,
     model: &mut String,
     provider: &mut String,
+    sidebar: &mut crate::view::SidebarState,
 ) -> Result<()> {
     match (page, selected) {
         (1, 0) => {
@@ -618,6 +624,42 @@ pub(super) fn apply_settings_row(
             let next = !info_panel_bars();
             INFO_PANEL_BARS.store(next, Ordering::Relaxed);
         }
+        (1, 10) => {
+            let next = if increase {
+                sidebar.mode.cycle()
+            } else {
+                match sidebar.mode {
+                    crate::session_groups::SidebarMode::Status => {
+                        crate::session_groups::SidebarMode::Tabs
+                    }
+                    crate::session_groups::SidebarMode::Projects => {
+                        crate::session_groups::SidebarMode::Status
+                    }
+                    crate::session_groups::SidebarMode::Tabs => {
+                        crate::session_groups::SidebarMode::Projects
+                    }
+                }
+            };
+            sidebar.mode = next;
+            sidebar.sessions = 0;
+            preferences
+                .set_sidebar_mode(next.as_str())
+                .map_err(blora_types::BloraError::Other)?;
+        }
+        (1, 11) => {
+            let next = match sidebar.attention_scope {
+                crate::session_groups::AttentionScope::All => {
+                    crate::session_groups::AttentionScope::CurrentProject
+                }
+                crate::session_groups::AttentionScope::CurrentProject => {
+                    crate::session_groups::AttentionScope::All
+                }
+            };
+            sidebar.attention_scope = next;
+            preferences
+                .set_sidebar_attention_scope(next.as_str())
+                .map_err(blora_types::BloraError::Other)?;
+        }
         (0, 0) => {
             *permission_mode = if increase {
                 permission_mode.cycle()
@@ -646,6 +688,7 @@ pub(super) fn apply_settings(
     hide_tools: &mut bool,
     model: &mut String,
     provider: &mut String,
+    sidebar: &mut crate::view::SidebarState,
 ) -> SlashOutcome {
     let args = args.trim();
     if args.is_empty() {
@@ -737,6 +780,33 @@ pub(super) fn apply_settings(
             *model = value.to_owned();
             SlashOutcome::Status(format!("model={model}"))
         }
+        "sidebar" | "sidebar-mode" => {
+            let mode = crate::session_groups::SidebarMode::parse(value);
+            sidebar.mode = mode;
+            sidebar.sessions = 0;
+            match preferences.set_sidebar_mode(mode.as_str()) {
+                Ok(()) => SlashOutcome::Status(format!("sidebar={}", mode.as_str())),
+                Err(err) => SlashOutcome::Status(format!("保存侧边栏视图失败：{err}")),
+            }
+        }
+        "attention-scope" | "attention" => {
+            let scope = match value.to_ascii_lowercase().as_str() {
+                "all" | "项目" | "跨项目" => crate::session_groups::AttentionScope::All,
+                "project" | "current-project" | "当前项目" => {
+                    crate::session_groups::AttentionScope::CurrentProject
+                }
+                _ => {
+                    return SlashOutcome::Status(
+                        "用法：/settings attention-scope=all|project".to_owned(),
+                    );
+                }
+            };
+            sidebar.attention_scope = scope;
+            match preferences.set_sidebar_attention_scope(scope.as_str()) {
+                Ok(()) => SlashOutcome::Status(format!("attention-scope={}", scope.as_str())),
+                Err(err) => SlashOutcome::Status(format!("保存待处理范围失败：{err}")),
+            }
+        }
         _ => SlashOutcome::Status(format!("未知设置：{key}")),
     }
 }
@@ -802,6 +872,7 @@ mod appearance_settings_tests {
                 &mut false,
                 &mut String::new(),
                 &mut String::new(),
+                &mut crate::view::SidebarState::default(),
             )
             .unwrap();
             let actual = match row {
@@ -821,5 +892,53 @@ mod appearance_settings_tests {
         MARKDOWN_BLOCK_SPACING.store(initial_spacing, Ordering::Relaxed);
         HIDE_EMPTY_SESSIONS.store(initial_hide, Ordering::Relaxed);
         INFO_PANEL_BARS.store(initial_bars, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn sidebar_rows_cycle_view_and_attention_scope_and_persist() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut sidebar = crate::view::SidebarState::default();
+        apply_settings_row(
+            &runtime,
+            &mut false,
+            &mut true,
+            1,
+            10,
+            true,
+            &mut PermissionMode::Ask,
+            &mut false,
+            &mut String::new(),
+            &mut String::new(),
+            &mut sidebar,
+        )
+        .unwrap();
+        assert_eq!(sidebar.mode, crate::session_groups::SidebarMode::Projects);
+        assert_eq!(
+            blora_runtime::Runtime::tui_sidebar_mode(&runtime).unwrap(),
+            "projects"
+        );
+        apply_settings_row(
+            &runtime,
+            &mut false,
+            &mut true,
+            1,
+            11,
+            true,
+            &mut PermissionMode::Ask,
+            &mut false,
+            &mut String::new(),
+            &mut String::new(),
+            &mut sidebar,
+        )
+        .unwrap();
+        assert_eq!(
+            sidebar.attention_scope,
+            crate::session_groups::AttentionScope::CurrentProject
+        );
+        assert_eq!(
+            blora_runtime::Runtime::tui_sidebar_attention_scope(&runtime).unwrap(),
+            "current-project"
+        );
     }
 }

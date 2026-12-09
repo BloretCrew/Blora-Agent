@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-//! Sidebar state, project/session lists, and mobile drawer rendering.
+//! Sidebar state, grouped session rows, and mobile drawer rendering.
 
 use super::*;
+use crate::session_groups::{
+    self, AttentionKind, AttentionScope, BucketedGroup, GroupingContext, SessionBucket,
+    SidebarMode, SidebarTab,
+};
 use ratatui::widgets::Paragraph;
+use std::collections::HashSet;
 use std::path::Path;
 
-#[derive(Debug, Default)]
+const BUCKETS: usize = 5;
+
+#[derive(Debug)]
 pub struct SidebarState {
+    /// Scroll offset of the project list.
     pub projects: usize,
+    /// Scroll offset of the session content list.
     pub sessions: usize,
     pub collapsed: bool,
     width: Option<u16>,
@@ -21,6 +30,38 @@ pub struct SidebarState {
     pub(super) notice_body: std::cell::RefCell<String>,
     drawer: std::cell::Cell<MobileDrawer>,
     drawer_progress: std::cell::Cell<f64>,
+    pub mode: SidebarMode,
+    pub attention_scope: AttentionScope,
+    pub tab: SidebarTab,
+    collapsed_groups: [bool; BUCKETS],
+    expanded_projects: HashSet<String>,
+}
+
+impl Default for SidebarState {
+    fn default() -> Self {
+        let mut collapsed_groups = [false; BUCKETS];
+        collapsed_groups[SessionBucket::Child as usize] = true;
+        collapsed_groups[SessionBucket::Archived as usize] = true;
+        Self {
+            projects: 0,
+            sessions: 0,
+            collapsed: false,
+            width: None,
+            active: None,
+            workspace: None,
+            height: 0,
+            notice_scroll: std::cell::Cell::new(0),
+            notice_max: std::cell::Cell::new(0),
+            notice_body: std::cell::RefCell::new(String::new()),
+            drawer: std::cell::Cell::new(MobileDrawer::None),
+            drawer_progress: std::cell::Cell::new(0.0),
+            mode: SidebarMode::Status,
+            attention_scope: AttentionScope::All,
+            tab: SidebarTab::All,
+            collapsed_groups,
+            expanded_projects: HashSet::new(),
+        }
+    }
 }
 
 impl Clone for SidebarState {
@@ -38,6 +79,11 @@ impl Clone for SidebarState {
             notice_body: self.notice_body.clone(),
             drawer: std::cell::Cell::new(self.drawer.get()),
             drawer_progress: std::cell::Cell::new(self.drawer_progress.get()),
+            mode: self.mode,
+            attention_scope: self.attention_scope,
+            tab: self.tab,
+            collapsed_groups: self.collapsed_groups,
+            expanded_projects: self.expanded_projects.clone(),
         }
     }
 }
@@ -56,6 +102,53 @@ impl SidebarState {
                 .saturating_add_signed(delta)
                 .min(self.notice_max.get()),
         );
+    }
+
+    pub fn is_group_collapsed(&self, bucket: SessionBucket) -> bool {
+        self.collapsed_groups[bucket as usize]
+    }
+
+    pub fn toggle_group(&mut self, bucket: SessionBucket) {
+        let slot = &mut self.collapsed_groups[bucket as usize];
+        *slot = !*slot;
+    }
+
+    pub fn toggle_project(&mut self, path: &str) {
+        if !self.expanded_projects.remove(path) {
+            self.expanded_projects.insert(path.to_owned());
+        }
+    }
+
+    pub fn project_expanded(&self, path: &str) -> bool {
+        self.expanded_projects.contains(path)
+    }
+
+    /// Apply a click that only mutates local sidebar layout (no session or
+    /// backend work). Returns true when the hit was consumed.
+    pub fn record_click(&mut self, hit: &Hit) -> bool {
+        match hit {
+            Hit::SidebarGroup(bucket) => {
+                self.toggle_group(*bucket);
+                true
+            }
+            Hit::SidebarMode => {
+                self.mode = self.mode.cycle();
+                self.sessions = 0;
+                true
+            }
+            Hit::SidebarTab(index) => {
+                if let Some(tab) = SidebarTab::ALL.get(*index) {
+                    self.tab = *tab;
+                    self.sessions = 0;
+                }
+                true
+            }
+            Hit::SidebarProject(path) => {
+                self.toggle_project(path);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -94,42 +187,17 @@ pub(crate) fn canvas_regions(area: Rect) -> (Option<Rect>, Rect) {
     )
 }
 
-fn sidebar_list_heights(height: u16) -> (usize, usize) {
-    let available = height.saturating_sub(11) as usize;
-    let projects = (available / 3).clamp(1, 4);
-    (projects, available.saturating_sub(projects))
-}
-
 pub(crate) fn fallback_title_from_text(text: &str) -> Option<String> {
     let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let mut out = String::new();
-    let mut count = 0usize;
-    for ch in first_line.chars() {
+    for (count, ch) in first_line.chars().enumerate() {
         if count >= 15 {
             out.push('…');
             break;
         }
         out.push(ch);
-        count += 1;
     }
     (!out.is_empty()).then_some(out)
-}
-
-fn sidebar_session_indices(
-    sessions: &[SessionSummary],
-    workspace: &Path,
-    active_index: usize,
-) -> Vec<usize> {
-    let hide_empty = crate::settings::hide_empty_sessions();
-    sessions
-        .iter()
-        .enumerate()
-        .filter(|(index, session)| {
-            Path::new(&session.workspace_path) == workspace
-                && (!hide_empty || *index == active_index || !is_empty_session(None, Some(session)))
-        })
-        .map(|(index, _)| index)
-        .collect()
 }
 
 impl SidebarState {
@@ -184,6 +252,16 @@ impl SidebarState {
     pub fn set_drawer_progress(&self, progress: f64) {
         self.drawer_progress.set(progress);
     }
+
+    pub fn grouping_context<'a>(&self, workspace: &'a Path, index: usize) -> GroupingContext<'a> {
+        GroupingContext {
+            workspace,
+            active_index: index,
+            hide_empty: crate::settings::hide_empty_sessions(),
+            attention_scope: self.attention_scope,
+        }
+    }
+
     pub fn sync(
         &mut self,
         sessions: &[SessionSummary],
@@ -197,27 +275,36 @@ impl SidebarState {
             .unwrap_or(workspace);
         let active = sessions.get(index).map(|session| session.id.to_string());
         let path = active_workspace.display().to_string();
-        let (project_height, session_height) = sidebar_list_heights(height);
+        let context = self.grouping_context(active_workspace, index);
         let projects = crate::project_paths(sessions);
-        let indices = sidebar_session_indices(sessions, active_workspace, index);
+        let project_height = project_list_height(height, projects.len());
+        let content = content_rows(sessions, self, &context);
+        let capacity = content_capacity(self.mode, height, projects.len());
+
         if self.workspace.as_ref() != Some(&path) {
+            self.projects = 0;
             self.sessions = 0;
             if let Some(position) = projects.iter().position(|project| project == &path) {
                 reveal_sidebar_row(&mut self.projects, position, project_height);
             }
+            // Reveal the active project in the tree view when it changes.
+            self.expanded_projects.insert(path.clone());
         }
         if self.active != active || self.workspace.as_ref() != Some(&path) || self.height != height
         {
-            if let Some(position) = indices.iter().position(|target| *target == index) {
-                reveal_sidebar_row(&mut self.sessions, position, session_height);
+            if let Some(position) = content.iter().position(|row| {
+                matches!(
+                    row,
+                    ContentRow::Session { index: target, .. } if *target == index
+                )
+            }) {
+                reveal_sidebar_row(&mut self.sessions, position, capacity);
             }
         }
         self.projects = self
             .projects
             .min(projects.len().saturating_sub(project_height));
-        self.sessions = self
-            .sessions
-            .min(indices.len().saturating_sub(session_height));
+        self.sessions = self.sessions.min(content.len().saturating_sub(capacity));
         self.height = height;
         self.active = active;
         self.workspace = Some(path);
@@ -247,30 +334,172 @@ impl SidebarState {
                 offset.saturating_add(3).min(max)
             };
         }
+        // Over the sidebar but not over a scrollable list: consume the wheel so
+        // it never falls through to the transcript.
         true
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Rows of the scrollable session content area.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ContentRow {
+    Group { bucket: SessionBucket, count: usize },
+    Session { index: usize },
+    Project { path: String, expanded: bool },
+}
 
-    #[test]
-    fn drawer_closes_only_when_its_layout_threshold_is_crossed() {
-        let sidebar = SidebarState::default();
-        sidebar.set_drawer(MobileDrawer::Left);
-        assert!(!sidebar.close_unavailable_drawer(99, 18));
-        assert!(sidebar.close_unavailable_drawer(100, 18));
-        assert_eq!(sidebar.drawer(), MobileDrawer::None);
+fn project_list_height(height: u16, projects: usize) -> usize {
+    let available = height.saturating_sub(12) as usize;
+    (available / 3).clamp(1, 4).min(projects)
+}
 
-        sidebar.set_drawer(MobileDrawer::Right);
-        assert!(!sidebar.close_unavailable_drawer(124, 17));
-        assert!(sidebar.close_unavailable_drawer(124, 18));
-        assert_eq!(sidebar.drawer(), MobileDrawer::None);
+fn content_top_for(mode: SidebarMode, height: u16, projects: usize) -> u16 {
+    match mode {
+        SidebarMode::Status => 8 + project_list_height(height, projects) as u16,
+        SidebarMode::Tabs => 8,
+        SidebarMode::Projects => 7,
+    }
+}
+
+fn content_capacity(mode: SidebarMode, height: u16, projects: usize) -> usize {
+    height
+        .saturating_sub(2)
+        .saturating_sub(content_top_for(mode, height, projects)) as usize
+}
+
+fn content_rows(
+    sessions: &[SessionSummary],
+    state: &SidebarState,
+    context: &GroupingContext<'_>,
+) -> Vec<ContentRow> {
+    let active_workspace = context.workspace;
+    let mut rows = Vec::new();
+    match state.mode {
+        SidebarMode::Status => {
+            for group in session_groups::group_sessions(sessions, context) {
+                push_group(&mut rows, sessions, state, group);
+            }
+        }
+        SidebarMode::Tabs => {
+            let mut indices: Vec<usize> = sessions
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| {
+                    *index == context.active_index || {
+                        !context.hide_empty || !is_empty_session(None, Some(&sessions[*index]))
+                    }
+                })
+                .filter(|(_, session)| {
+                    let placement = session_groups::placement(session, active_workspace);
+                    state.tab.matches(session, &placement)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            indices.sort_by_key(|index| {
+                let session = &sessions[*index];
+                let placement = session_groups::placement(session, active_workspace);
+                let attention = placement.bucket == SessionBucket::Attention;
+                let kind = AttentionKind::from_run_status(session.latest_run_status.as_deref())
+                    .unwrap_or(AttentionKind::Other);
+                (
+                    !attention,
+                    kind,
+                    -(session.updated_at.timestamp_millis()),
+                    *index,
+                )
+            });
+            rows.extend(
+                indices
+                    .into_iter()
+                    .map(|index| ContentRow::Session { index }),
+            );
+        }
+        SidebarMode::Projects => {
+            let groups = session_groups::group_sessions(sessions, context);
+            if let Some(attention) = groups
+                .iter()
+                .find(|group| group.bucket == SessionBucket::Attention)
+                .cloned()
+            {
+                push_group(&mut rows, sessions, state, attention);
+            }
+            for path in crate::project_paths(sessions) {
+                let expanded = state.project_expanded(&path);
+                rows.push(ContentRow::Project {
+                    path: path.clone(),
+                    expanded,
+                });
+                if !expanded {
+                    continue;
+                }
+                let mut indices: Vec<usize> = sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, session)| session.workspace_path == path)
+                    .filter(|(index, _)| {
+                        *index == context.active_index
+                            || !context.hide_empty
+                            || !is_empty_session(None, Some(&sessions[*index]))
+                    })
+                    .filter(|(_, session)| {
+                        let placement = session_groups::placement(session, active_workspace);
+                        matches!(
+                            placement.bucket,
+                            SessionBucket::Recent | SessionBucket::Pinned
+                        )
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                indices.sort_by_key(|index| {
+                    let session = &sessions[*index];
+                    (
+                        !session.pinned,
+                        -(session.updated_at.timestamp_millis()),
+                        *index,
+                    )
+                });
+                rows.extend(
+                    indices
+                        .into_iter()
+                        .map(|index| ContentRow::Session { index }),
+                );
+            }
+            for bucket in [SessionBucket::Child, SessionBucket::Archived] {
+                if let Some(group) = groups.iter().find(|group| group.bucket == bucket).cloned() {
+                    push_group(&mut rows, sessions, state, group);
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn push_group(
+    rows: &mut Vec<ContentRow>,
+    _sessions: &[SessionSummary],
+    state: &SidebarState,
+    group: BucketedGroup,
+) {
+    let collapsed = state.is_group_collapsed(group.bucket);
+    let count = group.sessions.len();
+    rows.push(ContentRow::Group {
+        bucket: group.bucket,
+        count,
+    });
+    if !collapsed {
+        rows.extend(
+            group
+                .sessions
+                .into_iter()
+                .map(|index| ContentRow::Session { index }),
+        );
     }
 }
 
 fn reveal_sidebar_row(offset: &mut usize, position: usize, height: usize) {
+    if height == 0 {
+        return;
+    }
     if position < *offset {
         *offset = position;
     } else if position >= offset.saturating_add(height) {
@@ -280,10 +509,11 @@ fn reveal_sidebar_row(offset: &mut usize, position: usize, height: usize) {
 
 /// One sidebar row sitting on the glass. Selected rows carry the droplet: a
 /// capsule that is lighter than the glass; hovered rows get a fainter one.
+#[allow(clippy::too_many_arguments)]
 fn sidebar_row(
     frame: &mut Frame<'_>,
     area: Rect,
-    text: &str,
+    spans: Vec<Span<'static>>,
     hit: Option<Hit>,
     selected: bool,
     model: &FrameModel<'_>,
@@ -294,33 +524,16 @@ fn sidebar_row(
         && model
             .pointer
             .is_some_and(|(col, row)| contains(area, col, row));
-    let caption = hit.is_none() || matches!(hit, Some(Hit::ProjectPicker));
     let fill = if selected || hovered {
         theme.bg_select
     } else {
         theme.bg
     };
-    let style = if selected {
-        theme.fg(theme.text).bg(fill).add_modifier(Modifier::BOLD)
-    } else if caption {
-        theme.fg(theme.text_mute).bg(fill)
-    } else {
-        theme.fg(theme.text).bg(fill)
-    };
-    let text = ellipsize(&sanitize_title(text), area.width.saturating_sub(3) as usize);
-    let marker = if selected && model.running && matches!(hit, Some(Hit::SidebarSession(_))) {
-        Span::styled(
-            format!("{} ", spinner(model.tick)),
-            theme.rose_bold().bg(fill),
-        )
-    } else if selected {
-        Span::styled("▸ ", theme.fg(theme.accent).bg(fill))
-    } else if hovered {
-        Span::styled("· ", theme.fg(theme.text_dim).bg(fill))
-    } else {
-        Span::styled("  ", style)
-    };
-    let spans = vec![marker, Span::styled(text, style)];
+    let mut spans = spans;
+    for span in spans.iter_mut() {
+        let patch = Span::styled(span.content.clone(), Style::default().bg(fill));
+        span.style = span.style.patch(patch.style);
+    }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(fill)),
         area,
@@ -328,6 +541,19 @@ fn sidebar_row(
     if let Some(hit) = hit {
         hits.sidebar_rows.push((area, hit));
     }
+}
+
+fn row_span(text: String, style: Style) -> Vec<Span<'static>> {
+    vec![Span::styled("  ", style), Span::styled(text, style)]
+}
+
+fn header_span(text: String, theme: &Theme, caption: bool) -> Vec<Span<'static>> {
+    let style = if caption {
+        theme.fg(theme.text_mute)
+    } else {
+        theme.fg(theme.text_dim)
+    };
+    vec![Span::styled("  ", style), Span::styled(text, style)]
 }
 
 pub fn render_sidebar(
@@ -374,7 +600,10 @@ pub fn render_sidebar(
         sidebar_row(
             frame,
             new_area,
-            &format!("+ {}", i18n::tr("sidebar.new", "新建会话")),
+            row_span(
+                format!("+ {}", i18n::tr("sidebar.new", "新建会话")),
+                theme.fg(theme.text),
+            ),
             Some(Hit::Hint(HintAction::New)),
             false,
             model,
@@ -385,109 +614,158 @@ pub fn render_sidebar(
     sidebar_row(
         frame,
         row(4),
-        &format!("⌕ {}", i18n::tr("sidebar.search", "搜索会话")),
+        row_span(
+            format!("⌕ {}", i18n::tr("sidebar.search", "搜索会话")),
+            theme.fg(theme.text),
+        ),
         Some(Hit::SessionPicker),
         false,
         model,
         theme,
         hits,
     );
+    let mode_label = model.sidebar.mode.label_zh();
+    sidebar_row(
+        frame,
+        row(6),
+        row_span(
+            format!("⌷ {} ›", i18n::tr("sidebar.view", "视图")),
+            theme.fg(theme.text_dim),
+        ),
+        Some(Hit::SidebarMode),
+        false,
+        model,
+        theme,
+        hits,
+    );
+    // Trailing mode label sits on the same row, right-aligned.
+    let mode_area = Rect::new(
+        area.x
+            + area
+                .width
+                .saturating_sub(4 + mode_label.chars().count() as u16),
+        area.y + 6,
+        (mode_label.chars().count() as u16).min(area.width.saturating_sub(4)),
+        1,
+    );
+    frame.render_widget(
+        Paragraph::new(mode_label).style(theme.fg(theme.text_mute)),
+        mode_area,
+    );
+
     let active_workspace = model
         .sessions
         .get(model.index)
         .map(|session| Path::new(&session.workspace_path))
         .unwrap_or(model.workspace);
+    let context = model
+        .sidebar
+        .grouping_context(active_workspace, model.index);
     let projects = crate::project_paths(model.sessions);
-    let indices = sidebar_session_indices(model.sessions, active_workspace, model.index);
-    let (project_height, session_height) = sidebar_list_heights(area.height);
-    hits.sidebar_projects = Some(Rect::new(
-        area.x,
-        area.y + 7,
-        area.width - 1,
-        project_height as u16,
-    ));
-    hits.sidebar_sessions = Some(Rect::new(
-        area.x,
-        area.y + 9 + project_height as u16,
-        area.width - 1,
-        session_height as u16,
-    ));
-    hits.sidebar_project_max = projects.len().saturating_sub(project_height);
-    hits.sidebar_session_max = indices.len().saturating_sub(session_height);
-    let proj_arrows = match (
-        model.sidebar.projects > 0,
-        model.sidebar.projects < hits.sidebar_project_max,
-    ) {
-        (true, true) => " ▲▼",
-        (true, false) => " ▲",
-        (false, true) => " ▼",
-        (false, false) => "",
-    };
-    sidebar_row(
-        frame,
-        row(6),
-        &format!(
-            "⌂ {}{} ›",
-            i18n::tr("sidebar.projects", "项目"),
-            proj_arrows
-        ),
-        Some(Hit::ProjectPicker),
-        false,
-        model,
-        theme,
-        hits,
-    );
-    for (visible, (index, path)) in projects
-        .iter()
-        .enumerate()
-        .skip(model.sidebar.projects.min(hits.sidebar_project_max))
-        .take(project_height)
-        .enumerate()
-    {
-        let name = Path::new(path)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| path.clone());
+    let project_height = project_list_height(area.height, projects.len());
+    let content = content_rows(model.sessions, model.sidebar, &context);
+    let capacity = content_capacity(model.sidebar.mode, area.height, projects.len());
+
+    let content_y = content_top_for(model.sidebar.mode, area.height, projects.len());
+    if model.sidebar.mode == SidebarMode::Status {
         sidebar_row(
             frame,
-            row(7 + visible as u16),
-            &name,
-            Some(Hit::ProjectPickerRow(index)),
-            Path::new(path) == active_workspace,
+            row(7),
+            header_span(
+                format!(
+                    "⌂ {}{} ›",
+                    i18n::tr("sidebar.projects_short", "项目"),
+                    scroll_arrows(
+                        model.sidebar.projects,
+                        projects.len().saturating_sub(project_height)
+                    )
+                ),
+                theme,
+                true,
+            ),
+            Some(Hit::ProjectPicker),
+            false,
             model,
             theme,
             hits,
         );
+        hits.sidebar_projects = Some(Rect::new(
+            area.x,
+            area.y + 8,
+            area.width - 1,
+            project_height as u16,
+        ));
+        hits.sidebar_project_max = projects.len().saturating_sub(project_height);
+        for (visible, (index, path)) in projects
+            .iter()
+            .enumerate()
+            .skip(model.sidebar.projects.min(hits.sidebar_project_max))
+            .take(project_height)
+            .enumerate()
+        {
+            let name = project_display_name(path);
+            sidebar_row(
+                frame,
+                row(8 + visible as u16),
+                row_span(
+                    name.clone(),
+                    if Path::new(path) == active_workspace {
+                        theme.fg(theme.text)
+                    } else {
+                        theme.fg(theme.text_dim)
+                    },
+                ),
+                Some(Hit::ProjectPickerRow(index)),
+                Path::new(path) == active_workspace,
+                model,
+                theme,
+                hits,
+            );
+        }
     }
-    let sess_arrows = match (
-        model.sidebar.sessions > 0,
-        model.sidebar.sessions < hits.sidebar_session_max,
-    ) {
-        (true, true) => " ▲▼",
-        (true, false) => " ▲",
-        (false, true) => " ▼",
-        (false, false) => "",
-    };
-    sidebar_row(
-        frame,
-        row(8 + project_height as u16),
-        &format!(
-            "◷ {}{}",
-            i18n::tr("sidebar.recent", "最近会话"),
-            sess_arrows
-        ),
-        None,
-        false,
-        model,
-        theme,
-        hits,
-    );
-    if indices.is_empty() {
+    if model.sidebar.mode == SidebarMode::Tabs {
+        let mut x = area.x + 1;
+        for (index, tab) in SidebarTab::ALL.iter().enumerate() {
+            let selected = *tab == model.sidebar.tab;
+            let label = format!(" {} ", tab.label_zh());
+            let width = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+            let rect = Rect::new(x, area.y + 7, width.min(area.width.saturating_sub(1)), 1);
+            let style = if selected {
+                theme.fg(theme.on_accent).bg(theme.accent)
+            } else {
+                theme.fg(theme.text_mute).bg(theme.bg)
+            };
+            frame.render_widget(Paragraph::new(label).style(style), rect);
+            hits.sidebar_rows.push((rect, Hit::SidebarTab(index)));
+            x = x.saturating_add(width).saturating_add(1);
+            if x >= area.right() {
+                break;
+            }
+        }
+    }
+
+    let content_top = content_y;
+    let content_bottom = area.height.saturating_sub(2);
+    let visible_capacity = (content_bottom.saturating_sub(content_top) as usize).min(capacity);
+    let scroll = model
+        .sidebar
+        .sessions
+        .min(content.len().saturating_sub(visible_capacity));
+    hits.sidebar_sessions = Some(Rect::new(
+        area.x,
+        area.y + content_top,
+        area.width - 1,
+        visible_capacity as u16,
+    ));
+    hits.sidebar_session_max = content.len().saturating_sub(visible_capacity);
+    if content.is_empty() && visible_capacity > 0 {
         sidebar_row(
             frame,
-            row(9 + project_height as u16),
-            &i18n::tr("sidebar.empty", "暂无会话"),
+            row(content_top),
+            row_span(
+                i18n::tr("sidebar.empty", "暂无会话"),
+                theme.fg(theme.text_mute),
+            ),
             None,
             false,
             model,
@@ -495,50 +773,63 @@ pub fn render_sidebar(
             hits,
         );
     }
-    for (visible, index) in indices
+    for (offset, item) in content
         .iter()
-        .skip(model.sidebar.sessions.min(hits.sidebar_session_max))
-        .take(session_height)
+        .skip(scroll)
+        .take(visible_capacity)
         .enumerate()
     {
-        let projection_fallback =
-            model
-                .projection
-                .filter(|_| *index == model.index)
-                .and_then(|projection| {
-                    projection.transcript.iter().find_map(|item| match item {
-                        blora_session::TranscriptItem::User { text, .. } => {
-                            fallback_title_from_text(text)
-                        }
-                        _ => None,
-                    })
-                });
-        let title = model
-            .projection
-            .filter(|_| *index == model.index)
-            .and_then(|projection| projection.session.as_ref())
-            .and_then(|session| session.title.as_deref())
-            .or(model.sessions[*index].title.as_deref())
-            .map(str::trim)
-            .filter(|title| !title.is_empty() && *title != "tui")
-            .map(str::to_owned)
-            .or(projection_fallback)
-            .unwrap_or_else(|| i18n::tr("session.untitled", "未命名会话"));
-        sidebar_row(
-            frame,
-            row(9 + project_height as u16 + visible as u16),
-            &title,
-            Some(Hit::SidebarSession(*index)),
-            *index == model.index,
-            model,
-            theme,
-            hits,
-        );
+        let y = content_top + offset as u16;
+        match item {
+            ContentRow::Group { bucket, count } => {
+                let collapsed = model.sidebar.is_group_collapsed(*bucket);
+                let chevron = if collapsed { "▸" } else { "▾" };
+                let title = bucket_title(*bucket);
+                sidebar_row(
+                    frame,
+                    row(y),
+                    header_span(format!("{chevron} {title} ({count})"), theme, true),
+                    Some(Hit::SidebarGroup(*bucket)),
+                    false,
+                    model,
+                    theme,
+                    hits,
+                );
+            }
+            ContentRow::Session { index } => {
+                render_session_row(frame, row(y), *index, model, theme, hits);
+            }
+            ContentRow::Project { path, expanded } => {
+                let chevron = if *expanded { "▾" } else { "▸" };
+                let name = project_display_name(path);
+                sidebar_row(
+                    frame,
+                    row(y),
+                    row_span(
+                        format!("{chevron} {name}"),
+                        if Path::new(path) == active_workspace {
+                            theme.fg(theme.text)
+                        } else {
+                            theme.fg(theme.text_dim)
+                        },
+                    ),
+                    Some(Hit::SidebarProject(path.clone())),
+                    false,
+                    model,
+                    theme,
+                    hits,
+                );
+            }
+        }
     }
+
     sidebar_row(
         frame,
         row(area.height - 2),
-        &format!("⚙ {}", i18n::tr("sidebar.settings", "设置")),
+        row_span(
+            format!("⚙ {}", i18n::tr("sidebar.settings", "设置")),
+            theme.fg(theme.text),
+        ),
         Some(Hit::SidebarSettings),
         model.settings_dialog.is_some(),
         model,
@@ -574,6 +865,153 @@ pub fn render_sidebar(
         Paragraph::new(Line::from(user_spans)).style(theme.base()),
         user_area,
     );
+}
+
+fn render_session_row(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    index: usize,
+    model: &FrameModel<'_>,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let Some(session) = model.sessions.get(index) else {
+        return;
+    };
+    let selected = index == model.index;
+    let active_workspace = model
+        .sessions
+        .get(model.index)
+        .map(|session| Path::new(&session.workspace_path))
+        .unwrap_or(model.workspace);
+    let placement = session_groups::placement(session, active_workspace);
+    let title = display_title(session, index, model);
+    let suffix = placement
+        .foreign_project
+        .then(|| project_display_name(&session.workspace_path))
+        .filter(|name| !name.is_empty());
+    let moving = placement.attention.is_some_and(AttentionKind::is_moving);
+    let marker = if moving {
+        format!("{} ", spinner(model.tick))
+    } else if selected {
+        "▸ ".to_owned()
+    } else if let Some(kind) = placement.attention {
+        format!("{} ", kind.marker())
+    } else if model
+        .pointer
+        .is_some_and(|(col, row)| contains(area, col, row))
+    {
+        "· ".to_owned()
+    } else {
+        "  ".to_owned()
+    };
+    let star = if session.pinned { "★" } else { "☆" };
+    let text_width = area.width.saturating_sub(4) as usize;
+    let mut text = title;
+    if let Some(suffix) = suffix {
+        text.push_str(" · ");
+        text.push_str(&suffix);
+    }
+    let text = ellipsize(&sanitize_title(&text), text_width);
+    let style = if selected {
+        theme
+            .fg(theme.text)
+            .bg(theme.bg_select)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        theme.fg(theme.text)
+    };
+    let marker_style = if placement.attention.is_some() || selected {
+        theme.fg(theme.rose)
+    } else {
+        theme.fg(theme.text_dim)
+    };
+    let star_rect = Rect::new(area.x + area.width.saturating_sub(1), area.y, 1, 1);
+    hits.sidebar_rows.push((star_rect, Hit::SidebarPin(index)));
+    let star_style = if session.pinned {
+        theme.fg(theme.rose)
+    } else if model
+        .pointer
+        .is_some_and(|(col, row)| contains(star_rect, col, row))
+    {
+        theme.fg(theme.text_dim)
+    } else {
+        theme.fg(theme.hairline)
+    };
+    let spans = vec![
+        Span::styled(marker, marker_style),
+        Span::styled(text, style),
+        Span::styled(star, star_style),
+    ];
+    sidebar_row(
+        frame,
+        area,
+        spans,
+        Some(Hit::SidebarSession(index)),
+        selected,
+        model,
+        theme,
+        hits,
+    );
+}
+
+fn display_title(session: &SessionSummary, index: usize, model: &FrameModel<'_>) -> String {
+    let projection_fallback =
+        model
+            .projection
+            .filter(|_| index == model.index)
+            .and_then(|projection| {
+                projection.transcript.iter().find_map(|item| match item {
+                    blora_session::TranscriptItem::User { text, .. } => {
+                        fallback_title_from_text(text)
+                    }
+                    _ => None,
+                })
+            });
+    let raw = model
+        .projection
+        .filter(|_| index == model.index)
+        .and_then(|projection| projection.session.as_ref())
+        .and_then(|session| session.title.as_deref())
+        .or(session.title.as_deref())
+        .map(str::trim)
+        .filter(|title| !title.is_empty() && *title != "tui")
+        .map(str::to_owned)
+        .or(projection_fallback);
+    if session.parent_session_id.is_some() {
+        if let Some(role) = session_groups::child_role_label(raw.as_deref()) {
+            return role;
+        }
+    }
+    raw.unwrap_or_else(|| i18n::tr("session.untitled", "未命名会话"))
+}
+
+fn bucket_title(bucket: SessionBucket) -> String {
+    let (key, fallback) = match bucket {
+        SessionBucket::Pinned => ("sidebar.pinned", "置顶"),
+        SessionBucket::Attention => ("sidebar.attention", "待处理"),
+        SessionBucket::Recent => ("sidebar.recent", "最近会话"),
+        SessionBucket::Child => ("sidebar.child", "子会话"),
+        SessionBucket::Archived => ("sidebar.archived", "已归档"),
+    };
+    i18n::tr(key, fallback)
+}
+
+fn project_display_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+fn scroll_arrows(offset: usize, max: usize) -> &'static str {
+    match (offset > 0, offset < max) {
+        (true, true) => " ▲▼",
+        (true, false) => " ▲",
+        (false, true) => " ▼",
+        (false, false) => "",
+    }
 }
 
 pub fn render_mobile_drawer(
@@ -661,5 +1099,45 @@ pub fn render_mobile_drawer(
             area.x.saturating_sub(terminal.x),
             terminal.height,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawer_closes_only_when_its_layout_threshold_is_crossed() {
+        let sidebar = SidebarState::default();
+        sidebar.set_drawer(MobileDrawer::Left);
+        assert!(!sidebar.close_unavailable_drawer(99, 18));
+        assert!(sidebar.close_unavailable_drawer(100, 18));
+        assert_eq!(sidebar.drawer(), MobileDrawer::None);
+
+        sidebar.set_drawer(MobileDrawer::Right);
+        assert!(!sidebar.close_unavailable_drawer(124, 17));
+        assert!(sidebar.close_unavailable_drawer(124, 18));
+        assert_eq!(sidebar.drawer(), MobileDrawer::None);
+    }
+
+    #[test]
+    fn child_and_archived_groups_start_collapsed_and_toggle_independently() {
+        let mut sidebar = SidebarState::default();
+        assert!(sidebar.is_group_collapsed(SessionBucket::Child));
+        assert!(sidebar.is_group_collapsed(SessionBucket::Archived));
+        assert!(!sidebar.is_group_collapsed(SessionBucket::Attention));
+        sidebar.toggle_group(SessionBucket::Child);
+        assert!(!sidebar.is_group_collapsed(SessionBucket::Child));
+        assert!(sidebar.is_group_collapsed(SessionBucket::Archived));
+    }
+
+    #[test]
+    fn project_expansion_toggles_by_path() {
+        let mut sidebar = SidebarState::default();
+        assert!(!sidebar.project_expanded("/repo/a"));
+        sidebar.toggle_project("/repo/a");
+        assert!(sidebar.project_expanded("/repo/a"));
+        sidebar.toggle_project("/repo/a");
+        assert!(!sidebar.project_expanded("/repo/a"));
     }
 }

@@ -318,6 +318,7 @@ mod tests {
             status: "active".to_owned(),
             updated_at: "2026-11-26T01:00:00Z".to_owned(),
             last_sequence: 17,
+            pinned: false,
             run_status: Some("waiting_input".to_owned()),
         }];
         let output = output::format_daemon_session_list(&sessions);

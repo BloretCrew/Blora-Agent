@@ -184,4 +184,7 @@ pub struct SessionSummary {
     pub updated_at: DateTime<Utc>,
     pub last_sequence: u64,
     pub latest_run_status: Option<String>,
+    /// Sidebar pin flag. Ordering in the TUI is a grouping concern; SQL keeps
+    /// `updated_at DESC` so existing navigation keeps its semantics.
+    pub pinned: bool,
 }

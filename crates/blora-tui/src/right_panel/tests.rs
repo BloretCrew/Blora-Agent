@@ -793,6 +793,7 @@ fn side_mentions_insert_before_send_and_leave_other_tabs_untouched() {
         mode: Mode::Code,
         status: blora_types::SessionStatus::Active,
         latest_run_status: None,
+        pinned: false,
         updated_at: chrono::Utc::now(),
         last_sequence: 0,
     }];

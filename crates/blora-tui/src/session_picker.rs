@@ -374,6 +374,7 @@ mod tests {
                 last_sequence: 2,
                 updated_at: chrono::Utc::now(),
                 latest_run_status: None,
+                pinned: false,
             })
             .collect::<Vec<_>>();
         let mut picker = PickerCoordinator::new(1).open(&sessions, None);
@@ -421,6 +422,7 @@ mod tests {
                 last_sequence: 2,
                 updated_at: chrono::Utc::now(),
                 latest_run_status: None,
+                pinned: false,
             })
             .collect::<Vec<_>>();
         let mut picker = SessionPicker::new(&sessions, None, 1);
@@ -789,6 +791,7 @@ impl SessionPickerBackend for crate::daemon_client::DaemonClient {
                         .with_timezone(&chrono::Utc),
                     last_sequence: summary.last_sequence,
                     latest_run_status: summary.run_status,
+                    pinned: summary.pinned,
                 })
             })
             .collect()
@@ -1300,6 +1303,7 @@ mod coordinator_tests {
                 last_sequence: 2,
                 updated_at: chrono::Utc::now(),
                 latest_run_status: None,
+                pinned: false,
             })
             .collect();
         let mut index = 0;
@@ -1378,6 +1382,7 @@ mod coordinator_tests {
             last_sequence: 0,
             updated_at: chrono::Utc::now(),
             latest_run_status: None,
+            pinned: false,
         }];
         let mut picker = coordinator.open(&sessions, None);
         let opened = picker.generation;
@@ -1403,6 +1408,7 @@ mod coordinator_tests {
             last_sequence: 0,
             updated_at: chrono::Utc::now(),
             latest_run_status: None,
+            pinned: false,
         }];
         let picker = coordinator.open(&sessions, None);
         let generation = picker.generation;
@@ -1473,6 +1479,7 @@ mod coordinator_tests {
                 updated_at: chrono::Utc::now(),
                 last_sequence: 0,
                 latest_run_status: None,
+                pinned: false,
             }],
         };
         let coordinator = PickerCoordinator::new(2);
@@ -1507,6 +1514,7 @@ mod coordinator_tests {
                 updated_at: chrono::Utc::now(),
                 last_sequence: 0,
                 latest_run_status: None,
+                pinned: false,
             }],
         };
         let coordinator = PickerCoordinator::new(8);
@@ -1571,6 +1579,7 @@ mod coordinator_tests {
                 updated_at: chrono::Utc::now(),
                 last_sequence: 1,
                 latest_run_status: None,
+                pinned: false,
             }],
         };
         let coordinator = PickerCoordinator::new(8);

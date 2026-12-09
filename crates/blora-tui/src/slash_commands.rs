@@ -50,6 +50,7 @@ pub(super) struct SlashContext<'a> {
     pub hide_tools: &'a mut bool,
     pub model: &'a mut String,
     pub provider: &'a mut String,
+    pub sidebar: &'a mut crate::view::SidebarState,
 }
 
 pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
@@ -71,6 +72,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         hide_tools,
         model,
         provider,
+        sidebar,
     } = context;
     let (raw, args) = split_slash(command);
     let Some(spec) = slash::resolve(raw) else {
@@ -99,6 +101,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             hide_tools,
             model,
             provider,
+            sidebar,
         ),
         "new" => open_session(runtime, workspace, sessions, index, Mode::Code, "tui"),
         "sessions" => SlashOutcome::SessionPicker,
@@ -351,6 +354,33 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
                 .map(|()| "archived".to_owned())
                 .unwrap_or_else(|err| err.to_string()),
         ),
+        "sidebar" => {
+            if !args.trim().is_empty() {
+                sidebar.mode = crate::session_groups::SidebarMode::parse(args.trim());
+                sidebar.sessions = 0;
+            }
+            SlashOutcome::Status(format!("侧边栏视图：{}", sidebar.mode.as_str()))
+        }
+        "pin" => {
+            let pinned = sessions
+                .iter()
+                .find(|session| &session.id == session_id)
+                .is_some_and(|session| session.pinned);
+            let next = !pinned;
+            match runtime.set_session_pinned(session_id, next) {
+                Ok(()) => {
+                    if let Some(session) = sessions.iter_mut().find(|s| &s.id == session_id) {
+                        session.pinned = next;
+                    }
+                    SlashOutcome::Status(if next {
+                        "已置顶".to_owned()
+                    } else {
+                        "已取消置顶".to_owned()
+                    })
+                }
+                Err(err) => SlashOutcome::Status(err.to_string()),
+            }
+        }
         "export" => SlashOutcome::Status(
             runtime
                 .export_session(session_id)

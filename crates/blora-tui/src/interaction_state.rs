@@ -1142,6 +1142,13 @@ pub(super) fn mobile_drawer_mouse_action(
                 | view::Hit::ProjectPicker
                 | view::Hit::SidebarSettings,
             ) => MobileDrawerMouseAction::CloseLeft,
+            Some(
+                view::Hit::SidebarGroup(_)
+                | view::Hit::SidebarMode
+                | view::Hit::SidebarTab(_)
+                | view::Hit::SidebarProject(_)
+                | view::Hit::SidebarPin(_),
+            ) => MobileDrawerMouseAction::Continue,
             _ => MobileDrawerMouseAction::Consume,
         },
         view::MobileDrawer::Right => match hit {
@@ -1172,6 +1179,11 @@ pub(super) fn mobile_drawer_accepts_hit(
                 | view::Hit::MobileLeftToggle
                 | view::Hit::MobileRightToggle
                 | view::Hit::SidebarSession(_)
+                | view::Hit::SidebarGroup(_)
+                | view::Hit::SidebarMode
+                | view::Hit::SidebarTab(_)
+                | view::Hit::SidebarProject(_)
+                | view::Hit::SidebarPin(_)
                 | view::Hit::SessionPicker
                 | view::Hit::ProjectPicker
                 | view::Hit::SidebarSettings

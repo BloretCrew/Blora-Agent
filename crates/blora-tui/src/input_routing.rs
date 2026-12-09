@@ -1062,6 +1062,7 @@ mod tests {
                 hide_tools: &mut false,
                 model: &mut model,
                 provider: &mut provider,
+                sidebar: &mut crate::view::SidebarState::default(),
             });
             if command == "/model chosen-model" {
                 assert!(

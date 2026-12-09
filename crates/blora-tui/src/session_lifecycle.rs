@@ -1043,6 +1043,7 @@ mod tests {
             updated_at: Utc::now(),
             last_sequence: 0,
             latest_run_status: None,
+            pinned: false,
         }
     }
 

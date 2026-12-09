@@ -141,6 +141,20 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub fn set_session_pinned(&self, session_id: &SessionId, pinned: bool) -> Result<()> {
+        let changed = self
+            .lock()
+            .execute(
+                "UPDATE sessions SET pinned = ?1 WHERE id = ?2",
+                params![pinned, session_id.as_str()],
+            )
+            .map_err(BloraError::storage)?;
+        if changed == 0 {
+            return Err(BloraError::SessionNotFound(session_id.to_string()));
+        }
+        Ok(())
+    }
+
     pub fn prune_empty_sessions(&self, keep: Option<&SessionId>) -> Result<usize> {
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(BloraError::storage)?;
@@ -209,6 +223,7 @@ impl SqliteStore {
                                   ORDER BY e.sequence DESC LIMIT 1), s.title),
                         s.workspace_path, s.mode, s.status, s.updated_at,
                         COALESCE((SELECT MAX(sequence) FROM events e WHERE e.session_id = s.id), 0),
+                        s.pinned,
                         CASE
                             WHEN (SELECT latest.status FROM run_requests latest
                                   WHERE latest.session_id = s.id
@@ -267,7 +282,8 @@ impl SqliteStore {
                     row.get::<_, String>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, i64>(7)?,
-                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, bool>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             })
             .map_err(BloraError::storage)?;
@@ -282,6 +298,7 @@ impl SqliteStore {
                 status,
                 updated_at,
                 last_sequence,
+                pinned,
                 latest_run_status,
             ) = row.map_err(BloraError::storage)?;
             out.push(SessionSummary {
@@ -297,6 +314,7 @@ impl SqliteStore {
                 updated_at: parse_time(&updated_at)?,
                 last_sequence: u64::try_from(last_sequence).unwrap_or(0),
                 latest_run_status,
+                pinned,
             });
         }
         Ok(out)

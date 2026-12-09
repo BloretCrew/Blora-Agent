@@ -138,6 +138,29 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     ) {
         return PointerOutcome::Consumed;
     }
+    // Sidebar-local layout clicks (collapse groups, switch view, expand a
+    // project) never reach the backend; they are handled before any dialog.
+    if let Some(hit) = context.hit.as_ref()
+        && context.sidebar.record_click(hit)
+    {
+        if matches!(hit, view::Hit::SidebarMode) {
+            let _ = crate::display_preferences::DisplayPreferencesBackend::set_sidebar_mode(
+                context.runtime,
+                context.sidebar.mode.as_str(),
+            );
+        }
+        return PointerOutcome::Consumed;
+    }
+    if let Some(view::Hit::SidebarPin(index)) = context.hit.as_ref()
+        && let Some(session) = context.sessions.get_mut(*index)
+    {
+        let next = !session.pinned;
+        match context.runtime.set_session_pinned(&session.id, next) {
+            Ok(()) => session.pinned = next,
+            Err(error) => *context.status = error.to_string(),
+        }
+        return PointerOutcome::Consumed;
+    }
 
     let open_tool_summary = register_tool_summary_click(
         context.tool_summary_click,
@@ -448,6 +471,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
             hide_tools: context.settings_values.hide_tools,
             model: context.settings_values.model,
             provider: context.settings_values.provider,
+            sidebar: context.sidebar,
         },
         context.status,
     ) {

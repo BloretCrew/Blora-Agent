@@ -473,6 +473,9 @@ impl RuntimeStore for InMemoryStore {
     fn set_session_setting(&self, session_id: &SessionId, key: &str, value: &str) -> Result<()> {
         self.inner.set_session_setting(session_id, key, value)
     }
+    fn set_session_pinned(&self, session_id: &SessionId, pinned: bool) -> Result<()> {
+        self.inner.set_session_pinned(session_id, pinned)
+    }
     fn tui_editor_workspace(&self, workspace: &str) -> Result<Option<String>> {
         self.inner.tui_editor_workspace(workspace)
     }
@@ -517,6 +520,18 @@ impl RuntimeStore for InMemoryStore {
     }
     fn tui_reduce_motion(&self) -> Result<bool> {
         self.inner.tui_reduce_motion()
+    }
+    fn tui_sidebar_mode(&self) -> Result<String> {
+        self.inner.tui_sidebar_mode()
+    }
+    fn set_tui_sidebar_mode(&self, mode: &str) -> Result<()> {
+        self.inner.set_tui_sidebar_mode(mode)
+    }
+    fn tui_sidebar_attention_scope(&self) -> Result<String> {
+        self.inner.tui_sidebar_attention_scope()
+    }
+    fn set_tui_sidebar_attention_scope(&self, scope: &str) -> Result<()> {
+        self.inner.set_tui_sidebar_attention_scope(scope)
     }
     fn resume_agent_if_terminal(
         &self,

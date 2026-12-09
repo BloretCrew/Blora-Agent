@@ -8,6 +8,10 @@ pub trait DisplayPreferencesBackend {
     fn set_reduce_motion(&self, enabled: bool) -> Result<(), String>;
     fn message_roles(&self) -> Result<bool, String>;
     fn set_message_roles(&self, enabled: bool) -> Result<(), String>;
+    fn sidebar_mode(&self) -> Result<String, String>;
+    fn set_sidebar_mode(&self, mode: &str) -> Result<(), String>;
+    fn sidebar_attention_scope(&self) -> Result<String, String>;
+    fn set_sidebar_attention_scope(&self, scope: &str) -> Result<(), String>;
 }
 
 impl DisplayPreferencesBackend for blora_runtime::Runtime {
@@ -26,6 +30,23 @@ impl DisplayPreferencesBackend for blora_runtime::Runtime {
 
     fn set_message_roles(&self, enabled: bool) -> Result<(), String> {
         blora_runtime::Runtime::set_tui_message_roles(self, enabled)
+            .map_err(|error| error.to_string())
+    }
+
+    fn sidebar_mode(&self) -> Result<String, String> {
+        blora_runtime::Runtime::tui_sidebar_mode(self).map_err(|error| error.to_string())
+    }
+
+    fn set_sidebar_mode(&self, mode: &str) -> Result<(), String> {
+        blora_runtime::Runtime::set_tui_sidebar_mode(self, mode).map_err(|error| error.to_string())
+    }
+
+    fn sidebar_attention_scope(&self) -> Result<String, String> {
+        blora_runtime::Runtime::tui_sidebar_attention_scope(self).map_err(|error| error.to_string())
+    }
+
+    fn set_sidebar_attention_scope(&self, scope: &str) -> Result<(), String> {
+        blora_runtime::Runtime::set_tui_sidebar_attention_scope(self, scope)
             .map_err(|error| error.to_string())
     }
 }
@@ -51,6 +72,30 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
 
     fn set_message_roles(&self, enabled: bool) -> Result<(), String> {
         self.update_tui_preferences(None, Some(enabled), None)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn sidebar_mode(&self) -> Result<String, String> {
+        self.tui_preferences()
+            .map(|preferences| preferences.sidebar_mode)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_sidebar_mode(&self, mode: &str) -> Result<(), String> {
+        self.update_tui_sidebar_preferences(Some(mode), None)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn sidebar_attention_scope(&self) -> Result<String, String> {
+        self.tui_preferences()
+            .map(|preferences| preferences.sidebar_attention_scope)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_sidebar_attention_scope(&self, scope: &str) -> Result<(), String> {
+        self.update_tui_sidebar_preferences(None, Some(scope))
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
@@ -114,7 +159,17 @@ mod tests {
                 (
                     "POST /api/tui/preferences",
                     Some("message_roles"),
-                    r#"{"reduce_motion":true,"message_roles":false,"onboarding_version":4}"#,
+                    r#"{"reduce_motion":true,"message_roles":false,"sidebar_mode":"status","sidebar_attention_scope":"all","onboarding_version":4}"#,
+                ),
+                (
+                    "POST /api/tui/preferences",
+                    Some("sidebar_mode"),
+                    r#"{"reduce_motion":true,"message_roles":false,"sidebar_mode":"tabs","sidebar_attention_scope":"all","onboarding_version":4}"#,
+                ),
+                (
+                    "POST /api/tui/preferences",
+                    Some("sidebar_attention_scope"),
+                    r#"{"reduce_motion":true,"message_roles":false,"sidebar_mode":"tabs","sidebar_attention_scope":"current-project","onboarding_version":4}"#,
                 ),
             ];
             for (path, changed_field, response) in cases {
@@ -138,6 +193,14 @@ mod tests {
                             assert!(body["reduce_motion"].is_null());
                             assert_eq!(body["message_roles"], false);
                         }
+                        "sidebar_mode" => {
+                            assert_eq!(body["sidebar_mode"], "tabs");
+                            assert!(body["sidebar_attention_scope"].is_null());
+                        }
+                        "sidebar_attention_scope" => {
+                            assert!(body["sidebar_mode"].is_null());
+                            assert_eq!(body["sidebar_attention_scope"], "current-project");
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -153,6 +216,8 @@ mod tests {
         assert!(DisplayPreferencesBackend::message_roles(&client).unwrap());
         DisplayPreferencesBackend::set_reduce_motion(&client, true).unwrap();
         DisplayPreferencesBackend::set_message_roles(&client, false).unwrap();
+        DisplayPreferencesBackend::set_sidebar_mode(&client, "tabs").unwrap();
+        DisplayPreferencesBackend::set_sidebar_attention_scope(&client, "current-project").unwrap();
         server.join().unwrap();
     }
 
@@ -165,5 +230,24 @@ mod tests {
         DisplayPreferencesBackend::set_message_roles(&runtime, false).unwrap();
         assert!(DisplayPreferencesBackend::reduce_motion(&runtime).unwrap());
         assert!(!DisplayPreferencesBackend::message_roles(&runtime).unwrap());
+        assert_eq!(
+            DisplayPreferencesBackend::sidebar_mode(&runtime).unwrap(),
+            "status"
+        );
+        assert_eq!(
+            DisplayPreferencesBackend::sidebar_attention_scope(&runtime).unwrap(),
+            "all"
+        );
+        DisplayPreferencesBackend::set_sidebar_mode(&runtime, "projects").unwrap();
+        DisplayPreferencesBackend::set_sidebar_attention_scope(&runtime, "current-project")
+            .unwrap();
+        assert_eq!(
+            DisplayPreferencesBackend::sidebar_mode(&runtime).unwrap(),
+            "projects"
+        );
+        assert_eq!(
+            DisplayPreferencesBackend::sidebar_attention_scope(&runtime).unwrap(),
+            "current-project"
+        );
     }
 }

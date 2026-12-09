@@ -391,6 +391,7 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                         hide_tools: context.values.hide_tools,
                         model: context.values.model,
                         provider: context.values.provider,
+                        sidebar: context.sidebar,
                     },
                     context.values.status,
                 );

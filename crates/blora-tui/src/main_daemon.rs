@@ -1576,6 +1576,7 @@ impl Ui {
                     hide_tools: dialogs.hide_tools,
                     model: dialogs.model,
                     provider: dialogs.provider,
+                    sidebar,
                 };
                 if let Some(code) = key_for_dialog
                     && let Some(action) = crate::settings::InputAction::key(code)
@@ -1955,7 +1956,34 @@ impl Ui {
             }
         } else if self.switching {
             return;
-        } else if let (Some(form), Some(id)) = (question.as_mut(), id.as_ref()) {
+        } else {
+            if let Some(sidebar_hit) = hit.as_ref() {
+                if sidebar.record_click(sidebar_hit) {
+                    if matches!(sidebar_hit, Hit::SidebarMode) {
+                        let _ =
+                            crate::display_preferences::DisplayPreferencesBackend::set_sidebar_mode(
+                                dialogs.preferences,
+                                sidebar.mode.as_str(),
+                            );
+                    }
+                    return;
+                }
+                if let Hit::SidebarPin(index) = sidebar_hit {
+                    if let Some(session) = sessions.get(*index) {
+                        let next = !session.pinned;
+                        match daemon.client.set_session_pinned(session.id.as_str(), next) {
+                            Ok(_) => {
+                                *status = if next { "已置顶" } else { "已取消置顶" }.to_owned()
+                            }
+                            Err(error) => *status = format!("置顶失败：{error}"),
+                        }
+                    }
+                    return;
+                }
+            }
+            None
+        };
+        if let (Some(form), Some(id)) = (question.as_mut(), id.as_ref()) {
             use crate::question::QuestionAction;
             let action = match hit {
                 Some(Hit::QuestionOption(q, option)) => {
@@ -2223,6 +2251,7 @@ impl Ui {
                                 dialogs.hide_tools,
                                 dialogs.model,
                                 dialogs.provider,
+                                sidebar,
                             ) {
                                 crate::SlashOutcome::Status(msg) => *status = msg,
                                 crate::SlashOutcome::Panel { body, .. } => *notice = Some(body),
@@ -2380,6 +2409,39 @@ impl Ui {
                             None
                         }
                         "new" => Some(Command::Create(id.clone(), Mode::Code)),
+                        "sidebar" => {
+                            let value = if args.is_empty() {
+                                sidebar.mode.as_str()
+                            } else {
+                                sidebar.mode = crate::session_groups::SidebarMode::parse(args);
+                                sidebar.sessions = 0;
+                                sidebar.mode.as_str()
+                            };
+                            *status = format!("侧边栏视图：{value}");
+                            None
+                        }
+                        "pin" => {
+                            if let Some(id) = id.as_ref() {
+                                let next = sessions
+                                    .iter()
+                                    .find(|s| &s.id == id)
+                                    .map(|s| !s.pinned)
+                                    .unwrap_or(true);
+                                match daemon.client.set_session_pinned(id.as_str(), next) {
+                                    Ok(_) => {
+                                        *status = if next {
+                                            "已置顶".to_owned()
+                                        } else {
+                                            "已取消置顶".to_owned()
+                                        }
+                                    }
+                                    Err(error) => *status = format!("置顶失败：{error}"),
+                                }
+                            } else {
+                                *status = "当前没有会话".into();
+                            }
+                            None
+                        }
                         "context" => id.clone().map(Command::Usage),
                         "git" if args.is_empty() => id
                             .clone()

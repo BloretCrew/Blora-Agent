@@ -17,6 +17,16 @@ pub enum Hit {
     SidebarSession(usize),
     SidebarSettings,
     SidebarToggle,
+    /// A collapsible bucket header in the sidebar.
+    SidebarGroup(crate::session_groups::SessionBucket),
+    /// The sidebar view switcher (status → projects → tabs).
+    SidebarMode,
+    /// A filter tab in the sidebar tabs view (`0` all, `1` attention, `2` pinned, `3` archived).
+    SidebarTab(usize),
+    /// A project row in the projects view.
+    SidebarProject(String),
+    /// The pin star on a session row.
+    SidebarPin(usize),
     ToolSummary(Vec<usize>),
     SideToolSummary(blora_types::SessionId, Vec<usize>),
     ToolDetailRow(usize),

@@ -497,6 +497,14 @@ pub const COMMANDS: &[SlashCommand] = &[
     cmd("fork", &[], "", "Fork this session", "session"),
     cmd("resume", &[], "", "Emit session.resumed", "session"),
     cmd("archive", &[], "", "Archive this session", "session"),
+    cmd(
+        "sidebar",
+        &[],
+        "[status|projects|tabs]",
+        "Switch the sidebar view",
+        "session",
+    ),
+    cmd("pin", &[], "", "Pin or unpin this session", "session"),
     cmd("export", &[], "", "Export the event log", "session"),
     cmd(
         "timeline",

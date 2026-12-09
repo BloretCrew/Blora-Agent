@@ -60,7 +60,7 @@ impl SqliteStore {
     }
 
     /// Current storage schema version written by this build.
-    pub const STORE_VERSION: u32 = 23;
+    pub const STORE_VERSION: u32 = 25;
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn
@@ -1160,6 +1160,49 @@ mod tests {
                 .latest_run_status
                 .as_deref(),
             Some("interrupted")
+        );
+    }
+
+    #[test]
+    fn session_pin_flag_persists_and_does_not_reorder_summaries() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let first = store
+            .create_session(CreateSession {
+                title: Some("first".to_owned()),
+                workspace_path: "/tmp/pin".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let second = store
+            .create_session(CreateSession {
+                title: Some("second".to_owned()),
+                workspace_path: "/tmp/pin".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        assert!(store.list_sessions().unwrap().iter().all(|s| !s.pinned));
+        store.set_session_pinned(&first, true).unwrap();
+        let summaries = store.list_sessions().unwrap();
+        let pinned = summaries
+            .iter()
+            .find(|session| session.id == first)
+            .unwrap();
+        assert!(pinned.pinned);
+        let unpinned = summaries
+            .iter()
+            .find(|session| session.id == second)
+            .unwrap();
+        assert!(!unpinned.pinned);
+        // SQL order stays updated_at DESC regardless of pin.
+        assert_eq!(summaries[0].id, second);
+        store.set_session_pinned(&first, false).unwrap();
+        assert!(!store.list_sessions().unwrap()[1].pinned);
+        assert!(
+            store
+                .set_session_pinned(&SessionId::generate(), true)
+                .is_err()
         );
     }
 

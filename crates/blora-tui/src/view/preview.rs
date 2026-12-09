@@ -87,6 +87,7 @@ fn sessions() -> Vec<SessionSummary> {
         updated_at: chrono::Utc::now(),
         last_sequence: 1,
         latest_run_status: None,
+        pinned: false,
     })
     .collect()
 }

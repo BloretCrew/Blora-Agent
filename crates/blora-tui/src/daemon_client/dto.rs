@@ -26,6 +26,8 @@ pub struct DaemonSessionSummary {
     pub updated_at: String,
     pub last_sequence: u64,
     #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
     pub run_status: Option<String>,
 }
 
@@ -117,6 +119,10 @@ pub struct RunRequestStatus {
 pub struct TuiPreferences {
     pub reduce_motion: bool,
     pub message_roles: bool,
+    #[serde(default)]
+    pub sidebar_mode: String,
+    #[serde(default)]
+    pub sidebar_attention_scope: String,
     pub onboarding_version: u32,
 }
 

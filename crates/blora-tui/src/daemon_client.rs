@@ -475,6 +475,7 @@ mod tests {
                 ("POST /api/sessions/ses_test/fork", None),
                 ("POST /api/sessions/ses_test/archive", None),
                 ("POST /api/sessions/ses_test/resume", None),
+                ("POST /api/sessions/ses_test/pin", None),
             ];
             for (path, expected_field) in cases {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -489,6 +490,11 @@ mod tests {
                             .to_ascii_lowercase()
                             .contains("authorization: bearer lifecycle-token")
                     );
+                }
+                if path == "POST /api/sessions/ses_test/pin" {
+                    let body: Value =
+                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    assert_eq!(body["pinned"], true);
                 }
                 if let Some((key, value)) = expected_field {
                     let body: Value =
@@ -519,6 +525,7 @@ mod tests {
         client.fork_session("ses_test").unwrap();
         client.archive_session("ses_test").unwrap();
         client.resume_session("ses_test").unwrap();
+        client.set_session_pinned("ses_test", true).unwrap();
         server.join().unwrap();
     }
 

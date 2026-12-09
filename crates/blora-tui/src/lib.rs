@@ -58,6 +58,7 @@ mod right_terminal;
 mod run_policy;
 mod selection;
 pub mod session_actions;
+mod session_groups;
 mod session_lifecycle;
 use session_lifecycle::initialize_sessions;
 pub(crate) use session_lifecycle::{
@@ -228,6 +229,16 @@ fn run_main(
     let mut scroll = 0usize;
     let mut scroll_animation = ScrollAnimation::default();
     let mut sidebar = view::SidebarState::default();
+    sidebar.mode = view::SidebarMode::parse(
+        &preferences
+            .sidebar_mode()
+            .unwrap_or_else(|_| "status".to_owned()),
+    );
+    sidebar.attention_scope = crate::session_groups::AttentionScope::parse(
+        &preferences
+            .sidebar_attention_scope()
+            .unwrap_or_else(|_| "all".to_owned()),
+    );
     let mut drawer_animation = DrawerAnimation::default();
     let mut right_panel = right_panel::RightPanel::default();
     let mut search: Option<String> = None;
@@ -1233,6 +1244,7 @@ fn run_main(
                                 hide_tools: &mut hide_tools,
                                 model: &mut model_override,
                                 provider: &mut provider_override,
+                                sidebar: &mut sidebar,
                             });
                             if matches!(outcome, slash_outcome::SlashOutcome::SessionPicker) {
                                 dialog_stack.activate(dialogs::DialogId::Session);

@@ -235,5 +235,18 @@
   "right.replace_prompt": "Replace:",
   "right.copied": "Copied",
   "right.copied_internal": "Copied to internal clipboard",
-  "right.clipboard_empty": "Clipboard is empty"
+  "right.clipboard_empty": "Clipboard is empty",
+  "sidebar.projects_short": "Projects",
+  "sidebar.view": "View",
+  "sidebar.pinned": "Pinned",
+  "sidebar.attention": "Needs you",
+  "sidebar.child": "Subagents",
+  "sidebar.archived": "Archived",
+  "sidebar.mode.status": "Status",
+  "sidebar.mode.projects": "Projects",
+  "sidebar.mode.tabs": "Tabs",
+  "sidebar.tab.all": "All",
+  "sidebar.tab.attention": "Needs you",
+  "sidebar.tab.pinned": "Pinned",
+  "sidebar.tab.archived": "Archived"
 }

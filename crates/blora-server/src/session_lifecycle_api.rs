@@ -11,6 +11,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/sessions/{id}/export", get(export_session))
         .route("/api/sessions/{id}/archive", post(archive_session))
         .route("/api/sessions/{id}/resume", post(resume_session))
+        .route("/api/sessions/{id}/pin", post(pin_session))
         .route("/api/sessions/{id}/compact", post(compact_session))
 }
 
@@ -105,4 +106,24 @@ pub(super) async fn resume_session(
         .resume_session(&session_id)
         .map_err(ApiError::from)?;
     Ok(Json(serde_json::json!({ "resumed": id })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct PinBody {
+    pinned: bool,
+}
+
+pub(super) async fn pin_session(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<PinBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session_id = SessionId::parse(&id)?;
+    ensure_session(&state, &headers, &session_id)?;
+    state
+        .runtime
+        .set_session_pinned(&session_id, body.pinned)
+        .map_err(ApiError::from)?;
+    Ok(Json(serde_json::json!({ "pinned": body.pinned })))
 }
