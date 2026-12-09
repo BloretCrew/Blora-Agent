@@ -28,6 +28,9 @@ pub(crate) struct ViewUpdate {
 pub(crate) enum Command {
     Select(SessionId),
     Create(Option<SessionId>, Mode),
+    /// Create a session rooted at an explicit workspace path.
+    CreateAt(String),
+    Cancel(SessionId),
     Submit(
         SessionId,
         String,
@@ -439,6 +442,24 @@ impl Worker {
                     let id = SessionId::parse(body["id"].as_str().ok_or("daemon 未返回会话 ID")?)
                         .map_err(text)?;
                     self.select(id)?;
+                }
+                Command::CreateAt(workspace) => {
+                    let body = self
+                        .client
+                        .create_session_with_options(
+                            None,
+                            Some(&workspace),
+                            Some(Mode::Code.as_str()),
+                        )
+                        .map_err(text)?;
+                    let id = SessionId::parse(body["id"].as_str().ok_or("daemon 未返回会话 ID")?)
+                        .map_err(text)?;
+                    self.select(id)?;
+                }
+                Command::Cancel(id) => {
+                    self.active(&id)?;
+                    self.client.cancel_session(id.as_str()).map_err(text)?;
+                    self.send(Reply::Status("已请求取消运行".into()));
                 }
                 Command::Submit(id, prompt, permission, provider, model) => {
                     let active = self.active(&id)?;
@@ -1079,6 +1100,79 @@ pub(super) fn route_tool_event(
     }
 }
 
+/// Translate a click on a slash-menu row: a command that needs arguments is
+/// filled into the input, while a runnable command is loaded and reported as a
+/// synthetic Enter so it follows the same execution path as the keyboard.
+fn slash_click_action(
+    input: &mut String,
+    selected: &mut usize,
+    index: usize,
+    has_session: bool,
+) -> Option<crossterm::event::KeyCode> {
+    let commands = crate::slash::matches(input);
+    match crate::slash::dispatch_pointer(
+        crate::slash::PointerInput { input, selected },
+        &commands,
+        index,
+        has_session,
+    ) {
+        crate::slash::PointerAction::Execute(command) => {
+            *input = command;
+            Some(crossterm::event::KeyCode::Enter)
+        }
+        crate::slash::PointerAction::Complete(_) | crate::slash::PointerAction::Ignore => None,
+    }
+}
+
+/// Apply a minimize/fullscreen click to the dialog on top of the daemon-backed
+/// stack. Git and tool windows keep their own control routing.
+#[allow(clippy::too_many_arguments)]
+fn apply_dialog_window_action(
+    top: Option<crate::dialogs::DialogId>,
+    action: crate::traffic_controls::WindowAction,
+    settings: &mut Option<crate::view::SettingsDialog>,
+    provider: &mut Option<crate::view::ProviderDialog>,
+    add_provider: &mut Option<crate::view::AddProviderDialog>,
+    theme: &mut Option<crate::view::ThemeDialog>,
+    connect: &mut Option<crate::view::ConnectDialog>,
+    permission: &mut Option<crate::view::PermissionDialog>,
+    harness: &mut Option<crate::view::HarnessDialog>,
+    context: &mut Option<crate::view::ContextDialog>,
+    picker: &mut Option<crate::session_picker::SessionPicker>,
+    menu: &mut Option<crate::view::ModeMenu>,
+    project_picker: &mut Option<crate::view::ProjectPicker>,
+    folder_picker: &mut Option<crate::view::FolderPicker>,
+) -> bool {
+    use crate::dialogs::DialogId;
+    macro_rules! ctl {
+        ($slot:expr) => {
+            $slot.as_mut().map(|dialog| {
+                crate::traffic_controls::apply_window_action(
+                    action,
+                    &mut dialog.minimized,
+                    &mut dialog.fullscreen,
+                )
+            })
+        };
+    }
+    let applied = match top {
+        Some(DialogId::Settings) => ctl!(settings),
+        Some(DialogId::Provider) => ctl!(provider),
+        Some(DialogId::AddProvider) => ctl!(add_provider),
+        Some(DialogId::Theme) => ctl!(theme),
+        Some(DialogId::Connect) => ctl!(connect),
+        Some(DialogId::Permission) => ctl!(permission),
+        Some(DialogId::Harness) => ctl!(harness),
+        Some(DialogId::Context) => ctl!(context),
+        Some(DialogId::Project) => ctl!(project_picker),
+        Some(DialogId::Folder) => ctl!(folder_picker),
+        Some(DialogId::Session) => ctl!(picker),
+        Some(DialogId::Mode) => ctl!(menu),
+        _ => None,
+    };
+    applied.is_some()
+}
+
 fn apply_tool_window_action(
     top: crate::dialogs::DialogId,
     action: crate::traffic_controls::WindowAction,
@@ -1216,7 +1310,10 @@ impl Ui {
     }
 
     pub fn dispatch(&mut self, daemon: &MainDaemon, command: Command) -> Result<(), String> {
-        let switching = matches!(&command, Command::Select(_) | Command::Create(..));
+        let switching = matches!(
+            &command,
+            Command::Select(_) | Command::Create(..) | Command::CreateAt(_)
+        );
         let exiting = matches!(&command, Command::Exit(..));
         let browsing = matches!(&command, Command::Browse(..));
         if browsing && self.browsing {
@@ -1509,6 +1606,8 @@ impl Ui {
         coordinator: &crate::session_picker::PickerCoordinator,
         sessions: &[SessionSummary],
         menu: &mut Option<crate::view::ModeMenu>,
+        project_picker: &mut Option<crate::view::ProjectPicker>,
+        folder_picker: &mut Option<crate::view::FolderPicker>,
         projection: Option<&SessionProjection>,
         question: &mut Option<crate::question::QuestionForm>,
         workspace: &std::path::Path,
@@ -1601,7 +1700,51 @@ impl Ui {
                         *context = None;
                         return;
                     }
+                    Some(crate::dialogs::DialogId::Project) => {
+                        *project_picker = None;
+                        return;
+                    }
+                    Some(crate::dialogs::DialogId::Folder) => {
+                        *folder_picker = None;
+                        return;
+                    }
+                    Some(crate::dialogs::DialogId::Session) => {
+                        *picker = None;
+                        return;
+                    }
+                    Some(crate::dialogs::DialogId::Mode) => {
+                        *menu = None;
+                        return;
+                    }
                     _ => {}
+                }
+            }
+            if matches!(
+                hit_for_dialog,
+                Some(Hit::TrafficMinimize | Hit::TrafficOpenBrowser)
+            ) {
+                let action = if hit_for_dialog == Some(Hit::TrafficMinimize) {
+                    crate::traffic_controls::WindowAction::Minimize
+                } else {
+                    crate::traffic_controls::WindowAction::ToggleFullscreen
+                };
+                if apply_dialog_window_action(
+                    dialogs.top_dialog,
+                    action,
+                    &mut *dialogs.settings_dialog,
+                    &mut *dialogs.provider_dialog,
+                    &mut *dialogs.add_dialog,
+                    &mut *dialogs.theme_dialog,
+                    &mut *dialogs.connect_dialog,
+                    &mut *dialogs.permission_dialog,
+                    &mut *dialogs.harness_dialog,
+                    context,
+                    picker,
+                    menu,
+                    project_picker,
+                    folder_picker,
+                ) {
+                    return;
                 }
             }
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::AddProvider)
@@ -2249,7 +2392,14 @@ impl Ui {
             return;
         }
         let id = self.active.clone();
-        let code = key.map(|key| key.code);
+        let mut code = key.map(|key| key.code);
+        let mut hit = hit;
+        // A click in the slash menu completes the command at the cursor, or
+        // runs the picked command through the same Enter path as the keyboard.
+        if let Some(Hit::Slash(index)) = hit {
+            code = slash_click_action(input, slash_selected, index, id.is_some());
+            hit = None;
+        }
         let open_picker = || {
             crate::session_picker::SessionPicker::new(
                 sessions,
@@ -2269,33 +2419,28 @@ impl Ui {
             return;
         } else if let (Some(form), Some(id)) = (question.as_mut(), id.as_ref()) {
             use crate::question::QuestionAction;
-            let action = match hit {
-                Some(Hit::QuestionOption(q, option)) => {
-                    form.click_option(q, option);
-                    QuestionAction::None
-                }
-                Some(Hit::QuestionTab(tab)) => {
-                    form.click_tab(tab);
-                    QuestionAction::None
-                }
-                _ => match &event {
-                    Event::Paste(text) => {
-                        form.paste(text);
-                        QuestionAction::None
+            match &event {
+                Event::Mouse(_) => match crate::question::handle_hit(form, hit, workspace) {
+                    crate::question::AnswerAction::Answer { request_id, answer } => {
+                        Some(Command::Answer(id.clone(), request_id, answer))
                     }
-                    _ => code.map_or(QuestionAction::None, |code| form.on_key(code, workspace)),
+                    crate::question::AnswerAction::Ignore => None,
                 },
-            };
-            match action {
-                QuestionAction::None => None,
-                QuestionAction::Dismiss => {
-                    Some(Command::Answer(id.clone(), form.request_id.clone(), None))
+                Event::Paste(text) => {
+                    form.paste(text);
+                    None
                 }
-                QuestionAction::Submit(answer) => Some(Command::Answer(
-                    id.clone(),
-                    form.request_id.clone(),
-                    Some(answer),
-                )),
+                _ => match code.map_or(QuestionAction::None, |code| form.on_key(code, workspace)) {
+                    QuestionAction::None => None,
+                    QuestionAction::Dismiss => {
+                        Some(Command::Answer(id.clone(), form.request_id.clone(), None))
+                    }
+                    QuestionAction::Submit(answer) => Some(Command::Answer(
+                        id.clone(),
+                        form.request_id.clone(),
+                        Some(answer),
+                    )),
+                },
             }
         } else if let Some(dialog) = context.as_mut() {
             match (code, hit) {
@@ -2384,6 +2529,110 @@ impl Ui {
                 (_, Some(Hit::SidebarSession(row))) => {
                     sessions.get(row).map(|row| Command::Select(row.id.clone()))
                 }
+                (
+                    _,
+                    Some(
+                        hit @ (Hit::PrevSession
+                        | Hit::NextSession
+                        | Hit::Hint(HintAction::SessionNext)),
+                    ),
+                ) => {
+                    let forward = !matches!(hit, Hit::PrevSession);
+                    let current = id
+                        .as_ref()
+                        .and_then(|active| sessions.iter().position(|row| &row.id == active))
+                        .unwrap_or(0);
+                    let target = crate::session_lifecycle::move_session_index(
+                        current,
+                        sessions.len(),
+                        forward,
+                    );
+                    sessions
+                        .get(target)
+                        .map(|row| Command::Select(row.id.clone()))
+                }
+                (_, Some(Hit::Harness)) => {
+                    if dialogs.top_dialog.is_none() {
+                        if self.running {
+                            *status = crate::i18n::tr(
+                                "harness.running",
+                                "前台运行中不能切换执行内核，请先取消或等待完成",
+                            );
+                        } else {
+                            let current = projection.map(|item| item.harness).unwrap_or_default();
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::Harness);
+                            *dialogs.harness_dialog =
+                                Some(crate::view::HarnessDialog::new(current));
+                        }
+                    }
+                    None
+                }
+                (_, Some(Hit::CancelRun)) => id.clone().map(Command::Cancel),
+                (_, Some(hit @ Hit::ProjectPicker)) => {
+                    crate::project_picker::open_from_pointer(
+                        Some(&hit),
+                        dialogs.dialog_stack,
+                        project_picker,
+                    );
+                    None
+                }
+                (_, Some(Hit::ProjectPickerRow(row))) => {
+                    match crate::project_picker::project_row_action(row, sessions) {
+                        crate::project_picker::ProjectRowAction::OpenSession(index) => sessions
+                            .get(index)
+                            .map(|row| Command::Select(row.id.clone())),
+                        crate::project_picker::ProjectRowAction::Create => {
+                            *project_picker = None;
+                            let fallback = id
+                                .as_ref()
+                                .and_then(|active| sessions.iter().find(|row| &row.id == active))
+                                .map(|row| std::path::PathBuf::from(&row.workspace_path))
+                                .unwrap_or_else(|| workspace.to_path_buf());
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::Folder);
+                            *folder_picker =
+                                Some(crate::project_picker::open_folder_picker(&fallback));
+                            None
+                        }
+                        crate::project_picker::ProjectRowAction::Ignore => None,
+                    }
+                }
+                (_, Some(Hit::FolderPickerRow(row))) => {
+                    crate::project_picker::FolderInput::Row(row).apply(folder_picker);
+                    None
+                }
+                (_, Some(Hit::FolderPickerOpen)) => {
+                    match crate::project_picker::FolderInput::Open.apply(folder_picker) {
+                        crate::project_picker::FolderResult::Open(path) => {
+                            *folder_picker = None;
+                            Some(Command::CreateAt(path.display().to_string()))
+                        }
+                        _ => None,
+                    }
+                }
+                (_, Some(Hit::Notice)) => {
+                    *notice = None;
+                    None
+                }
+                (
+                    _,
+                    Some(Hit::Hint(
+                        action @ (HintAction::Commands | HintAction::Complete | HintAction::Close),
+                    )),
+                ) => {
+                    let commands = crate::slash::matches(input);
+                    crate::conversation::apply_composer_hint(
+                        action,
+                        input,
+                        &commands,
+                        slash_selected,
+                        notice,
+                    );
+                    None
+                }
                 (Some(KeyCode::Char('k')), _)
                     if key.is_some_and(|k| k.modifiers.contains(KeyModifiers::CONTROL)) =>
                 {
@@ -2467,16 +2716,19 @@ impl Ui {
                     *menu = Some(mode_menu(projection));
                     None
                 }
-                (_, Some(Hit::Allow | Hit::Deny)) => {
+                (
+                    _,
+                    Some(
+                        hit @ (Hit::Allow
+                        | Hit::Deny
+                        | Hit::Hint(HintAction::Allow)
+                        | Hit::Hint(HintAction::Deny)),
+                    ),
+                ) => {
+                    let allow = !matches!(hit, Hit::Deny | Hit::Hint(HintAction::Deny));
                     id.clone()
                         .zip(self.approvals.first())
-                        .map(|(id, approval)| {
-                            Command::Approval(
-                                id,
-                                approval.id.to_string(),
-                                matches!(hits_for_event(hits, &event), Some(Hit::Allow)),
-                            )
-                        })
+                        .map(|(id, approval)| Command::Approval(id, approval.id.to_string(), allow))
                 }
                 (Some(KeyCode::Char(ch @ ('y' | 'n'))), _)
                     if input.is_empty() && !self.approvals.is_empty() =>
@@ -2857,17 +3109,6 @@ impl Ui {
     }
 }
 
-fn hits_for_event(
-    hits: &crate::view::HitMap,
-    event: &crossterm::event::Event,
-) -> Option<crate::view::Hit> {
-    if let crossterm::event::Event::Mouse(mouse) = event {
-        hits.hit(mouse.column, mouse.row)
-    } else {
-        None
-    }
-}
-
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
@@ -3153,5 +3394,123 @@ mod tool_event_tests {
     fn summary_hit_is_not_a_tool_detail_row() {
         let hits = summary_hits();
         assert_eq!(hits.hit(3, 0), Some(Hit::ToolSummary(vec![0])));
+    }
+}
+
+#[cfg(test)]
+mod daemon_click_routing_tests {
+    use super::*;
+    use crate::dialogs::DialogId;
+    use crate::traffic_controls::WindowAction;
+    use crate::view::{
+        AddProviderDialog, ConnectDialog, ContextDialog, FolderPicker, HarnessDialog, ModeMenu,
+        PermissionDialog, ProjectPicker, ProviderDialog, SettingsDialog, ThemeDialog,
+    };
+
+    #[test]
+    fn slash_click_runs_commands_without_arguments_and_completes_ones_with_them() {
+        let mut input = "/se".to_owned();
+        let mut selected = 0;
+        let index = crate::slash::matches(&input)
+            .iter()
+            .position(|command| command.name == "sessions")
+            .expect("sessions command");
+        assert_eq!(
+            slash_click_action(&mut input, &mut selected, index, true),
+            Some(crossterm::event::KeyCode::Enter),
+            "a runnable command runs through the Enter path"
+        );
+        assert_eq!(input, "/sessions");
+
+        let mut input = "/read".to_owned();
+        let mut selected = 0;
+        let index = crate::slash::matches(&input)
+            .iter()
+            .position(|command| command.name == "read")
+            .expect("read command");
+        assert_eq!(
+            slash_click_action(&mut input, &mut selected, index, true),
+            None,
+            "a command that needs arguments is only completed"
+        );
+        assert_eq!(input, "/read ");
+    }
+
+    #[test]
+    fn slash_click_without_a_session_neither_runs_nor_completes_runnable_commands() {
+        let mut input = "/sessions".to_owned();
+        let mut selected = 0;
+        let index = crate::slash::matches(&input)
+            .iter()
+            .position(|command| command.name == "sessions")
+            .expect("sessions command");
+        assert_eq!(
+            slash_click_action(&mut input, &mut selected, index, false),
+            None
+        );
+        assert_eq!(input, "/sessions");
+    }
+
+    #[test]
+    fn daemon_window_controls_minimize_and_toggle_the_top_dialog() {
+        let mut settings = Some(SettingsDialog::new(0));
+        let mut provider: Option<ProviderDialog> = None;
+        let mut add_provider: Option<AddProviderDialog> = None;
+        let mut theme: Option<ThemeDialog> = None;
+        let mut connect: Option<ConnectDialog> = None;
+        let mut permission: Option<PermissionDialog> = None;
+        let mut harness: Option<HarnessDialog> = None;
+        let mut context: Option<ContextDialog> = None;
+        let mut picker = None;
+        let mut menu: Option<ModeMenu> = None;
+        let mut project = Some(ProjectPicker {
+            selected: 0,
+            fullscreen: false,
+            minimized: false,
+        });
+        let mut folder = Some(FolderPicker {
+            path: std::path::PathBuf::from("."),
+            entries: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            fullscreen: false,
+            minimized: false,
+        });
+        macro_rules! apply {
+            ($top:expr, $action:expr) => {
+                apply_dialog_window_action(
+                    $top,
+                    $action,
+                    &mut settings,
+                    &mut provider,
+                    &mut add_provider,
+                    &mut theme,
+                    &mut connect,
+                    &mut permission,
+                    &mut harness,
+                    &mut context,
+                    &mut picker,
+                    &mut menu,
+                    &mut project,
+                    &mut folder,
+                )
+            };
+        }
+        assert!(apply!(Some(DialogId::Settings), WindowAction::Minimize));
+        let minimized = settings.as_ref().expect("settings stays open");
+        assert!(minimized.minimized);
+        assert!(!minimized.fullscreen);
+
+        assert!(apply!(
+            Some(DialogId::Project),
+            WindowAction::ToggleFullscreen
+        ));
+        assert!(project.as_ref().is_some_and(|picker| picker.fullscreen));
+
+        assert!(!apply!(Some(DialogId::Git), WindowAction::Minimize));
+        assert!(
+            !apply!(Some(DialogId::Theme), WindowAction::Minimize),
+            "a missing dialog slot consumes nothing"
+        );
     }
 }

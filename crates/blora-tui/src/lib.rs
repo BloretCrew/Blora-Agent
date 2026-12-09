@@ -797,6 +797,8 @@ fn run_main(
                             &session_coordinator,
                             &sessions,
                             &mut mode_menu,
+                            &mut project_picker,
+                            &mut folder_picker,
                             projection,
                             &mut question_dialog,
                             &active_workspace,
