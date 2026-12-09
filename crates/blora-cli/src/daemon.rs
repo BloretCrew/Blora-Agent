@@ -134,7 +134,10 @@ pub(super) fn start_background(
         command.arg("--workspace").arg(workspace);
     }
     let mut child = BackgroundChild(Some(command.spawn()?));
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    // Database migration and startup-lock recovery can legitimately take
+    // longer than ten seconds on a large home; killing the child early would
+    // make every following launch fail the same way.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = child.0.as_mut().unwrap().try_wait()? {
             child.0.take();
@@ -149,7 +152,7 @@ pub(super) fn start_background(
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            return Err("background daemon did not become healthy within 10 seconds".into());
+            return Err("background daemon did not become healthy within 30 seconds".into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -183,18 +186,22 @@ pub(super) fn ensure_running(
     home: &Path,
     workspace: Option<&Path>,
 ) -> Result<blora_tui::daemon_client::DaemonClient, Box<dyn std::error::Error>> {
-    if read_discovery(home)?.is_none() {
-        let start_result = start_background(home, workspace, "127.0.0.1:0");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while read_discovery(home)?.is_none() {
+    if read_discovery(home)?.is_some() {
+        return connect_required(home);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut attempts = 0u32;
+    let mut last_start_error: Option<String> = None;
+    loop {
+        // Wait until no daemon or Runtime owns the home lock. Another client
+        // may publish discovery meanwhile; adopt it instead of starting a
+        // second daemon.
+        loop {
+            if read_discovery(home)?.is_some() {
+                return connect_required(home);
+            }
             match ensure_home_unlocked(home) {
-                Ok(()) => {
-                    if read_discovery(home)?.is_some() {
-                        break;
-                    }
-                    start_result?;
-                    return Err("daemon exited before clients could connect".into());
-                }
+                Ok(()) => break,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error.into()),
             }
@@ -205,8 +212,30 @@ pub(super) fn ensure_running(
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+        if std::time::Instant::now() >= deadline {
+            return Err(last_start_error
+                .unwrap_or_else(|| "daemon did not publish readiness".to_owned())
+                .into());
+        }
+        if attempts >= 2 {
+            return Err(last_start_error
+                .unwrap_or_else(|| "daemon exited before clients could connect".to_owned())
+                .into());
+        }
+        attempts += 1;
+        if let Err(error) = start_background(home, workspace, "127.0.0.1:0") {
+            // A concurrently starting client, or a previous daemon that is
+            // still shutting down, can win the home lock after the initial
+            // discovery check. Keep watching for its discovery record and
+            // retry once the lock frees instead of surfacing a transient race
+            // as a startup failure.
+            last_start_error = Some(error.to_string());
+            continue;
+        }
+        if read_discovery(home)?.is_some() {
+            return connect_required(home);
+        }
     }
-    connect_required(home)
 }
 
 #[cfg(all(test, unix))]

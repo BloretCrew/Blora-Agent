@@ -66,7 +66,8 @@ pub(super) fn connect_discovered(home: &Path) -> Result<DaemonClient, DaemonClie
             .map_err(|error| DaemonClientError::Decode(error.to_string()))?;
     }
     let probe = DaemonClient::connect(endpoint)?;
-    if discovery.instance_id.is_some() && discovery.instance_id != probe.instance_id {
+    let probe_connection = probe.connection_snapshot();
+    if discovery.instance_id.is_some() && discovery.instance_id != probe_connection.instance_id {
         return Err(DaemonClientError::Decode(
             "daemon discovery does not match the listening instance".to_owned(),
         ));
@@ -75,8 +76,11 @@ pub(super) fn connect_discovered(home: &Path) -> Result<DaemonClient, DaemonClie
         .map_err(|error| DaemonClientError::Transport(error.to_string()))?;
     if discovery.instance_id.is_some() {
         return Ok(DaemonClient {
-            bearer_token: Some(token.clone()),
-            control_token: Some(token),
+            connection: std::sync::Arc::new(std::sync::RwLock::new(Connection {
+                bearer_token: Some(token.clone()),
+                control_token: Some(token),
+                ..probe_connection
+            })),
             home: Some(home.to_path_buf()),
             ..probe
         });
@@ -94,17 +98,18 @@ pub(super) fn connect_with_tokens(
     if !endpoint.ip().is_loopback() {
         return Err(DaemonClientError::NonLoopback);
     }
-    let mut client = DaemonClient {
-        base_url: format!("http://{endpoint}"),
+    let client = DaemonClient {
+        connection: std::sync::Arc::new(std::sync::RwLock::new(Connection {
+            base_url: format!("http://{endpoint}"),
+            bearer_token,
+            control_token,
+            ..Connection::default()
+        })),
         agent: ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_connect(Duration::from_secs(2))
             .timeout_read(Duration::from_secs(30))
             .build(),
-        instance_id: None,
-        capabilities: Vec::new(),
-        control_token,
-        bearer_token,
         home: None,
     };
     let health: Health = client.get_json("/health")?;
@@ -139,7 +144,12 @@ pub(super) fn connect_with_tokens(
             missing.join(", ")
         )));
     }
-    client.instance_id = health.instance_id;
-    client.capabilities = health.capabilities;
+    let mut connection = client
+        .connection
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    connection.instance_id = health.instance_id;
+    connection.capabilities = health.capabilities;
+    drop(connection);
     Ok(client)
 }

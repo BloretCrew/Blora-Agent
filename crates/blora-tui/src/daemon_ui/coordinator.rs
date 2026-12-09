@@ -27,6 +27,8 @@ pub(super) struct Coordinator {
     message: String,
     sessions: SessionList,
     lease: Option<(String, ClientLease, Instant)>,
+    pending_attach: Option<String>,
+    reattach_after: Instant,
     composer: Composer,
     run_monitor: RunMonitor,
     recovery: RecoveryState,
@@ -51,6 +53,8 @@ impl Coordinator {
                 "连接到本机 daemon。当前为精简附着界面；可浏览会话 workspace 文件和 Git 状态。"
                     .to_owned(),
             lease: None,
+            pending_attach: None,
+            reattach_after: Instant::now(),
             composer: Composer::default(),
             run_monitor: RunMonitor::default(),
             recovery: RecoveryState::default(),
@@ -107,6 +111,8 @@ impl Coordinator {
         super::runtime::tick(
             client,
             &mut self.lease,
+            &mut self.pending_attach,
+            &mut self.reattach_after,
             &mut self.event_feed,
             &mut self.run_monitor,
             &mut self.recovery,

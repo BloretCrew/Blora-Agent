@@ -8,15 +8,26 @@ use serde_json::Value;
 use std::time::Duration;
 
 impl DaemonClient {
+    fn require_control_token(&self) -> Result<(), DaemonClientError> {
+        if self.connection().control_token.is_none() {
+            return Err(DaemonClientError::Decode(
+                "daemon control token is unavailable".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn daemon_status(&self) -> Result<Value, DaemonClientError> {
-        let token = self.control_token.as_deref().ok_or_else(|| {
-            DaemonClientError::Decode("daemon control token is unavailable".to_owned())
-        })?;
-        let request = self
-            .agent
-            .get(&format!("{}/daemon/status", self.base_url))
-            .set("X-Blora-Daemon-Control", token);
-        self.decode(request.call())
+        self.require_control_token()?;
+        self.execute(true, |connection| {
+            self.agent
+                .get(&format!("{}/daemon/status", connection.base_url))
+                .set(
+                    "X-Blora-Daemon-Control",
+                    connection.control_token.as_deref().unwrap_or_default(),
+                )
+                .call()
+        })
     }
 
     /// Typed view of the runtime work reported by `/daemon/status`.
@@ -26,15 +37,17 @@ impl DaemonClient {
     }
 
     pub fn stop_daemon(&self, stop_running: bool) -> Result<Value, DaemonClientError> {
-        let token = self.control_token.as_deref().ok_or_else(|| {
-            DaemonClientError::Decode("daemon control token is unavailable".to_owned())
-        })?;
-        let request = self
-            .agent
-            .post(&format!("{}/daemon/stop", self.base_url))
-            .timeout(Duration::from_secs(35))
-            .set("X-Blora-Daemon-Control", token);
-        self.decode(request.send_json(serde_json::json!({"stop_running":stop_running})))
+        self.require_control_token()?;
+        self.execute(false, |connection| {
+            self.agent
+                .post(&format!("{}/daemon/stop", connection.base_url))
+                .timeout(Duration::from_secs(35))
+                .set(
+                    "X-Blora-Daemon-Control",
+                    connection.control_token.as_deref().unwrap_or_default(),
+                )
+                .send_json(serde_json::json!({"stop_running":stop_running}))
+        })
     }
 
     pub fn usage(&self, session_id: Option<&str>) -> Result<DaemonUsage, DaemonClientError> {

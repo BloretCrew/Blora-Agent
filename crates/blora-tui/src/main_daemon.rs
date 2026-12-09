@@ -122,8 +122,10 @@ impl MainDaemon {
                 client,
                 tx: reply_tx,
                 attached: None,
+                pending_attach: None,
                 last_view: None,
                 workspace_default: None,
+                last_error: None,
             };
             let mut checked = Instant::now();
             loop {
@@ -143,10 +145,27 @@ impl MainDaemon {
                 };
                 if worker.events_changed() || checked.elapsed() >= poll_every {
                     checked = Instant::now();
-                    if let Err(error) = worker.update()
-                        && !worker.send(Reply::Status(error))
-                    {
-                        break;
+                    match worker.update() {
+                        Ok(()) => {
+                            if worker.last_error.take().is_some() {
+                                // The daemon is reachable again; surface the
+                                // recovery instead of leaving the last error.
+                                if !worker.send(Reply::Status("daemon 连接已恢复".into())) {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            // A dead daemon fails every poll; report the state
+                            // once instead of overwriting the status line
+                            // with identical errors every second.
+                            if worker.last_error.as_deref() != Some(error.as_str()) {
+                                worker.last_error = Some(error.clone());
+                                if !worker.send(Reply::Status(error)) {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -170,6 +189,8 @@ struct Worker {
     client: DaemonClient,
     tx: SyncSender<Reply>,
     attached: Option<Attached>,
+    /// Session to re-attach after the lease was lost (daemon restart, sleep).
+    pending_attach: Option<SessionId>,
     last_view: Option<(
         SessionId,
         u64,
@@ -183,6 +204,7 @@ struct Worker {
     /// Workspace key and the default fetched for it. `None` value means the
     /// daemon has no default (or could not answer) for this workspace.
     workspace_default: Option<(String, Option<(String, String)>)>,
+    last_error: Option<String>,
 }
 
 impl Worker {
@@ -210,6 +232,7 @@ impl Worker {
     }
 
     fn select(&mut self, id: SessionId) -> Result<(), String> {
+        self.pending_attach = None;
         if self.attached.as_ref().is_some_and(|active| active.id == id) {
             // Re-selecting the active session still needs a reply: the UI sets
             // its switching flag when dispatching and only clears it on a
@@ -265,17 +288,44 @@ impl Worker {
     }
 
     fn update(&mut self) -> Result<(), String> {
+        if self.attached.is_none() {
+            if let Some(id) = self.pending_attach.take() {
+                if let Err(error) = self.select(id.clone()) {
+                    self.pending_attach = Some(id);
+                    return Err(error);
+                }
+            }
+            return Ok(());
+        }
+        let renewal_due = {
+            let active = self.attached.as_ref().expect("attached");
+            active.renewed.elapsed() >= Duration::from_secs((active.lease.lease_seconds / 2).max(1))
+        };
+        if renewal_due {
+            let (id, client_id) = {
+                let active = self.attached.as_ref().expect("attached");
+                (active.id.clone(), active.lease.client_id.clone())
+            };
+            match self.client.heartbeat(id.as_str(), &client_id) {
+                Ok(lease) => {
+                    if let Some(active) = self.attached.as_mut() {
+                        active.lease = lease;
+                        active.renewed = Instant::now();
+                    }
+                }
+                Err(error) => {
+                    // Client leases live in daemon memory, so a daemon restart
+                    // or a long suspend loses them. Re-attach in the
+                    // background instead of making the user reselect.
+                    self.attached = None;
+                    self.pending_attach = Some(id);
+                    return Err(format!("daemon 连接中断（{error}），正在自动重新附着"));
+                }
+            }
+        }
         let Some(active) = &mut self.attached else {
             return Ok(());
         };
-        if active.renewed.elapsed() >= Duration::from_secs((active.lease.lease_seconds / 2).max(1))
-        {
-            active.lease = self
-                .client
-                .heartbeat(active.id.as_str(), &active.lease.client_id)
-                .map_err(text)?;
-            active.renewed = Instant::now();
-        }
         let sessions = self.client.session_summaries()?;
         let row = sessions
             .iter()
@@ -314,7 +364,17 @@ impl Worker {
                     }
                 }
                 Ok(_) => return Err("daemon returned mismatched run status".into()),
-                Err(DaemonClientError::Http { status: 404, .. }) => {}
+                Err(DaemonClientError::Http { status: 404, .. }) => {
+                    // The run ledger has no row for this request, so the
+                    // submission never reached the daemon (for example the
+                    // connection dropped mid-restart). Nothing executed;
+                    // clearing the pending marker lets the user retry.
+                    terminal_notice = Some(format!(
+                        "请求 {request} 未被 daemon 记录（未提交），可重新发送"
+                    ));
+                    active.pending_request = None;
+                    active.replacement = None;
+                }
                 Err(error) => return Err(error.to_string()),
             }
         }
@@ -790,11 +850,23 @@ impl Worker {
                     }
                 }
                 Command::RestartDaemon(workspace) => {
-                    let result = restart_daemon(&self.client, &workspace);
-                    if result.is_ok() {
-                        self.attached = None;
+                    let active = self.attached.as_ref().map(|active| active.id.clone());
+                    match restart_daemon(&self.client, &workspace) {
+                        Ok(()) => {
+                            // The replacement daemon publishes a new discovery
+                            // record (usually on a new ephemeral port). Follow
+                            // it and re-attach instead of exiting the UI.
+                            let _ = self.client.refresh_connection();
+                            self.attached = None;
+                            self.last_view = None;
+                            self.pending_attach = active;
+                            let _ = self.update();
+                            self.send(Reply::DaemonRestarted(Ok(())));
+                        }
+                        Err(error) => {
+                            self.send(Reply::DaemonRestarted(Err(error)));
+                        }
                     }
-                    self.send(Reply::DaemonRestarted(result));
                 }
                 Command::Query(id, query, args) => {
                     self.active(&id)?;
@@ -1289,8 +1361,7 @@ impl Ui {
         dialogs
             .dialog_stack
             .activate(crate::dialogs::DialogId::Settings);
-        let mut dialog =
-            crate::view::SettingsDialog::with_daemon(0, daemon.client.endpoint().to_owned());
+        let mut dialog = crate::view::SettingsDialog::with_daemon(0, daemon.client.endpoint());
         dialog.daemon.loading = true;
         *dialogs.settings_dialog = Some(dialog);
         let _ = self.dispatch(daemon, Command::DaemonStatus);
@@ -1469,11 +1540,11 @@ impl Ui {
                     changed = true;
                     match result {
                         Ok(()) => {
-                            *status = "daemon 已重启；请重新打开界面".to_owned();
-                            return DrainResult {
-                                exit: true,
-                                changed: true,
-                            };
+                            if let Some(dialog) = settings_dialog.as_mut() {
+                                dialog.daemon.loading = false;
+                                dialog.daemon.error = None;
+                            }
+                            *status = "daemon 已重启，已自动重新连接".to_owned();
                         }
                         Err(error) => {
                             if let Some(dialog) = settings_dialog.as_mut() {
