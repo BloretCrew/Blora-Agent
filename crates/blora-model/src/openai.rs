@@ -228,7 +228,7 @@ impl Provider for OpenAiProvider {
         } else {
             request.model.clone()
         };
-        let body = chat_completions_body(request, &model);
+        let body = chat_completions_body_with_tools(request, &model);
         let reader = post_chat_completions(&self.base_url, &self.api_key, body)?;
         parse_sse(reader, cancel, on_event)
     }
