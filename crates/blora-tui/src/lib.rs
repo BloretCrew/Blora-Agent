@@ -623,7 +623,7 @@ fn run_main(
                     .map_err(blora_types::BloraError::exec)?;
                 needs_redraw = false;
             }
-            frame_coordinator::finish_frame(
+            let finished = frame_coordinator::finish_frame(
                 scope,
                 frame_coordinator::CompletionContext {
                     foreground: &mut foreground,
@@ -644,6 +644,11 @@ fn run_main(
                     git_status: &mut git_status,
                 },
             );
+            if finished {
+                // Work can finish after this frame was drawn. Request one more
+                // frame so running indicators and status text stop immediately.
+                needs_redraw = true;
+            }
             let wait = frame_coordinator::poll_interval(frame_coordinator::PollStateInput {
                 dialog_animation: dialog_visuals.active(animation_now),
                 scroll_animation: scroll_animation.active(animation_now),
@@ -1147,10 +1152,16 @@ fn run_main(
                                     &mut transcript_selection,
                                     sidebar.drawer() != view::MobileDrawer::None,
                                     top_dialog.is_some(),
-                                    projection,
+                                    &transcript_cache.lines,
                                     hits.transcript,
                                     scroll,
-                                    hide_tools,
+                                    // The renderer appends a spinner row while
+                                    // running; count it so window origins match.
+                                    usize::from(
+                                        presentation.running
+                                            && projection.is_some()
+                                            && !transcript_cache.lines.is_empty(),
+                                    ),
                                 ) {
                                     status = copy_text_to_clipboard(&text);
                                 }

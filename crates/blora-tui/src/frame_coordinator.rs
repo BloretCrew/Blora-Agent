@@ -219,10 +219,13 @@ pub(super) struct CompletionContext<'scope, 'state> {
     pub git_status: &'state mut Option<crate::view::GitStatusInfo>,
 }
 
+/// Reaps completed background work and reports whether it changed visible
+/// state, so the caller can schedule a frame after work that finished during
+/// the current draw.
 pub(super) fn finish_frame<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
     context: CompletionContext<'scope, '_>,
-) {
+) -> bool {
     let CompletionContext {
         foreground,
         cancel,
@@ -242,8 +245,10 @@ pub(super) fn finish_frame<'scope>(
         git_status,
     } = context;
 
-    foreground.finish(cancel, status);
-    if let Some(info) = git.finish_jobs(runtime, workspace, git_dialog, git_jobs) {
+    let foreground_finished = foreground.finish(cancel, status);
+    let git_update = git.finish_jobs(runtime, workspace, git_dialog, git_jobs);
+    let git_finished = git_update.is_some();
+    if let Some(info) = git_update {
         *git_status = Some(info);
     }
     side_jobs.poll(
@@ -255,6 +260,7 @@ pub(super) fn finish_frame<'scope>(
         if external_harness { "" } else { provider },
         token,
     );
+    foreground_finished || git_finished
 }
 
 pub(super) struct PresentationInput<'a> {

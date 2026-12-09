@@ -78,8 +78,8 @@ impl<'scope> ForegroundRun<'scope> {
         self.job.is_some()
     }
 
-    pub(super) fn finish(&mut self, cancel: &mut CancelToken, status: &mut String) {
-        run_result::finish_into(&mut self.job, cancel, status);
+    pub(super) fn finish(&mut self, cancel: &mut CancelToken, status: &mut String) -> bool {
+        run_result::finish_into(&mut self.job, cancel, status)
     }
 
     pub(super) fn submit(
@@ -220,6 +220,31 @@ mod tests {
         assert_eq!(input, "draft");
         assert!(history.is_empty());
         assert_eq!(preview.as_deref(), Some("pasted"));
+    }
+
+    #[test]
+    fn finish_reports_foreground_completion_for_redraws() {
+        thread::scope(|scope| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let mut run = ForegroundRun {
+                job: Some(scope.spawn(move || {
+                    let _ = receiver.recv();
+                    Ok(RunId::generate())
+                })),
+            };
+            let mut cancel = CancelToken::new();
+            let mut status = "running…".to_owned();
+            assert!(!run.finish(&mut cancel, &mut status));
+            assert!(run.running());
+            sender.send(()).unwrap();
+            while run.job.as_ref().is_some_and(|job| !job.is_finished()) {
+                thread::yield_now();
+            }
+            assert!(run.finish(&mut cancel, &mut status));
+            assert_eq!(status, "done");
+            assert!(!run.running());
+            assert!(!run.finish(&mut cancel, &mut status));
+        });
     }
 
     #[test]
