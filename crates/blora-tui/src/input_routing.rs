@@ -73,19 +73,54 @@ pub(super) fn tool_key(
     top: DialogId,
     tool: &mut Option<view::ToolDialog>,
     detail: &mut Option<view::ToolDetailDialog>,
+    stack: &mut DialogStack,
     key: KeyCode,
 ) {
     match (top, key) {
         (DialogId::Tool, KeyCode::Esc) => *tool = None,
         (DialogId::ToolDetail, KeyCode::Esc) => *detail = None,
-        (DialogId::Tool, KeyCode::Up | KeyCode::Down) => {
+        (DialogId::Tool, KeyCode::Enter) => {
+            let selected = tool.as_mut().and_then(|dialog| {
+                if dialog.minimized {
+                    dialog.minimized = false;
+                    None
+                } else {
+                    dialog.selected_tool().cloned()
+                }
+            });
+            open_tool_detail(stack, selected, detail);
+        }
+        (DialogId::Tool, key) => {
             if let Some(dialog) = tool {
-                dialog.scroll_by(key == KeyCode::Down);
+                match key {
+                    KeyCode::Up => dialog.move_selection(-1),
+                    KeyCode::Down => dialog.move_selection(1),
+                    KeyCode::PageUp => dialog.page_by(false),
+                    KeyCode::PageDown => dialog.page_by(true),
+                    KeyCode::Home => dialog.first(),
+                    KeyCode::End => dialog.last(),
+                    _ => {}
+                }
             }
         }
         (DialogId::ToolDetail, KeyCode::Up | KeyCode::Down) => {
             if let Some(dialog) = detail {
                 dialog.scroll_by(key == KeyCode::Down);
+            }
+        }
+        (DialogId::ToolDetail, KeyCode::PageUp | KeyCode::PageDown) => {
+            if let Some(dialog) = detail {
+                dialog.page_by(key == KeyCode::PageDown);
+            }
+        }
+        (DialogId::ToolDetail, KeyCode::Home) => {
+            if let Some(dialog) = detail {
+                dialog.scroll_home();
+            }
+        }
+        (DialogId::ToolDetail, KeyCode::End) => {
+            if let Some(dialog) = detail {
+                dialog.scroll_end();
             }
         }
         _ => {}
@@ -96,6 +131,7 @@ pub(super) struct ContextToolKeyDialogs<'a> {
     pub context: &'a mut Option<view::ContextDialog>,
     pub tool: &'a mut Option<view::ToolDialog>,
     pub detail: &'a mut Option<view::ToolDetailDialog>,
+    pub stack: &'a mut DialogStack,
 }
 
 pub(super) fn dispatch_context_tool_key(
@@ -110,7 +146,7 @@ pub(super) fn dispatch_context_tool_key(
             true
         }
         Some(top @ (DialogId::Tool | DialogId::ToolDetail)) => {
-            tool_key(top, dialogs.tool, dialogs.detail, key);
+            tool_key(top, dialogs.tool, dialogs.detail, dialogs.stack, key);
             true
         }
         _ => false,
@@ -126,12 +162,7 @@ pub(super) fn open_tool_detail(
         return false;
     };
     stack.activate(DialogId::ToolDetail);
-    *detail = Some(view::ToolDetailDialog {
-        tool,
-        scroll: 0,
-        fullscreen: false,
-        minimized: false,
-    });
+    *detail = Some(view::ToolDetailDialog::new(tool));
     true
 }
 
@@ -164,12 +195,7 @@ pub(super) fn open_tool_summary(
     dialog: &mut Option<view::ToolDialog>,
 ) {
     stack.activate(DialogId::Tool);
-    *dialog = Some(view::ToolDialog {
-        tools,
-        scroll: 0,
-        fullscreen: false,
-        minimized: false,
-    });
+    *dialog = Some(view::ToolDialog::new(tools));
 }
 
 pub(super) fn dispatch_tool_summary_pointer(
@@ -663,6 +689,7 @@ mod tests {
                     context: &mut None,
                     tool: &mut None,
                     detail: &mut None,
+                    stack: &mut DialogStack::default(),
                 },
             ));
         }
@@ -674,6 +701,7 @@ mod tests {
                 context: &mut None,
                 tool: &mut None,
                 detail: &mut None,
+                stack: &mut DialogStack::default(),
             },
         ));
         assert!(!dispatch_context_tool_key(
@@ -684,6 +712,7 @@ mod tests {
                 context: &mut None,
                 tool: &mut None,
                 detail: &mut None,
+                stack: &mut DialogStack::default(),
             },
         ));
     }
@@ -715,6 +744,82 @@ mod tests {
         );
         assert!(!open_tool_detail(&mut stack, None, &mut detail_dialog));
         assert_eq!(stack.top(), Some(DialogId::ToolDetail));
+    }
+
+    #[test]
+    fn tool_dialog_key_navigation_opens_selected_detail() {
+        fn tool(name: &str) -> view::ToolCallDetail {
+            view::ToolCallDetail {
+                name: name.to_owned(),
+                status: "completed".to_owned(),
+                arguments: None,
+                output: None,
+            }
+        }
+
+        let mut stack = DialogStack::default();
+        stack.activate(DialogId::Tool);
+        let mut dialog = Some(view::ToolDialog::new(vec![
+            tool("read_file"),
+            tool("write_file"),
+            tool("shell"),
+        ]));
+        if let Some(dialog) = dialog.as_mut() {
+            dialog.view_rows.set(2);
+        }
+        let mut detail = None;
+        tool_key(
+            DialogId::Tool,
+            &mut dialog,
+            &mut detail,
+            &mut stack,
+            KeyCode::Down,
+        );
+        assert_eq!(dialog.as_ref().unwrap().selected, 1);
+        tool_key(
+            DialogId::Tool,
+            &mut dialog,
+            &mut detail,
+            &mut stack,
+            KeyCode::Enter,
+        );
+        assert_eq!(stack.top(), Some(DialogId::ToolDetail));
+        assert_eq!(
+            detail.as_ref().map(|dialog| dialog.tool.name.as_str()),
+            Some("write_file")
+        );
+        tool_key(
+            DialogId::ToolDetail,
+            &mut dialog,
+            &mut detail,
+            &mut stack,
+            KeyCode::Esc,
+        );
+        assert!(detail.is_none());
+
+        let mut minimized = Some(view::ToolDialog::new(vec![tool("read_file")]));
+        if let Some(dialog) = minimized.as_mut() {
+            dialog.minimized = true;
+        }
+        tool_key(
+            DialogId::Tool,
+            &mut minimized,
+            &mut detail,
+            &mut stack,
+            KeyCode::Enter,
+        );
+        assert!(!minimized.as_ref().unwrap().minimized);
+        assert!(detail.is_none());
+
+        let mut empty = Some(view::ToolDialog::new(Vec::new()));
+        tool_key(
+            DialogId::Tool,
+            &mut empty,
+            &mut detail,
+            &mut stack,
+            KeyCode::Enter,
+        );
+        assert!(detail.is_none());
     }
 
     #[test]

@@ -966,19 +966,77 @@ pub(super) fn route_tool_event(
     let top = top.expect("tool modal has a top id");
     match event {
         crossterm::event::Event::Key(key) if key.kind == KeyEventKind::Press => {
-            crate::input_routing::tool_key(top, targets.dialog, targets.detail, key.code);
+            if key.code != crossterm::event::KeyCode::Esc {
+                let minimized = match top {
+                    crate::dialogs::DialogId::Tool => targets
+                        .dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.minimized),
+                    crate::dialogs::DialogId::ToolDetail => targets
+                        .detail
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.minimized),
+                    _ => false,
+                };
+                if minimized {
+                    if key.code == crossterm::event::KeyCode::Enter {
+                        match top {
+                            crate::dialogs::DialogId::Tool => {
+                                if let Some(dialog) = targets.dialog.as_mut() {
+                                    dialog.minimized = false;
+                                }
+                            }
+                            crate::dialogs::DialogId::ToolDetail => {
+                                if let Some(dialog) = targets.detail.as_mut() {
+                                    dialog.minimized = false;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return true;
+                }
+            }
+            crate::input_routing::tool_key(
+                top,
+                targets.dialog,
+                targets.detail,
+                targets.stack,
+                key.code,
+            );
             true
         }
         crossterm::event::Event::Mouse(mouse) => {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                 let hit = hits.hit(mouse.column, mouse.row);
-                if hit == Some(crate::view::Hit::TrafficClose) {
-                    match top {
-                        crate::dialogs::DialogId::Tool => *targets.dialog = None,
-                        crate::dialogs::DialogId::ToolDetail => *targets.detail = None,
-                        _ => {}
+                match hit {
+                    Some(crate::view::Hit::TrafficClose) => {
+                        match top {
+                            crate::dialogs::DialogId::Tool => *targets.dialog = None,
+                            crate::dialogs::DialogId::ToolDetail => *targets.detail = None,
+                            _ => {}
+                        }
+                        return true;
                     }
-                    return true;
+                    Some(crate::view::Hit::TrafficMinimize) => {
+                        apply_tool_window_action(
+                            top,
+                            crate::traffic_controls::WindowAction::Minimize,
+                            targets.dialog,
+                            targets.detail,
+                        );
+                        return true;
+                    }
+                    Some(crate::view::Hit::TrafficOpenBrowser) => {
+                        apply_tool_window_action(
+                            top,
+                            crate::traffic_controls::WindowAction::ToggleFullscreen,
+                            targets.dialog,
+                            targets.detail,
+                        );
+                        return true;
+                    }
+                    _ => {}
                 }
                 if top == crate::dialogs::DialogId::Tool {
                     crate::input_routing::dispatch_tool_detail_pointer(
@@ -993,16 +1051,60 @@ pub(super) fn route_tool_event(
                 mouse.kind,
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
             ) {
-                let code = if mouse.kind == MouseEventKind::ScrollUp {
-                    crossterm::event::KeyCode::Up
+                let down = mouse.kind == MouseEventKind::ScrollDown;
+                if top == crate::dialogs::DialogId::ToolDetail {
+                    if let Some(detail) = targets.detail.as_mut() {
+                        for _ in 0..3 {
+                            detail.scroll_by(down);
+                        }
+                    }
                 } else {
-                    crossterm::event::KeyCode::Down
-                };
-                crate::input_routing::tool_key(top, targets.dialog, targets.detail, code);
+                    let code = if down {
+                        crossterm::event::KeyCode::Down
+                    } else {
+                        crossterm::event::KeyCode::Up
+                    };
+                    crate::input_routing::tool_key(
+                        top,
+                        targets.dialog,
+                        targets.detail,
+                        targets.stack,
+                        code,
+                    );
+                }
             }
             true
         }
         _ => false,
+    }
+}
+
+fn apply_tool_window_action(
+    top: crate::dialogs::DialogId,
+    action: crate::traffic_controls::WindowAction,
+    dialog: &mut Option<crate::view::ToolDialog>,
+    detail: &mut Option<crate::view::ToolDetailDialog>,
+) {
+    match top {
+        crate::dialogs::DialogId::Tool => {
+            if let Some(dialog) = dialog.as_mut() {
+                crate::traffic_controls::apply_window_action(
+                    action,
+                    &mut dialog.minimized,
+                    &mut dialog.fullscreen,
+                );
+            }
+        }
+        crate::dialogs::DialogId::ToolDetail => {
+            if let Some(detail) = detail.as_mut() {
+                crate::traffic_controls::apply_window_action(
+                    action,
+                    &mut detail.minimized,
+                    &mut detail.fullscreen,
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2890,6 +2992,53 @@ mod tool_event_tests {
     }
 
     #[test]
+    fn tool_dialog_window_controls_minimize_and_restore_on_enter() {
+        let projection = projection_with_tool();
+        let mut hits = summary_hits();
+        let mut stack = DialogStack::default();
+        let mut dialog = None;
+        let mut detail = None;
+        assert!(route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+
+        hits.traffic_lights = [None, Some(Rect::new(5, 0, 1, 1)), None];
+        assert!(route_tool_event(
+            &left_down(5, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(dialog.as_ref().unwrap().minimized);
+
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(route_tool_event(
+            &enter,
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(!dialog.as_ref().unwrap().minimized);
+        assert!(detail.is_none());
+
+        hits.traffic_lights = [None, None, Some(Rect::new(7, 0, 1, 1))];
+        assert!(route_tool_event(
+            &left_down(7, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(dialog.as_ref().unwrap().fullscreen);
+    }
+
+    #[test]
     fn tool_dialog_row_click_opens_detail_and_escape_closes_both() {
         let projection = projection_with_tool();
         let mut hits = summary_hits();
@@ -2961,12 +3110,7 @@ mod tool_event_tests {
         let hits = summary_hits();
         let mut stack = DialogStack::default();
         stack.activate(DialogId::Tool);
-        let mut dialog = Some(ToolDialog {
-            tools: vec![],
-            scroll: 0,
-            fullscreen: false,
-            minimized: false,
-        });
+        let mut dialog = Some(ToolDialog::new(vec![]));
         let mut detail = None;
         assert!(route_tool_event(
             &Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),

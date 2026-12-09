@@ -2439,12 +2439,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let backend = TestBackend::new(area.width, area.height);
         let mut terminal = Terminal::new(backend).unwrap();
-        let dialog = ToolDialog {
-            tools: Vec::new(),
-            scroll: 0,
-            fullscreen: false,
-            minimized: false,
-        };
+        let dialog = ToolDialog::new(Vec::new());
         let mut hits = HitMap::default();
         terminal
             .draw(|frame| {
@@ -2463,6 +2458,76 @@ mod tests {
             hits.tool_summary_rows.push((rect, vec![0]));
             assert_eq!(hits.hit(rect.x, rect.y), Some(expected));
         }
+    }
+
+    #[test]
+    fn tool_dialog_renders_selection_status_and_argument_preview() {
+        let area = Rect::new(0, 0, 90, 24);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let dialog = ToolDialog::new(vec![
+            ToolCallDetail {
+                name: "read_file".to_owned(),
+                status: "completed".to_owned(),
+                arguments: Some(r#"{"path":"crates/blora-tui/src/lib.rs"}"#.to_owned()),
+                output: None,
+            },
+            ToolCallDetail {
+                name: "shell".to_owned(),
+                status: "failed".to_owned(),
+                arguments: Some(r#"{"command":"cargo test"}"#.to_owned()),
+                output: None,
+            },
+        ]);
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| {
+                hits = render_tool_dialog(frame, area, &dialog, None, &Theme::current());
+            })
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(text.contains("详细工具调用"), "{text}");
+        assert!(text.contains("▸"), "{text}");
+        assert!(text.contains("✓"), "{text}");
+        assert!(text.contains("读取文件"), "{text}");
+        assert!(text.contains("已完成"), "{text}");
+        assert!(text.contains("crates/blora-tui/src/lib.rs"), "{text}");
+        assert!(text.contains("✕"), "{text}");
+        assert!(text.contains("执行命令"), "{text}");
+        assert!(text.contains("失败"), "{text}");
+        assert!(text.contains("cargo test"), "{text}");
+        assert!(text.contains("Enter 查看详情"), "{text}");
+        assert_eq!(hits.tool_detail_rows.len(), 2);
+        assert!(
+            hits.tool_detail_rows
+                .iter()
+                .all(|(rect, _)| rect.height == 2)
+        );
+    }
+
+    #[test]
+    fn tool_detail_dialog_renders_status_and_missing_output_placeholder() {
+        let area = Rect::new(0, 0, 90, 24);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let dialog = ToolDetailDialog::new(ToolCallDetail {
+            name: "shell".to_owned(),
+            status: "failed".to_owned(),
+            arguments: Some(r#"{"command":"false"}"#.to_owned()),
+            output: None,
+        });
+        terminal
+            .draw(|frame| {
+                render_tool_detail_dialog(frame, area, &dialog, None, &Theme::current());
+            })
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(text.contains("工具调用详情"), "{text}");
+        assert!(text.contains("✕ 失败"), "{text}");
+        assert!(text.contains("命令"), "{text}");
+        assert!(text.contains("false"), "{text}");
+        assert!(text.contains("（暂无输出）"), "{text}");
+        assert!(text.contains("Esc 返回"), "{text}");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use super::GitChangedFile;
 use crossterm::event::KeyCode;
+use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextAction {
@@ -105,18 +106,80 @@ pub struct ToolCallDetail {
 #[derive(Clone, Debug)]
 pub struct ToolDialog {
     pub tools: Vec<ToolCallDetail>,
+    pub selected: usize,
+    /// First visible tool index.
     pub scroll: usize,
+    /// Visible tool rows, filled in by the renderer.
+    pub view_rows: Cell<usize>,
     pub fullscreen: bool,
     pub minimized: bool,
 }
 
 impl ToolDialog {
-    pub fn scroll_by(&mut self, down: bool) {
-        self.scroll = if down {
-            self.scroll.saturating_add(1)
+    pub fn new(tools: Vec<ToolCallDetail>) -> Self {
+        Self {
+            tools,
+            selected: 0,
+            scroll: 0,
+            view_rows: Cell::new(1),
+            fullscreen: false,
+            minimized: false,
+        }
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.tools.len().saturating_sub(self.view_rows.get().max(1))
+    }
+
+    pub fn select(&mut self, index: usize) {
+        self.selected = index.min(self.tools.len().saturating_sub(1));
+        self.ensure_visible();
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.tools.is_empty() {
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
+        let index = if delta < 0 {
+            self.selected.saturating_sub(delta.unsigned_abs())
         } else {
-            self.scroll.saturating_sub(1)
+            self.selected.saturating_add(delta as usize)
         };
+        self.selected = index.min(self.tools.len() - 1);
+        self.ensure_visible();
+    }
+
+    pub fn page_by(&mut self, down: bool) {
+        let page = self.view_rows.get().max(1);
+        self.move_selection(if down {
+            page as isize
+        } else {
+            -(page as isize)
+        });
+    }
+
+    pub fn first(&mut self) {
+        self.select(0);
+    }
+
+    pub fn last(&mut self) {
+        self.select(self.tools.len().saturating_sub(1));
+    }
+
+    pub fn ensure_visible(&mut self) {
+        let rows = self.view_rows.get().max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll.saturating_add(rows) {
+            self.scroll = self.selected + 1 - rows;
+        }
+        self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    pub fn selected_tool(&self) -> Option<&ToolCallDetail> {
+        self.tools.get(self.selected)
     }
 }
 
@@ -124,17 +187,53 @@ impl ToolDialog {
 pub struct ToolDetailDialog {
     pub tool: ToolCallDetail,
     pub scroll: usize,
+    /// Content lines beyond the viewport, filled in by the renderer.
+    pub max_scroll: Cell<usize>,
+    /// Visible body height, filled in by the renderer.
+    pub viewport: Cell<usize>,
     pub fullscreen: bool,
     pub minimized: bool,
 }
 
 impl ToolDetailDialog {
+    pub fn new(tool: ToolCallDetail) -> Self {
+        Self {
+            tool,
+            scroll: 0,
+            max_scroll: Cell::new(0),
+            viewport: Cell::new(1),
+            fullscreen: false,
+            minimized: false,
+        }
+    }
+
     pub fn scroll_by(&mut self, down: bool) {
+        let max = self.max_scroll.get();
         self.scroll = if down {
             self.scroll.saturating_add(1)
         } else {
             self.scroll.saturating_sub(1)
-        };
+        }
+        .min(max);
+    }
+
+    pub fn page_by(&mut self, down: bool) {
+        let page = self.viewport.get().max(1);
+        let max = self.max_scroll.get();
+        self.scroll = if down {
+            self.scroll.saturating_add(page)
+        } else {
+            self.scroll.saturating_sub(page)
+        }
+        .min(max);
+    }
+
+    pub fn scroll_home(&mut self) {
+        self.scroll = 0;
+    }
+
+    pub fn scroll_end(&mut self) {
+        self.scroll = self.max_scroll.get();
     }
 }
 
@@ -809,32 +908,52 @@ mod tool_dialog_tests {
     }
 
     #[test]
-    fn tool_dialog_scroll_saturates_at_both_bounds() {
-        let mut dialog = ToolDialog {
-            tools: vec![tool()],
-            scroll: usize::MAX,
-            fullscreen: false,
-            minimized: false,
-        };
-        dialog.scroll_by(true);
-        assert_eq!(dialog.scroll, usize::MAX);
-        dialog.scroll_by(false);
-        assert_eq!(dialog.scroll, usize::MAX - 1);
-        dialog.scroll = 0;
-        dialog.scroll_by(false);
+    fn tool_dialog_selection_stays_in_bounds_and_scrolls_into_view() {
+        let mut dialog = ToolDialog::new((0..5).map(|_| tool()).collect());
+        dialog.view_rows.set(2);
+        assert_eq!(dialog.selected, 0);
+        dialog.move_selection(-1);
+        assert_eq!(dialog.selected, 0);
+        dialog.move_selection(1);
+        assert_eq!(dialog.selected, 1);
+        dialog.last();
+        assert_eq!(dialog.selected, 4);
+        assert_eq!(dialog.scroll, 3);
+        dialog.first();
+        assert_eq!(dialog.selected, 0);
         assert_eq!(dialog.scroll, 0);
+        dialog.page_by(true);
+        assert_eq!(dialog.selected, 2);
+        dialog.move_selection(isize::MAX);
+        assert_eq!(dialog.selected, 4);
+        assert_eq!(dialog.scroll, 3);
 
-        let mut detail = ToolDetailDialog {
-            tool: tool(),
-            scroll: usize::MAX,
-            fullscreen: false,
-            minimized: false,
-        };
+        let mut empty = ToolDialog::new(Vec::new());
+        empty.move_selection(1);
+        assert_eq!(empty.selected, 0);
+        assert_eq!(empty.scroll, 0);
+        assert!(empty.selected_tool().is_none());
+    }
+
+    #[test]
+    fn tool_detail_scroll_clamps_to_rendered_content() {
+        let mut detail = ToolDetailDialog::new(tool());
+        detail.max_scroll.set(10);
+        detail.viewport.set(4);
         detail.scroll_by(true);
-        assert_eq!(detail.scroll, usize::MAX);
-        detail.scroll_by(false);
-        assert_eq!(detail.scroll, usize::MAX - 1);
-        detail.scroll = 0;
+        assert_eq!(detail.scroll, 1);
+        detail.scroll_end();
+        assert_eq!(detail.scroll, 10);
+        detail.scroll_by(true);
+        assert_eq!(detail.scroll, 10);
+        detail.page_by(false);
+        assert_eq!(detail.scroll, 6);
+        detail.scroll_home();
+        assert_eq!(detail.scroll, 0);
+        detail.page_by(true);
+        assert_eq!(detail.scroll, 4);
+
+        detail.max_scroll.set(0);
         detail.scroll_by(false);
         assert_eq!(detail.scroll, 0);
     }

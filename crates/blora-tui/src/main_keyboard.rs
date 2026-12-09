@@ -517,6 +517,7 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                 context: context.modal_presence.context_dialog,
                 tool: context.modal_presence.tool_dialog,
                 detail: context.modal_presence.tool_detail_dialog,
+                stack: context.modal_presence.dialog_stack,
             },
         ) => {}
         KeyCode::Esc if top_dialog.is_none() => {

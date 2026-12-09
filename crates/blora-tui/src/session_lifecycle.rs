@@ -1130,12 +1130,7 @@ mod tests {
             diff: String::new(),
             log: String::new(),
         }));
-        let mut tool = Some(crate::view::ToolDialog {
-            tools: Vec::new(),
-            scroll: 0,
-            fullscreen: false,
-            minimized: false,
-        });
+        let mut tool = Some(crate::view::ToolDialog::new(Vec::new()));
         let mut detail = None;
         let mut context = None;
         let mut harness = None;
@@ -1211,12 +1206,7 @@ mod tests {
             diff: String::new(),
             log: String::new(),
         }));
-        let mut tool = Some(crate::view::ToolDialog {
-            tools: Vec::new(),
-            scroll: 0,
-            fullscreen: false,
-            minimized: false,
-        });
+        let mut tool = Some(crate::view::ToolDialog::new(Vec::new()));
         let mut detail = None;
         let mut context = None;
         let mut harness = None;
