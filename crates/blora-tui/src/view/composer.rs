@@ -245,13 +245,7 @@ pub fn render_status(frame: &mut Frame<'_>, area: Rect, model: &FrameModel<'_>, 
     let inner = inset(area);
     let compact = compact_status_text(model.status);
     let left = workspace_status(model.workspace, &compact, inner.width as usize);
-    let status_lower = model.status.to_ascii_lowercase();
-    let style = if model.status.contains("失败")
-        || model.status.contains("错误")
-        || model.status.contains("拒绝")
-        || status_lower.contains("error")
-        || status_lower.contains("failed")
-    {
+    let style = if crate::view::is_error_summary(model.status) {
         theme.fg(theme.rust)
     } else if model.running {
         theme.fg(theme.sage)

@@ -372,6 +372,30 @@ fn image_path_token(line: &str) -> Option<&str> {
     Some(rest[..end].trim_end_matches(|ch: char| matches!(ch, ',' | ')' | ']' | '.')))
 }
 
+/// Whether a `System` transcript summary reports a failure. Covers the
+/// `run failed:` / `task failed:` prefixes emitted by replay projection and
+/// the free-form error wording that survives in `error` fields.
+pub(crate) fn is_error_summary(summary: &str) -> bool {
+    if summary.starts_with("run failed:")
+        || summary.starts_with("task failed:")
+        || summary.starts_with("subagent failed")
+    {
+        return true;
+    }
+    let lower = summary.to_ascii_lowercase();
+    lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("http 4")
+        || lower.contains("http 5")
+        || summary.contains("错误")
+        || summary.contains("失败")
+        || summary.contains("报错")
+        || summary.contains("超时")
+        || summary.contains("被拒绝")
+        || summary.contains("无权限")
+        || summary.starts_with("拒绝访问")
+}
+
 /// Reasoning and tool calls form one collapsible block so each round of
 /// thinking and tool use costs a single transcript line.
 fn is_activity(item: &TranscriptItem) -> bool {
@@ -587,10 +611,24 @@ pub(super) fn transcript_lines(
             TranscriptItem::System { summary, .. } => {
                 if !summary.starts_with("checkpoint.") && !summary.starts_with("approval required:")
                 {
-                    out.push(Line::from(vec![
-                        Span::styled("  ", theme.mute()),
-                        Span::styled(summary.clone(), theme.mute().add_modifier(Modifier::ITALIC)),
-                    ]));
+                    // Request failures are red and wrapped: the full error
+                    // stays visible (and drag-selectable for copying) instead
+                    // of being clipped to a single muted line.
+                    let error = is_error_summary(summary);
+                    let body_width = width.saturating_sub(2).max(8);
+                    for line in wrap_text(summary, body_width) {
+                        if error {
+                            out.push(Line::from(vec![
+                                Span::styled("  ", theme.fg(theme.rust)),
+                                Span::styled(line, theme.fg(theme.rust)),
+                            ]));
+                        } else {
+                            out.push(Line::from(vec![
+                                Span::styled("  ", theme.mute()),
+                                Span::styled(line, theme.mute().add_modifier(Modifier::ITALIC)),
+                            ]));
+                        }
+                    }
                 }
             }
             TranscriptItem::Reasoning { .. } => {
@@ -756,30 +794,24 @@ pub(crate) fn highlight_selection(
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect::<String>();
-            let chars: Vec<char> = text.chars().collect();
-            let from = from.min(chars.len());
-            let to = to.min(chars.len()).max(from);
+            // Same cell-width slice as copy (selection::slice_by_cells):
+            // columns are terminal cells, so a CJK char counts as two.
+            let (before, inside, after) = crate::selection::slice_by_cells(&text, from, to);
             let mut spans = Vec::new();
-            if from > 0 {
-                spans.push(Span::styled(
-                    chars[..from].iter().collect::<String>(),
-                    theme.base(),
-                ));
+            if !before.is_empty() {
+                spans.push(Span::styled(before, theme.base()));
             }
-            if to > from {
+            if !inside.is_empty() {
                 spans.push(Span::styled(
-                    chars[from..to].iter().collect::<String>(),
+                    inside,
                     theme
                         .fg(theme.bg)
                         .bg(theme.sage)
                         .add_modifier(Modifier::BOLD),
                 ));
             }
-            if to < chars.len() {
-                spans.push(Span::styled(
-                    chars[to..].iter().collect::<String>(),
-                    theme.base(),
-                ));
+            if !after.is_empty() {
+                spans.push(Span::styled(after, theme.base()));
             }
             Line::from(spans)
         })
@@ -872,6 +904,23 @@ pub(crate) fn transcript_window(
         visible.push(spinner);
     }
     visible
+}
+
+/// Plain text for rendered transcript rows, in the exact wrapped shape the
+/// screen shows. Drag-selection copy builds its rows from these lines so a
+/// wrapped `run failed: …` request error copies in full.
+pub(crate) fn plain_transcript_lines(lines: &[Line<'static>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
 }
 
 fn push_block(
