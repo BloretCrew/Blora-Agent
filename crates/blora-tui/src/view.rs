@@ -90,9 +90,9 @@ pub(super) use tool_dialog::{render_tool_detail_dialog, render_tool_dialog};
 #[cfg(test)]
 use transcript::transcript_lines;
 pub(crate) use transcript::{
-    TranscriptCache, composer_placeholder, highlight_selection, render_transcript,
-    role_block_lines, spinner_line, toggle_reasoning, tool_summary_hit_rows, transcript_window,
-    welcome_lines,
+    TranscriptCache, composer_placeholder, highlight_selection, is_error_summary,
+    plain_transcript_lines, render_transcript, role_block_lines, spinner_line, toggle_reasoning,
+    tool_summary_hit_rows, transcript_window, welcome_lines,
 };
 use transcript::{highlight_spans, workspace_status};
 
@@ -2092,6 +2092,109 @@ mod tests {
         let (lines, _) = render_passport_with_hits(area, &dialog, Some((green.x, green.y)));
         let chars = row_chars(&lines[green.y as usize]);
         assert_eq!(chars[green.x as usize], '+', "green shows + on hover");
+    }
+
+    #[test]
+    fn run_failure_summary_renders_red_wrapped_and_copiable() {
+        let error = "run failed: provider error: HTTP 401 · 模型请求被拒绝，请检查 API Key 或额度，详情见服务日志";
+        let projection = {
+            let mut p = SessionProjection::new();
+            p.transcript.push(TranscriptItem::User {
+                text: "测试请求".to_owned(),
+                event_id: blora_types::EventId::generate(),
+                attachments: Vec::new(),
+            });
+            p.transcript.push(TranscriptItem::System {
+                summary: error.to_owned(),
+                event_id: blora_types::EventId::generate(),
+            });
+            p.transcript.push(TranscriptItem::System {
+                summary: "task completed: ok".to_owned(),
+                event_id: blora_types::EventId::generate(),
+            });
+            p
+        };
+        let theme = Theme::dark();
+        let rendered = transcript_lines(&projection, None, false, true, 48, "you", &theme);
+        // Wrapped error occupies several rows; the trailing detail must be
+        // visible instead of clipped off the edge. Joining without newlines
+        // merges the wrapped continuation rows.
+        // Drop the 2-space gutter spans before joining continuation rows.
+        let joined: String = rendered
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+                    .trim_start()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(joined.contains("详情见服务日志"), "{joined}");
+        // Every error row is painted with the theme's error color. Rows are
+        // located by the rendered error start index rather than by text
+        // fragments, so wrapped continuation rows are all covered.
+        let plain = crate::view::plain_transcript_lines(&rendered.lines);
+        let error_start = plain
+            .iter()
+            .position(|line| line.trim_start().starts_with("run failed:"))
+            .expect("error start row");
+        let error_end = plain
+            .iter()
+            .position(|line| line.contains("task completed"))
+            .expect("non-error row after the error");
+        assert!(error_end > error_start, "{plain:?}");
+        for line in &rendered.lines[error_start..error_end - 1] {
+            assert!(
+                line.spans
+                    .iter()
+                    .any(|span| span.style.fg == Some(theme.rust)),
+                "error row must be red: {line:?}"
+            );
+        }
+        // The non-error summary following it stays muted.
+        let note = rendered
+            .lines
+            .iter()
+            .find(|line| line.to_string().contains("task completed"))
+            .expect("note row");
+        assert!(
+            note.spans
+                .iter()
+                .all(|span| span.style.fg != Some(theme.rust)),
+            "non-error row must not be red: {note:?}"
+        );
+        // The copy source is the same wrapped rendered rows: joining the
+        // gutter-trimmed error rows without newlines restores the full
+        // error text, and a cell-wise drag over those rows copies it whole.
+        let copied = crate::selection::copied_text(&rendered.lines);
+        let rejoined: String = copied[error_start..error_end - 1]
+            .iter()
+            .map(|line| line.trim_start())
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(rejoined, error, "{copied:?}");
+        let selected = crate::selection::selected_text(
+            &copied,
+            Rect::new(0, 0, 48, 20),
+            crate::selection::Selection {
+                start: (0, error_start as u16),
+                end: (48, (error_end - 2) as u16),
+            },
+            0,
+            0,
+        );
+        // Wrapping splits words across rows, so the copied selection keeps
+        // row breaks. Removing them restores the complete error message.
+        let selected_joined: String = selected
+            .lines()
+            .map(|line| line.trim_start())
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(selected_joined, error, "{selected:?}");
     }
 
     #[test]
