@@ -193,6 +193,7 @@ mod tests {
                     sequence,
                     blora_events::KnownPayload::ToolStarted(blora_events::ToolStarted {
                         tool: "shell".to_owned(),
+                        call_id: None,
                     }),
                 )
             })

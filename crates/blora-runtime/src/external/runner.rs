@@ -145,6 +145,7 @@ impl Runtime {
                 KnownPayload::ToolCompleted(ToolCompleted {
                     tool: name,
                     ok: false,
+                    call_id: Some(call_id.clone()),
                 }),
             )?;
         }

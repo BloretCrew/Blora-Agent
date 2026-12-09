@@ -498,4 +498,177 @@ mod tests {
         assert!(notice.contains("模型 blora 从这里切换为 claude-fable-5"));
         assert!(notice.contains("接下来的消息将使用新的供应商与模型"));
     }
+
+    #[test]
+    fn batched_same_name_tools_settle_by_call_id() {
+        use blora_events::{ToolCompleted, ToolOutput, ToolRequested, ToolStarted};
+        let session_id = SessionId::generate();
+        let request = |sequence, call: &str, args: &str| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::ToolRequested(ToolRequested {
+                    tool: "read_file".to_owned(),
+                    arguments: serde_json::json!({ "path": args }),
+                    call_id: Some(call.to_owned()),
+                }),
+            )
+        };
+        let output = |sequence, call: &str| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::ToolOutput(ToolOutput {
+                    text: "content".to_owned(),
+                    call_id: Some(call.to_owned()),
+                    ..ToolOutput::default()
+                }),
+            )
+        };
+        let started = |sequence, call: &str| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::ToolStarted(ToolStarted {
+                    tool: "read_file".to_owned(),
+                    call_id: Some(call.to_owned()),
+                }),
+            )
+        };
+        let completed = |sequence, call: &str| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::ToolCompleted(ToolCompleted {
+                    tool: "read_file".to_owned(),
+                    ok: true,
+                    call_id: Some(call.to_owned()),
+                }),
+            )
+        };
+        let projection = rebuild(&[
+            envelope(
+                &session_id,
+                1,
+                KnownPayload::SessionCreated(SessionCreated {
+                    title: None,
+                    workspace_path: "/tmp/ws".to_owned(),
+                    mode: Mode::Code,
+                    parent_session_id: None,
+                }),
+            ),
+            request(2, "call-a", "a.rs"),
+            request(3, "call-b", "b.rs"),
+            request(4, "call-a", "a.rs"),
+            started(5, "call-a"),
+            output(6, "call-a"),
+            completed(7, "call-a"),
+            request(8, "call-b", "b.rs"),
+            started(9, "call-b"),
+            output(10, "call-b"),
+            completed(11, "call-b"),
+        ])
+        .unwrap();
+        let statuses = tool_statuses(&projection);
+        assert_eq!(statuses, vec!["completed", "completed"]);
+    }
+
+    #[test]
+    fn legacy_batches_without_call_ids_do_not_leave_tools_running() {
+        use blora_events::{ToolCompleted, ToolOutput, ToolRequested, ToolStarted};
+        let session_id = SessionId::generate();
+        let request = |sequence, args: &str| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::ToolRequested(ToolRequested {
+                    tool: "grep".to_owned(),
+                    arguments: serde_json::json!({ "pattern": args }),
+                    call_id: Some(args.to_owned()),
+                }),
+            )
+        };
+        let projection = rebuild(&[
+            envelope(
+                &session_id,
+                1,
+                KnownPayload::SessionCreated(SessionCreated {
+                    title: None,
+                    workspace_path: "/tmp/ws".to_owned(),
+                    mode: Mode::Code,
+                    parent_session_id: None,
+                }),
+            ),
+            request(2, "a"),
+            request(3, "b"),
+            request(4, "a"),
+            envelope(
+                &session_id,
+                5,
+                KnownPayload::ToolStarted(ToolStarted {
+                    tool: "grep".to_owned(),
+                    call_id: None,
+                }),
+            ),
+            envelope(
+                &session_id,
+                6,
+                KnownPayload::ToolOutput(ToolOutput {
+                    text: "a".to_owned(),
+                    call_id: Some("a".to_owned()),
+                    ..ToolOutput::default()
+                }),
+            ),
+            envelope(
+                &session_id,
+                7,
+                KnownPayload::ToolCompleted(ToolCompleted {
+                    tool: "grep".to_owned(),
+                    ok: true,
+                    call_id: None,
+                }),
+            ),
+            request(8, "b"),
+            envelope(
+                &session_id,
+                9,
+                KnownPayload::ToolStarted(ToolStarted {
+                    tool: "grep".to_owned(),
+                    call_id: None,
+                }),
+            ),
+            envelope(
+                &session_id,
+                10,
+                KnownPayload::ToolOutput(ToolOutput {
+                    text: "b".to_owned(),
+                    call_id: Some("b".to_owned()),
+                    ..ToolOutput::default()
+                }),
+            ),
+            envelope(
+                &session_id,
+                11,
+                KnownPayload::ToolCompleted(ToolCompleted {
+                    tool: "grep".to_owned(),
+                    ok: true,
+                    call_id: None,
+                }),
+            ),
+        ])
+        .unwrap();
+        let statuses = tool_statuses(&projection);
+        assert_eq!(statuses, vec!["completed", "completed"]);
+    }
+
+    fn tool_statuses(projection: &SessionProjection) -> Vec<&str> {
+        projection
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Tool { status, .. } => Some(status.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
 }

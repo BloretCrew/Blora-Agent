@@ -50,6 +50,7 @@ impl Runtime {
             KnownPayload::ToolCompleted(ToolCompleted {
                 tool: call.name.clone(),
                 ok: true,
+                call_id: Some(call.id.clone()),
             }),
         )
     }
@@ -69,6 +70,7 @@ impl Runtime {
             KnownPayload::ToolFailed(ToolFailed {
                 tool: call.name.clone(),
                 error: message.clone(),
+                call_id: Some(call.id.clone()),
             }),
         )?;
         self.emit(

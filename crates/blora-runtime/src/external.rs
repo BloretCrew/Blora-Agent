@@ -518,6 +518,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
                     call,
                     KnownPayload::ToolStarted(ToolStarted {
                         tool: "shell".into(),
+                        call_id: None,
                     }),
                 )
                 .unwrap();
@@ -531,6 +532,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
                 KnownPayload::ToolCompleted(ToolCompleted {
                     tool: "shell".into(),
                     ok: true,
+                    call_id: None,
                 }),
             )
             .unwrap();

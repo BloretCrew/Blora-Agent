@@ -1727,6 +1727,7 @@ async fn interrupted_run_guidance_lists_only_safe_tool_lifecycle_evidence() {
             Some(&run_id),
             blora_events::KnownPayload::ToolStarted(blora_events::ToolStarted {
                 tool: "write_file".to_owned(),
+                call_id: Some("call-1".to_owned()),
             }),
         )
         .unwrap();
@@ -2989,6 +2990,7 @@ async fn session_snapshot_transcript_details_omit_tool_arguments_and_output() {
         blora_events::ToolCompleted {
             tool: "read_file".to_owned(),
             ok: true,
+            call_id: Some("call_safe_meta".to_owned()),
         },
     ));
 

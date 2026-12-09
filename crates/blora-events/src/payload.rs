@@ -176,6 +176,8 @@ pub struct ToolRequested {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolStarted {
     pub tool: String,
+    #[serde(default)]
+    pub call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -198,12 +200,16 @@ pub struct ToolOutput {
 pub struct ToolCompleted {
     pub tool: String,
     pub ok: bool,
+    #[serde(default)]
+    pub call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolFailed {
     pub tool: String,
     pub error: String,
+    #[serde(default)]
+    pub call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

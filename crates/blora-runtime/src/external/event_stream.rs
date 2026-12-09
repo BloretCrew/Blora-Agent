@@ -76,7 +76,10 @@ impl<'a> EventStream<'a> {
                         self.run_id,
                         self.turn_id,
                         &call_id,
-                        KnownPayload::ToolStarted(ToolStarted { tool: name }),
+                        KnownPayload::ToolStarted(ToolStarted {
+                            tool: name,
+                            call_id: Some(call_id.clone()),
+                        }),
                     )
                 })
             }
@@ -104,6 +107,7 @@ impl<'a> EventStream<'a> {
                         KnownPayload::ToolCompleted(ToolCompleted {
                             tool: name,
                             ok: !is_error,
+                            call_id: Some(call_id.clone()),
                         }),
                     )
                 })

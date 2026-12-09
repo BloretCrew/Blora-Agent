@@ -423,6 +423,7 @@ fn restart_after_tool_output_or_completion_never_replays_the_tool() {
                     KnownPayload::ToolCompleted(ToolCompleted {
                         tool: "write_file".to_owned(),
                         ok: true,
+                        call_id: None,
                     }),
                 )
                 .with_run(run_id.clone());

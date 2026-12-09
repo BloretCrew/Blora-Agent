@@ -265,6 +265,7 @@ impl Runtime {
             Some(turn_id),
             KnownPayload::ToolStarted(ToolStarted {
                 tool: call.name.clone(),
+                call_id: Some(call.id.clone()),
             }),
         )?;
         Ok(Some((backend, arguments)))
