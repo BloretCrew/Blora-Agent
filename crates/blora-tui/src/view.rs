@@ -1871,7 +1871,7 @@ mod tests {
         let mut sessions = picker_sessions(3);
         sessions[0].pinned = true;
         sessions[1].latest_run_status = Some("waiting_input".to_owned());
-        let workspace = Path::new("/tmp/中文项目");
+        let _workspace = Path::new("/tmp/中文项目");
         let state = SidebarState::default();
         let mut model = sidebar_model(&sessions, &state);
         model.mobile_drawer = MobileDrawer::Left;

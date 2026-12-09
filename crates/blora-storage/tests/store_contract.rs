@@ -172,3 +172,26 @@ fn runtime_accepts_an_in_memory_store_trait_object() {
         .unwrap();
     assert_eq!(runtime.last_sequence(&session).unwrap(), 1);
 }
+
+#[test]
+fn pinned_flag_survives_file_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pin.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+    let id = store
+        .create_session(CreateSession {
+            title: Some("pin-file".to_owned()),
+            workspace_path: "/tmp/pin-file".to_owned(),
+            mode: Mode::Code,
+            parent_session_id: None,
+        })
+        .unwrap();
+    store.set_session_pinned(&id, true).unwrap();
+    assert!(store.list_sessions().unwrap()[0].pinned);
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    assert!(
+        store.list_sessions().unwrap()[0].pinned,
+        "pin lost after reopen"
+    );
+}

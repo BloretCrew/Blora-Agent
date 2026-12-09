@@ -33,6 +33,9 @@ pub(crate) enum Command {
     Harness(SessionId, blora_types::HarnessKind),
     Approval(SessionId, String, bool),
     Answer(SessionId, String, Option<String>),
+    /// Pin or unpin a session. Sent to the worker so the next poll publishes a
+    /// fresh list instead of mutating a local, non-owning copy.
+    Pin(SessionId, bool),
     Exit(&'static str),
     Query(SessionId, String, String),
     Review(SessionId),
@@ -148,7 +151,16 @@ struct Worker {
     client: DaemonClient,
     tx: SyncSender<Reply>,
     attached: Option<Attached>,
-    last_view: Option<(SessionId, u64, bool, bool, usize, usize, Option<String>)>,
+    last_view: Option<(
+        SessionId,
+        u64,
+        bool,
+        bool,
+        usize,
+        usize,
+        Option<String>,
+        usize,
+    )>,
 }
 
 impl Worker {
@@ -326,6 +338,7 @@ impl Worker {
             approvals.len(),
             sessions.len(),
             agent_control_error.clone(),
+            sessions.iter().filter(|session| session.pinned).count(),
         );
         if self.last_view.as_ref() != Some(&fingerprint)
             || terminal_notice.is_some()
@@ -386,6 +399,18 @@ impl Worker {
                     self.send(Reply::Exited);
                 }
                 Command::Select(id) => self.select(id)?,
+                Command::Pin(id, pinned) => {
+                    self.client
+                        .set_session_pinned(id.as_str(), pinned)
+                        .map_err(text)?;
+                    // Force a fresh snapshot so the sidebar's pinned count moves.
+                    self.update()?;
+                    self.send(Reply::Status(if pinned {
+                        "已置顶".to_owned()
+                    } else {
+                        "已取消置顶".to_owned()
+                    }));
+                }
                 Command::Create(id, mode) => {
                     let workspace = if let Some(id) = id {
                         self.active(&id)?;
@@ -1946,6 +1971,36 @@ impl Ui {
                 coordinator.next_generation(),
             )
         };
+        // Sidebar-local layout clicks never reach the backend; handle them
+        // before the command chain so they cannot be mistaken for a session op.
+        if !quit && let Some(sidebar_hit) = hit.as_ref() {
+            if sidebar.record_click(sidebar_hit) {
+                if matches!(
+                    sidebar_hit,
+                    Hit::SidebarMode
+                        | Hit::SidebarTab(_)
+                        | Hit::SidebarGroup(_)
+                        | Hit::SidebarProject(_)
+                ) {
+                    let _ = crate::display_preferences::DisplayPreferencesBackend::set_sidebar_mode(
+                        dialogs.preferences,
+                        sidebar.mode.as_str(),
+                    );
+                }
+                return;
+            }
+            if let Hit::SidebarPin(index) = sidebar_hit {
+                if let Some(session) = sessions.get(*index) {
+                    let next = !session.pinned;
+                    if let Err(error) =
+                        self.dispatch(daemon, Command::Pin(session.id.clone(), next))
+                    {
+                        *status = format!("置顶失败：{error}");
+                    }
+                }
+                return;
+            }
+        }
         let cmd = if quit || matches!(hit, Some(Hit::Hint(HintAction::Quit))) {
             if self.running || self.switching {
                 self.confirm_exit = true;
@@ -1956,34 +2011,7 @@ impl Ui {
             }
         } else if self.switching {
             return;
-        } else {
-            if let Some(sidebar_hit) = hit.as_ref() {
-                if sidebar.record_click(sidebar_hit) {
-                    if matches!(sidebar_hit, Hit::SidebarMode) {
-                        let _ =
-                            crate::display_preferences::DisplayPreferencesBackend::set_sidebar_mode(
-                                dialogs.preferences,
-                                sidebar.mode.as_str(),
-                            );
-                    }
-                    return;
-                }
-                if let Hit::SidebarPin(index) = sidebar_hit {
-                    if let Some(session) = sessions.get(*index) {
-                        let next = !session.pinned;
-                        match daemon.client.set_session_pinned(session.id.as_str(), next) {
-                            Ok(_) => {
-                                *status = if next { "已置顶" } else { "已取消置顶" }.to_owned()
-                            }
-                            Err(error) => *status = format!("置顶失败：{error}"),
-                        }
-                    }
-                    return;
-                }
-            }
-            None
-        };
-        if let (Some(form), Some(id)) = (question.as_mut(), id.as_ref()) {
+        } else if let (Some(form), Some(id)) = (question.as_mut(), id.as_ref()) {
             use crate::question::QuestionAction;
             let action = match hit {
                 Some(Hit::QuestionOption(q, option)) => {
@@ -2409,39 +2437,6 @@ impl Ui {
                             None
                         }
                         "new" => Some(Command::Create(id.clone(), Mode::Code)),
-                        "sidebar" => {
-                            let value = if args.is_empty() {
-                                sidebar.mode.as_str()
-                            } else {
-                                sidebar.mode = crate::session_groups::SidebarMode::parse(args);
-                                sidebar.sessions = 0;
-                                sidebar.mode.as_str()
-                            };
-                            *status = format!("侧边栏视图：{value}");
-                            None
-                        }
-                        "pin" => {
-                            if let Some(id) = id.as_ref() {
-                                let next = sessions
-                                    .iter()
-                                    .find(|s| &s.id == id)
-                                    .map(|s| !s.pinned)
-                                    .unwrap_or(true);
-                                match daemon.client.set_session_pinned(id.as_str(), next) {
-                                    Ok(_) => {
-                                        *status = if next {
-                                            "已置顶".to_owned()
-                                        } else {
-                                            "已取消置顶".to_owned()
-                                        }
-                                    }
-                                    Err(error) => *status = format!("置顶失败：{error}"),
-                                }
-                            } else {
-                                *status = "当前没有会话".into();
-                            }
-                            None
-                        }
                         "context" => id.clone().map(Command::Usage),
                         "git" if args.is_empty() => id
                             .clone()
@@ -2530,6 +2525,31 @@ impl Ui {
                             }
                         }
                         "recovery" => id.clone().map(Command::Review),
+                        "sidebar" => {
+                            if !args.is_empty() {
+                                sidebar.mode = crate::session_groups::SidebarMode::parse(args);
+                                sidebar.sessions = 0;
+                                let _ = crate::display_preferences::DisplayPreferencesBackend::set_sidebar_mode(
+                                    dialogs.preferences,
+                                    sidebar.mode.as_str(),
+                                );
+                            }
+                            *status = format!("侧边栏视图：{}", sidebar.mode.as_str());
+                            None
+                        }
+                        "pin" => {
+                            if let Some(id) = id.clone() {
+                                let next = sessions
+                                    .iter()
+                                    .find(|s| s.id == id)
+                                    .map(|s| !s.pinned)
+                                    .unwrap_or(true);
+                                Some(Command::Pin(id, next))
+                            } else {
+                                *status = "当前没有会话".into();
+                                None
+                            }
+                        }
                         _ => id
                             .clone()
                             .map(|id| Command::Query(id, name.to_owned(), args.to_owned())),

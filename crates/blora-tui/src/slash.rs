@@ -792,6 +792,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pin_and_sidebar_resolve_and_execute_unlike_arg_commands() {
+        assert_eq!(resolve("pin").map(|cmd| cmd.name), Some("pin"));
+        assert_eq!(resolve("sidebar").map(|cmd| cmd.name), Some("sidebar"));
+        let matches = matches("/pin");
+        assert_eq!(matches.first().map(|cmd| cmd.name), Some("pin"));
+        let mut input = "/pin".to_owned();
+        let mut selected = 0;
+        assert!(matches!(
+            submit(&mut input, &matches, &mut selected),
+            SubmitAction::Execute(command) if command == "/pin"
+        ));
+        let sidebar = matches_slash("/sidebar");
+        let mut input = "/sidebar".to_owned();
+        assert!(matches!(
+            submit(&mut input, &sidebar, &mut selected),
+            SubmitAction::Execute(command) if command == "/sidebar"
+        ));
+    }
+
+    fn matches_slash(input: &str) -> Vec<&'static SlashCommand> {
+        matches(input)
+    }
+
+    #[test]
     fn suggestion_selection_clamps_navigation_and_pointer_indices() {
         assert_eq!(clamp_selection(4, 0), 0);
         assert_eq!(clamp_selection(4, 3), 2);
