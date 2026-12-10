@@ -2730,7 +2730,8 @@ impl Ui {
                     } else {
                         input.clear();
                     }
-                    let (name, args) = crate::split_slash(&command);
+                    let (raw, args) = crate::split_slash(&command);
+                    let name = daemon_slash_name(raw);
                     match name {
                         "quit" | "exit" => {
                             if self.running {
@@ -2830,9 +2831,8 @@ impl Ui {
                             *status = crate::i18n::permission_changed(*permission);
                             None
                         }
-                        // `/stop` is the catalog alias for `/cancel`; this match
-                        // reads literal names, so both spellings share one arm.
-                        "cancel" | "stop" => id.clone().map(Command::Cancel),
+                        // Canonical names only; aliases are folded by daemon_slash_name.
+                        "cancel" => id.clone().map(Command::Cancel),
                         "plan" => {
                             *permission = if *permission == blora_policy::PermissionMode::Plan {
                                 blora_policy::PermissionMode::Ask
@@ -3122,6 +3122,17 @@ fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+/// The daemon TUI dispatches slash commands by literal name against a subset
+/// of the catalog, so accepted aliases are folded here. `open` is deliberately
+/// left alone: the catalog aliases it to `goto`, but the daemon uses that name
+/// to read workspace files.
+fn daemon_slash_name(name: &str) -> &str {
+    match name {
+        "stop" => "cancel",
+        _ => name,
+    }
+}
+
 fn restart_daemon(client: &DaemonClient, workspace: &std::path::Path) -> Result<(), String> {
     let home = client
         .home()
@@ -3403,5 +3414,22 @@ mod tool_event_tests {
     fn summary_hit_is_not_a_tool_detail_row() {
         let hits = summary_hits();
         assert_eq!(hits.hit(3, 0), Some(Hit::ToolSummary(vec![0])));
+    }
+}
+
+#[cfg(test)]
+mod slash_name_tests {
+    use super::daemon_slash_name;
+
+    #[test]
+    fn stop_alias_folds_to_cancel_for_daemon_dispatch() {
+        assert_eq!(daemon_slash_name("stop"), "cancel");
+        assert_eq!(daemon_slash_name("cancel"), "cancel");
+        assert_eq!(daemon_slash_name("help"), "help");
+    }
+
+    #[test]
+    fn open_keeps_its_daemon_specific_meaning() {
+        assert_eq!(daemon_slash_name("open"), "open");
     }
 }
