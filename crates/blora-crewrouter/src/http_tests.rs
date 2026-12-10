@@ -274,6 +274,66 @@ fn refresh_oauth_posts_refresh_grant_and_rotates_tokens() {
 }
 
 #[test]
+fn model_library_refreshes_expired_oauth_before_authenticated_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("crewrouter.json");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let server = thread::spawn(move || {
+        // The catalog request must first refresh the expired access token.
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        assert!(request.starts_with("POST /oauth/token "), "{request}");
+        assert!(request.contains("grant_type=refresh_token"), "{request}");
+        assert!(request.contains("refresh_token=old-refresh"), "{request}");
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","token_type":"Bearer","expires_in":900,"scope":"gateway:invoke console:read keys:manage connector:manage","api_key_id":"7"}"#,
+        );
+
+        // Only then may the management request go out, with the new token.
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        let head = request.to_ascii_lowercase();
+        assert!(
+            head.starts_with("get /api/user/model-library "),
+            "{request}"
+        );
+        assert!(
+            head.contains("authorization: bearer new-access"),
+            "{request}"
+        );
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"teams":[{"team_id":7,"team_name":"Personal","team_description":"mine","is_personal":true,"is_default":true,"providers":[]}],"starred_models":[]}"#,
+        );
+    });
+    let connection = Connection {
+        base_url: base.clone(),
+        api_key: String::new(),
+        key_id: None,
+        oauth: Some(OAuthCredential {
+            client_id: "blora-agent".to_owned(),
+            access_token: "old-access".to_owned(),
+            refresh_token: Some("old-refresh".to_owned()),
+            expires_at: Some(0),
+            scope: DEFAULT_SCOPE.to_owned(),
+            api_key_id: None,
+        }),
+    };
+    let library = Client::with_config_path(connection, &config_path)
+        .model_library_tree()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(library.teams[0].id, "7");
+    let saved: Connection = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(saved.oauth.unwrap().access_token, "new-access");
+}
+
+#[test]
 fn enroll_connector_sends_bearer_and_previous_id() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
