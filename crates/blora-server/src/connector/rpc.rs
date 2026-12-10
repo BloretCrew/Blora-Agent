@@ -59,6 +59,7 @@ impl RpcContext {
                 "runs.status",
                 "events.history",
                 "runs.cancel_by_request",
+                "runs.model",
             ],
             "limits": {
                 "maxPromptBytes": MAX_PROMPT_BYTES,
@@ -96,6 +97,7 @@ impl RpcContext {
                     "runs.status",
                     "events.history",
                     "runs.cancel_by_request",
+                    "runs.model",
                 ],
             })),
             "ping" => Ok(json!({

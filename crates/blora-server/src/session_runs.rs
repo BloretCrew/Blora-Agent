@@ -485,10 +485,27 @@ pub(crate) fn submit_run(
             .remove(&id);
         return Err(ApiError::conflict("request_id was accepted concurrently"));
     }
+    // Pin the run id before spawning: the first canonical event (run.created)
+    // must already be correlatable to this request by the connector relay.
+    let execution_id = RunId::generate();
+    if let Err(error) = state.runtime.finish_run_request(
+        &session_id,
+        &request_id,
+        Some(execution_id.as_str()),
+        "running",
+    ) {
+        state
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        return Err(ApiError::from(error));
+    }
     let runtime = state.runtime.clone();
     let cancels = state.cancels.clone();
     let request_id_for_task = request_id.clone();
     let id_for_task = id.clone();
+    let execution_id_for_task = execution_id.clone();
     tokio::task::spawn_blocking(move || {
         let _cleanup = CancelMapCleanup {
             map: cancels,
@@ -498,7 +515,7 @@ pub(crate) fn submit_run(
         let monitor_runtime = runtime.clone();
         let monitor_session = session_id.clone();
         let monitor_request_id = request_id_for_task.clone();
-        let execution_id = RunId::generate();
+        let execution_id = execution_id_for_task;
         let monitor_run = execution_id.clone();
         let (monitor_stop, monitor_stop_rx) = std::sync::mpsc::channel::<()>();
         let monitor = std::thread::spawn(move || {
@@ -598,7 +615,7 @@ pub(crate) fn submit_run(
             session_id: id,
             request_id,
             status: "accepted".to_owned(),
-            run_id: None,
+            run_id: Some(execution_id.to_string()),
         }),
     ))
 }

@@ -4666,7 +4666,17 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         .await;
     assert_eq!(first_status, 202, "{first_body}");
     let first: serde_json::Value = serde_json::from_str(&first_body).unwrap();
-    assert!(first["run_id"].is_null());
+    let first_run_id = first["run_id"]
+        .as_str()
+        .expect("run id is reserved before acceptance");
+    assert!(!first_run_id.is_empty());
+    let ledger = h
+        .state
+        .runtime
+        .get_run_request(&SessionId::parse(id).unwrap(), request_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ledger.run_id.as_deref(), Some(first_run_id));
     for (field, value) in [
         ("worktree", json!(true)),
         ("model", json!("other-model")),

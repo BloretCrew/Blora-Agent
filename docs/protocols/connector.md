@@ -165,7 +165,8 @@ Immediately after the WebSocket connects, the connector sends a `hello` request:
       "sessions.create",
       "runs.status",
       "events.history",
-      "runs.cancel_by_request"
+      "runs.cancel_by_request",
+      "runs.model"
     ],
     "limits": {
       "maxPromptBytes": 262144,
@@ -260,7 +261,7 @@ Starts a run on a session with idempotency and single-active-run enforcement.
   }
   ```
   - `prompt`: non-empty string, `<= maxPromptBytes`.
-  - `model` (optional, `<= 200` bytes): a CrewRouter model id selected in the CR console. When present, the connector runs the request through the locally configured `crewrouter` provider with that model and records it as the session's routing. CR must only send ids from its own model library. Omit it to keep the daemon's current session routing.
+  - `model` (optional, `<= 200` bytes): a CrewRouter model id selected in the CR console. When present, the connector runs the request through the locally configured `crewrouter` provider with that model and records it as the session's routing. CR must only send ids from its own model library. Connectors advertise the `runs.model` capability when they accept this field; omit it otherwise.
 - **Result:**
   ```json
   {
