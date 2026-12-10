@@ -22,6 +22,7 @@ This document specifies the wire protocol between a Blora local connector (`@blo
 ### 1.1 Hosting modes
 
 - **Daemon-hosted (default)**: `blora daemon` owns `connector.json` and the WebSocket. `blora connect start|stop|status|logout|pair` and the TUI `/connect` dialog call the Daemon's `/api/connector/*` endpoints (`status`, `pair`, `reconnect`, `import`, `pause`, `unpair`). `stop` pauses the socket but keeps credentials; `logout`/unpair deletes the file.
+  - A daemon started with a non-default `--home` (or `BLORA_HOME`/`BLORA_DAEMON_HOME`) treats the profile as isolated and **does not auto-connect** the shared `~/.config/blora/connector.json`, so tests and throwaway profiles cannot hijack the user's connector. Set `BLORA_CONNECTOR_CONFIG` explicitly to opt in.
 - **Standalone fallback**: the npm package's Node connector (`sdks/node/connector-cli`) runs only when the native binary or Daemon is unavailable (for example Windows without discovery). It speaks the same protocol and shares the same `connector.json`, so running both hosts for one connector would fight over the relay session.
 
 ### 1.2 OAuth enrollment (no pairing code)

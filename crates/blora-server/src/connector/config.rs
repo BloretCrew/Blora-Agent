@@ -39,6 +39,12 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Default Blora daemon home. Homes other than this are treated as isolated
+/// (tests, throwaway profiles) and do not auto-connect the shared connector.
+pub(crate) fn default_home() -> PathBuf {
+    home_dir().join(".blora")
+}
+
 pub(crate) fn resolve_config_path() -> PathBuf {
     if let Some(path) = std::env::var_os("BLORA_CONNECTOR_CONFIG").filter(|v| !v.is_empty()) {
         return PathBuf::from(path);

@@ -23,6 +23,8 @@ use crate::{
 )]
 pub(crate) struct Cli {
     /// Override Blora home directory (default: $BLORA_HOME or ~/.blora).
+    /// A non-default home does not auto-connect the shared connector unless
+    /// BLORA_CONNECTOR_CONFIG is set explicitly.
     #[arg(long, global = true, env = "BLORA_HOME")]
     pub(crate) home: Option<PathBuf>,
     /// Workspace for TUI or Web (default: current directory).

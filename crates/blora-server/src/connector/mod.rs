@@ -17,7 +17,7 @@ use config::{
 };
 use rpc::RpcContext;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -87,6 +87,14 @@ pub(crate) struct ConnectorManager {
     wake: Notify,
 }
 
+fn connector_enabled_for_home(
+    enabled: bool,
+    isolated_home: bool,
+    explicitly_configured: bool,
+) -> bool {
+    enabled && (explicitly_configured || !isolated_home)
+}
+
 impl ConnectorManager {
     pub(crate) fn new(config_path: PathBuf, enabled: bool) -> Arc<Self> {
         let mut inner = ConnectorInner {
@@ -111,7 +119,33 @@ impl ConnectorManager {
     }
 
     pub(crate) fn from_env(enabled: bool) -> Arc<Self> {
-        Self::new(resolve_config_path(), enabled)
+        Self::from_env_for_home(enabled, None)
+    }
+
+    /// `home` is the resolved Blora daemon home. Non-default homes are treated
+    /// as isolated profiles and do not auto-connect the shared connector
+    /// configured under `~/.config/blora/connector.json` unless
+    /// `BLORA_CONNECTOR_CONFIG` is set explicitly.
+    pub(crate) fn from_env_for_home(enabled: bool, home: Option<&Path>) -> Arc<Self> {
+        let explicit_config =
+            std::env::var_os("BLORA_CONNECTOR_CONFIG").is_some_and(|value| !value.is_empty());
+        let isolated_home = home.is_some_and(|home| home != config::default_home());
+        let connector_enabled = connector_enabled_for_home(enabled, isolated_home, explicit_config);
+        let manager = Self::new(resolve_config_path(), connector_enabled);
+        if enabled && !connector_enabled {
+            // A throwaway/test home must not hijack the user's shared connector.
+            // The TUI/web status surfaces this message instead of silently
+            // connecting with the global connector.json.
+            let mut inner = manager
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.last_error = Some(
+                "临时 home 不自动连接共享连接器；如需启用请显式设置 BLORA_CONNECTOR_CONFIG"
+                    .to_owned(),
+            );
+        }
+        manager
     }
 
     pub(crate) fn snapshot(&self) -> ConnectorStatusSnapshot {
@@ -680,6 +714,24 @@ async fn unpair_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_home_does_not_connect_the_shared_connector() {
+        assert!(connector_enabled_for_home(true, false, false));
+        assert!(!connector_enabled_for_home(true, true, false));
+        assert!(connector_enabled_for_home(true, true, true));
+        assert!(!connector_enabled_for_home(false, false, true));
+    }
+
+    #[test]
+    fn default_home_is_dot_blora() {
+        assert_eq!(
+            config::default_home()
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some(".blora")
+        );
+    }
     use axum::extract::ws::{Message as AxumWsMsg, WebSocketUpgrade};
     use axum::http::HeaderMap;
     use axum::response::IntoResponse;

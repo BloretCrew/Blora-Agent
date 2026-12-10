@@ -80,7 +80,7 @@ pub(crate) fn dispatch(
                 &control_token,
             )?;
             println!("Blora daemon listening on http://{bound_address}");
-            runtime_handle.block_on(blora_server::serve_with_listener_and_control(
+            runtime_handle.block_on(blora_server::serve_with_listener_and_control_at(
                 runtime,
                 listener,
                 workspace,
@@ -88,6 +88,7 @@ pub(crate) fn dispatch(
                 shutdown_signal(),
                 control_token,
                 instance_id.to_string(),
+                Some(home.clone()),
             ))?;
             drop(runtime_handle);
             drop(lock);

@@ -27,7 +27,7 @@ mod user_commands;
 mod web_service;
 pub(crate) use cli_schema::{Cli, Commands};
 pub(crate) use session_commands::SessionCommands;
-pub(crate) use state_commands::open_store;
+pub(crate) use state_commands::{open_store, resolve_home};
 
 #[cfg(test)]
 use blora_runtime::PermissionMode;

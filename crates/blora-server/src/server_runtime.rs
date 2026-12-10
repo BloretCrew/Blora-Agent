@@ -18,6 +18,7 @@ pub(super) async fn serve_with_shutdown<F>(
     workspace: PathBuf,
     require_auth: bool,
     shutdown: F,
+    connector_home: Option<PathBuf>,
 ) -> Result<(), String>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -33,6 +34,7 @@ where
         shutdown,
         None,
         None,
+        connector_home,
     )
     .await
 }
@@ -45,6 +47,7 @@ pub(super) async fn serve_with_listener_and_control<F>(
     shutdown: F,
     control_token: impl Into<Option<String>>,
     instance_id: impl Into<Option<String>>,
+    connector_home: Option<PathBuf>,
 ) -> Result<(), String>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -91,7 +94,7 @@ where
         daemon_mode,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         control_token,
-        connector: connector::ConnectorManager::from_env(true),
+        connector: connector::ConnectorManager::from_env_for_home(true, connector_home.as_deref()),
     };
     let connector_task = connector::spawn_connector_task(state.clone(), shutdown_rx.clone());
     tracing::info!(
