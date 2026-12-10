@@ -220,12 +220,12 @@ DELETE /api/user/connectors/:id
 
 ## 3. 安全清单
 
-- [ ] `connector:manage` 在高风险集合中，设备授权必须 step-up。
-- [ ] enroll 仅接受 `oauth_app`，且 scope、授权状态、限流、审计齐全。
-- [ ] 连接器 token 原文只返回一次；列表只给前缀。
-- [ ] 授权撤销会断开并拒绝该授权下的连接器。
-- [ ] 连接器 token 不用于模型网关；OAuth token 不用于 WS。
-- [ ] `previousConnectorId` 只能替换本人连接器。
+- [x] `connector:manage` 在高风险集合中，设备授权必须 step-up。
+- [x] enroll 仅接受 `oauth_app`，且 scope、授权状态、限流、审计齐全。
+- [x] 连接器 token 原文只返回一次；列表只给前缀。
+- [x] 授权撤销会断开并拒绝该授权下的连接器。
+- [x] 连接器 token 不用于模型网关；OAuth token 不用于 WS。
+- [x] `previousConnectorId` 只能替换本人连接器。
 
 ## 4. 测试命令与验收
 
@@ -255,3 +255,25 @@ node server/scripts/test-console-route-auth-coverage.js
 2. 打开 `bloraConnectorEnrollment`，观察 enroll 与 WS 日志。
 3. 与 Blora 新版本联调（Blora 侧计划见 `blora-side-single-oauth-plan.md`）。
 4. 回滚只需关闭开关。
+
+## 6. 实施状态（2026-12-10）
+
+CrewRouter 侧 CR-1～CR-6 已全部完成并提交 `main`（提交 `e79516f8`）。
+
+| 任务 | 状态 | 主要落点 |
+|---|---|---|
+| CR-1 | ✅ | `server/utils/oauth-scopes.js`：`connector:manage` 加入 CLI/高风险 scope 与 `consoleScope` 映射；`oauth-clients.js` 恢复 `blora-agent` 内置客户端及 scope 定义 |
+| CR-2 | ✅ | `server/routes/oauth.js`：设备授权页绑定本人 API Key、写入 `oauth_device_codes.api_key_id`，token 响应回传 `api_key_id` |
+| CR-3 | ✅ | 新增 `server/routes/user/connectors.js`（enroll/列表/撤销，限流 + 审计）；`agent-connector-schema.js` 增加 `authorization_id/client_id/source`；`agent-connector-url.js` 共享 wsUrl 推导 |
+| CR-4 | ✅ | `agent-connector-hub.js` 校验授权行存在且未撤销；撤销授权或停用/删除客户端时联动断开连接器；`gateway/auth.js` 的 `keyId` 使用绑定 Key |
+| CR-5 | ✅ | 新增 `server/scripts/test-oauth-connector-integration.js`：设备码 → step-up → token(`api_key_id`) → enroll → WS hello → 撤销后断开并拒绝重连 |
+| CR-6 | ✅ | `config.oauth.bloraConnectorEnrollment` 开关（端点 404 + scope 移除）；迁移仅 `ADD COLUMN IF NOT EXISTS`，旧连接器默认 `source='pairing'` |
+
+验证：
+
+- `npm run test:oauth`：单元 15 项、`test-oauth-clients-postgres`、`test-account-oauth-main`（含账户级网关与角色降级）、`test-oauth-revocation-security` 全部通过。
+- `npm run test:oauth-connector`：enroll、hub、端到端集成全部通过。
+- `test-agent-connector-integration`（配对码与 API Key 旧路径）通过。
+- 已知环境限制：`test-account-oauth-browser.js` 依赖 Chrome CDP，本机 Chrome 的 `Network.setCookie` 挂起；独立探针确认与本次改动无关。
+
+实现取舍：设备授权页在账户存在启用中的 API Key 时强制绑定；账户没有任何启用 Key 时允许不绑定，以保留 CLI 账户级登录（`test-account-oauth-main` 的零 Key 场景，已由 `test-account-oauth-gateway` 覆盖）。该规则已写入 `docs/oauth-login.md`。
