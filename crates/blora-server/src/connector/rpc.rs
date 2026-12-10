@@ -6,7 +6,7 @@
 use crate::{AppState, session_runs};
 use blora_runtime::{PermissionMode, RunOptions};
 use blora_storage::CreateSession;
-use blora_types::{ApprovalId, Mode, SessionId};
+use blora_types::{ApprovalId, Mode, RunStatus, SessionId};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -145,6 +145,18 @@ impl RpcContext {
         let Ok(events) = self.app.runtime.events(&session_id) else {
             return;
         };
+        // Canonical event payloads carry run_id but not request_id; CrewRouter
+        // correlates relays back to its run ledger by requestId. Resolve the
+        // mapping from run_requests so every run event and terminal status can
+        // name the request that started it.
+        let request_by_run: HashMap<String, String> = self
+            .app
+            .runtime
+            .list_run_requests(&session_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|record| record.run_id.map(|run_id| (run_id, record.request_id)))
+            .collect();
         let mut emitted = 0usize;
         for event in &events {
             let seq = i64::try_from(event.sequence).unwrap_or(i64::MAX);
@@ -158,11 +170,9 @@ impl RpcContext {
                 }
             }
             let event_run_id = event.run_id.clone();
-            let request_id = event
-                .payload
-                .get("request_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let request_id = event_run_id
+                .as_ref()
+                .and_then(|run_id| request_by_run.get(run_id.as_str()).cloned());
             out.push(json!({
                 "type": "event",
                 "event": "run.event",
@@ -237,17 +247,28 @@ impl RpcContext {
                 && !sub.last_terminal_runs.contains(run_id)
                 && let Some(run) = projection.runs.iter().find(|r| r.id.as_str() == run_id)
             {
-                let status = run.status.as_str();
-                if matches!(status, "succeeded" | "failed" | "cancelled" | "interrupted") {
+                // Blora's internal run status is `completed`; the connector
+                // protocol (and CrewRouter's ledger) uses `succeeded`.
+                let status = match run.status {
+                    RunStatus::Completed => Some("succeeded"),
+                    RunStatus::Failed => Some("failed"),
+                    RunStatus::Cancelled => Some("cancelled"),
+                    _ => None,
+                };
+                if let Some(status) = status {
                     sub.last_terminal_runs.insert(run_id.to_owned());
                     let last_seq = events.last().map_or(0, |e| e.sequence);
+                    let request_id = request_by_run
+                        .get(run_id)
+                        .cloned()
+                        .map_or(Value::Null, Value::String);
                     out.push(json!({
                         "type": "event",
                         "event": "run.status",
                         "payload": {
                             "sessionId": sub.session_id,
                             "runId": run_id,
-                            "requestId": Value::Null,
+                            "requestId": request_id,
                             "status": status,
                             "lastSequence": last_seq,
                         }
@@ -702,4 +723,157 @@ fn err_response(id: &str, code: &str, message: &str) -> Value {
             "message": message,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connector::ConnectorManager;
+    use blora_events::{AssistantDelta, KnownPayload, RunCompleted, RunCreated, RunStarted};
+    use blora_runtime::Runtime;
+    use blora_storage::SqliteStore;
+    use blora_types::RunId;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    fn app_state(dir: &std::path::Path) -> AppState {
+        AppState {
+            runtime: Arc::new(Runtime::new(SqliteStore::open_in_memory().unwrap())),
+            workspace: dir.to_path_buf(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: None,
+            daemon_mode: false,
+            stopping: Arc::new(AtomicBool::new(false)),
+            connector: ConnectorManager::new(dir.join("connector.json"), false),
+        }
+    }
+
+    fn running_request(state: &AppState, dir: &std::path::Path) -> SessionId {
+        let session_id = state
+            .runtime
+            .create_session(CreateSession {
+                title: Some("connector".to_owned()),
+                workspace_path: dir.display().to_string(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        state
+            .runtime
+            .reserve_run_request(&session_id, "req_connector_1", "hash")
+            .unwrap();
+        state
+            .runtime
+            .finish_run_request(
+                &session_id,
+                "req_connector_1",
+                Some("run_connector_1"),
+                "running",
+            )
+            .unwrap();
+        let run_id = RunId::parse("run_connector_1").unwrap();
+        state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                KnownPayload::RunCreated(RunCreated {
+                    mode: Mode::Code,
+                    model: None,
+                    permission_mode: None,
+                }),
+            )
+            .unwrap();
+        state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                KnownPayload::RunStarted(RunStarted { model: None }),
+            )
+            .unwrap();
+        session_id
+    }
+
+    fn subscribe(rpc: &mut RpcContext, session_id: &SessionId) -> (Value, Vec<Value>) {
+        rpc.handle_request(
+            "req_sub_1",
+            "events.subscribe",
+            json!({
+                "sessionId": session_id.to_string(),
+                "runId": "run_connector_1",
+                "after": 0,
+            }),
+        )
+    }
+
+    #[test]
+    fn subscription_events_carry_the_run_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state(dir.path());
+        let session_id = running_request(&state, dir.path());
+        let run_id = RunId::parse("run_connector_1").unwrap();
+        state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                KnownPayload::AssistantDelta(AssistantDelta {
+                    text: "hello".to_owned(),
+                }),
+            )
+            .unwrap();
+
+        let mut rpc = RpcContext::new(state.clone(), "conn_test".to_owned(), "test".to_owned());
+        let (response, events) = subscribe(&mut rpc, &session_id);
+        assert_eq!(response["ok"], true, "{response}");
+
+        let event = events
+            .iter()
+            .find(|event| {
+                event["event"] == "run.event"
+                    && event["payload"]["event"]["type"] == "assistant.delta"
+            })
+            .expect("assistant delta must be relayed");
+        assert_eq!(event["payload"]["requestId"], "req_connector_1");
+        assert_eq!(event["payload"]["runId"], "run_connector_1");
+        assert_eq!(event["payload"]["event"]["type"], "assistant.delta");
+        assert_eq!(event["payload"]["event"]["payload"]["text"], "hello");
+    }
+
+    #[test]
+    fn terminal_status_carries_the_run_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state(dir.path());
+        let session_id = running_request(&state, dir.path());
+        let run_id = RunId::parse("run_connector_1").unwrap();
+
+        let mut rpc = RpcContext::new(state.clone(), "conn_test".to_owned(), "test".to_owned());
+        let (response, _) = subscribe(&mut rpc, &session_id);
+        assert_eq!(response["ok"], true, "{response}");
+
+        state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                KnownPayload::RunCompleted(RunCompleted { summary: None }),
+            )
+            .unwrap();
+        let events = rpc.poll_subscriptions();
+        let status = events
+            .iter()
+            .find(|event| event["event"] == "run.status")
+            .expect("terminal status must be relayed");
+        assert_eq!(status["payload"]["requestId"], "req_connector_1");
+        assert_eq!(status["payload"]["runId"], "run_connector_1");
+        assert_eq!(status["payload"]["status"], "succeeded");
+    }
 }
