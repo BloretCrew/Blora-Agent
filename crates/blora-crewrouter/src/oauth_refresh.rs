@@ -200,6 +200,37 @@ mod tests {
         }
     }
 
+    fn read_full(stream: &mut std::net::TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buffer.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buffer.len() >= end + 4 + length {
+                            break;
+                        }
+                    } else if buffer.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buffer).into_owned()
+    }
+
     fn respond(stream: &mut std::net::TcpStream, status: &str, body: &str) {
         let _ = write!(
             stream,
@@ -229,9 +260,7 @@ mod tests {
                         stream
                             .set_read_timeout(Some(Duration::from_secs(1)))
                             .unwrap();
-                        let mut buffer = [0u8; 4096];
-                        let n = stream.read(&mut buffer).unwrap_or(0);
-                        let head = String::from_utf8_lossy(&buffer[..n]).into_owned();
+                        let head = read_full(&mut stream);
                         if head.contains("grant_type=refresh_token") {
                             count += 1;
                             first_at.get_or_insert_with(Instant::now);
@@ -304,8 +333,7 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buffer = [0u8; 4096];
-            let _ = stream.read(&mut buffer);
+            let _ = read_full(&mut stream);
             respond(
                 &mut stream,
                 "400 Bad Request",

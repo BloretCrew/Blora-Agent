@@ -12,8 +12,7 @@ fn model_library_tree_reads_numeric_ids_and_provider_summary_fields() {
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut req = [0u8; 2048];
-        let _ = stream.read(&mut req).unwrap();
+        let _ = read_request(&mut stream);
         let body = r#"{"teams":[{"team_id":7,"team_name":"Personal","team_description":"mine","is_personal":true,"is_default":true,"providers":[{"provider_id":9,"provider_name":"Anthropic","provider_notes":"managed","provider_enabled":true,"is_hidden":false,"model_count":12,"visible_model_count":10,"tags":[]}]}],"starred_models":[]}"#;
         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
     });
@@ -34,9 +33,8 @@ fn provider_model_page_uses_real_pagination_contract_and_prices() {
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut req = [0u8; 4096];
-        let n = stream.read(&mut req).unwrap();
-        let head = String::from_utf8_lossy(&req[..n]);
+        let request = read_request(&mut stream);
+        let head = request.as_str();
         assert!(
             head.contains(
                 "GET /api/user/team/7/provider/9/models?page=2&limit=50&search= HTTP/1.1"
@@ -63,9 +61,8 @@ fn search_models_reads_documented_page_and_preserves_user_scope_fields() {
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0u8; 8192];
-        let n = stream.read(&mut request).unwrap();
-        let head = String::from_utf8_lossy(&request[..n]);
+        let request = read_request(&mut stream);
+        let head = request.as_str();
         assert!(head.contains(
             "GET /api/user/model-library/search?q=claude%20sonnet&page=2&limit=50&include_hidden=1 HTTP/1.1"
         ));
@@ -96,9 +93,8 @@ fn device_authorize_sends_origin_and_referer_headers() {
     let expected_origin = format!("origin: {base}");
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0u8; 4096];
-        let n = stream.read(&mut request).unwrap();
-        let head = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
+        let request = read_request(&mut stream);
+        let head = request.to_ascii_lowercase();
         assert!(head.contains(&expected_origin), "{head}");
         assert!(head.contains("referer: http://"), "{head}");
         let body = r#"{"device_code":"dev_1","user_code":"ABCD-1234","verification_uri":"http://example/verify","verification_uri_complete":"http://example/verify?code=ABCD-1234","expires_in":600,"interval":5}"#;
