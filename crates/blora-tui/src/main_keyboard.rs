@@ -373,7 +373,10 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
             key,
             context.values.status,
             None,
-        ) => {}
+        ) =>
+        {
+            apply_connect_outcome(&mut context);
+        }
         code if let Some(action) = settings::InputAction::key(code)
             && {
                 let was_focus = settings::focus_mode();
@@ -606,13 +609,13 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
             *context.modal_presence.add_provider_dialog =
                 Some(context.values.provider_jobs.open_catalog(context.scope));
         }
-        KeyAction::SetupCrew => {
+        KeyAction::SetupCrew | KeyAction::Connect => {
             context
                 .modal_presence
                 .dialog_stack
-                .activate(DialogId::AddProvider);
-            *context.modal_presence.add_provider_dialog =
-                Some(crate::add_provider::open_crewrouter_setup_dialog());
+                .activate(DialogId::Connect);
+            *context.modal_presence.connect_dialog =
+                Some(crate::connect_wizard::open_connect_dialog(None));
         }
         KeyAction::Login => {
             context
@@ -620,6 +623,69 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
                 .dialog_stack
                 .activate(DialogId::Onboarding);
             *context.modal_presence.onboarding = Some(crate::onboarding::Onboarding::new(true));
+        }
+    }
+}
+
+fn apply_connect_outcome(context: &mut KeyboardContext<'_, '_, '_>) {
+    let Some(outcome) = context
+        .modal_presence
+        .connect_dialog
+        .as_mut()
+        .and_then(|dialog| dialog.outcome.take())
+    else {
+        return;
+    };
+    match outcome {
+        view::ConnectOutcome::OpenModelSetup { browse } => {
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::Connect);
+            if browse {
+                context
+                    .modal_presence
+                    .dialog_stack
+                    .activate(DialogId::Provider);
+                *context.modal_presence.provider_dialog =
+                    Some(crate::provider_dialog::open_provider_dialog(
+                        "crewrouter",
+                        context.values.model,
+                        context.values.logged_in,
+                    ));
+                if let Some(dialog) = context.modal_presence.provider_dialog.as_mut() {
+                    context
+                        .values
+                        .provider_jobs
+                        .ensure_library(dialog, context.scope);
+                }
+            } else {
+                context
+                    .modal_presence
+                    .dialog_stack
+                    .activate(DialogId::AddProvider);
+                *context.modal_presence.add_provider_dialog =
+                    Some(crate::add_provider::open_crewrouter_setup_dialog());
+            }
+        }
+        view::ConnectOutcome::Login => {
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::Connect);
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::AddProvider);
+            let mut dialog = crate::add_provider::open_crewrouter_setup_dialog();
+            dialog.step = view::AddProviderStep::ApiKey;
+            dialog.auth_mode = view::CrewAuthMode::OAuthDevice;
+            context
+                .values
+                .provider_jobs
+                .start_oauth(&mut dialog, context.scope);
+            *context.modal_presence.add_provider_dialog = Some(dialog);
+            *context.values.status = "正在启动 CrewRouter OAuth 登录…".to_owned();
         }
     }
 }

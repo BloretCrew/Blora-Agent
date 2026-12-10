@@ -473,6 +473,8 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         provider_dialog::PointerContext {
             dialog: context.provider_dialog,
             add_dialog: context.add_provider_dialog,
+            connect_dialog: context.connect_dialog,
+            daemon: None,
             onboarding: context.onboarding,
             stack: context.dialog_stack,
             jobs: context.provider_jobs,

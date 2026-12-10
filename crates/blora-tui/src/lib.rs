@@ -151,6 +151,7 @@ fn run_main(
     let mut session_picker: Option<view::SessionPicker> = None;
     let session_coordinator = session_picker::PickerCoordinator::new(2);
     let mut provider_jobs = provider_jobs::ProviderJobs::default();
+    provider_jobs.attach_daemon(client.clone());
     // PassPort user token of the logged-in user; drives the default provider.
     let mut passport_user_token: Option<String> = None;
     let mut passport_username = provider_dialog::fallback_username(workspace);
@@ -307,6 +308,10 @@ fn run_main(
                 provider_dialog.as_mut(),
             );
             if provider_drain.changed {
+                needs_redraw = true;
+            }
+            if let Some(message) = provider_drain.status {
+                status = message;
                 needs_redraw = true;
             }
             if let Some(saved) = provider_drain.saved {

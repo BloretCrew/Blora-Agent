@@ -12,6 +12,19 @@ use crate::{Completion, CompletionRequest, Provider, StreamEvent, http, openai};
 /// CrewRouter's OpenAI-compatible gateway. The server-side Key queue is authoritative.
 pub struct CrewRouterProvider {
     pub connection: Connection,
+    /// Credential file used for OAuth refresh; defaults to the standard config
+    /// path when `None`. Embedders and tests may point this elsewhere.
+    pub config_path: Option<std::path::PathBuf>,
+}
+
+impl CrewRouterProvider {
+    #[must_use]
+    pub fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            config_path: None,
+        }
+    }
 }
 
 /// CrewRouter routes an unspecified model through the Key queue.
@@ -52,25 +65,95 @@ impl CrewRouterProvider {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
     ) -> Result<Completion> {
-        let url = chat_completions_url(&self.connection.base_url);
-        let response = http::agent()
+        let connection = self.prepared_connection()?;
+        let used_token = bearer_token(&connection).map(str::to_owned);
+        match self.post(&connection, &body) {
+            Ok(response) => finish(response, cancel, on_event),
+            Err(error)
+                if connection.oauth.is_some()
+                    && matches!(error.as_ref(), ureq::Error::Status(401, _)) =>
+            {
+                let used = used_token.as_deref().unwrap_or_default();
+                // Another Blora process may have refreshed while this request
+                // was in flight; adopt its credential and retry once.
+                let refreshed = match self.config_path.as_deref() {
+                    Some(path) => blora_crewrouter::refresh_connection_if_stale_at(path, used),
+                    None => blora_crewrouter::refresh_connection_if_stale(used),
+                }
+                .map_err(|error| {
+                    BloraError::provider(format!("CrewRouter 刷新登录失败：{error}"))
+                })?;
+                let Some(refreshed) = refreshed else {
+                    return Err(login_expired());
+                };
+                if bearer_token(&refreshed) == Some(used) {
+                    return Err(login_expired());
+                }
+                match self.post(&refreshed, &body) {
+                    Ok(response) => finish(response, cancel, on_event),
+                    Err(error) => match error.as_ref() {
+                        ureq::Error::Status(401, _) => Err(login_expired()),
+                        _ => Err(http::map_error(*error)),
+                    },
+                }
+            }
+            Err(error) => Err(http::map_error(*error)),
+        }
+    }
+
+    fn prepared_connection(&self) -> Result<Connection> {
+        if self.connection.oauth.is_some() {
+            blora_crewrouter::ensure_fresh(&self.connection, 60)
+                .map_err(|error| BloraError::provider(format!("CrewRouter 刷新登录失败：{error}")))
+        } else {
+            Ok(self.connection.clone())
+        }
+    }
+
+    fn post(
+        &self,
+        connection: &Connection,
+        body: &Value,
+    ) -> std::result::Result<ureq::Response, Box<ureq::Error>> {
+        let url = chat_completions_url(&connection.base_url);
+        let mut request = http::agent()
             .post(&url)
-            .set(
-                "Authorization",
-                &format!("Bearer {}", self.connection.api_key),
-            )
             .set("Content-Type", "application/json")
             .set("Accept", "text/event-stream")
             .set("x-crewrouter-client", "dsh")
-            .set("User-Agent", "blora-agent/0.1")
-            .send_json(body)
-            .map_err(http::map_error)?;
-        let _request_id = response
-            .header("x-crewrouter-request-id")
-            .map(str::to_owned);
-        let _signature = response.header("x-crewrouter-signature").map(str::to_owned);
-        openai::parse_sse(BufReader::new(response.into_reader()), cancel, on_event)
+            .set("User-Agent", "blora-agent/0.1");
+        if let Some(token) = bearer_token(connection) {
+            request = request.set("Authorization", &format!("Bearer {token}"));
+        }
+        request.send_json(body.clone()).map_err(Box::new)
     }
+}
+
+fn finish(
+    response: ureq::Response,
+    cancel: &CancelToken,
+    on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+) -> Result<Completion> {
+    let _request_id = response
+        .header("x-crewrouter-request-id")
+        .map(str::to_owned);
+    let _signature = response.header("x-crewrouter-signature").map(str::to_owned);
+    openai::parse_sse(BufReader::new(response.into_reader()), cancel, on_event)
+}
+
+fn bearer_token(connection: &Connection) -> Option<&str> {
+    connection
+        .oauth
+        .as_ref()
+        .map(|oauth| oauth.access_token.as_str())
+        .filter(|token| !token.is_empty())
+        .or_else(|| (!connection.api_key.is_empty()).then_some(connection.api_key.as_str()))
+}
+
+fn login_expired() -> BloraError {
+    BloraError::provider(
+        "HTTP 401: CrewRouter 登录已过期或被撤销，请重新登录（blora connect login）",
+    )
 }
 
 fn chat_completions_url(base_url: &str) -> String {
@@ -88,14 +171,12 @@ mod tests {
 
     #[test]
     fn default_model_uses_the_key_queue() {
-        let provider = super::CrewRouterProvider {
-            connection: blora_crewrouter::Connection {
-                base_url: "https://router.example.com".to_owned(),
-                api_key: "key".to_owned(),
-                key_id: None,
-                oauth: None,
-            },
-        };
+        let provider = super::CrewRouterProvider::new(blora_crewrouter::Connection {
+            base_url: "https://router.example.com".to_owned(),
+            api_key: "key".to_owned(),
+            key_id: None,
+            oauth: None,
+        });
         assert_eq!(provider.default_model(), Some("auto"));
     }
 

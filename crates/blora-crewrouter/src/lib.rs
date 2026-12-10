@@ -16,8 +16,13 @@ use serde_json::Value;
 
 mod device_oauth;
 pub use device_oauth::{
-    DeviceCode, PollResult as DevicePoll, poll_device_code, poll_until_authorized,
-    request_device_code,
+    ConnectorEnrollment, DEFAULT_SCOPE, DeviceCode, PollResult as DevicePoll, enroll_connector,
+    poll_device_code, poll_until_authorized, refresh_oauth, request_device_code,
+    request_device_code_with_scope, scope_for,
+};
+mod oauth_refresh;
+pub use oauth_refresh::{
+    ensure_fresh, refresh_connection_if_stale, refresh_connection_if_stale_at,
 };
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -831,14 +836,13 @@ fn config_path() -> PathBuf {
         .join("blora")
         .join("crewrouter.json")
 }
-pub fn load_connection() -> Result<Option<Connection>> {
-    let path = config_path();
-    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+fn load_connection_at(path: &Path) -> Result<Option<Connection>> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(BloraError::Other(
             "CrewRouter 配置路径是符号链接，拒绝读取凭据".into(),
         ));
     }
-    let raw = match fs::read_to_string(&path) {
+    let raw = match fs::read_to_string(path) {
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(BloraError::Other(format!("读取 CrewRouter 配置失败：{e}"))),
@@ -846,6 +850,9 @@ pub fn load_connection() -> Result<Option<Connection>> {
     let connection = serde_json::from_str(&raw)
         .map_err(|e| BloraError::Other(format!("CrewRouter 配置损坏：{e}")))?;
     Ok(Some(connection))
+}
+pub fn load_connection() -> Result<Option<Connection>> {
+    load_connection_at(&config_path())
 }
 pub fn save_connection(connection: &Connection) -> Result<()> {
     save_connection_at(&config_path(), connection)

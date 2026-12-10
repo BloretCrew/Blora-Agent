@@ -304,3 +304,19 @@ test('steer-agent, cancel-agent and resume-agent call the agent API', async () =
     body: { prompt: 'continue work' },
   });
 });
+
+test('workbench connection center covers model login and remote connector sections', () => {
+  const workbench = fs.readFileSync(path.join(root, 'web/workbench.js'), 'utf8');
+  for (const needle of [
+    '模型接入',
+    '远程连接',
+    '用 CrewRouter 登录',
+    '/api/crewrouter/oauth/device',
+    '/api/crewrouter/oauth/poll',
+    '/api/connector/status',
+    '/api/connector/pause',
+    '使用配对码连接',
+  ]) {
+    assert.ok(workbench.includes(needle), `workbench.js must include ${needle}`);
+  }
+});

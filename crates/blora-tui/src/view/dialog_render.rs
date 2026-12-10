@@ -882,7 +882,9 @@ fn render_crewrouter_hint(
             CrewNav::Models if !dialog.crew_filter.is_empty() => {
                 " ↑↓ 选择 · 输入筛选 · Enter 使用 · Esc 清空筛选"
             }
-            CrewNav::Models => " ↑↓ 或点击选择 · 输入筛选 · Enter 使用 · Esc 返回供应商",
+            CrewNav::Models => {
+                " ↑↓ 或点击选择 · 输入筛选 · Enter 使用 · Tab 远程连接 · Esc 返回供应商"
+            }
         };
         (text.to_owned(), theme.mute())
     };

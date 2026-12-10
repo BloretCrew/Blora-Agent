@@ -7,9 +7,9 @@ use crate::cli_schema::{Cli, Commands};
 use crate::session_commands::SessionCommands;
 use crate::state_commands::{open_store, resolve_home};
 use crate::{
-    acp, command_dispatch, daemon_commands, daemon_session_commands, github, memory_commands,
-    plugin_commands, run_commands, session_commands, state_commands, tui_commands, usage_commands,
-    user_commands, web_service,
+    acp, command_dispatch, connect_commands, daemon_commands, daemon_session_commands, github,
+    memory_commands, plugin_commands, run_commands, session_commands, state_commands, tui_commands,
+    usage_commands, user_commands, web_service,
 };
 use blora_runtime::{PermissionMode, Runtime};
 
@@ -75,6 +75,9 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Commands::Github { command }) => {
             github::dispatch(command, cli.home.as_deref(), cli.workspace)
+        }
+        Some(Commands::Connect { command }) => {
+            connect_commands::dispatch(cli.home.as_deref(), &command)
         }
         Some(Commands::Tui { workspace, backend }) => {
             let home = resolve_home(cli.home.as_deref())?;

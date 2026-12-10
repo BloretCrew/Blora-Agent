@@ -24,7 +24,8 @@ pub(crate) fn dispatch(
         | Commands::User { .. }
         | Commands::Plugin { .. }
         | Commands::Memory { .. }
-        | Commands::Github { .. } => unreachable!(),
+        | Commands::Github { .. }
+        | Commands::Connect { .. } => unreachable!(),
         Commands::Task { command } => task_commands::dispatch(&runtime, command)?,
         Commands::Agent { command } => agent_commands::dispatch(&runtime, command)?,
         Commands::Tui { .. } => {

@@ -71,7 +71,9 @@ mod transcript;
 pub(crate) use crate::git_status::git_primary_action;
 pub(crate) use crate::git_status::{GitChangedFile, GitPrimaryAction};
 pub(super) use connect_dialog::render_connect_dialog;
-pub use connect_dialog::{ConnectDialog, ConnectOverviewActionId, ConnectWizardStep};
+pub use connect_dialog::{
+    ConnectDialog, ConnectOutcome, ConnectOverviewActionId, ConnectSection, ConnectWizardStep,
+};
 pub(super) use dialog_render::{
     paint_dialog_frame, render_add_provider_dialog, render_git_dialog, render_passport_dialog,
     render_provider_dialog,

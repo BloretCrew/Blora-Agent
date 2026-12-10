@@ -12,6 +12,7 @@ name = "blora"
 path = "src/main.rs"
 
 [dependencies]
+blora-crewrouter.workspace = true
 blora-github.workspace = true
 blora-runtime.workspace = true
 blora-sdk-protocol.workspace = true

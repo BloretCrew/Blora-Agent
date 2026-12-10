@@ -69,6 +69,10 @@ function parseFlags(args) {
   return { flags, positionals };
 }
 
+function daemonSupports(daemon, capability) {
+  return Array.isArray(daemon?.capabilities) && daemon.capabilities.includes(capability);
+}
+
 function daemonConnectOptions(config, env) {
   const endpoint = env.BLORA_DAEMON_ENDPOINT || config?.daemon?.endpoint;
   const token = env.BLORA_DAEMON_TOKEN || config?.daemon?.token;
@@ -281,6 +285,27 @@ export async function runCli(argv, deps = {}) {
       return 2;
     }
 
+    // Prefer the daemon's built-in connector so two hosts never fight over the
+    // same connectorId. Fall back to the standalone Node connector.
+    let managed = null;
+    try {
+      managed = await connectDaemon(daemonConnectOptions(null, env));
+    } catch {}
+    if (managed) {
+      try {
+        if (daemonSupports(managed, "connector.pair")) {
+          const snap = await managed.connectorPair(serverOrigin, code.trim(), name);
+          out(`配对成功（由本机 Daemon 托管）: state=${snap.state}, connectorId=${snap.connectorId ?? "<unset>"}, name=${snap.name ?? name}`);
+          out("远程连接由 Daemon 内置连接器保持，无需再单独启动 Node 连接器。");
+          return 0;
+        }
+      } catch (error) {
+        err(`Daemon 配对失败，回退到独立连接器模式: ${error?.message || String(error)}`);
+      } finally {
+        managed.close();
+      }
+    }
+
     const pairUrl = new URL("/api/connectors/pair", serverOrigin).toString();
     let response;
     try {
@@ -350,12 +375,46 @@ export async function runCli(argv, deps = {}) {
   }
 
   if (command === "logout") {
+    let managed = null;
+    try {
+      managed = await connectDaemon(daemonConnectOptions(null, env));
+    } catch {}
+    if (managed) {
+      try {
+        if (daemonSupports(managed, "connector.unpair")) {
+          await managed.connectorUnpair();
+          out("已通过本机 Daemon 注销连接器并清除凭据。");
+          return 0;
+        }
+      } catch (error) {
+        err(`Daemon 注销失败，改为清除本地配置: ${error?.message || String(error)}`);
+      } finally {
+        managed.close();
+      }
+    }
     await removeConfig(configPath);
     out(`已清除本机连接器配置 (${configPath})。如需彻底失效，请在 CrewRouter 网页端撤销该连接器 token。`);
     return 0;
   }
 
   if (command === "stop") {
+    let managed = null;
+    try {
+      managed = await connectDaemon(daemonConnectOptions(null, env));
+    } catch {}
+    if (managed) {
+      try {
+        if (daemonSupports(managed, "connector.pause")) {
+          const snap = await managed.connectorPause();
+          out(`远程连接已离线（Daemon 托管，凭据保留）: ${snap.state}`);
+          return 0;
+        }
+      } catch (error) {
+        err(`Daemon 离线请求失败，改为停止本地进程: ${error?.message || String(error)}`);
+      } finally {
+        managed.close();
+      }
+    }
     let info;
     try {
       info = await readPidFile(pidPath);
@@ -439,6 +498,14 @@ export async function runCli(argv, deps = {}) {
       daemon = await connectDaemon(daemonOpts);
       const sessions = await daemon.listSessions();
       out(`本机 Daemon: 已连接 (sessions=${sessions.length}, capabilities=${daemon.capabilities.join(",")})`);
+      if (daemonSupports(daemon, "connector.status")) {
+        try {
+          const snap = await daemon.connectorStatus();
+          out(`连接器(Daemon 托管): ${snap.paired ? snap.state : "未配对"}${snap.paired ? ` · ${snap.name ?? "<unnamed>"}` : ""}`);
+        } catch (error) {
+          out(`连接器状态不可用: ${error?.message || String(error)}`);
+        }
+      }
       return 0;
     } catch (error) {
       out(`本机 Daemon: 未连接 (${error?.message || String(error)})`);
@@ -546,6 +613,26 @@ export async function runCli(argv, deps = {}) {
     } catch (error) {
       err(formatDaemonUnavailableHint(error));
       return 1;
+    }
+
+
+    if (!isBackgroundWorker && daemonSupports(daemon, "connector.reconnect")) {
+      try {
+        const snap = await daemon.connectorReconnect();
+        out(`远程连接由本机 Daemon 托管: ${snap.state} (connectorId=${snap.connectorId ?? cfg.connectorId})`);
+        out("无需单独启动 Node 连接器。");
+        return 0;
+      } catch (error) {
+        err(`Daemon 重连失败，回退到独立连接器模式: ${error?.message || String(error)}`);
+      } finally {
+        daemon.close();
+      }
+      try {
+        daemon = await connectDaemon(daemonOpts);
+      } catch (error) {
+        err(formatDaemonUnavailableHint(error));
+        return 1;
+      }
     }
 
     if (isBackgroundWorker) {

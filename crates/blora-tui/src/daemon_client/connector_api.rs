@@ -77,6 +77,35 @@ impl DaemonClient {
         self.post_empty_json("/api/connector/reconnect")
     }
 
+    /// Hand credentials obtained from an OAuth connector enrollment to the
+    /// daemon so it writes `connector.json` and starts the WebSocket.
+    pub fn connector_import(
+        &self,
+        server: &str,
+        connector_id: &str,
+        token: &str,
+        ws_url: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<ConnectorStatus, DaemonClientError> {
+        self.require_connector_capability("connector.import")?;
+        self.post_json(
+            "/api/connector/import",
+            &serde_json::json!({
+                "server": server,
+                "connectorId": connector_id,
+                "token": token,
+                "wsUrl": ws_url,
+                "name": name,
+            }),
+        )
+    }
+
+    /// Take the remote connection offline but keep credentials.
+    pub fn connector_pause(&self) -> Result<ConnectorStatus, DaemonClientError> {
+        self.require_connector_capability("connector.pause")?;
+        self.post_empty_json("/api/connector/pause")
+    }
+
     pub fn connector_unpair(&self) -> Result<ConnectorStatus, DaemonClientError> {
         self.require_connector_capability("connector.unpair")?;
         self.delete_json("/api/connector/pair")

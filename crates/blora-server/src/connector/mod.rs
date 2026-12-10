@@ -79,6 +79,7 @@ struct ConnectorInner {
     reconnect_attempt: u32,
     active_stop: Option<Arc<AtomicBool>>,
     enabled: bool,
+    paused: bool,
 }
 
 pub(crate) struct ConnectorManager {
@@ -98,6 +99,7 @@ impl ConnectorManager {
             reconnect_attempt: 0,
             active_stop: None,
             enabled,
+            paused: false,
         };
         if enabled {
             reload_inner_from_disk(&mut inner);
@@ -140,6 +142,54 @@ impl ConnectorManager {
         }
     }
 
+    /// Import credentials obtained elsewhere (OAuth enrollment) and start the
+    /// managed connection. Shared by the HTTP endpoint and the Web workbench.
+    pub(crate) fn import_credentials(
+        &self,
+        server: &str,
+        connector_id: &str,
+        token: &str,
+        ws_url: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<(), String> {
+        let server = validate_server_url(server)?;
+        let connector_id = connector_id.trim();
+        if !valid_connector_id(connector_id) {
+            return Err("连接器 ID 格式无效".to_owned());
+        }
+        let token = token.trim();
+        if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_control) {
+            return Err("连接器令牌无效".to_owned());
+        }
+        let ws_url = derive_ws_url(&server, ws_url)?;
+        let name = name
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                std::env::var("HOSTNAME")
+                    .or_else(|_| std::env::var("COMPUTERNAME"))
+                    .unwrap_or_else(|_| "blora-workstation".to_owned())
+            });
+        let config_path = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.config_path.clone()
+        };
+        let cfg = ConnectorConfigFile {
+            server: Some(server),
+            ws_url: Some(ws_url),
+            connector_id: Some(connector_id.to_owned()),
+            name: Some(name),
+            token: Some(token.to_owned()),
+            paired_at: Some(chrono::Utc::now().to_rfc3339()),
+        };
+        write_config_file(&config_path, &cfg)?;
+        self.apply_paired_config(cfg);
+        Ok(())
+    }
+
     pub(crate) fn trigger_reconnect(&self) {
         {
             let mut inner = self
@@ -149,6 +199,7 @@ impl ConnectorManager {
             reload_inner_from_disk(&mut inner);
             inner.reconnect_attempt = 0;
             inner.last_error = None;
+            inner.paused = false;
             if inner.config.is_some() {
                 inner.state = ConnectorState::Connecting;
             }
@@ -171,6 +222,7 @@ impl ConnectorManager {
             inner.last_heartbeat_at = None;
             inner.last_error = None;
             inner.reconnect_attempt = 0;
+            inner.paused = false;
             if let Some(flag) = inner.active_stop.take() {
                 flag.store(true, Ordering::Relaxed);
             }
@@ -190,12 +242,34 @@ impl ConnectorManager {
             inner.last_heartbeat_at = None;
             inner.last_error = None;
             inner.reconnect_attempt = 0;
+            inner.paused = false;
             if let Some(flag) = inner.active_stop.take() {
                 flag.store(true, Ordering::Relaxed);
             }
             inner.config_path.clone()
         };
         remove_config_file(&path)?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Stop the WebSocket but keep credentials, so `connector start` can
+    /// reconnect later. Distinct from unpair, which deletes `connector.json`.
+    pub(crate) fn pause(&self) -> Result<(), String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.config.is_none() {
+            return Err("尚未配对 CrewRouter 连接器".to_owned());
+        }
+        inner.paused = true;
+        if let Some(flag) = inner.active_stop.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        inner.state = ConnectorState::Offline;
+        inner.connected_at = None;
+        drop(inner);
         self.wake.notify_one();
         Ok(())
     }
@@ -259,9 +333,8 @@ pub(crate) fn spawn_connector_task(
                     .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !inner.enabled {
-                    None
-                } else if matches!(inner.state, ConnectorState::Revoked) {
+                if !inner.enabled || inner.paused || matches!(inner.state, ConnectorState::Revoked)
+                {
                     None
                 } else if let Some(cfg) = inner.config.clone() {
                     let token = cfg.token.clone().unwrap_or_default();
@@ -414,6 +487,8 @@ pub(super) fn routes() -> Router<AppState> {
             post(pair_handler).delete(unpair_handler),
         )
         .route("/api/connector/reconnect", post(reconnect_handler))
+        .route("/api/connector/import", post(import_handler))
+        .route("/api/connector/pause", post(pause_handler))
 }
 
 async fn status_handler(State(state): State<AppState>) -> Json<ConnectorStatusSnapshot> {
@@ -435,6 +510,46 @@ struct PairServerResponse {
     connector_id: Option<String>,
     token: Option<String>,
     ws_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportRequestBody {
+    server: String,
+    connector_id: String,
+    token: String,
+    #[serde(default)]
+    ws_url: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn valid_connector_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Import credentials registered by an OAuth login (`/api/user/connectors/enroll`)
+/// without a pairing code. The token is only available once, so the caller
+/// hands it over directly.
+async fn import_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ImportRequestBody>,
+) -> Result<Json<ConnectorStatusSnapshot>, ApiError> {
+    state
+        .connector
+        .import_credentials(
+            &body.server,
+            &body.connector_id,
+            &body.token,
+            body.ws_url.as_deref(),
+            body.name.as_deref(),
+        )
+        .map_err(ApiError)?;
+    Ok(Json(state.connector.snapshot()))
 }
 
 async fn pair_handler(
@@ -546,6 +661,13 @@ async fn reconnect_handler(
         return Err(ApiError("尚未配对 CrewRouter 连接器".to_owned()));
     }
     Ok(Json(snap))
+}
+
+async fn pause_handler(
+    State(state): State<AppState>,
+) -> Result<Json<ConnectorStatusSnapshot>, ApiError> {
+    state.connector.pause().map_err(ApiError)?;
+    Ok(Json(state.connector.snapshot()))
 }
 
 async fn unpair_handler(
@@ -715,5 +837,154 @@ mod tests {
         shutdown_tx.send_replace(true);
         let _ = connector_task.await;
         relay_task.abort();
+    }
+
+    fn state_with(dir: &std::path::Path, config_path: PathBuf) -> AppState {
+        let store = SqliteStore::open_in_memory().unwrap();
+        AppState {
+            runtime: Arc::new(Runtime::new(store)),
+            workspace: dir.to_path_buf(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: None,
+            daemon_mode: false,
+            stopping: Arc::new(AtomicBool::new(false)),
+            connector: ConnectorManager::new(config_path, true),
+        }
+    }
+
+    #[tokio::test]
+    async fn import_writes_private_config_and_marks_paired() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("connector.json");
+        let state = state_with(dir.path(), config_path.clone());
+        let Json(snapshot) = import_handler(
+            State(state.clone()),
+            Json(ImportRequestBody {
+                server: "https://crew.example.com".into(),
+                connector_id: "conn_imported".into(),
+                token: "crc_imported_secret".into(),
+                ws_url: None,
+                name: Some("imported-box".into()),
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("import failed: {}", error.0));
+        assert!(snapshot.paired);
+        assert_eq!(snapshot.state, "connecting");
+        assert_eq!(snapshot.connector_id.as_deref(), Some("conn_imported"));
+        assert_eq!(
+            snapshot.ws_url.as_deref(),
+            Some("wss://crew.example.com/api/connectors/ws")
+        );
+        assert!(
+            !snapshot
+                .token_preview
+                .as_deref()
+                .unwrap_or_default()
+                .contains("secret")
+        );
+        let raw = std::fs::read_to_string(&config_path).unwrap();
+        assert!(raw.contains("crc_imported_secret"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&config_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pause_keeps_credentials_and_reconnect_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("connector.json");
+        let state = state_with(dir.path(), config_path.clone());
+        let Json(_) = import_handler(
+            State(state.clone()),
+            Json(ImportRequestBody {
+                server: "https://crew.example.com".into(),
+                connector_id: "conn_paused".into(),
+                token: "crc_paused".into(),
+                ws_url: None,
+                name: Some("paused-box".into()),
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("import failed: {}", error.0));
+        assert_eq!(state.connector.snapshot().state, "connecting");
+
+        let Json(paused) = pause_handler(State(state.clone()))
+            .await
+            .unwrap_or_else(|error| panic!("pause failed: {}", error.0));
+        assert_eq!(paused.state, "offline");
+        assert!(paused.paired);
+        assert!(config_path.exists());
+
+        state.connector.trigger_reconnect();
+        assert_eq!(state.connector.snapshot().state, "connecting");
+    }
+
+    #[tokio::test]
+    async fn import_rejects_invalid_urls_ids_and_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with(dir.path(), dir.path().join("connector.json"));
+        let body = |server: &str, connector_id: &str, token: &str, ws_url: Option<&str>| {
+            ImportRequestBody {
+                server: server.into(),
+                connector_id: connector_id.into(),
+                token: token.into(),
+                ws_url: ws_url.map(str::to_owned),
+                name: None,
+            }
+        };
+        assert!(
+            import_handler(
+                State(state.clone()),
+                Json(body("http://remote.example.com", "conn_x", "crc", None))
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            import_handler(
+                State(state.clone()),
+                Json(body("https://crew.example.com", "bad id", "crc", None))
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            import_handler(
+                State(state.clone()),
+                Json(body(
+                    "https://crew.example.com",
+                    "conn_x",
+                    "crc",
+                    Some("ws://remote.example.com/ws")
+                ))
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            import_handler(
+                State(state),
+                Json(body("https://crew.example.com", "conn_x", "   ", None))
+            )
+            .await
+            .is_err()
+        );
     }
 }

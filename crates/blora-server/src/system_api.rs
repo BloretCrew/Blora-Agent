@@ -11,7 +11,7 @@ pub(super) async fn health(instance_id: Option<String>) -> Json<serde_json::Valu
         "protocol_version": 1,
         "status": "ready",
         "instance_id": instance_id,
-        "capabilities": ["sessions.read", "sessions.create", "sessions.search", "sessions.previews", "runs.status", "runs.cancel_by_request", "events.history", "clients.lease", "daemon.atomic_stop", "runs.interrupted", "runs.recovery_checklist", "connector.status", "connector.pair", "connector.reconnect", "connector.unpair", "tui.workspace_routing"],
+        "capabilities": ["sessions.read", "sessions.create", "sessions.search", "sessions.previews", "runs.status", "runs.cancel_by_request", "events.history", "clients.lease", "daemon.atomic_stop", "runs.interrupted", "runs.recovery_checklist", "connector.status", "connector.pair", "connector.reconnect", "connector.unpair", "connector.import", "connector.pause", "tui.workspace_routing"],
     }))
 }
 
@@ -157,6 +157,8 @@ mod tests {
             "connector.pair",
             "connector.reconnect",
             "connector.unpair",
+            "connector.import",
+            "connector.pause",
         ] {
             assert!(
                 capabilities

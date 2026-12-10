@@ -28,6 +28,7 @@ pub(super) enum KeyAction {
     CommitCrewModel,
     OpenCatalog,
     SetupCrew,
+    Connect,
     Login,
 }
 
@@ -48,6 +49,8 @@ pub(super) enum PointerAction {
 pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub dialog: &'a mut Option<view::ProviderDialog>,
     pub add_dialog: &'a mut Option<view::AddProviderDialog>,
+    pub connect_dialog: &'a mut Option<view::ConnectDialog>,
+    pub daemon: Option<&'a crate::daemon_client::DaemonClient>,
     pub onboarding: &'a mut Option<crate::onboarding::Onboarding>,
     pub stack: &'a mut crate::dialogs::DialogStack,
     pub jobs: &'a mut crate::provider_jobs::ProviderJobs,
@@ -88,10 +91,11 @@ pub(super) fn dispatch_pointer(
             *context.add_dialog = Some(context.jobs.open_catalog(context.scope));
         }
         Some(PointerAction::SetupCrew) => {
-            context
-                .stack
-                .activate(crate::dialogs::DialogId::AddProvider);
-            *context.add_dialog = Some(crate::add_provider::open_crewrouter_setup_dialog());
+            // The CrewRouter row is the connection center: not connected opens
+            // the model+remote dialog instead of jumping straight to the wizard.
+            context.stack.activate(crate::dialogs::DialogId::Connect);
+            *context.connect_dialog =
+                Some(crate::connect_wizard::open_connect_dialog(context.daemon));
         }
         Some(PointerAction::Login) => {
             context.stack.activate(crate::dialogs::DialogId::Onboarding);
@@ -339,6 +343,9 @@ pub(super) fn key_action(dialog: &mut view::ProviderDialog, key: KeyCode) -> Key
         KeyCode::Right => dialog.show_models(),
         KeyCode::Up | KeyCode::Down if crew => dialog.move_crew_selection(key == KeyCode::Down),
         KeyCode::Up | KeyCode::Down => dialog.move_selection(key == KeyCode::Down),
+        KeyCode::Tab if crew && dialog.crew_nav == view::CrewNav::Models => {
+            return KeyAction::Connect;
+        }
         KeyCode::Enter => return enter_action(dialog),
         _ => {}
     }
@@ -592,6 +599,52 @@ pub(super) fn refresh_preserving_navigation(
     updated
 }
 
+/// OAuth-only connections are usable when they can reach the gateway now or
+/// refresh their access token; an empty credential needs a fresh login.
+fn crewrouter_oauth_ready(oauth: &blora_crewrouter::OAuthCredential) -> bool {
+    !oauth.access_token.is_empty()
+        || oauth
+            .refresh_token
+            .as_deref()
+            .is_some_and(|token| !token.is_empty())
+}
+
+fn crewrouter_option(
+    connection: Option<&blora_crewrouter::Connection>,
+    error: Option<&str>,
+) -> view::ProviderOption {
+    // Do not synchronously fetch the remote model library here. This function
+    // runs while constructing the modal on the UI thread.
+    if let Some(connection) = connection {
+        let ready = !connection.api_key.is_empty()
+            || connection
+                .oauth
+                .as_ref()
+                .is_some_and(crewrouter_oauth_ready);
+        return view::ProviderOption {
+            id: "crewrouter".to_owned(),
+            display: "CrewRouter".to_owned(),
+            hint: if ready {
+                format!("{} · 已登录", connection.base_url)
+            } else {
+                format!("{} · 需要重新登录", connection.base_url)
+            },
+            available: ready,
+            models: Vec::new(),
+        };
+    }
+    view::ProviderOption {
+        id: "crewrouter".to_owned(),
+        display: "连接 CrewRouter…".to_owned(),
+        hint: match error {
+            Some(error) => format!("CrewRouter 配置不可用：{error}"),
+            None => "配置实例 URL 和 API Key".to_owned(),
+        },
+        available: false,
+        models: Vec::new(),
+    }
+}
+
 /// Built-in list is Bloret PassPort plus any saved vendors. Extra vendors
 /// come from the add-provider wizard.
 pub(super) fn provider_options(
@@ -662,28 +715,13 @@ pub(super) fn provider_options(
         });
     }
     let crewrouter_connection = blora_crewrouter::load_connection();
-    if let Ok(Some(connection)) = crewrouter_connection.as_ref() {
-        // Do not synchronously fetch the remote model library here. This
-        // function runs while constructing the modal on the UI thread.
-        entries.push(view::ProviderOption {
-            id: "crewrouter".to_owned(),
-            display: "CrewRouter".to_owned(),
-            hint: format!("{} · 已连接", connection.base_url),
-            available: true,
-            models: Vec::new(),
-        });
-    } else {
-        let hint = match crewrouter_connection {
-            Err(error) => format!("CrewRouter 配置不可用：{error}"),
-            _ => "配置实例 URL 和 API Key".to_owned(),
-        };
-        entries.push(view::ProviderOption {
-            id: "crewrouter".to_owned(),
-            display: "连接 CrewRouter…".to_owned(),
-            hint,
-            available: false,
-            models: Vec::new(),
-        });
+    match crewrouter_connection.as_ref() {
+        Ok(Some(connection)) => entries.push(crewrouter_option(Some(connection), None)),
+        Ok(None) => entries.push(crewrouter_option(None, None)),
+        Err(error) => {
+            let message = error.to_string();
+            entries.push(crewrouter_option(None, Some(&message)));
+        }
     }
     entries.push(view::ProviderOption {
         id: blora_catalog::ADD_PROVIDER_ID.to_owned(),
@@ -1589,5 +1627,67 @@ mod commit_tests {
         assert!(notice.contains("更新失败"));
         assert_eq!(provider, "old-provider");
         assert_eq!(model, "old-model");
+    }
+}
+
+#[cfg(test)]
+mod crewrouter_option_tests {
+    use super::*;
+
+    fn credential(access: &str, refresh: Option<&str>) -> blora_crewrouter::OAuthCredential {
+        blora_crewrouter::OAuthCredential {
+            client_id: "blora-agent".into(),
+            access_token: access.into(),
+            refresh_token: refresh.map(str::to_owned),
+            expires_at: Some(chrono::Utc::now().timestamp() + 900),
+            scope: blora_crewrouter::DEFAULT_SCOPE.into(),
+            api_key_id: None,
+        }
+    }
+
+    fn connection(
+        api_key: &str,
+        oauth: Option<blora_crewrouter::OAuthCredential>,
+    ) -> blora_crewrouter::Connection {
+        blora_crewrouter::Connection {
+            base_url: "https://crewrouter.example.com".into(),
+            api_key: api_key.into(),
+            key_id: None,
+            oauth,
+        }
+    }
+
+    #[test]
+    fn oauth_only_connection_is_selectable() {
+        let option = crewrouter_option(
+            Some(&connection(
+                "",
+                Some(credential("crh_access", Some("crh_refresh"))),
+            )),
+            None,
+        );
+        assert!(option.available);
+        assert!(option.hint.contains("已登录"), "{}", option.hint);
+    }
+
+    #[test]
+    fn expired_oauth_with_refresh_stays_selectable() {
+        let mut expired = credential("", Some("crh_refresh"));
+        expired.expires_at = Some(chrono::Utc::now().timestamp() - 3600);
+        let option = crewrouter_option(Some(&connection("", Some(expired))), None);
+        assert!(option.available);
+    }
+
+    #[test]
+    fn empty_oauth_credentials_require_relogin() {
+        let option = crewrouter_option(Some(&connection("", Some(credential("", None)))), None);
+        assert!(!option.available);
+        assert!(option.hint.contains("重新登录"), "{}", option.hint);
+    }
+
+    #[test]
+    fn api_key_connection_remains_selectable() {
+        let option = crewrouter_option(Some(&connection("sk-key", None)), None);
+        assert!(option.available);
     }
 }

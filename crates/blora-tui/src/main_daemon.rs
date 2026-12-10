@@ -1275,6 +1275,60 @@ fn apply_tool_window_action(
     }
 }
 
+/// Follow-ups requested by the connection center (open the model wizard,
+/// model library, or start an OAuth login). The Connect dialog stays below so
+/// the user can return to the remote half.
+fn apply_connect_outcome(dialogs: &mut DaemonDialogTargets<'_, '_, '_>) {
+    let Some(outcome) = dialogs
+        .connect_dialog
+        .as_mut()
+        .and_then(|dialog| dialog.outcome.take())
+    else {
+        return;
+    };
+    match outcome {
+        crate::view::ConnectOutcome::OpenModelSetup { browse } => {
+            dialogs
+                .dialog_stack
+                .activate(crate::dialogs::DialogId::Connect);
+            if browse {
+                dialogs
+                    .dialog_stack
+                    .activate(crate::dialogs::DialogId::Provider);
+                let model = dialogs.model.clone();
+                *dialogs.provider_dialog = Some(crate::provider_dialog::open_provider_dialog(
+                    "crewrouter",
+                    &model,
+                    dialogs.logged_in,
+                ));
+                if let Some(dialog) = dialogs.provider_dialog.as_mut() {
+                    dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
+                }
+            } else {
+                dialogs
+                    .dialog_stack
+                    .activate(crate::dialogs::DialogId::AddProvider);
+                *dialogs.add_dialog = Some(crate::add_provider::open_crewrouter_setup_dialog());
+            }
+        }
+        crate::view::ConnectOutcome::Login => {
+            dialogs
+                .dialog_stack
+                .activate(crate::dialogs::DialogId::Connect);
+            dialogs
+                .dialog_stack
+                .activate(crate::dialogs::DialogId::AddProvider);
+            let mut dialog = crate::add_provider::open_crewrouter_setup_dialog();
+            dialog.step = crate::view::AddProviderStep::ApiKey;
+            dialog.auth_mode = crate::view::CrewAuthMode::OAuthDevice;
+            dialogs
+                .provider_jobs
+                .start_oauth(&mut dialog, dialogs.scope);
+            *dialogs.add_dialog = Some(dialog);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DrainResult {
     pub exit: bool,
@@ -1963,12 +2017,14 @@ impl Ui {
                             *dialogs.add_dialog =
                                 Some(dialogs.provider_jobs.open_catalog(dialogs.scope));
                         }
-                        crate::provider_dialog::KeyAction::SetupCrew => {
+                        crate::provider_dialog::KeyAction::SetupCrew
+                        | crate::provider_dialog::KeyAction::Connect => {
                             dialogs
                                 .dialog_stack
-                                .activate(crate::dialogs::DialogId::AddProvider);
-                            *dialogs.add_dialog =
-                                Some(crate::add_provider::open_crewrouter_setup_dialog());
+                                .activate(crate::dialogs::DialogId::Connect);
+                            *dialogs.connect_dialog = Some(
+                                crate::connect_wizard::open_connect_dialog(Some(&daemon.client)),
+                            );
                         }
                         crate::provider_dialog::KeyAction::Login => {
                             dialogs
@@ -2053,9 +2109,10 @@ impl Ui {
                         Some(crate::provider_dialog::PointerAction::SetupCrew) => {
                             dialogs
                                 .dialog_stack
-                                .activate(crate::dialogs::DialogId::AddProvider);
-                            *dialogs.add_dialog =
-                                Some(crate::add_provider::open_crewrouter_setup_dialog());
+                                .activate(crate::dialogs::DialogId::Connect);
+                            *dialogs.connect_dialog = Some(
+                                crate::connect_wizard::open_connect_dialog(Some(&daemon.client)),
+                            );
                         }
                         Some(crate::provider_dialog::PointerAction::Login) => {
                             dialogs
@@ -2265,6 +2322,7 @@ impl Ui {
                         Some(&daemon.client),
                     )
                 {
+                    apply_connect_outcome(&mut dialogs);
                     return;
                 }
                 if crate::connect_wizard::dispatch_pointer(
@@ -2274,6 +2332,7 @@ impl Ui {
                     status,
                     Some(&daemon.client),
                 ) {
+                    apply_connect_outcome(&mut dialogs);
                     return;
                 }
                 if key_for_dialog.is_some() || hit_for_dialog.is_some() {

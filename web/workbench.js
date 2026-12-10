@@ -189,10 +189,18 @@
     });
   }
   function crewRouterConnect(win) {
-    const base = field(win.body, 'CrewRouter 实例地址（HTTPS）', { type: 'url', required: true });
-    const key = field(win.body, 'CrewRouter API Key（已连接时留空可重新验证）', { type: 'password' }); key.autocomplete = 'new-password';
-    note(win.body, '仅保存 CrewRouter API Key；完整模型库和 Key 管理分别需要 models.read、keys.read、keys.write 权限。模型切换会更新所选 Key 的服务端路由队列。');
-    action(win, win.body, '验证并连接', async () => {
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const modelSection = node('section', null, 'ba-window__section');
+    modelSection.append(node('h3', '模型接入'));
+    const remoteSection = node('section', null, 'ba-window__section');
+    remoteSection.append(node('h3', '远程连接'));
+    win.body.append(modelSection, remoteSection);
+
+    // ---- 模型接入 ----
+    const base = field(modelSection, 'CrewRouter 实例地址（HTTPS）', { type: 'url', required: true, value: 'https://crewrouter.com' });
+    const key = field(modelSection, 'CrewRouter API Key（已连接时留空可重新验证）', { type: 'password' }); key.autocomplete = 'new-password';
+    note(modelSection, '仅保存 CrewRouter API Key；完整模型库和 Key 管理分别需要 models.read、keys.read、keys.write 权限。模型切换会更新所选 Key 的服务端路由队列。');
+    action(win, modelSection, '验证并连接', async () => {
       if (!base.reportValidity()) throw new Error('请填写实例地址。');
       if (!key.value) { const existing = await crewRouterConnection(); if (!existing.connected || existing.base_url !== base.value.replace(/\/$/, '')) throw new Error('首次连接或更换实例地址时必须提供 API Key。'); }
       const url = new URL(base.value); if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) throw new Error('远程 CrewRouter 必须使用 HTTPS。');
@@ -201,7 +209,70 @@
       finally { key.value = ''; }
       await win.close(true); open('crewrouter-models');
     }, true);
+
+    const oauthStatus = note(modelSection, '或用 CrewRouter 登录：一次授权同时启用模型调用与远程连接。');
+    button(modelSection, '用 CrewRouter 登录', async () => {
+      const baseValue = (base.value || 'https://crewrouter.com').trim();
+      oauthStatus.textContent = '正在申请设备码…';
+      let device;
+      try { device = await post('/api/crewrouter/oauth/device', { base_url: baseValue }); }
+      catch (err) { oauthStatus.textContent = `申请设备码失败：${err.message || err}`; return; }
+      oauthStatus.textContent = `请在浏览器打开 ${device.verification_uri}，用户码 ${device.user_code}（等待授权…）`;
+      try { window.open(device.verification_uri_complete || device.verification_uri, '_blank', 'noopener'); } catch {}
+      let interval = Math.max(1, Number(device.interval) || 5);
+      const deadline = Date.now() + Math.min(Number(device.expires_in) || 600, 900) * 1000;
+      while (Date.now() < deadline) {
+        await wait(interval * 1000);
+        let result;
+        try { result = await post('/api/crewrouter/oauth/poll', { base_url: baseValue, device }); }
+        catch (err) { oauthStatus.textContent = `轮询授权失败：${err.message || err}`; return; }
+        if (result.status === 'slow_down') { interval += 5; continue; }
+        if (result.status === 'authorized') {
+          if (result.connector_error) {
+            oauthStatus.textContent = `模型已登录，但远程连接未能建立：${result.connector_error}`;
+            return;
+          }
+          await win.close(true); open('crewrouter-models');
+          return;
+        }
+      }
+      oauthStatus.textContent = '设备码已过期，请重新点击登录。';
+    });
+    crewRouterConnection().then(existing => {
+      if (existing.connected) oauthStatus.textContent = `已登录：${existing.base_url}${existing.has_api_key ? '（API Key）' : '（OAuth）'}`;
+    }).catch(() => {});
     win.onClose = () => { key.value = ''; };
+
+    // ---- 远程连接 ----
+    const remoteStatus = note(remoteSection, '正在读取连接器状态…');
+    const refreshRemote = async () => {
+      try {
+        const snap = await bridge().api('/api/connector/status', { silent: true });
+        remoteStatus.textContent = snap.paired
+          ? `状态：${snap.state} · ${snap.name || '未命名'} · ${snap.connected ? '在线' : '离线'}`
+          : '未配对';
+      } catch (err) {
+        remoteStatus.textContent = `连接器状态不可用：${err.message || err}`;
+      }
+    };
+    button(remoteSection, '立即重连', async () => {
+      try { await post('/api/connector/reconnect', {}); } catch (err) { throw new Error(`重连失败：${err.message || err}`); }
+      await refreshRemote();
+    });
+    button(remoteSection, '离线（保留凭据）', async () => {
+      try { await post('/api/connector/pause', {}); } catch (err) { throw new Error(`离线失败：${err.message || err}`); }
+      await refreshRemote();
+    });
+    const pairServer = field(remoteSection, '配对服务端地址（高级）', { value: 'https://crewrouter.com' });
+    const pairCode = field(remoteSection, '配对码（高级）', {});
+    button(remoteSection, '使用配对码连接（高级）', async () => {
+      if (!pairCode.value.trim()) throw new Error('请输入配对码。');
+      try { await post('/api/connector/pair', { server: pairServer.value.trim(), code: pairCode.value.trim() }); }
+      catch (err) { throw new Error(`配对失败：${err.message || err}`); }
+      pairCode.value = '';
+      await refreshRemote();
+    });
+    refreshRemote();
   }
   function crewRouterModels(win) {
     const search = field(win.body, '搜索模型', { placeholder: '输入名称或模型 ID' });

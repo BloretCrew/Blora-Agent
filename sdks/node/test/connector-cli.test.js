@@ -314,3 +314,103 @@ test("start stops immediately when token is revoked (HTTP 401 or WS 1008)", asyn
   assert.equal(attempts, 1, "401 must not trigger reconnect");
   assert.ok(io401.allText().includes("401"));
 });
+
+function makeConnectorDaemon() {
+  const calls = [];
+  return {
+    capabilities: [
+      "sessions.read", "sessions.create", "runs.status", "events.history",
+      "runs.cancel_by_request", "connector.status", "connector.pair",
+      "connector.reconnect", "connector.pause", "connector.unpair",
+    ],
+    calls,
+    async listSessions() { return []; },
+    async connectorStatus() { calls.push(["status"]); return { paired: true, state: "online", connectorId: "conn_daemon", name: "box" }; },
+    async connectorPair(server, code, name) {
+      calls.push(["pair", server, code, name]);
+      return { paired: true, state: "connecting", connectorId: "conn_daemon", name };
+    },
+    async connectorReconnect() { calls.push(["reconnect"]); return { paired: true, state: "connecting", connectorId: "conn_daemon" }; },
+    async connectorPause() { calls.push(["pause"]); return { paired: true, state: "offline", connectorId: "conn_daemon" }; },
+    async connectorUnpair() { calls.push(["unpair"]); return { paired: false, state: "unpaired" }; },
+    close() {},
+  };
+}
+
+test("daemon-managed connector commands take precedence over the Node host", async t => {
+  const home = await mkdtemp(join(tmpdir(), "blora-conn-daemon-first-"));
+  t.after(() => rm(home, { force: true, recursive: true }));
+  const env = { HOME: home };
+  const daemon = makeConnectorDaemon();
+
+  let fetched = false;
+  const pairIo = makeIo();
+  const pairCode = await runCli([
+    "pair", "--server", "https://crew.example.com", "--code", "CODE-1",
+  ], {
+    env,
+    stdout: pairIo.stdout,
+    stderr: pairIo.stderr,
+    connectDaemon: async () => daemon,
+    fetchImpl: async () => {
+      fetched = true;
+      throw new Error("standalone pairing must not run");
+    },
+  });
+  assert.equal(pairCode, 0);
+  assert.equal(fetched, false);
+  assert.equal(daemon.calls[0][0], "pair");
+  assert.equal(daemon.calls[0][1], "https://crew.example.com");
+  assert.equal(daemon.calls[0][2], "CODE-1");
+
+  const statusIo = makeIo();
+  assert.equal(await runCli(["status"], {
+    env, stdout: statusIo.stdout, stderr: statusIo.stderr,
+    connectDaemon: async () => daemon,
+  }), 0);
+  assert.ok(daemon.calls.some(call => call[0] === "status"));
+  assert.ok(statusIo.allText().includes("Daemon 托管"), statusIo.allText());
+
+  const stopIo = makeIo();
+  assert.equal(await runCli(["stop"], {
+    env, stdout: stopIo.stdout, stderr: stopIo.stderr,
+    connectDaemon: async () => daemon,
+  }), 0);
+  assert.ok(daemon.calls.some(call => call[0] === "pause"));
+  assert.ok(stopIo.allText().includes("凭据保留"), stopIo.allText());
+
+  const logoutIo = makeIo();
+  assert.equal(await runCli(["logout"], {
+    env, stdout: logoutIo.stdout, stderr: logoutIo.stderr,
+    connectDaemon: async () => daemon,
+  }), 0);
+  assert.ok(daemon.calls.some(call => call[0] === "unpair"));
+});
+
+test("start delegates to the daemon connector when supported", async t => {
+  const home = await mkdtemp(join(tmpdir(), "blora-conn-start-daemon-"));
+  t.after(() => rm(home, { force: true, recursive: true }));
+  const env = {
+    HOME: home,
+    BLORA_CONNECTOR_TOKEN: "crc_daemon_first_secret_123",
+    BLORA_CONNECTOR_ID: "conn_daemon",
+    BLORA_CONNECTOR_WS_URL: "ws://127.0.0.1:1/api/connectors/ws",
+  };
+  const daemon = makeConnectorDaemon();
+  let wsAttempted = false;
+  const io = makeIo();
+  const code = await runCli(["start"], {
+    env,
+    stdout: io.stdout,
+    stderr: io.stderr,
+    connectDaemon: async () => daemon,
+    connectWs: async () => {
+      wsAttempted = true;
+      throw new Error("must not start a second connector host");
+    },
+  });
+  assert.equal(code, 0);
+  assert.equal(wsAttempted, false);
+  assert.ok(daemon.calls.some(call => call[0] === "reconnect"));
+  assert.ok(io.allText().includes("Daemon 托管"), io.allText());
+});

@@ -19,6 +19,24 @@ This document specifies the wire protocol between a Blora local connector (`@blo
 
 ---
 
+### 1.1 Hosting modes
+
+- **Daemon-hosted (default)**: `blora daemon` owns `connector.json` and the WebSocket. `blora connect start|stop|status|logout|pair` and the TUI `/connect` dialog call the Daemon's `/api/connector/*` endpoints (`status`, `pair`, `reconnect`, `import`, `pause`, `unpair`). `stop` pauses the socket but keeps credentials; `logout`/unpair deletes the file.
+- **Standalone fallback**: the npm package's Node connector (`sdks/node/connector-cli`) runs only when the native binary or Daemon is unavailable (for example Windows without discovery). It speaks the same protocol and shares the same `connector.json`, so running both hosts for one connector would fight over the relay session.
+
+### 1.2 OAuth enrollment (no pairing code)
+
+`blora connect login` performs one OAuth device authorization and then registers the machine:
+
+```http
+POST /api/user/connectors/enroll
+Authorization: Bearer crh_...
+{"name": "...", "platform": "linux", "version": "0.1.0", "previousConnectorId": "conn_..."}
+→ 200 {"connectorId": "conn_...", "token": "crc_...", "wsUrl": "wss://.../api/connectors/ws", "replacedConnectorId": "conn_..." | null}
+```
+
+The raw `crc_` token appears only in this response. The connector is bound to the OAuth authorization: revoking the app authorization rejects new WebSocket upgrades and the relay disconnects existing sessions. `previousConnectorId` lets a re-login rotate the same device instead of creating a duplicate; the Daemon applies the credentials through `POST /api/connector/import`.
+
 ## 2. Authentication & Pairing
 
 ### 2.1 Pairing (HTTP)

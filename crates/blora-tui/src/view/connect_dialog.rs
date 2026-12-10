@@ -4,7 +4,8 @@
 //! CrewRouter connector wizard dialog state and rendering.
 
 use super::{
-    ConnectAction, HitMap, contains, dialog_outer, ellipsize, paint_dialog_frame, split_n_rows,
+    ConnectAction, HitMap, contains, dialog_outer, ellipsize, paint_dialog_frame, spinner,
+    split_n_rows,
 };
 use crate::theme::Theme;
 use ratatui::Frame;
@@ -24,10 +25,28 @@ pub enum ConnectWizardStep {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectOverviewActionId {
+    Login,
+    ModelSetup,
+    BrowseModels,
+    ModelDisconnect,
     Pair,
     Reconnect,
     Refresh,
     Unpair,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectSection {
+    Model,
+    Remote,
+}
+
+/// Requested follow-up that the caller performs after the Connect dialog
+/// handled a key or click (the dialog itself does not start other dialogs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectOutcome {
+    OpenModelSetup { browse: bool },
+    Login,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +62,15 @@ pub struct ConnectDialog {
     pub server_input: String,
     pub code_input: String,
     pub name_input: String,
+    pub section: ConnectSection,
     pub selected_action: usize,
+    pub selected_model_action: usize,
+    pub model_connected: bool,
+    pub model_base_url: Option<String>,
+    pub model_has_api_key: bool,
+    pub model_has_oauth: bool,
+    pub model_needs_login: bool,
+    pub outcome: Option<ConnectOutcome>,
     pub paired: bool,
     pub state: String,
     pub connected: bool,
@@ -64,8 +91,51 @@ pub struct ConnectDialog {
 }
 
 impl ConnectDialog {
+    /// Actions shown for the model half of the connection center.
     #[must_use]
-    pub fn action_items(&self) -> Vec<ConnectOverviewItem> {
+    pub fn model_action_items(&self) -> Vec<ConnectOverviewItem> {
+        if !self.model_connected {
+            vec![
+                ConnectOverviewItem {
+                    id: ConnectOverviewActionId::Login,
+                    label: "用 CrewRouter 登录",
+                    hint: "一次登录同时启用模型调用与远程连接",
+                },
+                ConnectOverviewItem {
+                    id: ConnectOverviewActionId::ModelSetup,
+                    label: "使用 API Key 配置模型",
+                    hint: "仅接入模型（高级）",
+                },
+            ]
+        } else {
+            vec![
+                ConnectOverviewItem {
+                    id: ConnectOverviewActionId::BrowseModels,
+                    label: "浏览模型库",
+                    hint: "查看并切换 CrewRouter 模型",
+                },
+                ConnectOverviewItem {
+                    id: ConnectOverviewActionId::ModelSetup,
+                    label: "更换 API Key / 重新配置",
+                    hint: "重新执行模型接入向导",
+                },
+                ConnectOverviewItem {
+                    id: ConnectOverviewActionId::Login,
+                    label: "重新用 CrewRouter 登录",
+                    hint: "刷新 OAuth 登录与远程连接",
+                },
+                ConnectOverviewItem {
+                    id: ConnectOverviewActionId::ModelDisconnect,
+                    label: "断开模型接入",
+                    hint: "删除 crewrouter.json",
+                },
+            ]
+        }
+    }
+
+    /// Actions shown for the remote-connector half.
+    #[must_use]
+    pub fn remote_action_items(&self) -> Vec<ConnectOverviewItem> {
         if self.paired {
             let reconnect_label = if self.connected {
                 "重新连接"
@@ -110,26 +180,89 @@ impl ConnectDialog {
         }
     }
 
+    /// Actions of the currently focused section.
+    #[must_use]
+    pub fn action_items(&self) -> Vec<ConnectOverviewItem> {
+        match self.section {
+            ConnectSection::Model => self.model_action_items(),
+            ConnectSection::Remote => self.remote_action_items(),
+        }
+    }
+
+    #[must_use]
+    pub fn selected_in_section(&self) -> usize {
+        match self.section {
+            ConnectSection::Model => self.selected_model_action,
+            ConnectSection::Remote => self.selected_action,
+        }
+    }
+
+    pub fn toggle_section(&mut self) {
+        self.section = match self.section {
+            ConnectSection::Model => ConnectSection::Remote,
+            ConnectSection::Remote => ConnectSection::Model,
+        };
+    }
+
     pub fn move_selection(&mut self, down: bool) {
         let max_idx = self.action_items().len().saturating_sub(1);
-        self.selected_action = if down {
-            self.selected_action.saturating_add(1).min(max_idx)
+        let selected = self.selected_in_section();
+        let next = if down {
+            selected.saturating_add(1).min(max_idx)
         } else {
-            self.selected_action.saturating_sub(1)
+            selected.saturating_sub(1)
         };
+        match self.section {
+            ConnectSection::Model => self.selected_model_action = next,
+            ConnectSection::Remote => self.selected_action = next,
+        }
     }
 
     pub fn clamp_selection(&mut self) {
         let max_idx = self.action_items().len().saturating_sub(1);
-        if self.selected_action > max_idx {
-            self.selected_action = max_idx;
+        match self.section {
+            ConnectSection::Model => {
+                if self.selected_model_action > max_idx {
+                    self.selected_model_action = max_idx;
+                }
+            }
+            ConnectSection::Remote => {
+                if self.selected_action > max_idx {
+                    self.selected_action = max_idx;
+                }
+            }
         }
     }
 }
 
-fn status_badge(dialog: &ConnectDialog, theme: &Theme) -> (&'static str, String, Style) {
+fn model_status(dialog: &ConnectDialog, theme: &Theme) -> (&'static str, String, Style) {
+    if !dialog.model_connected {
+        return ("○", "未登录".to_owned(), theme.mute());
+    }
+    if dialog.model_needs_login {
+        return ("●", "需要重新登录".to_owned(), theme.fg(theme.rose));
+    }
+    let auth = if dialog.model_has_api_key {
+        "API Key"
+    } else if dialog.model_has_oauth {
+        "OAuth"
+    } else {
+        "凭据"
+    };
+    (
+        "●",
+        format!(
+            "已登录 · {} · {auth}",
+            dialog.model_base_url.as_deref().unwrap_or("-")
+        ),
+        theme.fg(theme.sage),
+    )
+}
+
+fn status_badge(dialog: &ConnectDialog, theme: &Theme, tick: u64) -> (&'static str, String, Style) {
+    let spin = spinner(tick).to_string();
     if dialog.busy {
-        return ("◐", "正在与服务端通信...".to_owned(), theme.fg(theme.amber));
+        return ("✦", "正在与服务端通信...".to_owned(), theme.fg(theme.amber));
     }
     match dialog.state.as_str() {
         "online" => (
@@ -138,13 +271,16 @@ fn status_badge(dialog: &ConnectDialog, theme: &Theme) -> (&'static str, String,
             theme.fg(theme.sage),
         ),
         "connecting" => (
-            "◐",
-            "正在连接 CrewRouter...".to_owned(),
+            "✦",
+            format!("{spin} 正在连接 CrewRouter..."),
             theme.fg(theme.amber),
         ),
         "reconnecting" => (
-            "◐",
-            format!("重连中 (第 {} 次尝试)...", dialog.reconnect_attempt.max(1)),
+            "✦",
+            format!(
+                "{spin} 重连中 (第 {} 次尝试)...",
+                dialog.reconnect_attempt.max(1)
+            ),
             theme.fg(theme.amber),
         ),
         "revoked" => (
@@ -157,7 +293,7 @@ fn status_badge(dialog: &ConnectDialog, theme: &Theme) -> (&'static str, String,
         _ => {
             if dialog.paired {
                 (
-                    "◐",
+                    "✦",
                     "已配对 · 等待后台上线".to_owned(),
                     theme.fg(theme.amber),
                 )
@@ -302,13 +438,18 @@ pub(crate) fn render_connect_dialog(
     dialog: &ConnectDialog,
     pointer: Option<(u16, u16)>,
     theme: &Theme,
+    tick: u64,
 ) -> HitMap {
     let mut hits = HitMap::default();
     let compact_width = 74.clamp(56, area.width.saturating_sub(4).max(56));
     let has_message = dialog.error.is_some() || dialog.notice.is_some();
+    let active_items = match dialog.section {
+        ConnectSection::Model => dialog.model_action_items().len(),
+        ConnectSection::Remote => dialog.remote_action_items().len(),
+    } as u16;
     let compact_height = match dialog.step {
         ConnectWizardStep::Overview => {
-            let base = if dialog.paired { 17 } else { 15 };
+            let base = 15 + active_items;
             if has_message { base + 2 } else { base }
         }
         ConnectWizardStep::PairServer
@@ -362,139 +503,107 @@ pub(crate) fn render_connect_dialog(
 
     match dialog.step {
         ConnectWizardStep::Overview => {
-            let (dot, badge_text, badge_style) = status_badge(dialog, theme);
-            if let Some(&r) = rows.get(row_idx) {
-                write_line(
-                    frame,
-                    Line::from(vec![
-                        Span::styled(" 状态: ", theme.mute()),
-                        Span::styled(format!("{dot} "), badge_style),
-                        Span::styled(ellipsize(&badge_text, max_text_width), badge_style),
-                    ]),
-                    r,
-                );
-                row_idx += 1;
-            }
-            if let Some(&r) = rows.get(row_idx) {
-                let daemon_note = if dialog.daemon_attached {
-                    "已内置于后台服务，运行期间自动保持在线"
-                } else {
-                    "本地直连模式（需使用后台服务才可自动保持在线）"
-                };
-                write_line(
-                    frame,
-                    Line::from(vec![
-                        Span::styled(" 模式: ", theme.mute()),
-                        Span::styled(
-                            ellipsize(daemon_note, max_text_width),
-                            theme.fg(theme.text_dim),
-                        ),
-                    ]),
-                    r,
-                );
-                row_idx += 1;
-            }
-            if dialog.paired {
-                if let Some(&r) = rows.get(row_idx) {
-                    let identity = format!(
-                        "{} ({})",
-                        dialog.connector_name.as_deref().unwrap_or("-"),
-                        dialog.token_preview.as_deref().unwrap_or("<none>")
-                    );
+            let render_action_row =
+                |frame: &mut Frame<'_>, rect: Rect, idx: usize, item: &ConnectOverviewItem| {
+                    let selected = idx == dialog.selected_in_section();
+                    let hovered = pointer.is_some_and(|(col, row)| contains(rect, col, row));
+                    if selected || hovered {
+                        frame.render_widget(
+                            Block::default().style(Style::default().bg(theme.bg_select)),
+                            rect,
+                        );
+                    }
+                    let marker = if selected || hovered { "❯" } else { " " };
                     write_line(
                         frame,
                         Line::from(vec![
-                            Span::styled(" 设备: ", theme.mute()),
+                            Span::styled(format!("   {marker} "), theme.fg(theme.rose)),
                             Span::styled(
-                                ellipsize(&identity, max_text_width),
-                                theme.fg(theme.text),
+                                item.label.to_owned(),
+                                if selected {
+                                    theme.fg(theme.text)
+                                } else {
+                                    theme.fg(theme.text_dim)
+                                },
                             ),
+                            Span::styled("  ", theme.mute()),
+                            Span::styled(ellipsize(item.hint, max_text_width / 2), theme.mute()),
                         ]),
-                        r,
-                    );
-                    row_idx += 1;
-                }
-                if let Some(&r) = rows.get(row_idx) {
-                    let server_text = dialog.server_url.as_deref().unwrap_or("-");
-                    write_line(
-                        frame,
-                        Line::from(vec![
-                            Span::styled(" 地址: ", theme.mute()),
-                            Span::styled(
-                                ellipsize(server_text, max_text_width),
-                                theme.fg(theme.text_dim),
-                            ),
-                        ]),
-                        r,
-                    );
-                    row_idx += 1;
-                }
-                if let Some(hb) = dialog.last_heartbeat_at.as_deref()
-                    && let Some(&r) = rows.get(row_idx)
-                {
-                    write_line(
-                        frame,
-                        Line::from(vec![
-                            Span::styled(" 心跳: ", theme.mute()),
-                            Span::styled(ellipsize(hb, max_text_width), theme.mute()),
-                        ]),
-                        r,
-                    );
-                    row_idx += 1;
-                }
-            } else if let Some(&r) = rows.get(row_idx) {
-                write_line(
-                    frame,
-                    Line::from(vec![
-                        Span::styled(" 提示: ", theme.mute()),
-                        Span::styled(
-                            ellipsize(
-                                "在 CrewRouter 网页端生成配对码后即可完成连接",
-                                max_text_width,
-                            ),
-                            theme.fg(theme.text_dim),
-                        ),
-                    ]),
-                    r,
-                );
-                row_idx += 1;
-            }
-
-            row_idx += 1; // spacer
-
-            for (idx, item) in dialog.action_items().into_iter().enumerate() {
-                let Some(&rect) = rows.get(row_idx) else {
-                    break;
-                };
-                row_idx += 1;
-                let selected = idx == dialog.selected_action;
-                let hovered = pointer.is_some_and(|(col, row)| contains(rect, col, row));
-                if selected || hovered {
-                    frame.render_widget(
-                        Block::default().style(Style::default().bg(theme.bg_select)),
                         rect,
                     );
+                };
+
+            let header_focus = |focused: bool| {
+                if focused {
+                    theme.fg(theme.text)
+                } else {
+                    theme.fg(theme.text_dim)
                 }
-                let marker = if selected || hovered { "❯" } else { " " };
+            };
+
+            // Model half.
+            let (m_dot, m_text, m_style) = model_status(dialog, theme);
+            if let Some(&r) = rows.get(row_idx) {
                 write_line(
                     frame,
                     Line::from(vec![
-                        Span::styled(format!(" {marker} "), theme.fg(theme.rose)),
                         Span::styled(
-                            item.label.to_owned(),
-                            if selected {
-                                theme.fg(theme.text)
-                            } else {
-                                theme.fg(theme.text_dim)
-                            },
+                            " 模型接入  ",
+                            header_focus(dialog.section == ConnectSection::Model),
                         ),
-                        Span::styled("  ", theme.mute()),
-                        Span::styled(ellipsize(item.hint, max_text_width / 2), theme.mute()),
+                        Span::styled(format!("{m_dot} "), m_style),
+                        Span::styled(
+                            ellipsize(&m_text, max_text_width.saturating_sub(12)),
+                            m_style,
+                        ),
                     ]),
-                    rect,
+                    r,
                 );
-                hits.connect_actions
-                    .push((rect, ConnectAction::OverviewRow(idx)));
+                row_idx += 1;
+            }
+            if dialog.section == ConnectSection::Model {
+                for (idx, item) in dialog.model_action_items().into_iter().enumerate() {
+                    let Some(&rect) = rows.get(row_idx) else {
+                        break;
+                    };
+                    row_idx += 1;
+                    render_action_row(frame, rect, idx, &item);
+                    hits.connect_actions
+                        .push((rect, ConnectAction::OverviewRow(idx)));
+                }
+            }
+            row_idx += 1; // spacer
+
+            // Remote half.
+            let (dot, badge_text, badge_style) = status_badge(dialog, theme, tick);
+            if let Some(&r) = rows.get(row_idx) {
+                write_line(
+                    frame,
+                    Line::from(vec![
+                        Span::styled(
+                            " 远程连接  ",
+                            header_focus(dialog.section == ConnectSection::Remote),
+                        ),
+                        Span::styled(format!("{dot} "), badge_style),
+                        Span::styled(
+                            ellipsize(&badge_text, max_text_width.saturating_sub(12)),
+                            badge_style,
+                        ),
+                    ]),
+                    r,
+                );
+                row_idx += 1;
+            }
+            if dialog.section == ConnectSection::Remote {
+                for (idx, item) in dialog.remote_action_items().into_iter().enumerate() {
+                    let Some(&rect) = rows.get(row_idx) else {
+                        break;
+                    };
+                    row_idx += 1;
+                    render_action_row(frame, rect, idx, &item);
+                    hits.connect_actions
+                        .push((rect, ConnectAction::OverviewRow(idx)));
+                }
             }
         }
         ConnectWizardStep::PairServer => {

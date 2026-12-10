@@ -117,7 +117,7 @@ fn passport_provider(user_token: &str) -> Option<Box<dyn Provider>> {
 fn one(kind: &str) -> Box<dyn Provider> {
     if kind.eq_ignore_ascii_case("crewrouter") {
         if let Ok(Some(connection)) = blora_crewrouter::load_connection() {
-            return Box::new(CrewRouterProvider { connection });
+            return Box::new(CrewRouterProvider::new(connection));
         }
         return Box::new(InvalidCrewRouterProvider);
     }

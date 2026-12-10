@@ -186,4 +186,107 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: GithubCommands,
     },
+    /// Connect CrewRouter: one login enables model calls and remote access.
+    Connect {
+        #[command(subcommand)]
+        command: ConnectCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ConnectCommands {
+    /// Sign in with a device code; configures model calls and the remote connector.
+    Login {
+        /// CrewRouter origin (default: current connection or https://crewrouter.com).
+        #[arg(long)]
+        server: Option<String>,
+        /// Connector display name (default: hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// Only authorize model access, without the remote connector.
+        #[arg(long)]
+        model_only: bool,
+    },
+    /// Show model and remote connection status.
+    Status,
+    /// Reconnect the daemon-managed connector.
+    Start,
+    /// Take the remote connection offline, keeping credentials.
+    Stop,
+    /// Revoke the connector and delete both local configs.
+    Logout,
+    /// Pair with a one-time code (deprecated; prefer `login`).
+    Pair {
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        code: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::{Cli, Commands, ConnectCommands};
+    use clap::Parser;
+
+    #[test]
+    fn parses_connect_login_flags() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "connect",
+            "login",
+            "--server",
+            "https://crew.example.com",
+            "--name",
+            "box",
+            "--model-only",
+        ])
+        .unwrap();
+        let Some(Commands::Connect {
+            command:
+                ConnectCommands::Login {
+                    server,
+                    name,
+                    model_only,
+                },
+        }) = cli.command
+        else {
+            panic!("expected connect login");
+        };
+        assert_eq!(server.as_deref(), Some("https://crew.example.com"));
+        assert_eq!(name.as_deref(), Some("box"));
+        assert!(model_only);
+    }
+
+    #[test]
+    fn parses_connect_lifecycle_commands() {
+        for text in ["status", "start", "stop", "logout"] {
+            let cli = Cli::try_parse_from(["blora", "connect", text]).unwrap();
+            assert!(matches!(cli.command, Some(Commands::Connect { .. })));
+        }
+        let cli = Cli::try_parse_from([
+            "blora",
+            "connect",
+            "pair",
+            "--server",
+            "https://crew.example.com",
+            "--code",
+            "123456",
+        ])
+        .unwrap();
+        let Some(Commands::Connect {
+            command: ConnectCommands::Pair { code, .. },
+        }) = cli.command
+        else {
+            panic!("expected connect pair");
+        };
+        assert_eq!(code, "123456");
+    }
+
+    #[test]
+    fn connect_pair_requires_code() {
+        assert!(Cli::try_parse_from(["blora", "connect", "pair"]).is_err());
+    }
 }

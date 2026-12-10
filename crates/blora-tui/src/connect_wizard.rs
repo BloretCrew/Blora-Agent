@@ -5,7 +5,9 @@
 
 use super::daemon_client::{ConnectorStatus, DaemonClient, DaemonClientError};
 use super::dialogs::DialogId;
-use super::view::{ConnectAction, ConnectDialog, ConnectOverviewActionId, ConnectWizardStep, Hit};
+use super::view::{
+    ConnectAction, ConnectDialog, ConnectOutcome, ConnectOverviewActionId, ConnectWizardStep, Hit,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -110,6 +112,85 @@ fn read_config_file(config_path: &Path) -> Result<Option<ConnectorConfigFile>, S
     Ok(Some(parsed))
 }
 
+pub(super) fn local_hostname() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "blora-workstation".to_owned())
+}
+
+/// Connector already registered on this machine, used to replace instead of
+/// duplicating the device on the next login.
+pub(super) fn existing_connector_id() -> Option<String> {
+    read_config_file(&resolve_config_path())
+        .ok()
+        .flatten()
+        .and_then(|config| config.connector_id)
+        .filter(|id| !id.is_empty())
+}
+
+fn write_connector_config(
+    server: &str,
+    name: &str,
+    enrollment: &blora_crewrouter::ConnectorEnrollment,
+) -> Result<(), String> {
+    let path = resolve_config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("创建配置目录失败: {err}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let config = ConnectorConfigFile {
+        server: Some(server.to_owned()),
+        ws_url: Some(enrollment.ws_url.clone()),
+        connector_id: Some(enrollment.connector_id.clone()),
+        name: Some(name.to_owned()),
+        token: Some(enrollment.token.clone()),
+        paired_at: Some(chrono::Utc::now().to_rfc3339()),
+    };
+    let mut payload =
+        serde_json::to_string_pretty(&config).map_err(|err| format!("序列化配置失败: {err}"))?;
+    payload.push('\n');
+    fs::write(&path, payload).map_err(|err| format!("写入配置失败: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("设置 0600 权限失败: {err}"))?;
+    }
+    Ok(())
+}
+
+/// Persist connector credentials obtained from an OAuth enrollment. Prefer the
+/// daemon (it owns `connector.json` and the WebSocket); without a daemon write
+/// the file directly so a later daemon start picks it up.
+pub(super) fn import_enrollment(
+    client: Option<&DaemonClient>,
+    server: &str,
+    enrollment: &blora_crewrouter::ConnectorEnrollment,
+) -> Result<String, String> {
+    if let Some(client) = client {
+        let snapshot = client
+            .connector_import(
+                server,
+                &enrollment.connector_id,
+                &enrollment.token,
+                Some(&enrollment.ws_url),
+                Some(&local_hostname()),
+            )
+            .map_err(|err| connector_error_text(&err))?;
+        return Ok(if snapshot.connected {
+            format!("远程连接已建立（{}）", snapshot.state)
+        } else {
+            format!("连接器已注册，后台服务正在连接（{}）", snapshot.state)
+        });
+    }
+    write_connector_config(server, &local_hostname(), enrollment)?;
+    Ok("远程连接配置已保存；启动后台服务（blora daemon start）后生效".to_owned())
+}
+
 pub(super) fn open_connect_dialog(client: Option<&DaemonClient>) -> ConnectDialog {
     let config_path = resolve_config_path();
     let mut dialog = ConnectDialog {
@@ -117,7 +198,15 @@ pub(super) fn open_connect_dialog(client: Option<&DaemonClient>) -> ConnectDialo
         server_input: "https://crewrouter.com".to_owned(),
         code_input: String::new(),
         name_input: String::new(),
+        section: crate::view::ConnectSection::Model,
         selected_action: 0,
+        selected_model_action: 0,
+        model_connected: false,
+        model_base_url: None,
+        model_has_api_key: false,
+        model_has_oauth: false,
+        model_needs_login: false,
+        outcome: None,
         paired: false,
         state: "unpaired".to_owned(),
         connected: false,
@@ -136,8 +225,44 @@ pub(super) fn open_connect_dialog(client: Option<&DaemonClient>) -> ConnectDialo
         fullscreen: false,
         minimized: false,
     };
+    refresh_model_state(&mut dialog);
     refresh_connect_dialog(&mut dialog, client);
     dialog
+}
+
+/// Mirror `crewrouter.json` into the dialog's model half.
+pub(super) fn refresh_model_state(dialog: &mut ConnectDialog) {
+    match blora_crewrouter::load_connection() {
+        Ok(Some(connection)) => {
+            dialog.model_connected = true;
+            dialog.model_base_url = Some(connection.base_url);
+            dialog.model_has_api_key = !connection.api_key.is_empty();
+            dialog.model_has_oauth = connection.oauth.is_some();
+            dialog.model_needs_login = connection.api_key.is_empty()
+                && connection.oauth.as_ref().is_none_or(|oauth| {
+                    oauth.access_token.is_empty()
+                        && oauth
+                            .refresh_token
+                            .as_deref()
+                            .is_none_or(|token| token.is_empty())
+                });
+        }
+        Ok(None) => {
+            dialog.model_connected = false;
+            dialog.model_base_url = None;
+            dialog.model_has_api_key = false;
+            dialog.model_has_oauth = false;
+            dialog.model_needs_login = false;
+        }
+        Err(error) => {
+            dialog.model_connected = false;
+            dialog.model_needs_login = false;
+            if dialog.error.is_none() {
+                dialog.error = Some(format!("读取 CrewRouter 模型配置失败：{error}"));
+            }
+        }
+    }
+    dialog.clamp_selection();
 }
 
 pub(super) fn apply_connector_status(dialog: &mut ConnectDialog, snap: &ConnectorStatus) {
@@ -267,11 +392,34 @@ fn execute_overview_action(
     let Some(item) = items.get(idx).copied() else {
         return;
     };
-    dialog.selected_action = idx;
+    match dialog.section {
+        crate::view::ConnectSection::Model => dialog.selected_model_action = idx,
+        crate::view::ConnectSection::Remote => dialog.selected_action = idx,
+    }
     dialog.error = None;
     dialog.notice = None;
 
     match item.id {
+        ConnectOverviewActionId::Login => {
+            dialog.outcome = Some(ConnectOutcome::Login);
+        }
+        ConnectOverviewActionId::ModelSetup => {
+            dialog.outcome = Some(ConnectOutcome::OpenModelSetup { browse: false });
+        }
+        ConnectOverviewActionId::BrowseModels => {
+            dialog.outcome = Some(ConnectOutcome::OpenModelSetup { browse: true });
+        }
+        ConnectOverviewActionId::ModelDisconnect => match blora_crewrouter::remove_connection() {
+            Ok(()) => {
+                refresh_model_state(dialog);
+                let msg = "已断开 CrewRouter 模型接入".to_owned();
+                dialog.notice = Some(msg.clone());
+                *status = msg;
+            }
+            Err(error) => {
+                dialog.error = Some(format!("断开模型接入失败：{error}"));
+            }
+        },
         ConnectOverviewActionId::Pair => {
             if client.is_some_and(|client| !client.supports("connector.pair")) {
                 dialog.error = Some(unsupported_connector_message());
@@ -338,7 +486,7 @@ fn advance_wizard_step(
 ) {
     match dialog.step {
         ConnectWizardStep::Overview => {
-            execute_overview_action(dialog, dialog.selected_action, status, client);
+            execute_overview_action(dialog, dialog.selected_in_section(), status, client);
         }
         ConnectWizardStep::PairServer => match validate_server_url(&dialog.server_input) {
             Ok(normalized) => {
@@ -457,8 +605,14 @@ pub(super) fn dispatch_key(
                 dialog.move_selection(true);
                 true
             }
+            KeyCode::Tab | KeyCode::BackTab => {
+                dialog.toggle_section();
+                dialog.clamp_selection();
+                dialog.error = None;
+                true
+            }
             KeyCode::Enter => {
-                execute_overview_action(dialog, dialog.selected_action, status, client);
+                execute_overview_action(dialog, dialog.selected_in_section(), status, client);
                 true
             }
             _ => true,
@@ -571,8 +725,40 @@ mod tests {
     #[test]
     fn wizard_navigates_steps_and_closes_on_esc() {
         let mut slot = Some(open_connect_dialog(None));
+        {
+            let dialog = slot.as_mut().unwrap();
+            dialog.model_connected = false;
+            dialog.section = crate::view::ConnectSection::Model;
+            dialog.selected_model_action = 0;
+        }
         let mut status = String::new();
 
+        // Enter on the model section asks the caller to start a login.
+        assert!(dispatch_key(
+            Some(DialogId::Connect),
+            &mut slot,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut status,
+            None,
+        ));
+        assert_eq!(
+            slot.as_ref().unwrap().outcome,
+            Some(crate::view::ConnectOutcome::Login)
+        );
+        assert_eq!(slot.as_ref().unwrap().step, ConnectWizardStep::Overview);
+
+        // Remote half: Tab, then Enter on "配对".
+        assert!(dispatch_key(
+            Some(DialogId::Connect),
+            &mut slot,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &mut status,
+            None,
+        ));
+        assert_eq!(
+            slot.as_ref().unwrap().section,
+            crate::view::ConnectSection::Remote
+        );
         assert!(dispatch_key(
             Some(DialogId::Connect),
             &mut slot,
@@ -620,6 +806,105 @@ mod tests {
     }
 
     #[test]
+    fn connect_center_renders_both_sections_and_model_actions() {
+        let mut dialog = open_connect_dialog(None);
+        dialog.model_connected = false;
+        dialog.section = crate::view::ConnectSection::Model;
+        dialog.selected_model_action = 0;
+        let theme = crate::theme::Theme::dark();
+        let mut terminal = Terminal::new(TestBackend::new(100, 36)).unwrap();
+        let mut hits = crate::view::HitMap::default();
+        terminal
+            .draw(|frame| {
+                hits = render_connect_dialog(
+                    frame,
+                    Rect::new(0, 0, 100, 36),
+                    &dialog,
+                    None,
+                    &theme,
+                    0,
+                );
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact.contains("模型接入"), "{text}");
+        assert!(compact.contains("远程连接"), "{text}");
+        assert!(compact.contains("用CrewRouter登录"), "{text}");
+        assert!(
+            hits.connect_actions
+                .iter()
+                .any(|(_, action)| *action == ConnectAction::OverviewRow(0)),
+            "{:?}",
+            hits.connect_actions
+        );
+
+        // Switching focus moves the rendered hit rows to the remote section.
+        dialog.section = crate::view::ConnectSection::Remote;
+        dialog.selected_action = 0;
+        terminal
+            .draw(|frame| {
+                hits = render_connect_dialog(
+                    frame,
+                    Rect::new(0, 0, 100, 36),
+                    &dialog,
+                    None,
+                    &theme,
+                    0,
+                );
+            })
+            .unwrap();
+        assert!(
+            hits.connect_actions
+                .iter()
+                .any(|(_, action)| *action == ConnectAction::OverviewRow(0))
+        );
+        assert!(
+            dialog
+                .remote_action_items()
+                .iter()
+                .any(|item| item.id == crate::view::ConnectOverviewActionId::Pair)
+        );
+    }
+
+    #[test]
+    fn model_section_actions_follow_connection_state() {
+        let mut dialog = open_connect_dialog(None);
+        dialog.model_connected = false;
+        dialog.model_has_api_key = false;
+        dialog.model_has_oauth = false;
+        let ids: Vec<_> = dialog
+            .model_action_items()
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                crate::view::ConnectOverviewActionId::Login,
+                crate::view::ConnectOverviewActionId::ModelSetup
+            ]
+        );
+
+        dialog.model_connected = true;
+        dialog.model_base_url = Some("https://crewrouter.example.com".into());
+        dialog.model_has_oauth = true;
+        let ids: Vec<_> = dialog
+            .model_action_items()
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert!(ids.contains(&crate::view::ConnectOverviewActionId::BrowseModels));
+        assert!(ids.contains(&crate::view::ConnectOverviewActionId::ModelDisconnect));
+    }
+
+    #[test]
     fn connect_wizard_exposes_clickable_actions_across_steps() {
         let mut dialog = open_connect_dialog(None);
         let theme = crate::theme::Theme::dark();
@@ -629,7 +914,8 @@ mod tests {
         let mut hits = crate::view::HitMap::default();
         terminal
             .draw(|frame| {
-                hits = render_connect_dialog(frame, Rect::new(0, 0, 90, 30), &dialog, None, &theme);
+                hits =
+                    render_connect_dialog(frame, Rect::new(0, 0, 90, 30), &dialog, None, &theme, 0);
             })
             .unwrap();
         assert!(
@@ -643,7 +929,8 @@ mod tests {
         dialog.step = ConnectWizardStep::PairServer;
         terminal
             .draw(|frame| {
-                hits = render_connect_dialog(frame, Rect::new(0, 0, 90, 30), &dialog, None, &theme);
+                hits =
+                    render_connect_dialog(frame, Rect::new(0, 0, 90, 30), &dialog, None, &theme, 0);
             })
             .unwrap();
         for expected in [ConnectAction::Next, ConnectAction::Back] {

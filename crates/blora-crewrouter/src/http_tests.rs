@@ -115,3 +115,211 @@ fn device_authorize_sends_origin_and_referer_headers() {
     assert_eq!(code.device_code, "dev_1");
     assert_eq!(code.user_code, "ABCD-1234");
 }
+
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buffer.extend_from_slice(&chunk[..n]);
+                if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buffer.len() >= end + 4 + length {
+                        break;
+                    }
+                } else if buffer.len() > 64 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+fn reply_json(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+}
+
+#[test]
+fn device_code_uses_new_endpoint_and_full_scope() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        assert!(request.starts_with("POST /oauth/device/code "), "{request}");
+        assert!(
+            request.contains(
+                "scope=gateway%3Ainvoke%20console%3Aread%20keys%3Amanage%20connector%3Amanage"
+            ),
+            "{request}"
+        );
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"device_code":"dev_2","user_code":"WXYZ-0000","verification_uri":"http://example/verify","verification_uri_complete":"http://example/verify?code=WXYZ-0000","expires_in":600,"interval":5}"#,
+        );
+    });
+    let code = request_device_code(&base).unwrap();
+    server.join().unwrap();
+    assert_eq!(code.device_code, "dev_2");
+}
+
+#[test]
+fn device_code_falls_back_to_legacy_endpoint_on_404() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        assert!(request.starts_with("POST /oauth/device/code "), "{request}");
+        reply_json(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#);
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        assert!(
+            request.starts_with("POST /oauth/device/authorize "),
+            "{request}"
+        );
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"device_code":"dev_3","user_code":"LEGACY","verification_uri":"http://example/verify","verification_uri_complete":"http://example/verify?code=LEGACY","expires_in":600,"interval":5}"#,
+        );
+    });
+    let code = request_device_code(&base).unwrap();
+    server.join().unwrap();
+    assert_eq!(code.device_code, "dev_3");
+}
+
+#[test]
+fn device_token_parses_api_key_id_and_scope() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_request(&mut stream);
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"access_token":"crh_access","refresh_token":"crh_refresh","token_type":"Bearer","expires_in":900,"scope":"gateway:invoke console:read keys:manage connector:manage","api_key_id":42}"#,
+        );
+    });
+    let device = DeviceCode {
+        device_code: "dev".into(),
+        user_code: "code".into(),
+        verification_uri: String::new(),
+        verification_uri_complete: String::new(),
+        expires_in: 60,
+        interval: 1,
+    };
+    let DevicePoll::Authorized(credential) = poll_device_code(&base, &device).unwrap() else {
+        panic!("expected authorized");
+    };
+    server.join().unwrap();
+    assert_eq!(credential.access_token, "crh_access");
+    assert_eq!(credential.refresh_token.as_deref(), Some("crh_refresh"));
+    assert_eq!(credential.api_key_id.as_deref(), Some("42"));
+    assert_eq!(credential.scope, DEFAULT_SCOPE);
+    assert!(credential.expires_at.is_some());
+}
+
+#[test]
+fn refresh_oauth_posts_refresh_grant_and_rotates_tokens() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        assert!(request.starts_with("POST /oauth/token "), "{request}");
+        assert!(request.contains("grant_type=refresh_token"), "{request}");
+        assert!(request.contains("refresh_token=old-refresh"), "{request}");
+        assert!(request.contains("client_id=blora-agent"), "{request}");
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","token_type":"Bearer","expires_in":900,"scope":"gateway:invoke console:read keys:manage connector:manage","api_key_id":"7"}"#,
+        );
+    });
+    let credential = OAuthCredential {
+        client_id: "blora-agent".into(),
+        access_token: "old-access".into(),
+        refresh_token: Some("old-refresh".into()),
+        expires_at: Some(0),
+        scope: DEFAULT_SCOPE.into(),
+        api_key_id: Some("7".into()),
+    };
+    let refreshed = refresh_oauth(&base, &credential).unwrap();
+    server.join().unwrap();
+    assert_eq!(refreshed.access_token, "new-access");
+    assert_eq!(refreshed.refresh_token.as_deref(), Some("new-refresh"));
+    assert_eq!(refreshed.api_key_id.as_deref(), Some("7"));
+    assert!(refreshed.expires_at.unwrap() > 0);
+}
+
+#[test]
+fn enroll_connector_sends_bearer_and_previous_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        let head = request.to_ascii_lowercase();
+        assert!(
+            head.starts_with("post /api/user/connectors/enroll "),
+            "{request}"
+        );
+        assert!(
+            head.contains("authorization: bearer crh_access"),
+            "{request}"
+        );
+        assert!(
+            request.contains("\"previousConnectorId\":\"conn_old\""),
+            "{request}"
+        );
+        assert!(request.contains("\"platform\":\"linux\""), "{request}");
+        reply_json(
+            &mut stream,
+            "200 OK",
+            r#"{"connectorId":"conn_new","token":"crc_new","wsUrl":"ws://example/api/connectors/ws","replacedConnectorId":"conn_old"}"#,
+        );
+    });
+    let enrollment = enroll_connector(
+        &base,
+        "crh_access",
+        "workstation",
+        "linux",
+        "0.1.0",
+        Some("conn_old"),
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(enrollment.connector_id, "conn_new");
+    assert_eq!(enrollment.token, "crc_new");
+    assert_eq!(
+        enrollment.replaced_connector_id.as_deref(),
+        Some("conn_old")
+    );
+    assert!(!format!("{enrollment:?}").contains("crc_new"));
+}

@@ -57,16 +57,18 @@ npm install -g @bloret-crew/blora-agent
 blora --version
 ```
 
-端到端连接 CrewRouter（单包安装，仅需 `blora` 命令）：
+连接 CrewRouter（单包安装，仅需 `blora` 命令）：
 
 ```bash
 npm install -g @bloret-crew/blora-agent
 blora daemon start --background
-blora connect pair --server https://crew.example.com --code <PAIRING_CODE> --name my-workstation
-blora connect start --background
+blora connect login --server https://crew.example.com
+# 浏览器确认一次授权：模型调用与远程连接（本机 Daemon 托管）同时生效
 ```
 
-常用连接器管理命令：`blora connect status`、`blora connect doctor`、`blora connect stop`、`blora connect logout`（`blora-connector` 作为兼容别名保留）。配对成功后默认不自动外连；本地 Daemon 仅监听回环地址，`crc_` 连接器令牌与 Daemon 控制令牌分离保存（配置文件权限 `0600`）。
+`login` 一次 OAuth 设备授权会写入两份独立凭据：模型网关的 `crewrouter.json` 与远程连接的 `connector.json`。也可用 `--model-only` 只登录模型。旧配对码方式保留为高级/兼容选项：`blora connect pair --server <url> --code <CODE>`（标记 deprecated）。
+
+常用命令：`blora connect status`（模型与远程两行状态）、`blora connect start`（Daemon 立即重连）、`blora connect stop`（远程离线、凭据保留）、`blora connect logout`（撤销连接器并清除两份配置）。本地 Daemon 仅监听回环地址，`crc_` 连接器令牌与 Daemon 控制令牌分离保存（配置文件权限 `0600`）；`blora-connector` 作为 Daemon 不可用时的独立兜底保留。
 
 npm 安装器会从对应的 GitHub Release 下载 Linux x86_64、macOS x86_64/Apple Silicon 或 Windows x86_64 二进制。源代码构建仍使用 Rust：
 

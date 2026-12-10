@@ -53,9 +53,9 @@ pub(super) fn render_dialog(
             .map(|dialog| render_theme_dialog(frame, area, dialog, model.pointer, theme));
     }
     if id == DialogId::Connect {
-        return model
-            .connect_dialog
-            .map(|dialog| render_connect_dialog(frame, area, dialog, model.pointer, theme));
+        return model.connect_dialog.map(|dialog| {
+            render_connect_dialog(frame, area, dialog, model.pointer, theme, model.tick)
+        });
     }
     if id == DialogId::Provider {
         return model.provider_dialog.map(|dialog| {

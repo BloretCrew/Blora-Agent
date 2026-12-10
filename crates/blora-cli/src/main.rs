@@ -7,6 +7,7 @@ mod acp;
 mod agent_commands;
 mod cli_schema;
 mod command_dispatch;
+mod connect_commands;
 mod daemon;
 mod daemon_commands;
 mod daemon_session_commands;

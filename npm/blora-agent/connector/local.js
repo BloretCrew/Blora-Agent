@@ -171,6 +171,17 @@ export class DaemonAgent {
 
   get capabilities() { return this.#capabilities; }
 
+  supports(capability) { return Array.isArray(this.#capabilities) && this.#capabilities.includes(capability); }
+
+  // Connector endpoints are only meaningful for a local daemon.
+  connectorStatus() { return this.#json("/api/connector/status"); }
+  connectorPair(server, code, name) {
+    return this.#json("/api/connector/pair", { method: "POST", body: { server, code, name } });
+  }
+  connectorReconnect() { return this.#json("/api/connector/reconnect", { method: "POST", body: {} }); }
+  connectorPause() { return this.#json("/api/connector/pause", { method: "POST", body: {} }); }
+  connectorUnpair() { return this.#json("/api/connector/pair", { method: "DELETE" }); }
+
   async #request(path, { method = "GET", body, signal, authenticated = true } = {}) {
     this.#abort.signal.throwIfAborted();
     const payload = body === undefined ? undefined : JSON.stringify(body);

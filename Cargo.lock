@@ -273,6 +273,7 @@ dependencies = [
 name = "blora-cli"
 version = "27.0.0-beta.5"
 dependencies = [
+ "blora-crewrouter",
  "blora-github",
  "blora-runtime",
  "blora-sdk-protocol",
@@ -326,6 +327,7 @@ dependencies = [
  "blora-types",
  "chrono",
  "dirs",
+ "fs4",
  "serde",
  "serde_json",
  "sha2",
@@ -420,8 +422,10 @@ dependencies = [
  "blora-content",
  "blora-crewrouter",
  "blora-types",
+ "chrono",
  "serde",
  "serde_json",
+ "tempfile",
  "ureq",
 ]
 
