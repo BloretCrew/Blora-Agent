@@ -262,7 +262,8 @@ impl OAuthPoll {
                             || lower.contains("unauthorized")
                         {
                             format!(
-                                "OAuth 设备码授权不可用（{error}），请点击下方「改用本人 API Key 连接」或按 Tab 输入 API Key。"
+                                "OAuth 设备码授权不可用（{} 返回 {error}），请点击下方「改用本人 API Key 连接」或按 Tab 输入 API Key。",
+                                dialog.custom_base
                             )
                         } else {
                             format!("CrewRouter OAuth failed: {error}")

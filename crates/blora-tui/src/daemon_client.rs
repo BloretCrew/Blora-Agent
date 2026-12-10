@@ -74,6 +74,18 @@ pub enum DaemonClientError {
     Decode(String),
 }
 
+impl DaemonClientError {
+    /// The daemon cannot take new connector credentials because it predates the
+    /// `connector.import` endpoint or is unreachable. The one-time enrollment
+    /// token must then be persisted locally so a restarted daemon can use it.
+    pub fn connector_import_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedCapability { .. } | Self::Transport(_)
+        )
+    }
+}
+
 impl DaemonClient {
     pub fn connect_discovered(home: &Path) -> Result<Self, DaemonClientError> {
         connection::connect_discovered(home)
@@ -176,6 +188,23 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn connector_import_unavailable_covers_old_and_unreachable_daemons() {
+        let old = DaemonClientError::UnsupportedCapability {
+            capability: "connector.import",
+        };
+        let unreachable = DaemonClientError::Transport("connection refused".to_owned());
+        let rejected = DaemonClientError::Http {
+            status: 400,
+            message: "连接器令牌无效".to_owned(),
+        };
+        let malformed = DaemonClientError::Decode("bad json".to_owned());
+        assert!(old.connector_import_unavailable());
+        assert!(unreachable.connector_import_unavailable());
+        assert!(!rejected.connector_import_unavailable());
+        assert!(!malformed.connector_import_unavailable());
+    }
 
     #[test]
     fn session_editor_workspace_client_uses_session_scoped_authenticated_routes() {

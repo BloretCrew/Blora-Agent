@@ -141,24 +141,34 @@ fn import_enrollment(
     enrollment: &ConnectorEnrollment,
 ) -> Result<String, String> {
     if let Some(client) = daemon {
-        let snapshot = client
-            .connector_import(
-                base,
-                &enrollment.connector_id,
-                &enrollment.token,
-                Some(&enrollment.ws_url),
-                Some(&local_hostname()),
-            )
-            .map_err(|error| error.to_string())?;
-        return Ok(if snapshot.connected {
-            format!("在线 · {}", snapshot.name.unwrap_or_else(local_hostname))
-        } else {
-            format!(
-                "{} · {}",
-                snapshot.state,
-                snapshot.name.unwrap_or_else(local_hostname)
-            )
-        });
+        match client.connector_import(
+            base,
+            &enrollment.connector_id,
+            &enrollment.token,
+            Some(&enrollment.ws_url),
+            Some(&local_hostname()),
+        ) {
+            Ok(snapshot) => {
+                return Ok(if snapshot.connected {
+                    format!("在线 · {}", snapshot.name.unwrap_or_else(local_hostname))
+                } else {
+                    format!(
+                        "{} · {}（稍后自动上线，可用 `blora connect status` 查看）",
+                        snapshot.state,
+                        snapshot.name.unwrap_or_else(local_hostname)
+                    )
+                });
+            }
+            Err(error) if error.connector_import_unavailable() => {
+                write_connector_config(base, &local_hostname(), enrollment)
+                    .map_err(|write_error| format!("{error}；连接器凭据保存失败：{write_error}"))?;
+                return Ok(
+                    "凭据已保存 · 重启后台服务（运行 `blora daemon stop` 后重新打开 `blora`）后自动连接"
+                        .to_owned(),
+                );
+            }
+            Err(error) => return Err(error.to_string()),
+        }
     }
     write_connector_config(base, &local_hostname(), enrollment)?;
     Ok("已保存 · 启动后台服务（blora daemon start）后生效".to_owned())

@@ -164,28 +164,40 @@ fn write_connector_config(
 }
 
 /// Persist connector credentials obtained from an OAuth enrollment. Prefer the
-/// daemon (it owns `connector.json` and the WebSocket); without a daemon write
-/// the file directly so a later daemon start picks it up.
+/// daemon (it owns `connector.json` and the WebSocket); without a daemon, or
+/// when the running daemon cannot import, write the file directly so a later
+/// daemon start picks it up. The enrollment token is only issued once, so every
+/// failure path must either persist it or surface it before the value is lost.
 pub(super) fn import_enrollment(
     client: Option<&DaemonClient>,
     server: &str,
     enrollment: &blora_crewrouter::ConnectorEnrollment,
 ) -> Result<String, String> {
     if let Some(client) = client {
-        let snapshot = client
-            .connector_import(
-                server,
-                &enrollment.connector_id,
-                &enrollment.token,
-                Some(&enrollment.ws_url),
-                Some(&local_hostname()),
-            )
-            .map_err(|err| connector_error_text(&err))?;
-        return Ok(if snapshot.connected {
-            format!("远程连接已建立（{}）", snapshot.state)
-        } else {
-            format!("连接器已注册，后台服务正在连接（{}）", snapshot.state)
-        });
+        match client.connector_import(
+            server,
+            &enrollment.connector_id,
+            &enrollment.token,
+            Some(&enrollment.ws_url),
+            Some(&local_hostname()),
+        ) {
+            Ok(snapshot) => {
+                return Ok(if snapshot.connected {
+                    format!("远程连接已建立（{}）", snapshot.state)
+                } else {
+                    format!(
+                        "连接器已注册，后台服务正在连接（{}）；通常几秒内自动上线，可稍后在 `/connect` 页查看",
+                        snapshot.state
+                    )
+                });
+            }
+            Err(error) if error.connector_import_unavailable() => {
+                write_connector_config(server, &local_hostname(), enrollment)
+                    .map_err(|write_error| format!("{error}；连接器凭据保存失败：{write_error}"))?;
+                return Ok("连接器凭据已保存；重启后台服务（运行 `blora daemon stop` 后重新打开 `blora`）后自动连接".to_owned());
+            }
+            Err(error) => return Err(connector_error_text(&error)),
+        }
     }
     write_connector_config(server, &local_hostname(), enrollment)?;
     Ok("远程连接配置已保存；启动后台服务（blora daemon start）后生效".to_owned())
