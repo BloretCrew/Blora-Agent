@@ -61,7 +61,7 @@ mod connect_dialog;
 mod theme_dialog;
 pub use session_dialogs::render_exit_confirm_dialog;
 pub(super) use session_dialogs::{
-    render_harness_dialog, render_permission_dialog, render_settings_dialog,
+    render_harness_dialog, render_permission_dialog, render_settings_dialog, render_settings_page,
 };
 mod sidebar;
 pub(super) use session_picker::render_session_picker;
@@ -1783,26 +1783,29 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_modal_uses_full_terminal_and_blocks_background() {
+    fn settings_page_uses_main_area_and_blocks_background() {
         let state = SidebarState::default();
         let mut model = sidebar_model(&[], &state);
         let dialog = SettingsDialog::new(0);
         model.settings_dialog = Some(&dialog);
         model.dialog_stack = &[DialogId::Settings];
-        let (modal, hits) = sidebar_frame(120, 30, &model);
+        let (page, hits) = sidebar_frame(120, 30, &model);
         assert!(hits.modal);
         assert_eq!(hits.hit(2, 3), None);
         assert!(hits.sidebar.is_none());
         let rect = hits.modal_area.unwrap();
-        assert!((i32::from(rect.x) * 2 + i32::from(rect.width) - 120).abs() <= 2);
+        // The page fills the conversation area instead of a centered 76-column dialog.
+        assert!(rect.width > 76);
+        assert!(rect.height > 18);
         assert!(!hits.settings_tabs.is_empty());
         assert!(!hits.settings_rows.is_empty());
         model.settings_dialog = None;
         model.dialog_stack = &[];
         let (base, base_hits) = sidebar_frame(120, 30, &model);
+        let sample = (rect.x + 2, rect.y + 1);
         assert_ne!(
-            modal.backend().buffer()[(2, 3)].fg,
-            base.backend().buffer()[(2, 3)].fg
+            page.backend().buffer()[sample].symbol(),
+            base.backend().buffer()[sample].symbol()
         );
         let mut state = SidebarState::default();
         assert!(!state.scroll(&hits, 2, 10, false));

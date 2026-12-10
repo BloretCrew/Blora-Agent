@@ -476,6 +476,56 @@ fn render_settings_body(
     );
 }
 
+/// Settings rendered as a page in the main conversation area instead of a modal.
+pub fn render_settings_page(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &FrameModel<'_>,
+    dialog: &SettingsDialog,
+    theme: &Theme,
+) -> HitMap {
+    let mut hits = HitMap {
+        modal: true,
+        modal_area: Some(area),
+        ..HitMap::default()
+    };
+    frame.render_widget(Block::default().style(theme.base()), area);
+    if area.width < 12 || area.height < 4 {
+        return hits;
+    }
+    let inner = Rect::new(
+        area.x.saturating_add(2),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(4),
+        area.height.saturating_sub(2),
+    );
+    let [title, gap, tabs, rule, body, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let _ = gap;
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("设置", theme.fg(theme.text).add_modifier(Modifier::BOLD)),
+            Span::styled("  ·  主对话", theme.mute()),
+        ])),
+        title,
+    );
+    frame.render_widget(
+        Paragraph::new("─".repeat(usize::from(rule.width))).style(theme.mute()),
+        rule,
+    );
+    let rows = crate::settings::settings_page_len(dialog.page) as u16;
+    let body = Rect::new(body.x, body.y, body.width, body.height.min(rows).max(1));
+    render_settings_body(frame, tabs, body, hint, model, dialog, theme, &mut hits);
+    hits
+}
+
 pub fn render_settings_dialog(
     frame: &mut Frame<'_>,
     area: Rect,

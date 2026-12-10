@@ -14,13 +14,16 @@ pub(super) fn render(
     theme: &Theme,
     mut hits: HitMap,
 ) -> HitMap {
-    dim_region(
-        frame.buffer_mut(),
-        area,
-        model.dialog_stack.len() as f64,
-        theme,
-    );
-    for (index, id) in model.dialog_stack.iter().copied().enumerate() {
+    // Settings is drawn as a page in the main area, so it neither dims the
+    // frame nor gets a floating modal layer.
+    let layers: Vec<DialogId> = model
+        .dialog_stack
+        .iter()
+        .copied()
+        .filter(|id| *id != DialogId::Settings)
+        .collect();
+    dim_region(frame.buffer_mut(), area, layers.len() as f64, theme);
+    for (index, id) in layers.iter().copied().enumerate() {
         if id == DialogId::Onboarding {
             hits = HitMap {
                 modal: true,
@@ -29,7 +32,7 @@ pub(super) fn render(
             continue;
         }
         let mut layer_model = model.clone();
-        if index + 1 < model.dialog_stack.len() {
+        if index + 1 < layers.len() {
             layer_model.pointer = None;
         }
         let dialog_hits = render_layer(frame, area, &layer_model, id, theme);
@@ -37,7 +40,7 @@ pub(super) fn render(
             dim_region(
                 frame.buffer_mut(),
                 rect,
-                (model.dialog_stack.len() - index - 1) as f64,
+                (layers.len() - index - 1) as f64,
                 theme,
             );
         }

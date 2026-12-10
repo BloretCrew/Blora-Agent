@@ -73,34 +73,45 @@ pub(super) fn draw(
     if !tiny {
         render_rule(frame, rule, &theme);
     }
-    render_transcript(
-        frame,
-        transcript,
-        model,
-        &theme,
-        &mut hits,
-        transcript_cache,
-    );
-    if let Some(rect) = approval {
-        render_approval(frame, rect, model, &theme, &mut hits);
-    }
-    if let Some(rect) = overlay {
-        if show_slash {
-            render_slash(frame, rect, model, &theme, &mut hits);
-        } else if let Some(mentions) = model.mentions.filter(|_| mention_height > 0) {
-            crate::conversation::render_mentions(frame, inset(rect), mentions, &theme);
-        } else if let Some(body) = model.notice {
-            render_scrollable_notice(frame, rect, body, &theme, model.sidebar);
-        } else if let Some(body) = model.paste_preview {
-            render_notice(frame, rect, body, &theme);
+    if let Some(dialog) = model.settings_dialog {
+        let bottom = composer.bottom().max(status.bottom()).max(hints.bottom());
+        let page = Rect::new(
+            transcript.x,
+            transcript.y,
+            transcript.width,
+            bottom.saturating_sub(transcript.y),
+        );
+        hits = render_settings_page(frame, page, model, dialog, &theme);
+    } else {
+        render_transcript(
+            frame,
+            transcript,
+            model,
+            &theme,
+            &mut hits,
+            transcript_cache,
+        );
+        if let Some(rect) = approval {
+            render_approval(frame, rect, model, &theme, &mut hits);
         }
-    }
-    render_composer(frame, composer, model, &theme, &mut hits);
-    if !tiny {
-        render_status(frame, status, model, &theme);
-    }
-    if show_hints && !hints.is_empty() {
-        render_hints(frame, hints, model, &theme, &mut hits);
+        if let Some(rect) = overlay {
+            if show_slash {
+                render_slash(frame, rect, model, &theme, &mut hits);
+            } else if let Some(mentions) = model.mentions.filter(|_| mention_height > 0) {
+                crate::conversation::render_mentions(frame, inset(rect), mentions, &theme);
+            } else if let Some(body) = model.notice {
+                render_scrollable_notice(frame, rect, body, &theme, model.sidebar);
+            } else if let Some(body) = model.paste_preview {
+                render_notice(frame, rect, body, &theme);
+            }
+        }
+        render_composer(frame, composer, model, &theme, &mut hits);
+        if !tiny {
+            render_status(frame, status, model, &theme);
+        }
+        if show_hints && !hints.is_empty() {
+            render_hints(frame, hints, model, &theme, &mut hits);
+        }
     }
     frame_layout::render_panels(
         frame,
