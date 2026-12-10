@@ -672,6 +672,70 @@ pub fn matches(input: &str) -> Vec<&'static SlashCommand> {
     out.into_iter().map(|(cmd, _)| cmd).collect()
 }
 
+/// Canonical catalog commands the daemon-backed main TUI can dispatch.
+/// Keeping this list next to the catalog keeps `/help` and completion from
+/// advertising commands the daemon backend does not implement.
+pub const DAEMON_COMMANDS: &[&str] = &[
+    "help",
+    "onboarding",
+    "keymap",
+    "theme",
+    "connect",
+    "settings",
+    "harness",
+    "new",
+    "sessions",
+    "context",
+    "search",
+    "find",
+    "clear",
+    "tools",
+    "reasoning",
+    "cancel",
+    "steer",
+    "yes",
+    "no",
+    "permissions",
+    "model",
+    "provider",
+    "mode",
+    "plan",
+    "tasks",
+    "task",
+    "cron",
+    "loop",
+    "pause",
+    "unpause",
+    "cancel-task",
+    "pump",
+    "fork",
+    "resume",
+    "archive",
+    "timeline",
+    "usage",
+    "memory",
+    "remember",
+    "recall",
+    "forget",
+    "plugins",
+    "agents",
+    "git",
+    "diff",
+    "log",
+    "files",
+    "read",
+    "doctor",
+    "quit",
+];
+
+#[must_use]
+pub fn matches_in_daemon(input: &str) -> Vec<&'static SlashCommand> {
+    matches(input)
+        .into_iter()
+        .filter(|cmd| DAEMON_COMMANDS.contains(&cmd.name))
+        .collect()
+}
+
 fn rank(cmd: &SlashCommand, token: &str) -> Option<u8> {
     std::iter::once(cmd.name)
         .chain(cmd.aliases.iter().copied())
@@ -719,12 +783,22 @@ pub fn complete(cmd: &SlashCommand) -> String {
 
 #[must_use]
 pub fn help_text(filter: &str) -> String {
+    help_text_filtered(filter, |_| true)
+}
+
+#[must_use]
+pub fn help_text_in_daemon(filter: &str) -> String {
+    help_text_filtered(filter, |cmd| DAEMON_COMMANDS.contains(&cmd.name))
+}
+
+fn help_text_filtered(filter: &str, supported: impl Fn(&SlashCommand) -> bool) -> String {
     let filter = filter.trim().to_ascii_lowercase();
     let mut lines = Vec::new();
     for group in GROUPS {
         let rows: Vec<_> = COMMANDS
             .iter()
             .filter(|cmd| cmd.group == *group)
+            .filter(|cmd| supported(cmd))
             .filter(|cmd| {
                 filter.is_empty()
                     || cmd.name.contains(&filter)
@@ -1114,6 +1188,38 @@ mod tests {
         let git = help_text("git");
         assert!(git.contains("/diff"));
         assert!(!git.contains("/quit"));
+    }
+
+    #[test]
+    fn daemon_command_list_names_only_catalog_commands() {
+        for name in DAEMON_COMMANDS {
+            assert!(
+                COMMANDS.iter().any(|cmd| cmd.name == *name),
+                "unknown daemon command {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_completion_and_help_hide_unsupported_commands() {
+        let names: Vec<_> = matches_in_daemon("/lo")
+            .iter()
+            .map(|cmd| cmd.name)
+            .collect();
+        assert!(names.contains(&"loop"));
+        assert!(names.contains(&"log"));
+        assert!(!names.contains(&"login"));
+        assert!(!names.contains(&"logout"));
+        assert!(matches("/lo").iter().any(|cmd| cmd.name == "login"));
+
+        let help = help_text_in_daemon("");
+        assert!(help.contains("/task"));
+        assert!(help.contains("/cancel"));
+        assert!(help.contains("(stop)"));
+        assert!(!help.contains("/login"));
+        assert!(!help.contains("/export"));
+
+        assert_eq!(matches_in_daemon("/stop")[0].name, "cancel");
     }
 
     #[test]

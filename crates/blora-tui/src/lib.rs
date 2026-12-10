@@ -512,7 +512,11 @@ fn run_main(
             );
             mentions.sync(&input, input.len(), session_id.as_ref(), &sessions);
             right_panel.sync_mentions(&sessions);
-            let slash_hits = slash::matches(&input);
+            let slash_hits = if daemon.is_some() {
+                slash::matches_in_daemon(&input)
+            } else {
+                slash::matches(&input)
+            };
             slash::synchronize_selection(
                 &mut last_slash_token,
                 &mut slash_selected,

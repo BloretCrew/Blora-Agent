@@ -2523,7 +2523,19 @@ impl Ui {
                 coordinator.next_generation(),
             )
         };
-        let cmd = if quit || matches!(hit, Some(Hit::Hint(HintAction::Quit))) {
+        let ctrl_c = key.is_some_and(|key| {
+            key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+        });
+        let cmd = if ctrl_c {
+            match ctrl_c_action(self.running, self.switching, input.is_empty()) {
+                InterruptAction::CancelRun => id.clone().map(Command::Cancel),
+                InterruptAction::ClearInput => {
+                    input.clear();
+                    None
+                }
+                InterruptAction::Exit => Some(Command::Exit("continue")),
+            }
+        } else if quit || matches!(hit, Some(Hit::Hint(HintAction::Quit))) {
             if self.running || self.switching {
                 self.confirm_exit = true;
                 self.confirm_exit_selected = 1;
@@ -2767,7 +2779,7 @@ impl Ui {
                 (Some(KeyCode::Enter), _) if input.starts_with('/') => {
                     let mut command = input.clone();
                     if crate::slash::is_open(&command) {
-                        let hits = crate::slash::matches(&command);
+                        let hits = crate::slash::matches_in_daemon(&command);
                         match crate::slash::submit(input, &hits, &mut *slash_selected) {
                             crate::slash::SubmitAction::Execute(prepared) => command = prepared,
                             crate::slash::SubmitAction::ContinueAfterCompletion => return,
@@ -2865,11 +2877,16 @@ impl Ui {
                             None
                         }
                         "yes" => {
-                            *permission = match args {
-                                "off" | "false" | "0" | "no" => blora_policy::PermissionMode::Ask,
-                                _ => blora_policy::PermissionMode::AutoEdit,
-                            };
-                            *status = crate::i18n::permission_changed(*permission);
+                            if yes_enables(args, permission.auto_approve()) {
+                                dialogs
+                                    .dialog_stack
+                                    .activate(crate::dialogs::DialogId::Permission);
+                                *dialogs.permission_dialog =
+                                    Some(crate::view::PermissionDialog::bypass_warning());
+                            } else {
+                                *permission = blora_policy::PermissionMode::Ask;
+                                *status = crate::i18n::permission_changed(*permission);
+                            }
                             None
                         }
                         "no" => {
@@ -2973,7 +2990,7 @@ impl Ui {
                             None
                         }
                         "help" => {
-                            *notice = Some(crate::slash::help_text(args));
+                            *notice = Some(crate::slash::help_text_in_daemon(args));
                             None
                         }
                         "keymap" => {
@@ -3302,6 +3319,32 @@ fn cron_delay_seconds(expr: &str) -> Option<u64> {
     let now = chrono::Utc::now();
     let next = blora_runtime::next_cron(expr, now).ok()?;
     (next - now).num_seconds().try_into().ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterruptAction {
+    CancelRun,
+    ClearInput,
+    Exit,
+}
+
+fn ctrl_c_action(running: bool, switching: bool, input_empty: bool) -> InterruptAction {
+    if running || switching {
+        InterruptAction::CancelRun
+    } else if !input_empty {
+        InterruptAction::ClearInput
+    } else {
+        InterruptAction::Exit
+    }
+}
+
+/// `/yes` only requests bypass; the warning dialog performs the confirmation.
+fn yes_enables(args: &str, auto_approve: bool) -> bool {
+    match args {
+        "off" | "false" | "0" | "no" => false,
+        "on" | "true" | "1" => true,
+        _ => !auto_approve,
+    }
 }
 
 fn restart_daemon(client: &DaemonClient, workspace: &std::path::Path) -> Result<(), String> {
@@ -3668,5 +3711,27 @@ mod slash_name_tests {
             Some(Command::CreateTask { title, .. }) if title.chars().count() == 40
         ));
         assert!(task_command(None, "prompt", 0, None, false).is_none());
+    }
+
+    #[test]
+    fn ctrl_c_prefers_cancel_then_draft_clear_then_exit() {
+        assert_eq!(ctrl_c_action(true, false, true), InterruptAction::CancelRun);
+        assert_eq!(
+            ctrl_c_action(false, true, false),
+            InterruptAction::CancelRun
+        );
+        assert_eq!(
+            ctrl_c_action(false, false, false),
+            InterruptAction::ClearInput
+        );
+        assert_eq!(ctrl_c_action(false, false, true), InterruptAction::Exit);
+    }
+
+    #[test]
+    fn yes_toggle_matches_catalog_semantics() {
+        assert!(yes_enables("on", false));
+        assert!(yes_enables("", false));
+        assert!(!yes_enables("off", false));
+        assert!(!yes_enables("", true));
     }
 }
