@@ -707,3 +707,20 @@ blora connect status
 
 - CrewRouter 侧：`docs/plans/crewrouter-side-single-oauth-plan.md`
 - Blora 侧：`docs/plans/blora-side-single-oauth-plan.md`
+
+## 11. 实施状态（2026-12-10）
+
+两侧均已直接在各自 `main` 上完成实施：
+
+| 侧 | 状态 | 提交 | 说明 |
+|---|---|---|---|
+| CrewRouter | ✅ | `e79516f8`、`be31a6eb` | CR-1～CR-6：scope 与内置客户端、设备授权绑定 Key、连接器自助注册、撤销联动、端到端测试、开关与迁移 |
+| Blora Agent | ✅ | `411ae18`、`2e71a38` | B-1～B-9：设备码/刷新/enroll、daemon import、TUI 连接中心、CLI 与 Web、文档 |
+
+验证：
+
+- CrewRouter：`npm run test:oauth`、`npm run test:oauth-connector`、`test-agent-connector-integration`（配对码旧路径）全部通过。
+- Blora Agent：`cargo test`（五个相关 crate）与 `sdks/node npm test` 通过；明细见各自计划的“实施状态”章节。
+- 已知环境限制：CrewRouter 的 Chrome CDP 浏览器测试在本机因 `Network.setCookie` 挂起无法执行，独立探针确认与实现无关。
+
+契约对齐：模型平面与远程平面仍保持两份配置（`crewrouter.json` 与 `connector.json`），`crc_` 只用于 WS，`crh_` 只用于网关与管理 API；配对码与 API Key 旧路径保留为高级选项。
