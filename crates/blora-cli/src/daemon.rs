@@ -177,9 +177,35 @@ pub(super) fn status(home: &Path, json: bool) -> Result<(), Box<dyn std::error::
         return Err("no daemon discovery record".into());
     };
     let client = connect_required(home)?;
-    let status = client.daemon_status()?;
+    let mut status = client.daemon_status()?;
+    let replaced = running_executable_was_replaced(pid);
+    if replaced {
+        status["binary_replaced"] = serde_json::json!(true);
+    }
     println!("{}", format_status(&status, endpoint, pid, json)?);
+    if replaced {
+        eprintln!(
+            "warning: the running daemon was started from a binary that has since been replaced; \
+             stop and restart the daemon to apply the rebuilt code"
+        );
+    }
     Ok(())
+}
+
+fn executable_path_is_replaced(path: &Path) -> bool {
+    path.to_string_lossy().ends_with(" (deleted)")
+}
+
+#[cfg(unix)]
+fn running_executable_was_replaced(pid: u32) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|path| executable_path_is_replaced(&path))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn running_executable_was_replaced(_pid: u32) -> bool {
+    false
 }
 
 pub(super) fn ensure_running(
@@ -857,6 +883,16 @@ mod status_tests {
         assert_eq!(json["endpoint"], "127.0.0.1:8787");
         assert_eq!(json["pid"], 42);
         assert_eq!(json["active_sessions"], status["active_sessions"]);
+    }
+
+    #[test]
+    fn detects_replaced_executable_paths() {
+        assert!(super::executable_path_is_replaced(std::path::Path::new(
+            "/opt/blora (deleted)"
+        )));
+        assert!(!super::executable_path_is_replaced(std::path::Path::new(
+            "/opt/blora"
+        )));
     }
 
     #[test]
