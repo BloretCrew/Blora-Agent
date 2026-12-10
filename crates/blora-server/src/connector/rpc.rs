@@ -60,6 +60,7 @@ impl RpcContext {
                 "events.history",
                 "runs.cancel_by_request",
                 "runs.model",
+                "daemon.status",
             ],
             "limits": {
                 "maxPromptBytes": MAX_PROMPT_BYTES,
@@ -98,6 +99,7 @@ impl RpcContext {
                     "events.history",
                     "runs.cancel_by_request",
                     "runs.model",
+                    "daemon.status",
                 ],
             })),
             "ping" => Ok(json!({
@@ -116,6 +118,7 @@ impl RpcContext {
             "input.answer" => self.input_answer(&params),
             "events.subscribe" => self.events_subscribe(&params, &mut events),
             "events.unsubscribe" => self.events_unsubscribe(&params),
+            "daemon.status" => self.daemon_status(),
             _ => Err((
                 "unsupported_capability",
                 format!("Unsupported method: {method}"),
@@ -279,6 +282,40 @@ impl RpcContext {
                 }
             }
         }
+    }
+
+    fn daemon_status(&self) -> Result<Value, (&'static str, String)> {
+        let active_runs = self
+            .app
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        let total_sessions = self
+            .app
+            .runtime
+            .list_sessions()
+            .map_or(0, |rows| rows.len());
+        let snapshot = self.app.connector.snapshot();
+        Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "uptimeMs": self.app.connector.uptime_ms(),
+            "binaryReplaced": binary_replaced(),
+            "sessions": {
+                "total": total_sessions,
+                "running": active_runs,
+            },
+            "connector": {
+                "state": snapshot.state,
+                "connected": snapshot.connected,
+                "name": snapshot.name,
+                "connectedAt": snapshot.connected_at,
+                "lastHeartbeatAt": snapshot.last_heartbeat_at,
+                "reconnectAttempt": snapshot.reconnect_attempt,
+                "lastError": snapshot.last_error,
+            }
+        }))
     }
 
     fn sessions_list(&self) -> Result<Value, (&'static str, String)> {
@@ -753,6 +790,21 @@ fn opt_permission(params: &Value) -> Result<Option<PermissionMode>, (&'static st
     }
 }
 
+/// True when the running executable was replaced on disk, which means the
+/// daemon still holds the old inode until it is restarted.
+fn binary_replaced() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link("/proc/self/exe")
+            .map(|path| path.to_string_lossy().ends_with(" (deleted)"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 fn ok_response(id: &str, result: Value) -> Value {
     json!({
         "type": "response",
@@ -781,7 +833,7 @@ mod tests {
     use blora_events::{AssistantDelta, KnownPayload, RunCompleted, RunCreated, RunStarted};
     use blora_runtime::Runtime;
     use blora_storage::SqliteStore;
-    use blora_types::RunId;
+    use blora_types::{CancelToken, RunId};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
@@ -955,5 +1007,37 @@ mod tests {
         assert_eq!(status["payload"]["requestId"], "req_connector_1");
         assert_eq!(status["payload"]["runId"], "run_connector_1");
         assert_eq!(status["payload"]["status"], "succeeded");
+    }
+
+    #[test]
+    fn daemon_status_reports_runtime_and_connector_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state(dir.path());
+        let session_id = running_request(&state, dir.path());
+        state
+            .cancels
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), CancelToken::new());
+
+        let mut rpc = RpcContext::new(state.clone(), "conn_test".to_owned(), "test".to_owned());
+        let (response, events) = rpc.handle_request("req_daemon", "daemon.status", json!({}));
+        assert!(events.is_empty());
+        assert_eq!(response["ok"], true, "{response}");
+
+        let result = &response["result"];
+        assert_eq!(result["version"], env!("CARGO_PKG_VERSION"));
+        assert!(result["pid"].as_u64().unwrap() > 0);
+        assert!(result["uptimeMs"].as_u64().is_some());
+        assert_eq!(result["sessions"]["total"], 1);
+        assert_eq!(result["sessions"]["running"], 1);
+        assert_eq!(
+            result["connector"]["state"],
+            state.connector.snapshot().state
+        );
+        assert_eq!(
+            result["connector"]["name"],
+            json!(state.connector.snapshot().name)
+        );
     }
 }

@@ -120,7 +120,7 @@ impl CrewRouterProvider {
             .post(&url)
             .set("Content-Type", "application/json")
             .set("Accept", "text/event-stream")
-            .set("x-crewrouter-client", "dsh")
+            .set("x-crewrouter-client", "blora")
             .set("User-Agent", "blora-agent/0.1");
         if let Some(token) = bearer_token(connection) {
             request = request.set("Authorization", &format!("Bearer {token}"));
@@ -190,6 +190,55 @@ mod tests {
             chat_completions_url("https://router.example.com/"),
             "https://router.example.com/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn identifies_as_blora_to_crewrouter() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            String::from_utf8_lossy(&request).to_ascii_lowercase()
+        });
+
+        let provider = super::CrewRouterProvider::new(blora_crewrouter::Connection {
+            base_url: format!("http://{addr}"),
+            api_key: "key".to_owned(),
+            key_id: None,
+            oauth: None,
+        });
+        let response = provider
+            .post(
+                &provider.connection,
+                &serde_json::json!({"model": "auto", "messages": []}),
+            )
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        let request = server.join().unwrap();
+        assert!(
+            request.contains("x-crewrouter-client: blora"),
+            "unexpected CrewRouter client header: {request}"
+        );
+        assert!(!request.contains("x-crewrouter-client: dsh"), "{request}");
     }
 
     #[test]

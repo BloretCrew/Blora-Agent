@@ -167,7 +167,8 @@ Immediately after the WebSocket connects, the connector sends a `hello` request:
       "runs.status",
       "events.history",
       "runs.cancel_by_request",
-      "runs.model"
+      "runs.model",
+      "daemon.status"
     ],
     "limits": {
       "maxPromptBytes": 262144,
@@ -349,7 +350,31 @@ Subscribes to canonical session events starting strictly after `after` (exclusiv
 - **Params:** `{ "subscriptionId": string }`
 - **Result:** `{ "unsubscribed": true, "subscriptionId": string }`
 
-### 5.13 `ping` / `pong`
+### 5.13 `daemon.status`
+Read-only daemon diagnostics used by the CrewRouter console. Connectors advertise the `daemon.status` capability; older connectors reject the method with `unsupported_capability`.
+- **Params:** `{}`
+- **Result:**
+  ```json
+  {
+    "version": "27.0.0-beta.5",
+    "pid": 12345,
+    "uptimeMs": 3600000,
+    "binaryReplaced": false,
+    "sessions": { "total": 4, "running": 1 },
+    "connector": {
+      "state": "online",
+      "connected": true,
+      "name": "My Workstation",
+      "connectedAt": "2026-12-10T12:00:00Z",
+      "lastHeartbeatAt": "2026-12-10T12:30:00Z",
+      "reconnectAttempt": 0,
+      "lastError": null
+    }
+  }
+  ```
+- `binaryReplaced` is `true` on Linux when the executable on disk was replaced after the daemon started; restart the daemon to run the new binary.
+
+### 5.14 `ping` / `pong`
 - **Params:** `{}`
 - **Result:** `{ "pong": true, "ts": number }` (for `ping`) or `{ "ok": true }` (for `pong`)
 

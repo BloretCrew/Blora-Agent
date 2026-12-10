@@ -85,6 +85,7 @@ struct ConnectorInner {
 pub(crate) struct ConnectorManager {
     inner: Mutex<ConnectorInner>,
     wake: Notify,
+    started_at: std::time::Instant,
 }
 
 fn connector_enabled_for_home(
@@ -115,6 +116,7 @@ impl ConnectorManager {
         Arc::new(Self {
             inner: Mutex::new(inner),
             wake: Notify::new(),
+            started_at: std::time::Instant::now(),
         })
     }
 
@@ -146,6 +148,11 @@ impl ConnectorManager {
             );
         }
         manager
+    }
+
+    /// Milliseconds since this manager (that is, the daemon process) started.
+    pub(crate) fn uptime_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     pub(crate) fn snapshot(&self) -> ConnectorStatusSnapshot {
