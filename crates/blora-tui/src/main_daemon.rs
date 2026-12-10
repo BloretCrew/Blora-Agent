@@ -43,6 +43,9 @@ pub(crate) enum Command {
     Compact(SessionId),
     Checkpoint(SessionId),
     Refresh,
+    AgentSteer(String, String),
+    AgentCancel(String),
+    AgentResume(String, String),
     CreateTask {
         id: SessionId,
         title: String,
@@ -628,6 +631,33 @@ impl Worker {
                 }
                 Command::Refresh => {
                     self.update()?;
+                }
+                Command::AgentSteer(agent, message) => {
+                    let response = self.client.steer_agent(&agent, &message).map_err(text)?;
+                    let status = if response.queued {
+                        format!("已向 {agent} 排队插话")
+                    } else {
+                        format!("已发送插话：{agent}")
+                    };
+                    self.send(Reply::Status(status));
+                }
+                Command::AgentCancel(agent) => {
+                    let response = self.client.cancel_agent(&agent).map_err(text)?;
+                    let status = if response.terminal() {
+                        format!("{agent} 已结束")
+                    } else {
+                        format!("已请求取消 {agent}")
+                    };
+                    self.send(Reply::Status(status));
+                }
+                Command::AgentResume(agent, prompt) => {
+                    let response = self.client.resume_agent(&agent, &prompt).map_err(text)?;
+                    let status = if response.resumed {
+                        format!("已在 {agent} 的原子会话中恢复")
+                    } else {
+                        format!("已提交恢复请求 {agent}")
+                    };
+                    self.send(Reply::Status(status));
                 }
                 Command::CreateTask {
                     id,
@@ -3066,6 +3096,31 @@ impl Ui {
                             });
                             None
                         }
+                        "steer-agent" => match split_agent_message(args) {
+                            Some((agent, message)) => {
+                                Some(Command::AgentSteer(agent.to_owned(), message.to_owned()))
+                            }
+                            None => {
+                                *status = "用法：/steer-agent <id> <消息>".into();
+                                None
+                            }
+                        },
+                        "cancel-agent" => match single_agent_id(args) {
+                            Some(agent) => Some(Command::AgentCancel(agent.to_owned())),
+                            None => {
+                                *status = "用法：/cancel-agent <id>".into();
+                                None
+                            }
+                        },
+                        "resume-agent" => match split_agent_message(args) {
+                            Some((agent, prompt)) => {
+                                Some(Command::AgentResume(agent.to_owned(), prompt.to_owned()))
+                            }
+                            None => {
+                                *status = "用法：/resume-agent <id> <提示词>".into();
+                                None
+                            }
+                        },
                         "code" => Some(Command::Create(id.clone(), Mode::Code)),
                         "work" => Some(Command::Create(id.clone(), Mode::Work)),
                         "agent" => Some(Command::Create(id.clone(), Mode::Agent)),
@@ -3469,6 +3524,17 @@ fn yes_enables(args: &str, auto_approve: bool) -> bool {
     }
 }
 
+fn split_agent_message(args: &str) -> Option<(&str, &str)> {
+    let (agent, message) = args.trim().split_once(char::is_whitespace)?;
+    let message = message.trim();
+    (!agent.is_empty() && !message.is_empty()).then_some((agent, message))
+}
+
+fn single_agent_id(args: &str) -> Option<&str> {
+    let args = args.trim();
+    (!args.is_empty() && args.split_whitespace().count() == 1).then_some(args)
+}
+
 fn restart_daemon(client: &DaemonClient, workspace: &std::path::Path) -> Result<(), String> {
     let home = client
         .home()
@@ -3780,6 +3846,9 @@ mod slash_name_tests {
             ("q", "quit"),
             ("permission", "permissions"),
             ("permissions", "permissions"),
+            ("steer-subagent", "steer-agent"),
+            ("stop-agent", "cancel-agent"),
+            ("resume-subagent", "resume-agent"),
         ] {
             assert_eq!(daemon_slash_name(alias), canonical, "alias {alias}");
         }
@@ -3855,5 +3924,18 @@ mod slash_name_tests {
         assert!(yes_enables("", false));
         assert!(!yes_enables("off", false));
         assert!(!yes_enables("", true));
+    }
+
+    #[test]
+    fn agent_arguments_split_id_and_payload() {
+        assert_eq!(
+            split_agent_message("agt_1 do the thing"),
+            Some(("agt_1", "do the thing"))
+        );
+        assert_eq!(split_agent_message("agt_1"), None);
+        assert_eq!(split_agent_message("   "), None);
+        assert_eq!(single_agent_id("agt_1"), Some("agt_1"));
+        assert_eq!(single_agent_id("agt_1 extra"), None);
+        assert_eq!(single_agent_id("   "), None);
     }
 }
