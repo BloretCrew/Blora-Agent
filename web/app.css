@@ -779,6 +779,26 @@ details.ba-subagent__summary {
   max-width: 32rem;
 }
 
+.ba-settings__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--blora-space-3);
+}
+
+.ba-settings__row {
+  display: grid;
+  gap: var(--blora-space-1);
+}
+
+.ba-settings__row > span {
+  color: var(--blora-color-text-muted);
+  font-size: var(--blora-text-sm);
+}
+
+.ba-settings__row > select {
+  width: 100%;
+}
+
 #view-tasks,
 #view-approvals,
 #view-timeline,

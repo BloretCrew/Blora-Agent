@@ -365,31 +365,6 @@
       bridge().store('blora-theme', preview.theme); bridge().store('blora-color-scheme', preview.scheme); saved = true; win.close(true);
     }, true); button(win.body, '取消', () => win.close(false));
   }
-  function settingsDialog(win) {
-    const [general, appearance, model] = tabs(win.body, ['常规', '外观', '模型']);
-    button(general, '权限', () => open('permission')); button(general, '工作模式', () => open('mode')); button(general, '执行内核', () => open('harness'));
-    const worktree = check(general, '在 Git worktree 中执行', bridge().stored('blora-worktree') === 'on');
-    const worktreeControl = document.querySelector('#pref-worktree');
-    worktree.checked = worktreeControl ? (worktreeControl.checked || worktreeControl.getAttribute('value') === 'on') : worktree.checked;
-    worktree.addEventListener('change', () => { bridge().store('blora-worktree', worktree.checked ? 'on' : 'off'); if (worktreeControl) { worktreeControl.setAttribute('value', worktree.checked ? 'on' : 'off'); worktreeControl.checked = worktree.checked; } });
-    button(general, 'PassPort 账号', () => open('passport')); button(general, '首次使用引导', () => { win.close(); bridge().enterOnboarding(); });
-    button(appearance, '主题预览', () => open('theme'));
-    for (const [key, label] of [['blora-message-roles', '显示消息角色'], ['blora-hide-tools', '隐藏工具摘要']]) {
-      const input = check(appearance, label, key === 'blora-hide-tools' ? bridge().stored(key) === 'on' : bridge().stored(key, 'on') !== 'off');
-      input.addEventListener('change', () => { bridge().store(key, input.checked ? 'on' : 'off'); bridge().renderTranscript?.(); window.dispatchEvent(new CustomEvent('blora:preferences-changed', { detail: { key, value: input.checked } })); });
-    }
-    const reduceMotion = check(appearance, '减少动效（Reduce Motion）', localStorage.getItem('blora-reduce-motion') === 'true');
-    reduceMotion.addEventListener('change', () => {
-      const val = reduceMotion.checked ? 'true' : 'false';
-      try { localStorage.setItem('blora-reduce-motion', val); } catch {}
-      document.documentElement.dataset.reduceMotion = val;
-    });
-    button(model, '选择供应商', () => open('provider')); button(model, '选择模型', () => open('model')); button(model, '新增供应商', () => open('add-provider'));
-    load(win, () => bridge().api('/api/settings', { silent: true }), data => {
-      note(model, `默认供应商：${data.provider_display || data.provider} · 模型：${data.model} · 凭据：${data.has_api_key ? '已配置' : '未配置'}`);
-      note(general, `执行环境：${data.exec || '-'} · MCP：${data.mcp ? '已配置' : '未配置'}`);
-    }, false);
-  }
   function contextDialog(win) {
     const [currentTab, overviewTab, modelsTab] = tabs(win.body, ['当前上下文', '总览热力图', '模型明细']);
     const search = field(currentTab, '搜索上下文'); const result = node('div'); currentTab.append(result);
@@ -559,10 +534,16 @@
       })); if (!items.length) note(market, '市场没有可用插件。');
     });
   }
-  const titles = { session: '会话', project: '项目', folder: '目录', file: '文件', mode: '工作模式', harness: '执行内核', provider: '供应商', model: '模型', 'add-provider': '新增供应商', 'crewrouter-connect': '连接 CrewRouter', 'crewrouter-models': 'CrewRouter 模型库', permission: '权限', theme: '主题预览', settings: '设置', context: '上下文', tools: '工具', 'tool-detail': '工具详情', 'reasoning-detail': '完整思考过程', git: 'Git', tasks: '任务', memory: '记忆', plugins: '插件与集成', diagnostics: '诊断', help: '帮助', passport: 'PassPort 账号' };
+  const titles = { session: '会话', project: '项目', folder: '目录', file: '文件', mode: '工作模式', harness: '执行内核', provider: '供应商', model: '模型', 'add-provider': '新增供应商', 'crewrouter-connect': '连接 CrewRouter', 'crewrouter-models': 'CrewRouter 模型库', permission: '权限', theme: '主题预览', context: '上下文', tools: '工具', 'tool-detail': '工具详情', 'reasoning-detail': '完整思考过程', git: 'Git', tasks: '任务', memory: '记忆', plugins: '插件与集成', diagnostics: '诊断', help: '帮助', passport: 'PassPort 账号' };
   const aliases = { sessions: 'session', projects: 'project', files: 'folder', permissions: 'permission', models: 'model', providers: 'provider', 'provider-add': 'add-provider', 'tool-details': 'tool-detail', 'run-mode': 'mode', 'git-operations': 'git' };
   function open(name, options = {}) {
     name = aliases[name] || name;
+    if (name === 'settings') {
+      const current = dialogs.top();
+      if (current) current.close();
+      window.location.hash = '#/settings';
+      return null;
+    }
     if (!titles[name]) { bridge().showAlert(`未知工作台窗口：${name}`); return null; }
     const win = dialogs.open(name, { title: titles[name], parent: options.parent });
     if (win.initialized) return win; win.initialized = true;
@@ -590,7 +571,6 @@
         case 'crewrouter-models': crewRouterModels(win); break;
         case 'permission': permissionDialog(win); break;
         case 'theme': themeDialog(win); break;
-        case 'settings': settingsDialog(win); break;
         case 'context': contextDialog(win); break;
         case 'reasoning-detail':
           output(win.body, options.text || '没有思考过程。');
@@ -617,7 +597,7 @@
           output(win.body, (window.BloraCommands?.catalog || []).filter(item => !options.query || `${item.name} ${item.about}`.includes(options.query)).map(item => `/${item.name} ${item.hint} · ${item.about}`).join('\n'));
           note(win.body, 'Esc 关闭顶层窗口；Tab 在顶层循环；最小化后 Enter 恢复。双击工具摘要查看详情。Git 复选框可触控或用空格选择。');
           note(win.body, '浏览器关闭页面不会终止服务端。CLI 的退出、终端键位与启动 Web 命令不适用于浏览器。');
-          for (const target of ['session', 'project', 'mode', 'harness', 'provider', 'permission', 'settings', 'context', 'tools', 'git', 'tasks', 'memory', 'plugins', 'diagnostics']) button(win.body, titles[target], () => open(target));
+          for (const target of ['session', 'project', 'mode', 'harness', 'provider', 'permission', 'settings', 'context', 'tools', 'git', 'tasks', 'memory', 'plugins', 'diagnostics']) button(win.body, titles[target] || '设置', () => open(target));
            break;
       }
     } catch (err) { error(win, err); }

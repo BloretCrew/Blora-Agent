@@ -1283,6 +1283,7 @@ async function selectSession(id) {
   if (session.mode) {
     applyRunMode(session.mode, false);
   }
+  syncSettingsControls();
   renderUsage(session);
   renderPlan(session);
   renderQuestion(session);
@@ -2409,8 +2410,79 @@ async function refreshWorkspace() {
   enhance();
 }
 
+function syncSettingsControls() {
+  const setSwitch = (el, on) => {
+    if (!el) {
+      return;
+    }
+    el.setAttribute("value", on ? "on" : "off");
+    el.checked = on;
+  };
+  setSwitch(document.querySelector("#pref-message-roles"), stored("blora-message-roles", "on") !== "off");
+  setSwitch(document.querySelector("#pref-hide-tools"), stored("blora-hide-tools") === "on");
+  let reduced = false;
+  try {
+    reduced = localStorage.getItem("blora-reduce-motion") === "true";
+  } catch (_) {
+    reduced = false;
+  }
+  setSwitch(document.querySelector("#pref-reduce-motion"), reduced);
+  setSwitch(document.querySelector("#pref-worktree"), stored("blora-worktree") === "on");
+  const current = state.session?.harness || "blora";
+  const harness = document.querySelector("#settings-harness");
+  if (harness) {
+    if ([...harness.options].some((option) => option.value === current)) {
+      harness.value = current;
+    }
+    harness.disabled = !state.sessionId || state.running;
+  }
+  const meta = document.querySelector("#settings-workbench-meta");
+  if (meta) {
+    meta.textContent = state.sessionId
+      ? `当前会话：${state.session?.mode || currentRunMode()} · 内核 ${current} · 权限 ${currentPermission()}`
+      : "未打开会话；模式与权限会作为新会话的默认值。";
+  }
+}
+
+async function refreshHarnessSelect() {
+  const select = document.querySelector("#settings-harness");
+  if (!select) {
+    return;
+  }
+  try {
+    const data = await api("/api/harnesses", { silent: true });
+    const items = Array.isArray(data.harnesses) ? data.harnesses : [];
+    select.replaceChildren();
+    for (const item of items) {
+      const option = document.createElement("option");
+      option.value = item.id;
+      option.textContent = `${item.name || item.id}${item.installed === false ? " · 未安装" : ""}`;
+      option.disabled = item.installed === false;
+      select.append(option);
+    }
+    const current = state.session?.harness || "blora";
+    if (![...select.options].some((option) => option.value === current)) {
+      const option = document.createElement("option");
+      option.value = current;
+      option.textContent = current;
+      select.append(option);
+    }
+    select.value = current;
+    select.disabled = !state.sessionId || state.running;
+  } catch (_) {
+    select.replaceChildren();
+    const option = document.createElement("option");
+    option.value = state.session?.harness || "blora";
+    option.textContent = "无法读取内核列表";
+    select.append(option);
+    select.disabled = true;
+  }
+}
+
 async function refreshSettings() {
   await refreshPassport();
+  syncSettingsControls();
+  await refreshHarnessSelect();
   const info = await api("/api/settings");
   const provider = fieldInput("#pref-provider") || document.querySelector("#pref-provider");
   const model = fieldInput("#pref-model") || document.querySelector("#pref-model");
@@ -2529,6 +2601,116 @@ const prefToken = fieldInput("#pref-token") || document.querySelector("#pref-tok
 if (prefToken) {
   prefToken.addEventListener("change", () => store("blora-token", prefToken.value));
 }
+
+const settingsPermission = document.querySelector("#settings-permission");
+if (settingsPermission) {
+  settingsPermission.addEventListener("change", async () => {
+    const next = settingsPermission.value;
+    settingsPermission.value = currentPermission();
+    if (next === "yolo") {
+      if (window.BloraWorkbench && await window.BloraWorkbench.requestPermission("bypassPermissions")) {
+        applyPermission("bypassPermissions");
+      }
+      return;
+    }
+    applyPermission(next);
+  });
+}
+
+const settingsMode = document.querySelector("#settings-mode");
+if (settingsMode) {
+  settingsMode.addEventListener("change", async () => {
+    const next = settingsMode.value;
+    if (!RUN_MODES.includes(next)) {
+      settingsMode.value = currentRunMode();
+      return;
+    }
+    if (state.running) {
+      settingsMode.value = currentRunMode();
+      showAlert("运行中不能切换工作模式");
+      return;
+    }
+    applyRunMode(next);
+    if (!state.sessionId) {
+      return;
+    }
+    try {
+      await api(`/api/sessions/${state.sessionId}/mode`, {
+        method: "POST",
+        body: JSON.stringify({ mode: next }),
+      });
+      await selectSession(state.sessionId);
+    } catch (error) {
+      applyRunMode(state.session?.mode || "code", false);
+      showAlert(error.message);
+    }
+  });
+}
+
+const settingsHarness = document.querySelector("#settings-harness");
+if (settingsHarness) {
+  settingsHarness.addEventListener("change", async () => {
+    const next = settingsHarness.value;
+    const current = state.session?.harness || "blora";
+    if (!state.sessionId || state.running) {
+      settingsHarness.value = current;
+      if (state.running) {
+        showAlert("运行中不能切换执行内核");
+      }
+      return;
+    }
+    try {
+      await api(`/api/sessions/${state.sessionId}/harness`, {
+        method: "POST",
+        body: JSON.stringify({ harness: next }),
+      });
+      await selectSession(state.sessionId);
+      await refreshSettings();
+    } catch (error) {
+      settingsHarness.value = current;
+      showAlert(error.message);
+    }
+  });
+}
+
+const prefMessageRoles = document.querySelector("#pref-message-roles");
+if (prefMessageRoles) {
+  prefMessageRoles.addEventListener("change", () => {
+    store("blora-message-roles", isChecked(prefMessageRoles) ? "on" : "off");
+    renderTranscript(state.session?.transcript || []);
+  });
+}
+
+const prefHideTools = document.querySelector("#pref-hide-tools");
+if (prefHideTools) {
+  prefHideTools.addEventListener("change", () => {
+    store("blora-hide-tools", isChecked(prefHideTools) ? "on" : "off");
+    renderTranscript(state.session?.transcript || []);
+  });
+}
+
+const prefReduceMotion = document.querySelector("#pref-reduce-motion");
+if (prefReduceMotion) {
+  prefReduceMotion.addEventListener("change", () => {
+    const on = isChecked(prefReduceMotion);
+    try {
+      localStorage.setItem("blora-reduce-motion", on ? "true" : "false");
+    } catch (_) {
+      /* ignore quota */
+    }
+    document.documentElement.dataset.reduceMotion = on ? "true" : "false";
+  });
+}
+
+const prefWorktree = document.querySelector("#pref-worktree");
+if (prefWorktree) {
+  prefWorktree.addEventListener("change", () => {
+    const on = isChecked(prefWorktree);
+    store("blora-worktree", on ? "on" : "off");
+    prefWorktree.setAttribute("value", on ? "on" : "off");
+  });
+}
+
 const searchBox = fieldInput("#session-search") || document.querySelector("#session-search");
 const showChildrenBox = document.querySelector("#show-child-sessions");
 if (showChildrenBox) {
@@ -2706,6 +2888,10 @@ function applyRunMode(mode, persist = true) {
   if (select) {
     select.value = next;
   }
+  const settingsSelect = document.querySelector("#settings-mode");
+  if (settingsSelect) {
+    settingsSelect.value = next;
+  }
   paintStudio(next);
   if (persist) {
     store("blora-run-mode", next);
@@ -2721,6 +2907,10 @@ function applyPermission(mode, persist = true) {
   const select = document.querySelector("#permission-mode");
   if (select) {
     select.value = next;
+  }
+  const settingsSelect = document.querySelector("#settings-permission");
+  if (settingsSelect) {
+    settingsSelect.value = next;
   }
   if (autoApprove) {
     const value = next === "yolo" ? "on" : "off";

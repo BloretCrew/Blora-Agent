@@ -376,14 +376,47 @@
             <div class="ba-settings">
               <h2 class="ba-section__title">账号与引导</h2>
               <p id="settings-account" role="status"></p>
-              <button id="settings-login" type="button" class="blora-button" data-variant="secondary">连接账号</button>
-              <button id="settings-onboarding" type="button" class="blora-button" data-variant="ghost">重新打开首次使用引导</button>
+              <div class="ba-settings__actions">
+                <button id="settings-login" type="button" class="blora-button" data-variant="secondary">连接账号</button>
+                <button id="settings-onboarding" type="button" class="blora-button" data-variant="ghost">重新打开首次使用引导</button>
+              </div>
+              <h2 class="ba-section__title">工作台</h2>
+              <label class="ba-settings__row">
+                <span>权限</span>
+                <select id="settings-permission" class="blora-input">
+                  <option value="ask">默认确认</option>
+                  <option value="plan">计划（只读）</option>
+                  <option value="auto-edit">自动接受编辑</option>
+                  <option value="yolo">跳过权限确认</option>
+                </select>
+              </label>
+              <label class="ba-settings__row">
+                <span>工作模式</span>
+                <select id="settings-mode" class="blora-input">
+                  <option value="code">Code · 编码</option>
+                  <option value="work">Work · 工作产出</option>
+                  <option value="agent">Agent · 自主助理</option>
+                  <option value="imagine">Imagine · 图像</option>
+                </select>
+              </label>
+              <label class="ba-settings__row">
+                <span>执行内核</span>
+                <select id="settings-harness" class="blora-input" disabled>
+                  <option value="blora">Blora</option>
+                </select>
+              </label>
+              <p class="ba-toolbar__path" id="settings-workbench-meta"></p>
+              <h2 class="ba-section__title">外观</h2>
               <blora-field label="主题">
                 <blora-palette-picker></blora-palette-picker>
               </blora-field>
               <blora-field label="明暗">
                 <blora-color-scheme-toggle></blora-color-scheme-toggle>
               </blora-field>
+              <blora-switch id="pref-message-roles" name="message_roles" value="on">显示消息角色</blora-switch>
+              <blora-switch id="pref-hide-tools" name="hide_tools">隐藏工具摘要</blora-switch>
+              <blora-switch id="pref-reduce-motion" name="reduce_motion">减少动效</blora-switch>
+              <h2 class="ba-section__title">模型与运行</h2>
               <blora-field label="Provider 名称" name="provider">
                 <input class="blora-input" id="pref-provider" placeholder="Blora（登录 PassPort 后默认）" />
               </blora-field>

@@ -10,7 +10,7 @@ const url = process.env.BLORA_TEST_URL || 'http://127.0.0.1:18787';
       await context.addInitScript(() => localStorage.setItem('blora-web-onboarding-version', '1'));
       if (process.env.BLORA_TEST_SOURCE === '1') {
         const fs = require('node:fs');
-        for (const file of ['index.html', 'app.js', 'app.css', 'dialogs.js', 'workbench.js', 'commands.js']) {
+        for (const file of ['index.html', 'app.js', 'app.css', 'liquid.css', 'dialogs.js', 'workbench.js', 'commands.js']) {
           await context.route(`${url}/${file === 'index.html' ? '' : file}`, route => route.fulfill({ body: fs.readFileSync(`web/${file}`), contentType: file.endsWith('.css') ? 'text/css' : file.endsWith('.html') ? 'text/html' : 'text/javascript' }));
         }
       }
@@ -36,15 +36,18 @@ const url = process.env.BLORA_TEST_URL || 'http://127.0.0.1:18787';
       assert.ok(sendBounds && sendBounds.x >= 0 && sendBounds.x + sendBounds.width <= viewport.width, 'send action remains on screen');
       await page.locator('#prompt').fill('保留的草稿');
       await page.evaluate(() => window.BloraWorkbench.open('settings'));
-      let panel = await opened('settings');
-      await panel.getByRole('tab', { name: '外观', exact: true }).click();
-      await panel.getByRole('button', { name: '主题预览', exact: true }).click();
-      panel = await opened('theme');
+      await page.locator('#view-settings').waitFor({ state: 'visible' });
+      assert.equal(await page.evaluate(() => !!window.BloraDialogs.top()), false, 'settings opens in the main area, not a dialog');
+      await page.evaluate(() => window.BloraWorkbench.open('theme'));
+      let panel = await opened('theme');
       await panel.getByRole('button', { name: 'indigo', exact: true }).click();
       assert.equal(await page.locator('html').getAttribute('data-blora-theme'), 'indigo');
-      await close(); await opened('settings');
+      await close();
+      await page.waitForFunction(() => document.documentElement.getAttribute('data-blora-theme') === 'coral');
       assert.equal(await page.locator('html').getAttribute('data-blora-theme'), 'coral');
-      await close(); assert.equal(await page.locator('#prompt').inputValue(), '保留的草稿');
+      await page.evaluate(id => { location.hash = `#/session/${id}`; }, original);
+      await page.locator('#view-session').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('#prompt').inputValue(), '保留的草稿');
       await command('/permissions'); panel = await opened('permission');
       await panel.getByRole('button', { name: /跳过权限确认|全部允许/, exact: false }).click();
       await page.waitForFunction(() => window.BloraDialogs.depth === 2);
@@ -100,7 +103,7 @@ const url = process.env.BLORA_TEST_URL || 'http://127.0.0.1:18787';
       await command('/agent');
       await page.waitForFunction(id => window.BloraWeb.getState().sessionId !== id && window.BloraWeb.getState().session?.mode === 'agent', original);
       assert.equal(await page.evaluate(() => window.BloraWeb.getState().permission), 'plan', 'plan mode is not a bypass and carries over');
-      for (const name of ['session', 'project', 'folder', 'mode', 'harness', 'provider', 'model', 'settings', 'context', 'tools', 'memory', 'plugins', 'diagnostics', 'help']) {
+      for (const name of ['session', 'project', 'folder', 'mode', 'harness', 'provider', 'model', 'context', 'tools', 'memory', 'plugins', 'diagnostics', 'help']) {
         await page.evaluate(name => window.BloraWorkbench.open(name), name);
         await opened(name);
         await page.keyboard.press('Tab');

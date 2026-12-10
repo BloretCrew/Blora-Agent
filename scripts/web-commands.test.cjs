@@ -168,6 +168,12 @@ test('background tasks do not inherit plan or acceptEdits and ignore stale bypas
   }
 });
 
+test('bare /settings is routed to the main settings view instead of a workbench dialog', async () => {
+  const h = harness();
+  assert.equal(await h.execute('/settings'), false);
+  assert.equal(h.calls.filter(call => call.kind === 'open').length, 0);
+});
+
 test('parameter settings persist, apply to controls and render without opening a dialog', async () => {
   const h = harness();
   const control = { setAttribute: (key, value) => { control[key] = value; } };

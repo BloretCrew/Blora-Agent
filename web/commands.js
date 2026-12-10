@@ -125,7 +125,7 @@
   const permissionAliases = { ask: "default", "auto-edit": "acceptEdits", yolo: "bypassPermissions" };
   const permissions = ["default", "plan", "acceptEdits", "bypassPermissions"];
   const fallback = new Set(["compact", "fork", "export", "archive", "resume", "cancel", "steer", "usage", "read", "install", "approvals", "timeline", "artifacts"]);
-  const dialogs = { theme: "theme", settings: "settings", harness: "harness", sessions: "session", context: "context", permissions: "permission", model: "model", provider: "provider", mode: "mode", tasks: "tasks", git: "git", files: "folder", find: "session", search: "search", clear: "search", tools: "tools" };
+  const dialogs = { theme: "theme", harness: "harness", sessions: "session", context: "context", permissions: "permission", model: "model", provider: "provider", mode: "mode", tasks: "tasks", git: "git", files: "folder", find: "session", search: "search", clear: "search", tools: "tools" };
 
   async function execute(raw, bridge) {
     const parsed = String(raw || "").trim().match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
@@ -135,6 +135,8 @@
     const name = command.name;
     const args = (parsed[2] || "").trim();
     if (fallback.has(name)) return false;
+    // Settings is a main-area view, never a workbench dialog; let the shell route it.
+    if (name === "settings" && !args) return false;
     const state = bridge.getState() || {};
     const notice = (text, title = "命令") => bridge.showNotice(String(text), "info", title);
     const post = (path, body = {}) => bridge.api(path, { method: "POST", body: JSON.stringify(body) });
