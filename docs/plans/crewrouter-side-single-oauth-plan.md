@@ -258,7 +258,7 @@ node server/scripts/test-console-route-auth-coverage.js
 
 ## 6. 实施状态（2026-12-10）
 
-CrewRouter 侧 CR-1～CR-6 已全部完成并提交 `main`（提交 `e79516f8`）。
+CrewRouter 侧 CR-1～CR-6 已全部完成并提交 `main`：功能提交 `e79516f8`，回滚开关 404 语义修复提交 `be31a6eb`。
 
 | 任务 | 状态 | 主要落点 |
 |---|---|---|
@@ -271,7 +271,7 @@ CrewRouter 侧 CR-1～CR-6 已全部完成并提交 `main`（提交 `e79516f8`�
 
 验证：
 
-- `npm run test:oauth`：单元 15 项、`test-oauth-clients-postgres`、`test-account-oauth-main`（含账户级网关与角色降级）、`test-oauth-revocation-security` 全部通过。
+- `npm run test:oauth`：单元测试（含 `test-oauth-enrollment-switch`）、`test-oauth-clients-postgres`、`test-account-oauth-main`（含账户级网关与角色降级）、`test-oauth-revocation-security` 全部通过。
 - `npm run test:oauth-connector`：enroll、hub、端到端集成全部通过。
 - `test-agent-connector-integration`（配对码与 API Key 旧路径）通过。
 - 已知环境限制：`test-account-oauth-browser.js` 依赖 Chrome CDP，本机 Chrome 的 `Network.setCookie` 挂起；独立探针确认与本次改动无关。
