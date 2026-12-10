@@ -374,7 +374,25 @@ Read-only daemon diagnostics used by the CrewRouter console. Connectors advertis
   ```
 - `binaryReplaced` is `true` on Linux when the executable on disk was replaced after the daemon started; restart the daemon to run the new binary.
 
-### 5.14 `ping` / `pong`
+### 5.14 `events.history`
+Bounded canonical event history for a session, used to backfill transcripts when CrewRouter binds an existing local session or opens a thread that was also used from the TUI.
+- **Params:** `{ "sessionId": string, "after"?: number, "limit"?: number }` (`after` defaults to `0`; `limit` is clamped to `1..2000`, default `200`).
+- **Result:**
+  ```json
+  {
+    "sessionId": "ses_1",
+    "events": [
+      { "sequence": 12, "type": "user.input", "payload": { "text": "hi" } },
+      { "sequence": 13, "type": "assistant.delta", "payload": { "text": "hello" } }
+    ],
+    "lastSequence": 42,
+    "nextAfter": 13,
+    "hasMore": true
+  }
+  ```
+- **Errors:** `session_not_found`, `invalid_request`
+
+### 5.15 `ping` / `pong`
 - **Params:** `{}`
 - **Result:** `{ "pong": true, "ts": number }` (for `ping`) or `{ "ok": true }` (for `pong`)
 

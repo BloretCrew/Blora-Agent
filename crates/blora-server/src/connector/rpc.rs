@@ -110,6 +110,7 @@ impl RpcContext {
             "sessions.list" => self.sessions_list(),
             "sessions.create" => self.sessions_create(&params),
             "sessions.open" => self.sessions_open(&params),
+            "events.history" => self.events_history(&params),
             "runs.start" => self.runs_start(&params),
             "runs.cancel" => self.runs_cancel(&params),
             "runs.status" => self.runs_status(&params),
@@ -399,6 +400,47 @@ impl RpcContext {
             "status": if active { "running" } else { "idle" },
             "lastSequence": projection.last_sequence,
             "pendingInput": projection.pending_input,
+        }))
+    }
+
+    fn events_history(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let after = params.get("after").and_then(Value::as_u64).unwrap_or(0);
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(MAX_EVENT_BATCH as u64)
+            .clamp(1, 2000) as usize;
+        let projection = self
+            .app
+            .runtime
+            .show_session(&session_id)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        if projection.session.is_none() {
+            return Err(("session_not_found", "Session not found".to_owned()));
+        }
+        let last_sequence = projection.last_sequence;
+        let events = self
+            .app
+            .runtime
+            .events_after_limit(&session_id, after, limit)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        let next_after = events.last().map_or(after, |event| event.sequence);
+        Ok(json!({
+            "sessionId": sid_str,
+            "events": events
+                .iter()
+                .map(|event| json!({
+                    "sequence": event.sequence,
+                    "type": event.event_type,
+                    "payload": event.payload,
+                }))
+                .collect::<Vec<_>>(),
+            "lastSequence": last_sequence,
+            "nextAfter": next_after,
+            "hasMore": next_after < last_sequence,
         }))
     }
 
@@ -830,7 +872,9 @@ fn err_response(id: &str, code: &str, message: &str) -> Value {
 mod tests {
     use super::*;
     use crate::connector::ConnectorManager;
-    use blora_events::{AssistantDelta, KnownPayload, RunCompleted, RunCreated, RunStarted};
+    use blora_events::{
+        AssistantDelta, KnownPayload, RunCompleted, RunCreated, RunStarted, UserInput,
+    };
     use blora_runtime::Runtime;
     use blora_storage::SqliteStore;
     use blora_types::{CancelToken, RunId};
@@ -1039,5 +1083,58 @@ mod tests {
             result["connector"]["name"],
             json!(state.connector.snapshot().name)
         );
+    }
+
+    #[test]
+    fn events_history_returns_canonical_events_after_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state(dir.path());
+        let session_id = running_request(&state, dir.path());
+        let run_id = RunId::parse("run_connector_1").unwrap();
+        state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                KnownPayload::UserInput(UserInput {
+                    text: "hi".to_owned(),
+                    attachments: Vec::new(),
+                }),
+            )
+            .unwrap();
+        state
+            .runtime
+            .append_event(
+                &session_id,
+                Some(&run_id),
+                KnownPayload::AssistantDelta(AssistantDelta {
+                    text: "hello".to_owned(),
+                }),
+            )
+            .unwrap();
+
+        let mut rpc = RpcContext::new(state.clone(), "conn_test".to_owned(), "test".to_owned());
+        let (response, _) = rpc.handle_request(
+            "req_history",
+            "events.history",
+            json!({"sessionId": session_id.to_string(), "after": 0, "limit": 10}),
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        let events = response["result"]["events"].as_array().unwrap();
+        assert!(events.iter().any(|event| event["type"] == "user.input"));
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "assistant.delta")
+        );
+
+        let next_after = response["result"]["nextAfter"].as_u64().unwrap();
+        let (rest, _) = rpc.handle_request(
+            "req_history_2",
+            "events.history",
+            json!({"sessionId": session_id.to_string(), "after": next_after, "limit": 10}),
+        );
+        assert_eq!(rest["ok"], true, "{rest}");
+        assert!(rest["result"]["events"].as_array().unwrap().is_empty());
     }
 }
