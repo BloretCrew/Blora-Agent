@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) const PROTOCOL_VERSION: &str = "1.0";
 pub(crate) const MAX_PROMPT_BYTES: usize = 262_144;
+pub(crate) const MAX_MODEL_BYTES: usize = 200;
 pub(crate) const MAX_EVENT_BATCH: usize = 200;
 pub(crate) const HEARTBEAT_MS: u64 = 15_000;
 pub(crate) const REQUEST_TIMEOUT_MS: u64 = 30_000;
@@ -375,6 +376,10 @@ impl RpcContext {
                 "prompt must be non-empty and within maxPromptBytes".to_owned(),
             ));
         }
+        // CrewRouter may pin the run to the model selected for this session.
+        // CR model ids only make sense through the CR gateway, so such runs use
+        // the locally configured `crewrouter` provider.
+        let requested_model = opt_model(params)?;
         let session_id = SessionId::parse(sid_str)
             .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
         let projection = self
@@ -391,6 +396,8 @@ impl RpcContext {
             interactive: true,
             can_ask: true,
             permission: Some(PermissionMode::default()),
+            provider: requested_model.map_or_else(String::new, |_| "crewrouter".to_owned()),
+            model: requested_model.unwrap_or_default().to_owned(),
             ..RunOptions::default()
         };
 
@@ -412,6 +419,17 @@ impl RpcContext {
                 ("internal_error", msg)
             }
         })?;
+
+        // Remember the CR-selected model as this session's routing so later
+        // local runs and the TUI picker reflect the same binding.
+        if let Some(model) = requested_model
+            && let Err(error) =
+                self.app
+                    .runtime
+                    .set_session_routing(&session_id, "crewrouter", model)
+        {
+            tracing::warn!(%error, %session_id, "connector run model routing was not persisted");
+        }
 
         let last_sequence = self
             .app
@@ -704,6 +722,24 @@ fn opt_id<'a>(params: &'a Value, field: &str) -> Result<Option<&'a str>, (&'stat
     }
 }
 
+fn opt_model(params: &Value) -> Result<Option<&str>, (&'static str, String)> {
+    match params.get("model") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            let model = value.trim();
+            if model.is_empty()
+                || model.len() > MAX_MODEL_BYTES
+                || model.chars().any(char::is_control)
+            {
+                Err(("invalid_request", "model is invalid".to_owned()))
+            } else {
+                Ok(Some(model))
+            }
+        }
+        Some(_) => Err(("invalid_request", "model must be a string".to_owned())),
+    }
+}
+
 fn ok_response(id: &str, result: Value) -> Value {
     json!({
         "type": "response",
@@ -812,6 +848,18 @@ mod tests {
                 "after": 0,
             }),
         )
+    }
+
+    #[test]
+    fn model_param_validates_connector_model_ids() {
+        assert_eq!(opt_model(&json!({})).unwrap(), None);
+        assert_eq!(
+            opt_model(&json!({"model": " db78f3c1-a5e0 "})).unwrap(),
+            Some("db78f3c1-a5e0")
+        );
+        assert!(opt_model(&json!({"model": ""})).is_err());
+        assert!(opt_model(&json!({"model": "bad\nmodel"})).is_err());
+        assert!(opt_model(&json!({"model": 7})).is_err());
     }
 
     #[test]

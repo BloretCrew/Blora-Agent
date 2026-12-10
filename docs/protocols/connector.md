@@ -255,10 +255,12 @@ Starts a run on a session with idempotency and single-active-run enforcement.
   {
     "sessionId": "ses_1",
     "requestId": "req_uuid",
-    "prompt": "Explain this module"
+    "prompt": "Explain this module",
+    "model": "model-uuid"
   }
   ```
   - `prompt`: non-empty string, `<= maxPromptBytes`.
+  - `model` (optional, `<= 200` bytes): a CrewRouter model id selected in the CR console. When present, the connector runs the request through the locally configured `crewrouter` provider with that model and records it as the session's routing. CR must only send ids from its own model library. Omit it to keep the daemon's current session routing.
 - **Result:**
   ```json
   {
