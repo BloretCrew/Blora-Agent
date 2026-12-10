@@ -198,4 +198,31 @@ impl DaemonClient {
             &serde_json::json!({}),
         )
     }
+
+    pub fn create_task(
+        &self,
+        session_id: &str,
+        title: &str,
+        prompt: &str,
+        delay_seconds: u64,
+        cron: Option<&str>,
+        auto_approve: bool,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            "/api/tasks",
+            &serde_json::json!({
+                "session_id": session_id,
+                "title": title,
+                "prompt": prompt,
+                "delay_seconds": delay_seconds,
+                "cron": cron,
+                "auto_approve": auto_approve,
+                "confirmed": auto_approve,
+            }),
+        )
+    }
+
+    pub fn pump_tasks(&self) -> Result<Value, DaemonClientError> {
+        self.post_json("/api/tasks/pump", &serde_json::json!({}))
+    }
 }

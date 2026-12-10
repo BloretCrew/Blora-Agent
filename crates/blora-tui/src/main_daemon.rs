@@ -39,6 +39,16 @@ pub(crate) enum Command {
         String,
     ),
     Cancel(SessionId),
+    Steer(SessionId, String),
+    CreateTask {
+        id: SessionId,
+        title: String,
+        prompt: String,
+        delay_seconds: u64,
+        cron: Option<String>,
+        auto_approve: bool,
+    },
+    PumpTasks,
     Mode(SessionId, Mode),
     Harness(SessionId, blora_types::HarnessKind),
     Approval(SessionId, String, bool),
@@ -595,6 +605,42 @@ impl Worker {
                         Err(error) => text(error),
                     };
                     self.send(Reply::Status(status));
+                }
+                Command::Steer(id, message) => {
+                    self.active(&id)?;
+                    self.client.steer(id.as_str(), &message).map_err(text)?;
+                    self.send(Reply::Status("已排队插话，将在下一轮送达".into()));
+                }
+                Command::CreateTask {
+                    id,
+                    title,
+                    prompt,
+                    delay_seconds,
+                    cron,
+                    auto_approve,
+                } => {
+                    self.active(&id)?;
+                    let task = self
+                        .client
+                        .create_task(
+                            id.as_str(),
+                            &title,
+                            &prompt,
+                            delay_seconds,
+                            cron.as_deref(),
+                            auto_approve,
+                        )
+                        .map_err(text)?;
+                    self.send(Reply::Status(format!(
+                        "已排队 {}（后台自动批准{}；任务仅保存自动批准开关，不继承 plan / auto-edit）",
+                        task["id"].as_str().unwrap_or("task"),
+                        if auto_approve { "开启" } else { "关闭" },
+                    )));
+                }
+                Command::PumpTasks => {
+                    let result = self.client.pump_tasks().map_err(text)?;
+                    let pumped = result["pumped"].as_array().map_or(0, Vec::len);
+                    self.send(Reply::Status(format!("已调度 {pumped} 个到期任务")));
                 }
                 Command::Mode(id, mode) => {
                     let sequence = self.active(&id)?.projection.last_sequence;
@@ -2801,7 +2847,7 @@ impl Ui {
                             );
                             None
                         }
-                        "permission" => {
+                        "permissions" => {
                             if args.is_empty() {
                                 dialogs
                                     .dialog_stack
@@ -2833,6 +2879,66 @@ impl Ui {
                         }
                         // Canonical names only; aliases are folded by daemon_slash_name.
                         "cancel" => id.clone().map(Command::Cancel),
+                        "steer" if !args.is_empty() => {
+                            id.clone().map(|id| Command::Steer(id, args.to_owned()))
+                        }
+                        "steer" => {
+                            *status = "用法：/steer <消息>".into();
+                            None
+                        }
+                        "task" if !args.is_empty() => {
+                            task_command(id.clone(), args, 0, None, permission.auto_approve())
+                        }
+                        "task" => {
+                            *status = "用法：/task <提示词>".into();
+                            None
+                        }
+                        "cron" => match parse_cron_args(args) {
+                            Some((expr, prompt)) => match cron_delay_seconds(&expr) {
+                                Some(delay) => task_command(
+                                    id.clone(),
+                                    &prompt,
+                                    delay,
+                                    Some(expr),
+                                    permission.auto_approve(),
+                                ),
+                                None => {
+                                    *status = format!("无效 cron 表达式：{expr}");
+                                    None
+                                }
+                            },
+                            None => {
+                                *status = "用法：/cron <分 时 日 月 周> <提示词>".into();
+                                None
+                            }
+                        },
+                        "loop" => match parse_loop_args(args) {
+                            Some((delay, prompt)) => task_command(
+                                id.clone(),
+                                &prompt,
+                                delay,
+                                None,
+                                permission.auto_approve(),
+                            ),
+                            None => {
+                                *status = "用法：/loop <30s|5m|1h|2d> <提示词>".into();
+                                None
+                            }
+                        },
+                        "pump" => Some(Command::PumpTasks),
+                        "diff" => id
+                            .clone()
+                            .map(|id| Command::Query(id, "git".to_owned(), "diff".to_owned())),
+                        "log" => id
+                            .clone()
+                            .map(|id| Command::Query(id, "git".to_owned(), "log".to_owned())),
+                        "read" if !args.is_empty() => id
+                            .clone()
+                            .map(|id| Command::Query(id, "open".to_owned(), args.to_owned())),
+                        "read" => {
+                            *status = "用法：/read <路径>".into();
+                            None
+                        }
                         "plan" => {
                             *permission = if *permission == blora_policy::PermissionMode::Plan {
                                 blora_policy::PermissionMode::Ask
@@ -3123,14 +3229,79 @@ fn text(error: impl std::fmt::Display) -> String {
 }
 
 /// The daemon TUI dispatches slash commands by literal name against a subset
-/// of the catalog, so accepted aliases are folded here. `open` is deliberately
-/// left alone: the catalog aliases it to `goto`, but the daemon uses that name
-/// to read workspace files.
+/// of the catalog, so catalog aliases are folded to canonical names here.
+/// `open` is deliberately left alone: the catalog aliases it to `goto`, but
+/// the daemon uses that name to read workspace files.
 fn daemon_slash_name(name: &str) -> &str {
-    match name {
-        "stop" => "cancel",
-        _ => name,
+    if name.eq_ignore_ascii_case("open") {
+        return "open";
     }
+    let canonical = crate::slash::resolve(name).map_or(name, |spec| spec.name);
+    match canonical {
+        "permission" => "permissions",
+        "pause" => "task-pause",
+        "unpause" => "task-resume",
+        "cancel-task" => "task-cancel",
+        _ => canonical,
+    }
+}
+
+fn task_command(
+    id: Option<SessionId>,
+    prompt: &str,
+    delay_seconds: u64,
+    cron: Option<String>,
+    auto_approve: bool,
+) -> Option<Command> {
+    id.map(|id| Command::CreateTask {
+        id,
+        title: prompt.chars().take(40).collect(),
+        prompt: prompt.to_owned(),
+        delay_seconds,
+        cron,
+        auto_approve,
+    })
+}
+
+fn parse_cron_args(args: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    Some((parts[..5].join(" "), parts[5..].join(" ")))
+}
+
+fn parse_loop_args(args: &str) -> Option<(u64, String)> {
+    let (spec, prompt) = args.split_once(char::is_whitespace)?;
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return None;
+    }
+    Some((parse_delay_seconds(spec)?, prompt.to_owned()))
+}
+
+fn parse_delay_seconds(spec: &str) -> Option<u64> {
+    let spec = spec.trim();
+    let split = spec.len().checked_sub(1)?;
+    let (digits, unit) = spec.split_at(split);
+    let value: u64 = digits.parse().ok()?;
+    if value == 0 {
+        return None;
+    }
+    let factor = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return None,
+    };
+    value.checked_mul(factor)
+}
+
+fn cron_delay_seconds(expr: &str) -> Option<u64> {
+    let now = chrono::Utc::now();
+    let next = blora_runtime::next_cron(expr, now).ok()?;
+    (next - now).num_seconds().try_into().ok()
 }
 
 fn restart_daemon(client: &DaemonClient, workspace: &std::path::Path) -> Result<(), String> {
@@ -3419,17 +3590,83 @@ mod tool_event_tests {
 
 #[cfg(test)]
 mod slash_name_tests {
-    use super::daemon_slash_name;
+    use super::*;
 
     #[test]
-    fn stop_alias_folds_to_cancel_for_daemon_dispatch() {
-        assert_eq!(daemon_slash_name("stop"), "cancel");
-        assert_eq!(daemon_slash_name("cancel"), "cancel");
-        assert_eq!(daemon_slash_name("help"), "help");
+    fn catalog_aliases_fold_to_daemon_canonical_names() {
+        for (alias, canonical) in [
+            ("stop", "cancel"),
+            ("?", "help"),
+            ("keys", "keymap"),
+            ("shortcuts", "keymap"),
+            ("appearance", "theme"),
+            ("ls-sessions", "sessions"),
+            ("find-transcript", "search"),
+            ("grep", "find"),
+            ("thinking", "reasoning"),
+            ("yolo", "yes"),
+            ("always-approve", "yes"),
+            ("auto", "yes"),
+            ("m", "model"),
+            ("events", "timeline"),
+            ("mem", "memory"),
+            ("plugin", "plugins"),
+            ("ls", "files"),
+            ("q", "quit"),
+            ("permission", "permissions"),
+            ("permissions", "permissions"),
+        ] {
+            assert_eq!(daemon_slash_name(alias), canonical, "alias {alias}");
+        }
+        assert_eq!(daemon_slash_name("STOP"), "cancel");
+    }
+
+    #[test]
+    fn task_names_fold_to_existing_worker_query_names() {
+        assert_eq!(daemon_slash_name("pause"), "task-pause");
+        assert_eq!(daemon_slash_name("unpause"), "task-resume");
+        assert_eq!(daemon_slash_name("resume-task"), "task-resume");
+        assert_eq!(daemon_slash_name("cancel-task"), "task-cancel");
     }
 
     #[test]
     fn open_keeps_its_daemon_specific_meaning() {
         assert_eq!(daemon_slash_name("open"), "open");
+        assert_eq!(daemon_slash_name("OPEN"), "open");
+    }
+
+    #[test]
+    fn cron_arguments_split_expression_and_prompt() {
+        assert_eq!(
+            parse_cron_args("0 * * * * run the checks"),
+            Some(("0 * * * *".to_owned(), "run the checks".to_owned()))
+        );
+        assert_eq!(parse_cron_args("0 * * *"), None);
+    }
+
+    #[test]
+    fn loop_arguments_parse_supported_durations() {
+        assert_eq!(
+            parse_loop_args("30s check the inbox"),
+            Some((30, "check the inbox".to_owned()))
+        );
+        assert_eq!(parse_loop_args("5m  ping"), Some((300, "ping".to_owned())));
+        assert_eq!(
+            parse_loop_args("2d cleanup"),
+            Some((172_800, "cleanup".to_owned()))
+        );
+        assert_eq!(parse_loop_args("10x nope"), None);
+        assert_eq!(parse_loop_args("30s"), None);
+        assert_eq!(parse_delay_seconds("0s"), None);
+    }
+
+    #[test]
+    fn task_command_truncates_title_and_requires_a_session() {
+        let command = task_command(Some(SessionId::generate()), &"x".repeat(50), 0, None, false);
+        assert!(matches!(
+            command,
+            Some(Command::CreateTask { title, .. }) if title.chars().count() == 40
+        ));
+        assert!(task_command(None, "prompt", 0, None, false).is_none());
     }
 }
