@@ -382,6 +382,7 @@ impl RpcContext {
         // CR model ids only make sense through the CR gateway, so such runs use
         // the locally configured `crewrouter` provider.
         let requested_model = opt_model(params)?;
+        let requested_permission = opt_permission(params)?;
         let session_id = SessionId::parse(sid_str)
             .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
         let projection = self
@@ -397,7 +398,7 @@ impl RpcContext {
             auto_approve: false,
             interactive: true,
             can_ask: true,
-            permission: Some(PermissionMode::default()),
+            permission: Some(requested_permission.unwrap_or_default()),
             provider: requested_model.map_or_else(String::new, |_| "crewrouter".to_owned()),
             model: requested_model.unwrap_or_default().to_owned(),
             ..RunOptions::default()
@@ -742,6 +743,16 @@ fn opt_model(params: &Value) -> Result<Option<&str>, (&'static str, String)> {
     }
 }
 
+fn opt_permission(params: &Value) -> Result<Option<PermissionMode>, (&'static str, String)> {
+    match params.get("permission") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => PermissionMode::parse(value)
+            .map(Some)
+            .ok_or_else(|| ("invalid_request", "permission is invalid".to_owned())),
+        Some(_) => Err(("invalid_request", "permission must be a string".to_owned())),
+    }
+}
+
 fn ok_response(id: &str, result: Value) -> Value {
     json!({
         "type": "response",
@@ -862,6 +873,25 @@ mod tests {
         assert!(opt_model(&json!({"model": ""})).is_err());
         assert!(opt_model(&json!({"model": "bad\nmodel"})).is_err());
         assert!(opt_model(&json!({"model": 7})).is_err());
+    }
+
+    #[test]
+    fn permission_param_accepts_modes_and_aliases() {
+        assert_eq!(opt_permission(&json!({})).unwrap(), None);
+        assert_eq!(
+            opt_permission(&json!({"permission": "plan"})).unwrap(),
+            Some(PermissionMode::Plan)
+        );
+        assert_eq!(
+            opt_permission(&json!({"permission": "auto-edit"})).unwrap(),
+            Some(PermissionMode::AutoEdit)
+        );
+        assert_eq!(
+            opt_permission(&json!({"permission": "bypassPermissions"})).unwrap(),
+            Some(PermissionMode::Yolo)
+        );
+        assert!(opt_permission(&json!({"permission": "nope"})).is_err());
+        assert!(opt_permission(&json!({"permission": 1})).is_err());
     }
 
     #[test]

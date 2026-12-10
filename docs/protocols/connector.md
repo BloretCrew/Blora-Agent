@@ -258,11 +258,13 @@ Starts a run on a session with idempotency and single-active-run enforcement.
     "sessionId": "ses_1",
     "requestId": "req_uuid",
     "prompt": "Explain this module",
-    "model": "model-uuid"
+    "model": "model-uuid",
+    "permission": "default"
   }
   ```
   - `prompt`: non-empty string, `<= maxPromptBytes`.
   - `model` (optional, `<= 200` bytes): a CrewRouter model id selected in the CR console. When present, the connector runs the request through the locally configured `crewrouter` provider with that model and records it as the session's routing. CR must only send ids from its own model library. Connectors advertise the `runs.model` capability when they accept this field; omit it otherwise.
+  - `permission` (optional): `default` (confirm writes/shell), `plan` (read-only), `acceptEdits` (auto-approve workspace edits), or `bypassPermissions` (skip approvals; hard restrictions still apply). Unknown values are rejected. CR must treat `bypassPermissions` as an explicit user choice and never enable it implicitly.
 - **Result:**
   ```json
   {
