@@ -324,3 +324,26 @@ cd sdks/node && npm test
 | M4 | B-9 | M3 | 文档、迁移提示、发布说明 |
 
 建议每个里程碑单独提交与验收，M1 可以先于 UI 合并，让 OAuth 模型路径先恢复可用。
+## 7. 实施状态（2026-12-10）
+
+Blora 侧 B-1～B-9 已全部完成并提交 `main`：
+
+- 提交 `411ae18`：功能实现（B-1～B-9）。
+- 提交 `2e71a38`：测试 mock 读取完整请求，消除偶发连接重置。
+
+| 任务 | 状态 | 主要落点 |
+|---|---|---|
+| B-1 | ✅ | `blora-crewrouter/src/device_oauth.rs`：`/oauth/device/code` + 旧端点回退、四项 scope、`api_key_id`、`refresh_oauth`、`enroll_connector` |
+| B-2 | ✅ | 新增 `blora-crewrouter/src/oauth_refresh.rs`：文件锁 + 进程内单飞、刷新前重读、失败不覆盖 |
+| B-3 | ✅ | `blora-model/src/crewrouter.rs`：OAuth Bearer、60 秒缓冲刷新、401 采用磁盘新凭据重试一次 |
+| B-4 | ✅ | `blora-server/src/connector/mod.rs`：`/api/connector/import`、`/api/connector/pause` 与 capability；`DaemonClient` 对应方法 |
+| B-5 | ✅ | `add_provider.rs` / `provider_jobs.rs` / `provider_dialog.rs`：登录后写两份配置，enroll + daemon import，OAuth-only 可用性判定 |
+| B-6 | ✅ | `view/connect_dialog.rs` / `connect_wizard.rs` / `main_daemon.rs` / `main_keyboard.rs`：模型 + 远程两区连接中心与 Outcome 消费 |
+| B-7 | ✅ | `blora-cli/src/connect_commands.rs`：`blora connect login/status/start/stop/logout`，`pair` 标记兼容；npm 转发原生二进制；Node CLI 优先 Daemon |
+| B-8 | ✅ | `web/workbench.js` 双分区连接窗口；`/api/crewrouter/oauth/device|poll` 与 `/api/connector/*` 复用同源路由 |
+| B-9 | ✅ | `providers.md`、`connector.md`、`README.md` |
+
+验证：`cargo test -p blora-crewrouter -p blora-model -p blora-server -p blora-tui -p blora-cli`
+全部通过（20 / 29 / 86 / 860 / 56）；`sdks/node npm test` 与 `scripts/check-sdk-node.sh` 通过；
+新增 Web 结构测试通过。已知既有问题：`scripts/web-commands.test.cjs` 的目录同步断言与
+工作区级 `clippy -D warnings` 在本次改动前即失败，与本次实现无关。
