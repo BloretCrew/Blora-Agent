@@ -981,6 +981,10 @@ impl Worker {
                             self.client.resume_session(id.as_str()).map_err(text)?;
                             "会话已恢复".into()
                         }
+                        "cancel" | "stop" => {
+                            self.client.cancel_session(id.as_str()).map_err(text)?;
+                            "已请求取消当前运行".into()
+                        }
                         "archive" => {
                             self.client.archive_session(id.as_str()).map_err(text)?;
                             "会话已归档".into()
