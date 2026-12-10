@@ -703,5 +703,7 @@ blora connect status
 
 ## 10. 两份实施计划
 
+> 实施约定：两侧都直接在各自的 `main` 上工作，不新建分支、不建 worktree。
+
 - CrewRouter 侧：`docs/plans/crewrouter-side-single-oauth-plan.md`
 - Blora 侧：`docs/plans/blora-side-single-oauth-plan.md`
