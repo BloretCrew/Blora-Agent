@@ -40,6 +40,9 @@ pub(crate) enum Command {
     ),
     Cancel(SessionId),
     Steer(SessionId, String),
+    Compact(SessionId),
+    Checkpoint(SessionId),
+    Refresh,
     CreateTask {
         id: SessionId,
         title: String,
@@ -610,6 +613,21 @@ impl Worker {
                     self.active(&id)?;
                     self.client.steer(id.as_str(), &message).map_err(text)?;
                     self.send(Reply::Status("已排队插话，将在下一轮送达".into()));
+                }
+                Command::Compact(id) => {
+                    self.active(&id)?;
+                    self.client.compact_session(id.as_str()).map_err(text)?;
+                    self.send(Reply::Status("已压缩会话".into()));
+                }
+                Command::Checkpoint(id) => {
+                    self.active(&id)?;
+                    self.client
+                        .checkpoint_session(id.as_str(), "manual")
+                        .map_err(text)?;
+                    self.send(Reply::Status("已写入恢复检查点".into()));
+                }
+                Command::Refresh => {
+                    self.update()?;
                 }
                 Command::CreateTask {
                     id,
@@ -2956,6 +2974,104 @@ impl Ui {
                             *status = "用法：/read <路径>".into();
                             None
                         }
+                        "status" => {
+                            *status = match projection.and_then(|p| p.session.as_ref()) {
+                                Some(session) => format!(
+                                    "{}  {}  {}",
+                                    session.id,
+                                    session.mode.as_str(),
+                                    session.status.as_str()
+                                ),
+                                None => match id.as_ref() {
+                                    Some(id) => id.to_string(),
+                                    None => "无会话".to_owned(),
+                                },
+                            };
+                            None
+                        }
+                        "id" => {
+                            *status = id
+                                .as_ref()
+                                .map_or_else(|| "无会话".to_owned(), ToString::to_string);
+                            None
+                        }
+                        "pwd" => {
+                            *status = projection
+                                .and_then(|p| p.session.as_ref())
+                                .map(|session| session.workspace_path.clone())
+                                .unwrap_or_else(|| "无会话".to_owned());
+                            None
+                        }
+                        "copy" => {
+                            *status = match projection.and_then(last_assistant_text) {
+                                Some(text) => crate::clipboard::copy_text_to_clipboard(&text),
+                                None => "没有可复制的回复".to_owned(),
+                            };
+                            None
+                        }
+                        "goto" if !args.is_empty() => {
+                            let needle = args.to_ascii_lowercase();
+                            match sessions.iter().find(|session| {
+                                session.id.as_str().to_ascii_lowercase().contains(&needle)
+                                    || session
+                                        .title
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase()
+                                        .contains(&needle)
+                            }) {
+                                Some(session) => Some(Command::Select(session.id.clone())),
+                                None => {
+                                    *status = format!("没有匹配 {args} 的会话");
+                                    None
+                                }
+                            }
+                        }
+                        "goto" => {
+                            *status = "用法：/goto <id|标题>".into();
+                            None
+                        }
+                        "next" | "prev" => match id.as_ref().and_then(|current| {
+                            sessions.iter().position(|session| &session.id == current)
+                        }) {
+                            Some(position) if sessions.len() > 1 => {
+                                let target = if name == "next" {
+                                    (position + 1) % sessions.len()
+                                } else {
+                                    (position + sessions.len() - 1) % sessions.len()
+                                };
+                                sessions
+                                    .get(target)
+                                    .map(|session| Command::Select(session.id.clone()))
+                            }
+                            Some(_) => {
+                                *status = "没有其他会话".into();
+                                None
+                            }
+                            None => {
+                                *status = "当前会话不在列表中".into();
+                                None
+                            }
+                        },
+                        "reload" => Some(Command::Refresh),
+                        "approvals" => {
+                            *notice = Some(if self.approvals.is_empty() {
+                                "没有待处理审批".to_owned()
+                            } else {
+                                self.approvals
+                                    .iter()
+                                    .map(|row| format!("{}  {}", row.id, row.summary))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            });
+                            None
+                        }
+                        "code" => Some(Command::Create(id.clone(), Mode::Code)),
+                        "work" => Some(Command::Create(id.clone(), Mode::Work)),
+                        "agent" => Some(Command::Create(id.clone(), Mode::Agent)),
+                        "imagine" => Some(Command::Create(id.clone(), Mode::Imagine)),
+                        "compact" => id.clone().map(Command::Compact),
+                        "checkpoint" => id.clone().map(Command::Checkpoint),
                         "plan" => {
                             *permission = if *permission == blora_policy::PermissionMode::Plan {
                                 blora_policy::PermissionMode::Ask
@@ -3247,12 +3363,7 @@ fn text(error: impl std::fmt::Display) -> String {
 
 /// The daemon TUI dispatches slash commands by literal name against a subset
 /// of the catalog, so catalog aliases are folded to canonical names here.
-/// `open` is deliberately left alone: the catalog aliases it to `goto`, but
-/// the daemon uses that name to read workspace files.
 fn daemon_slash_name(name: &str) -> &str {
-    if name.eq_ignore_ascii_case("open") {
-        return "open";
-    }
     let canonical = crate::slash::resolve(name).map_or(name, |spec| spec.name);
     match canonical {
         "permission" => "permissions",
@@ -3261,6 +3372,17 @@ fn daemon_slash_name(name: &str) -> &str {
         "cancel-task" => "task-cancel",
         _ => canonical,
     }
+}
+
+fn last_assistant_text(projection: &SessionProjection) -> Option<String> {
+    projection
+        .transcript
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            blora_session::TranscriptItem::Assistant { text, .. } => Some(text.clone()),
+            _ => None,
+        })
 }
 
 fn task_command(
@@ -3673,9 +3795,9 @@ mod slash_name_tests {
     }
 
     #[test]
-    fn open_keeps_its_daemon_specific_meaning() {
-        assert_eq!(daemon_slash_name("open"), "open");
-        assert_eq!(daemon_slash_name("OPEN"), "open");
+    fn open_and_switch_fold_to_goto_like_the_catalog() {
+        assert_eq!(daemon_slash_name("open"), "goto");
+        assert_eq!(daemon_slash_name("switch"), "goto");
     }
 
     #[test]

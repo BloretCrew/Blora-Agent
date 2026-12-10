@@ -164,6 +164,24 @@ impl DaemonClient {
         )
     }
 
+    pub fn compact_session(&self, session_id: &str) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!("/api/sessions/{session_id}/compact"),
+            &serde_json::json!({}),
+        )
+    }
+
+    pub fn checkpoint_session(
+        &self,
+        session_id: &str,
+        note: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!("/api/sessions/{session_id}/checkpoint"),
+            &serde_json::json!({ "note": note }),
+        )
+    }
+
     pub fn search_sessions_page(
         &self,
         query: &str,

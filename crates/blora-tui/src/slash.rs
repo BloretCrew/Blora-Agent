@@ -685,20 +685,31 @@ pub const DAEMON_COMMANDS: &[&str] = &[
     "harness",
     "new",
     "sessions",
+    "goto",
+    "status",
+    "id",
     "context",
+    "compact",
+    "checkpoint",
     "search",
     "find",
     "clear",
     "tools",
     "reasoning",
+    "copy",
     "cancel",
     "steer",
     "yes",
     "no",
     "permissions",
+    "approvals",
     "model",
     "provider",
     "mode",
+    "code",
+    "work",
+    "agent",
+    "imagine",
     "plan",
     "tasks",
     "task",
@@ -725,6 +736,9 @@ pub const DAEMON_COMMANDS: &[&str] = &[
     "files",
     "read",
     "doctor",
+    "reload",
+    "next",
+    "prev",
     "quit",
 ];
 
@@ -1214,6 +1228,9 @@ mod tests {
 
         let help = help_text_in_daemon("");
         assert!(help.contains("/task"));
+        assert!(help.contains("/status"));
+        assert!(help.contains("/goto"));
+        assert!(help.contains("/compact"));
         assert!(help.contains("/cancel"));
         assert!(help.contains("(stop)"));
         assert!(!help.contains("/login"));
