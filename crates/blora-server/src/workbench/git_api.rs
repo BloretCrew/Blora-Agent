@@ -189,6 +189,30 @@ mod tests {
     }
 
     #[test]
+    fn git_changed_files_skip_embedded_repository_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let embedded = root.path().join("embedded");
+        std::fs::create_dir(&embedded).unwrap();
+        for dir in [root.path(), embedded.as_path()] {
+            let output = blora_runtime::command("git")
+                .arg("init")
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+        }
+        std::fs::write(root.path().join("笔记.txt"), "new").unwrap();
+        std::fs::write(embedded.join("inner.txt"), "inner").unwrap();
+        let files = git_changed_files(root.path()).unwrap_or_else(|error| panic!("{}", error.0));
+        let paths = files
+            .iter()
+            .filter_map(|file| file["path"].as_str())
+            .collect::<Vec<_>>();
+        assert!(paths.contains(&"笔记.txt"), "{paths:?}");
+        assert!(!paths.iter().any(|path| path.ends_with('/')), "{paths:?}");
+    }
+
+    #[test]
     fn git_files_are_relative_to_nested_workspace() {
         let root = tempfile::tempdir().unwrap();
         let sub = root.path().join("子 目录");

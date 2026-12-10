@@ -395,6 +395,11 @@ pub(crate) fn git_changed_files(raw: &str) -> Vec<GitChangedFile> {
             } else {
                 (None, decode_git_path(&path))
             };
+            // An untracked embedded repository or worktree is listed by Git as
+            // a directory entry with a trailing slash; it has no file diff.
+            if path.ends_with('/') {
+                return None;
+            }
             Some(GitChangedFile {
                 original_path,
                 staged: status.as_bytes()[0] != b' ' && status.as_bytes()[0] != b'?',
@@ -446,6 +451,14 @@ R  "old -> name.txt" -> "new name.txt"
         assert_eq!(files[3].path, "plain -> name.txt");
         assert!(files[3].original_path.is_none());
         assert_eq!(files[4].path, "tab\tquote\"slash\\.txt");
+    }
+
+    #[test]
+    fn skips_untracked_directory_entries() {
+        let files = git_changed_files("## main\n?? embedded/\n?? notes.txt\n");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "notes.txt");
+        assert_eq!(files[0].status, "??");
     }
 
     #[test]

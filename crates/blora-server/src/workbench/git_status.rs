@@ -39,6 +39,15 @@ pub(super) fn changed_files(path: &FsPath) -> Result<Vec<Value>, ApiError> {
         .ok_or_else(|| ApiError("invalid Git prefix".to_owned()))?;
     files
         .into_iter()
+        .filter(|file| {
+            // Git reports an untracked directory that contains another
+            // repository (an embedded repository or worktree) as one entry
+            // with a trailing slash. It is not a file that can be diffed or
+            // committed, so it does not belong in the changed-file list.
+            !file["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with('/'))
+        })
         .map(|mut file| {
             for key in ["path", "old_path"] {
                 if let Some(value) = file[key].as_str() {
