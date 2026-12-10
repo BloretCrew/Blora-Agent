@@ -38,6 +38,7 @@ pub(crate) enum Command {
         String,
         String,
     ),
+    Cancel(SessionId),
     Mode(SessionId, Mode),
     Harness(SessionId, blora_types::HarnessKind),
     Approval(SessionId, String, bool),
@@ -586,6 +587,14 @@ impl Worker {
                             _ => return Err(format!("Run {request}: 提交结果未知；不会自动重试")),
                         }
                     }
+                }
+                Command::Cancel(id) => {
+                    self.active(&id)?;
+                    let status = match self.client.cancel_session(id.as_str()) {
+                        Ok(_) => "已请求取消当前运行".to_owned(),
+                        Err(error) => text(error),
+                    };
+                    self.send(Reply::Status(status));
                 }
                 Command::Mode(id, mode) => {
                     let sequence = self.active(&id)?.projection.last_sequence;
@@ -2821,6 +2830,9 @@ impl Ui {
                             *status = crate::i18n::permission_changed(*permission);
                             None
                         }
+                        // `/stop` is the catalog alias for `/cancel`; this match
+                        // reads literal names, so both spellings share one arm.
+                        "cancel" | "stop" => id.clone().map(Command::Cancel),
                         "plan" => {
                             *permission = if *permission == blora_policy::PermissionMode::Plan {
                                 blora_policy::PermissionMode::Ask

@@ -19,6 +19,7 @@ impl SideChat {
                 | "compact"
                 | "checkpoint"
                 | "cancel"
+                | "stop"
                 | "resume"
                 | "archive"
                 | "usage"
@@ -71,7 +72,7 @@ impl SideChat {
                     .checkpoint(&self.id, None, Some("manual"))
                     .map(|_| "checkpointed".to_owned())
                     .unwrap_or_else(|error| error.to_string()),
-                "cancel" => {
+                "cancel" | "stop" => {
                     self.cancel.cancel();
                     self.queue.clear();
                     "side chat cancelled; queue cleared".to_owned()

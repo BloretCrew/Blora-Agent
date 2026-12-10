@@ -891,6 +891,9 @@ fn side_commands_are_session_scoped_and_global_commands_are_blocked() {
     chat.run_command(&runtime, "/cancel");
     assert!(chat.queue.is_empty());
     assert!(chat.cancel.is_cancelled());
+    chat.queue.push_back("queued again".into());
+    chat.run_command(&runtime, "/stop");
+    assert!(chat.queue.is_empty());
 }
 #[test]
 fn side_scroll_pages_and_returns_to_bottom() {
