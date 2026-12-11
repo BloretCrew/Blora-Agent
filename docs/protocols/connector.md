@@ -168,6 +168,7 @@ Immediately after the WebSocket connects, the connector sends a `hello` request:
       "events.history",
       "runs.cancel_by_request",
       "runs.model",
+      "sessions.permission",
       "daemon.status"
     ],
     "limits": {
@@ -246,10 +247,18 @@ Only the following methods are accepted by the connector. Any other method (or p
     "title": "Project setup",
     "status": "idle",
     "lastSequence": 42,
-    "pendingInput": null
+    "pendingInput": null,
+    "permissionMode": "default"
   }
   ```
+- `permissionMode` is the effective setting for the next run (`plan`, `default`, `acceptEdits`, `bypassPermissions`), not only the last run's mode.
 - **Errors:** `session_not_found`
+
+### 5.4.1 `sessions.permission`
+Updates the session permission mode so both the local TUI and CrewRouter-started runs use the same setting.
+- **Params:** `{ "sessionId": string, "permission": string }` (canonical names or aliases accepted by `PermissionMode::parse`)
+- **Result:** `{ "sessionId": string, "permissionMode": string }`
+- **Errors:** `session_not_found`, `invalid_request`
 
 ### 5.5 `runs.start`
 Starts a run on a session with idempotency and single-active-run enforcement.

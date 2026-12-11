@@ -35,6 +35,17 @@ impl Runtime {
         )
     }
 
+    /// The permission mode the next run will use for this session.
+    pub fn session_permission_setting(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<PermissionMode>> {
+        Ok(self
+            .store
+            .get_session_setting(session_id, "permission_mode")?
+            .and_then(|value| PermissionMode::parse(&value)))
+    }
+
     /// Persist a permission-mode switch for the session.
     pub fn set_permission_mode(
         &self,

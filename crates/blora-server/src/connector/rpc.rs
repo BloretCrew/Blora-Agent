@@ -60,6 +60,7 @@ impl RpcContext {
                 "events.history",
                 "runs.cancel_by_request",
                 "runs.model",
+                "sessions.permission",
                 "daemon.status",
             ],
             "limits": {
@@ -99,6 +100,7 @@ impl RpcContext {
                     "events.history",
                     "runs.cancel_by_request",
                     "runs.model",
+                    "sessions.permission",
                     "daemon.status",
                 ],
             })),
@@ -110,6 +112,7 @@ impl RpcContext {
             "sessions.list" => self.sessions_list(),
             "sessions.create" => self.sessions_create(&params),
             "sessions.open" => self.sessions_open(&params),
+            "sessions.permission" => self.sessions_permission(&params),
             "events.history" => self.events_history(&params),
             "runs.start" => self.runs_start(&params),
             "runs.cancel" => self.runs_cancel(&params),
@@ -394,12 +397,49 @@ impl RpcContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(sid_str);
+        let permission_mode = self
+            .app
+            .runtime
+            .session_permission_setting(&session_id)
+            .ok()
+            .flatten()
+            .map(|mode| mode.as_str().to_owned())
+            .or(projection.permission_mode.clone());
         Ok(json!({
             "sessionId": sid_str,
             "title": session.title,
             "status": if active { "running" } else { "idle" },
             "lastSequence": projection.last_sequence,
             "pendingInput": projection.pending_input,
+            "permissionMode": permission_mode,
+        }))
+    }
+
+    fn sessions_permission(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let raw = params
+            .get("permission")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ("invalid_request", "permission is required".to_owned()))?;
+        let mode = PermissionMode::parse(raw)
+            .ok_or_else(|| ("invalid_request", "permission is invalid".to_owned()))?;
+        let projection = self
+            .app
+            .runtime
+            .show_session(&session_id)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        if projection.session.is_none() {
+            return Err(("session_not_found", "Session not found".to_owned()));
+        }
+        self.app
+            .runtime
+            .set_permission_mode(&session_id, mode, "connector")
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        Ok(json!({
+            "sessionId": sid_str,
+            "permissionMode": mode.as_str(),
         }))
     }
 
@@ -1182,5 +1222,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.status, "running");
+    }
+
+    #[test]
+    fn sessions_permission_updates_and_reports_effective_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state(dir.path());
+        let session_id = running_request(&state, dir.path());
+        let mut rpc = RpcContext::new(state.clone(), "conn_test".to_owned(), "test".to_owned());
+
+        let (set, _) = rpc.handle_request(
+            "req_perm_set",
+            "sessions.permission",
+            json!({"sessionId": session_id.to_string(), "permission": "bypassPermissions"}),
+        );
+        assert_eq!(set["ok"], true, "{set}");
+        assert_eq!(set["result"]["permissionMode"], "bypassPermissions");
+
+        let (open, _) = rpc.handle_request(
+            "req_perm_open",
+            "sessions.open",
+            json!({"sessionId": session_id.to_string()}),
+        );
+        assert_eq!(open["ok"], true, "{open}");
+        assert_eq!(open["result"]["permissionMode"], "bypassPermissions");
+        assert_eq!(
+            state
+                .runtime
+                .session_permission_setting(&session_id)
+                .unwrap()
+                .map(blora_runtime::PermissionMode::as_str),
+            Some("bypassPermissions")
+        );
+
+        let (bad, _) = rpc.handle_request(
+            "req_perm_bad",
+            "sessions.permission",
+            json!({"sessionId": session_id.to_string(), "permission": "nope"}),
+        );
+        assert_eq!(bad["ok"], false);
     }
 }
