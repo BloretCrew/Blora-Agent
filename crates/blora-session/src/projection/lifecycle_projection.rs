@@ -15,6 +15,11 @@ pub(super) fn apply_lifecycle_event(
     if matches!(payload, KnownPayload::ContextCompactionCompleted(_)) {
         projection.compaction_count += 1;
     }
+    // A new execution segment (fresh run or resume) invalidates the previous
+    // review result; the reviewer will produce a new one before this run ends.
+    if matches!(payload, KnownPayload::RunStarted(_)) {
+        projection.recap = None;
+    }
     if matches!(
         payload,
         KnownPayload::RunCompleted(_) | KnownPayload::RunFailed(_) | KnownPayload::RunCancelled(_)
