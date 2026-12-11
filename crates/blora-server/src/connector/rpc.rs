@@ -1137,4 +1137,50 @@ mod tests {
         assert_eq!(rest["ok"], true, "{rest}");
         assert!(rest["result"]["events"].as_array().unwrap().is_empty());
     }
+
+    #[test]
+    fn unsubscribe_does_not_cancel_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state(dir.path());
+        let session_id = running_request(&state, dir.path());
+        state
+            .cancels
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), CancelToken::new());
+
+        let mut rpc = RpcContext::new(state.clone(), "conn_test".to_owned(), "test".to_owned());
+        let (subscribed, _) = rpc.handle_request(
+            "req_sub_once",
+            "events.subscribe",
+            json!({"sessionId": session_id.to_string(), "runId": "run_connector_1", "after": 0}),
+        );
+        assert_eq!(subscribed["ok"], true, "{subscribed}");
+        let subscription_id = subscribed["result"]["subscriptionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (unsubscribed, _) = rpc.handle_request(
+            "req_unsub_once",
+            "events.unsubscribe",
+            json!({"subscriptionId": subscription_id}),
+        );
+        assert_eq!(unsubscribed["ok"], true, "{unsubscribed}");
+        assert!(rpc.subscriptions.is_empty());
+        assert!(
+            state
+                .cancels
+                .lock()
+                .unwrap()
+                .contains_key(&session_id.to_string()),
+            "closing the event stream must not cancel the active run"
+        );
+        let record = state
+            .runtime
+            .get_run_request(&session_id, "req_connector_1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, "running");
+    }
 }
