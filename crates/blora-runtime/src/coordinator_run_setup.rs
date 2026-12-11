@@ -35,7 +35,7 @@ impl Runtime {
     ) -> RunResources<'a> {
         let imagine = mode == Mode::Imagine;
         let plan_mode = permission_mode == PermissionMode::Plan;
-        let mcp = if self.config.features.mcp {
+        let mcp = if self.config.features.mcp && !options.internal {
             crate::mcp::McpManager::load_with(
                 std::path::Path::new(exec_root),
                 self.config.mcp_config_path().as_deref(),
@@ -45,12 +45,16 @@ impl Runtime {
         } else {
             None
         };
-        let plugins = crate::plugins::load_with(
-            std::path::Path::new(exec_root),
-            self.config.plugins_workspace_enabled(),
-            self.config.plugins_directory().as_deref(),
-            self.config.inherit_env,
-        );
+        let plugins = if options.internal {
+            Vec::new()
+        } else {
+            crate::plugins::load_with(
+                std::path::Path::new(exec_root),
+                self.config.plugins_workspace_enabled(),
+                self.config.plugins_directory().as_deref(),
+                self.config.inherit_env,
+            )
+        };
         let tool_catalog = super::tool_lifecycle::RunToolCatalog::new(
             self,
             mode,

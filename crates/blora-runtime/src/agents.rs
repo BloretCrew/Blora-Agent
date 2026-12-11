@@ -18,7 +18,7 @@ use crate::coordinator::{RunOptions, Runtime};
 mod cancellation;
 mod lifecycle;
 mod roles;
-pub(super) mod summary;
+pub(crate) mod summary;
 use cancellation::child_was_cancelled;
 use roles::{child_run_options, format_agent, normalize_role, resolve_role, subagent_brief};
 use summary::summarize_for_parent;

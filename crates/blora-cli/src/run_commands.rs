@@ -104,7 +104,7 @@ pub(super) fn headless(
             tool_allowlist: None,
             tool_denylist: std::collections::BTreeSet::new(),
             model_token_limits: Default::default(),
-            recap: None,
+            recap: cli.recap_option(),
             internal: false,
         },
     );
@@ -175,6 +175,7 @@ pub(super) fn dispatch(
     model: Option<String>,
     provider: Option<String>,
     worktree: bool,
+    recap: Option<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let session_id = SessionId::parse(&session)?;
     let auto_approve = permission.map_or(yes, PermissionMode::auto_approve);
@@ -198,7 +199,7 @@ pub(super) fn dispatch(
             tool_allowlist: None,
             tool_denylist: std::collections::BTreeSet::new(),
             model_token_limits: Default::default(),
-            recap: None,
+            recap,
             internal: false,
         },
     )?;

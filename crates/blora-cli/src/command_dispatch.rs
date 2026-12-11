@@ -6,6 +6,7 @@ use crate::{
 pub(crate) fn dispatch(
     runtime: Runtime,
     command: Commands,
+    recap: Option<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Commands::License
@@ -41,7 +42,7 @@ pub(crate) fn dispatch(
             provider,
             worktree,
         } => run_commands::dispatch(
-            &runtime, session, prompt, yes, permission, model, provider, worktree,
+            &runtime, session, prompt, yes, permission, model, provider, worktree, recap,
         )?,
     }
     Ok(())

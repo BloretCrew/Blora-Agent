@@ -92,6 +92,8 @@ CrewRouter 侧：
 | `Limits.recap_max_packet_chars` | 48000 | recap 包最大字符数 |
 | `Limits.recap_timeout_secs` | 90 | 一次复核的墙钟超时 |
 
+CLI 的 `--print` 和 `blora run` 支持 `--recap` / `--no-recap` 覆盖单个 run；TUI、Web 和 daemon 通过 `BLORA_RECAP` 或 `RuntimeConfig` 设置。
+
 ## 边界
 
 - 后台任务：run 以 `paused` 结束时任务标记为 `Paused`，不重新调度；`impossible` 时任务标记为 `Cancelled`，不重试。

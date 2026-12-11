@@ -3233,10 +3233,10 @@ fn recap_completed_emits_summary_and_completes_the_run() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
-    Recorder::install(
+    let recorder = Recorder::install(
         &runtime,
         vec![
-            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            tool_reply("recap-work", "shell", r#"{"command":"echo recap"}"#),
             text_reply("done", "stop"),
             text_reply(
                 r#"{"status":"completed","summary":"已完成修改","evidence":["list_dir"]}"#,
@@ -3253,6 +3253,25 @@ fn recap_completed_emits_summary_and_completes_the_run() {
             &recap_options(),
         )
         .unwrap();
+    let recap_request = recorder
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| {
+            request
+                .messages
+                .iter()
+                .filter_map(|message| message.content.as_deref())
+                .find(|text| text.contains("## 本轮任务"))
+        })
+        .next()
+        .expect("the reviewer receives the current-run packet")
+        .to_owned();
+    assert!(recap_request.contains("do the work"));
+    assert!(recap_request.contains("本轮最终答复"));
+    assert!(recap_request.contains("### 本轮改动与验证摘要"));
+    assert!(recap_request.contains("命令: echo recap"));
     let events = runtime.events(&session).unwrap();
     let recap = events
         .iter()
@@ -3559,6 +3578,49 @@ fn recap_cycle_cap_pauses_instead_of_looping_forever() {
     assert!(events.iter().any(|event| event.event_type == "run.paused"));
     assert!(
         !events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+}
+
+#[test]
+fn recap_retries_once_when_the_first_answer_is_not_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("done", "stop"),
+            text_reply("not json at all", "stop"),
+            text_reply(
+                r#"{"status":"completed","summary":"第二次输出合法","evidence":["list_dir"]}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "do it", &CancelToken::new(), &recap_options())
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "recap.started")
+            .count(),
+        1,
+        "the repair attempt is part of the same review cycle"
+    );
+    let recap = events
+        .iter()
+        .find(|event| event.event_type == "recap.completed")
+        .expect("recap.completed");
+    assert_eq!(recap.payload["status"], "completed");
+    assert_eq!(recap.payload["summary"], "第二次输出合法");
+    assert!(
+        events
             .iter()
             .any(|event| event.event_type == "run.completed")
     );

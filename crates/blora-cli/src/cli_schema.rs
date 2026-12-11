@@ -62,8 +62,27 @@ pub(crate) struct Cli {
     /// Provider for `--print`: openai, responses, anthropic, or a saved provider.
     #[arg(long)]
     pub(crate) provider: Option<String>,
+    /// Enable the completion review for this run.
+    #[arg(long, global = true, conflicts_with = "no_recap")]
+    pub(crate) recap: bool,
+    /// Disable the completion review for this run.
+    #[arg(long = "no-recap", global = true, conflicts_with = "recap")]
+    pub(crate) no_recap: bool,
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
+}
+
+impl Cli {
+    /// Per-run completion-review override from `--recap` / `--no-recap`.
+    pub(crate) fn recap_option(&self) -> Option<bool> {
+        if self.recap {
+            Some(true)
+        } else if self.no_recap {
+            Some(false)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -290,5 +309,16 @@ mod connect_tests {
     #[test]
     fn connect_pair_requires_code() {
         assert!(Cli::try_parse_from(["blora", "connect", "pair"]).is_err());
+    }
+
+    #[test]
+    fn recap_flags_are_per_run_overrides() {
+        let cli = Cli::try_parse_from(["blora", "--recap"]).unwrap();
+        assert_eq!(cli.recap_option(), Some(true));
+        let cli = Cli::try_parse_from(["blora", "--no-recap"]).unwrap();
+        assert_eq!(cli.recap_option(), Some(false));
+        let cli = Cli::try_parse_from(["blora"]).unwrap();
+        assert_eq!(cli.recap_option(), None);
+        assert!(Cli::try_parse_from(["blora", "--recap", "--no-recap"]).is_err());
     }
 }

@@ -20,6 +20,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let recap = cli.recap_option();
     match cli.command {
         None if cli.web => web_service::serve(cli.home.as_deref(), &cli.bind, cli.workspace, false),
         None if cli.print.is_some() => {
@@ -107,7 +108,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 session_commands::local_command_error(&home, command)?;
             }
             let runtime = Runtime::new(open_store(cli.home.as_deref())?);
-            command_dispatch::dispatch(runtime, other)
+            command_dispatch::dispatch(runtime, other, recap)
         }
     }
 }
