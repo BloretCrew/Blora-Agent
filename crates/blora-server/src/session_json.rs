@@ -237,15 +237,12 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
     };
     let agent_context = state.runtime.session_id_as_agent(id).ok().flatten();
     let parent_session_id = session.parent_session_id.as_ref().map(ToString::to_string);
-    let duration_ms = agent_context
-        .as_ref()
-        .map(|agent| agent_duration_ms(agent))
-        .or_else(|| {
-            projection
-                .runs
-                .last()
-                .map(|run| (run.updated_at - run.created_at).num_milliseconds().max(0) as u64)
-        });
+    let duration_ms = agent_context.as_ref().map(agent_duration_ms).or_else(|| {
+        projection
+            .runs
+            .last()
+            .map(|run| (run.updated_at - run.created_at).num_milliseconds().max(0) as u64)
+    });
     let turns = u32::try_from(
         projection
             .transcript
