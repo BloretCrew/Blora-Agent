@@ -55,6 +55,7 @@ pub(crate) struct SessionJson {
     pub(crate) structured_output: Option<Value>,
     pub(crate) compaction_count: u32,
     pub(crate) pending_input: Option<blora_session::PendingInput>,
+    pub(crate) recap: Option<blora_session::RecapView>,
     pub(crate) transcript: Vec<TranscriptJson>,
     pub(crate) tasks: Vec<TaskJson>,
     pub(crate) subagents: Vec<SubagentJson>,
@@ -301,6 +302,7 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
         structured_output: projection.structured_output.clone(),
         compaction_count: projection.compaction_count,
         pending_input: projection.pending_input.clone(),
+        recap: projection.recap.clone(),
         transcript: {
             let items = projection.transcript;
             let mut out = Vec::new();

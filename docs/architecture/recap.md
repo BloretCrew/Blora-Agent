@@ -64,7 +64,7 @@
 - `recap.feedback {cycle, summary, remaining, reasons}`：复核未通过，下一轮模型请求会把它渲染成继续指令。
 - `recap.failed {error, cycle}`：复核器自身失败，按完成放行。
 
-投影在 `SessionProjection.recap` 暴露最近一次结论，并在 transcript 中追加一条 `System` 摘要。
+投影在 `SessionProjection.recap` 暴露最近一次结论，并在 transcript 中追加一条 `System` 摘要；Web 的 session JSON 也会返回 `recap` 字段。
 
 ## CrewRouter 通知
 
