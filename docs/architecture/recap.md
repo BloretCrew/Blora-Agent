@@ -77,6 +77,7 @@ CrewRouter 侧：
 - `recap.completed(status=impossible)` → “任务出错”通知，正文附带原因；
 - `recap.started` / `recap.feedback` / `recap.failed` 只作为 SSE 状态事件，不产生通知；
 - 已经为某个 run 发过 recap 通知时，随后 `run.completed` 的通用完成通知会被抑制，避免重复；
+- `paused` 时旧的 CrewRouter 运行请求会以 `cancelled` 关闭，避免 busy 检查阻止恢复；用户看到的“已暂停”由 recap 通知表达，恢复会创建新的运行请求但复用同一个 `run_id`；
 - 通知订阅仍复用现有 `response_stop` / `response_stop_failure` / `notification` 事件类型，用户不需要新增规则。
 
 注意 CrewRouter 的 hook 通知总开关默认关闭，需要在设置里开启后才会推送。
