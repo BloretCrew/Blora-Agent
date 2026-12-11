@@ -739,9 +739,14 @@ mod tests {
         let mut slot = Some(open_connect_dialog(None));
         {
             let dialog = slot.as_mut().unwrap();
+            // Isolate the navigation test from a developer's saved connector
+            // config; a paired dialog shows Reconnect first instead of Pair.
+            dialog.paired = false;
+            dialog.connected = false;
             dialog.model_connected = false;
             dialog.section = crate::view::ConnectSection::Model;
             dialog.selected_model_action = 0;
+            dialog.selected_action = 0;
         }
         let mut status = String::new();
 
