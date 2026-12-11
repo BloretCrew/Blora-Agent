@@ -11,6 +11,7 @@ mod conversation_projection;
 mod event_router;
 mod lifecycle_projection;
 mod operation_projection;
+mod recap_projection;
 mod run_projection;
 mod session_projection;
 mod tool_projection;
@@ -19,8 +20,8 @@ mod view_types;
 mod work_projection;
 pub use event_router::apply_event;
 pub use view_types::{
-    ApprovalView, ExternalSessionBinding, PendingInput, PlanStepView, RunRecord, SessionRecord,
-    SubagentView, TaskView, TranscriptItem,
+    ApprovalView, ExternalSessionBinding, PendingInput, PlanStepView, RecapView, RunRecord,
+    SessionRecord, SubagentView, TaskView, TranscriptItem,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -71,6 +72,9 @@ pub struct SessionProjection {
     /// Open `ask_user` question awaiting an answer.
     #[serde(default)]
     pub pending_input: Option<PendingInput>,
+    /// Latest completion-review result.
+    #[serde(default)]
+    pub recap: Option<RecapView>,
     #[serde(skip)]
     open_assistant: String,
 }

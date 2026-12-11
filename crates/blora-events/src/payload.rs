@@ -619,6 +619,57 @@ pub struct SkillChanged {
     pub previous: Option<String>,
 }
 
+/// The runtime started an internal completion review for a run.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecapStarted {
+    /// 1-based review cycle inside the run.
+    #[serde(default)]
+    pub cycle: u32,
+}
+
+/// The completion review finished. `status` is `completed`, `paused`, or
+/// `impossible`; an incomplete review produces a [`RecapFeedback`] instead.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecapCompleted {
+    /// `completed`, `paused`, or `impossible`.
+    pub status: String,
+    /// Short user-facing summary.
+    pub summary: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub needed_from_user: Option<String>,
+    #[serde(default)]
+    pub cycle: u32,
+    /// Reviewer confidence in `[0, 1]`.
+    #[serde(default)]
+    pub confidence: f64,
+}
+
+/// The completion review found remaining work. The next model turn receives
+/// this as a continuation instruction.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecapFeedback {
+    #[serde(default)]
+    pub cycle: u32,
+    pub summary: String,
+    #[serde(default)]
+    pub remaining: Vec<String>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// The completion review could not produce a valid result. The run continues
+/// as if review were disabled.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecapFailed {
+    pub error: String,
+    #[serde(default)]
+    pub cycle: u32,
+}
+
 /// Strongly-typed payloads. Unknown wire types stay as raw JSON on the envelope.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KnownPayload {
@@ -693,6 +744,10 @@ pub enum KnownPayload {
     InputRequested(InputRequested),
     InputProvided(InputProvided),
     SkillChanged(SkillChanged),
+    RecapStarted(RecapStarted),
+    RecapCompleted(RecapCompleted),
+    RecapFeedback(RecapFeedback),
+    RecapFailed(RecapFailed),
 }
 
 impl KnownPayload {
@@ -770,6 +825,10 @@ impl KnownPayload {
             Self::InputRequested(_) => "input.requested",
             Self::InputProvided(_) => "input.provided",
             Self::SkillChanged(_) => "skill.changed",
+            Self::RecapStarted(_) => "recap.started",
+            Self::RecapCompleted(_) => "recap.completed",
+            Self::RecapFeedback(_) => "recap.feedback",
+            Self::RecapFailed(_) => "recap.failed",
         }
     }
 
@@ -884,6 +943,10 @@ impl KnownPayload {
             Self::InputRequested(v) => serde_json::to_value(v),
             Self::InputProvided(v) => serde_json::to_value(v),
             Self::SkillChanged(v) => serde_json::to_value(v),
+            Self::RecapStarted(v) => serde_json::to_value(v),
+            Self::RecapCompleted(v) => serde_json::to_value(v),
+            Self::RecapFeedback(v) => serde_json::to_value(v),
+            Self::RecapFailed(v) => serde_json::to_value(v),
         };
         value.map_err(|err| BloraError::event(err.to_string()))
     }
@@ -962,6 +1025,10 @@ impl KnownPayload {
             "input.requested" => Self::InputRequested(from_value(value)?),
             "input.provided" => Self::InputProvided(from_value(value)?),
             "skill.changed" => Self::SkillChanged(from_value(value)?),
+            "recap.started" => Self::RecapStarted(from_value(value)?),
+            "recap.completed" => Self::RecapCompleted(from_value(value)?),
+            "recap.feedback" => Self::RecapFeedback(from_value(value)?),
+            "recap.failed" => Self::RecapFailed(from_value(value)?),
             _ => return Ok(None),
         };
         Ok(Some(known))
@@ -1018,6 +1085,41 @@ mod harness_tests {
             KnownPayload::from_type("future.harness.event", &serde_json::json!({}))
                 .unwrap()
                 .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod recap_tests {
+    use super::*;
+
+    #[test]
+    fn recap_events_roundtrip() {
+        let payload = KnownPayload::RecapCompleted(RecapCompleted {
+            status: "paused".to_owned(),
+            summary: "需要你提供 API key".to_owned(),
+            reasons: vec!["缺少凭据".to_owned()],
+            evidence: vec![],
+            needed_from_user: Some("API key".to_owned()),
+            cycle: 2,
+            confidence: 0.8,
+        });
+        assert_eq!(payload.event_type(), "recap.completed");
+        assert_eq!(
+            KnownPayload::from_type(payload.event_type(), &payload.to_value().unwrap()).unwrap(),
+            Some(payload)
+        );
+
+        let feedback = KnownPayload::RecapFeedback(RecapFeedback {
+            cycle: 1,
+            summary: "还差测试".to_owned(),
+            remaining: vec!["运行 cargo test".to_owned()],
+            reasons: vec!["没有测试输出".to_owned()],
+        });
+        assert_eq!(feedback.event_type(), "recap.feedback");
+        assert_eq!(
+            KnownPayload::from_type(feedback.event_type(), &feedback.to_value().unwrap()).unwrap(),
+            Some(feedback)
         );
     }
 }

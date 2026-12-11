@@ -24,6 +24,7 @@ mod memory;
 mod onboarding;
 mod plugins;
 mod preferences;
+mod recap;
 mod session_mentions;
 mod skills;
 mod team;
@@ -45,7 +46,7 @@ pub use compact::{COMPACTION_BREAKER, CompactionReport};
 pub use config::{
     ApprovalDecision, ApprovalHandler, ApprovalPolicy, ApprovalRequest, CallbackConfig,
     ContextConfig, Features, HomeMode, Limits, PromptConfig, ProviderSource, QuestionAnswer,
-    QuestionHandler, QuestionPolicy, QuestionRequest, RuntimeConfig, ToolPolicy,
+    QuestionHandler, QuestionPolicy, QuestionRequest, RecapMode, RuntimeConfig, ToolPolicy,
 };
 pub use coordinator::Runtime;
 pub use cron::next_cron;

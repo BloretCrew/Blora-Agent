@@ -106,6 +106,8 @@ pub(super) fn child_run_options(
                 role_spec.token_limits.output,
             ),
         },
+        recap: None,
+        internal: false,
     }
 }
 

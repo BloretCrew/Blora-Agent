@@ -157,3 +157,24 @@ pub struct PlanStepView {
     pub title: String,
     pub status: String,
 }
+
+/// Latest completion-review result for a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecapView {
+    /// `completed`, `paused`, or `impossible`.
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub needed_from_user: Option<String>,
+    #[serde(default)]
+    pub cycle: u32,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub run_id: Option<RunId>,
+    pub event_id: EventId,
+}

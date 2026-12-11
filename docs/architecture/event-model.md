@@ -37,6 +37,7 @@
 - `permission.changed {from, to, source}`：会话级权限模式变化；`source` 为 `runtime`、`user` 或 `tool`。
 - `plan.mode.changed {entered, reason}`：进入或退出 plan mode。
 - `tool.discovered {query, tools, source}`：`tool_search` 启用了额外工具，下一轮请求会声明它们。
+- `recap.started {cycle}`、`recap.completed {status, summary, reasons, evidence, needed_from_user, cycle, confidence}`、`recap.feedback {cycle, summary, remaining, reasons}`、`recap.failed {error, cycle}`：完成度复核的生命周期。`recap.feedback` 会作为 user 消息进入下一轮请求；`recap.completed` 的 `status` 为 `completed`、`paused` 或 `impossible`。详见 [recap.md](recap.md)。
 
 ## 多模态附件
 

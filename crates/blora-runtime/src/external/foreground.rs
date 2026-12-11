@@ -15,7 +15,40 @@ impl Runtime {
         cancel: &CancelToken,
         options: &RunOptions,
     ) -> Result<RunId> {
+        if let Some(run_id) = self.last_paused_run(session_id)? {
+            return self.resume_foreground_run_with_id(session_id, run_id, prompt, cancel, options);
+        }
         self.run_foreground_with_id(session_id, RunId::generate(), prompt, cancel, options)
+    }
+
+    /// Resume a paused foreground run with an existing run id.
+    pub fn resume_foreground_run_with_id(
+        &self,
+        session_id: &SessionId,
+        run_id: RunId,
+        prompt: &str,
+        cancel: &CancelToken,
+        options: &RunOptions,
+    ) -> Result<RunId> {
+        let mut active = self
+            .foreground_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !active.insert(session_id.clone()) {
+            return Err(BloraError::Other("当前会话已有前台请求".to_owned()));
+        }
+        drop(active);
+        let _guard = ForegroundGuard {
+            runtime: self,
+            session_id,
+        };
+        let projection = self.show_session(session_id)?;
+        if projection.harness != HarnessKind::Blora {
+            return Err(BloraError::Other(
+                "paused external harness runs cannot be resumed by the native runtime".to_owned(),
+            ));
+        }
+        self.resume_paused_run_with_id(session_id, run_id, prompt, cancel, options)
     }
 
     pub fn run_foreground_with_id(

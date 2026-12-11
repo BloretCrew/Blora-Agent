@@ -402,6 +402,37 @@ impl Runtime {
         let _ = watchdog.join();
         match outcome {
             Ok(run_id) => {
+                let projection = self.show_session(&task.session_id)?;
+                let run_status = projection
+                    .runs
+                    .iter()
+                    .find(|run| run.id == run_id)
+                    .map(|run| run.status);
+                let recap_status = projection
+                    .recap
+                    .as_ref()
+                    .filter(|recap| recap.run_id.as_ref() == Some(&run_id))
+                    .map(|recap| recap.status.as_str());
+                if recap_status == Some("impossible") {
+                    self.finish_task(
+                        task,
+                        TaskStatus::Cancelled,
+                        Some("completion review: impossible"),
+                        Some(&run_id),
+                    )?;
+                    return Ok(());
+                }
+                if run_status == Some(blora_types::RunStatus::Paused) {
+                    // Keep the task paused. The next user message resumes the
+                    // same run, so recurring work must not fire again first.
+                    self.finish_task(
+                        task,
+                        TaskStatus::Paused,
+                        Some("completion review: paused"),
+                        Some(&run_id),
+                    )?;
+                    return Ok(());
+                }
                 self.finish_task(task, TaskStatus::Completed, None, Some(&run_id))?;
                 if let Some(next) = next_fire {
                     let _ =

@@ -25,11 +25,8 @@ pub(super) struct RunLifecycleRequest<'a> {
     pub(super) provider: &'a dyn Provider,
     pub(super) title_prompt: &'a str,
     pub(super) exec_root: &'a str,
-}
-
-pub(super) enum ToolFreeTurn {
-    Continue,
-    Completed(RunId),
+    /// True when reusing a paused run: skip `run.created` and title generation.
+    pub(super) resume: bool,
 }
 
 pub(super) enum RunGate {
@@ -94,23 +91,6 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn finish_tool_free_turn(
-        &self,
-        session_id: &SessionId,
-        run_id: &RunId,
-        turn_id: &TurnId,
-        turn: u32,
-        finish_reason: &str,
-        max_turns: u32,
-        policy: &mut TurnPolicy,
-    ) -> Result<ToolFreeTurn> {
-        if policy.should_continue_after_length_limit(finish_reason, turn, max_turns) {
-            return Ok(ToolFreeTurn::Continue);
-        }
-        self.complete_run(session_id, run_id, turn_id, turn + 1)
-            .map(ToolFreeTurn::Completed)
-    }
-
     pub(super) fn start_run_lifecycle(&self, request: RunLifecycleRequest<'_>) -> Result<RunStart> {
         let RunLifecycleRequest {
             session_id,
@@ -127,19 +107,22 @@ impl Runtime {
             provider,
             title_prompt,
             exec_root,
+            resume,
         } = request;
         let turn_id = TurnId::generate();
         let wall_started = std::time::Instant::now();
-        self.emit(
-            session_id,
-            Some(run_id),
-            Some(&turn_id),
-            KnownPayload::RunCreated(RunCreated {
-                mode,
-                model: Some(model.to_owned()),
-                permission_mode: Some(permission_mode.as_str().to_owned()),
-            }),
-        )?;
+        if !resume {
+            self.emit(
+                session_id,
+                Some(run_id),
+                Some(&turn_id),
+                KnownPayload::RunCreated(RunCreated {
+                    mode,
+                    model: Some(model.to_owned()),
+                    permission_mode: Some(permission_mode.as_str().to_owned()),
+                }),
+            )?;
+        }
         if cancel.is_cancelled() {
             return match self.cancel_run(session_id, run_id, &turn_id) {
                 Err(error) => Err(error),
@@ -355,6 +338,7 @@ impl Runtime {
         run_id: &RunId,
         turn_id: &TurnId,
         model_turn: u32,
+        internal: bool,
     ) -> Result<RunId> {
         self.emit(
             session_id,
@@ -364,6 +348,9 @@ impl Runtime {
                 summary: Some(format!("completed in {model_turn} model turns")),
             }),
         )?;
+        if internal {
+            return Ok(run_id.clone());
+        }
         let _ = self.checkpoint(session_id, Some(run_id), Some("run completed"));
         if self.config.features.memory && self.config.context.include_memory {
             let _ = self.distill_memories(session_id);
@@ -377,6 +364,26 @@ impl Runtime {
             })
             .to_string(),
         );
+        Ok(run_id.clone())
+    }
+
+    /// Stop a run without completing it. The run is resumable by the next user
+    /// message through [`Runtime::resume_paused_run`].
+    pub(super) fn pause_run(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        turn_id: &TurnId,
+        reason: &str,
+    ) -> Result<RunId> {
+        self.emit(
+            session_id,
+            Some(run_id),
+            Some(turn_id),
+            KnownPayload::RunPaused(blora_events::RunPaused {
+                reason: Some(reason.to_owned()),
+            }),
+        )?;
         Ok(run_id.clone())
     }
 

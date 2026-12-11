@@ -683,6 +683,8 @@ impl Session {
             tool_allowlist: None,
             tool_denylist: BTreeSet::new(),
             model_token_limits: Default::default(),
+            recap: None,
+            internal: false,
         };
 
         let mut active = self

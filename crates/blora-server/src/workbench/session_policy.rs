@@ -14,7 +14,7 @@ pub(crate) fn idle(state: &AppState, id: &SessionId) -> Result<(), ApiError> {
             .show_session(id)?
             .runs
             .iter()
-            .any(|run| !run.status.is_terminal())
+            .any(|run| !run.status.is_terminal() && run.status != blora_types::RunStatus::Paused)
     {
         return Err(ApiError("session is running".to_owned()));
     }

@@ -191,6 +191,38 @@ impl Default for ContextConfig {
     }
 }
 
+/// When the runtime should run the completion-review gate before finishing a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecapMode {
+    /// Disabled.
+    #[default]
+    Off,
+    /// Only runs that performed tool work (the default when enabled).
+    Work,
+    /// Every run, including tool-free answers.
+    Always,
+}
+
+impl RecapMode {
+    #[must_use]
+    pub fn from_env() -> Self {
+        let Ok(value) = std::env::var("BLORA_RECAP") else {
+            return Self::Off;
+        };
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" | "no" | "disabled" => Self::Off,
+            "always" | "all" | "every" => Self::Always,
+            "1" | "on" | "true" | "yes" | "work" | "auto" => Self::Work,
+            _ => Self::Off,
+        }
+    }
+
+    #[must_use]
+    pub fn enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// Feature switches for optional subsystems.
 #[derive(Clone, Debug)]
 pub struct Features {
@@ -208,6 +240,7 @@ pub struct Features {
     pub external_harness: bool,
     pub auto_title: bool,
     pub auto_compact: bool,
+    pub recap: RecapMode,
 }
 
 impl Default for Features {
@@ -227,6 +260,7 @@ impl Default for Features {
             external_harness: true,
             auto_title: true,
             auto_compact: true,
+            recap: RecapMode::Off,
         }
     }
 }
@@ -245,6 +279,14 @@ pub struct Limits {
     pub max_running_subagents: u32,
     /// Maximum parent-facing characters retained per subagent summary.
     pub max_subagent_summary_chars: usize,
+    /// Maximum incomplete-review continuation cycles per run.
+    pub recap_max_cycles: u32,
+    /// Maximum model turns for one internal review.
+    pub recap_max_turns: u32,
+    /// Maximum characters of the recap packet sent to the reviewer.
+    pub recap_max_packet_chars: usize,
+    /// Wall-clock timeout for one internal review.
+    pub recap_timeout_secs: u64,
 }
 
 impl Default for Limits {
@@ -258,6 +300,10 @@ impl Default for Limits {
             max_tool_result_chars: None,
             max_running_subagents: 8,
             max_subagent_summary_chars: 6_000,
+            recap_max_cycles: 2,
+            recap_max_turns: 3,
+            recap_max_packet_chars: 48_000,
+            recap_timeout_secs: 90,
         }
     }
 }
@@ -320,7 +366,10 @@ impl RuntimeConfig {
             callbacks: CallbackConfig::default(),
             tool_services: ToolServices::legacy(),
             web_profile_lock: false,
-            features: Features::default(),
+            features: Features {
+                recap: RecapMode::from_env(),
+                ..Features::default()
+            },
         }
     }
 
@@ -376,6 +425,7 @@ impl RuntimeConfig {
                 external_harness: false,
                 auto_title: false,
                 auto_compact: true,
+                recap: RecapMode::Off,
             },
         }
     }

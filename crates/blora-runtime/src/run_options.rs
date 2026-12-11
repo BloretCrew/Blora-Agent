@@ -50,6 +50,11 @@ pub struct RunOptions {
     pub tool_denylist: BTreeSet<String>,
     /// Input token estimate and provider output cap for each primary model request.
     pub model_token_limits: ModelTokenLimits,
+    /// Override the runtime completion-review setting for this run.
+    pub recap: Option<bool>,
+    /// Internal runtime work (for example a completion review). Internal runs
+    /// skip memory distillation and stop hooks and never trigger another review.
+    pub internal: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -105,6 +110,8 @@ impl Default for RunOptions {
             tool_allowlist: None,
             tool_denylist: BTreeSet::new(),
             model_token_limits: ModelTokenLimits::default(),
+            recap: None,
+            internal: false,
         }
     }
 }

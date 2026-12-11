@@ -62,6 +62,7 @@ impl RpcContext {
                 "runs.model",
                 "sessions.permission",
                 "daemon.status",
+                "recap.events",
             ],
             "limits": {
                 "maxPromptBytes": MAX_PROMPT_BYTES,
@@ -263,6 +264,11 @@ impl RpcContext {
                     RunStatus::Completed => Some("succeeded"),
                     RunStatus::Failed => Some("failed"),
                     RunStatus::Cancelled => Some("cancelled"),
+                    // A paused run parks under the same run id and is resumed by
+                    // the next user message. Close the originating request so
+                    // CrewRouter's busy check cannot block that resume; the
+                    // recap paused notification is the authoritative user signal.
+                    RunStatus::Paused => Some("cancelled"),
                     _ => None,
                 };
                 if let Some(status) = status {

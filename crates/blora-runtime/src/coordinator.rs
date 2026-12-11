@@ -30,6 +30,8 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
+use crate::recap::RecapGate;
+
 #[path = "coordinator_artifacts.rs"]
 mod artifacts;
 #[path = "coordinator_batch.rs"]
@@ -223,7 +225,49 @@ impl Runtime {
         cancel: &CancelToken,
         options: &RunOptions,
     ) -> Result<RunId> {
+        if let Some(run_id) = self.last_paused_run(session_id)? {
+            return self.run_inner(session_id, run_id, prompt, cancel, options, true);
+        }
         self.run_with_id(session_id, RunId::generate(), prompt, cancel, options)
+    }
+
+    /// The most recent run of `session_id` that is waiting to be resumed.
+    pub fn last_paused_run(&self, session_id: &SessionId) -> Result<Option<RunId>> {
+        let projection = self.store.load_projection(session_id)?;
+        Ok(projection
+            .runs
+            .iter()
+            .rev()
+            .find(|run| run.status == blora_types::RunStatus::Paused)
+            .map(|run| run.id.clone()))
+    }
+
+    /// Resume the most recent paused run with a new user message. The run keeps
+    /// its id, so its transcript, cancellation and status remain one run.
+    pub fn resume_paused_run(
+        &self,
+        session_id: &SessionId,
+        prompt: &str,
+        cancel: &CancelToken,
+        options: &RunOptions,
+    ) -> Result<RunId> {
+        let run_id = self.last_paused_run(session_id)?.ok_or_else(|| {
+            BloraError::Other("no paused run is waiting to be resumed".to_owned())
+        })?;
+        self.run_inner(session_id, run_id, prompt, cancel, options, true)
+    }
+
+    /// Resume a specific paused run. Used by callers that pinned the run id
+    /// before the run thread starts.
+    pub fn resume_paused_run_with_id(
+        &self,
+        session_id: &SessionId,
+        run_id: RunId,
+        prompt: &str,
+        cancel: &CancelToken,
+        options: &RunOptions,
+    ) -> Result<RunId> {
+        self.run_inner(session_id, run_id, prompt, cancel, options, true)
     }
 
     /// Run with a caller-supplied id so an SDK can subscribe to this run's
@@ -236,12 +280,46 @@ impl Runtime {
         cancel: &CancelToken,
         options: &RunOptions,
     ) -> Result<RunId> {
+        self.run_inner(session_id, run_id, prompt, cancel, options, false)
+    }
+
+    fn run_inner(
+        &self,
+        session_id: &SessionId,
+        run_id: RunId,
+        prompt: &str,
+        cancel: &CancelToken,
+        options: &RunOptions,
+        resume: bool,
+    ) -> Result<RunId> {
         if prompt.trim().is_empty() {
             return Err(BloraError::Other("prompt must not be empty".to_owned()));
         }
+        if resume {
+            let projection = self.store.load_projection(session_id)?;
+            let paused = projection
+                .runs
+                .iter()
+                .any(|run| run.id == run_id && run.status == blora_types::RunStatus::Paused);
+            if !paused {
+                return Err(BloraError::IllegalTransition {
+                    from: projection
+                        .runs
+                        .iter()
+                        .rev()
+                        .find(|run| run.id == run_id)
+                        .map_or("missing", |run| run.status.as_str())
+                        .to_owned(),
+                    to: "running".to_owned(),
+                });
+            }
+        }
         let setup = self.prepare_run(session_id, options)?;
         let projection = setup.projection;
-        let auto_title_enabled = self.config.auto_title && self.config.features.auto_title;
+        let auto_title_enabled = self.config.auto_title
+            && self.config.features.auto_title
+            && !options.internal
+            && !resume;
         let mode = setup.mode;
         let _keep_worktree = setup.worktree;
         let exec_root = setup.exec_root;
@@ -257,9 +335,15 @@ impl Runtime {
 
         // Prompt-submit hook may block or enrich the prompt before anything is logged.
         let title_prompt = prompt::title_prompt(&projection, prompt);
-        let references = self.session_reference_context(session_id, prompt)?;
+        let references = if options.internal {
+            None
+        } else {
+            self.session_reference_context(session_id, prompt)?
+        };
         let mut prompt = prompt.to_owned();
-        self.apply_user_prompt_submit_hook(session_id, &mut prompt)?;
+        if !options.internal {
+            self.apply_user_prompt_submit_hook(session_id, &mut prompt)?;
+        }
 
         let start = self.start_run_lifecycle(lifecycle::RunLifecycleRequest {
             session_id,
@@ -276,6 +360,7 @@ impl Runtime {
             provider: providers[provider_index].as_ref(),
             title_prompt: &title_prompt,
             exec_root: &exec_root,
+            resume,
         })?;
         let turn_id = start.turn_id;
         let wall_started = start.wall_started;
@@ -299,6 +384,8 @@ impl Runtime {
         let mut tool_names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
         let context_budget = resources.context_budget;
         let mut turn_policy = TurnPolicy::default();
+        let mut recap_cycles: u32 = 0;
+        let mut recap_fingerprints: Vec<String> = Vec::new();
 
         if imagine {
             return self.run_imagine(
@@ -370,17 +457,38 @@ impl Runtime {
             self.record_model_response(session_id, &run_id, &turn_id, &completion, &streamed)?;
 
             if completion.tool_calls.is_empty() {
-                match self.finish_tool_free_turn(
+                if turn_policy.should_continue_after_length_limit(
+                    &completion.finish_reason,
+                    turn,
+                    options.max_turns,
+                ) {
+                    continue;
+                }
+                match self.recap_gate(
                     session_id,
                     &run_id,
                     &turn_id,
-                    turn,
-                    &completion.finish_reason,
-                    options.max_turns,
-                    &mut turn_policy,
+                    options,
+                    cancel,
+                    &mut recap_cycles,
+                    &mut recap_fingerprints,
                 )? {
-                    lifecycle::ToolFreeTurn::Continue => continue,
-                    lifecycle::ToolFreeTurn::Completed(run_id) => return Ok(run_id),
+                    RecapGate::Skipped
+                    | RecapGate::Completed
+                    | RecapGate::Impossible
+                    | RecapGate::Failed => {
+                        return self.complete_run(
+                            session_id,
+                            &run_id,
+                            &turn_id,
+                            turn + 1,
+                            options.internal,
+                        );
+                    }
+                    RecapGate::Incomplete => continue,
+                    RecapGate::Paused(reason) => {
+                        return self.pause_run(session_id, &run_id, &turn_id, &reason);
+                    }
                 }
             }
 

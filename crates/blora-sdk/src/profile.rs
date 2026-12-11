@@ -80,6 +80,7 @@ impl Profile {
                     external_harness: false,
                     auto_title: false,
                     auto_compact: true,
+                    recap: blora_runtime::RecapMode::Off,
                 };
                 config.context.include_rules = false;
                 config.context.include_skills = false;
@@ -116,6 +117,7 @@ impl Profile {
                     external_harness: false,
                     auto_title: false,
                     auto_compact: true,
+                    recap: blora_runtime::RecapMode::Off,
                 };
                 config.context.include_rules = true;
                 config.context.include_skills = false;

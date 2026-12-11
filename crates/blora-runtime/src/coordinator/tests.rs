@@ -3219,3 +3219,347 @@ fn search_sessions_for_user_scopes_text_and_metadata() {
     assert_eq!(metadata.len(), 1);
     assert_eq!(metadata[0].id, a);
 }
+
+fn recap_options() -> RunOptions {
+    RunOptions {
+        auto_approve: true,
+        recap: Some(true),
+        ..RunOptions::default()
+    }
+}
+
+#[test]
+fn recap_completed_emits_summary_and_completes_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("done", "stop"),
+            text_reply(
+                r#"{"status":"completed","summary":"已完成修改","evidence":["list_dir"]}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    runtime
+        .run(
+            &session,
+            "do the work",
+            &CancelToken::new(),
+            &recap_options(),
+        )
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    let recap = events
+        .iter()
+        .find(|event| event.event_type == "recap.completed")
+        .expect("recap.completed");
+    assert_eq!(recap.payload["status"], "completed");
+    assert_eq!(recap.payload["summary"], "已完成修改");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    let recap = projection.recap.expect("projected recap");
+    assert_eq!(recap.status, "completed");
+    assert_eq!(recap.summary, "已完成修改");
+}
+
+#[test]
+fn recap_incomplete_feeds_remaining_work_back_into_the_same_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("first pass", "stop"),
+            text_reply(
+                r#"{"status":"incomplete","summary":"还差测试","remaining":["运行 cargo test"]}"#,
+                "stop",
+            ),
+            text_reply("second pass", "stop"),
+            text_reply(
+                r#"{"status":"completed","summary":"测试已通过","evidence":["cargo test"]}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "finish it", &CancelToken::new(), &recap_options())
+        .unwrap();
+    assert!(
+        recorder
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|request| &request.messages)
+            .any(|message| message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("[recap]") && text.contains("运行 cargo test"))),
+        "the continuation turn must receive the recap feedback"
+    );
+    let events = runtime.events(&session).unwrap();
+    let feedback = events
+        .iter()
+        .find(|event| event.event_type == "recap.feedback")
+        .expect("recap.feedback");
+    assert_eq!(feedback.payload["remaining"][0], "运行 cargo test");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "recap.started")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "recap.completed")
+            .count(),
+        1
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    assert!(projection.transcript.iter().any(
+        |item| matches!(item, TranscriptItem::System { summary, .. } if summary.contains("未完成"))
+    ));
+    assert_eq!(projection.recap.unwrap().status, "completed");
+}
+
+#[test]
+fn recap_paused_stops_the_run_and_resumes_under_the_same_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("done for now", "stop"),
+            text_reply(
+                r#"{"status":"paused","summary":"缺少凭据","needed_from_user":"提供 API key"}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    let run_id = runtime
+        .run(
+            &session,
+            "use the API",
+            &CancelToken::new(),
+            &recap_options(),
+        )
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| event.event_type == "run.paused"));
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    assert_eq!(
+        projection.runs.last().unwrap().status,
+        blora_types::RunStatus::Paused
+    );
+    assert_eq!(projection.recap.as_ref().unwrap().status, "paused");
+
+    Recorder::install(
+        &runtime,
+        vec![
+            text_reply("finished after resume", "stop"),
+            text_reply(
+                r#"{"status":"completed","summary":"凭据已可用，任务完成"}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    let resumed = runtime
+        .resume_paused_run(
+            &session,
+            "here is the key",
+            &CancelToken::new(),
+            &recap_options(),
+        )
+        .unwrap();
+    assert_eq!(resumed, run_id);
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| event.event_type == "run.started"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    assert_eq!(
+        projection.runs.last().unwrap().status,
+        blora_types::RunStatus::Completed
+    );
+    assert_eq!(projection.recap.unwrap().status, "completed");
+}
+
+#[test]
+fn recap_impossible_completes_without_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("cannot do that", "stop"),
+            text_reply(
+                r#"{"status":"impossible","summary":"要求与环境矛盾"}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    runtime
+        .run(
+            &session,
+            "impossible task",
+            &CancelToken::new(),
+            &recap_options(),
+        )
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    let recap = events
+        .iter()
+        .find(|event| event.event_type == "recap.completed")
+        .unwrap();
+    assert_eq!(recap.payload["status"], "impossible");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+}
+
+#[test]
+fn recap_is_skipped_for_tool_free_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(&runtime, vec![text_reply("hello", "stop")], None);
+    runtime
+        .run(
+            &session,
+            "just answer",
+            &CancelToken::new(),
+            &recap_options(),
+        )
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type.starts_with("recap."))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+}
+
+#[test]
+fn recap_failure_is_fail_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("done", "stop"),
+            // No fourth response: the recorder falls back to non-JSON "done".
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "do it", &CancelToken::new(), &recap_options())
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "recap.failed")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    assert!(!events.iter().any(|event| event.event_type == "run.failed"));
+}
+
+#[test]
+fn recap_cycle_cap_pauses_instead_of_looping_forever() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("first pass", "stop"),
+            text_reply(
+                r#"{"status":"incomplete","summary":"还差 A","remaining":["完成 A"]}"#,
+                "stop",
+            ),
+            text_reply("second pass", "stop"),
+            text_reply(
+                r#"{"status":"incomplete","summary":"还差 B","remaining":["完成 B"]}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "finish it", &CancelToken::new(), &recap_options())
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "recap.started")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "recap.feedback")
+            .count(),
+        1
+    );
+    let paused = events
+        .iter()
+        .find(|event| event.event_type == "recap.completed" && event.payload["status"] == "paused")
+        .expect("recap paused");
+    assert_eq!(paused.payload["cycle"], 2);
+    assert!(events.iter().any(|event| event.event_type == "run.paused"));
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+}

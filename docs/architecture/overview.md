@@ -57,6 +57,7 @@ Blora Agent 是从零实现的本地优先 harness。第一阶段是单用户模
 - 媒体：`edit_image`、`generate_video`、`text_to_speech`、`vision_analyze` 通过 OpenAI 兼容端点工作
 - 会话 shell 工作目录（`cwd` 参数或单独的 `cd`，记在 `session.cwd.changed`，不离开工作区）、技能只在上下文里列名字、用 `skill` 按需加载全文、非 UTF-8 文件（含 PNG/JPEG/GIF/WEBP）以类型和尺寸描述返回
 - GitHub Actions：`blora github install` 写入工作流，评论里的 `/blora`、`/ba` 或 `@blora` 在 runner 上启动代理；是否改代码、推送或开 PR 由评论决定
+- 完成度复核（recap）：`run.completed` 之前由内部只读会话检查任务是否真正完成，四态驱动继续/结束/暂停/无法完成；暂停的 run 由下一条用户消息以同一 run_id 恢复；结论通过 `recap.*` 事件同步到 CrewRouter 通知
 
 ```text
 cargo run -p blora-cli --         # TUI

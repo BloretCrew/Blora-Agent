@@ -485,9 +485,16 @@ pub(crate) fn submit_run(
             .remove(&id);
         return Err(ApiError::conflict("request_id was accepted concurrently"));
     }
-    // Pin the run id before spawning: the first canonical event (run.created)
+    // Pin the run id before spawning: the first canonical event (`run.started`)
     // must already be correlatable to this request by the connector relay.
-    let execution_id = RunId::generate();
+    // A paused run is resumed under its existing id so the session stays one
+    // logical run.
+    let paused_run = state
+        .runtime
+        .last_paused_run(&session_id)
+        .map_err(ApiError::from)?;
+    let resuming = paused_run.is_some();
+    let execution_id = paused_run.unwrap_or_else(RunId::generate);
     if let Err(error) = state.runtime.finish_run_request(
         &session_id,
         &request_id,
@@ -528,7 +535,7 @@ pub(crate) fn submit_run(
                         if event.session_id == monitor_session
                             && event.run_id.as_ref() == Some(&monitor_run) =>
                     {
-                        if event.event_type == "run.created" {
+                        if event.event_type == "run.started" {
                             let _ = monitor_runtime.finish_run_request(
                                 &monitor_session,
                                 &monitor_request_id,
@@ -552,7 +559,25 @@ pub(crate) fn submit_run(
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if sdk_native_only {
                 // Never dispatch SDK traffic through an external harness.
-                runtime.run_with_id(
+                if resuming {
+                    runtime.resume_paused_run_with_id(
+                        &session_id,
+                        execution_id.clone(),
+                        &prompt,
+                        &cancel,
+                        &options,
+                    )
+                } else {
+                    runtime.run_with_id(
+                        &session_id,
+                        execution_id.clone(),
+                        &prompt,
+                        &cancel,
+                        &options,
+                    )
+                }
+            } else if resuming {
+                runtime.resume_foreground_run_with_id(
                     &session_id,
                     execution_id.clone(),
                     &prompt,
@@ -597,6 +622,10 @@ pub(crate) fn submit_run(
             Some(blora_types::RunStatus::Completed) => "succeeded",
             Some(blora_types::RunStatus::Failed) => "failed",
             Some(blora_types::RunStatus::Cancelled) => "cancelled",
+            // A paused run is non-terminal in the runtime and resumes under the
+            // same id. Close this request so it cannot block the resume; the
+            // recap notification already told the user why it stopped.
+            Some(blora_types::RunStatus::Paused) => "cancelled",
             Some(_) => "interrupted",
             None => terminal_status,
         };

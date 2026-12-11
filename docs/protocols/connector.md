@@ -169,7 +169,8 @@ Immediately after the WebSocket connects, the connector sends a `hello` request:
       "runs.cancel_by_request",
       "runs.model",
       "sessions.permission",
-      "daemon.status"
+      "daemon.status",
+      "recap.events"
     ],
     "limits": {
       "maxPromptBytes": 262144,
@@ -423,6 +424,50 @@ Bounded canonical event history for a session, used to backfill transcripts when
   }
 }
 ```
+
+When the connector advertises `recap.events`, `run.event` may also carry these
+canonical completion-review types:
+
+- `recap.started { cycle }`
+- `recap.feedback { cycle, summary, remaining, reasons }` — the run is
+  continuing; no user notification is expected.
+- `recap.completed { status, summary, reasons, evidence, needed_from_user,
+  cycle }` — `status` is `completed`, `paused`, or `impossible`. CrewRouter
+  should include `summary` in the corresponding notification and suppress the
+  generic `run.completed` / `run.failed` notification for the same `runId` to
+  avoid duplicates.
+- `recap.failed { error, cycle }` — review was unavailable; the run proceeds
+  as completed.
+
+Example:
+
+```json
+{
+  "type": "event",
+  "event": "run.event",
+  "payload": {
+    "sessionId": "ses_1",
+    "runId": "run_1",
+    "requestId": "req_uuid",
+    "sequence": 47,
+    "event": {
+      "sequence": 47,
+      "type": "recap.completed",
+      "payload": {
+        "status": "completed",
+        "summary": "修改了登录流程并补充了回归测试",
+        "reasons": ["测试已通过"],
+        "evidence": ["cargo test login"],
+        "cycle": 1
+      }
+    }
+  }
+}
+```
+
+A `paused` review parks the run in `run.paused` (non-terminal). The next user
+message resumes the same `runId` and emits `run.started` followed by
+`user.input`; no new `run.created` is emitted.
 
 ### 6.2 `run.status`
 ```json

@@ -136,11 +136,43 @@ pub fn compile_transcript_with_resolver(
                     message.tool_call_id = Some(call_id);
                 }
             }
+            KnownPayload::RecapFeedback(feedback) => {
+                flush_assistant(&mut messages, &mut assistant_text, &mut tool_calls);
+                messages.push(ChatMessage::text("user", recap_feedback_text(&feedback)));
+            }
             _ => {}
         }
     }
     flush_assistant(&mut messages, &mut assistant_text, &mut tool_calls);
     Ok(messages)
+}
+
+fn recap_feedback_text(feedback: &blora_events::RecapFeedback) -> String {
+    let mut text = format!(
+        "[recap] 完成度复核未通过（第 {} 次）。请继续完成以下工作：\n",
+        feedback.cycle.max(1)
+    );
+    if feedback.remaining.is_empty() {
+        text.push_str("- 继续推进尚未完成的工作\n");
+    } else {
+        for item in &feedback.remaining {
+            text.push_str("- ");
+            text.push_str(item.trim());
+            text.push('\n');
+        }
+    }
+    if !feedback.reasons.is_empty() {
+        text.push_str("\n复核意见：");
+        text.push_str(&feedback.reasons.join("；"));
+        text.push('\n');
+    }
+    if !feedback.summary.trim().is_empty() {
+        text.push_str("\n总结：");
+        text.push_str(feedback.summary.trim());
+        text.push('\n');
+    }
+    text.push_str("\n不要重复已经完成的工作。完成上述工作后再次收尾，运行时将重新复核。");
+    text
 }
 
 fn message_with_attachments(

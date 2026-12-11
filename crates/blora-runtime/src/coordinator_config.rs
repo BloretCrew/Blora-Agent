@@ -98,6 +98,8 @@ mod tests {
             tool_allowlist: None,
             tool_denylist: std::collections::BTreeSet::new(),
             model_token_limits: Default::default(),
+            recap: None,
+            internal: false,
         }
     }
 
