@@ -301,10 +301,15 @@ Only the following methods are accepted by the connector. Any other method (or p
     "status": "idle",
     "lastSequence": 42,
     "pendingInput": null,
-    "permissionMode": "default"
+    "permissionMode": "default",
+    "plan": {
+      "steps": [{ "title": "inspect the code", "status": "in_progress" }],
+      "note": null
+    }
   }
   ```
 - `permissionMode` is the effective setting for the next run (`plan`, `default`, `acceptEdits`, `bypassPermissions`), not only the last run's mode.
+- `plan` is the latest checklist from `update_plan` (`pending`, `in_progress`, `done`), so clients can restore it when reopening a session.
 - **Errors:** `session_not_found`
 
 ### 5.4.1 `sessions.permission`

@@ -606,6 +606,10 @@ impl RpcContext {
             "lastSequence": projection.last_sequence,
             "pendingInput": projection.pending_input,
             "permissionMode": permission_mode,
+            "plan": {
+                "steps": projection.plan,
+                "note": projection.plan_note,
+            },
         }))
     }
 
@@ -1622,6 +1626,34 @@ mod workspace_tests {
         let session_id = SessionId::parse(created["sessionId"].as_str().unwrap()).unwrap();
         let projection = app.runtime.show_session(&session_id).unwrap();
         assert_eq!(projection.session.unwrap().mode, Mode::Work);
+
+        app.runtime
+            .append_event(
+                &session_id,
+                None,
+                blora_events::KnownPayload::PlanUpdated(blora_events::PlanUpdated {
+                    steps: vec![
+                        blora_events::PlanStep {
+                            title: "inspect".to_owned(),
+                            status: "done".to_owned(),
+                        },
+                        blora_events::PlanStep {
+                            title: "fix".to_owned(),
+                            status: "in_progress".to_owned(),
+                        },
+                    ],
+                    note: Some("focus".to_owned()),
+                }),
+            )
+            .unwrap();
+        let reopened = result(
+            &mut rpc,
+            "sessions.open",
+            json!({"sessionId": session_id.to_string()}),
+        );
+        assert_eq!(reopened["plan"]["steps"][1]["title"], "fix");
+        assert_eq!(reopened["plan"]["steps"][1]["status"], "in_progress");
+        assert_eq!(reopened["plan"]["note"], "focus");
 
         let switched = result(
             &mut rpc,
