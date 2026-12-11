@@ -249,6 +249,7 @@ impl RpcContext {
                             "inputRequestId": pending.request_id,
                             "question": pending.question,
                             "options": pending.options,
+                            "questions": pending.questions,
                         }
                     }));
                 }
@@ -685,6 +686,7 @@ impl RpcContext {
                     "runId": pending.run_id,
                     "question": pending.question,
                     "options": pending.options,
+                    "questions": pending.questions,
                 }));
             }
         }
