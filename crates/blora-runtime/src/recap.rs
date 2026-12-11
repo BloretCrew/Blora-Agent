@@ -264,6 +264,12 @@ impl Runtime {
                 let Some(raw) = self.last_assistant_text(&child)? else {
                     return Err(error);
                 };
+                let raw = match options.passport_user_token.as_deref() {
+                    Some(token) if !token.trim().is_empty() => {
+                        crate::agents::summary::redact_credentials(&raw, [token.to_owned()])
+                    }
+                    _ => raw,
+                };
                 let retry_prompt = format!(
                     "{prompt}\n\n## 上一次输出不是合法 JSON\n上一次输出：\n{}\n\n请只输出符合 schema 的 JSON 对象，不要任何其他文字。",
                     clip(&raw, 4_000)
