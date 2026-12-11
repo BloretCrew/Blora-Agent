@@ -5067,3 +5067,115 @@ async fn health_advertises_request_scoped_run_cancel() {
             .any(|item| item == "runs.cancel_by_request")
     );
 }
+
+#[tokio::test]
+async fn submit_run_resumes_a_paused_run_under_the_same_id() {
+    use blora_model::{Completion, ToolCall};
+
+    fn text(value: &str) -> Completion {
+        Completion {
+            text: value.to_owned(),
+            finish_reason: "stop".to_owned(),
+            ..Completion::default()
+        }
+    }
+    fn tool() -> Completion {
+        Completion {
+            tool_calls: vec![ToolCall {
+                id: "recap-work".to_owned(),
+                name: "list_dir".to_owned(),
+                arguments: r#"{"path":"."}"#.to_owned(),
+            }],
+            finish_reason: "tool_calls".to_owned(),
+            ..Completion::default()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(blora_model_test::ScriptedProvider::new());
+    let mut config = blora_runtime::RuntimeConfig::legacy();
+    config.provider = blora_runtime::ProviderSource::Explicit(provider.clone());
+    let runtime = Arc::new(blora_runtime::Runtime::with_config(
+        blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
+        config,
+    ));
+    let state = AppState {
+        runtime: runtime.clone(),
+        workspace: dir.path().to_path_buf(),
+        cancels: Arc::new(Mutex::new(HashMap::new())),
+        require_auth: false,
+        passport: None,
+        device_attempts: Arc::new(Mutex::new(HashMap::new())),
+        passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+        clients: Arc::new(Mutex::new(HashMap::new())),
+        run_admission: Arc::new(Mutex::new(())),
+        shutdown: None,
+        control_token: None,
+        daemon_mode: false,
+        stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
+    };
+    let session = runtime
+        .create_session(blora_storage::CreateSession {
+            title: Some("resume".to_owned()),
+            workspace_path: dir.path().to_str().unwrap().to_owned(),
+            mode: blora_types::Mode::Code,
+            parent_session_id: None,
+        })
+        .unwrap();
+    let options = blora_runtime::RunOptions {
+        auto_approve: true,
+        recap: Some(true),
+        ..blora_runtime::RunOptions::default()
+    };
+    provider.push(tool());
+    provider.push(text("paused for input"));
+    provider.push(text(
+        r#"{"status":"paused","summary":"需要你提供 key","needed_from_user":"提供 key"}"#,
+    ));
+    let paused_run = runtime
+        .run(&session, "use the API", &CancelToken::new(), &options)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .show_session(&session)
+            .unwrap()
+            .runs
+            .last()
+            .unwrap()
+            .status,
+        blora_types::RunStatus::Paused
+    );
+
+    provider.push(text("finished after resume"));
+    provider.push(text(r#"{"status":"completed","summary":"任务完成"}"#));
+    let (status, Json(accepted)) = super::session_runs::submit_run(
+        state,
+        session.clone(),
+        "here is the key".to_owned(),
+        Some("resume-request".to_owned()),
+        options,
+        Some("test"),
+    )
+    .unwrap_or_else(|error| panic!("{}", error.0));
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(accepted.run_id.as_deref(), Some(paused_run.as_str()));
+
+    let mut completed = false;
+    for _ in 0..200 {
+        let projection = runtime.show_session(&session).unwrap();
+        if projection
+            .runs
+            .last()
+            .is_some_and(|run| run.status == blora_types::RunStatus::Completed)
+        {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(completed, "the resumed run must complete");
+    let projection = runtime.show_session(&session).unwrap();
+    assert_eq!(projection.runs.last().unwrap().id, paused_run);
+    assert_eq!(projection.recap.unwrap().status, "completed");
+}
