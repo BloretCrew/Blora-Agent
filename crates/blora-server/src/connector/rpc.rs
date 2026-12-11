@@ -688,9 +688,28 @@ impl RpcContext {
                 }));
             }
         }
+        // A paused completion review is also a pending user action. Include it
+        // so the console can restore the card after navigation or reload.
+        let recap = projection
+            .recap
+            .as_ref()
+            .filter(|recap| recap.status == "paused")
+            .filter(|recap| {
+                filter_run.is_none_or(|f| recap.run_id.as_ref().map(|id| id.as_str()) == Some(f))
+            })
+            .map(|recap| {
+                json!({
+                    "status": recap.status,
+                    "summary": recap.summary,
+                    "neededFromUser": recap.needed_from_user,
+                    "runId": recap.run_id,
+                    "cycle": recap.cycle,
+                })
+            });
         Ok(json!({
             "approvals": approvals,
             "inputs": inputs,
+            "recap": recap,
         }))
     }
 
