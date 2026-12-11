@@ -35,6 +35,14 @@ impl Runtime {
         )
     }
 
+    pub fn list_workspaces(&self) -> Result<Vec<blora_storage::WorkspaceRecord>> {
+        self.store.list_workspaces()
+    }
+
+    pub fn add_workspace(&self, path: &str) -> Result<()> {
+        self.store.add_workspace(path, chrono::Utc::now())
+    }
+
     /// The permission mode the next run will use for this session.
     pub fn session_permission_setting(
         &self,

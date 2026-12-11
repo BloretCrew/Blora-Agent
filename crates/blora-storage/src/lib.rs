@@ -26,5 +26,7 @@ pub use sqlite::{
     WorkflowRunRecord,
 };
 pub use store::RuntimeStore;
-pub use tasks::{AgentAdmission, AgentCancelRequest, AgentRecord, CreateTask, TaskRecord};
+pub use tasks::{
+    AgentAdmission, AgentCancelRequest, AgentRecord, CreateTask, TaskRecord, WorkspaceRecord,
+};
 pub use users::UserRecord;

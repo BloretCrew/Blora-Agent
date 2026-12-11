@@ -8,7 +8,9 @@ use blora_runtime::{PermissionMode, RunOptions};
 use blora_storage::CreateSession;
 use blora_types::{ApprovalId, Mode, RunStatus, SessionId};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 pub(crate) const PROTOCOL_VERSION: &str = "1.0";
 pub(crate) const MAX_PROMPT_BYTES: usize = 262_144;
@@ -61,6 +63,8 @@ impl RpcContext {
                 "runs.cancel_by_request",
                 "runs.model",
                 "sessions.permission",
+                "sessions.mode",
+                "workspaces",
                 "daemon.status",
                 "recap.events",
             ],
@@ -114,6 +118,9 @@ impl RpcContext {
             "sessions.create" => self.sessions_create(&params),
             "sessions.open" => self.sessions_open(&params),
             "sessions.permission" => self.sessions_permission(&params),
+            "sessions.mode" => self.sessions_mode(&params),
+            "workspaces.list" => self.workspaces_list(),
+            "workspaces.add" => self.workspaces_add(&params),
             "events.history" => self.events_history(&params),
             "runs.start" => self.runs_start(&params),
             "runs.cancel" => self.runs_cancel(&params),
@@ -349,6 +356,9 @@ impl RpcContext {
             sessions.push(json!({
                 "sessionId": sid,
                 "title": row.title,
+                "mode": row.mode.as_str(),
+                "workspace": row.workspace_path,
+                "workspaceId": workspace_id(&row.workspace_path),
                 "status": if active { "running" } else { "idle" },
                 "lastSequence": last_sequence,
                 "runStatus": if active { json!("running") } else { Value::Null },
@@ -368,22 +378,110 @@ impl RpcContext {
             }
             Some(_) => return Err(("invalid_request", "title must be a string".to_owned())),
         };
-        let workspace_path = self.app.workspace.display().to_string();
+        let mode = match params.get("mode").and_then(Value::as_str) {
+            None => Mode::Code,
+            Some(raw) => {
+                Mode::parse(raw).map_err(|_| ("invalid_request", "mode is invalid".to_owned()))?
+            }
+        };
+        let workspace_path = if let Some(id) = params.get("workspaceId").and_then(Value::as_str) {
+            self.resolve_workspace_id(id)?
+        } else if let Some(raw) = params.get("workspace").and_then(Value::as_str) {
+            validate_workspace_path(&self.app.workspace, raw)?
+        } else {
+            self.app.workspace.display().to_string()
+        };
         let id = self
             .app
             .runtime
             .create_session(CreateSession {
                 title: title.clone(),
-                workspace_path,
-                mode: Mode::Code,
+                workspace_path: workspace_path.clone(),
+                mode,
                 parent_session_id: None,
             })
             .map_err(|e| ("internal_error", e.to_string()))?;
         Ok(json!({
             "sessionId": id.to_string(),
             "title": title,
+            "mode": mode.as_str(),
+            "workspace": workspace_path,
+            "workspaceId": workspace_id(&workspace_path),
             "lastSequence": 0,
         }))
+    }
+
+    fn resolve_workspace_id(&self, id: &str) -> Result<String, (&'static str, String)> {
+        let default_path = self.app.workspace.display().to_string();
+        if workspace_id(&default_path) == id {
+            return Ok(default_path);
+        }
+        let workspaces = self
+            .app
+            .runtime
+            .list_workspaces()
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        workspaces
+            .into_iter()
+            .find(|record| workspace_id(&record.path) == id)
+            .map(|record| record.path)
+            .ok_or_else(|| ("invalid_request", "workspace not found".to_owned()))
+    }
+
+    fn workspaces_list(&self) -> Result<Value, (&'static str, String)> {
+        let mut records = self
+            .app
+            .runtime
+            .list_workspaces()
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        let default_path = self.app.workspace.display().to_string();
+        if !records.iter().any(|record| record.path == default_path) {
+            let now = chrono::Utc::now();
+            records.push(blora_storage::WorkspaceRecord {
+                path: default_path,
+                last_session_id: None,
+                created_at: now,
+                updated_at: now,
+            });
+        }
+        let workspaces: Vec<Value> = records.iter().map(workspace_json).collect();
+        Ok(json!({ "workspaces": workspaces }))
+    }
+
+    fn workspaces_add(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let raw = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ("invalid_request", "path is required".to_owned()))?;
+        let path = validate_workspace_path(&self.app.workspace, raw)?;
+        self.app
+            .runtime
+            .add_workspace(&path)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        let now = chrono::Utc::now();
+        Ok(workspace_json(&blora_storage::WorkspaceRecord {
+            path,
+            last_session_id: None,
+            created_at: now,
+            updated_at: now,
+        }))
+    }
+
+    fn sessions_mode(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid = req_id(params, "sessionId")?;
+        let session_id = SessionId::parse(sid)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let raw = params
+            .get("mode")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ("invalid_request", "mode is required".to_owned()))?;
+        let mode =
+            Mode::parse(raw).map_err(|_| ("invalid_request", "mode is invalid".to_owned()))?;
+        self.app
+            .runtime
+            .set_session_mode(&session_id, mode)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        Ok(json!({ "sessionId": sid, "mode": mode.as_str() }))
     }
 
     fn sessions_open(&self, params: &Value) -> Result<Value, (&'static str, String)> {
@@ -415,6 +513,9 @@ impl RpcContext {
         Ok(json!({
             "sessionId": sid_str,
             "title": session.title,
+            "mode": session.mode.as_str(),
+            "workspace": session.workspace_path,
+            "workspaceId": workspace_id(&session.workspace_path),
             "status": if active { "running" } else { "idle" },
             "lastSequence": projection.last_sequence,
             "pendingInput": projection.pending_input,
@@ -835,6 +936,74 @@ impl RpcContext {
             "subscriptionId": sub_id,
         }))
     }
+}
+
+fn workspace_id(path: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(path.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest
+        .iter()
+        .take(12)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("ws_{hex}")
+}
+
+fn workspace_json(record: &blora_storage::WorkspaceRecord) -> Value {
+    let name = Path::new(&record.path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&record.path)
+        .to_owned();
+    json!({
+        "id": workspace_id(&record.path),
+        "name": name,
+        "path": record.path,
+        "lastSessionId": record.last_session_id.as_ref().map(ToString::to_string),
+        "updatedAt": record.updated_at.to_rfc3339(),
+    })
+}
+
+fn validate_workspace_path(default: &Path, raw: &str) -> Result<String, (&'static str, String)> {
+    let candidate = PathBuf::from(raw);
+    let canonical = candidate.canonicalize().map_err(|_| {
+        (
+            "invalid_request",
+            "workspace path does not exist".to_owned(),
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err((
+            "invalid_request",
+            "workspace path is not a directory".to_owned(),
+        ));
+    }
+    let mut roots = vec![
+        default
+            .canonicalize()
+            .unwrap_or_else(|_| default.to_path_buf()),
+    ];
+    if let Some(raw_roots) = std::env::var_os("BLORA_WORKSPACE_ROOTS") {
+        for root in std::env::split_paths(&raw_roots) {
+            if let Ok(root) = root.canonicalize()
+                && root.is_dir()
+            {
+                roots.push(root);
+            }
+        }
+    }
+    if !roots
+        .iter()
+        .any(|root| canonical == *root || canonical.starts_with(root))
+    {
+        return Err((
+            "invalid_request",
+            "workspace is outside the allowed roots".to_owned(),
+        ));
+    }
+    Ok(canonical.display().to_string())
 }
 
 pub(crate) fn is_safe_id(value: &str) -> bool {
@@ -1288,5 +1457,101 @@ mod tests {
             json!({"sessionId": session_id.to_string(), "permission": "nope"}),
         );
         assert_eq!(bad["ok"], false);
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    use crate::connector::ConnectorManager;
+    use blora_runtime::Runtime;
+    use blora_storage::SqliteStore;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    fn state(dir: &std::path::Path) -> AppState {
+        AppState {
+            runtime: Arc::new(Runtime::new(SqliteStore::open_in_memory().unwrap())),
+            workspace: dir.to_path_buf(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: None,
+            daemon_mode: false,
+            stopping: Arc::new(AtomicBool::new(false)),
+            connector: ConnectorManager::new(dir.join("connector.json"), false),
+        }
+    }
+
+    fn result(rpc: &mut RpcContext, method: &str, params: Value) -> Value {
+        let (envelope, _) = rpc.handle_request("req_test", method, params);
+        assert_eq!(envelope["ok"], true, "{envelope}");
+        envelope["result"].clone()
+    }
+
+    #[test]
+    fn workspaces_roundtrip_and_session_mode_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = state(dir.path());
+        let mut rpc = RpcContext::new(app.clone(), "conn_test".to_owned(), "test".to_owned());
+        let listed = result(&mut rpc, "workspaces.list", json!({}));
+        assert!(
+            listed["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["path"] == dir.path().display().to_string())
+        );
+
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let added = result(
+            &mut rpc,
+            "workspaces.add",
+            json!({"path": sub.display().to_string()}),
+        );
+        let workspace_id = added["id"].as_str().unwrap().to_owned();
+        assert!(workspace_id.starts_with("ws_"));
+
+        let created = result(
+            &mut rpc,
+            "sessions.create",
+            json!({"title": "work", "workspaceId": workspace_id, "mode": "work"}),
+        );
+        assert_eq!(created["mode"], "work");
+        let session_id = SessionId::parse(created["sessionId"].as_str().unwrap()).unwrap();
+        let projection = app.runtime.show_session(&session_id).unwrap();
+        assert_eq!(projection.session.unwrap().mode, Mode::Work);
+
+        let switched = result(
+            &mut rpc,
+            "sessions.mode",
+            json!({"sessionId": session_id.to_string(), "mode": "agent"}),
+        );
+        assert_eq!(switched["mode"], "agent");
+        let opened = result(
+            &mut rpc,
+            "sessions.open",
+            json!({"sessionId": session_id.to_string()}),
+        );
+        assert_eq!(opened["mode"], "agent");
+        assert_eq!(opened["workspaceId"].as_str(), Some(workspace_id.as_str()));
+    }
+
+    #[test]
+    fn workspaces_add_rejects_paths_outside_the_allowed_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = state(dir.path());
+        let mut rpc = RpcContext::new(app, "conn_test".to_owned(), "test".to_owned());
+        let outside = dir.path().parent().unwrap().display().to_string();
+        let (envelope, _) =
+            rpc.handle_request("req_test", "workspaces.add", json!({"path": outside}));
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["error"]["code"], "invalid_request");
     }
 }

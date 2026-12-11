@@ -42,6 +42,14 @@ pub struct CreateTask {
 }
 
 #[derive(Clone, Debug)]
+pub struct WorkspaceRecord {
+    pub path: String,
+    pub last_session_id: Option<SessionId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
 pub struct TaskRecord {
     pub id: TaskId,
     pub session_id: SessionId,

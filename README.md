@@ -70,6 +70,13 @@ blora connect login --server https://crew.example.com
 
 常用命令：`blora connect status`（模型与远程两行状态）、`blora connect start`（Daemon 立即重连）、`blora connect stop`（远程离线、凭据保留）、`blora connect logout`（撤销连接器并清除两份配置）。本地 Daemon 仅监听回环地址，`crc_` 连接器令牌与 Daemon 控制令牌分离保存（配置文件权限 `0600`）；`blora-connector` 作为 Daemon 不可用时的独立兜底保留。
 
+CrewRouter 里的项目选择只会使用 daemon 已知的工作区。默认允许 daemon 启动目录及其子目录；需要从其他目录添加项目时，启动 daemon 前设置 `BLORA_WORKSPACE_ROOTS`（平台路径列表，Unix 用 `:` 分隔）：
+
+```bash
+export BLORA_WORKSPACE_ROOTS=/home/me/projects:/srv/work
+blora daemon start --background
+```
+
 npm 安装器会从对应的 GitHub Release 下载 Linux x86_64、macOS x86_64/Apple Silicon 或 Windows x86_64 二进制。源代码构建仍使用 Rust：
 
 ```bash

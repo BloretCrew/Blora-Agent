@@ -15,7 +15,7 @@ This document specifies the wire protocol between a Blora local connector (`@blo
 - **Secret isolation:**
   - Blora **never** sends the local Daemon control token (`daemon.control`) or model provider API keys to CrewRouter.
   - Blora **never** collects, stores, or transmits user TOTP/2FA codes.
-  - CrewRouter **never** supplies shell commands, filesystem paths, workspace overrides, or provider credentials to the connector.
+  - CrewRouter **never** supplies shell commands, workspace overrides, or provider credentials to the connector. It may select an opaque workspace ID returned by `workspaces.list`/`workspaces.add`, and it may request a mode switch. `workspaces.add` accepts a path only under the daemon's configured roots (`BLORA_WORKSPACE_ROOTS` or its startup workspace); the daemon canonicalizes the path and enforces the allowlist before storing it.
 
 ---
 
@@ -169,6 +169,8 @@ Immediately after the WebSocket connects, the connector sends a `hello` request:
       "runs.cancel_by_request",
       "runs.model",
       "sessions.permission",
+      "sessions.mode",
+      "workspaces",
       "daemon.status",
       "recap.events"
     ],
@@ -236,8 +238,34 @@ Only the following methods are accepted by the connector. Any other method (or p
   ```
 
 ### 5.3 `sessions.create`
-- **Params:** `{ "title"?: string }` (max 256 UTF-8 bytes; workspace/mode cannot be specified remotely)
-- **Result:** `{ "sessionId": string, "title": string | null, "lastSequence": 0 }`
+- **Params:** `{ "title"?: string, "workspaceId"?: string, "mode"?: "code" | "work" | "agent" }` (title max 256 UTF-8 bytes)
+  - `workspaceId` must come from `workspaces.list`/`workspaces.add`; the daemon resolves it locally. Omit it to use the daemon startup workspace.
+  - `mode` defaults to `code`.
+- **Result:** `{ "sessionId": string, "title": string | null, "mode": string, "workspace": string, "workspaceId": string, "lastSequence": 0 }`
+
+### 5.2.1 `workspaces.list`
+- **Params:** `{}`
+- **Result:**
+  ```json
+  {
+    "workspaces": [
+      {
+        "id": "ws_0123456789abcdef01234567",
+        "name": "project",
+        "path": "/home/me/project",
+        "lastSessionId": "ses_1",
+        "updatedAt": "2026-12-11T00:00:00Z"
+      }
+    ]
+  }
+  ```
+  Includes the daemon startup workspace and workspaces previously used by sessions.
+
+### 5.2.2 `workspaces.add`
+- **Params:** `{ "path": string }`
+- The daemon requires an existing directory, canonicalizes it, and requires it to equal or be under `BLORA_WORKSPACE_ROOTS` (platform path list) or the startup workspace.
+- **Result:** the workspace object shown above.
+- **Errors:** `invalid_request`
 
 ### 5.4 `sessions.open`
 - **Params:** `{ "sessionId": string }`
@@ -246,6 +274,9 @@ Only the following methods are accepted by the connector. Any other method (or p
   {
     "sessionId": "ses_1",
     "title": "Project setup",
+    "mode": "work",
+    "workspace": "/home/me/project",
+    "workspaceId": "ws_0123456789abcdef01234567",
     "status": "idle",
     "lastSequence": 42,
     "pendingInput": null,
@@ -259,6 +290,13 @@ Only the following methods are accepted by the connector. Any other method (or p
 Updates the session permission mode so both the local TUI and CrewRouter-started runs use the same setting.
 - **Params:** `{ "sessionId": string, "permission": string }` (canonical names or aliases accepted by `PermissionMode::parse`)
 - **Result:** `{ "sessionId": string, "permissionMode": string }`
+- **Errors:** `session_not_found`, `invalid_request`
+
+### 5.4.2 `sessions.mode`
+Updates the session mode for the next run.
+- **Params:** `{ "sessionId": string, "mode": "code" | "work" | "agent" }`
+- **Result:** `{ "sessionId": string, "mode": string }`
+- A run already in flight is not changed.
 - **Errors:** `session_not_found`, `invalid_request`
 
 ### 5.5 `runs.start`

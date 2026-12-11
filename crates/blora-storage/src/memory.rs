@@ -300,6 +300,12 @@ impl RuntimeStore for InMemoryStore {
     fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         self.inner.list_sessions()
     }
+    fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
+        self.inner.list_workspaces()
+    }
+    fn add_workspace(&self, path: &str, now: DateTime<Utc>) -> Result<()> {
+        self.inner.add_workspace(path, now)
+    }
     fn list_session_tools(&self, session_id: &SessionId) -> Result<Vec<String>> {
         self.inner.list_session_tools(session_id)
     }
