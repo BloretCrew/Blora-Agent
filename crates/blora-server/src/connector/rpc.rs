@@ -106,7 +106,10 @@ impl RpcContext {
                     "runs.cancel_by_request",
                     "runs.model",
                     "sessions.permission",
+                    "sessions.mode",
+                    "workspaces",
                     "daemon.status",
+                    "recap.events",
                 ],
             })),
             "ping" => Ok(json!({
@@ -121,6 +124,7 @@ impl RpcContext {
             "sessions.mode" => self.sessions_mode(&params),
             "workspaces.list" => self.workspaces_list(),
             "workspaces.add" => self.workspaces_add(&params),
+            "workspaces.browse" => self.workspaces_browse(&params),
             "events.history" => self.events_history(&params),
             "runs.start" => self.runs_start(&params),
             "runs.cancel" => self.runs_cancel(&params),
@@ -438,14 +442,96 @@ impl RpcContext {
         if !records.iter().any(|record| record.path == default_path) {
             let now = chrono::Utc::now();
             records.push(blora_storage::WorkspaceRecord {
-                path: default_path,
+                path: default_path.clone(),
                 last_session_id: None,
                 created_at: now,
                 updated_at: now,
             });
         }
-        let workspaces: Vec<Value> = records.iter().map(workspace_json).collect();
-        Ok(json!({ "workspaces": workspaces }))
+        let workspaces: Vec<Value> = records
+            .iter()
+            .map(|record| {
+                let mut value = workspace_json(record);
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("default".to_owned(), json!(record.path == default_path));
+                }
+                value
+            })
+            .collect();
+        Ok(json!({
+            "workspaces": workspaces,
+            "defaultId": workspace_id(&default_path),
+            "roots": allowed_workspace_roots(&self.app.workspace)
+                .iter()
+                .map(|root| root.display().to_string())
+                .collect::<Vec<_>>(),
+        }))
+    }
+
+    fn workspaces_browse(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let raw = params.get("path").and_then(Value::as_str).unwrap_or("");
+        let start = if raw.trim().is_empty() {
+            self.app.workspace.clone()
+        } else {
+            PathBuf::from(raw.trim())
+        };
+        let canonical = start.canonicalize().map_err(|_| {
+            (
+                "invalid_request",
+                "workspace path does not exist".to_owned(),
+            )
+        })?;
+        if !canonical.is_dir() {
+            return Err((
+                "invalid_request",
+                "workspace path is not a directory".to_owned(),
+            ));
+        }
+        let roots = allowed_workspace_roots(&self.app.workspace);
+        if !within_allowed_roots(&canonical, &roots) {
+            return Err((
+                "invalid_request",
+                "workspace is outside the allowed roots".to_owned(),
+            ));
+        }
+        let parent = canonical
+            .parent()
+            .filter(|parent| *parent != canonical && within_allowed_roots(parent, &roots))
+            .map(|parent| parent.display().to_string());
+        let mut entries = Vec::new();
+        let read =
+            std::fs::read_dir(&canonical).map_err(|error| ("internal_error", error.to_string()))?;
+        for entry in read.flatten().take(4096) {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            entries.push(json!({
+                "name": name,
+                "path": entry.path().display().to_string(),
+                "type": "dir",
+            }));
+        }
+        entries.sort_by(|left, right| {
+            left["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&right["name"].as_str().unwrap_or("").to_lowercase())
+        });
+        Ok(json!({
+            "path": canonical.display().to_string(),
+            "parent": parent,
+            "default": self.app.workspace.display().to_string(),
+            "roots": roots.iter().map(|root| root.display().to_string()).collect::<Vec<_>>(),
+            "entries": entries,
+        }))
     }
 
     fn workspaces_add(&self, params: &Value) -> Result<Value, (&'static str, String)> {
@@ -980,6 +1066,17 @@ fn validate_workspace_path(default: &Path, raw: &str) -> Result<String, (&'stati
             "workspace path is not a directory".to_owned(),
         ));
     }
+    let roots = allowed_workspace_roots(default);
+    if !within_allowed_roots(&canonical, &roots) {
+        return Err((
+            "invalid_request",
+            "workspace is outside the allowed roots".to_owned(),
+        ));
+    }
+    Ok(canonical.display().to_string())
+}
+
+fn allowed_workspace_roots(default: &Path) -> Vec<PathBuf> {
     let mut roots = vec![
         default
             .canonicalize()
@@ -989,21 +1086,19 @@ fn validate_workspace_path(default: &Path, raw: &str) -> Result<String, (&'stati
         for root in std::env::split_paths(&raw_roots) {
             if let Ok(root) = root.canonicalize()
                 && root.is_dir()
+                && !roots.contains(&root)
             {
                 roots.push(root);
             }
         }
     }
-    if !roots
+    roots
+}
+
+fn within_allowed_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    roots
         .iter()
-        .any(|root| canonical == *root || canonical.starts_with(root))
-    {
-        return Err((
-            "invalid_request",
-            "workspace is outside the allowed roots".to_owned(),
-        ));
-    }
-    Ok(canonical.display().to_string())
+        .any(|root| path == root || path.starts_with(root))
 }
 
 pub(crate) fn is_safe_id(value: &str) -> bool {
@@ -1553,5 +1648,48 @@ mod workspace_tests {
             rpc.handle_request("req_test", "workspaces.add", json!({"path": outside}));
         assert_eq!(envelope["ok"], false);
         assert_eq!(envelope["error"]["code"], "invalid_request");
+    }
+
+    #[test]
+    fn workspaces_browse_lists_directories_and_marks_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = state(dir.path());
+        let mut rpc = RpcContext::new(app, "conn_test".to_owned(), "test".to_owned());
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
+
+        let browsed = result(&mut rpc, "workspaces.browse", json!({}));
+        let canonical = dir.path().canonicalize().unwrap();
+        assert_eq!(browsed["path"], canonical.display().to_string());
+        assert_eq!(browsed["default"], canonical.display().to_string());
+        assert!(browsed["parent"].is_null());
+        let entries = browsed["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|entry| entry["name"] == "sub"));
+        assert!(!entries.iter().any(|entry| entry["name"] == "notes.txt"));
+
+        let nested = result(
+            &mut rpc,
+            "workspaces.browse",
+            json!({"path": sub.display().to_string()}),
+        );
+        assert_eq!(
+            nested["path"],
+            sub.canonicalize().unwrap().display().to_string()
+        );
+        assert_eq!(nested["parent"], canonical.display().to_string());
+
+        let listed = result(&mut rpc, "workspaces.list", json!({}));
+        assert_eq!(
+            listed["defaultId"],
+            workspace_id(&canonical.display().to_string())
+        );
+        assert!(
+            listed["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["default"] == true)
+        );
     }
 }

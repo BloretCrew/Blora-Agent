@@ -254,17 +254,38 @@ Only the following methods are accepted by the connector. Any other method (or p
         "name": "project",
         "path": "/home/me/project",
         "lastSessionId": "ses_1",
-        "updatedAt": "2026-12-11T00:00:00Z"
+        "updatedAt": "2026-12-11T00:00:00Z",
+        "default": true
       }
-    ]
+    ],
+    "defaultId": "ws_0123456789abcdef01234567",
+    "roots": ["/home/me/project"]
   }
   ```
-  Includes the daemon startup workspace and workspaces previously used by sessions.
+  Includes the daemon startup workspace and workspaces previously used by sessions. `default` marks the startup workspace; CrewRouter selects it when the user has not chosen another project.
 
 ### 5.2.2 `workspaces.add`
 - **Params:** `{ "path": string }`
 - The daemon requires an existing directory, canonicalizes it, and requires it to equal or be under `BLORA_WORKSPACE_ROOTS` (platform path list) or the startup workspace.
 - **Result:** the workspace object shown above.
+- **Errors:** `invalid_request`
+
+### 5.2.3 `workspaces.browse`
+- **Params:** `{ "path"?: string }` (omit or send an empty string to start at the daemon startup workspace)
+- Lists immediate subdirectories of a directory inside the allowed roots, for the CrewRouter folder picker. Only directory names and paths are returned; file contents are never exposed.
+- **Result:**
+  ```json
+  {
+    "path": "/home/me/project",
+    "parent": null,
+    "default": "/home/me/project",
+    "roots": ["/home/me/project", "/home/me/projects"],
+    "entries": [
+      { "name": "crates", "path": "/home/me/project/crates", "type": "dir" }
+    ]
+  }
+  ```
+  `parent` is `null` when the parent directory is outside the allowed roots.
 - **Errors:** `invalid_request`
 
 ### 5.4 `sessions.open`
