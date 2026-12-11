@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use blora_events::{
-    KnownPayload, TaskCompleted, TaskCreated, TaskDeleted, TaskFailed, TaskStarted, TaskUpdated,
-    TaskWakeup,
+    KnownPayload, TaskCompleted, TaskCreated, TaskDeleted, TaskFailed, TaskPaused, TaskStarted,
+    TaskUpdated, TaskWakeup,
 };
 use blora_storage::{CreateTask, TaskRecord};
 use blora_types::{BloraError, CancelToken, Result, RunId, SessionId, TaskId, TaskStatus, TurnId};
@@ -550,6 +550,16 @@ impl Runtime {
                     KnownPayload::TaskFailed(TaskFailed {
                         task_id: task.id.clone(),
                         error: error.unwrap_or("failed").to_owned(),
+                    }),
+                )?;
+            }
+            TaskStatus::Paused => {
+                self.emit(
+                    &task.session_id,
+                    None,
+                    None,
+                    KnownPayload::TaskPaused(TaskPaused {
+                        task_id: task.id.clone(),
                     }),
                 )?;
             }

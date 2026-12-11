@@ -11,8 +11,8 @@ use blora_events::{
     ModelResponseCompleted, NewEvent, PermissionChanged, PlanModeChanged, PlanStep, PlanUpdated,
     ProviderChanged, RetryStarted, RoutingChanged, RunCompleted, RunCreated, RunFailed, RunStarted,
     SessionArchived, SessionCwdChanged, SessionResumed, SessionTitleChanged, StructuredOutput,
-    ToolCompleted, ToolDiscovered, ToolFailed, ToolOutput, ToolRequested, ToolStarted,
-    UsageRecorded,
+    TaskCompleted, TaskFailed, TaskPaused, TaskStarted, ToolCompleted, ToolDiscovered, ToolFailed,
+    ToolOutput, ToolRequested, ToolStarted, UsageRecorded,
 };
 use blora_exec::{LocalBackend, WorktreeHandle};
 use blora_model::retry::{self, RetryClass};
@@ -24,7 +24,9 @@ use blora_policy::{PermissionMode, Policy};
 use blora_session::SessionProjection;
 use blora_storage::{CreateSession, RuntimeStore, SessionSummary, SqliteStore};
 use blora_tools::ToolRegistry;
-use blora_types::{AgentId, BloraError, CancelToken, Mode, Result, RunId, SessionId, TurnId};
+use blora_types::{
+    AgentId, BloraError, CancelToken, Mode, Result, RunId, SessionId, TaskId, TaskStatus, TurnId,
+};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Mutex;
@@ -241,6 +243,90 @@ impl Runtime {
             .map(|run| run.id.clone()))
     }
 
+    /// Close the task attached to a resumed run when that run ends. Runs
+    /// started by the scheduler are finalized by `execute_task` instead.
+    fn finish_resumed_task(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        task_id: &TaskId,
+    ) -> Result<()> {
+        let projection = self.show_session(session_id)?;
+        let task = self.store.get_task(task_id)?;
+        if !matches!(task.status, TaskStatus::Running | TaskStatus::Paused) {
+            return Ok(());
+        }
+        let run_status = projection
+            .runs
+            .iter()
+            .find(|run| run.id == *run_id)
+            .map(|run| run.status);
+        let recap = projection
+            .recap
+            .as_ref()
+            .filter(|recap| recap.run_id.as_ref() == Some(run_id));
+        let (status, error) = match run_status {
+            Some(blora_types::RunStatus::Completed)
+                if recap.map(|recap| recap.status.as_str()) == Some("impossible") =>
+            {
+                (
+                    TaskStatus::Cancelled,
+                    Some("completion review: impossible".to_owned()),
+                )
+            }
+            Some(blora_types::RunStatus::Completed) => (TaskStatus::Completed, None),
+            Some(blora_types::RunStatus::Paused) => (
+                TaskStatus::Paused,
+                Some("completion review: paused".to_owned()),
+            ),
+            Some(blora_types::RunStatus::Failed) => {
+                (TaskStatus::Failed, Some("run failed".to_owned()))
+            }
+            Some(blora_types::RunStatus::Cancelled) => {
+                (TaskStatus::Cancelled, Some("run cancelled".to_owned()))
+            }
+            _ => return Ok(()),
+        };
+        let now = chrono::Utc::now();
+        self.store.cas_task_status(
+            task_id,
+            &[TaskStatus::Running, TaskStatus::Paused],
+            status,
+            now,
+            error.as_deref(),
+            Some(run_id),
+        )?;
+        let payload = match status {
+            TaskStatus::Completed => {
+                let summary = recap.map(|recap| recap.summary.clone()).or_else(|| {
+                    projection
+                        .transcript
+                        .iter()
+                        .rev()
+                        .find_map(|item| match item {
+                            blora_session::TranscriptItem::Assistant { text, .. } => {
+                                Some(text.clone())
+                            }
+                            _ => None,
+                        })
+                });
+                KnownPayload::TaskCompleted(TaskCompleted {
+                    task_id: task_id.clone(),
+                    summary,
+                })
+            }
+            TaskStatus::Paused => KnownPayload::TaskPaused(TaskPaused {
+                task_id: task_id.clone(),
+            }),
+            TaskStatus::Failed | TaskStatus::Cancelled => KnownPayload::TaskFailed(TaskFailed {
+                task_id: task_id.clone(),
+                error: error.unwrap_or_else(|| "task ended".to_owned()),
+            }),
+            _ => return Ok(()),
+        };
+        self.emit(session_id, None, None, payload)
+    }
+
     /// Resume the most recent paused run with a new user message. The run keeps
     /// its id, so its transcript, cancellation and status remain one run.
     pub fn resume_paused_run(
@@ -313,6 +399,17 @@ impl Runtime {
                 });
             }
         }
+        let resumed_task = if resume {
+            self.store
+                .list_tasks(Some(session_id))?
+                .into_iter()
+                .find(|task| {
+                    task.run_id.as_ref() == Some(&run_id) && task.status == TaskStatus::Paused
+                })
+                .map(|task| task.id)
+        } else {
+            None
+        };
         let setup = self.prepare_run(session_id, options)?;
         let projection = setup.projection;
         let auto_title_enabled = self.config.auto_title
@@ -364,6 +461,34 @@ impl Runtime {
         let turn_id = start.turn_id;
         let wall_started = start.wall_started;
         let mut env = start.environment;
+
+        let _resumed_task_guard = if let Some(task_id) = resumed_task {
+            let now = chrono::Utc::now();
+            self.store.cas_task_status(
+                &task_id,
+                &[TaskStatus::Paused],
+                TaskStatus::Running,
+                now,
+                None,
+                Some(&run_id),
+            )?;
+            self.emit(
+                session_id,
+                None,
+                None,
+                KnownPayload::TaskStarted(TaskStarted {
+                    task_id: task_id.clone(),
+                }),
+            )?;
+            Some(ResumedTaskGuard {
+                runtime: self.clone(),
+                session_id: session_id.clone(),
+                run_id: run_id.clone(),
+                task_id,
+            })
+        } else {
+            None
+        };
 
         let imagine = mode == Mode::Imagine;
         let resources = self.prepare_run_resources(
@@ -544,6 +669,23 @@ impl Runtime {
 
         self.record_run_failure(session_id, &run_id, &turn_id, "maximum model turns reached")?;
         Err(BloraError::Other("maximum model turns reached".to_owned()))
+    }
+}
+
+/// Finalizes the task attached to a resumed run when the run function returns,
+/// including early returns and cancellations.
+struct ResumedTaskGuard {
+    runtime: Runtime,
+    session_id: SessionId,
+    run_id: RunId,
+    task_id: TaskId,
+}
+
+impl Drop for ResumedTaskGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .runtime
+            .finish_resumed_task(&self.session_id, &self.run_id, &self.task_id);
     }
 }
 

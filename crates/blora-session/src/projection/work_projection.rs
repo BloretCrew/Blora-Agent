@@ -64,6 +64,19 @@ pub(super) fn apply_work_event(
                 event_id: event.event_id.clone(),
             });
         }
+        KnownPayload::TaskPaused(task) => {
+            if let Some(view) = projection
+                .tasks
+                .iter_mut()
+                .find(|item| item.id == task.task_id)
+            {
+                view.status = TaskStatus::Paused;
+            }
+            projection.transcript.push(TranscriptItem::System {
+                summary: "task paused for user input".to_owned(),
+                event_id: event.event_id.clone(),
+            });
+        }
         KnownPayload::TaskWakeup(task) => {
             projection.transcript.push(TranscriptItem::System {
                 summary: format!("task wakeup {}", task.task_id),

@@ -77,6 +77,7 @@ pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) ->
         | KnownPayload::TaskStarted(_)
         | KnownPayload::TaskCompleted(_)
         | KnownPayload::TaskFailed(_)
+        | KnownPayload::TaskPaused(_)
         | KnownPayload::TaskWakeup(_)
         | KnownPayload::SubagentSpawned(_)
         | KnownPayload::SubagentResumed(_)

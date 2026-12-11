@@ -97,7 +97,7 @@ CLI 的 `--print` 和 `blora run` 支持 `--recap` / `--no-recap` 覆盖单个 r
 
 ## 边界
 
-- 后台任务：run 以 `paused` 结束时任务标记为 `Paused`，不重新调度；`impossible` 时任务标记为 `Cancelled`，不重试。
+- 后台任务：run 以 `paused` 结束时任务标记为 `Paused` 并发出 `task.paused`，不重新调度；用户消息恢复同一 run 后，任务随 run 结束回写为 `Completed` / `Paused` / `Failed` / `Cancelled`；`impossible` 时任务标记为 `Cancelled`，不重试。
 - 子代理和嵌套会话不触发复核。
 - 复核器自身是内部 run：跳过 memory 蒸馏、checkpoint 和 stop hook。
 - 复核只读；不会修改工作区，也不运行测试。它依据会话里已有的工具证据和 `git diff` 抽查来判断。

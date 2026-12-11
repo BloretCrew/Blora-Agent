@@ -3399,6 +3399,69 @@ fn recap_paused_stops_the_run_and_resumes_under_the_same_id() {
     );
     assert_eq!(projection.recap.as_ref().unwrap().status, "paused");
 
+    let task_id = blora_types::TaskId::generate();
+    runtime
+        .store
+        .insert_task(
+            &task_id,
+            &CreateTask {
+                session_id: session.clone(),
+                title: "paused task".to_owned(),
+                prompt: "use the API".to_owned(),
+                delay_until: None,
+                max_attempts: 1,
+                auto_approve: true,
+                cron: None,
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    runtime
+        .emit(
+            &session,
+            None,
+            None,
+            KnownPayload::TaskCreated(blora_events::TaskCreated {
+                task_id: task_id.clone(),
+                title: "paused task".to_owned(),
+                prompt: Some("use the API".to_owned()),
+                delay_until: None,
+            }),
+        )
+        .unwrap();
+    runtime
+        .store
+        .cas_task_status(
+            &task_id,
+            &[blora_types::TaskStatus::Queued],
+            blora_types::TaskStatus::Running,
+            chrono::Utc::now(),
+            None,
+            Some(&run_id),
+        )
+        .unwrap();
+    runtime
+        .store
+        .cas_task_status(
+            &task_id,
+            &[blora_types::TaskStatus::Running],
+            blora_types::TaskStatus::Paused,
+            chrono::Utc::now(),
+            Some("recap paused"),
+            Some(&run_id),
+        )
+        .unwrap();
+    runtime
+        .emit(
+            &session,
+            None,
+            None,
+            KnownPayload::TaskPaused(blora_events::TaskPaused {
+                task_id: task_id.clone(),
+            }),
+        )
+        .unwrap();
+
     Recorder::install(
         &runtime,
         vec![
@@ -3432,6 +3495,23 @@ fn recap_paused_stops_the_run_and_resumes_under_the_same_id() {
         blora_types::RunStatus::Completed
     );
     assert_eq!(projection.recap.unwrap().status, "completed");
+    assert_eq!(
+        runtime.store.get_task(&task_id).unwrap().status,
+        blora_types::TaskStatus::Completed
+    );
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| event.event_type == "task.paused"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "task.completed")
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    assert!(
+        projection.tasks.iter().any(|task| {
+            task.id == task_id && task.status == blora_types::TaskStatus::Completed
+        })
+    );
 }
 
 #[test]

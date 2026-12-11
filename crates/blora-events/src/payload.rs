@@ -282,6 +282,11 @@ pub struct TaskFailed {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskPaused {
+    pub task_id: TaskId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskWakeup {
     pub task_id: TaskId,
 }
@@ -713,6 +718,7 @@ pub enum KnownPayload {
     TaskProgress(TaskProgress),
     TaskCompleted(TaskCompleted),
     TaskFailed(TaskFailed),
+    TaskPaused(TaskPaused),
     TaskWakeup(TaskWakeup),
     SubagentSpawned(SubagentSpawned),
     SubagentResumed(SubagentResumed),
@@ -794,6 +800,7 @@ impl KnownPayload {
             Self::TaskProgress(_) => "task.progress",
             Self::TaskCompleted(_) => "task.completed",
             Self::TaskFailed(_) => "task.failed",
+            Self::TaskPaused(_) => "task.paused",
             Self::TaskWakeup(_) => "task.wakeup",
             Self::SubagentSpawned(_) => "subagent.spawned",
             Self::SubagentResumed(_) => "subagent.resumed",
@@ -912,6 +919,7 @@ impl KnownPayload {
             Self::TaskProgress(v) => serde_json::to_value(v),
             Self::TaskCompleted(v) => serde_json::to_value(v),
             Self::TaskFailed(v) => serde_json::to_value(v),
+            Self::TaskPaused(v) => serde_json::to_value(v),
             Self::TaskWakeup(v) => serde_json::to_value(v),
             Self::SubagentSpawned(v) => serde_json::to_value(v),
             Self::SubagentResumed(v) => serde_json::to_value(v),
@@ -994,6 +1002,7 @@ impl KnownPayload {
             "task.progress" => Self::TaskProgress(from_value(value)?),
             "task.completed" => Self::TaskCompleted(from_value(value)?),
             "task.failed" => Self::TaskFailed(from_value(value)?),
+            "task.paused" => Self::TaskPaused(from_value(value)?),
             "task.wakeup" => Self::TaskWakeup(from_value(value)?),
             "subagent.spawned" => Self::SubagentSpawned(from_value(value)?),
             "subagent.resumed" => Self::SubagentResumed(from_value(value)?),

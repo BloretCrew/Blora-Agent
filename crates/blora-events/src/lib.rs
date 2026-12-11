@@ -21,7 +21,7 @@ pub use payload::{
     RunStarted, SessionArchived, SessionCreated, SessionCwdChanged, SessionForked, SessionResumed,
     SessionTitleChanged, SkillChanged, StructuredOutput, SubagentCompleted, SubagentFailed,
     SubagentMessage, SubagentResumed, SubagentSpawned, TaskCompleted, TaskCreated, TaskDeleted,
-    TaskFailed, TaskProgress, TaskStarted, TaskUpdated, TaskWakeup, TeamCreated, TeamTaskUpdated,
-    ToolCompleted, ToolDiscovered, ToolFailed, ToolOutput, ToolRequested, ToolStarted,
-    UsageRecorded, UserInput, WorkflowUpdated,
+    TaskFailed, TaskPaused, TaskProgress, TaskStarted, TaskUpdated, TaskWakeup, TeamCreated,
+    TeamTaskUpdated, ToolCompleted, ToolDiscovered, ToolFailed, ToolOutput, ToolRequested,
+    ToolStarted, UsageRecorded, UserInput, WorkflowUpdated,
 };
