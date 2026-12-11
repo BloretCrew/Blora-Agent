@@ -236,9 +236,8 @@ impl Runtime {
         let projection = self.store.load_projection(session_id)?;
         Ok(projection
             .runs
-            .iter()
-            .rev()
-            .find(|run| run.status == blora_types::RunStatus::Paused)
+            .last()
+            .filter(|run| run.status == blora_types::RunStatus::Paused)
             .map(|run| run.id.clone()))
     }
 

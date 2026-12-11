@@ -79,6 +79,7 @@ impl Runtime {
         if !effective.enabled()
             || options.internal
             || options.read_only
+            || options.worktree
             || options.permission_mode() == PermissionMode::Plan
         {
             return Ok(RecapGate::Skipped);
