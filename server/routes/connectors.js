@@ -397,6 +397,7 @@ router.get('/', requireAuth, async (req, res) => {
       online: row.status === 'active' && hub.isOnline(row.id),
       version: row.status === 'active' ? hub.connectorVersion(row.id) : null,
       capabilities: row.status === 'active' ? hub.connectorCapabilities(row.id).filter(cap => cap !== 'terminal.pty' || terminalEnabled()) : [],
+      supportsRecap: row.status === 'active' && hub.supportsCapability(row.id, 'runs.recap'),
       supportsModelPin: row.status === 'active' && hub.supportsCapability(row.id, 'runs.model'),
       rotationPending: Boolean(rotation),
       rotationPairingId: rotation?.id || null,
@@ -852,6 +853,11 @@ router.post('/threads/:threadId/runs', requireAuth, async (req, res) => {
   if (!prompt.trim() || Buffer.byteLength(prompt, 'utf8') > 256 * 1024 || !isSafeId(requestId)) {
     return fail(res, 400, 'invalid_request', '消息或请求标识无效');
   }
+  const recap = req.body?.recap;
+  if (recap !== undefined && typeof recap !== 'boolean') return fail(res, 400, 'invalid_recap', '复核开关必须是布尔值');
+  if (recap !== undefined && !hub.supportsCapability(thread.connector_id, 'runs.recap')) {
+    return fail(res, 409, 'unsupported_capability', '当前连接器不支持单次复核设置，请更新 Blora Agent');
+  }
   const model = connectorModel(req.body?.model);
   if (model === null) return fail(res, 400, 'invalid_model', '模型标识无效');
   const permission = connectorPermission(req.body?.permission);
@@ -940,6 +946,7 @@ router.post('/threads/:threadId/runs', requireAuth, async (req, res) => {
       requestId,
       prompt,
       ...(model ? { model } : {}),
+      ...(recap !== undefined ? { recap } : {}),
       ...(effectivePermission ? { permission: effectivePermission } : {}),
     });
     if (!['running', 'succeeded', 'failed', 'cancelled', 'interrupted'].includes(result?.status)) throw Object.assign(new Error('连接器返回无效运行状态'), { status: 502 });

@@ -400,7 +400,8 @@ class ConnectorHub {
       sequence,
       threadId: thread.id,
       requestId: payload.requestId,
-      event: { ...canonical, sequence, type },
+      event: type === 'recap.failed' ? { sequence, type, payload: { cycle: eventPayload.cycle } }
+        : { ...canonical, sequence, type },
     };
     const client = await this.db.connect();
     let appended = null;
@@ -425,7 +426,7 @@ class ConnectorHub {
           WHERE id = $1 FOR UPDATE`, [run.id]);
         if (!lockedRun.rows[0]) { await client.query('ROLLBACK'); return; }
       }
-      await this._persistCanonicalEvent(client, thread.id, type, eventPayload, sequence);
+      await this._persistCanonicalEvent(client, thread.id, type, eventPayload, sequence, payload.runId);
       await client.query(`UPDATE agent_threads SET connector_sequence = $1, updated_at = now() WHERE id = $2`, [sequence, thread.id]);
       if (run) {
         await client.query(`UPDATE agent_connector_runs SET last_sequence = GREATEST(last_sequence, $1), run_id = COALESCE($2, run_id), updated_at = now()
@@ -520,7 +521,7 @@ class ConnectorHub {
     } else if (type === 'recap.failed') {
       this._publish(thread.id, { kind: 'recap.failed', threadId: thread.id,
         runId: payload.runId || null, cycle: Number(eventPayload.cycle) || 0,
-        error: String(eventPayload.error || '') });
+        error: '复核失败，未确认任务完成' });
     } else if (type === 'recap.completed') {
       const recapStatus = String(eventPayload.status || '').toLowerCase();
       const summary = String(eventPayload.summary || '');
@@ -534,7 +535,7 @@ class ConnectorHub {
             ? eventPayload.reasons.filter(item => typeof item === 'string').slice(0, 10)
             : [],
           neededFromUser: String(eventPayload.needed_from_user || '') });
-        if (runId && this._rememberOnce(this.notifiedRecaps, `${thread.id}:${runId}:${recapStatus}`)) {
+        if (runId && this._rememberOnce(this.notifiedRecaps, `${thread.id}:${runId}:${recapStatus}:${sequence}`)) {
           const event = recapStatus === 'impossible'
             ? 'response_stop_failure'
             : recapStatus === 'paused'
@@ -563,7 +564,7 @@ class ConnectorHub {
         ? 'succeeded'
         : type === 'run.failed'
           ? 'failed'
-          : type === 'run.cancelled'
+          : type === 'run.cancelled' || type === 'run.paused'
             ? 'cancelled'
             : type === 'run.started'
               ? 'running'
@@ -590,7 +591,7 @@ class ConnectorHub {
         ? 'succeeded'
         : type === 'run.failed'
           ? 'failed'
-          : type === 'run.cancelled'
+          : type === 'run.cancelled' || type === 'run.paused'
             ? 'cancelled'
             : null;
       if (lifecycleStatus) {
@@ -673,7 +674,19 @@ class ConnectorHub {
     });
   }
 
-  async _persistCanonicalEvent(client, threadId, type, payload, sequence) {
+  async _persistCanonicalEvent(client, threadId, type, payload, sequence, runId = null) {
+    if (['recap.feedback', 'recap.completed', 'recap.failed'].includes(type)) {
+      const status = type === 'recap.failed' ? 'failed' : type === 'recap.feedback' ? 'incomplete' : payload.status;
+      if (!['completed', 'paused', 'impossible', 'incomplete', 'failed'].includes(status)) return;
+      const list = values => Array.isArray(values) ? values.filter(v => typeof v === 'string').slice(0, 20) : [];
+      const meta = { runId, status, cycle: Number(payload.cycle) || 1,
+        reasons: list(payload.reasons), remaining: list(payload.remaining), evidence: list(payload.evidence),
+        neededFromUser: String(payload.needed_from_user || '') };
+      await client.query(`INSERT INTO agent_messages (thread_id, role, content, tool_calls, connector_sequence)
+        VALUES ($1, 'recap', $2, $3::jsonb, $4)`,
+      [threadId, String(payload.summary || ''), JSON.stringify(meta), sequence]);
+      return;
+    }
     if (type === 'user.input' && typeof payload.text === 'string') {
       // Ledger runs already inserted their prompt when the CR route received
       // it; matching content only gains the event cursor. TUI-origin runs have
@@ -835,7 +848,7 @@ class ConnectorHub {
           if (type === 'user.input' && typeof payload.text === 'string') {
             await this._persistHistoryUserInput(client, threadId, payload.text, sequence);
           } else {
-            await this._persistCanonicalEvent(client, threadId, type, payload, sequence);
+            await this._persistCanonicalEvent(client, threadId, type, payload, sequence, event.runId);
           }
           pageCursor = sequence;
           imported += 1;
@@ -875,19 +888,8 @@ class ConnectorHub {
       } else {
         this.unwatchRun(connection.connector.id, thread.id, payload.runId || null).catch(() => {});
       }
-      if (TERMINAL_RUN_STATUSES.has(status)
-        && this._rememberOnce(this.notifiedRunTerminals, `${thread.id}:${payload.runId || payload.requestId}:${status}`)) {
-        const failed = status !== 'succeeded';
-        this._notifyHook({
-          userId: thread.user_id,
-          harness: 'blora_agent',
-          event: failed ? 'response_stop_failure' : 'response_stop',
-          sessionId: thread.daemon_session_id,
-          sessionTitle: thread.title,
-          detail: failed ? {
-            message: status === 'interrupted' ? '运行已中断，需要人工核查' : status === 'cancelled' ? '运行已取消' : '运行失败',
-          } : {},
-        });
+      if (TERMINAL_RUN_STATUSES.has(status)) {
+        this._notifyRunTerminal(thread, status, payload.runId, payload.requestId);
       }
       return;
     }

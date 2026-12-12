@@ -125,7 +125,7 @@ async function main() {
     const hub = { isOnline: id => online && id === 'conn_test',
       connectorCapabilities: () => ['runs.model'],
       connectorVersion: id => id === 'conn_test' ? '27.0.0-beta.5' : null,
-      supportsCapability: (id, capability) => id === 'conn_test' && capability === 'runs.model',
+      supportsCapability: (id, capability) => id === 'conn_test' && ['runs.model', 'runs.recap'].includes(capability),
       watchRun: async () => null,
       unwatchRun: async () => {},
       request: async (...args) => {
@@ -204,6 +204,9 @@ async function main() {
     await runsRoute(req({ authUser: { id: 2 }, session: { user: { id: 2 } }, params: { threadId: '1' }, body: { prompt: 'foreign', requestId: 'req_foreign' } }), response);
     assert.equal(response.statusCode, 404);
 
+    response = res();
+    await runsRoute(req({ params: { threadId: '1' }, body: { prompt: 'test', requestId: 'req_bad', recap: 'false' } }), response);
+    assert.equal(response.statusCode, 400);
     // Concurrent calls with the same requestId serialize. They share one run
     // record and can both forward the same idempotent connector request while
     // the first response is still in flight.
@@ -218,16 +221,17 @@ async function main() {
     const firstResponse = res();
     const secondResponse = res();
     const firstRequest = runsRoute(req({ params: { threadId: '1' }, body: {
-      prompt: 'Concurrent request', requestId: 'req_concurrent',
+      prompt: 'Concurrent request', requestId: 'req_concurrent', recap: false,
     } }), firstResponse);
     const secondRequest = runsRoute(req({ params: { threadId: '1' }, body: {
-      prompt: 'Concurrent request', requestId: 'req_concurrent',
+      prompt: 'Concurrent request', requestId: 'req_concurrent', recap: false,
     } }), secondResponse);
     // Both callers must reach the connector request before either response is
     // allowed to complete. This proves the route does not report session_busy
     // for a duplicate request that is already being forwarded.
     await bothRunStartsEntered;
     assert.equal(runStartBarrier.calls, 2);
+    assert.equal(requests.at(-1)[2].recap, false);
     releaseRunStart();
     await Promise.all([firstRequest, secondRequest]);
     runStartBarrier = null;
