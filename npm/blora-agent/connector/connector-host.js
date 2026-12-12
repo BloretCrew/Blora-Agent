@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { DaemonError } from "./local.js";
 
 export const CONNECTOR_PROTOCOL_VERSION = "1.0";
 
 const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "interrupted"]);
+function workspaceId(path) {
+  return path ? `ws_${createHash("sha256").update(path).digest("hex").slice(0, 24)}` : undefined;
+}
+
+const WORKSPACE_METHODS = new Map([
+  ["files.list", "files.read"], ["files.read", "files.read"], ["files.write", "files.write"],
+  ["processes.list", "processes.read"], ["processes.output", "processes.read"], ["processes.kill", "processes.kill"],
+]);
 const ALLOWED_METHODS = new Set([
+  ...WORKSPACE_METHODS.keys(),
+  "events.history",
   "hello",
   "sessions.list",
   "sessions.create",
@@ -419,7 +429,17 @@ export class ConnectorHost {
     }
     const params = rawParams ?? {};
 
+    if (WORKSPACE_METHODS.has(method)) return this.#workspace(method, params);
     switch (method) {
+      case "events.history": {
+        const sessionId = assertSafeId(params.sessionId, "sessionId");
+        const after = assertNonNegativeInt(params.after ?? 0, "after");
+        const limit = Math.max(1, Math.min(2000, assertNonNegativeInt(params.limit ?? 200, "limit")));
+        const session = await this.#openSession(sessionId);
+        const page = await session.history({ after, limit });
+        return { sessionId, events: page.events, nextAfter: page.next_after, hasMore: page.has_more,
+          lastSequence: (await session.snapshot()).last_sequence };
+      }
       case "hello":
         return {
           protocolVersion: CONNECTOR_PROTOCOL_VERSION,
@@ -457,6 +477,42 @@ export class ConnectorHost {
     }
   }
 
+  async #workspace(method, params) {
+    if (!this.capabilities.includes(WORKSPACE_METHODS.get(method)) || !this.#daemon.connectorWorkspace) {
+      throw new ProtocolError("unsupported_capability", "Workspace operation unavailable");
+    }
+    const args = { sessionId: assertSafeId(params.sessionId, "sessionId") };
+    if (method.startsWith("files.")) {
+      args.path = method === "files.list" ? assertOptionalString(params.path, "path", 4096) ?? ""
+        : assertRequiredString(params.path, "path", 4096);
+      if (method === "files.write") {
+        if (typeof params.contents !== "string") throw new ProtocolError("invalid_request", "Missing contents");
+        args.contents = assertOptionalString(params.contents, "contents", 2 * 1024 * 1024);
+        args.expectedRevision = assertRequiredString(params.expectedRevision, "expectedRevision", 64);
+      }
+    } else if (method !== "processes.list") args.processId = assertSafeId(params.processId, "processId");
+    let result;
+    try {
+      result = await this.#daemon.connectorWorkspace(method, args);
+    } catch (error) {
+      if (error.status === 400 && error.message.includes("session is running")) {
+        throw new ProtocolError("session_busy", "Session is running");
+      }
+      if ([400, 403, 422].includes(error.status)) throw new ProtocolError("invalid_request", "Invalid workspace request");
+      if (error.status === 404 && method.startsWith("processes.")) {
+        throw new ProtocolError("process_not_found", "Process not found");
+      }
+      if (error.status === 409 && method === "files.write" && /changed since/.test(error.message)) {
+        throw new ProtocolError("revision_conflict", "File changed since it was read");
+      }
+      throw error;
+    }
+    if (Buffer.byteLength(JSON.stringify(result)) > 2 * 1024 * 1024 - 1024) {
+      throw new ProtocolError("invalid_request", "Result exceeds connector frame limit");
+    }
+    return result;
+  }
+
   async #handleSessionsList() {
     const sessions = await this.#daemon.listSessions();
     return {
@@ -472,10 +528,25 @@ export class ConnectorHost {
 
   async #handleSessionsCreate(params) {
     const title = assertOptionalString(params.title, "title", 256);
-    const session = await this.#daemon.createSession(title !== undefined ? { title } : {});
+    const options = title !== undefined ? { title } : {};
+    if (params.workspaceId !== undefined) {
+      const id = assertSafeId(params.workspaceId, "workspaceId");
+      const match = (await this.#daemon.listSessions()).find(s => workspaceId(s.workspace_path) === id);
+      if (!match) throw new ProtocolError("invalid_request", "Unknown workspace");
+      options.workspace = match.workspace_path;
+    }
+    if (params.mode !== undefined) {
+      if (!["code", "work", "agent"].includes(params.mode)) throw new ProtocolError("invalid_request", "Invalid mode");
+      options.mode = params.mode;
+    }
+    const session = await this.#daemon.createSession(options);
+    const snapshot = await session.snapshot();
     return {
       sessionId: session.id,
       title: title ?? null,
+      workspace: snapshot.workspace_path,
+      workspaceId: workspaceId(snapshot.workspace_path),
+      mode: snapshot.mode,
       lastSequence: 0,
     };
   }
@@ -498,6 +569,9 @@ export class ConnectorHost {
     return {
       sessionId: session.id,
       title: snapshot?.title ?? null,
+      workspaceId: workspaceId(snapshot?.workspace_path),
+      workspace: snapshot?.workspace_path,
+      mode: snapshot?.mode,
       status: snapshot?.status ?? "idle",
       lastSequence: Number.isSafeInteger(snapshot?.last_sequence) ? snapshot.last_sequence : 0,
       pendingInput: snapshot?.pending_input

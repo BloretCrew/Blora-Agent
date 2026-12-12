@@ -3,7 +3,7 @@
 
 //! CrewRouter connector RPC method dispatch and event subscription streaming.
 
-use crate::{AppState, session_runs};
+use crate::{ApiError, AppState, process_api, session_runs, workbench};
 use blora_runtime::{PermissionMode, RunOptions};
 use blora_storage::CreateSession;
 use blora_types::{ApprovalId, Mode, RunStatus, SessionId};
@@ -67,6 +67,7 @@ impl RpcContext {
                 "workspaces",
                 "daemon.status",
                 "recap.events",
+                "files.read", "files.write", "processes.read", "processes.kill",
             ],
             "limits": {
                 "maxPromptBytes": MAX_PROMPT_BYTES,
@@ -91,27 +92,9 @@ impl RpcContext {
         }
         let mut events = Vec::new();
         let res = match method {
-            "hello" => Ok(json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "connector": {
-                    "id": self.connector_id,
-                    "name": self.connector_name,
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "capabilities": [
-                    "sessions.read",
-                    "sessions.create",
-                    "runs.status",
-                    "events.history",
-                    "runs.cancel_by_request",
-                    "runs.model",
-                    "sessions.permission",
-                    "sessions.mode",
-                    "workspaces",
-                    "daemon.status",
-                    "recap.events",
-                ],
-            })),
+            "hello" => Ok(self.hello_params()),
+            "files.list" | "files.read" | "files.write" | "processes.list" | "processes.output"
+            | "processes.kill" => self.workspace_request(method, &params),
             "ping" => Ok(json!({
                 "pong": true,
                 "ts": chrono::Utc::now().timestamp_millis(),
@@ -145,6 +128,64 @@ impl RpcContext {
             Err((code, message)) => err_response(id, code, &message),
         };
         (envelope, events)
+    }
+
+    fn workspace_request(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, (&'static str, String)> {
+        let id = SessionId::parse(req_id(params, "sessionId")?)
+            .map_err(|_| ("invalid_request", "Invalid sessionId".into()))?;
+        let workspace = workbench::session_workspace(&self.app, &id)
+            .map_err(|_| ("session_not_found", "Session not found".into()))?;
+        match method {
+            "processes.list" => return Ok(process_api::scoped_list(&id)),
+            "processes.output" => {
+                return process_api::scoped_output(&id, &workspace, req_id(params, "processId")?)
+                    .map_err(workspace_error);
+            }
+            "processes.kill" => {
+                return process_api::scoped_kill(&id, req_id(params, "processId")?)
+                    .map_err(workspace_error);
+            }
+            _ => {}
+        }
+        let path = match params.get("path") {
+            None if method == "files.list" => "",
+            Some(Value::String(path)) if path.len() <= 4096 && !path.contains('\0') => path,
+            _ => return Err(("invalid_request", "Invalid path".into())),
+        };
+        match method {
+            "files.list" => {
+                let entries = workbench::read_workspace_directory(&workspace, Path::new(path))
+                    .map_err(workspace_error)?;
+                Ok(json!({"entries": entries}))
+            }
+            "files.read" => {
+                let contents =
+                    workbench::read_editable_file(&workspace, path).map_err(workspace_error)?;
+                let revision = format!("{:x}", Sha256::digest(contents.as_bytes()));
+                Ok(json!({"contents": contents, "revision": revision}))
+            }
+            "files.write" => {
+                let contents = params
+                    .get("contents")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ("invalid_request", "Missing contents".into()))?;
+                let expected = params
+                    .get("expectedRevision")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= 64)
+                    .ok_or_else(|| ("invalid_request", "Invalid expectedRevision".into()))?;
+                let revision = workbench::write_workspace_file_inner(
+                    &self.app, &id, &workspace, path, contents, expected,
+                )
+                .map_err(workspace_error)?;
+                Ok(json!({"written":true,"revision": revision}))
+            }
+            _ => unreachable!(),
+        }
     }
 
     pub(crate) fn poll_subscriptions(&mut self) -> Vec<Value> {
@@ -1028,6 +1069,18 @@ impl RpcContext {
     }
 }
 
+fn workspace_error(error: ApiError) -> (&'static str, String) {
+    let code = match error.0.as_str() {
+        message if message.strip_prefix("conflict: ") == Some(workbench::REVISION_CONFLICT) => {
+            "revision_conflict"
+        }
+        "session is running" => "session_busy",
+        "not_found: process not found" => "process_not_found",
+        _ => "invalid_request",
+    };
+    (code, error.0)
+}
+
 fn workspace_id(path: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(path.as_bytes());
@@ -1191,7 +1244,7 @@ fn ok_response(id: &str, result: Value) -> Value {
     })
 }
 
-fn err_response(id: &str, code: &str, message: &str) -> Value {
+pub(super) fn err_response(id: &str, code: &str, message: &str) -> Value {
     json!({
         "type": "response",
         "id": id,
@@ -1591,6 +1644,130 @@ mod workspace_tests {
         let (envelope, _) = rpc.handle_request("req_test", method, params);
         assert_eq!(envelope["ok"], true, "{envelope}");
         envelope["result"].clone()
+    }
+
+    fn error_code(rpc: &mut RpcContext, method: &str, params: Value) -> Value {
+        let (envelope, _) = rpc.handle_request("req_test", method, params);
+        assert_eq!(envelope["ok"], false, "{envelope}");
+        envelope["error"]["code"].clone()
+    }
+
+    #[test]
+    fn sidebar_methods_require_a_known_session_and_advertise_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rpc = RpcContext::new(state(dir.path()), "conn_test".into(), "test".into());
+        let hello = result(&mut rpc, "hello", json!({}));
+        assert_eq!(hello, rpc.hello_params());
+        for capability in [
+            "files.read",
+            "files.write",
+            "processes.read",
+            "processes.kill",
+        ] {
+            assert!(
+                hello["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(capability))
+            );
+        }
+        for method in [
+            "files.list",
+            "files.read",
+            "files.write",
+            "processes.list",
+            "processes.output",
+            "processes.kill",
+        ] {
+            assert_eq!(
+                error_code(&mut rpc, method, json!({"sessionId":"bad"})),
+                "invalid_request"
+            );
+            assert_eq!(
+                error_code(&mut rpc, method, json!({"sessionId":"ses_missing"})),
+                "session_not_found"
+            );
+        }
+        assert_eq!(
+            error_code(&mut rpc, "processes.spawn", json!({})),
+            "unsupported_capability"
+        );
+        let id = result(&mut rpc, "sessions.create", json!({}))["sessionId"].clone();
+        assert_eq!(
+            result(&mut rpc, "processes.list", json!({"sessionId":id})),
+            json!({"processes":[]})
+        );
+        for method in ["processes.output", "processes.kill"] {
+            assert_eq!(
+                error_code(&mut rpc, method, json!({"sessionId":id,"processId":"../1"})),
+                "invalid_request"
+            );
+            assert_eq!(
+                error_code(&mut rpc, method, json!({"sessionId":id,"processId":"1"})),
+                "process_not_found"
+            );
+        }
+    }
+
+    #[test]
+    fn files_are_scoped_and_writes_compare_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rpc = RpcContext::new(state(dir.path()), "conn_test".into(), "test".into());
+        let root = dir.path().join("sub");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir(root.join("z")).unwrap();
+        std::fs::write(root.join("a"), "hello").unwrap();
+        std::fs::write(dir.path().join("outside"), "secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path(), root.join("link")).unwrap();
+        let id =
+            result(&mut rpc, "sessions.create", json!({"workspace":root}))["sessionId"].clone();
+        assert_eq!(
+            result(&mut rpc, "files.list", json!({"sessionId":id})),
+            json!({"entries":[{"name":"z","directory":true},{"name":"a","directory":false}]})
+        );
+        for path in [
+            "../outside",
+            "/outside",
+            ".git/config",
+            "link/outside",
+            ".blora/processes/x.log",
+        ] {
+            for method in ["files.list", "files.read", "files.write"] {
+                assert_eq!(
+                    error_code(
+                        &mut rpc,
+                        method,
+                        json!({"sessionId":id,"path":path,"contents":"test","expectedRevision":"absent"})
+                    ),
+                    "invalid_request",
+                    "{method}: {path}"
+                );
+            }
+        }
+        let read = result(&mut rpc, "files.read", json!({"sessionId":id,"path":"a"}));
+        assert_eq!(read["contents"], "hello");
+        let write = json!({"sessionId":id,"path":"a","contents":"changed","expectedRevision":read["revision"]});
+        let written = result(&mut rpc, "files.write", write.clone());
+        assert_eq!(written["written"], true);
+        assert_ne!(written["revision"], read["revision"]);
+        assert_eq!(
+            error_code(&mut rpc, "files.write", write),
+            "revision_conflict"
+        );
+        assert_eq!(
+            error_code(
+                &mut rpc,
+                "files.write",
+                json!({"sessionId":id,"path":"a","contents":""})
+            ),
+            "invalid_request"
+        );
+        assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "changed");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("outside")).unwrap(),
+            "secret"
+        );
     }
 
     #[test]

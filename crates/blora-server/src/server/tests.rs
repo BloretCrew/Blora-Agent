@@ -4989,6 +4989,39 @@ async fn request_scoped_run_cancel_targets_only_the_admitted_request() {
     assert!(!newer.is_cancelled());
 }
 
+#[tokio::test]
+async fn session_process_routes_enforce_ownership_before_lookup() {
+    let h = OAuthHarness::new(true).await;
+    let (_, owner) = h.state.runtime.create_user("process-owner").unwrap();
+    let (_, other) = h.state.runtime.create_user("process-other").unwrap();
+    assert_eq!(h.request("/api/processes", "", None, &owner).await.0, 403);
+    let (status, _, body) = h
+        .request("/api/sessions", "", Some(json!({})), &owner)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let session: Value = serde_json::from_str(&body).unwrap();
+    let base = format!(
+        "/api/sessions/{}/processes",
+        session["id"].as_str().unwrap()
+    );
+    for (suffix, params, expected) in [
+        ("", None, 200),
+        ("/proc_missing/output", None, 404),
+        ("/proc_missing/kill", Some(json!({})), 404),
+    ] {
+        let path = format!("{base}{suffix}");
+        assert_eq!(h.request(&path, "", params.clone(), &other).await.0, 403);
+        let (status, _, body) = h.request(&path, "", params, &owner).await;
+        assert_eq!(status, expected, "{body}");
+        if suffix.is_empty() {
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap(),
+                json!({"processes":[]})
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn request_scoped_run_cancel_requires_session_ownership() {
     let h = OAuthHarness::new(true).await;

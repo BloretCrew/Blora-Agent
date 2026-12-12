@@ -82,6 +82,25 @@ test("ConnectorHost bridges a real daemon-backed provider", {
   assert.equal(created.ok, true);
   const sessionId = created.result.sessionId;
 
+  const file = { sessionId, path: "test #你好.txt" };
+  const write = await rpc("write", "files.write", { ...file, contents: "abc", expectedRevision: "absent" });
+  assert.equal(write.ok, true, JSON.stringify(write.error));
+  const listing = await rpc("list", "files.list", { sessionId });
+  assert.ok(listing.result.entries.some(entry => entry.name === file.path));
+  const read = await rpc("read", "files.read", file);
+  assert.equal(read.result.contents, "abc");
+  assert.equal(read.result.revision, write.result.revision);
+  const stale = await rpc("stale", "files.write", { ...file, contents: "", expectedRevision: "absent" });
+  assert.equal(stale.error.code, "revision_conflict");
+  assert.equal((await rpc("escape", "files.read", { sessionId, path: "../outside" })).ok, false);
+  assert.deepEqual((await rpc("processes", "processes.list", { sessionId })).result.processes, []);
+  const main = await rpc("open", "sessions.open", { sessionId });
+  assert.ok(main.result.workspaceId);
+  const side = await rpc("side", "sessions.create", { workspaceId: main.result.workspaceId, mode: "code" });
+  assert.equal(side.result.workspaceId, main.result.workspaceId);
+  assert.notEqual(side.result.sessionId, sessionId);
+  assert.equal((await rpc("history", "events.history", { sessionId })).ok, true);
+
   await rpc("2", "events.subscribe", { sessionId, after: 0 });
   const rejected = await rpc("3", "runs.start", {
     sessionId,

@@ -83,7 +83,7 @@ Authorization: Bearer <connector-token>
 
 ## 3. Message Envelopes
 
-All WebSocket frames are UTF-8 JSON objects.
+All WebSocket frames are UTF-8 JSON objects. The limit is 2 MiB (2,097,152 bytes) per complete encoded message including escaping and envelope, even if fragmented. Oversized inbound messages can close the connection; an oversized result returns `invalid_request` rather than partial JSON.
 
 ### 3.1 Request
 
@@ -172,7 +172,11 @@ Immediately after the WebSocket connects, the connector sends a `hello` request:
       "sessions.mode",
       "workspaces",
       "daemon.status",
-      "recap.events"
+      "recap.events",
+      "files.read",
+      "files.write",
+      "processes.read",
+      "processes.kill"
     ],
     "limits": {
       "maxPromptBytes": 262144,
@@ -214,7 +218,7 @@ If `hello` fails (e.g., `unsupported_capability` for an incompatible protocol ve
 
 ## 5. Whitelisted Methods (CrewRouter -> Connector)
 
-Only the following methods are accepted by the connector. Any other method (or prototype-pollution key) is rejected with `unsupported_capability`. All string identifiers (`sessionId`, `requestId`, `runId`, `approvalId`, `inputRequestId`, `subscriptionId`) must match `^[A-Za-z0-9._:-]{1,128}$` and must not be `.` or `..`.
+Only the following methods are accepted by the connector. Any other method (or prototype-pollution key) is rejected with `unsupported_capability`. All string identifiers (`sessionId`, `requestId`, `runId`, `approvalId`, `inputRequestId`, `subscriptionId`, `processId`) must match `^[A-Za-z0-9._:-]{1,128}$` and must not be `.` or `..`.
 
 ### 5.1 `hello`
 - **Params:** `{}`
@@ -470,6 +474,30 @@ Bounded canonical event history for a session, used to backfill transcripts when
 - **Params:** `{}`
 - **Result:** `{ "pong": true, "ts": number }` (for `ping`) or `{ "ok": true }` (for `pong`)
 
+### 5.16 Workspace files
+
+| Method | Capability | Params | Result |
+|---|---|---|---|
+| `files.list` | `files.read` | `{ sessionId, path? }` | `{ entries: [{ name, directory }] }` |
+| `files.read` | `files.read` | `{ sessionId, path }` | `{ contents, revision }` |
+| `files.write` | `files.write` | `{ sessionId, path, contents, expectedRevision }` | `{ written: true, revision }` |
+
+`sessionId` must identify an existing session. Paths are relative to its bounded workspace, never a caller-supplied root. The empty or omitted list path selects the root. Paths are at most 4096 UTF-8 bytes. Absolute paths, traversal, symlinks, `.git` and `.blora/processes` are disallowed. Listing returns immediate children only, directories first, and rejects directories over 4096 entries. Files are UTF-8 text without NUL, up to 2 MiB **and** subject to the encoded message limit above. Sessions sharing a workspace share its ordinary files.
+
+`revision` is the lowercase SHA-256 hex digest of the exact file bytes. Pass the last revision as `expectedRevision` to atomically replace the file, or `"absent"` to create a new file in an existing directory. Writes require an idle session. A stale revision (including creation/deletion races) returns `revision_conflict` without overwriting; read again before retrying. Other errors include `invalid_request`, `session_not_found`, and `session_busy`.
+
+### 5.17 Session background processes
+
+| Method | Capability | Params | Result |
+|---|---|---|---|
+| `processes.list` | `processes.read` | `{ sessionId }` | `{ processes: [{ id, command, status }] }` |
+| `processes.output` | `processes.read` | `{ sessionId, processId }` | `{ output, truncated, status }` |
+| `processes.kill` | `processes.kill` | `{ sessionId, processId }` | `{ message }` |
+
+Only background jobs registered to the exact session at launch are accessible, even when another session uses the same directory. The registry is daemon-local and in memory. Use the opaque `id` from the list, not an OS PID. Unknown and other-session IDs are indistinguishable (`process_not_found`). Output is the first 64 KiB of the captured log, decoded with UTF-8 replacement; `truncated` indicates more bytes. Kill only targets a running job. No global process listing, command execution, stdin or PTY is provided by these methods.
+
+Both the connector `hello` and local `/health` advertise these capabilities. A fallback host must use the session-scoped daemon routes in [local-api.md](local-api.md), never substitute the legacy global process endpoints.
+
 ---
 
 ## 6. Events (Connector -> CrewRouter)
@@ -615,6 +643,8 @@ Emitted at most once per `inputRequestId`, bound to the active `runId`.
 |---|---|---|
 | `connector_offline` | CrewRouter | Target connector is not currently connected to the relay. |
 | `session_not_found` | Connector | `sessionId` does not exist on the local Daemon. |
+| `revision_conflict` | Connector | Workspace file no longer matches `expectedRevision`. |
+| `process_not_found` | Connector | Process is unknown or not owned by this session. |
 | `request_not_found` | Connector | `requestId` does not exist for the given `sessionId`. |
 | `request_conflict` | Connector | `requestId` was already used with a different `prompt`. |
 | `run_not_active` | Connector | `runs.cancel` targeted a run already in a terminal state. |

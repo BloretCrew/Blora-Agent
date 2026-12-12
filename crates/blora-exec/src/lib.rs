@@ -31,7 +31,10 @@ pub use host::{
     HostShell, command, host_shell, open_url, path_is_absolute, quote, shell_command, terminate_pid,
 };
 pub use isolation::{Isolation, remote_command, remote_host, remote_root};
-pub use process::{ProcessInfo, kill_process, process_infos};
+pub use process::{
+    ProcessInfo, kill_process, kill_session_process, process_infos, session_process_info,
+    session_process_infos,
+};
 pub use shell_api::{ShellKind, ShellOutput};
 pub use shell_cwd::{CdTarget, join_cwd, plain_cd_target, shell_cwd_after};
 pub use worktree::WorktreeHandle;
@@ -39,6 +42,7 @@ pub use worktree::WorktreeHandle;
 #[derive(Clone, Debug)]
 pub struct LocalBackend {
     policy: Policy,
+    process_session: Option<blora_types::SessionId>,
     isolation: Isolation,
     pub(crate) pty_enabled: bool,
 }
@@ -48,9 +52,16 @@ impl LocalBackend {
     pub fn new(policy: Policy) -> Self {
         Self {
             policy,
+            process_session: None,
             isolation: Isolation::Local,
             pty_enabled: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_process_session(mut self, id: &blora_types::SessionId) -> Self {
+        self.process_session = Some(id.clone());
+        self
     }
 
     #[must_use]

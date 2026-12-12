@@ -122,6 +122,8 @@ export class DaemonAgent {
   private constructor();
   static connect(options: LocalDaemonOptions | RemoteGatewayOptions): Promise<DaemonAgent>;
   readonly capabilities: readonly string[];
+  connectorWorkspace(method: "files.list" | "files.read" | "files.write" | "processes.list" | "processes.output" | "processes.kill",
+    params: { sessionId: string; path?: string; contents?: string; expectedRevision?: string; processId?: string }): Promise<unknown>;
   listSessions(): Promise<DaemonSessionSummary[]>;
   createSession(options?: { title?: string; workspace?: string; mode?: string }): Promise<DaemonSession>;
   openSession(id: string): Promise<DaemonSession>;

@@ -13,19 +13,20 @@
     open: false,
     tab: 'info',
     width: 380,
-    files: [],
-    fileFilter: '',
-    openDocs: [], // { path, content, savedContent, dirty }
-    activeDocPath: null,
-    findQuery: '',
-    processes: [],
-    selectedProcId: null,
-    procOutput: '',
-    sideSessionId: null,
-    sideMessages: [],
-    sideBusy: false,
     agentsFilter: 'all',
   };
+  const sessions = new Map();
+  let active = null;
+
+  function sessionState() {
+    const sid = currentSessionId();
+    if (!sessions.has(sid)) sessions.set(sid, {
+      sid, files: [], directory: '', fileFilter: '', openDocs: [], activeDocPath: null,
+      processes: [], selectedProcId: null, procOutput: '',
+      sideSessionId: null, sideMessages: [], sideBusy: false, cursor: 0,
+    });
+    return sessions.get(sid);
+  }
 
   function qs(id) {
     return document.getElementById(id);
@@ -36,16 +37,7 @@
   }
 
   async function apiJson(url, opts = {}) {
-    const res = await fetch(url, {
-      headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
-      ...opts,
-    });
-    if (!res.ok) {
-      const msg = await res.text().catch(() => res.statusText);
-      throw new Error(msg || `HTTP ${res.status}`);
-    }
-    const ct = res.headers.get('content-type') || '';
-    return ct.includes('application/json') ? res.json() : res.text();
+    return window.BloraWeb.api(url, { ...opts, silent: true });
   }
 
   function setOpen(nextOpen) {
@@ -89,6 +81,8 @@
   }
 
   function refreshActiveTab() {
+    active = sessionState();
+    if (!state.open) return;
     if (state.tab === 'info') renderInfo();
     else if (state.tab === 'files') loadFiles();
     else if (state.tab === 'terminal') loadProcesses();
@@ -202,65 +196,59 @@
   }
 
   /* ---------- 2. Files + Editor Tab ---------- */
-  async function loadFiles() {
-    const sid = currentSessionId();
-    const url = sid
-      ? `/api/workspace/list?session_id=${encodeURIComponent(sid)}`
-      : '/api/workspace/list';
-    try {
-      const data = await apiJson(url);
-      state.files = Array.isArray(data?.files) ? data.files : Array.isArray(data) ? data : [];
-    } catch {
-      state.files = [];
-    }
+  async function loadFiles(directory = active.directory) {
+    const ctx = active;
+    const request = ctx.listRequest = Symbol();
+    if (directory !== ctx.directory) ctx.fileFilter = '';
     renderFilesPane();
+    if (!ctx.sid) return;
+    try {
+      const data = await apiJson(`/api/sessions/${encodeURIComponent(ctx.sid)}/workspace/directory?${new URLSearchParams({ path: directory })}`);
+      if (request !== ctx.listRequest) return;
+      ctx.files = data.entries;
+      ctx.directory = directory;
+      if (ctx === active) renderFilesPane();
+    } catch (err) {
+      if (ctx === active) window.BloraWeb.showAlert(err.message);
+    }
   }
 
-  async function openDoc(filePath) {
-    const existing = state.openDocs.find((d) => d.path === filePath);
-    if (existing) {
-      state.activeDocPath = filePath;
-      renderFilesPane();
-      return;
-    }
-    const sid = currentSessionId();
-    const q = new URLSearchParams({ path: filePath });
-    if (sid) q.set('session_id', sid);
+  async function openDoc(path) {
+    const ctx = active;
+    if (!ctx.sid) return;
     try {
-      const res = await apiJson(`/api/workspace/file?${q.toString()}`);
-      const content = typeof res === 'string' ? res : res?.content ?? '';
-      state.openDocs.push({
-        path: filePath,
-        content,
-        savedContent: content,
-        dirty: false,
-      });
-      state.activeDocPath = filePath;
-      renderFilesPane();
+      if (!ctx.openDocs.some(d => d.path === path)) {
+        const query = new URLSearchParams({ session: ctx.sid, path, editable: 'true' });
+        const { contents, revision } = await apiJson(`/api/workspace/file?${query}`);
+        if (!ctx.openDocs.some(d => d.path === path)) {
+          ctx.openDocs.push({ path, revision, content: contents, savedContent: contents, dirty: false });
+        }
+      }
+      ctx.activeDocPath = path;
+      if (ctx === active) renderFilesPane();
     } catch (err) {
-      window.BloraToast?.show(`无法读取文件: ${err.message}`, 'danger');
+      if (ctx === active) window.BloraWeb.showAlert(err.message);
     }
   }
 
   async function saveActiveDoc() {
-    const doc = state.openDocs.find((d) => d.path === state.activeDocPath);
-    if (!doc) return;
-    const sid = currentSessionId();
+    const ctx = active;
+    const doc = ctx.openDocs.find(d => d.path === ctx.activeDocPath);
+    if (!doc?.dirty || doc.saving) return;
+    const contents = doc.content;
+    doc.saving = true;
     try {
-      await apiJson('/api/workspace/file', {
-        method: 'PUT',
-        body: JSON.stringify({
-          path: doc.path,
-          content: doc.content,
-          session_id: sid || undefined,
-        }),
+      const saved = await apiJson('/api/workspace/file', {
+        method: 'PUT', body: JSON.stringify({ session: ctx.sid, path: doc.path, contents, expected_revision: doc.revision }),
       });
-      doc.savedContent = doc.content;
-      doc.dirty = false;
-      renderFilesPane();
-      window.BloraToast?.show(`已保存 ${doc.path}`, 'success');
+      doc.revision = saved.revision;
+      doc.savedContent = contents;
+      doc.dirty = doc.content !== contents;
+      if (ctx === active) renderFilesPane();
     } catch (err) {
-      window.BloraToast?.show(`保存失败: ${err.message}`, 'danger');
+      if (ctx === active) window.BloraWeb.showAlert(`未保存，已保留草稿：${err.message}`);
+    } finally {
+      doc.saving = false;
     }
   }
 
@@ -275,9 +263,9 @@
     const filterInput = document.createElement('input');
     filterInput.className = 'blora-input';
     filterInput.placeholder = '筛选工作区文件…';
-    filterInput.value = state.fileFilter;
+    filterInput.value = active.fileFilter;
     filterInput.addEventListener('input', () => {
-      state.fileFilter = filterInput.value;
+      active.fileFilter = filterInput.value;
       renderFileList(listBox);
     });
     const refreshBtn = document.createElement('button');
@@ -286,12 +274,12 @@
     refreshBtn.dataset.variant = 'ghost';
     refreshBtn.dataset.size = 'sm';
     refreshBtn.textContent = '刷新';
-    refreshBtn.addEventListener('click', loadFiles);
+    refreshBtn.addEventListener('click', () => loadFiles());
     searchRow.append(filterInput, refreshBtn);
     pane.append(searchRow);
 
     const listBox = document.createElement('div');
-    listBox.style.maxHeight = state.activeDocPath ? '140px' : '260px';
+    listBox.style.maxHeight = active.activeDocPath ? '140px' : '260px';
     listBox.style.overflowY = 'auto';
     listBox.style.display = 'flex';
     listBox.style.flexDirection = 'column';
@@ -299,18 +287,18 @@
     renderFileList(listBox);
     pane.append(listBox);
 
-    if (state.openDocs.length > 0) {
+    if (active.openDocs.length > 0) {
       const tabsBar = document.createElement('div');
       tabsBar.className = 'ba-editor-tabs';
-      state.openDocs.forEach((doc) => {
+      active.openDocs.forEach((doc) => {
         const tab = document.createElement('button');
         tab.type = 'button';
-        tab.className = `ba-editor-tab${doc.path === state.activeDocPath ? ' is-active' : ''}`;
+        tab.className = `ba-editor-tab${doc.path === active.activeDocPath ? ' is-active' : ''}`;
         const name = doc.path.split('/').pop() || doc.path;
         tab.textContent = `${doc.dirty ? '• ' : ''}${name}`;
         tab.title = doc.path;
         tab.addEventListener('click', () => {
-          state.activeDocPath = doc.path;
+          active.activeDocPath = doc.path;
           renderFilesPane();
         });
         const close = document.createElement('span');
@@ -318,9 +306,10 @@
         close.style.opacity = '0.6';
         close.addEventListener('click', (e) => {
           e.stopPropagation();
-          state.openDocs = state.openDocs.filter((d) => d.path !== doc.path);
-          if (state.activeDocPath === doc.path) {
-            state.activeDocPath = state.openDocs[0]?.path || null;
+          if (doc.dirty && !window.confirm('放弃未保存的修改？')) return;
+          active.openDocs = active.openDocs.filter((d) => d.path !== doc.path);
+          if (active.activeDocPath === doc.path) {
+            active.activeDocPath = active.openDocs[0]?.path || null;
           }
           renderFilesPane();
         });
@@ -330,7 +319,7 @@
       pane.append(tabsBar);
     }
 
-    const activeDoc = state.openDocs.find((d) => d.path === state.activeDocPath);
+    const activeDoc = active.openDocs.find((d) => d.path === active.activeDocPath);
     if (activeDoc) {
       const toolbar = document.createElement('div');
       toolbar.style.display = 'flex';
@@ -377,10 +366,14 @@
 
   function renderFileList(container) {
     container.innerHTML = '';
-    const q = state.fileFilter.trim().toLowerCase();
-    const filtered = state.files
-      .filter((f) => !q || String(f).toLowerCase().includes(q))
-      .slice(0, 80);
+    const q = active.fileFilter.trim().toLowerCase();
+    if (active.directory) {
+      const back = document.createElement('button');
+      back.textContent = `上一级 · ${active.directory}`;
+      back.onclick = () => loadFiles(active.directory.split('/').slice(0, -1).join('/'));
+      container.append(back);
+    }
+    const filtered = active.files.filter(f => f.name.toLowerCase().includes(q));
     if (filtered.length === 0) {
       const empty = document.createElement('p');
       empty.style.fontSize = '12px';
@@ -393,33 +386,37 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'blora-button';
-      btn.dataset.variant = f === state.activeDocPath ? 'secondary' : 'ghost';
+      const path = [active.directory, f.name].filter(Boolean).join('/');
+      btn.dataset.variant = path === active.activeDocPath ? 'secondary' : 'ghost';
       btn.dataset.size = 'sm';
       btn.style.justifyContent = 'flex-start';
       btn.style.fontFamily = 'var(--font-mono)';
       btn.style.fontSize = '11.5px';
-      btn.textContent = String(f);
-      btn.addEventListener('click', () => openDoc(String(f)));
+      btn.textContent = f.directory ? `${f.name}/` : f.name;
+      btn.addEventListener('click', () => f.directory ? loadFiles(path) : openDoc(path));
       container.append(btn);
     });
   }
 
   /* ---------- 3. Terminal / Processes Tab ---------- */
   async function loadProcesses() {
-    try {
-      const data = await apiJson('/api/processes');
-      state.processes = Array.isArray(data?.processes) ? data.processes : Array.isArray(data) ? data : [];
-      if (!state.selectedProcId && state.processes.length > 0) {
-        state.selectedProcId = state.processes[0].id || state.processes[0].process_id;
-      }
-      if (state.selectedProcId) {
-        const out = await apiJson(`/api/processes/${encodeURIComponent(state.selectedProcId)}/output`);
-        state.procOutput = typeof out === 'string' ? out : out?.output || JSON.stringify(out, null, 2);
-      }
-    } catch {
-      state.processes = [];
-    }
+    const ctx = active;
     renderTerminalPane();
+    if (!ctx.sid) return;
+    const base = `/api/sessions/${encodeURIComponent(ctx.sid)}/processes`;
+    const request = ctx.processRequest = Symbol();
+    try {
+      const { processes } = await apiJson(base);
+      if (ctx.processRequest !== request) return;
+      ctx.processes = processes;
+      if (!processes.some(p => p.id === ctx.selectedProcId)) ctx.selectedProcId = processes[0]?.id;
+      const out = ctx.selectedProcId && await apiJson(`${base}/${encodeURIComponent(ctx.selectedProcId)}/output`);
+      if (ctx.processRequest !== request) return;
+      ctx.procOutput = out?.output || '';
+    } catch (err) {
+      if (ctx.processRequest === request) ctx.procOutput = err.message;
+    }
+    if (ctx === active) renderTerminalPane();
   }
 
   function renderTerminalPane() {
@@ -436,7 +433,7 @@
     const label = document.createElement('span');
     label.style.fontSize = '12px';
     label.style.color = 'var(--liq-text-2)';
-    label.textContent = `后台进程 (${state.processes.length})`;
+    label.textContent = `后台进程 (${active.processes.length})`;
 
     const refresh = document.createElement('button');
     refresh.type = 'button';
@@ -448,19 +445,19 @@
     bar.append(label, refresh);
     pane.append(bar);
 
-    if (state.processes.length > 0) {
+    if (active.processes.length > 0) {
       const select = document.createElement('select');
       select.className = 'blora-input';
-      state.processes.forEach((p) => {
+      active.processes.forEach((p) => {
         const id = p.id || p.process_id;
         const opt = document.createElement('option');
         opt.value = id;
         opt.textContent = `${p.command || id} (${p.status || 'running'})`;
-        opt.selected = id === state.selectedProcId;
+        opt.selected = id === active.selectedProcId;
         select.append(opt);
       });
       select.addEventListener('change', () => {
-        state.selectedProcId = select.value;
+        active.selectedProcId = select.value;
         loadProcesses();
       });
       pane.append(select);
@@ -469,63 +466,65 @@
     const pre = document.createElement('pre');
     pre.className = 'ba-terminal-surface';
     pre.textContent =
-      state.procOutput ||
-      '暂无进程输出。\n提示：在主对话中运行命令或工具后，后台进程输出会实时显示在这里。';
+      active.procOutput ||
+      '暂无进程输出。\n提示：在主对话中运行命令或工具后，后台进程输出可在这里刷新查看。';
     pane.append(pre);
   }
 
   /* ---------- 4. Independent Side Chat Tab ---------- */
-  async function loadSideHistory() {
-    if (!state.sideSessionId) return;
-    try {
-      const data = await apiJson(
-        `/api/sessions/${encodeURIComponent(state.sideSessionId)}/events/history?limit=40`
-      );
-      const events = Array.isArray(data?.events) ? data.events : [];
-      const msgs = [];
-      events.forEach((ev) => {
-        const k = ev.kind || ev.type;
-        if (k === 'UserMessage' || k === 'user_message') {
-          msgs.push({ role: 'user', text: ev.text || ev.content || '' });
-        } else if (k === 'AssistantText' || k === 'assistant_text' || k === 'AssistantMessage') {
-          const text = ev.text || ev.delta || ev.content || '';
-          if (msgs.length && msgs[msgs.length - 1].role === 'assistant') {
-            msgs[msgs.length - 1].text += text;
-          } else {
-            msgs.push({ role: 'assistant', text });
-          }
+  async function loadSideHistory(ctx) {
+    let more;
+    do {
+      const page = await apiJson(`/api/sessions/${encodeURIComponent(ctx.sideSessionId)}/events/history?after=${ctx.cursor}&limit=200`);
+      for (const ev of page.events) {
+        if (ev.sequence <= ctx.cursor) continue;
+        const text = ev.payload?.text || '';
+        const last = ctx.sideMessages.at(-1);
+        if (ev.type === 'user.input') ctx.sideMessages.push({ role: 'user', text });
+        if (ev.type === 'assistant.delta' || ev.type === 'assistant.message.completed') {
+          if (last?.role !== 'assistant' || last.complete) ctx.sideMessages.push({ role: 'assistant', text: '' });
+          const msg = ctx.sideMessages.at(-1);
+          msg.complete = ev.type === 'assistant.message.completed';
+          msg.text = msg.complete ? text || msg.text : msg.text + text;
         }
-      });
-      state.sideMessages = msgs;
-    } catch {}
+        ctx.cursor = ev.sequence;
+      }
+      more = page.has_more && page.events.length;
+    } while (more);
   }
 
   async function sendSidePrompt(text) {
-    if (!text.trim() || state.sideBusy) return;
-    state.sideBusy = true;
+    const ctx = active;
+    if (!ctx.sid || !text.trim() || ctx.sideBusy) return;
+    ctx.sideBusy = true;
+    renderSideChat();
     try {
-      if (!state.sideSessionId) {
+      if (!ctx.sideSessionId) {
+        const main = window.BloraWeb.getState().session;
+        if (main?.id !== ctx.sid || !main.workspace_path) throw new Error('请先选择主会话');
         const created = await apiJson('/api/sessions', {
-          method: 'POST',
-          body: JSON.stringify({ title: '侧聊', mode: 'code' }),
+          method: 'POST', body: JSON.stringify({ title: '侧聊', workspace: main.workspace_path, mode: 'code' }),
         });
-        state.sideSessionId = created.id || created.session_id;
+        ctx.sideSessionId = created.id;
       }
-      state.sideMessages.push({ role: 'user', text });
-      renderSideChat();
-      await apiJson(`/api/sessions/${encodeURIComponent(state.sideSessionId)}/run`, {
-        method: 'POST',
-        body: JSON.stringify({ prompt: text, mode: 'code' }),
-      });
-      setTimeout(async () => {
-        await loadSideHistory();
-        state.sideBusy = false;
-        renderSideChat();
-      }, 1200);
+      const base = `/api/sessions/${encodeURIComponent(ctx.sideSessionId)}/runs`;
+      const request = crypto.randomUUID();
+      await apiJson(base, { method: 'POST', body: JSON.stringify({ prompt: text, request_id: request }) });
+      for (;;) {
+        const run = await apiJson(`${base}/${request}`);
+        await loadSideHistory(ctx);
+        if (run.status !== 'running') {
+          if (run.status !== 'succeeded') throw new Error(`侧聊运行状态：${run.status}`);
+          break;
+        }
+        if (active === ctx && state.tab === 'chat') renderSideChat();
+        await new Promise(resolve => setTimeout(resolve, 800));
+      }
     } catch (err) {
-      state.sideBusy = false;
-      window.BloraToast?.show(`侧聊发送失败: ${err.message}`, 'danger');
-      renderSideChat();
+      ctx.sideError = err.message;
+    } finally {
+      ctx.sideBusy = false;
+      if (active === ctx) renderSideChat();
     }
   }
 
@@ -541,16 +540,19 @@
     const title = document.createElement('span');
     title.style.fontSize = '12px';
     title.style.color = 'var(--liq-text-2)';
-    title.textContent = state.sideSessionId ? `侧聊 · ${state.sideSessionId.slice(0, 8)}` : '独立侧聊会话';
+    title.textContent = active.sideSessionId ? `侧聊 · ${active.sideSessionId.slice(0, 8)}` : '独立侧聊会话';
     const newBtn = document.createElement('button');
     newBtn.type = 'button';
     newBtn.className = 'blora-button';
     newBtn.dataset.variant = 'ghost';
     newBtn.dataset.size = 'sm';
+    newBtn.disabled = active.sideBusy;
     newBtn.textContent = '新侧聊';
     newBtn.addEventListener('click', () => {
-      state.sideSessionId = null;
-      state.sideMessages = [];
+      active.cursor = 0;
+      active.sideError = '';
+      active.sideSessionId = null;
+      active.sideMessages = [];
       renderSideChat();
     });
     head.append(title, newBtn);
@@ -563,14 +565,14 @@
     list.style.flexDirection = 'column';
     list.style.gap = '8px';
 
-    if (state.sideMessages.length === 0) {
+    if (active.sideMessages.length === 0) {
       const empty = document.createElement('p');
       empty.style.fontSize = '12px';
       empty.style.color = 'var(--liq-text-3)';
       empty.textContent = '在这里发起独立侧聊，不打断主对话上下文。';
       list.append(empty);
     } else {
-      state.sideMessages.forEach((m) => {
+      active.sideMessages.forEach((m) => {
         const bubble = document.createElement('div');
         bubble.style.padding = '8px 10px';
         bubble.style.borderRadius = '14px';
@@ -593,17 +595,24 @@
     send.className = 'blora-button';
     send.dataset.variant = 'primary';
     send.dataset.size = 'sm';
-    send.disabled = state.sideBusy;
-    send.textContent = state.sideBusy ? '发送中' : '发送';
+    input.disabled = send.disabled = active.sideBusy || !active.sid;
+    if (active.sideError) {
+      const error = document.createElement('p');
+      error.textContent = active.sideError;
+      list.append(error);
+    }
+    send.textContent = '发送';
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       const val = input.value;
       input.value = '';
+      active.sideError = '';
       sendSidePrompt(val);
     });
     form.append(input, send);
 
     pane.append(head, list, form);
+    list.scrollTop = list.scrollHeight;
   }
 
   /* ---------- 5. Subagents Tab ---------- */
@@ -757,6 +766,12 @@
       });
     }
 
+    window.addEventListener('beforeunload', event => {
+      if ([...sessions.values()].some(ctx => ctx.openDocs.some(doc => doc.dirty))) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    });
     switchTab(state.tab);
     try {
       if (localStorage.getItem(STORAGE_OPEN) === '1') setOpen(true);

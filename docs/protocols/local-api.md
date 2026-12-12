@@ -61,7 +61,10 @@ GET    /api/sessions/:id/goals       goals for the session
 GET    /api/sessions/:id/workflows   workflows for the session
 GET    /api/sessions/:id/teams       teams for the session workspace
 GET    /api/teams/:id/board          columns + tasks
-GET    /api/processes                tracked background processes
+GET    /api/processes                legacy global local UI; not for connector use
+GET    /api/sessions/:id/processes   {processes:[{id,command,status}]} for this exact session
+GET    /api/sessions/:id/processes/:processId/output  {output,truncated,status}, first 64 KiB
+POST   /api/sessions/:id/processes/:processId/kill    {message}, running jobs only; no PID aliases
 GET    /api/mcp/servers?session=     configured MCP servers and tool count
 GET    /api/sessions/:id/events
 POST   /api/sessions/:id/attachments {"kind":"image|file","mime","name","data":"base64"} → AttachmentRef
@@ -85,6 +88,8 @@ POST   /api/tasks/pump
 GET    /api/approvals
 POST   /api/approvals/:id/resolve
 GET    /api/workspace
+GET    /api/sessions/:id/workspace/directory?path=     session directory; empty path means root
+GET    /api/workspace/file?session=:id&path=...&editable=true   bounded UTF-8 editor read and revision
 GET    /api/workspace/file?path=
 GET    /api/artifacts
 GET    /api/settings

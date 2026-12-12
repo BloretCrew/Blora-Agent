@@ -19,8 +19,8 @@ pub use cancel::CancelToken;
 pub use error::{BloraError, Result};
 pub use harness::HarnessKind;
 pub use id::{
-    AgentId, ApprovalId, ArtifactId, CheckpointId, EventId, GoalId, RunId, SessionId, TaskId,
-    TeamId, TeamTaskId, TurnId, WorkflowId, WorkflowRunId, WorkspaceId,
+    AgentId, ApprovalId, ArtifactId, CheckpointId, EventId, GoalId, ProcessId, RunId, SessionId,
+    TaskId, TeamId, TeamTaskId, TurnId, WorkflowId, WorkflowRunId, WorkspaceId,
 };
 pub use mode::Mode;
 pub use private_fs::restrict_private_path;

@@ -232,6 +232,7 @@ impl Runtime {
                 return;
             };
             let backend = LocalBackend::new(policy)
+                .with_process_session(&parent)
                 .with_isolation(runtime.config.isolation)
                 .with_pty_enabled(runtime.config.tool_services.pty_enabled);
             let Some(workflow) = runtime.store.get_workflow(&workflow_id).ok().flatten() else {

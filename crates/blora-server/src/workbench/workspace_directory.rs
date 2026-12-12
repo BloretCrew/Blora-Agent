@@ -18,7 +18,7 @@ pub(super) struct WorkspaceDirectory {
 }
 
 #[derive(serde::Serialize)]
-struct WorkspaceDirectoryEntry {
+pub(crate) struct WorkspaceDirectoryEntry {
     name: String,
     directory: bool,
 }
@@ -40,13 +40,15 @@ pub(super) async fn workspace_directory(
     .await
 }
 
-fn read_workspace_directory(
+pub(crate) fn read_workspace_directory(
     root: &FsPath,
     path: &FsPath,
 ) -> Result<Vec<WorkspaceDirectoryEntry>, ApiError> {
-    if path.components().any(|part| {
-        !matches!(part, Component::Normal(_)) || part.as_os_str().eq_ignore_ascii_case(".git")
-    }) {
+    if files::process_log_path(&root.join(path))
+        || path.components().any(|part| {
+            !matches!(part, Component::Normal(_)) || part.as_os_str().eq_ignore_ascii_case(".git")
+        })
+    {
         return Err(ApiError::forbidden());
     }
     let mut directory = root.to_path_buf();
@@ -73,7 +75,10 @@ fn read_workspace_directory(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if name.eq_ignore_ascii_case(".git") || !(kind.is_file() || kind.is_dir()) {
+        if name.eq_ignore_ascii_case(".git")
+            || files::process_log_path(&directory.join(&name))
+            || !(kind.is_file() || kind.is_dir())
+        {
             continue;
         }
         rows.push(WorkspaceDirectoryEntry {

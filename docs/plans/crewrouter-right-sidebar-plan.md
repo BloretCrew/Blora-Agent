@@ -5,6 +5,14 @@
 
 ---
 
+## 实施记录（A–D）
+
+CR 实现见 `ba99d2c2`。下文保留原始设计供对照，以 `docs/protocols/connector.md` 和实际实现为准：
+
+- CR 文件与进程路由使用 `/api/connectors/threads/:threadId/` 前缀，服务端从用户所属线程解析连接器和会话，不采信浏览器传来的 daemon 会话 ID。
+- 后台进程严格按启动会话隔离，即使工作区相同也不共享；停止进程需要独立的 `processes.kill` 能力。阶段 E 的交互式 PTY 不在本期范围内。
+- Node 发布副本使用 `node npm/blora-agent/scripts/sync-connector.mjs --check` 检查。缺少必填文件字段与版本冲突不同，只有版本不一致按 `revision_conflict` 处理。
+
 ## 1. 结论速览
 
 - BA 侧**已有**全套底层能力（工作区文件 API、后台进程 API、侧聊会话机制），但**连接器协议没有暴露**给远端。
@@ -47,7 +55,7 @@ TUI 的编辑器保存走 `expected_revision`（内容 SHA-256），不一致则
 | # | web 右栏现在写的 | daemon 现在要的 |
 | --- | --- | --- |
 | 1 | `?session_id=` | `?session=`（`workbench/workspace.rs:13-17`、`workbench/files.rs:167-173`） |
-| 2 | 写文件 body `{path, content, session_id}` | `{session, path, contents, expected_revision}`，**缺 `expected_revision` 直接 409**（`workbench/files.rs:54-60`） |
+| 2 | 写文件 body `{path, content, session_id}` | `{session, path, contents, expected_revision}`，**版本不匹配返回 409**（`workbench/files.rs:54-60`） |
 | 3 | 读响应取 `res.content` | 响应字段是 `contents`（`workbench/files.rs:206-210`） |
 | 4 | 侧聊历史匹配 `ev.kind === 'UserMessage' \| 'assistant_text'` | 是 `EventEnvelope`，字段 `type` + `payload`，规范类型名 `user.input` / `assistant.delta` / `assistant.message.completed`（`blora-events/src/payload.rs:773-792`）——**现状侧聊历史永远是空的** |
 | 5 | 侧聊发消息 `POST /api/sessions/:id/run` | 是 `POST /api/sessions/:id/runs`（带 `request_id`）；`/run` 与 `/runs` 是两个不同路由（`session_runs.rs:48-49`） |
@@ -71,7 +79,7 @@ TUI 的编辑器保存走 `expected_revision`（内容 SHA-256），不一致则
 - 协议文档：`docs/protocols/connector.md`（v1.0，627 行）。白名单方法覆盖 hello/sessions/runs/pending/approval/input/events/workspaces/daemon.status。**没有任何文件、进程、终端方法**。
 - 实现：`crates/blora-server/src/connector/rpc.rs`（1727 行），`handle_request()` 是 `&mut self` 同步白名单分发（`rpc.rs:80-148`）；`hello` 的 `capabilities` 数组在 `rpc.rs:101-113`。
 - 连接器跑在 **daemon 进程内**，`self.app.runtime` 可直接访问 Runtime 与工作区 API。
-- **BA 有两套连接器实现**（见 `docs/plans/crewrouter-connect-consolidation.md` §2.3）：Rust daemon 内置连接器（上面这份）与 **Node connector host**（`sdks/node/connector-host.js`，其 `ALLOWED_METHODS` 在 `:11-26`，方法 switch 在 `:422-462`）。npm 发布物 `npm/blora-agent/connector/connector-host.js` 是前者的**手工副本**（实测与 `sdks/node/connector-host.js` 逐字节相同，仓库里**没有**同步脚本）。
+- **BA 有两套连接器实现**（见 `docs/plans/crewrouter-connect-consolidation.md` §2.3）：Rust daemon 内置连接器（上面这份）与 **Node connector host**（`sdks/node/connector-host.js`，其 `ALLOWED_METHODS` 在 `:11-26`，方法 switch 在 `:422-462`）。npm 发布物 `npm/blora-agent/connector/connector-host.js` 由 `npm/blora-agent/scripts/sync-connector.mjs` 同步。
   ⚠️ 当前 npm v27.0.0-beta.5 的 Node connector host 只实现 14 个方法，**不含** `workspaces.*` / `events.history` / `daemon.status`——即 CR 白名单里已有一批方法对已发布的 Node 连接器是空转（会回 `unsupported_capability`）。新增方法时**三个实现都要同步**（Rust + `sdks/node/` + `npm/` 副本）。
 - daemon 侧文件 HTTP 实现：`crates/blora-server/src/workbench/workspace.rs`、`workbench/files.rs`、`workbench/workspace_directory.rs`；路径边界 `workbench/session_policy.rs:24`（`session_workspace`）与 `workbench/path_policy.rs:34`（`query_workspace`）。
 - daemon 侧进程 API：`crates/blora-server/src/process_api.rs`（`/api/processes`、`/api/processes/:id/kill`、`/api/processes/:id/output`），底层是 `blora_exec::process_infos()`，**全局注册表、不按 session 过滤、无 stdin**。
@@ -191,7 +199,7 @@ BA 侧聊 = 独立 daemon 会话 + 独立 run + 独立事件流。CR 侧这三�
 | A2 | `handle_request` 白名单加新方法；`hello` 的 `capabilities` 数组加 `files.read`/`files.write`/`processes.read` | `crates/blora-server/src/connector/rpc.rs:93-142`、`:101-113` |
 | A3 | 实现 `files.*`：`SessionId::parse` → `session_workspace()` → 目录列举用 `workbench/workspace_directory.rs` 的结构化 entries（`{name, directory}`，目录优先、跳过 `.git`/符号链接）；读用 `runtime.read_workspace_file()` 并返回 `revision`；写复用 `workbench/files.rs` 的原子写 + `expected_revision` | `crates/blora-server/src/connector/rpc.rs`、`workbench/files.rs` |
 | A4 | 实现 `processes.*`：把 `process_api.rs` 的 `process_infos()` / 读 log / `kill_process` 抽成可复用函数，HTTP 层与连接器层共用 | `crates/blora-server/src/process_api.rs`、`connector/rpc.rs` |
-| A5 | **同步 Node 连接器**：`ALLOWED_METHODS` 加新方法并补实现。`sdks/node/connector-host.js` 与 `npm/blora-agent/connector/connector-host.js`（手工副本，**无同步脚本**）两处都要改，否则 Windows/无 Rust 二进制的机器上右栏是空壳 | `sdks/node/connector-host.js:11-26`、`:422-462`、`npm/blora-agent/connector/connector-host.js` |
+| A5 | **同步 Node 连接器**：`ALLOWED_METHODS` 加新方法并补实现。`sdks/node/connector-host.js` 与 `npm/blora-agent/connector/connector-host.js`（由 sync-connector.mjs 同步）两处都要改，否则 Windows/无 Rust 二进制的机器上右栏是空壳 | `sdks/node/connector-host.js:11-26`、`:422-462`、`npm/blora-agent/connector/connector-host.js` |
 | A6 | 单测：方法白名单、参数校验（非法 sessionId / 越界路径 / revision 不匹配）、错误码 | `crates/blora-server/src/connector/rpc.rs` 的 `#[cfg(test)]` |
 
 **注意**：`processes.list` 目前是**本机全局**的（同机其他项目的进程也会出现）。建议 A4 顺带按 session workspace 过滤，避免向远端泄露无关项目的命令行与输出。

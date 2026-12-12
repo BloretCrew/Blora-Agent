@@ -225,6 +225,7 @@ impl Runtime {
             Err(BloraError::ApprovalRequired(summary)) if options.interactive => {
                 if self.await_approval(session_id, run_id, turn_id, &call.name, &summary, cancel)? {
                     let granted = LocalBackend::new(backend.policy().granting())
+                        .with_process_session(session_id)
                         .with_isolation(backend.isolation());
                     execute(&granted)
                 } else {

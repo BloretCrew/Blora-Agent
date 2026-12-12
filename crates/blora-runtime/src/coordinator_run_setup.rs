@@ -126,6 +126,7 @@ impl Runtime {
         let policy = Policy::with_mode(&exec_root, permission_mode)?
             .with_network(self.config.network_allowed());
         let backend = LocalBackend::new(policy)
+            .with_process_session(session_id)
             .with_isolation(self.config.isolation)
             .with_pty_enabled(self.config.tool_services.pty_enabled);
         let requested_provider = if options.provider.trim().is_empty() {

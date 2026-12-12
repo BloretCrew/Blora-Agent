@@ -16,11 +16,15 @@ mod session_diagnostics;
 mod session_policy;
 mod workspace;
 mod workspace_directory;
-pub(crate) use files::{workspace_file, write_workspace_file};
+pub(crate) use files::{
+    REVISION_CONFLICT, read_editable_file, workspace_file, write_workspace_file,
+    write_workspace_file_inner,
+};
 pub(crate) use path_policy::bounded_path;
 pub(super) use path_policy::{query_workspace, validate_write_target};
 pub(crate) use session_policy::session_workspace;
 pub(crate) use session_policy::{idle, session};
+pub(crate) use workspace_directory::read_workspace_directory;
 
 pub(super) fn routes() -> Router<AppState> {
     routes::build()
