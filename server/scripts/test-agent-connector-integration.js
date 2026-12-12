@@ -174,7 +174,9 @@ async function sseEvent(readerStream) {
   }
 }
 
-async function verifyDaemonPanel(binary, root, base, browser, saved, wsUrl) {
+const verifyPty = process.env.BLORA_TEST_PTY === '1';
+
+async function verifyDaemonPanel(binary, root, base, browser, saved, wsUrl, secret) {
   const workspace = path.join(root, 'workspace');
   const config = path.join(root, 'daemon-connector.json');
   fs.mkdirSync(workspace);
@@ -183,7 +185,7 @@ async function verifyDaemonPanel(binary, root, base, browser, saved, wsUrl) {
   fs.writeFileSync(path.join(workspace, file), 'before');
   const daemon = spawn(binary, ['--home', path.join(root, 'home'), '--workspace', workspace,
     'daemon', 'start', '--bind', '127.0.0.1:0'], {
-    env: { ...process.env, BLORA_CONNECTOR_CONFIG: config }, stdio: ['pipe', 'ignore', 'inherit'],
+    env: { ...process.env, BLORA_CONNECTOR_CONFIG: config, BLORA_CONNECTOR_PTY: verifyPty ? '1' : '0' }, stdio: ['pipe', 'ignore', 'inherit'],
   });
   const stopped = new Promise((resolve, reject) => {
     daemon.once('error', reject);
@@ -212,6 +214,27 @@ async function verifyDaemonPanel(binary, root, base, browser, saved, wsUrl) {
     assert.equal(side.workspaceId, main.workspaceId);
     assert.equal((await browser.get(`${threads}?kind=side&parentThreadId=${main.id}`))[0].id, side.id);
     assert.ok(!(await browser.get(threads)).some(item => item.id === side.id));
+    assert.equal(capabilities.includes('terminal.pty'), verifyPty);
+    if (verifyPty) {
+      const path = `${prefix}/terminal`;
+      const size = { cols: 80, rows: 24 };
+      await assert.rejects(browser.post(`${path}/open`, size), e => e.statusCode === 401);
+      const totp = speakeasy.totp({ secret, encoding: 'base32', time: Math.floor(Date.now() / 1000) + 30 });
+      await browser.post('/api/security/step-up', { scope: 'connector.terminal', totp });
+      const { terminalId } = await browser.post(`${path}/open`, size);
+      const terminal = `${path}/${terminalId}`;
+      const stream = await fetch(`${base}${terminal}/events`, { signal: AbortSignal.timeout(10000),
+        headers: { Origin: base, Cookie: browser.cookieJar.map(item => `${item.name}=${item.value}`).join('; ') } });
+      assert.equal(stream.status, 200);
+      await browser.post(`${terminal}/resize`, { cols: 98, rows: 27 });
+      await browser.post(`${terminal}/input`, { data: 'echo $((1234 + 5678)); exit 0\n' });
+      const output = await stream.text();
+      const frames = output.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+      assert.ok(frames.filter(f => f.kind === 'terminal.output').map(f => Buffer.from(f.data, 'base64').toString()).join('').includes('6912'));
+      assert.equal(frames.at(-1).kind, 'terminal.exit');
+      assert.equal(frames.at(-1).exitCode, 0);
+      console.log('Real PTY: dedicated step-up, open, resize, input, streamed output and exit passed.');
+    }
   } finally {
     if (daemon.exitCode === null) daemon.kill('SIGTERM');
     await stopped;
@@ -238,7 +261,7 @@ async function main() {
       app: { sessionSecret: randomBytes(32).toString('hex') },
       loginReport: { enabled: false }, statsReport: { enabled: false } }));
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CR_|CRW_|CREWROUTER_|PG|DATABASE_URL$|ORIGIN$|RP_ID$|OAUTH_ISSUER$)/.test(key)));
-    Object.assign(env, { CR_SKIP_AUTOSTART: '1', CR_CONFIG_PATH: config, CR_EDITION: 'team', CR_DEMO: 'false',
+    Object.assign(env, { CR_CONNECTOR_PTY: verifyPty ? '1' : '0', CR_SKIP_AUTOSTART: '1', CR_CONFIG_PATH: config, CR_EDITION: 'team', CR_DEMO: 'false',
       CR_DB_HOST: cluster.connection.host, CR_DB_PORT: String(cluster.connection.port), CR_DB_NAME: 'postgres',
       CR_DB_USER: 'postgres', CR_DB_PASSWORD: cluster.connection.password,
       CR_APP_PUBLIC_ORIGIN: 'https://crew.example.test', CR_SESSION_SECRET: randomBytes(32).toString('hex'),
@@ -296,7 +319,7 @@ async function main() {
 
     const wsUrl = `ws://127.0.0.1:${port}/api/connectors/ws`;
     if (process.env.BLORA_DAEMON_BIN) {
-      return await verifyDaemonPanel(process.env.BLORA_DAEMON_BIN, root, base, browser, saved, wsUrl);
+      return await verifyDaemonPanel(process.env.BLORA_DAEMON_BIN, root, base, browser, saved, wsUrl, secret);
     }
     await verifyPublishedSdk(wsUrl, saved.connectorId, saved.name, saved.token, browser);
     await assert.rejects(connect(wsUrl, saved.token, '?token=leak'), e => e.statusCode === 401);
