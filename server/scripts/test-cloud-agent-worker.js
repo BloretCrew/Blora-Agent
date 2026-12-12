@@ -18,6 +18,10 @@ assert.match(entrypoint, /api\/connectors\/pair/, 'first start must pair the con
 assert.match(entrypoint, /connectorId/, 'the worker must persist the connector id');
 assert.match(entrypoint, /BLORA_CONNECTOR_CONFIG/, 'the worker must use a dedicated connector config');
 assert.match(entrypoint, /daemon start/, 'the worker must run the Blora daemon');
+// detached 运行时 stdin 会关闭，daemon 收到 EOF 会退出，容器随即停止。
+assert.match(entrypoint, /mkfifo/, 'entrypoint must keep stdin open for detached runs');
+assert.match(entrypoint, /sleep infinity > "\$fifo"/, 'entrypoint must hold the fifo write end open');
+assert.match(entrypoint, /< "\$fifo"/, 'daemon must read stdin from the fifo');
 
 for (const flag of [
   '--read-only',

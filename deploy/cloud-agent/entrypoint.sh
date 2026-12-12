@@ -34,6 +34,13 @@ if [ ! -s "$BLORA_CONNECTOR_CONFIG" ]; then
   chmod 600 "$BLORA_CONNECTOR_CONFIG"
 fi
 
+# detached 运行时 stdin 是关闭的，daemon 读到 EOF 会立刻优雅退出，容器随之停止。
+# 用 FIFO 保持 stdin 常开，并让 daemon 直接充当 PID 1：daemon 退出时容器也退出。
+fifo=/tmp/blora-stdin
+rm -f "$fifo"
+mkfifo "$fifo"
+sleep infinity > "$fifo" &
+
 exec /usr/local/bin/blora --home "$BLORA_HOME" daemon start \
   --bind 127.0.0.1:0 \
-  --workspace /workspace
+  --workspace /workspace < "$fifo"
