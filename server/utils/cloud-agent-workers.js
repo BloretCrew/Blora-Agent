@@ -174,21 +174,39 @@ async function writeWorkerFile(host, path, content) {
   return runSsh(host, `umask 077 && cat > ${path}`, content);
 }
 
-async function startWorkerContainer(host, root, name, quotaMb) {
+function buildStartCommand(root, name, quotaMb) {
   const memory = quotaMb >= 1024 ? '1024m' : '768m';
-  const command = [
+  // podman run 的所有参数必须属于同一条命令；只有步骤之间才用 && 连接。
+  const runCommand = [
+    'podman run -d',
+    `--name ${name}`,
+    '--user 1000:1000',
+    '--read-only',
+    '--tmpfs /tmp:rw,size=256m',
+    '--tmpfs /run:rw,size=64m',
+    `--volume ${root}/home:/data/home:rw,Z`,
+    `--volume ${root}/workspace:/workspace:rw,Z`,
+    '--env HOME=/data/home',
+    '--env BLORA_HOME=/data/home',
+    '--env XDG_CONFIG_HOME=/data/home/.config',
+    '--env BLORA_CONNECTOR_CONFIG=/data/home/.config/blora/connector.json',
+    `--memory=${memory}`,
+    '--cpus=1',
+    '--pids-limit=256',
+    '--cap-drop=ALL',
+    '--security-opt no-new-privileges',
+    workerImage(),
+  ].join(' ');
+  return [
     `podman rm -f ${name} >/dev/null 2>&1 || true`,
     `mkdir -p ${root}/home/.config/blora ${root}/workspace`,
     `chown -R 1000:1000 ${root}/home ${root}/workspace`,
-    `podman run -d --name ${name} --user 1000:1000 --read-only`,
-    `  --tmpfs /tmp:rw,size=256m --tmpfs /run:rw,size=64m`,
-    `  --volume ${root}/home:/data/home:rw,Z --volume ${root}/workspace:/workspace:rw,Z`,
-    `  --env HOME=/data/home --env BLORA_HOME=/data/home --env XDG_CONFIG_HOME=/data/home/.config`,
-    `  --env BLORA_CONNECTOR_CONFIG=/data/home/.config/blora/connector.json`,
-    `  --memory=${memory} --cpus=1 --pids-limit=256 --cap-drop=ALL --security-opt no-new-privileges`,
-    `  ${workerImage()}`,
+    runCommand,
   ].join(' && ');
-  return runSsh(host, command);
+}
+
+async function startWorkerContainer(host, root, name, quotaMb) {
+  return runSsh(host, buildStartCommand(root, name, quotaMb));
 }
 
 async function setStatus(userId, status, error = '', extra = {}) {
@@ -371,6 +389,7 @@ module.exports = {
   teardownCloudWorker,
   cloudWorkerStatus,
   cleanupFailedWorker,
+  buildStartCommand,
   workerHost,
   workerImage,
   workerRoot,

@@ -79,4 +79,16 @@ assert.match(adminUsersSource, /cloud-agent\/teardown/, 'admin API must expose m
 assert.match(adminUsersSource, /provisionCloudWorker\(Number\(userId\)/, 'saving the entitlement must provision the worker');
 assert.match(adminUsersSource, /teardownCloudWorker\(Number\(userId\)/, 'revoking the entitlement must tear the worker down');
 
+// podman run 的参数必须同属一条命令：拆开会被 && 切成多条命令而缺少镜像。
+const { buildStartCommand } = require('../utils/cloud-agent-workers');
+const startCommand = buildStartCommand('/var/lib/cr-cloud-agent/users/u7', 'cr-cloud-agent-u7', 512);
+assert.ok(startCommand.includes('podman run -d --name cr-cloud-agent-u7'), 'run command must start with podman run');
+assert.ok(startCommand.endsWith('cr-cloud-agent:local'), 'run command must end with the worker image');
+assert.doesNotMatch(startCommand, /&&[^-]*--tmpfs/, 'podman flags must not be split into separate commands');
+assert.match(startCommand, /mkdir -p .* && chown -R .* && podman run -d/, 'only the steps may be joined with &&');
+assert.match(startCommand, /--read-only/, 'worker container must stay read-only');
+assert.match(startCommand, /--cap-drop=ALL/, 'worker container must drop capabilities');
+assert.match(startCommand, /--security-opt no-new-privileges/, 'worker container must disable privilege escalation');
+assert.match(startCommand, /--memory=768m/, 'worker container must be memory limited');
+
 console.log('Cloud agent worker contract: isolation flags, pairing, scoped credentials and secret handling verified.');
