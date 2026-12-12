@@ -276,6 +276,59 @@
 
 .ba-daemon__error { color: var(--blora-color-status-danger, #c33); }
 
+.ba-devices-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ba-devices-bar strong { margin-inline-end: auto; font-variant-numeric: tabular-nums; }
+.ba-connector-management [hidden],
+.ba-connector-management [data-device-feedback]:empty,
+.ba-connector-management .ba-connector-pairing__head:not(:has([data-active="true"])) { display: none !important; }
+.ba-connector-management [data-device-feedback] { color: var(--blora-color-danger, #c33); }
+.ba-connector-management .ba-connector-list { max-height: 48dvh; overflow: auto; }
+.ba-connector-card { align-items: center; overflow-wrap: anywhere; }
+.ba-connector-card[data-current="true"] {
+  border-color: var(--blora-color-action-primary-default, var(--primary));
+  background: var(--blora-color-action-primary-soft);
+}
+.ba-connector-card__actions summary { cursor: pointer; padding: 6px; font-size: 13px; }
+.ba-connector-card__actions details[open] { flex-basis: 100%; }
+.ba-connector-card__actions details[open] summary { margin-bottom: 4px; }
+.ba-connector-management pre code { font-size: 12px; letter-spacing: normal; }
+.ba-connector-management .ba-connector-pairing { overflow-wrap: anywhere; min-width: 0; }
+
+.ba-thread > * { flex-shrink: 0; }
+.ba-markdown { min-width: 0; overflow-wrap: anywhere; overflow-x: auto; }
+.ba-markdown > :first-child { margin-block-start: 0; }
+.ba-markdown > :last-child { margin-block-end: 0; }
+.ba-markdown :is(h1,h2,h3,h4,h5,h6) { margin: 1em 0 .4em; line-height: 1.35; font-weight: 650; }
+.ba-markdown h1 { font-size: 1.45em; }
+.ba-markdown h2 { font-size: 1.28em; }
+.ba-markdown h3 { font-size: 1.12em; }
+.ba-markdown :is(p,ol,ul,blockquote,table) { margin-block: .65em; }
+.ba-markdown :is(ol,ul) { padding-inline-start: 1.6em; }
+.ba-markdown ul { list-style: disc; }
+.ba-markdown ol { list-style: decimal; }
+.ba-markdown li > :is(ol,ul,p) { margin-block: .2em; }
+.ba-markdown blockquote { margin-inline: 0; padding-inline-start: .9em; border-inline-start: 3px solid currentColor; opacity: .82; }
+.ba-markdown table { border-collapse: collapse; font-size: .95em; }
+.ba-markdown :is(th,td) { text-align: start; border: 1px solid color-mix(in srgb, currentColor 22%, transparent); padding: .35em .7em; }
+.ba-markdown th { background: color-mix(in srgb, currentColor 6%, transparent); }
+.ba-markdown a { color: var(--lg-accent, var(--primary)); text-decoration: underline; text-underline-offset: .16em; }
+.ba-markdown pre { white-space: pre; overflow: auto; }
+.ba-markdown hr { border: none; border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent); }
+@media (prefers-reduced-motion: no-preference) {
+  .ba-glyph { animation: cr-fade-in 200ms ease-out both; }
+  .ba-thread details::details-content {
+    transition: opacity 140ms ease, content-visibility 140ms allow-discrete;
+    opacity: 0;
+  }
+  .ba-thread details[open]::details-content { opacity: 1; }
+  .ba-plan:not([hidden]), .ba-folder-picker__list, .ba-connector-pairing:not([hidden]) { animation: cr-fade-in 160ms ease-out; }
+}
+
 .ba-connector-management {
   display: flex;
   flex-direction: column;

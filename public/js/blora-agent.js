@@ -16,6 +16,131 @@
     return BLORA_STAR_SPINNER[step < count ? step : period - step];
   }
 
+  const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
+  const motion = () => !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  // Markdown can change the parent of previously streamed text when a delimiter closes.
+  // Keep fade deadlines by visible text offset, not by the transient HTML nodes.
+  function revealText(body, previous) {
+    const text = body.textContent;
+    const old = previous?.textContent || '';
+    let start = 0;
+    while (start < text.length && text[start] === old[start]) start++;
+    const now = performance.now();
+    const times = new Map();
+    for (const [offset, time] of previous?._fadeTimes || []) {
+      if (offset < start && time + 200 > now) times.set(offset, time);
+    }
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    let offset = 0;
+    let next = Math.max(now, ...times.values());
+    const step = Math.min(24, 320 / Math.max(1, text.length - start));
+    const floor = Math.max(0, text.length - 512);
+    const first = Math.max(floor, Math.min(start, ...times.keys()));
+    for (const node of nodes) {
+      const base = offset;
+      offset += node.length;
+      if (offset <= first) continue;
+      const fragment = document.createDocumentFragment();
+      const skip = Math.max(0, first - base);
+      if (skip) fragment.append(node.data.slice(0, skip));
+      const tail = node.data.slice(skip);
+      let pos = base + skip;
+      for (const part of segmenter ? segmenter.segment(tail) : tail) {
+        const char = part.segment ?? part;
+        if (pos >= start && char.trim()) {
+          next = Math.min(now + 320, next + step);
+          times.set(pos, next);
+        }
+        if (times.has(pos)) {
+          const span = document.createElement('span');
+          span.className = 'ba-glyph';
+          span.style.animationDelay = `${times.get(pos) - now}ms`;
+          span.textContent = char;
+          fragment.append(span);
+        } else fragment.append(char);
+        pos += char.length;
+      }
+      node.replaceWith(fragment);
+    }
+    body._fadeTimes = times;
+    if (times.size) setTimeout(() => {
+      if (!body.isConnected) return;
+      body.querySelectorAll('.ba-glyph').forEach(span => span.replaceWith(span.firstChild));
+      body.normalize();
+      delete body._fadeTimes;
+    }, 560);
+  }
+
+  function updateThread(thread, rows, live) {
+    const follow = thread.scrollHeight - thread.clientHeight - thread.scrollTop < 48;
+    const old = new Map([...thread.children].map(node => [node._rowKey, node]));
+    // The third tool wraps the first two in a group without changing their call IDs.
+    const calls = new Map([...thread.querySelectorAll('details[data-call]')]
+      .filter(node => node.dataset.call).map(node => [node.dataset.call, node.open]));
+    let cursor = thread.firstElementChild;
+    for (const [key, html, identity] of rows) {
+      let row = old.get(key);
+      const source = identity || html.replace(/ cr-fade-in"/g, '"');
+      if (!row || row._source !== source) {
+        const fresh = Dom.parseHTML(html).firstElementChild;
+        if (!fresh) continue;
+        const thought = fresh.querySelector('.ba-thinking-detail pre') || (fresh.matches('.ba-thinking-detail') && fresh.querySelector('pre'));
+        if (thought && live && motion() && !fresh.matches('.ba-activity')) revealText(thought, row?.querySelector('pre'));
+        const body = fresh.querySelector('.ba-markdown');
+        const prev = row?.querySelector('.ba-markdown');
+        if (body && prev && prev._source === body.innerHTML) body.replaceWith(prev);
+        else if (body && live && motion()) {
+          body._source = body.innerHTML;
+          revealText(body, prev);
+        } else if (body) body._source = body.innerHTML;
+        for (const tool of fresh.querySelectorAll('details[data-call]')) {
+          if (calls.has(tool.dataset.call)) {
+            tool.open = calls.get(tool.dataset.call);
+            if (tool.open && !row) fresh.open = true;
+          }
+        }
+        if (row) {
+          const details = new Map([...row.querySelectorAll('details')].map((el, i) => [el.dataset.call || i, el]));
+          fresh.querySelectorAll('details').forEach((el, i) => {
+            const last = details.get(el.dataset.call || i);
+            if (last && last.classList[0] === el.classList[0]) el.open = last.open;
+          });
+          if (row.matches('.ba-activity')) {
+            const before = row.querySelector('.ba-activity__items');
+            const after = fresh.querySelector('.ba-activity__items');
+            const items = [...after.children].map((item, i) => [item.dataset.call || `item:${i}`, item.outerHTML]);
+            updateThread(before, items, live);
+            if (!row.firstElementChild.isEqualNode(fresh.firstElementChild)) row.firstElementChild.replaceWith(fresh.firstElementChild);
+          } else if (row.matches('details') && fresh.matches('details')) {
+            if (row.dataset.status !== fresh.dataset.status && fresh.dataset.status) row.dataset.status = fresh.dataset.status;
+            row.replaceChildren(...fresh.childNodes);
+          } else {
+            if (row === cursor) cursor = fresh;
+            row.replaceWith(fresh);
+            row = fresh;
+          }
+        } else {
+          row = fresh;
+          row.classList.add('cr-fade-in');
+          const items = row.querySelector('.ba-activity__items');
+          if (items) [...items.children].forEach((item, i) => {
+            item._rowKey = item.dataset.call || `item:${i}`;
+            item._source = item.outerHTML.replace(/ cr-fade-in"/g, '"');
+          });
+        }
+        row._rowKey = key;
+        row._source = source;
+      }
+      if (row !== cursor) thread.insertBefore(row, cursor);
+      cursor = row.nextElementSibling;
+    }
+    while (cursor) { const next = cursor.nextElementSibling; cursor.remove(); cursor = next; }
+    if (follow) thread.scrollTop = thread.scrollHeight;
+  }
+
   const page = {
     bloraStar,
     localContextVersion: 0,
@@ -1169,14 +1294,14 @@
       if (!showDaemon) this.hideDaemonPanel();
       else if (panel && !panel.hidden && panel.dataset.connectorId && panel.dataset.connectorId !== this.connectorId) this.hideDaemonPanel();
       if (!host) return;
-      if (!showDaemon) {
+      const connector = this.connectorById(this.connectorId);
+      if (!showDaemon || (connector?.online && connector.supportsModelPin !== false && !this.localInterrupted)) {
         if (host._crFadeTimer) { clearTimeout(host._crFadeTimer); host._crFadeTimer = null; }
         host.classList.remove('cr-fade-out', 'cr-fade-in');
         host.hidden = true;
         host.replaceChildren();
         return;
       }
-      const connector = this.connectorById(this.connectorId);
       const wasHidden = host.hidden;
       host.hidden = false;
       host.dataset.tone = connector?.online ? 'normal' : 'danger';
@@ -1186,7 +1311,6 @@
       else if (this.localInterrupted) text = t('上次运行已中断，请人工核查本地状态后继续。');
       else if (!connector.online) text = `${connector.name} ${t('当前离线。进行中的运行会标记为中断，请人工核查后再继续。')}`;
       else if (connector.supportsModelPin === false) text = `${connector.name} ${t('已连接，但连接器版本过旧，模型切换不会生效；请重启或升级本机 Blora。')}`;
-      else text = `${connector.name} ${t('已连接，运行和审批将转发到本机 Blora。')}`;
       if (wasHidden) {
         if (host._crFadeTimer) { clearTimeout(host._crFadeTimer); host._crFadeTimer = null; }
         host.textContent = text;
@@ -1305,12 +1429,17 @@
         title: t('本地连接器'),
         width: 720,
         content: `<div class="ba-connector-management">
-          <div class="ba-connector-pairing">
-            <div class="ba-connector-pairing__head">
-              <strong>${t('配对新的电脑')}</strong>
-              <span class="ba-connector-sudo" data-sudo-state></span>
-              <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-sudo-exit hidden>${t('退出 sudo')}</button>
-            </div>
+          <div class="ba-devices-bar">
+            <strong data-device-count></strong>
+            <button type="button" class="blora-button" data-variant="outline" data-size="sm" data-refresh-devices>${t('刷新')}</button>
+            <button type="button" class="blora-button" data-variant="primary" data-size="sm" data-add-device aria-expanded="false">${t('添加设备')}</button>
+          </div>
+          <div class="ba-connector-pairing__head">
+            <span class="ba-connector-sudo" data-sudo-state></span>
+            <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-sudo-exit hidden>${t('退出 sudo')}</button>
+          </div>
+          <div role="status" data-device-feedback></div>
+          <div class="ba-connector-pairing" hidden>
             <p data-pairing-hint>${t('生成配对码前需要完成一次二次验证。')}</p>
             <div class="form-group">
               <label for="baConnectorName">${t('设备名称')}</label>
@@ -1341,18 +1470,46 @@
       element.addEventListener('blora-close', clearTimers, { once: true });
       element.querySelector('[data-connector-close]')?.addEventListener('click', () => element.close('close'));
 
+      const pairing = element.querySelector('.ba-connector-pairing');
+      const add = element.querySelector('[data-add-device]');
+      const feedback = element.querySelector('[data-device-feedback]');
+      const showForm = open => {
+        pairing.hidden = !open;
+        add.setAttribute('aria-expanded', String(open));
+        add.textContent = open ? t('收起配对') : t('添加设备');
+      };
+      add.onclick = () => {
+        showForm(pairing.hidden);
+        if (!pairing.hidden) element.querySelector('#baConnectorName').select();
+      };
       const render = () => {
-        if (!this.connectors.length) {
-          list.innerHTML = `<blora-empty title="${t('还没有连接器')}" description="${t('生成配对码后，在本机运行 blora-connector pair。')}"></blora-empty>`;
+        const devices = this.connectors.filter(device => device.status === 'active');
+        const current = device => this.runLocation === 'local' && device.id === this.connectorId;
+        const rank = device => current(device) ? 0 : device.online ? 1 : 2;
+        devices.sort((a, b) => rank(a) - rank(b));
+        element.querySelector('[data-device-count]').textContent = `${t('在线')} ${devices.filter(d => d.online).length} / ${devices.length}`;
+        if (!devices.length) {
+          setHTML(list, `<p>${t('暂无已配对设备')}</p>`);
           return;
         }
-        setHTML(list, this.connectors.map(connector => {
+        setHTML(list, devices.map(connector => {
           const rotation = connector.rotationPending
             ? `<small class="ba-connector-rotation" data-rotation-expires="${Number(new Date(connector.rotationExpiresAt).getTime()) || ''}">${t('等待新设备配对')} · ${escape(BloraStepUp.formatRemaining((Number(new Date(connector.rotationExpiresAt).getTime()) || 0) - Date.now()))}</small>`
             : '';
-          return `<article class="ba-connector-card" data-connector-id="${escape(connector.id)}">`
-            + `<div><strong>${escape(connector.name)}</strong><small>${escape(connector.tokenPrefix)} · ${connector.online ? t('在线') : t('离线')}</small>${rotation}<span class="ba-connector-online" data-online="${connector.online ? 'true' : 'false'}">${connector.status === 'active' ? (connector.online ? t('在线') : t('离线')) : t('已撤销')}</span></div>`
-            + `<div class="ba-connector-card__actions">${connector.status === 'active' ? `<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-rotate="${escape(connector.id)}">${t('轮换')}</button><button type="button" class="blora-button" data-variant="danger" data-size="sm" data-revoke="${escape(connector.id)}">${t('撤销')}</button>` : ''}</div></article>`;
+          const id = escape(connector.id);
+          const seen = connector.lastSeenAt && new Date(connector.lastSeenAt).toLocaleString();
+          const info = [connector.version, !connector.online && seen && `${t('上次连接')} ${seen}`, connector.tokenPrefix].filter(Boolean).join(' · ');
+          return `<article class="ba-connector-card" data-connector-id="${id}" data-current="${current(connector)}">
+            <div><strong>${escape(connector.name)}</strong>
+              <span class="ba-connector-online" data-online="${!!connector.online}">${connector.online ? t('在线') : t('离线')}</span>
+              <small>${escape(info)}</small>${rotation}</div>
+            <div class="ba-connector-card__actions">
+              ${current(connector) ? `<span class="blora-tag">${t('当前设备')}</span>` : connector.online ? `<button type="button" class="blora-button" data-variant="secondary" data-size="sm" data-use-device="${id}" ${this.streaming ? 'disabled' : ''}>${t('切换到此设备')}</button>` : ''}
+              <details><summary>${t('管理')}</summary>
+                <button type="button" class="blora-button" data-variant="outline" data-size="sm" data-rotate="${id}">${t('轮换')}</button>
+                <button type="button" class="blora-button" data-variant="danger" data-size="sm" data-revoke="${id}">${t('撤销')}</button>
+              </details>
+            </div></article>`;
         }).join(''));
       };
 
@@ -1400,7 +1557,7 @@
           await refreshSudo();
           return true;
         } catch (error) {
-          if (error?.code !== 'step_up_cancelled') this.appendError(error.message || t('二次验证失败'));
+          if (error?.code !== 'step_up_cancelled') feedback.textContent = error.message || t('二次验证失败');
           return false;
         }
       };
@@ -1454,6 +1611,8 @@
       };
 
       const showPairing = (data, name) => {
+        showForm(true);
+        pairing.scrollIntoView({ block: 'nearest' });
         if (resultTimer) clearInterval(resultTimer);
         if (statusTimer) clearInterval(statusTimer);
         resultTimer = null;
@@ -1478,10 +1637,17 @@
         }
       };
 
+      const refresh = element.querySelector('[data-refresh-devices]');
+      const reload = async () => {
+        refresh.disabled = true;
+        feedback.textContent = '';
+        try {
+          if (!await this.loadConnectors(true)) feedback.textContent = t('刷新失败，请重试');
+          if (!closed) render();
+        } finally { refresh.disabled = false; }
+      };
+      refresh.onclick = reload;
       render();
-      await this.loadConnectors();
-      render();
-      await refreshSudo();
 
       element.querySelector('[data-generate-pairing]')?.addEventListener('click', async () => {
         const status = resultHost();
@@ -1508,12 +1674,21 @@
       });
 
       list.addEventListener('click', async (event) => {
+        const use = event.target.closest('[data-use-device]');
+        if (use) {
+          if (this.streaming || !this.connectorById(use.dataset.useDevice)?.online) return;
+          element.close('switch');
+          await this.selectRunLocation(`local:${use.dataset.useDevice}`);
+          return;
+        }
         const revoke = event.target.closest('[data-revoke]');
         const rotate = event.target.closest('[data-rotate]');
         if (!revoke && !rotate) return;
         const id = (revoke || rotate).dataset.revoke || (revoke || rotate).dataset.rotate;
         const connector = this.connectorById(id);
-        if (!(await ensureSudo())) return;
+        if (!connector) return;
+        if (revoke && !await Dialog.confirm(t('撤销设备'), `${escape(connector.name)}：${t('连接将断开，再次使用需要重新配对。')}`, { danger: true, confirmText: t('撤销') })) return;
+        if (closed || !(await ensureSudo())) return;
         try {
           if (revoke) {
             await postWithSudo(`/api/connectors/${encodeURIComponent(id)}/revoke`, {});
@@ -1526,8 +1701,10 @@
           await this.loadConnectors();
           render();
           showPairing(data, data.name || connector?.name || defaultName);
-        } catch (error) { this.appendError(error.message); }
+        } catch (error) { feedback.textContent = error.message; }
       });
+      await Promise.all([reload(), refreshSudo()]);
+      if (!closed && add.getAttribute('aria-expanded') === 'false' && !this.connectors.some(c => c.status === 'active')) showForm(true);
     },
 
     async loadHistory() {
@@ -1800,6 +1977,7 @@
       thread.classList.remove('cr-fade-in');
       thread.classList.add('cr-fade-out');
       return new Promise(resolve => setTimeout(() => {
+        thread.replaceChildren();
         thread.classList.remove('cr-fade-out');
         resolve();
       }, 120));
@@ -1869,7 +2047,7 @@
       this.renderLocalPlan();
       const thread = document.getElementById('baThread');
       if (!thread) return;
-      if (!this.messages.length && !this.localApprovals.length && !this.localInputs.length && !this.localInterrupted) {
+      if (!this.messages.length && !this.localApprovals.length && !this.localInputs.length && !this.localInterrupted && !this.localRecap) {
         const title = this.mode === 'imagine' ? 'Imagine' : (this.mode === 'manage' ? 'Manage' : 'Chat');
         const description = this.mode === 'imagine'
           ? t('选择图像模型，描述想要的画面。')
@@ -1877,16 +2055,24 @@
         setHTML(thread, `<blora-empty title="${title}" description="${Dom.escapeHtml(description)}"></blora-empty>`);
         return;
       }
-      let html = this.messagesHtml();
-      html += this.localPendingHtml();
+      const rows = this.messageRows();
+      let html = this.localPendingHtml();
       if (this.pendingApproval && !this.messages.some(message => message.tool_call_id === this.pendingApproval.id)) {
         html += this.toolCard(this.pendingApproval.name, JSON.stringify(this.pendingApproval.arguments || {}, null, 2), true, this.pendingApproval.preview);
       }
-      setHTML(thread, html);
+      if (html) {
+        for (const card of Dom.parseHTML(html).children) {
+          const id = card.dataset.inputCard ? `input:${card.dataset.inputCard}`
+            : card.dataset.approvalCard ? `approval:${card.dataset.approvalCard}`
+              : card.hasAttribute('data-recap-card') ? 'recap' : `other:${rows.length}`;
+          const source = this.localInputs.find(input => input.inputRequestId === card.dataset.inputCard);
+          rows.push([`card:${id}`, card.outerHTML, source && JSON.stringify(source)]);
+        }
+      }
+      updateThread(thread, rows, this.streaming || this.messages.some(message => message._new));
       for (const message of this.messages) if (message._new) delete message._new;
       this._newApprovals.clear();
       this._newInputs.clear();
-      thread.scrollTop = thread.scrollHeight;
     },
 
     displayMessages() {
@@ -1922,6 +2108,10 @@
     },
 
     messagesHtml() {
+      return this.messageRows().map(([, html]) => html).join('');
+    },
+
+    messageRows() {
       // 与本机会话时间线一致：连续工具/思考折叠为摘要行，用户/助手消息作为分段边界。
       const blocks = [];
       for (const message of this.displayMessages()) {
@@ -1935,17 +2125,17 @@
         if (last && last.type === 'activity') last.items.push(message);
         else blocks.push({ type: 'activity', items: [message] });
       }
-      return blocks.map(block => (block.type === 'activity'
-        ? this.activityHtml(block.items)
-        : this.bubbleHtml(block.message))).join('');
-    },
-
-    activityHtml(items) {
-      const tools = items.filter(item => item.role === 'tool');
-      const thoughts = items.filter(item => item.role === 'reasoning');
-      if (!tools.length && thoughts.length >= 2) return this.thinkingSummaryHtml(thoughts);
-      if (tools.length >= 3) return this.toolSummaryHtml(items, tools, thoughts);
-      return items.map(item => (item.role === 'tool' ? this.localToolCard(item) : this.reasoningHtml(item))).join('');
+      return blocks.flatMap((block, i) => {
+        if (block.type === 'message') return [[`${i}:${block.message.role}`, this.bubbleHtml(block.message)]];
+        const tools = block.items.filter(item => item.role === 'tool');
+        const thoughts = block.items.filter(item => item.role === 'reasoning');
+        if (tools.length >= 3) return [[`${i}:group`, this.toolSummaryHtml(block.items, tools, thoughts)]];
+        if (!tools.length && thoughts.length >= 2) return [[`${i}:thoughts`, this.thinkingSummaryHtml(thoughts)]];
+        return block.items.map((item, j) => [
+          `${i}:${item.role}:${item.tool_call_id || j}`,
+          item.role === 'tool' ? this.localToolCard(item) : this.reasoningHtml(item),
+        ]);
+      });
     },
 
     toolEvent(message) {
@@ -2075,7 +2265,7 @@
     localQuestionHtml(item, question, index, hidden = false) {
       const kind = String(question.kind || 'text');
       const prompt = `<p class="ba-question__text"><strong>${index + 1}.</strong> ${question.header ? `<small class="ba-question__header">${Dom.escapeHtml(question.header)}</small>` : ''}${Dom.escapeHtml(question.question || '')}</p>`;
-      const wrapper = inner => `<div class="ba-question" data-question-index="${index}" data-kind="${kind}"${hidden ? ' hidden' : ''}>${inner}</div>`;
+      const wrapper = inner => `<div class="ba-question" data-question-index="${index}" data-kind="${Dom.escapeHtml(kind)}"${hidden ? ' hidden' : ''}>${inner}</div>`;
       if (kind === 'text' || kind === 'folder' || kind === 'file') {
         const placeholder = kind === 'folder'
           ? t('工作区内的文件夹路径')
@@ -2175,11 +2365,12 @@
         return this.toolCard(message.tool_name || 'tool', message.content, pending, pending ? this.pendingApproval.preview : null);
       }
       const role = message.role === 'user' ? 'user' : 'assistant';
+      const content = role === 'user' ? Dom.escapeHtml(message.content || '').replace(/\n/g, '<br>') : this.renderRich(message.content || '');
       const reasoning = message.reasoning
         ? `<details class="ba-thinking-detail"><summary><span class="ba-activity__dot ba-activity__dot--thinking" aria-hidden="true"></span><span>${t('思考')}</span></summary><pre>${Dom.escapeHtml(String(message.reasoning))}</pre></details>`
         : '';
       const attachments = role === 'user' ? this.messageAttachmentsHtml(message.attachments) : '';
-      return `<div class="ba-bubble ba-bubble--${role}${message._new ? ' cr-fade-in' : ''}">${reasoning}${this.renderRich(message.content || '')}${attachments}</div>`;
+      return `<div class="ba-bubble ba-bubble--${role}${message._new ? ' cr-fade-in' : ''}">${reasoning}<div class="ba-markdown">${content}</div>${attachments}</div>`;
     },
 
     riskLabel(flag) {
@@ -2279,7 +2470,7 @@
       const summary = this.toolSummaryLine(meta.arguments);
       const output = String(message.content || '');
       const error = typeof meta.error === 'string' ? meta.error : '';
-      return `<details class="ba-tool${message._new ? ' cr-fade-in' : ''}" data-status="${status}"${status === 'failed' ? ' open' : ''}>
+      return `<details class="ba-tool${message._new ? ' cr-fade-in' : ''}" data-call="${Dom.escapeHtml(message.tool_call_id || '')}" data-status="${status}"${status === 'failed' ? ' open' : ''}>
         <summary class="ba-tool__line">
           <span class="ba-tool__dot" aria-hidden="true"></span>
           <span class="ba-tool__name">${Dom.escapeHtml(message.tool_name || 'tool')}</span>
@@ -2334,16 +2525,15 @@
     },
 
     renderRich(text) {
-      const blocks = [];
-      let html = Dom.escapeHtml(text || '');
-      html = html.replace(/```([\s\S]*?)```/g, (_, code) => {
-        blocks.push(`<pre><code>${code.trim()}</code></pre>`);
-        return `%%BLOCK${blocks.length - 1}%%`;
-      });
-      html = html.replace(/`([^`\n]+)`/g, '<code>$1</code>');
-      html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-      html = html.replace(/\n/g, '<br>');
-      return html.replace(/%%BLOCK(\d+)%%/g, (_, index) => blocks[index]);
+      if (!window.app?._renderSafeMarkdown) return Dom.escapeHtml(text).replace(/\n/g, '<br>');
+      this._markdownCache ??= new Map();
+      if (!this._markdownCache.has(text)) {
+        const html = window.app._renderSafeMarkdown(text);
+        if (text.length > 32768) return html;
+        if (this._markdownCache.size >= 128) this._markdownCache.delete(this._markdownCache.keys().next().value);
+        this._markdownCache.set(text, html);
+      }
+      return this._markdownCache.get(text);
     },
 
     selectedModel() {
@@ -3189,7 +3379,7 @@
       const maxTokens = Number(document.getElementById('baMaxTokens')?.value || 4096);
       const thinking = document.getElementById('baThinking')?.checked !== false;
       const reasoningEffort = document.getElementById('baReasoning')?.value || 'medium';
-      this.messages.push({ role: 'user', content: text });
+      this.messages.push({ role: 'user', content: text, _new: true });
       this.messages.push({ role: 'assistant', content: '', reasoning: '' });
       this.renderThread();
       this.setStreaming(true);
