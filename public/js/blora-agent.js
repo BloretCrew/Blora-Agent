@@ -42,6 +42,7 @@
     localAssistant: '',
     localApprovals: [],
     localInputs: [],
+    pendingUserEchoes: [],
     localRecap: null,
     localPlan: null,
     _planSignature: '',
@@ -678,6 +679,7 @@
       this.localInputs = [];
       this.localRecap = null;
       this.localPlan = null;
+      this.pendingUserEchoes = [];
       this.localInterrupted = null;
       this.localReviewReady = false;
       this.localSequence = 0;
@@ -1115,6 +1117,7 @@
       this.localInputs = [];
       this.localRecap = null;
       this.localPlan = null;
+      this.pendingUserEchoes = [];
       this.localInterrupted = null;
       this.localReviewReady = false;
       this.localStopped = false;
@@ -1702,6 +1705,7 @@
       this.localInputs = [];
       this.localRecap = null;
       this.localPlan = data.plan || null;
+      this.pendingUserEchoes = [];
       const latestRun = data.latestRun;
       this.currentRequestId = latestRun?.request_id || null;
       this.currentRunId = latestRun?.run_id || null;
@@ -1749,6 +1753,7 @@
       this.localInputs = [];
       this.localRecap = null;
       this.localPlan = null;
+      this.pendingUserEchoes = [];
       this.localInterrupted = null;
       this.localReviewReady = false;
       this.localStopped = false;
@@ -2445,6 +2450,8 @@
       const input = document.getElementById('baInput');
       if (input) input.value = '';
       this.messages.push({ role: 'user', content: text, _new: true });
+      // daemon 会把同一条提示再回显一次（user.input），先登记以便去重。
+      this.pendingUserEchoes.push(text);
       const assistant = { role: 'assistant', content: '', _new: true };
       this.messages.push(assistant);
       this.localAssistant = '';
@@ -2882,8 +2889,14 @@
         const canonical = event.event || {};
         if (canonical.type === 'user.input' && typeof canonical.payload?.text === 'string') {
           const text = canonical.payload.text;
+          // CR 已经乐观地把这条提示推给用户了；daemon 回显时不要再插一条，
+          // 否则同一条消息会在会话里出现两次。
+          const echoIndex = this.pendingUserEchoes.indexOf(text);
+          if (echoIndex >= 0) {
+            this.pendingUserEchoes.splice(echoIndex, 1);
+            return;
+          }
           const last = this.messages[this.messages.length - 1];
-          // CR already pushed the prompt optimistically when sending.
           if (!(last?.role === 'user' && last.content === text)) this.messages.push({ role: 'user', content: text, _new: true });
           this.renderThread();
         } else if (canonical.type === 'assistant.delta' && typeof canonical.payload?.text === 'string') {
