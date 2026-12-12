@@ -246,6 +246,8 @@ pub fn parse_sse(
 ) -> Result<Completion> {
     let mut completion = Completion::default();
     let mut pending: Vec<PartialCall> = Vec::new();
+    let mut snapshot = Value::Null;
+    let mut refused = false;
     let mut terminated = false;
     let mut saw_chunk = false;
     for line in reader.lines() {
@@ -299,6 +301,18 @@ pub fn parse_sse(
                 terminated = true;
             }
         }
+        if let Some(message) = choice.get("message").filter(|m| m.is_object()) {
+            snapshot = message.clone();
+        }
+        for part in [choice.get("delta"), choice.get("message")]
+            .into_iter()
+            .flatten()
+        {
+            refused |= part
+                .get("refusal")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+        }
         let Some(delta) = choice.get("delta") else {
             continue;
         };
@@ -323,29 +337,27 @@ pub fn parse_sse(
         {
             on_event(StreamEvent::ReasoningComplete)?;
         }
-        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for call in calls {
-                let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                while pending.len() <= index {
-                    pending.push(PartialCall::default());
-                }
-                let slot = &mut pending[index];
-                if let Some(id) = call.get("id").and_then(Value::as_str) {
-                    // Some gateways resend the id on every chunk; assignment, never append.
-                    slot.id = id.to_owned();
-                }
-                if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
-                    slot.name = name.to_owned();
-                }
-                if let Some(arguments) = call.pointer("/function/arguments").and_then(Value::as_str)
-                {
-                    slot.arguments.push_str(arguments);
-                }
-            }
-        }
+        collect_calls(delta, &mut pending);
     }
     if !terminated && !saw_chunk {
         return Err(http::incomplete_stream("any chat completion chunk"));
+    }
+    // Some gateways send a full message after deltas, others send only the snapshot.
+    if completion.text.trim().is_empty() {
+        if let Some(text) = snapshot
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            completion.text = text.to_owned();
+            on_event(StreamEvent::TextDelta(text.to_owned()))?;
+        }
+    }
+    if refused && completion.text.trim().is_empty() {
+        return Err(BloraError::provider("模型明确拒绝了请求 (refusal)"));
+    }
+    if pending.is_empty() {
+        collect_calls(&snapshot, &mut pending);
     }
     for (index, partial) in pending.into_iter().enumerate() {
         if partial.name.is_empty() {
@@ -372,7 +384,33 @@ pub fn parse_sse(
     } else if completion.finish_reason.is_empty() {
         completion.finish_reason = "stop".to_owned();
     }
+    completion.validate_output("")?;
     Ok(completion)
+}
+
+fn collect_calls(part: &Value, pending: &mut Vec<PartialCall>) {
+    if let Some(calls) = part.get("tool_calls").and_then(Value::as_array) {
+        for (position, call) in calls.iter().enumerate() {
+            let index = call
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(position as u64) as usize;
+            while pending.len() <= index {
+                pending.push(PartialCall::default());
+            }
+            let slot = &mut pending[index];
+            if let Some(id) = call.get("id").and_then(Value::as_str) {
+                // Some gateways resend the id on every chunk; assignment, never append.
+                slot.id = id.to_owned();
+            }
+            if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
+                slot.name = name.to_owned();
+            }
+            if let Some(arguments) = call.pointer("/function/arguments").and_then(Value::as_str) {
+                slot.arguments.push_str(arguments);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -449,6 +487,75 @@ data: [DONE]\n";
         assert_eq!(completion.tool_calls[1].name, "list_dir");
         assert_eq!(completion.cached_tokens, 6);
         assert_eq!(completion.finish_reason, "tool_calls");
+    }
+
+    #[test]
+    fn regression_empty_success_is_retryable() {
+        for data in [
+            "[DONE]",
+            r#"{"usage":{"prompt_tokens":20}}"#,
+            r#"{"choices":[{"delta":{"content":" ","reasoning_content":"thinking"},"finish_reason":"stop"}]}"#,
+        ] {
+            let err = parse_sse(
+                Cursor::new(format!("data: {data}\n")),
+                &CancelToken::new(),
+                &mut |_| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(
+                crate::retry::classify(&err),
+                crate::retry::RetryClass::Retry
+            );
+        }
+    }
+
+    #[test]
+    fn regression_snapshot_fills_missing_fields_once() {
+        let snapshot = r#"data: {"choices":[{"message":{"content":"ok","tool_calls":[{"id":"a","function":{"name":"one","arguments":"{}"}},{"id":"b","function":{"name":"two","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+        for prefix in [
+            "",
+            r#"data: {"choices":[{"delta":{"content":"ok"}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"one","arguments":"{}"}},{"index":1,"id":"b","function":{"name":"two","arguments":"{}"}}]}}]}"#,
+        ] {
+            let mut events = Vec::new();
+            let result = parse_sse(
+                Cursor::new(format!("{prefix}\n{snapshot}\ndata: [DONE]\n")),
+                &CancelToken::new(),
+                &mut |e| {
+                    events.push(e);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(result.text, "ok");
+            assert_eq!(result.tool_calls.len(), 2);
+            assert_eq!(result.tool_calls[1].arguments, "{}");
+            assert_eq!(events.len(), 3);
+        }
+    }
+
+    #[test]
+    fn refusal_and_filter_are_not_empty_stream_retries() {
+        for choice in [
+            json!({"delta":{"refusal":"no"},"finish_reason":"stop"}),
+            json!({"finish_reason":"content_filter"}),
+        ] {
+            let data = format!("data: {}\n", json!({"choices":[choice]}));
+            let err =
+                parse_sse(Cursor::new(data), &CancelToken::new(), &mut |_| Ok(())).unwrap_err();
+            assert_eq!(
+                crate::retry::classify(&err),
+                crate::retry::RetryClass::Fatal
+            );
+        }
+    }
+
+    #[test]
+    fn tool_only_snapshot_is_valid_even_without_usage() {
+        let data = r#"data: {"choices":[{"message":{"content":null,"tool_calls":[{"id":"a","function":{"name":"one","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+        let result = parse_sse(Cursor::new(data), &CancelToken::new(), &mut |_| Ok(())).unwrap();
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.finish_reason, "tool_calls");
     }
 
     #[test]

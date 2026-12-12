@@ -588,6 +588,11 @@ impl Runtime {
                 ) {
                     continue;
                 }
+                if completion.text.trim().is_empty() && streamed.trim().is_empty() {
+                    let error = BloraError::provider("模型达到输出限制，未返回正文或工具调用");
+                    self.record_run_failure(session_id, &run_id, &turn_id, error.to_string())?;
+                    return Err(error);
+                }
                 match self.recap_gate(
                     session_id,
                     &run_id,

@@ -213,6 +213,27 @@ pub struct Completion {
     pub finish_reason: String,
 }
 
+impl Completion {
+    /// Some providers only deliver text via the stream callback.
+    pub fn validate_output(&self, streamed: &str) -> Result<()> {
+        if !self.tool_calls.is_empty()
+            || !self.text.trim().is_empty()
+            || !streamed.trim().is_empty()
+        {
+            return Ok(());
+        }
+        match self.finish_reason.to_ascii_lowercase().as_str() {
+            "length" | "max_tokens" | "max_output_tokens" => Ok(()),
+            "" | "stop" | "end_turn" | "tool_calls" | "tool_use" => Err(http::incomplete_stream(
+                "assistant text or tool calls (模型未返回正文或工具调用)",
+            )),
+            reason => Err(blora_types::BloraError::provider(format!(
+                "模型未返回有效内容，终止原因：{reason}"
+            ))),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum StreamEvent {
     TextDelta(String),

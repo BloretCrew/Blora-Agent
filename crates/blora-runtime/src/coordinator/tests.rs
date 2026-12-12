@@ -1244,6 +1244,144 @@ fn yolo() -> RunOptions {
 }
 
 #[test]
+fn parallel_history_survives_empty_retry_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.sqlite");
+    let runtime = Runtime::new(SqliteStore::open(&db).unwrap());
+    let id = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let batch = Completion {
+        tool_calls: ["a", "b", "c"]
+            .map(|id| ToolCall {
+                id: id.into(),
+                name: "list_dir".into(),
+                arguments: r#"{"path":"."}"#.into(),
+            })
+            .to_vec(),
+        finish_reason: "tool_calls".into(),
+        ..Default::default()
+    };
+    let recorder = Recorder::install(
+        &runtime,
+        vec![batch, text_reply("", "stop"), text_reply("done", "stop")],
+        None,
+    );
+    runtime
+        .run_foreground(&id, "list", &CancelToken::new(), &yolo())
+        .unwrap();
+    let check = |request: &CompletionRequest| {
+        let calls: Vec<_> = request
+            .messages
+            .iter()
+            .filter_map(|m| m.tool_calls.as_ref())
+            .filter(|v| !v.is_empty())
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), 3);
+        assert_eq!(
+            request
+                .messages
+                .iter()
+                .filter_map(|m| m.tool_call_id.as_deref())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+    };
+    {
+        let requests = recorder.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        check(&requests[1]);
+        check(&requests[2]);
+    }
+    let events = runtime.events(&id).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "tool.completed")
+            .count(),
+        3
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "retry.started")
+            .count(),
+        1
+    );
+    drop(runtime);
+    let reopened = Runtime::new(SqliteStore::open(&db).unwrap());
+    let recorder = Recorder::install(&reopened, vec![text_reply("follow-up", "stop")], None);
+    reopened
+        .run_foreground(&id, "continue", &CancelToken::new(), &yolo())
+        .unwrap();
+    check(&recorder.requests.lock().unwrap()[0]);
+}
+
+#[test]
+fn cancel_empty_response_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let id = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(&runtime, vec![text_reply("", "stop")], None);
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let rx = runtime.subscribe();
+    let watcher = std::thread::spawn(move || {
+        while let Ok(event) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+            if event.event_type == "retry.started" {
+                token.cancel();
+                return;
+            }
+        }
+        panic!("missing retry");
+    });
+    let _ = runtime.run_foreground(&id, "hello", &cancel, &yolo());
+    watcher.join().unwrap();
+    assert_eq!(recorder.requests.lock().unwrap().len(), 1);
+    assert!(
+        runtime
+            .events(&id)
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "run.cancelled")
+    );
+}
+
+#[test]
+fn empty_response_exhaustion_fails_run() {
+    // Keep the retry budget local to this test without mutating the shared environment.
+    if retry::max_retries() != 1 {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "coordinator::tests::empty_response_exhaustion_fails_run",
+            ])
+            .env("BLORA_MAX_RETRIES", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let id = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let attempts = retry::max_retries() as usize + 1;
+    let recorder = Recorder::install(&runtime, vec![text_reply("", "stop"); attempts], None);
+    assert!(
+        runtime
+            .run_foreground(&id, "hello", &CancelToken::new(), &yolo())
+            .is_err()
+    );
+    assert_eq!(recorder.requests.lock().unwrap().len(), attempts);
+    let events = runtime.events(&id).unwrap();
+    assert!(events.iter().any(|e| e.event_type == "run.failed"));
+    assert!(!events.iter().any(|e| e.event_type == "run.completed"));
+    let replay = runtime.replay_session(&id).unwrap();
+    assert!(replay.transcript.iter().any(|item| matches!(item,
+        TranscriptItem::System { summary, .. } if summary.starts_with("run failed:") && summary.contains("模型未返回正文或工具调用")
+    )));
+}
+
+#[test]
 fn synchronous_subagent_spawns_overlap_and_record_results_in_call_order() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
