@@ -1931,7 +1931,7 @@
           <blora-option value="false"><span data-i18n="未开通">未开通</span></blora-option>
           <blora-option value="true"><span data-i18n="已授权">已授权</span></blora-option>
         </blora-select>
-        <small style="color:var(--muted-foreground);margin-top:4px;display:block;" data-i18n="授权后还需为该用户绑定云端 Worker，并为其 API Key 选择可用模型，用户才能在 Blora Agent 使用云端运行。">授权后还需为该用户绑定云端 Worker，并为其 API Key 选择可用模型，用户才能在 Blora Agent 使用云端运行。</small>
+        <small style="color:var(--muted-foreground);margin-top:4px;display:block;" data-i18n="授权后系统会为该用户创建专属云端 Worker（独立容器与模型 Key）；停用授权会停止并回收其 Worker。">授权后系统会为该用户创建专属云端 Worker（独立容器与模型 Key）；停用授权会停止并回收其 Worker。</small>
       </div>
       <div id="editUserCloudAgentFields" style="display:grid;gap:12px;">
         <div class="form-group">
@@ -1945,6 +1945,11 @@
           <label for="editUserCloudAgentQuotaMb"><span data-i18n="工作区配额（MB）">工作区配额（MB）</span></label>
           <input type="number" id="editUserCloudAgentQuotaMb" class="input" min="0" max="65536" value="512">
           <small style="color:var(--muted-foreground);margin-top:4px;display:block;" data-i18n="该用户云端 Worker 持久工作区的最大磁盘用量。">该用户云端 Worker 持久工作区的最大磁盘用量。</small>
+        </div>
+        <div id="editUserCloudAgentStatus" style="font-size:12px;color:var(--muted-foreground);"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="editUserCloudAgentProvision" class="blora-button" data-variant="outline" data-size="sm"><span data-i18n="立即开通/重建">立即开通/重建</span></button>
+          <button type="button" id="editUserCloudAgentTeardown" class="blora-button" data-variant="outline" data-size="sm"><span data-i18n="停止并回收">停止并回收</span></button>
         </div>
       </div>
     </div>
@@ -2944,8 +2949,8 @@
   <script src="/js/admin-policies-members.js?v=refactor-20261129" defer></script>
   <script src="/js/admin-policies-exceptions.js?v=refactor-20261129" defer></script>
   <script src="/js/admin-policies-notify.js?v=refactor-20261129" defer></script>
-  <script src="/js/admin/core.js?v=cr-liquid-43" defer></script>
-  <script src="/js/admin/users.js?v=refactor-20261129" defer></script>
+  <script src="/js/admin/core.js?v=cloud-agent-1" defer></script>
+  <script src="/js/admin/users.js?v=cloud-agent-1" defer></script>
   <script src="/js/admin/models-00-list.js?v=refactor-20261129" defer></script>
   <script src="/js/admin/models-01-editor.js?v=cache-standard-20261212" defer></script>
   <script src="/js/admin/models-02-batch.js?v=cache-standard-20261212" defer></script>

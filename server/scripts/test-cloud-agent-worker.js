@@ -57,5 +57,26 @@ assert.match(read('public/pages/admin.html'), /id="editUserCloudAgentMode"/, 'ed
 assert.match(read('public/pages/admin.html'), /id="editUserCloudAgentQuotaMb"/, 'edit-user modal must expose the quota');
 assert.match(read('public/js/admin/users.js'), /_setCloudAgentFields/, 'edit-user handler must fill cloud-agent fields');
 assert.match(read('public/js/admin/users.js'), /云端 Agent/, 'user list must show the cloud-agent column');
+// 回填授权状态：旧脚本会保留上一次的选项，导致保存时把授权改回去。
+assert.match(
+  read('public/js/admin/users.js'),
+  /enabledSelect\.value = enabled \? 'true' : 'false'/,
+  'edit-user handler must restore the saved cloud-agent entitlement'
+);
+assert.match(read('public/pages/admin.html'), /admin\/users\.js\?v=cloud-agent-1/, 'admin user script must be versioned');
+assert.match(read('public/pages/admin.html'), /admin\/core\.js\?v=cloud-agent-1/, 'admin core script must be versioned');
+
+// 一键开通：保存授权即自动创建专属 Worker，停用即回收。
+const workerSource = read('server/utils/cloud-agent-workers.js');
+assert.match(workerSource, /provisionCloudWorker/, 'worker provisioning entry must exist');
+assert.match(workerSource, /teardownCloudWorker/, 'worker teardown entry must exist');
+assert.match(workerSource, /containerName\(userId\)/, 'each user must get an isolated worker container');
+assert.match(workerSource, /CREATE TABLE IF NOT EXISTS agent_cloud_workers/, 'worker state must be persisted');
+assert.doesNotMatch(workerSource, /console\.log\([^)]*apiKey\.raw/, 'worker module must not log the api key');
+assert.doesNotMatch(workerSource, /console\.log\([^)]*connector\.token/, 'worker module must not log the connector token');
+assert.match(adminUsersSource, /cloud-agent\/provision/, 'admin API must expose manual provisioning');
+assert.match(adminUsersSource, /cloud-agent\/teardown/, 'admin API must expose manual teardown');
+assert.match(adminUsersSource, /provisionCloudWorker\(Number\(userId\)/, 'saving the entitlement must provision the worker');
+assert.match(adminUsersSource, /teardownCloudWorker\(Number\(userId\)/, 'revoking the entitlement must tear the worker down');
 
 console.log('Cloud agent worker contract: isolation flags, pairing, scoped credentials and secret handling verified.');
