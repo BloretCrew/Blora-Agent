@@ -316,15 +316,11 @@
   });
 
   // Close sidebar drawer automatically when a session or rail link is tapped on mobile
-  const sidebar = document.querySelector('blora-sidebar-layout-sidebar');
-  sidebar?.addEventListener('click', (e) => {
-    if (!isMobileViewport()) return;
-    if (e.target.closest('a, blora-sidebar-nav-item, #new-session')) {
-      const layout = document.querySelector('blora-sidebar-layout');
-      if (layout?.hasAttribute('data-open')) {
-        layout.removeAttribute('data-open');
-      }
-    }
+  const sidebar = document.querySelector('#session-nav')?.closest('aside');
+  sidebar?.addEventListener('click', (event) => {
+    if (!event.target.closest('a, #new-session, #list-back')) return;
+    const toggle = document.querySelector('.blora-sidebar-layout__toggle[aria-expanded="true"]');
+    toggle?.click();
   });
 
   // Browse page rows & account sync

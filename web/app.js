@@ -390,8 +390,8 @@ function bubbleParts(kind) {
     avatar.textContent = "You";
     avatar.dataset.variant = "primary";
   } else if (kind === "assistant") {
-    author.textContent = "Blora";
-    avatar.textContent = "BA";
+    author.textContent = "Blora Agent";
+    avatar.textContent = "✦";
     avatar.dataset.variant = "info";
   } else if (kind === "routing") {
     author.textContent = "路由";
@@ -1172,39 +1172,68 @@ function renderGallery(items) {
 
 function renderSessions(sessions) {
   const group = document.querySelector("#session-list");
-  const nav = document.querySelector("#session-nav");
-  if (!group) {
-    return;
-  }
+  if (!group) return;
   const visibleSessions = sessions || [];
   state.sessionsList = visibleSessions;
-  const activeKey = state.view === "session" ? state.sessionId || "" : "";
-  const sig = visibleSessions
-    .map((s) => `${s.id}\x00${s.title || ""}\x00${s.id === activeKey ? "1" : "0"}`)
-    .join("\n");
-  if (nav) {
-    nav.setAttribute("label", "会话");
-    if (state.view === "session" && state.sessionId) {
-      nav.setAttribute("value", state.sessionId);
-    }
-  }
+  const activeKey = state.view === "session" ? state.sessionId : null;
+  const sig = JSON.stringify(visibleSessions.map(s => [s.id, s.title, s.id === activeKey, s.updated_at, s.run_status, s.workspace_path, s.preview]));
   if (group.dataset.renderSig !== sig) {
     group.dataset.renderSig = sig;
     const frag = document.createDocumentFragment();
     for (const session of visibleSessions) {
-      const link = document.createElement("blora-sidebar-nav-link");
-      link.setAttribute("label", session.title || "未命名会话");
-      link.setAttribute("value", session.id);
-      link.setAttribute("href", `#/session/${session.id}`);
-      if (session.id === activeKey) {
-        link.setAttribute("current", "");
+      const link = document.createElement("a");
+      link.href = `#/session/${encodeURIComponent(session.id)}`;
+      link.className = "chat-row";
+      if (session.id === activeKey) link.setAttribute("aria-current", "page");
+      link.dataset.status = session.run_status || "";
+      const name = document.createElement("strong");
+      name.textContent = session.title || "未命名会话";
+      link.dataset.initial = Array.from(name.textContent.trim())[0] || "B";
+      const preview = document.createElement("small");
+      preview.textContent = session.preview || session.workspace_path || session.mode;
+      const time = document.createElement("time");
+      const date = new Date(session.updated_at);
+      if (Number.isFinite(date.getTime())) {
+        time.dateTime = date.toISOString();
+        time.textContent = date.toDateString() === new Date().toDateString()
+          ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })
+          : date.toLocaleDateString([], { month: "numeric", day: "numeric" });
       }
+      link.append(name, time, preview);
       frag.append(link);
     }
     group.replaceChildren(frag);
   }
   sessionEmpty.hidden = visibleSessions.length > 0;
   if (typeof updateSessionPager === "function") updateSessionPager();
+  loadSessionPreviews(visibleSessions);
+}
+
+// The list shows the last message of each session, the way a messenger does.
+// Previews arrive separately, so the rows paint first and fill in after.
+async function loadSessionPreviews(sessions) {
+  const ids = (sessions || []).map((session) => session.id).filter(Boolean);
+  if (!ids.length) return;
+  try {
+    const response = await api("/api/sessions/previews", {
+      method: "POST",
+      body: JSON.stringify({ ids: ids.slice(0, 50) }),
+      silent: true,
+    });
+    const previews = new Map(
+      (response?.previews || []).map((item) => [item.id, item.preview])
+    );
+    if (!previews.size) return;
+    for (const row of document.querySelectorAll("#session-list .chat-row")) {
+      const id = decodeURIComponent((row.getAttribute("href") || "").split("/").pop() || "");
+      const preview = previews.get(id);
+      if (!preview) continue;
+      const target = row.querySelector("small");
+      if (target) target.textContent = preview.replace(/\s+/g, " ").trim().slice(0, 80);
+    }
+  } catch (_) {
+    /* previews are optional */
+  }
 }
 
 function updateSessionPager() {
@@ -1555,33 +1584,49 @@ async function applyRoute() {
   await refreshSessions();
 }
 
-document.addEventListener("blora-change", (event) => {
-  if (event.target?.id !== "session-nav") {
-    return;
-  }
-  const value = event.detail?.value;
-  if (!value) {
-    return;
-  }
-  if (
-    value === "tasks" ||
-    value === "approvals" ||
-    value === "workspace" ||
-    value === "settings" ||
-    value === "timeline" ||
-    value === "artifacts"
-  ) {
-    location.hash = `#/${value}`;
-    return;
-  }
-  if (value === "session") {
-    location.hash = state.sessionId ? `#/session/${state.sessionId}` : "#/session";
-    return;
-  }
-  if (value !== state.sessionId) {
-    location.hash = `#/session/${value}`;
-  }
+const syncChatName = () => { document.querySelector("#chat-name").textContent = title.textContent || "Blora"; };
+new MutationObserver(syncChatName).observe(title, { childList: true, characterData: true, subtree: true });
+syncChatName();
+document.querySelector("#chat-panel").onclick = () => document.querySelector("#toggle-right-panel").click();
+document.querySelector("#chat-stop").onclick = () => document.querySelector("#cancel-run").click();
+document.querySelector("#session-details").addEventListener("click", event => {
+  if (event.target.closest("button[data-workbench], #export-session, #archive")) event.currentTarget.hidePopover();
 });
+{
+  const tools = document.getElementById("chat-tools");
+  tools.addEventListener("beforetoggle", event => {
+    if (event.newState !== "open") return;
+    const rect = document.querySelector(".chat-plus").getBoundingClientRect();
+    tools.style.left = `${Math.max(8, rect.left - 6)}px`;
+    tools.style.bottom = `${innerHeight - rect.top + 8}px`;
+    tools.style.maxHeight = `${Math.max(100, rect.top - 20)}px`;
+  });
+  tools.addEventListener("click", event => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    tools.hidePopover();
+    if (button.dataset.insert) {
+      const box = fieldInput("#prompt") || prompt;
+      if (button.dataset.insert === "mention") {
+        box.value += (box.value && !box.value.endsWith(" ") ? " " : "") + "@";
+        renderMentions("");
+      } else {
+        if (!box.value.startsWith("/")) box.value = "/" + box.value;
+        renderSlash(box.value);
+      }
+      box.focus();
+    }
+    if (button.dataset.pick) {
+      const picker = document.createElement("input");
+      picker.type = "file";
+      picker.accept = "image/png,image/jpeg,image/webp,image/gif";
+      if (button.dataset.pick === "camera") picker.setAttribute("capture", "environment");
+      else picker.multiple = true;
+      picker.onchange = () => queueAttachments(Array.from(picker.files || []));
+      picker.click();
+    }
+  });
+}
 
 window.addEventListener("hashchange", () => {
   applyRoute().catch((error) => showAlert(error.message));
@@ -1703,13 +1748,14 @@ function setWorkOrb(running) {
 
 function setRunning(running) {
   state.running = running;
+  document.querySelector("#chat-stop").hidden = !running;
   const send = document.querySelector("#send");
   if (send) {
     send.textContent = running ? "排队发送" : currentRunMode() === "imagine" ? "生成" : "发送";
   }
   const box = fieldInput("#prompt") || prompt;
   if (box) {
-    box.placeholder = running ? "运行中，输入会在下一轮送达" : "要在这个工作区做什么？";
+    box.placeholder = running ? "运行中，输入会在下一轮送达" : "发送消息";
   }
   setWorkOrb(running);
 }
@@ -2854,9 +2900,7 @@ function paintStudio(mode) {
   }
   const box = fieldInput("#prompt") || prompt;
   if (box) {
-    box.placeholder = imagine
-      ? "描述要生成的画面。输入 / 查看命令"
-      : "要在这个工作区做什么？输入 / 查看命令";
+    box.placeholder = imagine ? "描述要生成的画面" : "发送消息";
   }
   const kicker = document.querySelector(".ba-hero__kicker");
   const hero = document.querySelector("#hero-title");

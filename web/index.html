@@ -82,26 +82,20 @@
     </section>
     <blora-sidebar-layout hidden variant="seamless" sticky label="Blora Agent" toggle-label="打开导航">
       <blora-sidebar-layout-sidebar>
-        <header class="ba-brand">
-          <span class="blora-avatar" data-size="md" data-variant="primary">BA</span>
-          <div>
-            <strong class="ba-brand__name">Blora</strong>
-            <p class="ba-brand__meta">本地 harness</p>
-          </div>
-        </header>
+        <div class="chat-list-head"><button type="button" aria-label="返回聊天" id="list-back">‹</button><strong>会话</strong>
+          <button type="button" popovertarget="session-filters" aria-label="筛选会话">≡</button>
+        </div>
         <button type="button" class="blora-button" data-variant="primary" data-icon="plus" id="new-session">
           新会话
         </button>
-        <blora-field label="搜索" name="search">
-          <input class="blora-input" id="session-search" placeholder="搜索会话" />
-        </blora-field>
-        <label class="ba-session-filter">
+        <div class="chat-search">
+          <input class="blora-input" id="session-search" aria-label="搜索会话" placeholder="搜索会话" />
+        </div>
+        <div id="session-filters" popover><label class="ba-session-filter">
           <input type="checkbox" id="show-child-sessions" />
           <span>显示子会话</span>
-        </label>
-        <blora-sidebar-nav id="session-nav" label="会话">
-          <blora-sidebar-nav-group id="session-list" label="会话"></blora-sidebar-nav-group>
-        </blora-sidebar-nav>
+        </label></div>
+        <nav id="session-nav" aria-label="会话"><div id="session-list"></div></nav>
         <blora-empty id="session-empty" title="还没有会话" description="点上方新会话开始。"></blora-empty>
         <nav class="ba-rail" aria-label="工作台">
           <a class="ba-rail__link" href="#/tasks">任务</a>
@@ -123,7 +117,7 @@
           <header class="mobile-topbar" id="mobile-topbar" aria-label="移动端导航栏">
             <div class="mobile-topbar__left">
               <button type="button" class="mobile-glass-btn" id="mobile-sessions-btn" aria-label="会话列表" title="会话列表">
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h12M4 17h16"/></svg>
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M15 4l-8 8 8 8"/></svg>
               </button>
               <button type="button" class="mobile-glass-btn mobile-back-btn" id="mobile-back-btn" aria-label="返回" hidden>
                 <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
@@ -140,7 +134,11 @@
             </div>
           </header>
           <div class="mobile-large-title" id="mobile-large-title" aria-hidden="true">Blora</div>
-          <div class="ba-header-capsules">
+          <div class="chat-heading">
+            <button type="button" class="chat-identity" popovertarget="session-details"><span id="chat-name">Blora</span></button>
+            <button type="button" id="chat-panel" aria-label="右侧面板">◧</button>
+          </div>
+          <div class="ba-header-capsules" id="session-details" popover>
           <header class="ba-toolbar liq-glass-bar">
             <div class="ba-toolbar__identity">
               <div class="ba-toolbar__top-row">
@@ -267,12 +265,15 @@
               <textarea
                 class="blora-textarea"
                 id="prompt"
-                rows="2"
-                placeholder="要在这个工作区做什么？输入 / 查看命令，@ 引用文件或会话"
+                rows="1"
+                placeholder="发送消息"
               ></textarea>
-              <div class="ba-composer__bar">
+              <button type="button" class="chat-plus" aria-label="更多操作" popovertarget="chat-tools">+</button>
+              <div id="chat-tools" popover>
+                <button type="button" data-pick="photo"><i aria-hidden="true">✿</i>照片</button>
+                <button type="button" data-pick="camera"><i aria-hidden="true">◉</i>拍照</button>
                 <input type="file" id="attach-file-input" multiple hidden />
-                <button type="button" class="blora-button" data-variant="ghost" data-size="sm" id="attach-file-btn" title="添加附件（或拖拽/粘贴图片）">📎 附件</button>
+                <button type="button" class="blora-button" data-variant="ghost" data-size="sm" id="attach-file-btn" title="添加附件（或拖拽/粘贴图片）"><i aria-hidden="true">↥</i>文件</button>
                 <label class="ba-perm ba-imagine-only" hidden>
                   <span>画幅</span>
                   <select id="imagine-aspect" class="blora-input">
@@ -310,8 +311,11 @@
                     <option value="yolo">跳过权限确认</option>
                   </select>
                 </label>
-                <button type="submit" class="blora-button" data-variant="primary" data-icon="send" id="send">发送</button>
+                <button type="button" data-insert="mention"><i aria-hidden="true">＠</i>引用工作区</button>
+                <button type="button" data-insert="slash"><i aria-hidden="true">／</i>命令</button>
               </div>
+              <button type="button" id="chat-stop" hidden aria-label="停止运行">■</button>
+                <button type="submit" class="blora-button" data-variant="primary" id="send">发送</button>
               <div class="ba-composer__meta-row">
                 <div class="ba-composer__tui-meta">
                   <button type="button" id="composer-meta-model" data-workbench="model">◈ 默认模型</button>
