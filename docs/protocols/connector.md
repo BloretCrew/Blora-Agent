@@ -15,7 +15,7 @@ This document specifies the wire protocol between a Blora local connector (`@blo
 - **Secret isolation:**
   - Blora **never** sends the local Daemon control token (`daemon.control`) or model provider API keys to CrewRouter.
   - Blora **never** collects, stores, or transmits user TOTP/2FA codes.
-  - CrewRouter **never** supplies shell commands, workspace overrides, or provider credentials to the connector. It may select an opaque workspace ID returned by `workspaces.list`/`workspaces.add`, and it may request a mode switch. `workspaces.add` accepts a path only under the daemon's configured roots (`BLORA_WORKSPACE_ROOTS` or its startup workspace); the daemon canonicalizes the path and enforces the allowlist before storing it.
+  - CrewRouter **never** supplies workspace overrides or provider credentials. Shell input is allowed only through the explicitly enabled native PTY extension (§5.18). It may select an opaque workspace ID returned by `workspaces.list`/`workspaces.add`, and it may request a mode switch. `workspaces.add` accepts a path only under the daemon's configured roots (`BLORA_WORKSPACE_ROOTS` or its startup workspace); the daemon canonicalizes the path and enforces the allowlist before storing it.
 
 ---
 
@@ -498,6 +498,23 @@ Only background jobs registered to the exact session at launch are accessible, e
 
 Both the connector `hello` and local `/health` advertise these capabilities. A fallback host must use the session-scoped daemon routes in [local-api.md](local-api.md), never substitute the legacy global process endpoints.
 
+### 5.18 Optional interactive terminal (`terminal.pty`)
+
+Only the Unix daemon's built-in connector can advertise `terminal.pty` in `hello.capabilities`, and only with **`BLORA_CONNECTOR_PTY=1`** in the daemon environment. Otherwise the methods return `unsupported_capability`. There is no HTTP endpoint or SDK fallback. Wait for successful `hello` before sending requests.
+
+**Trust boundary:** this grants interactive shell access as the daemon OS user, not a sandbox or an agent tool subject to approval modes. The session workspace is the starting directory, not a filesystem jail. CrewRouter must enforce account and connector ownership, recent second-factor verification and exclusive terminal routing on every operation and event. The daemon authenticates its paired relay, not individual browser users. Never log or persist terminal input/output; audit lifecycle metadata only.
+
+| Method | Exact params | Result |
+| --- | --- | --- |
+| `terminal.open` | `{ sessionId, cols, rows }` | `{ terminalId }` |
+| `terminal.input` | `{ sessionId, terminalId, data }` | `{ ok: true }` |
+| `terminal.resize` | `{ sessionId, terminalId, cols, rows }` | `{ ok: true }` |
+| `terminal.close` | `{ sessionId, terminalId }` | `{ ok: true }` |
+
+The daemon starts `/bin/sh -i` with a fresh allowlisted environment, setting both cwd and HOME to the validated session workspace. No command, shell, environment or directory overrides. Dimensions are integers 1–500. Input is **UTF-8 text**, 1–16384 bytes, including any desired line ending; success means queued, not executed. At most four terminals per connection, with 64 KiB pending input each. `terminal_busy` rejects a whole input when full; `terminal_limit` rejects excess opens; `terminal_unavailable` indicates a PTY failure. Malformed requests return `invalid_request`.
+
+An opaque terminal ID belongs to one WebSocket and one exact session, even for sessions sharing a directory. Unknown, closed and foreign IDs return `terminal_not_found` for valid sessions. Close, socket loss, 15 minutes without accepted input/resize or four hours total terminate the shell and release the PTY. Detached programs are not guaranteed to stop. No resume or replay on reconnect.
+
 ---
 
 ## 6. Events (Connector -> CrewRouter)
@@ -618,6 +635,15 @@ Emitted at most once per `inputRequestId`, bound to the active `runId`.
     "message": "Connector heartbeat timed out"
   }
 }
+```
+
+### 6.6 `terminal.output` and `terminal.exit`
+
+These are direct WebSocket events, independent of `events.subscribe` and session history. Send the RPC response before any resulting events. Output `data` is standard padded base64 of up to 8192 raw PTY bytes per event, not UTF-8 text. Decode each chunk independently and stream the bytes to the terminal. The daemon pumps at most eight chunks per terminal per poll and applies kernel backpressure. An exit event ends the stream after the final bounded drain, provided the socket remains connected.
+
+```json
+{"type":"event","event":"terminal.output","payload":{"sessionId":"ses_1","terminalId":"pty_abc","data":"b2sNCg=="}}
+{"type":"event","event":"terminal.exit","payload":{"sessionId":"ses_1","terminalId":"pty_abc","exitCode":0}}
 ```
 
 ---

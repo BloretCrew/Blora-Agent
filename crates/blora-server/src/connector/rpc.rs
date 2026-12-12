@@ -34,6 +34,8 @@ pub(crate) struct RpcContext {
     pub connector_name: String,
     pub subscriptions: HashMap<String, Subscription>,
     next_sub_id: u64,
+    #[cfg(unix)]
+    pub(super) terminals: Option<super::terminal::Terminals>,
 }
 
 impl RpcContext {
@@ -44,11 +46,16 @@ impl RpcContext {
             connector_name,
             subscriptions: HashMap::new(),
             next_sub_id: 1,
+            #[cfg(unix)]
+            terminals: (std::env::var_os("BLORA_CONNECTOR_PTY").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(Default::default),
         }
     }
 
     pub(crate) fn hello_params(&self) -> Value {
-        json!({
+        #[allow(unused_mut)]
+        let mut hello = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "connector": {
                 "id": self.connector_id,
@@ -75,7 +82,15 @@ impl RpcContext {
                 "heartbeatMs": HEARTBEAT_MS,
                 "requestTimeoutMs": REQUEST_TIMEOUT_MS,
             }
-        })
+        });
+        #[cfg(unix)]
+        if self.terminals.is_some() {
+            hello["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("terminal.pty"));
+        }
+        hello
     }
 
     pub(crate) fn handle_request(
@@ -93,6 +108,13 @@ impl RpcContext {
         let mut events = Vec::new();
         let res = match method {
             "hello" => Ok(self.hello_params()),
+            #[cfg(unix)]
+            "terminal.open" | "terminal.input" | "terminal.resize" | "terminal.close" => {
+                match self.terminals.as_mut() {
+                    Some(terminals) => terminals.request(&self.app, method, &params),
+                    None => Err(("unsupported_capability", "Terminal disabled".into())),
+                }
+            }
             "files.list" | "files.read" | "files.write" | "processes.list" | "processes.output"
             | "processes.kill" => self.workspace_request(method, &params),
             "ping" => Ok(json!({
@@ -1650,6 +1672,193 @@ mod workspace_tests {
         let (envelope, _) = rpc.handle_request("req_test", method, params);
         assert_eq!(envelope["ok"], false, "{envelope}");
         envelope["error"]["code"].clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_loopback_ws_orders_responses_before_events() {
+        use crate::connector::transport::{SessionOutcome, run_ws_session};
+        use std::net::TcpListener;
+        use std::time::Duration;
+        use tungstenite::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rpc = RpcContext::new(state(dir.path()), "conn_test".into(), "test".into());
+        rpc.terminals = Some(Default::default());
+        let session =
+            result(&mut rpc, "sessions.create", json!({"workspace":dir.path()}))["sessionId"]
+                .clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let client = std::thread::spawn(move || {
+            assert!(matches!(
+                run_ws_session(
+                    &url,
+                    "test",
+                    &mut rpc,
+                    &AtomicBool::new(false),
+                    &|| {},
+                    &|| {}
+                ),
+                SessionOutcome::Disconnected(_)
+            ));
+        });
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        let read = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>| -> Value {
+            serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap()
+        };
+        let send = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>, msg: Value| {
+            ws.send(Message::Text(msg.to_string().into())).unwrap()
+        };
+        let hello = read(&mut ws);
+        send(
+            &mut ws,
+            json!({"type":"response","id":hello["id"],"ok":true,"result":{}}),
+        );
+        send(
+            &mut ws,
+            json!({"type":"request","id":"req_open","method":"terminal.open","params":{"sessionId":session,"cols":80,"rows":24}}),
+        );
+        let response = read(&mut ws);
+        assert_eq!(response["id"], "req_open");
+        let terminal = &response["result"]["terminalId"];
+        assert!(terminal.is_string());
+        send(
+            &mut ws,
+            json!({"type":"request","id":"req_close","method":"terminal.close","params":{"sessionId":session,"terminalId":terminal}}),
+        );
+        let mut acknowledged = false;
+        loop {
+            let msg = read(&mut ws);
+            if msg["id"] == "req_close" {
+                assert_eq!(msg["result"], json!({"ok":true}));
+                acknowledged = true;
+            } else if msg["event"] == "terminal.exit" {
+                assert!(acknowledged);
+                assert_eq!(msg["payload"]["terminalId"], *terminal);
+                break;
+            } else {
+                assert_eq!(msg["event"], "terminal.output");
+            }
+        }
+        ws.close(None).unwrap();
+        client.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_pty_is_opt_in_scoped_and_interactive() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let mut rpc = RpcContext::new(state(dir.path()), "conn_test".into(), "test".into());
+        rpc.terminals = None;
+        let advertises = |rpc: &RpcContext| {
+            rpc.hello_params()["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("terminal.pty"))
+        };
+        assert!(!advertises(&rpc));
+        assert_eq!(
+            error_code(&mut rpc, "terminal.open", json!({})),
+            "unsupported_capability"
+        );
+        rpc.terminals = Some(Default::default());
+        assert!(advertises(&rpc));
+        let root = dir.path().join("sub");
+        std::fs::create_dir(&root).unwrap();
+        let session =
+            result(&mut rpc, "sessions.create", json!({"workspace":root}))["sessionId"].clone();
+        let other =
+            result(&mut rpc, "sessions.create", json!({"workspace":root}))["sessionId"].clone();
+        let open = json!({"sessionId":session,"cols":80,"rows":24});
+        for (key, value) in [
+            ("cols", json!(0)),
+            ("rows", json!(501)),
+            ("cwd", json!("/")),
+            ("shell", json!("sh")),
+            ("env", json!({})),
+        ] {
+            let mut bad = open.clone();
+            bad[key] = value;
+            assert_eq!(
+                error_code(&mut rpc, "terminal.open", bad),
+                "invalid_request"
+            );
+        }
+        let (response, events) = rpc.handle_request("req_open", "terminal.open", open);
+        assert!(events.is_empty());
+        assert_eq!(response["ok"], true, "{response}");
+        let id = &response["result"]["terminalId"];
+        let owner = json!({"sessionId":session,"terminalId":id});
+        let mut reconnect = RpcContext::new(rpc.app.clone(), "conn_test".into(), "test".into());
+        reconnect.terminals = Some(Default::default());
+        assert_eq!(
+            error_code(&mut reconnect, "terminal.close", owner.clone()),
+            "terminal_not_found"
+        );
+        assert_eq!(
+            error_code(
+                &mut rpc,
+                "terminal.close",
+                json!({"sessionId":other,"terminalId":id})
+            ),
+            "terminal_not_found"
+        );
+        let input = |data: &str| json!({"sessionId":session,"terminalId":id,"data":data});
+        assert_eq!(
+            error_code(&mut rpc, "terminal.input", input(&"x".repeat(16385))),
+            "invalid_request"
+        );
+        assert_eq!(
+            result(
+                &mut rpc,
+                "terminal.resize",
+                json!({"sessionId":session,"terminalId":id,"cols":97,"rows":37})
+            ),
+            json!({"ok":true})
+        );
+        assert_eq!(
+            result(
+                &mut rpc,
+                "terminal.input",
+                input("test -t 0 && pwd && stty size && printf '\\377\\001'; exit 7\n")
+            ),
+            json!({"ok":true})
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut output = Vec::new();
+        'poll: loop {
+            assert!(Instant::now() < deadline, "PTY did not exit");
+            for event in rpc.terminals.as_mut().unwrap().poll() {
+                let payload = &event["payload"];
+                assert_eq!(payload["sessionId"], session);
+                assert_eq!(payload["terminalId"], *id);
+                if event["event"] == "terminal.exit" {
+                    assert_eq!(payload["exitCode"], 7);
+                    break 'poll;
+                }
+                assert_eq!(event["event"], "terminal.output");
+                output.extend(STANDARD.decode(payload["data"].as_str().unwrap()).unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(output.windows(2).any(|w| w == [255, 1]));
+        let text = String::from_utf8_lossy(&output);
+        assert!(
+            text.contains(root.canonicalize().unwrap().to_str().unwrap()) && text.contains("37 97"),
+            "{text}"
+        );
+        assert!(rpc.terminals.as_mut().unwrap().poll().is_empty());
+        assert_eq!(
+            error_code(&mut rpc, "terminal.close", owner),
+            "terminal_not_found"
+        );
     }
 
     #[test]

@@ -5,6 +5,8 @@
 
 pub(crate) mod config;
 mod rpc;
+#[cfg(unix)]
+mod terminal;
 mod transport;
 
 use crate::{ApiError, AppState};

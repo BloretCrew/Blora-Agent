@@ -259,6 +259,15 @@ pub(crate) fn run_ws_session(
             }
         }
 
+        #[cfg(unix)]
+        if hello_acked && let Some(terminals) = rpc.terminals.as_mut() {
+            for ev in terminals.poll() {
+                if let Err(err) = ws.send(bounded_message(&ev)) {
+                    return SessionOutcome::Disconnected(format!("推送终端事件失败: {err}"));
+                }
+            }
+        }
+
         match ws.read() {
             Ok(Message::Text(text)) => {
                 let Ok(val) = serde_json::from_str::<Value>(&text) else {
@@ -288,7 +297,10 @@ pub(crate) fn run_ws_session(
                             on_heartbeat();
                         }
                     }
-                    Some("request") => {
+                    Some("request") if hello_acked => {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            return SessionOutcome::Stopped;
+                        }
                         let req_id = val.get("id").and_then(Value::as_str).unwrap_or("");
                         let method = val.get("method").and_then(Value::as_str).unwrap_or("");
                         let params = val.get("params").cloned().unwrap_or_else(|| json!({}));

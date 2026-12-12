@@ -543,6 +543,8 @@ dependencies = [
  "blora-tools",
  "blora-types",
  "chrono",
+ "nix 0.29.0",
+ "portable-pty",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -557,6 +559,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "url",
+ "uuid",
  "webpki-roots 1.0.9",
 ]
 
