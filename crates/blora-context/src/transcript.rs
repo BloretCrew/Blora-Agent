@@ -67,6 +67,8 @@ pub fn compile_transcript_with_resolver(
     let mut messages = Vec::new();
     let mut assistant_text = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
+    // Dispatch repeats the model's declarations, even after the first result flushes the batch.
+    let mut outstanding = std::collections::HashSet::new();
 
     let flush_assistant = |messages: &mut Vec<ChatMessage>,
                            assistant_text: &mut String,
@@ -90,7 +92,9 @@ pub fn compile_transcript_with_resolver(
             continue;
         };
         match payload {
+            KnownPayload::ModelRequested(_) => outstanding.clear(),
             KnownPayload::UserInput(input) => {
+                outstanding.clear();
                 flush_assistant(&mut messages, &mut assistant_text, &mut tool_calls);
                 let text = user_input_with_context(event, &input.text);
                 messages.push(message_with_attachments(
@@ -107,6 +111,13 @@ pub fn compile_transcript_with_resolver(
                 }
             }
             KnownPayload::ToolRequested(requested) => {
+                if let Some(id) = requested.call_id.as_ref().filter(|id| !id.is_empty()) {
+                    if !outstanding.insert(id.clone())
+                        && !tool_calls.iter().any(|call| &call.id == id)
+                    {
+                        continue;
+                    }
+                }
                 let call = ToolCall {
                     id: requested
                         .call_id
@@ -126,6 +137,7 @@ pub fn compile_transcript_with_resolver(
             KnownPayload::ToolOutput(output) => {
                 flush_assistant(&mut messages, &mut assistant_text, &mut tool_calls);
                 let call_id = output.call_id.unwrap_or_default();
+                outstanding.remove(&call_id);
                 messages.push(message_with_attachments(
                     "tool",
                     output.text,
