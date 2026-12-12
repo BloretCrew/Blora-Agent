@@ -86,6 +86,8 @@ use theme_dialog::{apply_theme_pref, cancel_theme_dialog, open_theme_dialog};
 pub mod usage_backend;
 mod usage_stats;
 mod view;
+mod web_access;
+mod web_settings;
 
 use dialogs::{DialogId, DialogStack};
 
@@ -424,6 +426,35 @@ fn run_main(
                 needs_redraw = true;
             }
             let session_id = sessions.get(index).map(|item| item.id.clone());
+            if let Some(dialog) = settings_dialog.as_mut() {
+                let changed = dialog.web_session != session_id;
+                if changed {
+                    dialog.web_session = session_id.clone();
+                    dialog.web_status = None;
+                    dialog.web_editor = Default::default();
+                }
+                let update = dialog.take_web_update();
+                if let Some(id) = session_id.as_ref()
+                    && (changed || update.is_some())
+                {
+                    needs_redraw = true;
+                    if let Some(runtime) = runtime {
+                        let result = match update {
+                            Some(body) => runtime.set_web_access(id, &body),
+                            None => runtime.web_access_status(id),
+                        };
+                        dialog.finish_web(result.map_err(|err| err.to_string()));
+                    } else if let Some(daemon) = &daemon {
+                        if let Err(error) = daemon_ui
+                            .dispatch(daemon, main_daemon::Command::WebStatus(id.clone(), update))
+                        {
+                            dialog.finish_web(Err(error));
+                        }
+                    } else {
+                        dialog.finish_web(Err("未连接到执行端".into()));
+                    }
+                }
+            }
             session_lifecycle::reset_session_scoped_dialogs(
                 &mut dialog_session,
                 session_id.as_ref(),

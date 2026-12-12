@@ -2479,11 +2479,18 @@ async function refreshHarnessSelect() {
   }
 }
 
+const webAccessForm = document.querySelector("#settings-web-access");
+const refreshWebAccess = webAccessForm && typeof createWebAccessPanel === "function"
+  ? createWebAccessPanel(webAccessForm, api, () => state.sessionId)
+  : null;
+
 async function refreshSettings() {
+  refreshWebAccess?.();
   await refreshPassport();
   syncSettingsControls();
   await refreshHarnessSelect();
   const info = await api("/api/settings");
+  if (refreshWebAccess) await refreshWebAccess(info.gateway);
   const provider = fieldInput("#pref-provider") || document.querySelector("#pref-provider");
   const model = fieldInput("#pref-model") || document.querySelector("#pref-model");
   if (provider) provider.value = state.session?.provider || stored("blora-provider", info.provider);

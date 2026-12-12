@@ -1783,6 +1783,38 @@ mod tests {
     }
 
     #[test]
+    fn settings_web_page_shows_controls_and_save_target() {
+        let state = SidebarState::default();
+        let mut model = sidebar_model(&[], &state);
+        let mut dialog = SettingsDialog::new(crate::web_settings::PAGE);
+        dialog.web_session = Some(blora_types::SessionId::generate());
+        dialog.finish_web(Ok(serde_json::json!({
+            "version":1, "search":"ask", "fetch":"deny", "backend":"searxng",
+            "background":false, "fallback":false, "network":"ask", "source":"workspace",
+            "diagnostic":"测试诊断"
+        })));
+        model.settings_dialog = Some(&dialog);
+        model.dialog_stack = &[DialogId::Settings];
+        let (page, hits) = sidebar_frame(120, 30, &model);
+        let text = frame_text(&page);
+        for label in [
+            "联网搜索",
+            "先询问",
+            "网页读取",
+            "SearXNG",
+            "保存到工作区",
+            "测试诊断",
+        ] {
+            assert!(text.contains(label), "{label}: {text}");
+        }
+        let (rect, _) = hits.settings_rows[crate::web_settings::SAVE];
+        assert_eq!(
+            hits.hit(rect.x, rect.y),
+            Some(Hit::SettingsRow(crate::web_settings::SAVE))
+        );
+    }
+
+    #[test]
     fn settings_page_uses_main_area_and_blocks_background() {
         let state = SidebarState::default();
         let mut model = sidebar_model(&[], &state);

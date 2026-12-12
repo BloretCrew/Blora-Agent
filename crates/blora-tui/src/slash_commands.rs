@@ -238,13 +238,38 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             *permission_mode = PermissionMode::Ask;
             SlashOutcome::Status(i18n::permission_changed(PermissionMode::Ask))
         }
-        "permissions" => SlashOutcome::Status(format!(
-            "permission={permission_mode}  network={}  exec={}  pty={}  worktree={}",
-            env_flag("BLORA_NETWORK", "0"),
-            env_flag("BLORA_EXEC", "local"),
-            env_flag("BLORA_PTY", "0"),
-            env_flag("BLORA_WORKTREE", "0"),
-        )),
+        "permissions" | "web-access" => {
+            let permissions = spec.name == "permissions";
+            let result = runtime
+                .web_access_status(session_id)
+                .map_err(|error| error.to_string())
+                .and_then(|status| {
+                    crate::web_access::run(
+                        "本地 Runtime",
+                        if permissions { "" } else { args },
+                        status,
+                        |body| {
+                            runtime
+                                .set_web_access(session_id, body)
+                                .map_err(|error| error.to_string())
+                        },
+                    )
+                })
+                .unwrap_or_else(|error| error);
+            if permissions {
+                panel(
+                    spec.name,
+                    format!(
+                        "permission={permission_mode}  exec={}  pty={}  worktree={}\n{result}",
+                        env_flag("BLORA_EXEC", "local"),
+                        env_flag("BLORA_PTY", "0"),
+                        env_flag("BLORA_WORKTREE", "0"),
+                    ),
+                )
+            } else {
+                panel(spec.name, result)
+            }
+        }
         "approvals" => match approval_backend.pending_approvals(session_id.as_str()) {
             Ok(rows) if rows.is_empty() => SlashOutcome::Status("no pending approvals".to_owned()),
             Ok(rows) => panel(

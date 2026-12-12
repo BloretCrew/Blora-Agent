@@ -155,6 +155,20 @@ impl DaemonClient {
         )
     }
 
+    pub fn web_access_status(&self, id: &str) -> Result<Value, DaemonClientError> {
+        self.get_json(&format!(
+            "/api/web-access?session={}",
+            encode_query_component(id)
+        ))
+    }
+
+    pub fn set_web_access(&self, id: &str, body: &Value) -> Result<Value, DaemonClientError> {
+        self.put_json(
+            &format!("/api/web-access?session={}", encode_query_component(id)),
+            body,
+        )
+    }
+
     pub fn settings(&self) -> Result<Value, DaemonClientError> {
         self.get_json("/api/settings")
     }

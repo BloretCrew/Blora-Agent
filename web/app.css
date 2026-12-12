@@ -779,6 +779,23 @@ details.ba-subagent__summary {
   max-width: 32rem;
 }
 
+#settings-web-access fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+#settings-web-access fieldset:not([hidden]) {
+  display: grid;
+  gap: var(--blora-space-3);
+}
+
+#settings-web-access .ba-settings__row:has(input[type="checkbox"]) {
+  grid-template-columns: 1fr auto;
+  align-items: center;
+}
+
 .ba-settings__actions {
   display: flex;
   flex-wrap: wrap;

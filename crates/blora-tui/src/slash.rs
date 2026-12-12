@@ -409,6 +409,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         "Show permission mode, network, and isolation",
         "run",
     ),
+    cmd(
+        "web-access",
+        &[],
+        "[search=ask fetch=deny backend=auto background=off fallback=off]",
+        "查看或保存当前工作区的联网权限与搜索后端",
+        "run",
+    ),
     cmd("approvals", &[], "", "List pending approvals", "run"),
     cmd(
         "model",

@@ -13,7 +13,7 @@ static MARKDOWN_BLOCK_SPACING: AtomicBool = AtomicBool::new(true);
 static HIDE_EMPTY_SESSIONS: AtomicBool = AtomicBool::new(true);
 static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
 
-pub(crate) const SETTINGS_PAGE_COUNT: usize = 4;
+pub(crate) const SETTINGS_PAGE_COUNT: usize = 5;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +100,9 @@ impl InputAction {
         if dialog.page == SETTINGS_DAEMON_PAGE {
             return self.apply_daemon(dialog);
         }
+        if dialog.page == crate::web_settings::PAGE {
+            return self.apply_web(dialog);
+        }
         let onboarding_row = |row| dialog.page == 0 && row == 4;
         match self {
             Self::Move(down) => dialog.move_selection(down, settings_page_len(dialog.page)),
@@ -116,6 +119,38 @@ impl InputAction {
             Self::Adjust(increase) => return InputOutcome::Adjust { increase },
             Self::Confirm => return InputOutcome::Saved,
             Self::Cancel => return InputOutcome::Close,
+        }
+        InputOutcome::Stay
+    }
+
+    fn apply_web(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        use crate::web_settings::{RELOAD, SAVE};
+        if dialog.web_editor.saving || dialog.web_editor.submit {
+            return InputOutcome::Stay;
+        }
+        match self {
+            Self::Move(down) => dialog.move_selection(down, RELOAD + 1),
+            Self::Cancel if dialog.web_dirty() => dialog.web_editor = Default::default(),
+            Self::Cancel => return InputOutcome::Close,
+            Self::NextPage | Self::SelectPage(_) if dialog.web_dirty() => (),
+            Self::NextPage => dialog.next_page(SETTINGS_PAGE_COUNT),
+            Self::SelectPage(page) => dialog.select_page(page, SETTINGS_PAGE_COUNT),
+            Self::Adjust(forward) => dialog.adjust_web(forward),
+            Self::SelectRow(row) if row > RELOAD => (),
+            Self::SelectRow(_) | Self::Confirm => {
+                if let Self::SelectRow(row) = self {
+                    dialog.selected = row;
+                }
+                if dialog.selected == RELOAD && dialog.web_status.is_some() {
+                    dialog.web_session = None;
+                    dialog.web_status = None;
+                    dialog.web_editor = Default::default();
+                } else if dialog.web_dirty() && (self == Self::Confirm || dialog.selected == SAVE) {
+                    dialog.web_editor.submit = true;
+                } else if dialog.selected < SAVE && self != Self::Confirm {
+                    dialog.adjust_web(true);
+                }
+            }
         }
         InputOutcome::Stay
     }
@@ -351,6 +386,7 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
     match page {
         0 => 5,
         1 => 10,
+        crate::web_settings::PAGE => crate::web_settings::ROWS,
         SETTINGS_DAEMON_PAGE => 9,
         _ => 4,
     }
@@ -359,6 +395,55 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn web_settings_are_explicit_versioned_and_workspace_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let create = |path: &std::path::Path| {
+            crate::create_session(&runtime, path, blora_types::Mode::Code, None).unwrap()
+        };
+        let session = create(dir.path());
+        let mut dialog = view::SettingsDialog::new(crate::web_settings::PAGE);
+        dialog.web_session = Some(session.clone());
+        dialog.finish_web(Ok(runtime.web_access_status(&session).unwrap()));
+        assert_eq!(dialog.web_rows(0).len(), settings_page_len(dialog.page));
+        InputAction::Adjust(false).apply(&mut dialog);
+        assert!(dialog.web_dirty());
+        assert!(dialog.take_web_update().is_none());
+        InputAction::Cancel.apply(&mut dialog);
+        assert!(!dialog.web_dirty());
+        InputAction::Adjust(true).apply(&mut dialog);
+        for row in 1..=crate::web_settings::SAVE {
+            InputAction::SelectRow(row).apply(&mut dialog);
+        }
+        let update = dialog.take_web_update().unwrap();
+        assert_eq!(
+            update,
+            serde_json::json!({"version":0,"search":"deny","fetch":"deny","backend":"hosted","background":true,"fallback":true})
+        );
+        InputAction::Confirm.apply(&mut dialog);
+        assert!(dialog.take_web_update().is_none());
+        dialog.finish_web(Ok(runtime.set_web_access(&session, &update).unwrap()));
+        assert!(dialog.web_editor.saved);
+        assert_eq!(
+            runtime.web_access_status(&create(dir.path())).unwrap()["backend"],
+            "hosted"
+        );
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(
+            runtime.web_access_status(&create(other.path())).unwrap()["backend"],
+            "auto"
+        );
+        InputAction::Move(false).apply(&mut dialog);
+        InputAction::Adjust(false).apply(&mut dialog);
+        InputAction::Confirm.apply(&mut dialog);
+        assert_eq!(dialog.take_web_update().unwrap()["version"], 1);
+        dialog.finish_web(Err("conflict".into()));
+        assert!(!dialog.web_editor.saved);
+        InputAction::SelectRow(crate::web_settings::RELOAD).apply(&mut dialog);
+        assert!(dialog.web_session.is_none());
+    }
 
     #[test]
     fn sidebar_pointer_open_commits_settings_and_stack_atomically() {

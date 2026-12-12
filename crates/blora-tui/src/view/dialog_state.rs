@@ -550,6 +550,9 @@ pub struct SettingsDialog {
     pub fullscreen: bool,
     pub minimized: bool,
     pub daemon: DaemonSettings,
+    pub(crate) web_editor: crate::web_settings::Editor,
+    pub web_session: Option<blora_types::SessionId>,
+    pub web_status: Option<Result<serde_json::Value, String>>,
     /// Row waiting for a second Enter press before a destructive action runs.
     pub daemon_confirm: Option<usize>,
 }
@@ -568,6 +571,9 @@ impl SettingsDialog {
             fullscreen: false,
             minimized: false,
             daemon: DaemonSettings::default(),
+            web_editor: Default::default(),
+            web_session: None,
+            web_status: None,
             daemon_confirm: None,
         }
     }

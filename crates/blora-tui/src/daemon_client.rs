@@ -896,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_runtime_panels_use_daemon_usage_plugins_and_settings() {
+    fn runtime_panels_use_authenticated_daemon_usage_plugins_and_settings() {
         use std::io::Write;
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -920,6 +920,14 @@ mod tests {
                     r#"{"truncated":true,"limit":1}"#,
                 ),
                 ("GET /api/plugins", r#"{"plugins":["lint"]}"#),
+                (
+                    "GET /api/web-access?session=ses_usage",
+                    r#"{"version":4,"search":"deny","fetch":"ask","backend":"auto","background":false,"fallback":false,"diagnostic":"test"}"#,
+                ),
+                (
+                    "PUT /api/web-access?session=ses_usage",
+                    r#"{"version":5,"search":"ask"}"#,
+                ),
                 (
                     "GET /api/settings",
                     r#"{"provider":"openai","model":"gpt-test","has_api_key":true,"plugins":["lint"]}"#,
@@ -946,6 +954,14 @@ mod tests {
                             .contains("authorization: bearer panel-token")
                     );
                 }
+                if path.starts_with("PUT /api/web-access") {
+                    let body: Value =
+                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    assert_eq!(
+                        body,
+                        serde_json::json!({"version":4,"search":"ask","fetch":"ask","backend":"auto","background":false,"fallback":false})
+                    );
+                }
                 if path == "POST /api/tui/preferences" {
                     let body: Value =
                         serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -969,6 +985,14 @@ mod tests {
         assert_eq!(activity.sessions[0].id, "ses_usage");
         assert!(client.usage_activity(1).is_err());
         assert_eq!(client.plugins().unwrap()["plugins"][0], "lint");
+        let status = client.web_access_status("ses_usage").unwrap();
+        let view = crate::web_access::run("daemon", "search=ask", status, |body| {
+            client
+                .set_web_access("ses_usage", body)
+                .map_err(crate::web_access::daemon_error)
+        })
+        .unwrap();
+        assert!(view.contains("v5"));
         let settings = client.settings().unwrap();
         assert_eq!(settings["provider"], "openai");
         assert_eq!(settings["has_api_key"], true);

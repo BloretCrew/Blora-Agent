@@ -63,6 +63,7 @@ pub(crate) enum Command {
     GitSync(SessionId, &'static str),
     Usage(SessionId),
     LoadSettings,
+    WebStatus(SessionId, Option<serde_json::Value>),
     DaemonStatus,
     RestartDaemon(std::path::PathBuf),
     StopDaemon {
@@ -76,6 +77,7 @@ pub(crate) enum Reply {
     CrewRouted(String, Result<String, String>),
     Panel(String),
     SettingsSnapshot(serde_json::Value),
+    WebStatus(SessionId, Result<serde_json::Value, String>),
     Exited,
     ExitRejected(String),
     RecoveryReview(SessionId, String, String),
@@ -830,6 +832,16 @@ impl Worker {
                     )?;
                     self.send(Reply::Usage(id, activity));
                 }
+                Command::WebStatus(id, update) => {
+                    let result = self.active(&id).and_then(|_| {
+                        match update {
+                            Some(body) => self.client.set_web_access(id.as_str(), &body),
+                            None => self.client.web_access_status(id.as_str()),
+                        }
+                        .map_err(crate::web_access::daemon_error)
+                    });
+                    self.send(Reply::WebStatus(id, result));
+                }
                 Command::LoadSettings => {
                     let settings = self.client.settings().map_err(text)?;
                     self.send(Reply::SettingsSnapshot(settings));
@@ -966,6 +978,29 @@ impl Worker {
                                 "未找到该记忆".into()
                             }
                         }
+                        "permissions" | "web-access" => {
+                            let status = self
+                                .client
+                                .web_access_status(id.as_str())
+                                .map_err(crate::web_access::daemon_error)?;
+                            let permissions = query == "permissions";
+                            let web = crate::web_access::run(
+                                "daemon",
+                                if permissions { "" } else { &args },
+                                status,
+                                |body| {
+                                    self.client
+                                        .set_web_access(id.as_str(), body)
+                                        .map_err(crate::web_access::daemon_error)
+                                },
+                            )
+                            .unwrap_or_else(|error| error);
+                            if permissions {
+                                format!("permission={args}\n{web}")
+                            } else {
+                                web
+                            }
+                        }
                         "settings" => format!("{}", self.client.settings().map_err(text)?),
                         "open" if !args.is_empty() => {
                             let file = self
@@ -1067,7 +1102,11 @@ impl Worker {
                             let provider = settings["provider"].as_str().unwrap_or("-");
                             let model = settings["model"].as_str().unwrap_or("-");
                             let exec = settings["exec"].as_str().unwrap_or("local");
-                            let network = settings["network"].as_bool().unwrap_or(false);
+                            let web = self.client.web_access_status(id.as_str()).ok();
+                            let network = web
+                                .as_ref()
+                                .and_then(|value| value["network"].as_str())
+                                .unwrap_or("未知");
                             let pty = settings["pty"].as_bool().unwrap_or(false);
                             let worktree = settings["worktree"].as_bool().unwrap_or(false);
                             format!(
@@ -1559,6 +1598,15 @@ impl Ui {
                 Ok(Reply::Panel(message)) => {
                     changed = true;
                     *notice = Some(message);
+                }
+                Ok(Reply::WebStatus(id, result)) => {
+                    if let Some(dialog) = settings_dialog.as_mut()
+                        && dialog.web_session.as_ref() == Some(&id)
+                        && dialog.web_status.is_none()
+                    {
+                        dialog.finish_web(result);
+                        changed = true;
+                    }
                 }
                 Ok(Reply::SettingsSnapshot(value)) => {
                     changed = true;
@@ -3147,6 +3195,9 @@ impl Ui {
                             }
                         }
                         "recovery" => id.clone().map(Command::Review),
+                        "permissions" | "policy" => id.clone().map(|id| {
+                            Command::Query(id, "permissions".into(), permission.to_string())
+                        }),
                         _ => id
                             .clone()
                             .map(|id| Command::Query(id, name.to_owned(), args.to_owned())),

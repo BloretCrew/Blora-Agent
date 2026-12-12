@@ -406,6 +406,37 @@
                 </select>
               </label>
               <p class="ba-toolbar__path" id="settings-workbench-meta"></p>
+              <form id="settings-web-access" class="ba-settings">
+                <h2 class="ba-section__title">工作区联网权限</h2>
+                <p role="status"></p>
+                <fieldset hidden disabled>
+                  <label class="ba-settings__row"><span>联网搜索</span>
+                    <select class="blora-input" name="search">
+                      <option value="inherit">继承策略</option><option value="deny">禁止</option>
+                      <option value="ask">先询问</option><option value="allow">允许</option>
+                    </select>
+                  </label>
+                  <label class="ba-settings__row"><span>网页读取</span>
+                    <select class="blora-input" name="fetch">
+                      <option value="inherit">继承策略</option><option value="deny">禁止</option>
+                      <option value="ask">先询问</option><option value="allow">允许</option>
+                    </select>
+                  </label>
+                  <label class="ba-settings__row"><span>搜索服务</span>
+                    <select class="blora-input" name="backend">
+                      <option value="auto">自动选择</option><option value="hosted">托管搜索</option>
+                      <option value="searxng">SearXNG</option><option value="tavily">Tavily</option>
+                      <option value="exa">Exa</option><option value="brave">Brave</option>
+                      <option value="anthropic">Anthropic</option><option value="responses">Responses</option>
+                    </select>
+                  </label>
+                  <label class="ba-settings__row"><span>允许后台任务联网</span><input type="checkbox" name="background" /></label>
+                  <label class="ba-settings__row"><span>自动模式下允许向备用服务发送查询</span><input type="checkbox" name="fallback" /></label>
+                  <p>保存后对当前工作区持续生效，不改变 Shell 权限，也不能覆盖宿主禁网策略。</p>
+                  <button type="submit" class="blora-button">保存联网设置</button>
+                </fieldset>
+                <button type="button" class="blora-button" data-variant="secondary" data-action="reload" hidden>重新读取</button>
+              </form>
               <h2 class="ba-section__title">外观</h2>
               <blora-field label="主题">
                 <blora-palette-picker></blora-palette-picker>
@@ -579,6 +610,7 @@
     <script src="/imagine.js"></script>
     <script src="/dialogs.js"></script>
     <script src="/commands.js"></script>
+    <script src="/web-access.js"></script>
     <script src="/app.js"></script>
     <script src="/workbench.js"></script>
     <script src="/right-panel.js"></script>

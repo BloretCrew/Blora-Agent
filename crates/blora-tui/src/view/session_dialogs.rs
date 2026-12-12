@@ -253,7 +253,7 @@ fn render_settings_body(
     hits: &mut HitMap,
 ) {
     let native_settings = i18n::tr("harness.native_settings", "Blora 原生设置");
-    let pages = ["常规", "外观", native_settings.as_str(), "Daemon"];
+    let pages = ["常规", "外观", native_settings.as_str(), "Daemon", "联网"];
     debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
     let tab_width = (tabs.width / pages.len() as u16).max(1);
     for (index, label) in pages.iter().enumerate() {
@@ -368,6 +368,7 @@ fn render_settings_body(
             ("上下文窗口".to_owned(), context_label.clone()),
             ("响应方式".to_owned(), "流式".to_owned()),
         ],
+        crate::web_settings::PAGE => dialog.web_rows(model.tick),
         _ => {
             let daemon = &dialog.daemon;
             let status = if let Some(error) = &daemon.error {
@@ -446,6 +447,9 @@ fn render_settings_body(
         if selected {
             let suffix = match (dialog.page, index) {
                 (0, 0..=1) | (1, 0..=2 | 4..=9) => Some("  ‹ ›"),
+                (crate::web_settings::PAGE, 0..=4) if matches!(dialog.web_status, Some(Ok(_))) => {
+                    Some("  ‹ ›")
+                }
                 (0, 4) => Some("  Enter ↗"),
                 (2, 0..=1) if value != "默认" => Some("  ← 重置"),
                 (3, 5..=8) if dialog.daemon.available => Some("  Enter"),
@@ -458,7 +462,15 @@ fn render_settings_body(
         frame.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
         hits.settings_rows.push((rect, index));
     }
-    let hint_text = if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
+    let hint_text = if dialog.page == crate::web_settings::PAGE {
+        if dialog.web_dirty() {
+            "←→ 修改 · Enter 保存到当前工作区 · Esc 撤销"
+        } else if dialog.selected == 4 {
+            "自动模式允许将查询发给备用服务 · ←→ 修改"
+        } else {
+            "↑↓ 选择 · ←→ 修改 · Enter 保存 · Tab 切换 · Esc 返回"
+        }
+    } else if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
         if dialog.daemon_confirm.is_some() {
             "再次 Enter 确认操作 · Esc 取消"
         } else if dialog.daemon.available {
