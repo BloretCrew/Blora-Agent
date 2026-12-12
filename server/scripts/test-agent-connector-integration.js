@@ -174,6 +174,52 @@ async function sseEvent(readerStream) {
   }
 }
 
+async function verifyDaemonPanel(binary, root, base, browser, saved, wsUrl) {
+  const workspace = path.join(root, 'workspace');
+  const config = path.join(root, 'daemon-connector.json');
+  fs.mkdirSync(workspace);
+  fs.writeFileSync(config, JSON.stringify({ ...saved, server: base, wsUrl }), { mode: 0o600 });
+  const file = '测试 #1.txt';
+  fs.writeFileSync(path.join(workspace, file), 'before');
+  const daemon = spawn(binary, ['--home', path.join(root, 'home'), '--workspace', workspace,
+    'daemon', 'start', '--bind', '127.0.0.1:0'], {
+    env: { ...process.env, BLORA_CONNECTOR_CONFIG: config }, stdio: ['pipe', 'ignore', 'inherit'],
+  });
+  const stopped = new Promise((resolve, reject) => {
+    daemon.once('error', reject);
+    daemon.once('exit', resolve);
+  });
+  const connector = async () => (await browser.get('/api/connectors')).find(item => item.id === saved.connectorId);
+  try {
+    await until(async () => (await connector())?.online, 15000, 'daemon hello');
+    const { capabilities } = await connector();
+    for (const name of ['files.read', 'files.write', 'processes.read', 'processes.kill']) assert.ok(capabilities.includes(name));
+    const create = `/api/connectors/${saved.connectorId}/sessions`;
+    const main = await browser.post(create, { title: 'Workspace' });
+    const threads = '/api/connectors/threads';
+    const prefix = `${threads}/${main.id}`;
+    assert.ok((await browser.get(`${prefix}/files`)).entries.some(entry => entry.name === file));
+    const content = `${prefix}/files/content`;
+    const read = await browser.get(`${content}?path=${encodeURIComponent(file)}`);
+    assert.equal(read.contents, 'before');
+    const update = { path: file, expectedRevision: read.revision, contents: 'after' };
+    assert.ok((await browser.put(content, update)).written);
+    await assert.rejects(browser.put(content, update), e => e.statusCode === 409 && e.code === 'revision_conflict');
+    assert.equal(fs.readFileSync(path.join(workspace, file), 'utf8'), 'after');
+    assert.deepEqual((await browser.get(`${prefix}/processes`)).processes, []);
+    const side = await browser.post(create, { kind: 'side', parentThreadId: main.id, workspaceId: main.workspaceId, mode: 'code' });
+    assert.notEqual(side.daemonSessionId, main.daemonSessionId);
+    assert.equal(side.workspaceId, main.workspaceId);
+    assert.equal((await browser.get(`${threads}?kind=side&parentThreadId=${main.id}`))[0].id, side.id);
+    assert.ok(!(await browser.get(threads)).some(item => item.id === side.id));
+  } finally {
+    if (daemon.exitCode === null) daemon.kill('SIGTERM');
+    await stopped;
+  }
+  await until(async () => !(await connector())?.online, 15000, 'daemon disconnected');
+  console.log('Real daemon: handshake, workspace edits, conflicts, processes, side thread and disconnect passed.');
+}
+
 async function main() {
   assert.equal(fs.existsSync(CLI), true, 'published connector CLI is required');
   assert.equal(fs.existsSync(SDK), true, 'published connector SDK is required');
@@ -249,6 +295,9 @@ async function main() {
     await assert.rejects(browser.post('/api/connectors/pair', { code: pairing.code, name: 'replay' }), e => e.statusCode === 401);
 
     const wsUrl = `ws://127.0.0.1:${port}/api/connectors/ws`;
+    if (process.env.BLORA_DAEMON_BIN) {
+      return await verifyDaemonPanel(process.env.BLORA_DAEMON_BIN, root, base, browser, saved, wsUrl);
+    }
     await verifyPublishedSdk(wsUrl, saved.connectorId, saved.name, saved.token, browser);
     await assert.rejects(connect(wsUrl, saved.token, '?token=leak'), e => e.statusCode === 401);
     rawWs = await connect(wsUrl, saved.token);
