@@ -168,6 +168,10 @@ pub fn search(config: &SearchConfig, query: &str, limit: usize) -> Result<Vec<Se
             })),
     };
     let response = result.map_err(|err| match err {
+        ureq::Error::Status(code @ (401 | 403), _) => BloraError::Other(format!(
+            "{} search failed with HTTP {code}：搜索服务拒绝访问，请检查凭据和账号权限",
+            config.backend.as_str()
+        )),
         ureq::Error::Status(code, response) => {
             let body: String = response
                 .into_string()
@@ -352,6 +356,9 @@ mod tests {
             endpoint: Some(base),
         };
         let err = search(&config, "q", 3).unwrap_err().to_string();
-        assert!(err.contains("HTTP 401") && err.contains("bad key"), "{err}");
+        assert!(
+            err.contains("HTTP 401") && err.contains("凭据") && !err.contains("bad key"),
+            "{err}"
+        );
     }
 }
