@@ -38,6 +38,10 @@ function containerName(userId) {
   return `cr-cloud-agent-u${userId}`;
 }
 
+function workerImage() {
+  return String(process.env.CR_CLOUD_AGENT_IMAGE || 'cr-cloud-agent:local').trim() || 'cr-cloud-agent:local';
+}
+
 function publicOrigin() {
   const configured = String(process.env.CR_PUBLIC_ORIGIN || '').trim();
   if (configured) return configured.replace(/\/+$/, '');
@@ -174,7 +178,7 @@ async function startWorkerContainer(host, root, name, quotaMb) {
     `  --env HOME=/data/home --env BLORA_HOME=/data/home --env XDG_CONFIG_HOME=/data/home/.config`,
     `  --env BLORA_CONNECTOR_CONFIG=/data/home/.config/blora/connector.json`,
     `  --memory=${memory} --cpus=1 --pids-limit=256 --cap-drop=ALL --security-opt no-new-privileges`,
-    `  cr-cloud-agent:local`,
+    `  ${workerImage()}`,
   ].join(' && ');
   return runSsh(host, command);
 }
@@ -333,6 +337,7 @@ module.exports = {
   teardownCloudWorker,
   cloudWorkerStatus,
   workerHost,
+  workerImage,
   workerRoot,
   containerName,
 };
