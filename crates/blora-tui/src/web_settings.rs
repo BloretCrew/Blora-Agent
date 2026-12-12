@@ -8,8 +8,8 @@ pub(crate) const PAGE: usize = 4;
 const PERMISSIONS: &[(&str, &str)] = &[
     ("inherit", "继承策略"),
     ("deny", "禁止"),
-    ("ask", "先询问"),
-    ("allow", "允许"),
+    ("ask", "启用 · 先询问"),
+    ("allow", "启用 · 免询问"),
 ];
 const BACKENDS: &[(&str, &str)] = &[
     ("auto", "自动选择"),

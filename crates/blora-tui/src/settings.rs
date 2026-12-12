@@ -413,8 +413,16 @@ mod input_tests {
         assert!(dialog.take_web_update().is_none());
         InputAction::Cancel.apply(&mut dialog);
         assert!(!dialog.web_dirty());
-        InputAction::Adjust(true).apply(&mut dialog);
-        for row in 1..=crate::web_settings::SAVE {
+        for row in 0..=1 {
+            dialog.selected = row;
+            if dialog.web_rows(0)[row].1 == "继承策略" {
+                InputAction::Adjust(true).apply(&mut dialog);
+            } else {
+                assert_eq!(dialog.web_rows(0)[row].1, "启用 · 先询问");
+                InputAction::Adjust(false).apply(&mut dialog);
+            }
+        }
+        for row in 2..=crate::web_settings::SAVE {
             InputAction::SelectRow(row).apply(&mut dialog);
         }
         let update = dialog.take_web_update().unwrap();
