@@ -21,6 +21,7 @@ const {
 } = require('../utils/agent-connector-security');
 const { SCOPE_CONNECTOR_MANAGE } = require('../utils/step-up');
 const { websocketUrl } = require('../utils/agent-connector-url');
+const { registerTerminals, terminalEnabled } = require('../routes/connector-terminal');
 
 const router = express.Router();
 const TERMINAL_RUN_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
@@ -395,7 +396,7 @@ router.get('/', requireAuth, async (req, res) => {
       createdAt: row.created_at,
       online: row.status === 'active' && hub.isOnline(row.id),
       version: row.status === 'active' ? hub.connectorVersion(row.id) : null,
-      capabilities: row.status === 'active' ? hub.connectorCapabilities(row.id) : [],
+      capabilities: row.status === 'active' ? hub.connectorCapabilities(row.id).filter(cap => cap !== 'terminal.pty' || terminalEnabled()) : [],
       supportsModelPin: row.status === 'active' && hub.supportsCapability(row.id, 'runs.model'),
       rotationPending: Boolean(rotation),
       rotationPairingId: rotation?.id || null,
@@ -1234,5 +1235,7 @@ router.post('/threads/:threadId/runs/:requestId/review', requireAuth, async (req
   if (!result.rows[0]) return fail(res, 409, 'review_not_required', '该运行无需核查或已被处理');
   return res.json({ reviewed: true });
 });
+
+registerTerminals(router, { hub, requireAuth, ownedThread, ownedConnector, rateLimit, fail });
 
 module.exports = router;

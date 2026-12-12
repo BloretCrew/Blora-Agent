@@ -36,6 +36,10 @@ const CONNECTOR_RELAY_METHODS = Object.freeze([
   'processes.list',
   'processes.output',
   'processes.kill',
+  'terminal.open',
+  'terminal.input',
+  'terminal.resize',
+  'terminal.close',
 ]);
 const CONNECTOR_METHODS = new Set([
   'hello',

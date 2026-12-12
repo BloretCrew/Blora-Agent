@@ -118,6 +118,7 @@ class ConnectorHub {
       lastActivity: Date.now(),
       pending: new Map(),
       subscriptions: new Map(),
+      terminals: new Map(),
       messageChain: Promise.resolve(),
       closed: false,
       alive: true,
@@ -125,6 +126,7 @@ class ConnectorHub {
     this.connections.set(connector.id, connection);
     if (existing && existing.ws !== ws) {
       existing.closed = true;
+      for (const terminal of existing.terminals?.values() || []) terminal.finish('offline');
       try { existing.ws.close(1000, 'replaced by a newer connector connection'); } catch (_) {}
     }
 
@@ -317,6 +319,9 @@ class ConnectorHub {
       return;
     }
     const payload = message.payload;
+    if (message.event === 'terminal.output' || message.event === 'terminal.exit') {
+      return connection.terminals?.get(payload.sessionId)?.receive(message.event, payload);
+    }
     if (message.event === 'run.event') return this._ingestRunEvent(connection, payload);
     if (message.event === 'run.status') return this._ingestRunStatus(connection, payload);
     if (message.event === 'approval.requested') return this._ingestApproval(connection, payload);
@@ -1048,6 +1053,7 @@ class ConnectorHub {
     const connection = this.connections.get(connectorId);
     if (!connection) return;
     connection.closed = true;
+    for (const terminal of connection.terminals?.values() || []) terminal.finish('offline');
     try { connection.ws.close(1008, reason); } catch (_) {}
   }
 
@@ -1086,6 +1092,7 @@ class ConnectorHub {
   async _onClose(connection) {
     if (connection.cleanupDone) return;
     connection.cleanupDone = true;
+    for (const terminal of connection.terminals?.values() || []) terminal.finish('offline');
     connection.closed = true;
     for (const pending of connection.pending.values()) {
       clearTimeout(pending.timer);
