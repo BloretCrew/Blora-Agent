@@ -1576,7 +1576,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-#baRightPanel :is(button, select, textarea) {
+#baRightPanel :is(button, select, textarea:not(.xterm-helper-textarea)) {
   border: 1px solid transparent;
   color: inherit;
   background: transparent;
@@ -1618,7 +1618,7 @@
   text-overflow: ellipsis;
 }
 #baRpEditor, #baRpForm { border-top: 1px solid var(--rp-border); }
-#baRightPanel textarea { resize: none; width: 100%; border-color: var(--rp-border); }
+#baRightPanel textarea:not(.xterm-helper-textarea) { resize: none; width: 100%; border-color: var(--rp-border); }
 #baRightPanel #baRpContents, #baRpOutput {
   font: 13px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
   flex: 1;
@@ -1645,3 +1645,9 @@
 }
 #baRpForm { padding: 8px; }
 #baRpForm .ba-rp-bar { justify-content: flex-end; padding: 4px 0 0; }
+
+#baRpShell { background: #111720; flex: 1; min-height: 0; padding: 6px; overflow: hidden; }
+#baRpShell .xterm { height: 100%; }
+#baRpShell:not([hidden]) ~ * { display: none; }
+#baRpShellStatus { font-size: 12px; overflow-wrap: anywhere; }
+#baRpShellBar button { background: var(--rp-highlight); }

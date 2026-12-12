@@ -92,7 +92,8 @@
   <link rel="stylesheet" href="/css/admin-policies-blora.css?v=policy-20261113">
   <link rel="stylesheet" href="/css/settings-blora.css?v=cr-liquid-27">
   <link rel="stylesheet" href="/css/sessions-blora.css?v=lg-10">
-  <link rel="stylesheet" href="/css/blora-agent.css?v=agent-motion-20261212">
+  <link rel="stylesheet" href="/vendor/xterm-5.5.0/xterm.css">
+  <link rel="stylesheet" href="/css/blora-agent.css?v=agent-pty-1">
   <link rel="stylesheet" href="/css/prompts-blora.css?v=lg-9">
   <link rel="stylesheet" href="/css/edition-badge.css?v=restore-0930-20261003">
   <script>
@@ -1242,6 +1243,12 @@
               </div>
             </section>
             <section id="baRpTerminal" role="tabpanel" aria-labelledby="baRpTab-terminal" hidden>
+              <div class="ba-rp-bar" id="baRpShellBar" hidden>
+                <button type="button" id="baRpStartShell" data-i18n="开启交互终端">开启交互终端</button>
+                <button type="button" id="baRpEndShell" hidden data-i18n="结束终端">结束终端</button>
+                <span id="baRpShellStatus" role="status"></span>
+              </div>
+              <div id="baRpShell" hidden></div>
               <div id="baRpProcesses"></div>
               <div class="ba-rp-bar"><span id="baRpStatus"></span><button type="button" id="baRpKill" data-i18n="终止" hidden>终止</button></div>
               <pre id="baRpOutput" tabindex="0" aria-label="后台进程输出"></pre>
@@ -2638,8 +2645,9 @@
   <script src="/js/app/model-library-08-batch-bind.js?v=batch-bind-20261208" defer></script>
   <script src="/js/app.js?v=refactor-20261129" defer></script>
   <script src="/js/blora-step-up.js?v=sudo-20261208" defer></script>
-  <script src="/js/ba-right-panel.js?v=agent-panel-1" defer></script>
-  <script src="/js/blora-agent.js?v=agent-motion-20261212" defer></script>
+  <script src="/js/ba-pty.js?v=1" defer></script>
+  <script src="/js/ba-right-panel.js?v=agent-pty-1" defer></script>
+  <script src="/js/blora-agent.js?v=agent-pty-1" defer></script>
   <script src="/js/plugin-runtime.js?v=restore-0930-20261003" defer></script>
   <script>
     const initializeSidebarNavigation = () => {

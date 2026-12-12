@@ -140,7 +140,13 @@
     panes[active].hidden = false;
     view = { abort: new AbortController(), base: `/threads/${enc(session.threadId)}` };
     if (active === 'files') { editor(); return task(v => list(v, directory)); }
-    if (active === 'terminal') return task(processes);
+    if (active === 'terminal') {
+      $('ShellBar').hidden = !supports('terminal.pty') || !window.BaPty;
+      if (!$('ShellBar').hidden) {
+        window.BaPty.mount({ page, connector, base: `/api/connectors${view.base}/terminal`, signal: view.abort.signal });
+      }
+      return task(processes);
+    }
     $('Messages').replaceChildren();
     $('RunStatus').textContent = '';
     $('Send').disabled = true;
@@ -470,6 +476,7 @@
   $('Refresh').onclick = refresh;
   $('Add').onchange = e => { open(e.target.value); e.target.value = ''; };
   document.addEventListener('keydown', e => {
+    if ($('Shell')?.contains?.(e.target)) return;
     if (!connector || e.isComposing || e.altKey || e.metaKey) return;
     const key = e.key.toLowerCase();
     if (e.ctrlKey && key === 'i') { e.preventDefault(); toggle(); return; }
