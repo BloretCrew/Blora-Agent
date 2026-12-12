@@ -1767,7 +1767,7 @@
         if (this.mode === 'chat' && this.runLocation === 'cloud') {
           const response = await fetch('/api/conversations', { credentials: 'same-origin' });
           this.conversations = response.ok ? await response.json() : [];
-          this.renderHistory(this.conversations, item => item.title || t('新对话'), item => item.model || '');
+          this.renderHistory(this.conversations, item => item.title || t('新对话'), item => item.preview || item.model || '');
         } else if (this.mode === 'chat' && this.runLocation === 'local') {
           // Show every session on the local daemon, not only threads created
           // through CR. Unbound daemon sessions are bound on first click.
@@ -2431,8 +2431,7 @@
       if (this.localRecap?.status === 'reviewing') {
         recapCard = `<div class="ba-recap" data-recap-card role="status"><span data-recap-star aria-hidden="true">${bloraStar(this.starTick)}</span> ${t('正在复核任务完成情况')} · ${Number(this.localRecap.cycle) || 1}</div>`;
       } else if (this.localRecap?.status === 'paused') {
-        const last = this.messages.at(-1);
-        const hasCard = last?.role === 'recap' && last.tool_calls?.status === 'paused';
+        const hasCard = this.latestRecapRow()?.tool_calls?.status === 'paused';
         recapCard = `<div class="ba-recap" data-recap-card>${hasCard ? '' : `<p>${Dom.escapeHtml(this.localRecap.neededFromUser || this.localRecap.summary)}</p>`}<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-local-recap-resume>${t('补充信息后继续')}</button></div>`;
       }
       const interrupted = this.localInterrupted ? `<article class="ba-card"><header><span>${t('运行已中断')}</span></header><p>${this.localReviewReady ? t('人工核查已记录。确认连接器恢复在线后继续。') : t('连接器已离线或运行停止，系统不会自动重试。请先在本机确认状态，再执行人工核查。')}</p><button type="button" class="blora-button" data-variant="primary" data-size="sm" data-local-review="${Dom.escapeHtml(this.localInterrupted)}">${this.localReviewReady ? t('继续运行') : t('人工核查')}</button></article>` : '';
@@ -3328,10 +3327,18 @@
       }
     },
 
+    latestRecapRow() {
+      for (let index = this.messages.length - 1; index >= 0; index -= 1) {
+        const message = this.messages[index];
+        if (message.role === 'recap') return message;
+      }
+      return null;
+    },
+
     finishRecap() {
-      const last = this.messages.at(-1);
-      this.localRecap = last?.role === 'recap' && last.tool_calls?.status === 'paused'
-        ? { ...last.tool_calls, summary: last.content } : null;
+      const row = this.latestRecapRow();
+      this.localRecap = row?.tool_calls?.status === 'paused'
+        ? { ...row.tool_calls, summary: row.content } : null;
     },
 
     async refreshLocalPending() {
