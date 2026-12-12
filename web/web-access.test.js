@@ -69,3 +69,16 @@ test("late reads cannot restore controls after gateway lockout", async () => {
   assert.ok(h.fields.hidden && h.fields.disabled);
   assert.match(h.message.textContent, /网关/);
 });
+
+test("initial workspace defaults are shown without persisting a grant", async () => {
+  const calls = [];
+  const h = harness(async (_, options) => {
+    calls.push(options.method || "GET");
+    return { ...status, version: 0, network: "ask", search: "ask", fetch: "ask", fallback: false };
+  });
+  await h.refresh(false);
+  assert.equal(h.fields.disabled, false);
+  assert.deepEqual(h.inputs.map((input) => input.type === "checkbox" ? input.checked : input.value),
+    ["ask", "ask", false, "auto", false]);
+  assert.deepEqual(calls, ["GET"]);
+});
