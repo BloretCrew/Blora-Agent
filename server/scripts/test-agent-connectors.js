@@ -22,7 +22,7 @@ function exportedHandler(dependencies = {}) {
         const express = () => {
           const routes = [];
           const api = { routes };
-          for (const method of ['get', 'post']) api[method] = (route, ...handlers) => routes.push({ method, route, handlers });
+          for (const method of ['get', 'post', 'put']) api[method] = (route, ...handlers) => routes.push({ method, route, handlers });
           router = api;
           return api;
         };
@@ -123,6 +123,7 @@ async function main() {
     let online = true;
     let runStartBarrier = null;
     const hub = { isOnline: id => online && id === 'conn_test',
+      connectorCapabilities: () => ['runs.model'],
       connectorVersion: id => id === 'conn_test' ? '27.0.0-beta.5' : null,
       supportsCapability: (id, capability) => id === 'conn_test' && capability === 'runs.model',
       watchRun: async () => null,

@@ -17,6 +17,8 @@
   }
 
   const page = {
+    bloraStar,
+    localContextVersion: 0,
     mode: 'chat',
     admin: false,
     models: [],
@@ -668,7 +670,9 @@
       this.pendingApproval = null;
       this.draftAttachments = [];
       this.threadAttachments = [];
+      this.localContextVersion++;
       this.localThreadId = null;
+      this.localSession = null;
       this.localRequestId = null;
       this.localEventAbort?.abort();
       this.localAssistant = '';
@@ -1035,11 +1039,17 @@
       return (this.connectors || []).find(item => item.id === id) || null;
     },
 
-    async loadConnectors() {
+    async loadConnectors(background = false) {
+      const previous = this.connectors;
       try {
         const response = await fetch('/api/connectors', { credentials: 'same-origin' });
-        this.connectors = response.ok ? await response.json() : [];
+        if (background && !response.ok) return;
+        const connectors = response.ok ? await response.json() : [];
+        if (background && (previous !== this.connectors || !Array.isArray(connectors))) return;
+        if (background && JSON.stringify(previous) === JSON.stringify(connectors)) return true;
+        this.connectors = connectors;
       } catch (_) {
+        if (background) return;
         this.connectors = [];
       }
       if (!Array.isArray(this.connectors)) this.connectors = [];
@@ -1051,6 +1061,7 @@
       if (!this.connectorId) this.connectorId = active.find(item => item.online)?.id || active[0]?.id || null;
       this.renderRunLocation();
       this.renderConnectorStatus();
+      return true;
     },
 
     renderRunLocation() {
@@ -1100,6 +1111,8 @@
       const local = String(value || '').startsWith('local:');
       const nextConnectorId = local ? String(value).slice(6) : null;
       if (nextConnectorId && !this.connectorById(nextConnectorId)) return this.renderRunLocation();
+      this.localContextVersion++;
+      this.localSession = null;
       this.runLocation = local ? 'local' : 'cloud';
       this.connectorId = nextConnectorId;
       this.persistRunLocation();
@@ -1140,7 +1153,14 @@
       this.renderAgentMode();
     },
 
+    syncRightPanel() {
+      const connector = this.connectorById(this.connectorId);
+      const local = this.mode === 'chat' && this.runLocation === 'local';
+      window.BaRightPanel?.sync(this, local && connector?.online ? connector : null, this.localSession, local);
+    },
+
     renderConnectorStatus() {
+      this.syncRightPanel();
       const host = document.getElementById('baConnectorStatus');
       const toggle = document.getElementById('baDaemonToggle');
       const panel = document.getElementById('baDaemonPanel');
@@ -1684,14 +1704,21 @@
     },
 
     async loadLocalThread(id) {
+      const version = ++this.localContextVersion;
       this.stopLocalEvents();
+      this.localSession = null;
+      this.syncRightPanel();
       const response = await fetch(`/api/connectors/threads/${id}`, { credentials: 'same-origin' });
+      if (version !== this.localContextVersion) return;
       if (!response.ok) return this.appendError(t('本机会话加载失败'));
       const data = await response.json();
+      if (version !== this.localContextVersion) return;
       if (data.connectorId !== this.connectorId) return this.appendError(t('该会话属于另一台电脑'));
       await this.fadeThreadOut();
+      if (version !== this.localContextVersion) return;
       this.activeId = data.id;
       this.localThreadId = data.id;
+      this.localSession = { threadId: data.id, daemonSessionId: data.daemonSessionId, workspaceId: data.workspaceId };
       this._pendingRefresh = null;
       this.messages = Array.isArray(data.messages) ? data.messages : [];
       if (data.modelId) this.setModel(data.modelId);
@@ -1744,7 +1771,9 @@
       this.pendingApproval = null;
       this.draftAttachments = [];
       this.threadAttachments = [];
+      this.localContextVersion++;
       this.localThreadId = null;
+      this.localSession = null;
       this._pendingRefresh = null;
       this.localRequestId = null;
       this.localAssistant = '';
@@ -2419,6 +2448,7 @@
 
     async ensureLocalThread(title) {
       if (this.localThreadId) return this.localThreadId;
+      const version = this.localContextVersion;
       const connector = this.connectorById(this.connectorId);
       if (!connector || !connector.online) throw new Error(t('所选连接器当前离线'));
       const body = { title: String(title || t('本机会话')).trim().slice(0, 80) || t('本机会话') };
@@ -2430,13 +2460,16 @@
         body: JSON.stringify(body),
       });
       const data = await response.json().catch(() => ({}));
+      if (version !== this.localContextVersion) throw new DOMException('Session changed', 'AbortError');
       if (!response.ok) throw new Error(data.error || t('创建本机会话失败'));
       this.localThreadId = data.id;
+      this.localSession = { threadId: data.id, daemonSessionId: data.daemonSessionId, workspaceId: data.workspaceId };
       this.activeId = data.id;
       if (data.agentMode) this.agentMode = data.agentMode;
       if (data.workspaceId) this.selectedWorkspaceId = data.workspaceId;
       this.renderAgentMode();
       this.renderWorkspaceSelection();
+      this.syncRightPanel();
       return data.id;
     },
 
@@ -2458,17 +2491,21 @@
       this.localReasoning = '';
       this.renderThread();
       this.setStreaming(true);
+      const version = this.localContextVersion;
       try {
         const threadId = await this.ensureLocalThread(text);
+        if (version !== this.localContextVersion) return;
         const requestId = `req_${crypto.randomUUID()}`;
         this.localRequestId = requestId;
         this.crRunRequestId = requestId;
         const { response, data } = await this.startLocalRunWithRecovery(threadId, requestId, text);
+        if (version !== this.localContextVersion) return;
         if (!response.ok) throw new Error(data.error || t('启动本机运行失败'));
         this.currentRunId = data.runId || null;
         this.localStopped = data.status === 'running';
         await this.connectLocalEvents(threadId, requestId);
       } catch (error) {
+        if (version !== this.localContextVersion || error.name === 'AbortError') return;
         const last = this.messages[this.messages.length - 1];
         if (last?.role === 'assistant' && !last.content) this.messages.pop();
         this.appendError(error.message || t('本机运行失败'));
@@ -2623,6 +2660,26 @@
       return outcome;
     },
 
+    async readLocalEvents(response, signal, onEvent) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = parts.pop() || '';
+        for (const part of parts) {
+          const dataLine = part.split('\n').find(line => line.startsWith('data: '));
+          if (!dataLine) continue;
+          let event;
+          try { event = JSON.parse(dataLine.slice(6)); } catch (_) { continue; }
+          if (!signal.aborted) onEvent(event);
+        }
+      }
+    },
+
     async connectLocalEvents(threadId, requestId) {
       this.stopLocalEvents();
       const abort = new AbortController();
@@ -2637,23 +2694,7 @@
           const data = await response.json().catch(() => ({}));
           throw new Error(data.error || t('事件流连接失败'));
         }
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        while (true) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          buffer += decoder.decode(chunk.value, { stream: true });
-          const parts = buffer.split('\n\n');
-          buffer = parts.pop() || '';
-          for (const part of parts) {
-            const dataLine = part.split('\n').find(line => line.startsWith('data: '));
-            if (!dataLine) continue;
-            let event;
-            try { event = JSON.parse(dataLine.slice(6)); } catch (_) { continue; }
-            this.handleLocalEvent(event, requestId);
-          }
-        }
+        await this.readLocalEvents(response, abort.signal, event => this.handleLocalEvent(event, requestId));
       } catch (error) {
         if (error.name !== 'AbortError') this.appendError(error.message || t('本地事件流中断'));
       } finally {

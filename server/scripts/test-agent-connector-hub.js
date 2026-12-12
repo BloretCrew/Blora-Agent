@@ -177,6 +177,10 @@ async function main() {
     assert.equal(hub.connectorVersion('conn_hub'), 'x');
     assert.equal(hub.supportsCapability('conn_hub', 'runs.model'), true);
     assert.equal(hub.supportsCapability('conn_hub', 'runs.missing'), false);
+    assert.ok(hub.connectorCapabilities('conn_hub').includes('runs.model'));
+    await assert.rejects(hub.request('conn_hub', 'files.write', {
+      sessionId: 'ses_hub', path: 'notes', contents: '\n'.repeat(1024 * 1024), expectedRevision: 'r1',
+    }), { status: 413, code: 'frame_too_large' });
 
     io.send({ type: 'request', id: 'ping_1', method: 'ping', params: { ts: 1 } });
     assert.deepEqual((await io.response('ping_1')).result.pong, true);

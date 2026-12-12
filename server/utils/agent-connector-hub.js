@@ -6,6 +6,7 @@ const { pool } = require('../models/database');
 const Logger = require('../logger');
 const { suspensionState } = require('./policy/suspension');
 const {
+  MAX_CONNECTOR_FRAME_BYTES,
   CONNECTOR_PROTOCOL_VERSION,
   CONNECTOR_METHODS,
   CONNECTOR_RELAY_METHODS,
@@ -79,7 +80,7 @@ class ConnectorHub {
   attach(httpServer) {
     if (!httpServer || this.wss) return;
     this.httpServer = httpServer;
-    this.wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_CONNECTOR_FRAME_BYTES });
     httpServer.on('upgrade', this._onUpgrade);
     this.heartbeatTimer = setInterval(() => this._heartbeat(), HEARTBEAT_MS);
     this.heartbeatTimer.unref?.();
@@ -194,7 +195,12 @@ class ConnectorHub {
   _send(connection, frame) {
     if (!connection || connection.closed) return false;
     if (connection.ws.readyState !== WebSocket.OPEN) return false;
-    try { connection.ws.send(JSON.stringify(frame)); return true; } catch (_) { return false; }
+    try {
+      const data = typeof frame === 'string' ? frame : JSON.stringify(frame);
+      if (Buffer.byteLength(data) > MAX_CONNECTOR_FRAME_BYTES) return false;
+      connection.ws.send(data);
+      return true;
+    } catch (_) { return false; }
   }
 
   _respond(connection, id, ok, value) {
@@ -977,6 +983,10 @@ class ConnectorHub {
     return connection?.hello && !connection.closed ? connection.connectorVersion || null : null;
   }
 
+  connectorCapabilities(connectorId) {
+    return this.isOnline(connectorId) ? Array.from(this.connections.get(connectorId).remoteCapabilities || []) : [];
+  }
+
   supportsCapability(connectorId, capability) {
     const connection = this.connections.get(connectorId);
     return !!connection?.hello && !connection.closed
@@ -996,6 +1006,10 @@ class ConnectorHub {
     }
     const id = options.id || `req_${randomUUID()}`;
     if (!isSafeId(id)) throw Object.assign(new Error('Invalid request id'), { code: 'invalid_request', status: 400 });
+    const frame = JSON.stringify({ type: 'request', id, method, params });
+    if (Buffer.byteLength(frame) > MAX_CONNECTOR_FRAME_BYTES) {
+      throw Object.assign(new Error('连接器请求过大'), { code: 'frame_too_large', status: 413 });
+    }
     const timeoutMs = Math.max(1, Math.min(Number(options.timeoutMs) || REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1019,7 +1033,7 @@ class ConnectorHub {
       }
       timer.unref?.();
       connection.pending.set(id, { resolve, reject, timer, method });
-      if (!this._send(connection, { type: 'request', id, method, params })) {
+      if (!this._send(connection, frame)) {
         clearTimeout(timer);
         connection.pending.delete(id);
         const error = new Error('连接器当前离线');

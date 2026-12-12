@@ -92,7 +92,7 @@
   <link rel="stylesheet" href="/css/admin-policies-blora.css?v=policy-20261113">
   <link rel="stylesheet" href="/css/settings-blora.css?v=cr-liquid-27">
   <link rel="stylesheet" href="/css/sessions-blora.css?v=lg-10">
-  <link rel="stylesheet" href="/css/blora-agent.css?v=cr-liquid-58">
+  <link rel="stylesheet" href="/css/blora-agent.css?v=agent-panel-1">
   <link rel="stylesheet" href="/css/prompts-blora.css?v=lg-9">
   <link rel="stylesheet" href="/css/edition-badge.css?v=restore-0930-20261003">
   <script>
@@ -1132,6 +1132,7 @@
             <span data-fluent-icon="chevron-down-16-regular" data-fluent-size="16" aria-hidden="true"></span>
           </button>
           <input type="hidden" id="baModel" name="model"><button type="button" id="baModelPicker" class="blora-button" data-variant="secondary" aria-haspopup="dialog"><span data-i18n="模型库">模型库</span></button>
+          <button type="button" id="baRightToggle" class="blora-button" data-variant="outline" data-size="sm" aria-controls="baRightPanel" aria-expanded="false" aria-keyshortcuts="Control+i" title="Ctrl+I" hidden>◧ <span data-i18n="面板">面板</span></button>
           <span id="baBalance" class="ba-balance"><span data-i18n="0 积分">0 积分</span></span>
           <button type="button" id="baHistoryToggle" class="blora-button ba-history-toggle" data-variant="ghost" data-size="icon" title="历史" data-i18n-title="历史" aria-label="历史" data-i18n-aria-label="历史">
             <span data-fluent-icon="clock-20-regular" data-fluent-size="20" aria-hidden="true"></span>
@@ -1159,6 +1160,7 @@
             <button type="button" id="baDaemonToggle" class="blora-button" data-variant="outline" data-size="sm" data-i18n-title="本机 daemon 状态" data-i18n-aria-label="本机 daemon 状态" hidden>daemon</button>
           </div>
         </div>
+        <div id="baRpNotice" role="status" hidden></div>
         <div class="ba-body">
           <aside id="baHistory" class="ba-history">
             <div class="ba-history__bar">
@@ -1211,6 +1213,47 @@
               <button type="button" id="baStop" class="blora-button" data-variant="danger" hidden><span data-i18n="停止">停止</span></button>
             </form>
           </section>
+          <div id="baRightResizer" role="separator" aria-orientation="vertical" aria-label="面板宽度" tabindex="0" hidden></div>
+          <aside id="baRightPanel" aria-label="本机面板" tabindex="-1" hidden>
+            <div class="ba-rp-bar">
+              <div id="baRpTabs" role="tablist" aria-label="已打开面板"></div>
+              <select id="baRpAdd" aria-label="打开面板">
+                <option value="">＋</option>
+                <option value="files" data-i18n="文件">文件</option>
+                <option value="terminal" data-i18n="终端">终端</option>
+                <option value="chat" data-i18n="侧聊">侧聊</option>
+              </select>
+              <button id="baRpClose" type="button" aria-label="收起面板" title="Ctrl+I">»</button>
+            </div>
+            <div class="ba-rp-bar">
+              <strong id="baRpTitle"></strong>
+              <span id="baRpStar" aria-hidden="true" hidden></span>
+              <button type="button" id="baRpRefresh" data-i18n="刷新">刷新</button>
+              <button type="button" id="baRpRemove" aria-label="关闭当前标签" title="Ctrl+W">×</button>
+            </div>
+            <div id="baRpHint" role="status" hidden></div>
+            <section id="baRpFiles" role="tabpanel" aria-labelledby="baRpTab-files" hidden>
+              <div class="ba-rp-bar"><button type="button" id="baRpUp" aria-label="上一级">↑</button><bdi id="baRpPath"></bdi></div>
+              <div id="baRpEntries"></div>
+              <div id="baRpEditor" hidden>
+                <div class="ba-rp-bar"><bdi id="baRpFilename"></bdi><button type="button" id="baRpSave" data-i18n="保存">保存</button><button type="button" id="baRpDismiss" aria-label="关闭文件">×</button></div>
+                <textarea id="baRpContents" aria-label="文件内容" wrap="off" spellcheck="false"></textarea>
+              </div>
+            </section>
+            <section id="baRpTerminal" role="tabpanel" aria-labelledby="baRpTab-terminal" hidden>
+              <div id="baRpProcesses"></div>
+              <div class="ba-rp-bar"><span id="baRpStatus"></span><button type="button" id="baRpKill" data-i18n="终止" hidden>终止</button></div>
+              <pre id="baRpOutput" tabindex="0" aria-label="后台进程输出"></pre>
+            </section>
+            <section id="baRpChat" role="tabpanel" aria-labelledby="baRpTab-chat" hidden>
+              <div id="baRpMessages" role="log"></div>
+              <div id="baRpRunStatus" role="status"></div>
+              <form id="baRpForm">
+                <textarea id="baRpPrompt" rows="3" aria-label="侧聊消息" placeholder="输入侧聊消息" data-i18n-placeholder="输入侧聊消息"></textarea>
+                <div class="ba-rp-bar"><button type="submit" id="baRpSend" data-i18n="发送">发送</button><button type="button" id="baRpStop" data-i18n="停止" hidden>停止</button></div>
+              </form>
+            </section>
+          </aside>
         </div>
       </div>
 
@@ -2593,7 +2636,8 @@
   <script src="/js/app/model-library-08-batch-bind.js?v=batch-bind-20261208" defer></script>
   <script src="/js/app.js?v=refactor-20261129" defer></script>
   <script src="/js/blora-step-up.js?v=sudo-20261208" defer></script>
-  <script src="/js/blora-agent.js?v=agent-echo-dedupe-20261212" defer></script>
+  <script src="/js/ba-right-panel.js?v=agent-panel-1" defer></script>
+  <script src="/js/blora-agent.js?v=agent-panel-1" defer></script>
   <script src="/js/plugin-runtime.js?v=restore-0930-20261003" defer></script>
   <script>
     const initializeSidebarNavigation = () => {

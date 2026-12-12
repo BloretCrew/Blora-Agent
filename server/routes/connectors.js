@@ -99,7 +99,7 @@ async function ownedThread(userId, threadId) {
   const numericId = Number(threadId);
   if (!Number.isSafeInteger(numericId) || numericId < 1) return null;
   const result = await pool.query(
-    `SELECT id, user_id, connector_id, daemon_session_id, connector_sequence, title, model_id, permission_mode, plan
+    `SELECT id, user_id, connector_id, daemon_session_id, connector_sequence, title, model_id, permission_mode, plan, mode, kind, parent_thread_id
      FROM agent_threads WHERE id = $1 AND user_id = $2`,
     [numericId, userId]
   );
@@ -110,6 +110,8 @@ function mapLocalThread(row) {
   return {
     id: row.id,
     title: row.title,
+    kind: row.kind,
+    parentThreadId: row.parent_thread_id,
     connectorId: row.connector_id,
     daemonSessionId: row.daemon_session_id,
     connectorSequence: row.connector_sequence,
@@ -122,7 +124,7 @@ function mapLocalThread(row) {
 }
 
 function connectorErrorResponse(res, error) {
-  const status = Number(error?.status) || 502;
+  const status = error?.code === 'revision_conflict' ? 409 : Number(error?.status) || 502;
   return fail(res, status, error?.code || 'connector_request_failed', status >= 500 ? '连接器请求失败' : String(error?.message || '请求失败').slice(0, 300));
 }
 
@@ -393,6 +395,7 @@ router.get('/', requireAuth, async (req, res) => {
       createdAt: row.created_at,
       online: row.status === 'active' && hub.isOnline(row.id),
       version: row.status === 'active' ? hub.connectorVersion(row.id) : null,
+      capabilities: row.status === 'active' ? hub.connectorCapabilities(row.id) : [],
       supportsModelPin: row.status === 'active' && hub.supportsCapability(row.id, 'runs.model'),
       rotationPending: Boolean(rotation),
       rotationPairingId: rotation?.id || null,
@@ -488,18 +491,78 @@ router.post('/:id/rotate', requireAuth, requireSudo(SCOPE_CONNECTOR_MANAGE, {
   });
 });
 
+async function mainThread(userId, id) {
+  if (!['string', 'number'].includes(typeof id)) return null;
+  const thread = await ownedThread(userId, id);
+  return thread?.kind === 'main' && thread.mode === 'local' && thread.connector_id
+    && isSafeId(thread.daemon_session_id) ? thread : null;
+}
+
 router.get('/threads', requireAuth, async (req, res) => {
+  const userId = userIdOf(req);
+  const { kind = 'main', parentThreadId } = req.query;
+  if (!['main', 'side'].includes(kind) || (kind === 'side') !== (parentThreadId != null)) {
+    return fail(res, 400, 'invalid_kind', '会话类型或父会话无效');
+  }
+  const parent = kind === 'side' ? await mainThread(userId, parentThreadId) : null;
+  if (kind === 'side' && !parent) return fail(res, 404, 'thread_not_found', '父会话不存在');
   const result = await pool.query(
     `SELECT t.id, t.title, t.connector_id, t.daemon_session_id, t.connector_sequence,
-            t.model_id, t.permission_mode, t.created_at, t.updated_at
+            t.model_id, t.permission_mode, t.kind, t.parent_thread_id, t.created_at, t.updated_at
      FROM agent_threads t
      JOIN agent_connectors c ON c.id = t.connector_id AND c.user_id = t.user_id
-     WHERE t.user_id = $1 AND t.mode = 'local'
+     WHERE t.user_id = $1 AND t.mode = 'local' AND t.kind = $2
+       AND t.parent_thread_id IS NOT DISTINCT FROM $3::integer
      ORDER BY t.updated_at DESC LIMIT 100`,
-    [userIdOf(req)]
+    [userId, kind, parent?.id ?? null]
   );
   return res.json(result.rows.map(mapLocalThread));
 });
+
+function threadRelay(method, capability) {
+  return async (req, res) => {
+    const userId = userIdOf(req);
+    const thread = await ownedThread(userId, req.params.threadId);
+    if (thread?.mode !== 'local' || !isSafeId(thread.daemon_session_id)) {
+      return fail(res, 404, 'thread_not_found', '会话不存在');
+    }
+    const connector = await ownedConnector(userId, thread.connector_id);
+    if (connector?.status !== 'active') return fail(res, 404, 'connector_not_found', '连接器不存在');
+    if (!hub.isOnline(connector.id)) return fail(res, 409, 'connector_offline', '连接器当前离线');
+    if (!hub.supportsCapability(connector.id, capability)) {
+      return fail(res, 409, 'unsupported_capability', '连接器版本过旧，不支持此操作');
+    }
+    const params = { sessionId: thread.daemon_session_id };
+    if (method.startsWith('files.')) {
+      const path = method === 'files.write' ? req.body?.path : req.query.path ?? '';
+      if (typeof path !== 'string' || (!path && method !== 'files.list') || path.includes('\0') || Buffer.byteLength(path) > 4096) {
+        return fail(res, 400, 'invalid_path', '文件路径无效');
+      }
+      params.path = path;
+      if (method === 'files.write') {
+        const { contents, expectedRevision } = req.body;
+        if (typeof contents !== 'string' || typeof expectedRevision !== 'string' || !expectedRevision || Buffer.byteLength(expectedRevision) > 64) {
+          return fail(res, 400, 'invalid_request', '文件内容或版本无效');
+        }
+        params.contents = contents;
+        params.expectedRevision = expectedRevision;
+      }
+    } else if (method !== 'processes.list') {
+      if (!isSafeId(req.params.processId)) return fail(res, 400, 'invalid_process', '进程标识无效');
+      params.processId = req.params.processId;
+    }
+    try {
+      return res.json(await hub.request(connector.id, method, params));
+    } catch (error) { return connectorErrorResponse(res, error); }
+  };
+}
+
+router.get('/threads/:threadId/files', requireAuth, threadRelay('files.list', 'files.read'));
+router.get('/threads/:threadId/files/content', requireAuth, threadRelay('files.read', 'files.read'));
+router.put('/threads/:threadId/files/content', requireAuth, threadRelay('files.write', 'files.write'));
+router.get('/threads/:threadId/processes', requireAuth, threadRelay('processes.list', 'processes.read'));
+router.get('/threads/:threadId/processes/:processId/output', requireAuth, threadRelay('processes.output', 'processes.read'));
+router.post('/threads/:threadId/processes/:processId/kill', requireAuth, threadRelay('processes.kill', 'processes.kill'));
 
 router.get('/threads/:threadId', requireAuth, async (req, res) => {
   const thread = await ownedThread(userIdOf(req), req.params.threadId);
@@ -618,7 +681,13 @@ router.get('/:id/sessions', requireAuth, async (req, res) => {
   if (!connector || connector.status !== 'active') return fail(res, 404, 'connector_not_found', '连接器不存在');
   try {
     const result = await hub.request(connector.id, 'sessions.list', {});
-    return res.json(result);
+    if (!Array.isArray(result?.sessions)) return fail(res, 502, 'invalid_connector_response', '连接器返回无效会话列表');
+    const side = await pool.query(
+      `SELECT daemon_session_id FROM agent_threads WHERE connector_id = $1 AND user_id = $2 AND kind = 'side'`,
+      [connector.id, userIdOf(req)]
+    );
+    const hidden = new Set(side.rows.map(row => row.daemon_session_id));
+    return res.json({ ...result, sessions: result.sessions.filter(session => !hidden.has(session.sessionId)) });
   } catch (error) { return connectorErrorResponse(res, error); }
 });
 
@@ -646,17 +715,18 @@ router.post('/:id/sessions/bind', requireAuth, async (req, res) => {
   } catch (error) { return connectorErrorResponse(res, error); }
   if (!opened?.sessionId) return fail(res, 502, 'invalid_connector_response', '连接器返回无效会话');
   const existing = await pool.query(
-    `SELECT id, title, connector_id, daemon_session_id, connector_sequence, model_id, permission_mode, created_at, updated_at
+    `SELECT id, title, connector_id, daemon_session_id, connector_sequence, model_id, permission_mode, kind, parent_thread_id, created_at, updated_at
      FROM agent_threads WHERE connector_id = $1 AND daemon_session_id = $2 AND user_id = $3 AND mode = 'local'`,
     [connector.id, sessionId, userId]
   );
   let thread = existing.rows[0];
+  if (thread?.kind === 'side') return fail(res, 409, 'session_already_bound', '该本机会话已绑定侧聊');
   let created = false;
   if (!thread) {
     thread = (await pool.query(
       `INSERT INTO agent_threads (user_id, mode, title, model_id, connector_id, daemon_session_id, connector_sequence, permission_mode)
        VALUES ($1, 'local', $2, '', $3, $4, 0, $5)
-       RETURNING id, title, connector_id, daemon_session_id, connector_sequence, model_id, permission_mode, created_at, updated_at`,
+       RETURNING id, title, connector_id, daemon_session_id, connector_sequence, model_id, permission_mode, kind, parent_thread_id, created_at, updated_at`,
       [userId, String(opened.title || '本机会话').slice(0, 200), connector.id, sessionId,
         typeof opened.permissionMode === 'string' ? opened.permissionMode : '']
     )).rows[0];
@@ -666,7 +736,7 @@ router.post('/:id/sessions/bind', requireAuth, async (req, res) => {
     await hub.importSessionHistory(connector.id, thread.id, { sessionId, after: 0, maxPages: 20 });
   } catch (_) {}
   const fresh = await pool.query(
-    `SELECT id, title, connector_id, daemon_session_id, connector_sequence, model_id, permission_mode, created_at, updated_at
+    `SELECT id, title, connector_id, daemon_session_id, connector_sequence, model_id, permission_mode, kind, parent_thread_id, created_at, updated_at
      FROM agent_threads WHERE id = $1`, [thread.id]
   );
   return res.status(created ? 201 : 200).json({
@@ -717,15 +787,28 @@ router.post('/:id/sessions', requireAuth, async (req, res) => {
   }
   const mode = req.body?.mode == null || req.body.mode === '' ? undefined : String(req.body.mode);
   if (mode !== undefined && !['code', 'work', 'agent'].includes(mode)) return fail(res, 400, 'invalid_mode', '模式无效');
+  const { kind = 'main', parentThreadId } = req.body || {};
+  if (!['main', 'side'].includes(kind) || (kind === 'side') !== (parentThreadId != null)) {
+    return fail(res, 400, 'invalid_kind', '会话类型或父会话无效');
+  }
+  const parent = kind === 'side' ? await mainThread(userId, parentThreadId) : null;
+  if (kind === 'side' && parent?.connector_id !== connector.id) return fail(res, 404, 'thread_not_found', '父会话不存在');
   let daemon;
   try {
+    if (parent) {
+      if (!workspaceId || mode !== 'code') return fail(res, 400, 'invalid_request', '侧聊需要指定工作区和代码模式');
+      const opened = await hub.request(connector.id, 'sessions.open', { sessionId: parent.daemon_session_id });
+      if (opened?.sessionId !== parent.daemon_session_id || opened.workspaceId !== workspaceId) {
+        return fail(res, 409, 'workspace_mismatch', '侧聊必须使用父会话的工作区');
+      }
+    }
     const params = {};
     if (title) params.title = title;
     if (workspaceId) params.workspaceId = workspaceId;
     if (mode) params.mode = mode;
     daemon = await hub.request(connector.id, 'sessions.create', params);
   } catch (error) { return connectorErrorResponse(res, error); }
-  if (!isSafeId(daemon?.sessionId)) return fail(res, 502, 'invalid_connector_response', '连接器返回无效会话');
+  if (!isSafeId(daemon?.sessionId) || (parent && daemon.workspaceId !== workspaceId)) return fail(res, 502, 'invalid_connector_response', '连接器返回无效会话');
   const client = await pool.connect();
   let thread;
   try {
@@ -735,18 +818,18 @@ router.post('/:id/sessions', requireAuth, async (req, res) => {
       await client.query('ROLLBACK');
       const threadId = existing.rows[0].id;
       const existingThread = await pool.query(
-        `SELECT id, title, connector_id, daemon_session_id, connector_sequence, model_id, permission_mode, created_at, updated_at
+        `SELECT id, title, connector_id, daemon_session_id, connector_sequence, model_id, permission_mode, kind, parent_thread_id, created_at, updated_at
          FROM agent_threads WHERE id = $1 AND user_id = $2 AND connector_id = $3 AND mode = 'local'`,
         [threadId, userId, connector.id]
       );
-      if (!existingThread.rows[0]) return fail(res, 409, 'session_already_bound', '该本机会话已绑定');
+      if (existingThread.rows[0]?.kind !== kind || existingThread.rows[0].parent_thread_id !== (parent?.id ?? null)) return fail(res, 409, 'session_already_bound', '该本机会话已绑定');
       return res.json({ ...mapLocalThread(existingThread.rows[0]), connector: { id: connector.id, name: connector.name },
         agentMode: daemon.mode || null, workspace: daemon.workspace || null, workspaceId: daemon.workspaceId || null });
     }
     thread = await client.query(
-      `INSERT INTO agent_threads (user_id, mode, title, model_id, connector_id, daemon_session_id, connector_sequence)
-       VALUES ($1, 'local', $2, '', $3, $4, 0) RETURNING id, title, connector_id, daemon_session_id, connector_sequence, model_id, permission_mode, created_at, updated_at`,
-      [userId, String(daemon.title || title || '本机会话').slice(0, 200), connector.id, daemon.sessionId]
+      `INSERT INTO agent_threads (user_id, mode, title, model_id, connector_id, daemon_session_id, connector_sequence, kind, parent_thread_id)
+       VALUES ($1, 'local', $2, '', $3, $4, 0, $5, $6) RETURNING id, title, connector_id, daemon_session_id, connector_sequence, model_id, permission_mode, kind, parent_thread_id, created_at, updated_at`,
+      [userId, String(daemon.title || title || '本机会话').slice(0, 200), connector.id, daemon.sessionId, kind, parent?.id ?? null]
     );
     await client.query('COMMIT');
   } catch (error) {

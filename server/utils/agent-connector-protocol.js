@@ -30,27 +30,16 @@ const CONNECTOR_RELAY_METHODS = Object.freeze([
   'workspaces.add',
   'workspaces.browse',
   'daemon.status',
+  'files.list',
+  'files.read',
+  'files.write',
+  'processes.list',
+  'processes.output',
+  'processes.kill',
 ]);
 const CONNECTOR_METHODS = new Set([
   'hello',
-  'sessions.list',
-  'sessions.create',
-  'sessions.open',
-  'sessions.permission',
-  'sessions.mode',
-  'runs.start',
-  'runs.cancel',
-  'runs.status',
-  'pending.list',
-  'approval.resolve',
-  'input.answer',
-  'events.subscribe',
-  'events.unsubscribe',
-  'events.history',
-  'workspaces.list',
-  'workspaces.add',
-  'workspaces.browse',
-  'daemon.status',
+  ...CONNECTOR_RELAY_METHODS,
   'ping',
   'pong',
 ]);
@@ -88,6 +77,7 @@ function hasCapabilities(capabilities, required = CONNECTOR_CAPABILITIES) {
 }
 
 module.exports = {
+  MAX_CONNECTOR_FRAME_BYTES: 2 * 1024 * 1024,
   SAFE_ID_RE,
   CONNECTOR_TOKEN_PREFIX,
   CONNECTOR_PROTOCOL_VERSION,

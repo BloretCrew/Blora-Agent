@@ -453,6 +453,7 @@
 }
 
 .ba-body {
+  position: relative;
   display: grid;
   grid-template-columns: 240px minmax(0, 1fr);
   gap: 12px;
@@ -1464,3 +1465,130 @@
   .lg-page.blora-agent-page .ba-attachment__meta strong { max-inline-size: 11rem; }
   .lg-page.blora-agent-page .ba-approval__table { font-size: 12px; }
 }
+
+
+/* Local workspace panel. The separator occupies the existing grid gap. */
+.ba-body.ba-rp-open:not(.ba-rp-drawer) {
+  grid-template-columns: 240px minmax(0, 1fr) var(--ba-right-width, 360px);
+}
+#baRightToggle { flex: none; white-space: nowrap; }
+#baRightResizer {
+  position: absolute;
+  inset: 0 var(--ba-right-width) 0 auto;
+  width: 12px;
+  touch-action: none;
+  cursor: col-resize;
+  z-index: 1;
+}
+#baRightResizer:is(:hover, :focus-visible)::after {
+  content: '';
+  position: absolute;
+  inset: 6px 5px;
+  background: var(--blora-color-action-primary-default);
+}
+#baRightPanel {
+  --rp-border: var(--blora-color-border, var(--border));
+  --rp-highlight: color-mix(in srgb, var(--blora-color-action-primary-default) 13%, transparent);
+  background: var(--blora-color-surface, var(--card));
+  border: 1px solid var(--rp-border);
+  border-radius: 12px;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  font-size: 14px;
+  overflow: hidden;
+}
+.ba-body.ba-rp-drawer #baRightPanel {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  border-radius: 0;
+  padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  background: var(--blora-color-surface-raised, var(--card));
+}
+.ba-rp-bar, #baRpTabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.ba-rp-bar { padding: 6px 8px; }
+#baRightPanel > .ba-rp-bar { border-bottom: 1px solid var(--rp-border); }
+#baRpTabs { flex: 1; overflow-x: auto; }
+#baRightPanel #baRpTabs button { padding-inline: 5px; font-size: 13px; }
+#baRpTitle, #baRightPanel bdi, #baRpStatus {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#baRightPanel :is(button, select, textarea) {
+  border: 1px solid transparent;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  padding: 6px 8px;
+  border-radius: 7px;
+  box-sizing: border-box;
+}
+#baRightPanel :is(button, select) { cursor: pointer; flex: none; white-space: nowrap; }
+#baRightPanel :is(button:hover:not(:disabled), [aria-selected=true], [aria-pressed=true], #baRpSend, #baRpSave) {
+  background: var(--rp-highlight);
+}
+#baRightPanel button:disabled { opacity: .55; cursor: default; }
+#baRightPanel #baRpAdd { width: 48px; border-color: var(--rp-border); }
+#baRpAdd option { background: var(--blora-color-surface-raised, var(--card)); }
+#baRpNotice, #baRpHint, #baRpRunStatus:not(:empty) {
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  color: var(--blora-color-text-muted, var(--muted-foreground));
+}
+#baRightPanel [role=tabpanel], #baRpEditor {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+#baRpEntries, #baRpProcesses, #baRpMessages {
+  padding: 8px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+#baRpEntries:has(+ #baRpEditor:not([hidden])), #baRpProcesses { max-height: 36%; }
+#baRpEntries button, #baRpProcesses button {
+  display: block;
+  text-align: start;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#baRpEditor, #baRpForm { border-top: 1px solid var(--rp-border); }
+#baRightPanel textarea { resize: none; width: 100%; border-color: var(--rp-border); }
+#baRightPanel #baRpContents, #baRpOutput {
+  font: 13px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  tab-size: 4;
+}
+#baRpOutput {
+  background: #111720;
+  color: #e1e9f1;
+  padding: 12px;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#baRpMessages { flex: 1; }
+#baRpMessages > div { white-space: pre-wrap; margin-block: 6px; padding: 8px; }
+#baRpMessages [data-role=user] {
+  margin-inline-start: auto;
+  width: fit-content;
+  max-width: 90%;
+  background: var(--rp-highlight);
+  border-radius: 10px;
+}
+#baRpForm { padding: 8px; }
+#baRpForm .ba-rp-bar { justify-content: flex-end; padding: 4px 0 0; }

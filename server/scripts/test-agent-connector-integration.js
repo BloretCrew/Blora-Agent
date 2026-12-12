@@ -158,9 +158,11 @@ async function sseEvent(readerStream) {
   const decoder = new TextDecoder();
   let buffer = '';
   while (true) {
-    const chunk = await readerStream.read();
-    if (chunk.done) throw new Error('SSE ended before event');
-    buffer += decoder.decode(chunk.value, { stream: true });
+    if (!buffer.includes('\n\n')) {
+      const chunk = await readerStream.read();
+      if (chunk.done) throw new Error('SSE ended before event');
+      buffer += decoder.decode(chunk.value, { stream: true });
+    }
     const boundary = buffer.indexOf('\n\n');
     if (boundary < 0) continue;
     const block = buffer.slice(0, boundary);
@@ -270,16 +272,30 @@ async function main() {
     assert.equal((await runPromise).status, 'running');
     assert.equal((await pool.query('SELECT model_id, permission_mode FROM agent_threads WHERE id=$1', [thread.id])).rows[0].model_id, 'integration-model');
     assert.equal((await pool.query('SELECT permission_mode FROM agent_threads WHERE id=$1', [thread.id])).rows[0].permission_mode, 'acceptEdits');
-    assert.equal((await browser.get(`/api/connectors/threads/${thread.id}`)).modelId, 'integration-model');
-    assert.equal((await browser.get(`/api/connectors/threads/${thread.id}`)).permissionMode, 'acceptEdits');
+    const detailPromise = browser.get(`/api/connectors/threads/${thread.id}`);
+    const open = await io.request('sessions.open');
+    assert.deepEqual(open.params, { sessionId: 'ses_integration' });
+    io.send({ type: 'response', id: open.id, ok: true, result: { sessionId: 'ses_integration', workspaceId: 'ws_test' } });
+    const history = await io.request('events.history');
+    io.send({ type: 'response', id: history.id, ok: true, result: { events: [], hasMore: false } });
+    const detail = await detailPromise;
+    assert.equal(detail.modelId, 'integration-model');
+    assert.equal(detail.permissionMode, 'acceptEdits');
+    assert.equal(detail.workspaceId, 'ws_test');
+    assert.equal(detail.kind, 'main');
 
-    // While a run is active, the SSE resumable subscription is scoped to its
-    // daemon run id. This prevents unrelated historical events on the session
-    // from being presented as part of the current browser run.
+    // The background run watcher is run-scoped. Thread watchers and browser
+    // SSE subscriptions also follow runs started locally in this session.
+    const runWatch = await io.request('events.subscribe', params => !!params.runId);
+    assert.deepEqual(runWatch.params, { sessionId: 'ses_integration', runId: 'run_integration_1', after: 0 });
+    io.send({ type: 'response', id: runWatch.id, ok: true, result: { subscriptionId: 'sub_run' } });
+    const threadWatch = await io.request('events.subscribe');
+    assert.deepEqual(threadWatch.params, { sessionId: 'ses_integration', after: 0 });
+    io.send({ type: 'response', id: threadWatch.id, ok: true, result: { subscriptionId: 'sub_thread' } });
     const activeSse = await fetch(`${base}/api/connectors/threads/${thread.id}/events?after=0`, { headers: { Cookie: browser.cookieJar.map(item => `${item.name}=${item.value}`).join('; ') } });
     const activeSubscribe = await io.request('events.subscribe');
-    assert.deepEqual(activeSubscribe.params, { sessionId: 'ses_integration', runId: 'run_integration_1', after: 0 });
-    io.send({ type: 'response', id: activeSubscribe.id, ok: true, result: { subscriptionId: 'sub_active', sessionId: 'ses_integration', runId: 'run_integration_1', after: 0 } });
+    assert.deepEqual(activeSubscribe.params, { sessionId: 'ses_integration', after: 0 });
+    io.send({ type: 'response', id: activeSubscribe.id, ok: true, result: { subscriptionId: 'sub_active' } });
     await activeSse.body.cancel();
 
     const pendingPromise = browser.get(`/api/connectors/threads/${thread.id}/pending?runId=run_integration_1`);
@@ -339,7 +355,7 @@ async function main() {
       VALUES ($1,$2,$3,'req_interrupt','run_interrupt','running',$4)`, [thread.id, saved.connectorId, owner.id, 'b'.repeat(64)]);
     rawWs.close();
     await until(async () => !(await browser.get('/api/connectors')).find(item => item.id === saved.connectorId).online);
-    await until(async () => (await pool.query("SELECT status FROM agent_connector_runs WHERE request_id='req_interrupt'")).rows[0].status === 'interrupted');
+    await until(async () => (await pool.query("SELECT status FROM agent_connector_runs WHERE request_id='req_interrupt'")).rows[0].status === 'interrupted', 40000, 'disconnect grace period');
     await assert.rejects(browser.post(`/api/connectors/threads/${thread.id}/runs`, { prompt: 'retry', requestId: 'req_after_interrupt' }), e => e.statusCode === 409 && e.code === 'interrupted_review_required');
     assert.equal((await browser.post(`/api/connectors/threads/${thread.id}/runs/req_interrupt/review`, { reviewed: true })).reviewed, true);
 
