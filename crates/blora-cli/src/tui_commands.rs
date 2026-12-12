@@ -17,7 +17,9 @@ pub(super) fn resolve_backend(
     match backend {
         "local" => {
             ensure_local(home)?;
-            Ok(Backend::Local(Runtime::new(open_store(Some(home))?)))
+            Ok(Backend::Local(crate::state_commands::agent_runtime(
+                open_store(Some(home))?,
+            )))
         }
         "daemon" => Ok(Backend::Daemon(daemon::connect_required(home)?)),
         _ => Err(format!("unsupported TUI backend: {backend}").into()),

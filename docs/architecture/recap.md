@@ -86,14 +86,14 @@ CrewRouter 侧：
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `Features.recap` | `Off` | `BLORA_RECAP=work` / `always` 可在 CLI/TUI/daemon 环境启用 |
+| `Features.recap` | `Work`（CLI、TUI、Web、daemon） | `BLORA_RECAP=off` 关闭，`always` 包括纯聊天；SDK 保持原策略 |
 | `RunOptions.recap` | `None` | `Some(true/false)` 覆盖单个 run |
 | `Limits.recap_max_cycles` | 2 | 每个 run 最多未完成续跑次数 |
 | `Limits.recap_max_turns` | 3 | 一次复核的模型 turn 上限 |
 | `Limits.recap_max_packet_chars` | 48000 | recap 包最大字符数 |
 | `Limits.recap_timeout_secs` | 90 | 一次复核的墙钟超时 |
 
-CLI 的 `--print` 和 `blora run` 支持 `--recap` / `--no-recap` 覆盖单个 run；TUI、Web 和 daemon 通过 `BLORA_RECAP` 或 `RuntimeConfig` 设置。
+CLI 的 `--print` 和 `blora run` 支持 `--recap` / `--no-recap` 覆盖单个 run；连接器 `runs.recap` 支持 `runs.start` 的可选布尔参数 `recap`；缺省继承服务端配置。TUI、Web 和 daemon 通过 `BLORA_RECAP` 或 `RuntimeConfig` 设置。
 
 ## 边界
 

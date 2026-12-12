@@ -11,7 +11,7 @@ use crate::{
     memory_commands, plugin_commands, run_commands, session_commands, state_commands, tui_commands,
     usage_commands, user_commands, web_service,
 };
-use blora_runtime::{PermissionMode, Runtime};
+use blora_runtime::PermissionMode;
 
 pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -23,9 +23,10 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let recap = cli.recap_option();
     match cli.command {
         None if cli.web => web_service::serve(cli.home.as_deref(), &cli.bind, cli.workspace, false),
-        None if cli.print.is_some() => {
-            run_commands::headless(&cli, Runtime::new(open_store(cli.home.as_deref())?))
-        }
+        None if cli.print.is_some() => run_commands::headless(
+            &cli,
+            crate::state_commands::agent_runtime(open_store(cli.home.as_deref())?),
+        ),
         None => {
             let home = resolve_home(cli.home.as_deref())?;
             tui_commands::run(&home, cli.workspace.as_deref(), None)
@@ -52,7 +53,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
             sdk_only,
         ),
         Some(Commands::Acp) => {
-            let runtime = Runtime::new(open_store(cli.home.as_deref())?);
+            let runtime = crate::state_commands::agent_runtime(open_store(cli.home.as_deref())?);
             let workspace = cli.workspace.unwrap_or(std::env::current_dir()?);
             acp::serve(&runtime, &workspace)
         }
@@ -63,7 +64,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(Commands::Backup { path }) => state_commands::backup(cli.home.as_deref(), path),
         Some(Commands::Restore { path }) => state_commands::restore(cli.home.as_deref(), &path),
         Some(Commands::User { command }) => {
-            let runtime = Runtime::new(open_store(cli.home.as_deref())?);
+            let runtime = crate::state_commands::agent_runtime(open_store(cli.home.as_deref())?);
             user_commands::dispatch(&runtime, command)
         }
         Some(Commands::Plugin { command }) => {
@@ -71,7 +72,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
             plugin_commands::dispatch(&workspace, command)
         }
         Some(Commands::Memory { command }) => {
-            let runtime = Runtime::new(open_store(cli.home.as_deref())?);
+            let runtime = crate::state_commands::agent_runtime(open_store(cli.home.as_deref())?);
             memory_commands::dispatch(&runtime, command)
         }
         Some(Commands::Github { command }) => {
@@ -107,7 +108,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let home = resolve_home(cli.home.as_deref())?;
                 session_commands::local_command_error(&home, command)?;
             }
-            let runtime = Runtime::new(open_store(cli.home.as_deref())?);
+            let runtime = crate::state_commands::agent_runtime(open_store(cli.home.as_deref())?);
             command_dispatch::dispatch(runtime, other, recap)
         }
     }

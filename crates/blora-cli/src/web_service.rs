@@ -30,7 +30,9 @@ pub(super) fn serve(
     require_auth: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let connector_home = crate::resolve_home(home)?;
-    let runtime = Arc::new(Runtime::new(crate::open_store(home)?));
+    let runtime = Arc::new(crate::state_commands::agent_runtime(crate::open_store(
+        home,
+    )?));
     let workspace = workspace.unwrap_or(std::env::current_dir()?);
     let addr: SocketAddr = bind.parse()?;
     check_bind(addr, require_auth)?;

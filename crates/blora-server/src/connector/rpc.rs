@@ -74,6 +74,7 @@ impl RpcContext {
                 "workspaces",
                 "daemon.status",
                 "recap.events",
+                "runs.recap",
                 "files.read", "files.write", "processes.read", "processes.kill",
             ],
             "limits": {
@@ -735,6 +736,7 @@ impl RpcContext {
                 .iter()
                 .map(|event| json!({
                     "sequence": event.sequence,
+                    "runId": event.run_id,
                     "type": event.event_type,
                     "payload": event.payload,
                 }))
@@ -763,6 +765,11 @@ impl RpcContext {
         // the locally configured `crewrouter` provider.
         let requested_model = opt_model(params)?;
         let requested_permission = opt_permission(params)?;
+        let recap = match params.get("recap") {
+            None => None,
+            Some(Value::Bool(enabled)) => Some(*enabled),
+            _ => return Err(("invalid_request", "recap must be a boolean".to_owned())),
+        };
         let session_id = SessionId::parse(sid_str)
             .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
         let projection = self
@@ -779,6 +786,7 @@ impl RpcContext {
             interactive: true,
             can_ask: true,
             permission: Some(requested_permission.unwrap_or_default()),
+            recap,
             provider: requested_model.map_or_else(String::new, |_| "crewrouter".to_owned()),
             model: requested_model.unwrap_or_default().to_owned(),
             ..RunOptions::default()
@@ -1367,6 +1375,21 @@ mod tests {
                 "after": 0,
             }),
         )
+    }
+
+    #[test]
+    fn recap_override_is_advertised_and_rejects_untyped_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let rpc = RpcContext::new(app_state(dir.path()), "conn_test".into(), "test".into());
+        assert!(
+            rpc.hello_params()["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("runs.recap"))
+        );
+        let err = rpc.runs_start(&json!({"sessionId":"ses_test", "requestId":"req_test", "prompt":"test", "recap":"false"})).unwrap_err();
+        assert_eq!(err.0, "invalid_request");
+        assert!(err.1.contains("recap"));
     }
 
     #[test]

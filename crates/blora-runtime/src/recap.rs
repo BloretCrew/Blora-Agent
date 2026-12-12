@@ -231,6 +231,20 @@ impl Runtime {
             .as_ref()
             .ok_or_else(|| BloraError::Other("recap: session not found".to_owned()))?
             .clone();
+        let mut review_options = options.clone();
+        if review_options.provider.trim().is_empty() {
+            review_options.provider = projection.provider.clone().unwrap_or_default();
+        }
+        if let Some(model) = projection
+            .runs
+            .iter()
+            .find(|run| &run.id == run_id)
+            .and_then(|run| run.model.as_ref())
+            .filter(|model| !model.trim().is_empty())
+        {
+            review_options.model.clone_from(model);
+        }
+        let options = &review_options;
         let packet = self.build_recap_packet(session_id, run_id)?;
         let packet = match options.passport_user_token.as_deref() {
             Some(token) if !token.trim().is_empty() => {
@@ -359,6 +373,9 @@ impl Runtime {
     }
 
     fn read_recap_result(&self, child: &SessionId) -> Result<RecapOutcome> {
+        if let Some(value) = self.show_session(child)?.structured_output {
+            return parse_recap_outcome(&value.to_string());
+        }
         let text = self
             .last_assistant_text(child)?
             .ok_or_else(|| BloraError::Other("recap: reviewer produced no answer".to_owned()))?;
@@ -448,6 +465,7 @@ impl Runtime {
             }
         }
 
+        let requirements = std::mem::take(&mut out);
         out.push_str("\n## 用户明确要求（按时间顺序，含更早会话）\n");
         for event in &events {
             if let Some(KnownPayload::UserInput(input)) = event.decode_payload()? {
@@ -476,6 +494,7 @@ impl Runtime {
             }
         }
 
+        let history = std::mem::take(&mut out);
         out.push_str("\n## 本轮（当前 run）的工具证据\n");
         let mut any_tool = false;
         for event in &events {
@@ -557,9 +576,14 @@ impl Runtime {
         }
 
         let max = self.config.limits.recap_max_packet_chars.max(2_000);
-        if out.chars().count() > max {
-            out = clip(&out, max);
-        }
+        // Reserve space for the recent evidence even when the older transcript is long.
+        let requirements = clip(&requirements, max / 3);
+        let evidence = clip(&out, max * 5 / 12);
+        let history = clip(
+            &history,
+            max - requirements.chars().count() - evidence.chars().count() - 4,
+        );
+        out = format!("{requirements}\n\n{history}\n\n{evidence}");
         Ok(out)
     }
 }
