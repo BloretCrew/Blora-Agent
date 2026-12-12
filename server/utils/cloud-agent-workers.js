@@ -162,6 +162,14 @@ function providerConfig(origin, apiKey, model) {
   });
 }
 
+async function prepareWorkerDirs(host, root) {
+  // 先建目录再写文件：直接在缺失的目录里重定向会失败。
+  return runSsh(
+    host,
+    `mkdir -p ${root}/home/.config/blora ${root}/workspace && chown -R 1000:1000 ${root}/home ${root}/workspace`
+  );
+}
+
 async function writeWorkerFile(host, path, content) {
   return runSsh(host, `umask 077 && cat > ${path}`, content);
 }
@@ -259,6 +267,13 @@ async function provisionCloudWorker(userId, { mode = 'light', quotaMb = 512 } = 
   });
 
   try {
+    const root = workerRoot(userId);
+    const name = containerName(userId);
+    // 重建前先回收上一次遗留的连接器与 Key，避免同一用户出现多条记录。
+    await cleanupFailedWorker(userId);
+    const prepared = await prepareWorkerDirs(host, root);
+    if (!prepared.ok) throw new Error(`准备 Worker 目录失败：${prepared.error}`);
+
     const connector = await createConnector(user);
     const apiKey = await createApiKey(user, model);
     await setStatus(userId, WORKER_STATUS.PROVISIONING, '', {
@@ -266,8 +281,6 @@ async function provisionCloudWorker(userId, { mode = 'light', quotaMb = 512 } = 
       apiKeyId: apiKey.id,
     });
 
-    const root = workerRoot(userId);
-    const name = containerName(userId);
     const written = await writeWorkerFile(
       host,
       `${root}/home/.config/blora/connector.json`,
@@ -290,8 +303,29 @@ async function provisionCloudWorker(userId, { mode = 'light', quotaMb = 512 } = 
     return { ok: true, connectorId: connector.id, containerName: name, rootDir: root, modelId: model.id };
   } catch (error) {
     Logger.error(`[云端 Worker] 开通失败 user=${userId}: ${error.message}`);
+    // 失败时回收已经生成的连接器与 Key，避免留下不可用的连接器条目。
+    await cleanupFailedWorker(userId);
     await setStatus(userId, WORKER_STATUS.FAILED, error.message);
     return { ok: false, error: error.message };
+  }
+}
+
+async function cleanupFailedWorker(userId) {
+  try {
+    const row = await pool.query('SELECT connector_id, api_key_id FROM agent_cloud_workers WHERE user_id = $1', [userId]);
+    const record = row.rows[0];
+    if (!record) return;
+    if (record.connector_id) {
+      await pool.query(
+        `UPDATE agent_connectors SET status = 'revoked', revoked_at = now() WHERE id = $1 AND user_id = $2`,
+        [record.connector_id, userId]
+      );
+    }
+    if (record.api_key_id) {
+      await pool.query('UPDATE api_keys SET enabled = FALSE WHERE id = $1 AND user_id = $2', [record.api_key_id, userId]);
+    }
+  } catch (error) {
+    Logger.error(`[云端 Worker] 回收失败残留 user=${userId}: ${error.message}`);
   }
 }
 
@@ -336,6 +370,7 @@ module.exports = {
   provisionCloudWorker,
   teardownCloudWorker,
   cloudWorkerStatus,
+  cleanupFailedWorker,
   workerHost,
   workerImage,
   workerRoot,
