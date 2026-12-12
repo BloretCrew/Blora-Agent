@@ -29,6 +29,21 @@ impl InMemoryStore {
 }
 
 impl RuntimeStore for InMemoryStore {
+    fn web_access(&self, owner: &str, workspace: &str) -> Result<Option<(u64, String)>> {
+        self.inner.web_access(owner, workspace)
+    }
+
+    fn set_web_access(
+        &self,
+        owner: &str,
+        workspace: &str,
+        expected: u64,
+        settings: &str,
+    ) -> Result<u64> {
+        self.inner
+            .set_web_access(owner, workspace, expected, settings)
+    }
+
     fn add_team_attachment(
         &self,
         task_id: &blora_types::TeamTaskId,

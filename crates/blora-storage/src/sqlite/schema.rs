@@ -113,6 +113,8 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             .map_err(BloraError::storage)?;
     }
     record_migration(&tx, 24, &now)?;
+    // The idempotent schema above creates web_access_settings for existing homes.
+    record_migration(&tx, 25, &now)?;
     tx.commit().map_err(BloraError::storage)
 }
 

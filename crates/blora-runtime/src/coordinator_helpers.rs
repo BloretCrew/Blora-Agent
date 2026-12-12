@@ -173,7 +173,9 @@ pub(super) fn declared_tools(mode: Mode, read_only: bool, plan_mode: bool) -> Ve
 pub(super) fn runtime_handled_tool(name: &str) -> bool {
     matches!(
         name,
-        "recall"
+        "web_fetch"
+            | "web_search"
+            | "recall"
             | "update_plan"
             | "shell"
             | "ask_user"

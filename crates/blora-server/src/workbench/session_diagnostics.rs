@@ -127,7 +127,7 @@ pub(super) async fn diagnostics(
         json!({"workspace_path": path, "harness": projection.harness, "provider": projection.provider, "model": projection.model,
         "external_model": projection.external_model, "permission_mode": projection.permission_mode,
         "exec": std::env::var("BLORA_EXEC").unwrap_or_else(|_| "local".to_owned()),
-        "worktree": std::env::var_os("BLORA_WORKTREE").is_some(), "network": std::env::var_os("BLORA_NETWORK").is_some(),
+        "worktree": std::env::var_os("BLORA_WORKTREE").is_some(), "network": state.runtime.config().network_allowed().unwrap_or(false),
         "pty": std::env::var_os("BLORA_PTY").is_some(), "mcp_configured": std::env::var_os("BLORA_MCP_COMMAND").is_some(),
         "hooks_configured": std::env::var_os("BLORA_HOOKS_DIR").is_some(), "gateway": state.require_auth}),
     ))

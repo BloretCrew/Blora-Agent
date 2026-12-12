@@ -40,6 +40,7 @@ mod shell_tools;
 mod text_dispatch;
 mod text_output;
 mod web_tools;
+pub use web_tools::format_page;
 mod workspace_schemas;
 pub use services::ToolServices;
 

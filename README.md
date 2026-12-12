@@ -94,7 +94,22 @@ cargo run -p blora-cli -- run --session ses_… --yes "fix the failing test"
 
 数据目录：`$BLORA_HOME`，默认 `~/.blora/state.sqlite`。网络命令默认拒绝，设置 `BLORA_NETWORK=1` 后才可审批执行。
 
-`web_search` 和 `web_fetch` 同样受网络策略约束，跳过审批不会开启网络，计划模式仍拒绝联网。`web_search` 还需要设置 `SEARXNG_URL`（启用 JSON 的 SearXNG 服务）、`BRAVE_SEARCH_API_KEY`、`TAVILY_API_KEY` 或 `EXA_API_KEY` 之一；多个后端可用时，可用 `BLORA_SEARCH_BACKEND` 指定 `searxng`、`brave`、`tavily` 或 `exa`。`web_fetch` 读取已知网址不需要搜索后端。使用 TUI 时应在启动 daemon 的环境中设置这些变量；仅重开客户端不会更新已有 daemon 的环境。SDK 需由宿主显式允许网络并注入搜索配置。
+### 联网搜索与网页读取
+
+未设置宿主网络策略、也没有保存过联网偏好的本地工作区，默认启用前台联网搜索和网页读取，每次访问前先询问。后台联网和备用服务回退默认关闭。可在 TUI「设置 → 联网」或本地 Web 设置页修改；在 TUI 主会话输入 `/web-access` 查看执行端的设置、版本和诊断。示例：
+
+```text
+/web-access search=ask fetch=ask backend=auto
+/web-access search=allow fetch=ask background=on
+/web-access search=deny fetch=deny background=off fallback=off
+```
+
+- `search` 是关键词搜索，`fetch` 是读取已知公开网址，后者无需搜索 Key。`ask` 为一次性审批，`allow` 为当前用户、当前工作区的持久授权，`deny` 禁用；`inherit` 在未设置 `BLORA_NETWORK` 时需要审批，显式开启时沿用原权限模式。Plan 或宿主显式禁网（`BLORA_NETWORK=0`）优先。设置不授予 Shell 联网权限。非交互任务不会自动批准 `ask`；定时任务、后台子代理和后台工作流必须另外开启 `background=on` 且对应操作为 `allow`。
+- `auto` 保留已配置的 SearXNG（`SEARXNG_URL`，需启用 JSON）、Brave（`BRAVE_SEARCH_API_KEY`）、Tavily（`TAVILY_API_KEY`）、Exa（`EXA_API_KEY`）顺序。无自配服务时尝试已绑定的 `hosted`；账号必须实际开通平台搜索，登录本身不保证可用。`auto` 下明确指定 `fallback=on` 后，如两者均已配置，先尝试已绑定的托管服务，仅在暂时性故障时将查询再发往自配服务一次；拒绝、限流、无结果不会换源。
+- 可固定 `backend=searxng|brave|tavily|exa|hosted|anthropic|responses`。后两个仅使用官方端点和专用 `ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，可能产生额外费用，不使用模型中转凭据。执行端 `BLORA_SEARCH_BACKEND` 优先于工作区；`BLORA_SEARCH_ENDPOINT` 仅用于自配 HTTP 后端。密钥不要填入会话或设置表单。
+- 设置由实际执行进程读取，保存后下一轮刷新工具，撤权后丢弃在途响应，无法追回已发送数据。修改启动环境或升级程序需要在空闲时重启实际 daemon；只重开 TUI 不会更新进程环境。多用户网关不共享个人搜索凭据或开放本地设置。SDK 仍受宿主权限与显式服务配置限制。
+
+离线验收：`cargo build -p blora-cli && python3 -I scripts/web-access-smoke.py`（使用临时 home、本地模拟服务和独立进程）。
 
 默认 `blora` 与 `blora tui` 按需启动同一数据目录的回环 daemon，并打开主 TUI。退出客户端不等于停服；用 `blora daemon status --json` 检查活动与中断请求，用 `blora daemon stop` 停止空闲服务。旧 Web 和非交互 Runtime 命令不会打开 daemon 正占用的数据库。Web 共享接入、远程网络档位和完整跨平台验收尚未交付。
 

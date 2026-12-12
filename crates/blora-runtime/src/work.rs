@@ -397,7 +397,9 @@ impl Runtime {
             }
             watchdog_cancel.cancel();
         });
-        let outcome = self.run(&task.session_id, &prompt, &cancel, &options);
+        let outcome = self
+            .for_background()
+            .run(&task.session_id, &prompt, &cancel, &options);
         let _ = stop_tx.send(());
         let _ = watchdog.join();
         match outcome {

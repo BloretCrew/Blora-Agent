@@ -664,11 +664,14 @@ dependencies = [
 name = "blora-web"
 version = "27.0.0-beta.5"
 dependencies = [
+ "blora-crewrouter",
  "blora-types",
  "flate2",
  "serde_json",
+ "sha2",
  "tempfile",
  "ureq",
+ "url",
 ]
 
 [[package]]

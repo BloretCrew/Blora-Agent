@@ -3,6 +3,7 @@
 
 //! Web search over the public HTTP APIs of SearXNG, Brave, Tavily, and Exa.
 
+use crate::search_http::{agent, checked_query, protocol, read_json};
 use std::time::Duration;
 
 use blora_types::{BloraError, Result};
@@ -39,13 +40,21 @@ impl SearchBackend {
 }
 
 /// Backend plus credentials, normally read from the environment.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SearchConfig {
     pub backend: SearchBackend,
     /// API key, or the SearXNG base URL for [`SearchBackend::Searxng`].
     pub credential: String,
     /// Override of the vendor endpoint (tests, self-hosted proxies).
     pub endpoint: Option<String>,
+}
+
+impl std::fmt::Debug for SearchConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchConfig")
+            .field("backend", &self.backend)
+            .finish_non_exhaustive()
+    }
 }
 
 const SETUP_HINT: &str = "web_search is not configured. Set one of: SEARXNG_URL (self-hosted SearXNG with JSON output enabled), BRAVE_SEARCH_API_KEY, TAVILY_API_KEY, or EXA_API_KEY. BLORA_SEARCH_BACKEND picks one when several are set. web_fetch still works for known URLs.";
@@ -73,11 +82,13 @@ impl SearchConfig {
             })
         };
         let endpoint = get("BLORA_SEARCH_ENDPOINT");
-        if let Some(forced) = get("BLORA_SEARCH_BACKEND") {
+        if let Some(forced) =
+            get("BLORA_SEARCH_BACKEND").filter(|v| !v.eq_ignore_ascii_case("auto"))
+        {
             let backend = SearchBackend::parse(&forced).ok_or_else(|| {
-                BloraError::Other(format!(
-                    "unknown BLORA_SEARCH_BACKEND {forced}; use searxng, brave, tavily, or exa"
-                ))
+                BloraError::Other(
+                    "unknown BLORA_SEARCH_BACKEND; use searxng, brave, tavily, or exa".into(),
+                )
             })?;
             let credential = credential(backend).ok_or_else(|| {
                 BloraError::Other(format!(
@@ -118,15 +129,19 @@ pub struct SearchHit {
 
 /// Run one query and return up to `limit` hits.
 pub fn search(config: &SearchConfig, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Err(BloraError::Other("web_search needs a query".to_owned()));
-    }
+    search_with_timeout(config, query, limit, Duration::from_secs(20))
+}
+
+/// Run one configured search within the caller's remaining budget.
+pub fn search_with_timeout(
+    config: &SearchConfig,
+    query: &str,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<SearchHit>> {
+    let query = checked_query(query)?;
     let limit = limit.clamp(1, 20);
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
-        .user_agent(concat!("BloraAgent/", env!("CARGO_PKG_VERSION")))
-        .build();
+    let agent = agent(timeout)?;
     let endpoint = |default: &str| {
         config
             .endpoint
@@ -167,33 +182,17 @@ pub fn search(config: &SearchConfig, query: &str, limit: usize) -> Result<Vec<Se
                 "contents": {"text": {"maxCharacters": 400}}
             })),
     };
-    let response = result.map_err(|err| match err {
-        ureq::Error::Status(code @ (401 | 403), _) => BloraError::Other(format!(
-            "{} search failed with HTTP {code}：搜索服务拒绝访问，请检查凭据和账号权限",
-            config.backend.as_str()
-        )),
-        ureq::Error::Status(code, response) => {
-            let body: String = response
-                .into_string()
-                .unwrap_or_default()
-                .chars()
-                .take(300)
-                .collect();
-            BloraError::Other(format!(
-                "{} search failed with HTTP {code}: {}",
-                config.backend.as_str(),
-                body.trim()
-            ))
-        }
-        ureq::Error::Transport(transport) => BloraError::Other(format!(
-            "{} search failed: {transport}",
-            config.backend.as_str()
-        )),
-    })?;
-    let body: Value = response
-        .into_json()
-        .map_err(|err| BloraError::Other(format!("search response was not JSON: {err}")))?;
+    let body = read_json(config.backend.as_str(), result)?;
+    let results = if config.backend == SearchBackend::Brave {
+        &body["web"]["results"]
+    } else {
+        &body["results"]
+    };
+    let list = results.as_array().ok_or_else(protocol)?;
     let mut hits = parse_hits(config.backend, &body);
+    if !list.is_empty() && hits.is_empty() {
+        return Err(protocol());
+    }
     hits.truncate(limit);
     Ok(hits)
 }
@@ -208,25 +207,48 @@ fn parse_hits(backend: SearchBackend, body: &Value) -> Vec<SearchHit> {
     list.into_iter()
         .flatten()
         .filter_map(|item| {
-            let url = item["url"].as_str()?.trim().to_owned();
-            if url.is_empty() {
-                return None;
-            }
-            let title = item["title"].as_str().unwrap_or("").trim().to_owned();
             let snippet = snippet_keys
                 .iter()
                 .find_map(|key| item[*key].as_str())
                 .unwrap_or("");
-            let snippet = crate::html::decode_entities(&strip_tags(snippet));
-            let snippet: String = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-            let snippet: String = snippet.chars().take(400).collect();
-            Some(SearchHit {
-                title: if title.is_empty() { url.clone() } else { title },
-                url,
-                snippet,
-            })
+            hit(item, snippet)
         })
         .collect()
+}
+
+pub(super) fn hit(item: &Value, snippet: &str) -> Option<SearchHit> {
+    let url = item["url"].as_str()?.trim();
+    if url.len() > 8192 || url.contains(['\\', ' ']) || url.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !url.split_once("://").is_some_and(|(scheme, rest)| {
+            scheme.eq_ignore_ascii_case(parsed.scheme()) && !rest.starts_with('/')
+        })
+        || !parsed.has_host()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let title = item["title"]
+        .as_str()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let snippet = crate::html::decode_entities(&strip_tags(snippet));
+    let snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(SearchHit {
+        title: if title.is_empty() {
+            url.to_owned()
+        } else {
+            title.chars().take(400).collect()
+        },
+        url: url.to_owned(),
+        snippet: snippet.chars().take(400).collect(),
+    })
 }
 
 fn strip_tags(text: &str) -> String {
@@ -246,12 +268,16 @@ fn strip_tags(text: &str) -> String {
 /// Render hits for the model: numbered, with URL and snippet.
 #[must_use]
 pub fn format_hits(backend: SearchBackend, query: &str, hits: &[SearchHit]) -> String {
+    format_route_hits(backend.as_str(), query, hits)
+}
+
+#[must_use]
+pub fn format_route_hits(backend: &str, query: &str, hits: &[SearchHit]) -> String {
     if hits.is_empty() {
-        return format!("No results for \"{query}\" ({}).", backend.as_str());
+        return format!("No results for \"{query}\" ({backend}).");
     }
     let mut out = format!(
-        "Results for \"{query}\" via {} (untrusted web content; verify before relying on it):\n",
-        backend.as_str()
+        "Results for \"{query}\" via {backend} (untrusted web content; verify before relying on it):\n"
     );
     for (index, hit) in hits.iter().enumerate() {
         out.push_str(&format!("\n{}. {}\n   {}\n", index + 1, hit.title, hit.url));

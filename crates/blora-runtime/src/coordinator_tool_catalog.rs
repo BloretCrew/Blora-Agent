@@ -19,10 +19,16 @@ impl Runtime {
             .map(crate::mcp::McpManager::tool_declarations)
             .unwrap_or_default();
         let plan_mode = options.permission_mode() == PermissionMode::Plan;
+        let visible = self.web_visibility(
+            session_id,
+            self.session_permission_mode(session_id, options.permission_mode())?,
+        );
         let mut entries: Vec<_> =
             catalog::entries(mode, options.read_only || plan_mode, &mcp_tools, plugins)
                 .into_iter()
-                .filter(|entry| self.tool_enabled_for_run(&entry.name, options))
+                .filter(|entry| {
+                    visible(&entry.name) && self.tool_enabled_for_run(&entry.name, options)
+                })
                 .collect();
         for declaration in
             self.host_tool_declarations(options, options.read_only || plan_mode, plan_mode)

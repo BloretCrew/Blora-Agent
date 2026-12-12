@@ -23,7 +23,7 @@ impl Runtime {
         let current = self.show_session(session_id)?;
         run_context::refresh_environment(environment, &current);
         self.record_turn_boundary_inputs(session_id, run_id, turn_id)?;
-        let tools = tool_catalog.refresh_for_turn(
+        let mut tools = tool_catalog.refresh_for_turn(
             self,
             session_id,
             mode,
@@ -31,6 +31,8 @@ impl Runtime {
             permission_mode,
             environment,
         )?;
+        let visible = self.web_visibility(session_id, *permission_mode);
+        tools.retain(|tool| visible(&tool.name));
         let tool_names = tools.iter().map(|tool| tool.name.clone()).collect();
         Ok(TurnInputs { tools, tool_names })
     }

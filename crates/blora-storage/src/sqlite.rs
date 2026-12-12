@@ -60,7 +60,7 @@ impl SqliteStore {
     }
 
     /// Current storage schema version written by this build.
-    pub const STORE_VERSION: u32 = 24;
+    pub const STORE_VERSION: u32 = 25;
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn

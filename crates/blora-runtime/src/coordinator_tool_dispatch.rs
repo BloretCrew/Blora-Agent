@@ -31,6 +31,15 @@ impl Runtime {
         let backend = &backend;
         let execute = |backend: &LocalBackend| -> Result<ToolOutcome> {
             let result: Result<String> = match call.name.as_str() {
+                "web_search" | "web_fetch" => self.execute_web(
+                    session_id,
+                    backend,
+                    options,
+                    &call.name,
+                    &arguments,
+                    cancel,
+                    Some((run_id, turn_id)),
+                ),
                 "shell" => {
                     self.execute_shell(session_id, run_id, turn_id, backend, &arguments, cancel)
                 }
@@ -53,7 +62,7 @@ impl Runtime {
                         ));
                     }
                     self.execute_code_tool(
-                        session_id, run_id, turn_id, &arguments, backend, options,
+                        session_id, run_id, turn_id, &arguments, backend, options, cancel,
                     )
                 }
                 "workflow" => self.workflow_tool(session_id, run_id, turn_id, &arguments, options),
@@ -222,7 +231,10 @@ impl Runtime {
             }
         };
         let intercepted = match first {
-            Err(BloraError::ApprovalRequired(summary)) if options.interactive => {
+            Err(BloraError::ApprovalRequired(summary))
+                if options.interactive
+                    && !matches!(call.name.as_str(), "web_search" | "web_fetch") =>
+            {
                 if self.await_approval(session_id, run_id, turn_id, &call.name, &summary, cancel)? {
                     let granted = LocalBackend::new(backend.policy().granting())
                         .with_process_session(session_id)
@@ -258,7 +270,7 @@ impl Runtime {
             ),
             Err(BloraError::ApprovalRequired(summary)) => {
                 let message = format!(
-                    "approval required for {summary}. Rerun with --permission bypassPermissions or acceptEdits, or approve interactively."
+                    "approval required for {summary}. Approve interactively or configure the applicable permission before retrying."
                 );
                 self.record_tool_failure_output(session_id, run_id, turn_id, call, message)?;
                 if !options.interactive {

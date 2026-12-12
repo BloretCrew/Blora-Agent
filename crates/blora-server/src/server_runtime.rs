@@ -58,6 +58,11 @@ where
     if control_token.is_some() && !bind.ip().is_loopback() {
         return Err("daemon control endpoint requires a loopback bind address".to_owned());
     }
+    let runtime = if require_auth {
+        Arc::new(runtime.for_multi_user())
+    } else {
+        runtime
+    };
     let recovery_runtime = runtime.clone();
     tokio::task::spawn_blocking(move || recovery_runtime.reconcile_stale_agents())
         .await
@@ -126,10 +131,13 @@ where
         }
     };
     let router = app_routes::build(state.clone(), instance_id);
-    let result = axum::serve(listener, router)
-        .with_graceful_shutdown(combined_shutdown)
-        .await
-        .map_err(|err| err.to_string());
+    let result = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(combined_shutdown)
+    .await
+    .map_err(|err| err.to_string());
     pump.abort();
     let _ = pump.await;
     state.connector.stop_active();

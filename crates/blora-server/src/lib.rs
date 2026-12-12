@@ -39,6 +39,7 @@ use session_events::session_event_history;
 pub(crate) use session_json::{SessionJson, TaskJson, task_json, to_json};
 use session_runs::session_run_status;
 mod usage_api;
+mod web_access_api;
 mod websocket;
 mod workbench;
 #[cfg(test)]

@@ -28,6 +28,9 @@ pub(super) fn execute(
         "web_search" => {
             require_network(backend, "web_search")?;
             let config = services.search.as_ref().ok_or_else(|| {
+                if let Some(reason) = &services.search_diagnostic {
+                    return BloraError::Other(reason.clone());
+                }
                 BloraError::Other("web_search is not configured for this agent：请配置搜索后端（CLI/daemon：SEARXNG_URL、BRAVE_SEARCH_API_KEY、TAVILY_API_KEY 或 EXA_API_KEY；SDK：ToolServices.search）".to_owned())
             })?;
             let query = required_str(arguments, "query")?;
@@ -45,18 +48,22 @@ pub(super) fn execute(
                 BloraError::Other("web_fetch is not configured for this agent".to_owned())
             })?;
             let page = blora_web::fetch(url, options)?;
-            let body = text_output::page_lines(&page.text, arguments);
-            Ok(format!(
-                "<web_page url=\"{}\" content_type=\"{}\"{}>\n{body}\n</web_page>",
-                page.url,
-                page.content_type,
-                if page.truncated {
-                    " truncated=\"true\""
-                } else {
-                    ""
-                }
-            ))
+            Ok(format_page(&page, arguments))
         }
         _ => Err(BloraError::Other(format!("unknown web tool: {name}"))),
     }
+}
+
+pub fn format_page(page: &blora_web::FetchedPage, arguments: &Value) -> String {
+    let body = text_output::page_lines(&page.text, arguments);
+    format!(
+        "<web_page url=\"{}\" content_type=\"{}\"{}>\n{body}\n</web_page>",
+        page.url,
+        page.content_type,
+        if page.truncated {
+            " truncated=\"true\""
+        } else {
+            ""
+        }
+    )
 }

@@ -21,6 +21,7 @@ blora-policy.workspace = true
 blora-session.workspace = true
 blora-storage.workspace = true
 blora-tools.workspace = true
+blora-web.workspace = true
 blora-types.workspace = true
 chrono.workspace = true
 dirs.workspace = true
@@ -36,7 +37,6 @@ blora-model.workspace = true
 blora-model-test.workspace = true
 blora-sdk.workspace = true
 blora-tools.workspace = true
-blora-web.workspace = true
 
 [lints]
 workspace = true

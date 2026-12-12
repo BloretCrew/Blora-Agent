@@ -2073,7 +2073,15 @@ fn agent_saves_skills_and_searches_past_sessions() {
 #[test]
 fn code_mode_offers_web_but_not_agent_tools() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let mut config = RuntimeConfig::legacy();
+    config.network = Some(true);
+    config.inherit_env = false;
+    config.tool_services.search = Some(blora_web::SearchConfig {
+        backend: blora_web::SearchBackend::Searxng,
+        credential: "http://localhost:1".into(),
+        endpoint: None,
+    });
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
     let recorder = Recorder::install(&runtime, vec![text_reply("hi", "stop")], None);
     runtime

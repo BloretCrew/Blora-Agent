@@ -14,8 +14,15 @@ mod document;
 mod fetch;
 mod html;
 mod search;
+mod search_http;
+mod search_routes;
 
 pub use document::{DocumentKind, read_document};
-pub use fetch::{FetchOptions, FetchedPage, fetch};
+pub use fetch::{FetchOptions, FetchedPage, fetch, fetch_checked};
 pub use html::html_to_text;
-pub use search::{SearchBackend, SearchConfig, SearchHit, format_hits, search};
+pub use search::{
+    SearchBackend, SearchConfig, SearchHit, format_hits, format_route_hits, search,
+    search_with_timeout,
+};
+pub use search_http::retryable_search_error;
+pub use search_routes::{route_available, search_route, search_route_checked};

@@ -112,6 +112,11 @@ impl Runtime {
             }
             "start" => {
                 let workflow = self.require_workflow(workflow_id)?;
+                if &workflow.session_id != session_id {
+                    return Err(BloraError::Policy(
+                        "workflow belongs to another session".into(),
+                    ));
+                }
                 let definition: Value = serde_json::from_str(&workflow.definition_json)
                     .map_err(|err| BloraError::Other(format!("workflow definition: {err}")))?;
                 let steps = steps(&definition);
@@ -218,7 +223,7 @@ impl Runtime {
         run_id: WorkflowRunId,
         options: RunOptions,
     ) -> Result<()> {
-        let runtime = self.clone();
+        let runtime = self.for_background();
         let parent = session_id.clone();
         std::thread::spawn(move || {
             let workspace = runtime
@@ -231,7 +236,7 @@ impl Runtime {
             else {
                 return;
             };
-            let backend = LocalBackend::new(policy)
+            let backend = LocalBackend::new(policy.with_network(runtime.config.network_allowed()))
                 .with_process_session(&parent)
                 .with_isolation(runtime.config.isolation)
                 .with_pty_enabled(runtime.config.tool_services.pty_enabled);
@@ -248,13 +253,20 @@ impl Runtime {
                     "tool" => {
                         let tool = step.get("tool").and_then(Value::as_str).unwrap_or_default();
                         let arguments = step.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                        ToolRegistry::execute_outcome_for(
-                            &backend,
-                            parent.as_str(),
-                            tool,
-                            &arguments,
-                        )
-                        .map(|outcome| outcome.as_text())
+                        if matches!(tool, "web_fetch" | "web_search") {
+                            runtime.execute_web(
+                                &parent, &backend, &options, tool, &arguments, &cancel, None,
+                            )
+                        } else {
+                            ToolRegistry::execute_outcome_with_services(
+                                &backend,
+                                parent.as_str(),
+                                tool,
+                                &arguments,
+                                &runtime.config.tool_services,
+                            )
+                            .map(|outcome| outcome.as_text())
+                        }
                     }
                     "subagent" => {
                         let role = step.get("role").and_then(Value::as_str).unwrap_or("worker");

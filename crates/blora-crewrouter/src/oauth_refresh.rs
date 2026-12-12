@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use blora_types::{BloraError, Result};
 
 use crate::{
-    Connection, OAuthCredential, config_path, load_connection_at, refresh_oauth, save_connection_at,
+    Connection, OAuthCredential, config_path, device_oauth::refresh_oauth_with_timeout,
+    load_connection_at, save_connection_at,
 };
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,7 +47,7 @@ fn lock_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn acquire_file_lock(path: &Path) -> Result<File> {
+fn acquire_file_lock(path: &Path, deadline: Instant) -> Result<File> {
     use fs4::FileExt;
     let lock_path = lock_path(path);
     if let Some(parent) = lock_path.parent() {
@@ -60,7 +61,7 @@ fn acquire_file_lock(path: &Path) -> Result<File> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| BloraError::Other(format!("打开刷新锁失败：{e}")))?;
-    let deadline = Instant::now() + LOCK_TIMEOUT;
+    let deadline = deadline.min(Instant::now() + LOCK_TIMEOUT);
     loop {
         match FileExt::try_lock(&file) {
             Ok(()) => return Ok(file),
@@ -74,7 +75,7 @@ fn acquire_file_lock(path: &Path) -> Result<File> {
                 "CrewRouter 凭据刷新被其他进程占用，请稍后重试".into(),
             ));
         }
-        std::thread::sleep(LOCK_RETRY);
+        std::thread::sleep(LOCK_RETRY.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -105,14 +106,46 @@ pub(crate) fn ensure_fresh_at(
     connection: &Connection,
     skew_secs: i64,
 ) -> Result<Connection> {
+    ensure_fresh_inner(path, connection, skew_secs, None)
+}
+
+/// Like `ensure_fresh`, but require the binding read under the refresh lock to
+/// still match the caller's snapshot and bound lock waits and token exchange.
+pub fn ensure_fresh_until(
+    connection: &Connection,
+    deadline: Instant,
+    authorize: &dyn Fn() -> Result<()>,
+) -> Result<Connection> {
+    ensure_fresh_inner(
+        &config_path(),
+        connection,
+        DEFAULT_REFRESH_SKEW_SECS,
+        Some((deadline, authorize)),
+    )
+}
+
+type RefreshGuard<'a> = (Instant, &'a dyn Fn() -> Result<()>);
+
+fn ensure_fresh_inner(
+    path: &Path,
+    connection: &Connection,
+    skew_secs: i64,
+    guard: Option<RefreshGuard<'_>>,
+) -> Result<Connection> {
     let Some(oauth) = connection.oauth.as_ref() else {
         return Ok(connection.clone());
     };
     if !needs_refresh(oauth, skew_secs) {
         return Ok(connection.clone());
     }
-    refresh_connection_at(path, &oauth.access_token, Some(connection), skew_secs)?
-        .ok_or_else(|| BloraError::Other("CrewRouter 登录已过期，请重新登录".into()))
+    refresh_inner(
+        path,
+        &oauth.access_token,
+        Some(connection),
+        skew_secs,
+        guard,
+    )?
+    .ok_or_else(|| BloraError::Other("CrewRouter 登录已过期，请重新登录".into()))
 }
 
 pub(crate) fn refresh_connection_at(
@@ -121,11 +154,43 @@ pub(crate) fn refresh_connection_at(
     fallback: Option<&Connection>,
     skew_secs: i64,
 ) -> Result<Option<Connection>> {
-    let process = process_lock(path);
-    let _process_guard = process.lock().unwrap_or_else(|error| error.into_inner());
-    let _file_guard = acquire_file_lock(path)?;
+    refresh_inner(path, used_access_token, fallback, skew_secs, None)
+}
 
+fn refresh_inner(
+    path: &Path,
+    used_access_token: &str,
+    fallback: Option<&Connection>,
+    skew_secs: i64,
+    guard: Option<RefreshGuard<'_>>,
+) -> Result<Option<Connection>> {
+    let deadline = guard.map(|(deadline, _)| deadline);
+    let timeout_error = || BloraError::Other("CrewRouter 凭据刷新超时".into());
+    let process = process_lock(path);
+    let _process_guard = if let Some(deadline) = deadline {
+        loop {
+            match process.try_lock() {
+                Ok(lock) => break lock,
+                Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let left = deadline
+                        .checked_duration_since(Instant::now())
+                        .ok_or_else(timeout_error)?;
+                    std::thread::sleep(LOCK_RETRY.min(left));
+                }
+            }
+        }
+    } else {
+        process.lock().unwrap_or_else(|error| error.into_inner())
+    };
+    let _file_guard = acquire_file_lock(
+        path,
+        deadline.unwrap_or_else(|| Instant::now() + LOCK_TIMEOUT),
+    )?;
     let disk = load_connection_at(path)?;
+    if deadline.is_some() && disk.as_ref() != fallback {
+        return Err(BloraError::Other("CrewRouter 连接已更改，请重试".into()));
+    }
     let base_url = disk
         .as_ref()
         .map(|connection| connection.base_url.clone())
@@ -154,8 +219,21 @@ pub(crate) fn refresh_connection_at(
 
     // On failure the existing file is left untouched on purpose: the caller
     // decides whether to prompt for a fresh login.
+    let mut timeout = Duration::from_secs(10);
+    if let Some((deadline, authorize)) = guard {
+        authorize()?;
+        timeout = timeout.min(
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(timeout_error)?,
+        );
+    }
     let refreshed =
-        refresh_oauth(&base_url, &credential).map_err(|error| match error.code.as_deref() {
+        refresh_oauth_with_timeout(&base_url, &credential, timeout).map_err(|error| match error
+            .code
+            .as_deref()
+        {
             // Refresh tokens are single-use; a rejected grant means the chain is
             // dead and the user has to sign in again.
             Some("invalid_grant") | Some("invalid_token") => {
@@ -173,6 +251,9 @@ pub(crate) fn refresh_connection_at(
         });
     connection.base_url = base_url;
     connection.oauth = Some(refreshed);
+    if guard.is_some() && load_connection_at(path)?.as_ref() != fallback {
+        return Err(BloraError::Other("CrewRouter 连接已更改，请重试".into()));
+    }
     save_connection_at(path, &connection)?;
     Ok(Some(connection))
 }
@@ -365,6 +446,30 @@ mod tests {
         assert_eq!(fresh.oauth.unwrap().access_token, "new-access");
         let disk = load_connection_at(&path).unwrap().unwrap();
         assert_eq!(disk.oauth.unwrap().access_token, "new-access");
+    }
+
+    #[test]
+    fn bounded_refresh_rejects_changed_binding_expired_budget_and_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crewrouter.json");
+        let bound = connection(&base, "access", "refresh", 0);
+        let mut changed = bound.clone();
+        changed.base_url = "https://router.example.org".into();
+        save_connection_at(&path, &bound).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(ensure_fresh_inner(&path, &changed, 60, Some((deadline, &|| Ok(())))).is_err());
+        assert!(ensure_fresh_inner(&path, &bound, 60, Some((Instant::now(), &|| Ok(())))).is_err());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_full(&mut stream).contains("grant_type=refresh_token"));
+            write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/secret\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let err = ensure_fresh_inner(&path, &bound, 60, Some((deadline, &|| Ok(())))).unwrap_err();
+        assert!(err.to_string().contains("redirected"));
+        assert_eq!(load_connection_at(&path).unwrap(), Some(bound));
+        server.join().unwrap();
     }
 
     #[test]

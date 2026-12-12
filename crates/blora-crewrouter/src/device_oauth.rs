@@ -103,14 +103,35 @@ fn json_response(
     })
 }
 fn post_form(base: &str, path: &str, body: &str) -> std::result::Result<Value, CrewError> {
+    post_form_with_timeout(base, path, body, std::time::Duration::from_secs(10))
+}
+fn post_form_with_timeout(
+    base: &str,
+    path: &str,
+    body: &str,
+    timeout: std::time::Duration,
+) -> std::result::Result<Value, CrewError> {
     let url = format!("{}{}", base, path);
-    let result = ureq::post(&url)
+    let result = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(timeout)
+        .build()
+        .post(&url)
         .set("Content-Type", "application/x-www-form-urlencoded")
         .set("Accept", "application/json")
         .set("Origin", base)
         .set("Referer", &format!("{base}/"))
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(timeout)
         .send_string(body);
+    if let Ok(response) = &result {
+        if !(200..300).contains(&response.status()) {
+            return Err(CrewError {
+                status: response.status(),
+                code: None,
+                message: "OAuth request redirected".into(),
+            });
+        }
+    }
     json_response(result)
 }
 fn post_json_bearer(
@@ -209,6 +230,13 @@ pub fn refresh_oauth(
     base_url: &str,
     credential: &OAuthCredential,
 ) -> std::result::Result<OAuthCredential, CrewError> {
+    refresh_oauth_with_timeout(base_url, credential, std::time::Duration::from_secs(10))
+}
+pub(crate) fn refresh_oauth_with_timeout(
+    base_url: &str,
+    credential: &OAuthCredential,
+    timeout: std::time::Duration,
+) -> std::result::Result<OAuthCredential, CrewError> {
     let base = normalize_base_url(base_url).map_err(|e| CrewError {
         status: 0,
         code: None,
@@ -227,11 +255,12 @@ pub fn refresh_oauth(
         form(CLIENT_ID),
         form(refresh)
     );
-    let value = post_form(&base, "/oauth/token", &body).map_err(|mut e| {
-        // Never echo the refresh token in errors.
-        e.message = e.message.replace(refresh, "[REDACTED]");
-        e
-    })?;
+    let value =
+        post_form_with_timeout(&base, "/oauth/token", &body, timeout).map_err(|mut e| {
+            // Never echo the refresh token in errors.
+            e.message = e.message.replace(refresh, "[REDACTED]");
+            e
+        })?;
     parse_credential(&value, credential.refresh_token.clone())
 }
 

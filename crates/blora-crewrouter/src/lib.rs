@@ -23,7 +23,7 @@ pub use device_oauth::{
 mod oauth_refresh;
 use oauth_refresh::{DEFAULT_REFRESH_SKEW_SECS, ensure_fresh_at};
 pub use oauth_refresh::{
-    ensure_fresh, refresh_connection_if_stale, refresh_connection_if_stale_at,
+    ensure_fresh, ensure_fresh_until, refresh_connection_if_stale, refresh_connection_if_stale_at,
 };
 
 const MAX_BODY: usize = 2 * 1024 * 1024;

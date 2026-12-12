@@ -70,7 +70,7 @@ function harness() {
 
 test('catalog matches every CLI name, alias, hint, group and display order', () => {
   const { commands } = harness();
-  assert.equal(cli.length, 87);
+  assert.equal(cli.length, 89);
   assert.deepEqual(plain(commands.catalog).map(({ name, aliases, hint, group }) => ({ name, aliases, hint, group })), cli);
   for (const row of cli) {
     assert.equal(commands.resolve(` /${row.name.toUpperCase()} `).name, row.name);
@@ -325,4 +325,15 @@ test('workbench connection center covers model login and remote connector sectio
   ]) {
     assert.ok(workbench.includes(needle), `workbench.js must include ${needle}`);
   }
+});
+
+
+test('web access routes to settings without silently granting permission', async () => {
+  const h = harness();
+  await h.execute('/web-access search=allow');
+  assert.equal(h.window.location.hash, '#/settings');
+  assert.equal(h.requests().length, 0);
+  assert.ok(h.calls.some(call => call.kind === 'notice' && call.text.includes('未应用')));
+  await h.execute('/connect');
+  assert.equal(h.calls.at(-1).name, 'crewrouter-connect');
 });

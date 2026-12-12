@@ -11,6 +11,7 @@
     {"name": "logout", "aliases": [], "hint": "", "about": "退出当前浏览器的 PassPort 账号", "group": "system"},
     {"name": "keymap", "aliases": ["keys", "shortcuts"], "hint": "", "about": "查看浏览器快捷键适配说明", "group": "system"},
     {"name": "theme", "aliases": ["appearance"], "hint": "[coral|indigo|…|dark|light]", "about": "打开主题选择或预览指定主题", "group": "system"},
+    {"name": "connect", "aliases": [], "hint": "", "about": "打开模型和远程连接设置", "group": "system"},
     {"name": "settings", "aliases": [], "hint": "[key=value]", "about": "打开设置或修改 key=value 设置", "group": "system"},
     {"name": "harness", "aliases": [], "hint": "", "about": "选择前台执行内核", "group": "session"},
     {"name": "new", "aliases": [], "hint": "", "about": "新建代码会话", "group": "session"},
@@ -32,6 +33,7 @@
     {"name": "yes", "aliases": ["yolo", "always-approve", "auto"], "hint": "[on|off]", "about": "请求绕过权限（须风险确认）或恢复默认", "group": "run"},
     {"name": "no", "aliases": [], "hint": "", "about": "恢复默认权限模式", "group": "run"},
     {"name": "permissions", "aliases": ["policy"], "hint": "", "about": "查看和选择权限、网络及隔离策略", "group": "run"},
+    {"name": "web-access", "aliases": [], "hint": "[search=ask fetch=deny backend=auto background=off fallback=off]", "about": "打开当前工作区的联网权限与搜索服务设置", "group": "run"},
     {"name": "approvals", "aliases": [], "hint": "", "about": "查看待处理审批", "group": "run"},
     {"name": "model", "aliases": ["m"], "hint": "[name]", "about": "选择供应商和模型或设置模型覆盖", "group": "run"},
     {"name": "provider", "aliases": [], "hint": "[name]", "about": "选择供应商或设置供应商覆盖", "group": "run"},
@@ -239,6 +241,11 @@
         }
       } else if (name === "quit") {
         notice("请关闭此标签页或窗口离开 Web 界面。关闭浏览器不会停止服务端或取消后台任务；停止运行请用 /cancel。", "浏览器适配");
+      } else if (name === "web-access") {
+        window.location.hash = "#/settings";
+        if (args) notice("请在联网设置表单中确认并保存；命令参数未应用。");
+      } else if (name === "connect") {
+        await open("crewrouter-connect");
       } else if (name === "web") {
         notice("当前已在 Web 界面。服务端可由 blora --web 或 blora web --bind 127.0.0.1:8787 启动；浏览器不能启动本地进程。", "浏览器适配");
       } else if (name === "keymap") {

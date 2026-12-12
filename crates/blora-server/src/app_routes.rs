@@ -24,6 +24,7 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         .route("/daemon/stop", post(daemon_api::stop))
         .route("/", get(assets::index))
         .route("/app.js", get(assets::app_js))
+        .route("/web-access.js", get(assets::web_access_js))
         .route("/imagine.js", get(assets::imagine_js))
         .route("/app.css", get(assets::app_css))
         .route("/liquid.css", get(assets::liquid_css))
@@ -75,6 +76,10 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
             get(workbench::workspace_file).put(workbench::write_workspace_file),
         )
         .route("/api/settings", get(system_api::settings))
+        .route(
+            "/api/web-access",
+            get(web_access_api::read).put(web_access_api::update),
+        )
         .route(
             "/api/tui/preferences",
             get(client_state_api::tui_preferences).post(client_state_api::update_tui_preferences),

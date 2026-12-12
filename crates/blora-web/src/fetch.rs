@@ -100,33 +100,74 @@ pub(crate) fn is_public(ip: IpAddr) -> bool {
 
 /// Download `url` and return readable text.
 pub fn fetch(url: &str, options: &FetchOptions) -> Result<FetchedPage> {
+    fetch_checked(url, options, &|| Ok(()))
+}
+
+/// Recheck authorization before each request, including redirect hops.
+pub fn fetch_checked(
+    url: &str,
+    options: &FetchOptions,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<FetchedPage> {
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(BloraError::Other(
             "web_fetch only supports http:// and https:// URLs".to_owned(),
         ));
     }
-    let agent = ureq::AgentBuilder::new()
-        .resolver(PublicOnly {
-            allow_private: options.allow_private,
-        })
-        .timeout(options.timeout)
-        .redirects(5)
-        .user_agent(concat!("BloraAgent/", env!("CARGO_PKG_VERSION")))
-        .build();
-    let response = agent
-        .get(url)
-        .set(
-            "Accept",
-            "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5",
-        )
-        .call()
-        .map_err(|err| match err {
-            ureq::Error::Status(code, _) => BloraError::Other(format!("HTTP {code} for {url}")),
-            ureq::Error::Transport(transport) => {
-                BloraError::Other(format!("could not fetch {url}: {transport}"))
+    let invalid = || BloraError::Other("web_fetch invalid URL or redirect".into());
+    let mut target = url::Url::parse(url).map_err(|_| invalid())?;
+    let start = std::time::Instant::now();
+    let mut redirects = 0;
+    let response = loop {
+        if !matches!(target.scheme(), "http" | "https")
+            || !target.username().is_empty()
+            || target.password().is_some()
+        {
+            return Err(invalid());
+        }
+        check()?;
+        let timeout = options
+            .timeout
+            .checked_sub(start.elapsed())
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| BloraError::Other("web_fetch timeout".into()))?;
+        let agent = ureq::AgentBuilder::new()
+            .resolver(PublicOnly {
+                allow_private: options.allow_private,
+            })
+            .timeout_connect(timeout)
+            .timeout(timeout)
+            .redirects(0)
+            .user_agent(concat!("BloraAgent/", env!("CARGO_PKG_VERSION")))
+            .build();
+        let response = agent
+            .get(target.as_str())
+            .set(
+                "Accept",
+                "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5",
+            )
+            .call()
+            .map_err(|err| match err {
+                ureq::Error::Status(code, _) => BloraError::Other(format!("web_fetch HTTP {code}")),
+                ureq::Error::Transport(err) if err.to_string().contains("private or local") => {
+                    BloraError::Other("web_fetch refuses private or local addresses".into())
+                }
+                ureq::Error::Transport(err) => {
+                    BloraError::Other(format!("web_fetch failed: {:?}", err.kind()))
+                }
+            })?;
+        match response.status() {
+            301 | 302 | 303 | 307 | 308 if redirects < 5 => {
+                target = target
+                    .join(response.header("Location").ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
+                redirects += 1;
             }
-        })?;
+            300..=399 => return Err(invalid()),
+            _ => break response,
+        }
+    };
     let final_url = response.get_url().to_owned();
     let content_type = response
         .header("content-type")
@@ -137,7 +178,7 @@ pub fn fetch(url: &str, options: &FetchOptions) -> Result<FetchedPage> {
         .into_reader()
         .take(options.max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|err| BloraError::Other(format!("reading {url}: {err}")))?;
+        .map_err(|err| BloraError::Other(format!("reading web_fetch: {}", err.kind())))?;
     let truncated = bytes.len() > options.max_bytes;
     bytes.truncate(options.max_bytes);
     if !(content_type.is_empty()
@@ -240,6 +281,23 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("private or local"), "{err}");
+    }
+
+    #[test]
+    fn redirect_requires_fresh_authorization() {
+        let base = serve(1, |_| {
+            "HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .into()
+        });
+        let allowed = std::cell::Cell::new(true);
+        let result = fetch_checked(&base, &local(), &|| {
+            if allowed.replace(false) {
+                Ok(())
+            } else {
+                Err(BloraError::Cancelled)
+            }
+        });
+        assert!(matches!(result, Err(BloraError::Cancelled)), "{result:?}");
     }
 
     #[test]

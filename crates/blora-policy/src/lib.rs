@@ -8,7 +8,7 @@
 //! inspection never nags and dangerous commands confirm unless permissions are explicitly bypassed.
 
 /// Increment when capability defaults change. Recorded on approval events.
-pub const POLICY_VERSION: u32 = 4;
+pub const POLICY_VERSION: u32 = 5;
 
 use std::path::{Path, PathBuf};
 
@@ -298,6 +298,18 @@ impl Policy {
                 }
                 self.shell()
             }
+        }
+    }
+
+    /// The host ceiling is distinct from the legacy shell default. Unset is
+    /// eligible for a web-only approval, never implicit egress, even in Yolo.
+    #[must_use]
+    pub fn web_decision(&self, ceiling: Option<bool>, preference: Option<Decision>) -> Decision {
+        match (self.mode, ceiling, preference) {
+            (PermissionMode::Plan, _, _) | (_, Some(false), _) => Decision::Deny,
+            (_, _, Some(choice)) => choice,
+            (PermissionMode::Yolo, Some(true), None) => Decision::Allow,
+            _ => Decision::Ask,
         }
     }
 
@@ -881,6 +893,27 @@ mod tests {
             ShellClass::Dangerous
         );
         assert_eq!(classify_shell("rm file.txt"), ShellClass::Mutating);
+    }
+
+    #[test]
+    fn web_grants_are_separate_from_shell_and_cannot_override_a_denial() {
+        let (_dir, agent) = policy(PermissionMode::Yolo);
+        let agent = agent.with_network(Some(false));
+        assert_eq!(agent.web_decision(None, None), Decision::Ask);
+        assert_eq!(
+            agent.web_decision(Some(false), Some(Decision::Allow)),
+            Decision::Deny
+        );
+        assert_eq!(
+            agent.web_decision(None, Some(Decision::Allow)),
+            Decision::Allow
+        );
+        assert_eq!(agent.network(), Decision::Deny);
+        let (_dir, plan) = policy(PermissionMode::Plan);
+        assert_eq!(
+            plan.web_decision(Some(true), Some(Decision::Allow)),
+            Decision::Deny
+        );
     }
 
     #[test]

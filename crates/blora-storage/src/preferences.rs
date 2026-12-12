@@ -14,6 +14,51 @@ pub struct WorkspaceDefault {
 }
 
 impl SqliteStore {
+    pub fn web_access(&self, owner: &str, workspace: &str) -> Result<Option<(u64, String)>> {
+        self.lock()
+            .query_row(
+                "SELECT version, settings FROM web_access_settings WHERE owner = ?1 AND workspace = ?2",
+                [owner, workspace],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(BloraError::storage)
+    }
+
+    pub fn set_web_access(
+        &self,
+        owner: &str,
+        workspace: &str,
+        expected: u64,
+        settings: &str,
+    ) -> Result<u64> {
+        // Keep the comparison and write in one statement even across independent connections.
+        let conn = self.lock();
+        let changed = if expected == 0 {
+            conn.execute(
+                "INSERT INTO web_access_settings (owner, workspace, version, settings)
+                 VALUES (?1, ?2, 1, ?3) ON CONFLICT(owner, workspace) DO NOTHING",
+                [owner, workspace, settings],
+            )
+        } else {
+            // Bound the increment to SQLite's signed INTEGER range.
+            let next = i64::try_from(expected)
+                .ok()
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| BloraError::storage("web access version out of range"))?;
+            conn.execute(
+                "UPDATE web_access_settings SET settings = ?3, version = ?4
+                 WHERE owner = ?1 AND workspace = ?2 AND version = ?5",
+                rusqlite::params![owner, workspace, settings, next, expected],
+            )
+        }
+        .map_err(BloraError::storage)?;
+        if changed == 0 {
+            return Err(BloraError::storage("web access version conflict"));
+        }
+        Ok(expected + 1)
+    }
+
     pub fn tui_editor_workspace(&self, workspace: &str) -> Result<Option<String>> {
         self.lock()
             .query_row(
@@ -101,6 +146,67 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::{InMemoryStore, RuntimeStore};
+
+    fn check_web_access(store: &dyn RuntimeStore) {
+        let allow = r#"{"search":true}"#;
+        let deny = r#"{"search":false}"#;
+        assert_eq!(store.web_access("alice", "/a").unwrap(), None);
+        assert!(store.set_web_access("alice", "/a", 1, allow).is_err());
+        assert_eq!(store.set_web_access("alice", "/a", 0, allow).unwrap(), 1);
+        assert!(store.set_web_access("alice", "/a", 0, deny).is_err());
+        for (owner, workspace) in [("bob", "/a"), ("alice", "/b")] {
+            assert_eq!(store.web_access(owner, workspace).unwrap(), None);
+            assert_eq!(store.set_web_access(owner, workspace, 0, deny).unwrap(), 1);
+        }
+        assert_eq!(
+            store.web_access("alice", "/a").unwrap(),
+            Some((1, allow.into()))
+        );
+        assert_eq!(store.set_web_access("alice", "/a", 1, deny).unwrap(), 2);
+        assert!(store.set_web_access("alice", "/a", 1, allow).is_err());
+        assert!(
+            store
+                .set_web_access("alice", "/a", u64::MAX, allow)
+                .is_err()
+        );
+        assert_eq!(
+            store.web_access("alice", "/a").unwrap(),
+            Some((2, deny.into()))
+        );
+    }
+
+    #[test]
+    fn web_access_is_scoped_and_versioned_in_memory() {
+        check_web_access(&InMemoryStore::new().unwrap());
+    }
+
+    #[test]
+    fn web_access_rejects_stale_connections_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.sqlite");
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            let other = SqliteStore::open(&path).unwrap();
+            check_web_access(&store);
+            let (version, _) = other.web_access("alice", "/a").unwrap().unwrap();
+            assert_eq!(
+                store.set_web_access("alice", "/a", version, "{}").unwrap(),
+                3
+            );
+            assert!(
+                other
+                    .set_web_access("alice", "/a", version, r#"{"search":true}"#)
+                    .is_err()
+            );
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            store.web_access("alice", "/a").unwrap(),
+            Some((3, "{}".into()))
+        );
+    }
 
     #[test]
     fn editor_workspaces_are_independent_and_survive_restart() {

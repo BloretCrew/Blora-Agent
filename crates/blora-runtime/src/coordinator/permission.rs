@@ -149,10 +149,11 @@ impl Runtime {
         backend: &LocalBackend,
     ) -> Result<LocalBackend> {
         let mode = self.session_permission_mode(session_id, backend.policy().mode())?;
-        Ok(
-            LocalBackend::new(Policy::with_mode(backend.policy().workspace(), mode)?)
-                .with_process_session(session_id)
-                .with_isolation(backend.isolation()),
+        Ok(LocalBackend::new(
+            Policy::with_mode(backend.policy().workspace(), mode)?
+                .with_network(self.config.network_allowed()),
         )
+        .with_process_session(session_id)
+        .with_isolation(backend.isolation()))
     }
 }

@@ -13,6 +13,24 @@ use chrono::{DateTime, Utc};
 /// event history, monotonically increasing per-session sequence numbers,
 /// atomic task claims, conditional approval updates, and FIFO steer consumption.
 pub trait RuntimeStore: Send + Sync {
+    /// Read the version and non-secret settings JSON for an owner and canonical workspace.
+    /// Only a missing record is `Ok(None)` (version zero); errors must fail closed.
+    fn web_access(&self, _owner: &str, _workspace: &str) -> Result<Option<(u64, String)>> {
+        Err(BloraError::storage("web access settings not supported"))
+    }
+
+    /// Atomically replace caller-validated JSON if the current version equals `expected`.
+    /// Return the new version; zero is only valid for creating a missing record.
+    fn set_web_access(
+        &self,
+        _owner: &str,
+        _workspace: &str,
+        _expected: u64,
+        _settings: &str,
+    ) -> Result<u64> {
+        Err(BloraError::storage("web access settings not supported"))
+    }
+
     fn add_team_attachment(
         &self,
         task_id: &blora_types::TeamTaskId,
@@ -383,6 +401,20 @@ pub trait RuntimeStore: Send + Sync {
 }
 
 impl RuntimeStore for SqliteStore {
+    fn web_access(&self, owner: &str, workspace: &str) -> Result<Option<(u64, String)>> {
+        SqliteStore::web_access(self, owner, workspace)
+    }
+
+    fn set_web_access(
+        &self,
+        owner: &str,
+        workspace: &str,
+        expected: u64,
+        settings: &str,
+    ) -> Result<u64> {
+        SqliteStore::set_web_access(self, owner, workspace, expected, settings)
+    }
+
     fn add_team_attachment(
         &self,
         task_id: &blora_types::TeamTaskId,

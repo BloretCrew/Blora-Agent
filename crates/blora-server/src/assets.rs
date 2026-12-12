@@ -27,6 +27,10 @@ pub(super) async fn index(headers: HeaderMap) -> Response {
     static_response(&headers, "text/html; charset=utf-8", INDEX_HTML)
 }
 
+pub(super) async fn web_access_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, include_str!("../../../web/web-access.js"))
+}
+
 pub(super) async fn app_js(headers: HeaderMap) -> Response {
     js_with_headers(&headers, APP_JS)
 }

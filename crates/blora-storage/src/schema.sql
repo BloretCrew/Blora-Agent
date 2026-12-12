@@ -258,6 +258,14 @@ CREATE TABLE IF NOT EXISTS tui_workspace_defaults (
     model TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS web_access_settings (
+    owner TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version > 0),
+    settings TEXT NOT NULL,
+    PRIMARY KEY (owner, workspace)
+);
+
 CREATE TABLE IF NOT EXISTS goals (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,

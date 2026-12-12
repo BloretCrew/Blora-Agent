@@ -94,7 +94,7 @@ pub(super) fn launch_prepared(runtime: &Runtime, prepared: PreparedSubagent) -> 
         return Err(blora_types::BloraError::Cancelled);
     }
     let agent_id = prepared.agent_id.clone();
-    let worker_runtime = runtime.clone();
+    let worker_runtime = runtime.for_background();
     let registration =
         std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let launch = || {

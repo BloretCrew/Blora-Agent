@@ -88,6 +88,8 @@ mod turn_inputs;
 mod turn_policy;
 #[path = "coordinator_usage.rs"]
 mod usage;
+#[path = "web_access.rs"]
+mod web_access;
 #[path = "coordinator_workspace.rs"]
 mod workspace;
 #[path = "coordinator_worktree.rs"]
@@ -125,6 +127,8 @@ pub(crate) enum SubagentSpawnFault {
 
 #[derive(Clone)]
 pub struct Runtime {
+    pub(crate) background_web: bool,
+    pub(crate) multi_user_web: bool,
     pub(crate) store: std::sync::Arc<dyn RuntimeStore>,
     pub(crate) config: std::sync::Arc<RuntimeConfig>,
     custom_tools: std::sync::Arc<Mutex<HostToolRegistry>>,
@@ -173,6 +177,8 @@ impl Runtime {
     pub fn from_store(store: std::sync::Arc<dyn RuntimeStore>, config: RuntimeConfig) -> Self {
         Self {
             store,
+            background_web: false,
+            multi_user_web: false,
             config: std::sync::Arc::new(config),
             custom_tools: std::sync::Arc::new(Mutex::new(HostToolRegistry::new())),
             foreground_sessions: std::sync::Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -410,6 +416,11 @@ impl Runtime {
         } else {
             None
         };
+        if resumed_task.is_some() && !self.background_web {
+            return self
+                .for_background()
+                .run_inner(session_id, run_id, prompt, cancel, options, resume);
+        }
         let setup = self.prepare_run(session_id, options)?;
         let projection = setup.projection;
         let auto_title_enabled = self.config.auto_title

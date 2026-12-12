@@ -2519,6 +2519,77 @@ async fn workspace_defaults_round_trip_through_tui_preferences() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_access_requires_private_transport_owner_and_current_version() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    let h = OAuthHarness::new(false).await;
+    let id = h
+        .state
+        .runtime
+        .create_session(CreateSession {
+            title: None,
+            workspace_path: h.state.workspace.display().to_string(),
+            mode: Mode::Code,
+            parent_session_id: None,
+        })
+        .unwrap();
+    let path = format!("/api/web-access?session={id}");
+    let payload = json!({"version":0,"search":"deny","fetch":"ask","backend":"auto","background":false,"fallback":false});
+    let request = |method: &str, peer: &str| {
+        Request::builder()
+            .method(method)
+            .uri(&path)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    };
+    for method in ["GET", "PUT"] {
+        let response = app(h.state.clone())
+            .oneshot(request(method, "192.0.2.1:8000"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let local = app(h.state.clone())
+        .oneshot(request("GET", "127.0.0.1:8000"))
+        .await
+        .unwrap();
+    assert_eq!(local.status(), StatusCode::OK);
+    let mut state = h.state.clone();
+    state.daemon_mode = true;
+    state.control_token = Some("private".into());
+    let daemon = OAuthHarness::with_state(state).await;
+    assert_eq!(daemon.request(&path, "", None, "").await.0, 401);
+    assert_eq!(
+        daemon.put_json(&path, payload.clone(), "wrong").await.0,
+        401
+    );
+    let (code, body) = daemon.put_json(&path, payload.clone(), "private").await;
+    assert_eq!(code, 200, "{body}");
+    let saved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["version"], 1);
+    assert_eq!(saved["search"], "deny");
+    assert_eq!(
+        daemon.put_json(&path, payload.clone(), "private").await.0,
+        409
+    );
+    let (owner, token) = h.state.runtime.create_user("web-owner").unwrap();
+    h.state.runtime.set_session_user(&id, &owner.id).unwrap();
+    assert_eq!(daemon.request(&path, "", None, "private").await.0, 403);
+    assert_eq!(
+        daemon.put_json(&path, payload.clone(), "private").await.0,
+        403
+    );
+    let mut gateway = h.state.clone();
+    gateway.require_auth = true;
+    let gateway = OAuthHarness::with_state(gateway).await;
+    assert_eq!(gateway.request(&path, "", None, "").await.0, 401);
+    assert_eq!(gateway.request(&path, "", None, &token).await.0, 403);
+    assert_eq!(gateway.put_json(&path, payload, &token).await.0, 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_editor_workspace_state_is_bearer_protected_session_scoped_and_bounded() {
     let h = OAuthHarness::new(false).await;
     let (_, _, first_body) = h

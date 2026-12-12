@@ -11,7 +11,8 @@ impl Runtime {
         _turn_id: &TurnId,
         arguments: &Value,
         backend: &LocalBackend,
-        _options: &RunOptions,
+        options: &RunOptions,
+        cancel: &CancelToken,
     ) -> Result<String> {
         backend
             .policy()
@@ -39,6 +40,9 @@ impl Runtime {
                 .map_or(50, |value| value.clamp(1, 200) as usize),
         };
         let output = blora_ptc::run(&request, backend.policy().workspace(), |tool, args| {
+            if matches!(tool, "web_search" | "web_fetch") {
+                return self.execute_web(session_id, backend, options, tool, args, cancel, None);
+            }
             ToolRegistry::execute_outcome_with_services(
                 backend,
                 session_id.as_str(),

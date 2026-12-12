@@ -11,6 +11,7 @@ use blora_web::{FetchOptions, SearchConfig};
 #[derive(Clone, Debug, Default)]
 pub struct ToolServices {
     pub search: Option<SearchConfig>,
+    pub search_diagnostic: Option<String>,
     pub fetch: Option<FetchOptions>,
     pub image: Option<ImageEndpoint>,
     pub media: Option<MediaEndpoint>,
@@ -23,6 +24,7 @@ impl ToolServices {
     pub fn sdk_default() -> Self {
         Self {
             search: None,
+            search_diagnostic: None,
             fetch: Some(FetchOptions {
                 max_bytes: 2_000_000,
                 timeout: std::time::Duration::from_secs(20),
@@ -43,11 +45,15 @@ impl ToolServices {
     #[must_use]
     pub fn from_env() -> Self {
         let fetch = FetchOptions::default();
-        let search = SearchConfig::from_env().ok();
+        let (search, search_diagnostic) = match SearchConfig::from_env() {
+            Ok(config) => (Some(config), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         let image = ImageEndpoint::from_env().ok();
         let media = MediaEndpoint::from_env();
         Self {
             search,
+            search_diagnostic,
             fetch: Some(fetch),
             image,
             media,
