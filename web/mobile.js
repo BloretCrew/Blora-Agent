@@ -346,7 +346,7 @@
     } else {
       if (mUser) mUser.textContent = 'Blora 本地工作台';
       if (mSub) mSub.textContent = '未连接 PassPort';
-      if (mAvatar) mAvatar.textContent = 'BA';
+      if (mAvatar) mAvatar.innerHTML = '<img src="/brand/avatar.jpg" alt="">';
       if (mAuth) {
         mAuth.textContent = '登录';
         mAuth.onclick = () => {

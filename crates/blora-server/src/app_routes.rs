@@ -38,7 +38,7 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
             get(assets::thinking_orbs_engine),
         )
         .route("/vendor/{*path}", get(assets::vendor_asset))
-        .route("/favicon.svg", get(assets::favicon))
+        .route("/brand/avatar.jpg", get(assets::favicon))
         .route("/favicon.ico", get(assets::favicon))
         .route("/auth/start", get(auth_api::passport_start))
         .route("/api/auth/url", get(auth_api::passport_url))

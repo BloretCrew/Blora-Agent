@@ -377,6 +377,14 @@ blora-sidebar-layout-sidebar,
   font-weight: 600;
 }
 
+.blora-chat__avatar img,
+body .chat-avatar img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
 .ba-thread .blora-chat__meta {
   font-size: 11.5px;
   color: var(--liq-text-2);

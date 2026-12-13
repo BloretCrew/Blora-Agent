@@ -86,10 +86,10 @@ pub(super) async fn vendor_asset(headers: HeaderMap, AxumPath(path): AxumPath<St
     }
 }
 
-const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#9f5964"/><text x="16" y="22" text-anchor="middle" font-size="14" font-family="system-ui,sans-serif" fill="#faf7f8">BA</text></svg>"##;
+const BRAND_AVATAR_JPEG: &[u8] = include_bytes!("../../../web/brand/avatar.jpg");
 
 pub(super) async fn favicon(headers: HeaderMap) -> Response {
-    static_response(&headers, "image/svg+xml; charset=utf-8", FAVICON_SVG)
+    bytes_response(&headers, "image/jpeg", BRAND_AVATAR_JPEG)
 }
 
 mod vendor_assets {
@@ -119,13 +119,13 @@ pub(super) fn resolve_vendor(request: &str) -> Option<&'static str> {
         .find_map(|(path, contents)| (*path == request).then_some(*contents))
 }
 
-fn asset_etag(body: &str) -> String {
+fn asset_etag(body: impl AsRef<[u8]>) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in body.as_bytes() {
+    for &byte in body.as_ref() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("\"{:x}-{:x}\"", body.len(), hash)
+    format!("\"{:x}-{:x}\"", body.as_ref().len(), hash)
 }
 
 fn cached_etag(body: &'static str) -> HeaderValue {
@@ -168,6 +168,25 @@ fn static_response(
             raw.split(',')
                 .any(|tag| tag.trim() == etag || tag.trim() == "*")
         })
+    {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    (headers, body).into_response()
+}
+
+fn bytes_response(request_headers: &HeaderMap, content_type: &'static str, body: &'static [u8]) -> Response {
+    let etag = asset_etag(body);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, must-revalidate"),
+    );
+    headers.insert(header::ETAG, HeaderValue::from_str(&etag).expect("valid hex etag"));
+    if request_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|raw| raw.split(',').any(|tag| tag.trim() == etag || tag.trim() == "*"))
     {
         return (StatusCode::NOT_MODIFIED, headers).into_response();
     }
