@@ -6,6 +6,7 @@ use blora_types::{
     Actor, AgentId, ApprovalId, ArtifactId, BloraError, HarnessKind, Mode, Result, RunId,
     SessionId, TaskId,
 };
+use blora_ui_protocol::UiDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -230,6 +231,7 @@ pub struct ApprovalResolved {
     pub approval_id: ApprovalId,
     pub decision: String,
 }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PermissionReviewed {
     pub call_id: String,
@@ -238,7 +240,6 @@ pub struct PermissionReviewed {
     pub decision: String,
     pub elapsed_ms: u64,
 }
-
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PolicyDenied {
@@ -446,6 +447,18 @@ pub struct ArtifactDeleted {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactPresented {
     pub artifact_id: ArtifactId,
+}
+
+/// A generated interface published to the user.
+///
+/// The document is already validated: it was accepted by the runtime before it
+/// reached this event. Clients that cannot render it show `summary`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiPresented {
+    pub document: UiDocument,
+    /// The tool call that published the document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -718,8 +731,8 @@ pub enum KnownPayload {
     ToolCompleted(ToolCompleted),
     ToolFailed(ToolFailed),
     ApprovalRequested(ApprovalRequested),
-    PermissionReviewed(PermissionReviewed),
     ApprovalResolved(ApprovalResolved),
+    PermissionReviewed(PermissionReviewed),
     PolicyDenied(PolicyDenied),
     TaskCreated(TaskCreated),
     TaskUpdated(TaskUpdated),
@@ -749,6 +762,7 @@ pub enum KnownPayload {
     ArtifactUpdated(ArtifactUpdated),
     ArtifactDeleted(ArtifactDeleted),
     ArtifactPresented(ArtifactPresented),
+    UiPresented(UiPresented),
     StructuredOutput(StructuredOutput),
     GoalUpdated(GoalUpdated),
     TeamCreated(TeamCreated),
@@ -801,8 +815,8 @@ impl KnownPayload {
             Self::ToolCompleted(_) => "tool.completed",
             Self::ToolFailed(_) => "tool.failed",
             Self::ApprovalRequested(_) => "approval.requested",
-            Self::PermissionReviewed(_) => "permission.reviewed",
             Self::ApprovalResolved(_) => "approval.resolved",
+            Self::PermissionReviewed(_) => "permission.reviewed",
             Self::PolicyDenied(_) => "policy.denied",
             Self::TaskCreated(_) => "task.created",
             Self::TaskUpdated(_) => "task.updated",
@@ -832,6 +846,7 @@ impl KnownPayload {
             Self::ArtifactUpdated(_) => "artifact.updated",
             Self::ArtifactDeleted(_) => "artifact.deleted",
             Self::ArtifactPresented(_) => "artifact.presented",
+            Self::UiPresented(_) => "ui.presented",
             Self::StructuredOutput(_) => "structured.output",
             Self::GoalUpdated(_) => "goal.updated",
             Self::TeamCreated(_) => "team.created",
@@ -864,6 +879,7 @@ impl KnownPayload {
             | Self::AssistantReasoning(_)
             | Self::PlanUpdated(_)
             | Self::InputRequested(_)
+            | Self::UiPresented(_)
             | Self::SkillChanged(_) => Actor::Assistant,
             Self::ToolRequested(_)
             | Self::ToolStarted(_)
@@ -921,8 +937,8 @@ impl KnownPayload {
             Self::ToolCompleted(v) => serde_json::to_value(v),
             Self::ToolFailed(v) => serde_json::to_value(v),
             Self::ApprovalRequested(v) => serde_json::to_value(v),
-            Self::PermissionReviewed(v) => serde_json::to_value(v),
             Self::ApprovalResolved(v) => serde_json::to_value(v),
+            Self::PermissionReviewed(v) => serde_json::to_value(v),
             Self::PolicyDenied(v) => serde_json::to_value(v),
             Self::TaskCreated(v) => serde_json::to_value(v),
             Self::TaskUpdated(v) => serde_json::to_value(v),
@@ -952,6 +968,7 @@ impl KnownPayload {
             Self::ArtifactUpdated(v) => serde_json::to_value(v),
             Self::ArtifactDeleted(v) => serde_json::to_value(v),
             Self::ArtifactPresented(v) => serde_json::to_value(v),
+            Self::UiPresented(v) => serde_json::to_value(v),
             Self::StructuredOutput(v) => serde_json::to_value(v),
             Self::GoalUpdated(v) => serde_json::to_value(v),
             Self::TeamCreated(v) => serde_json::to_value(v),
@@ -1005,8 +1022,8 @@ impl KnownPayload {
             "tool.completed" => Self::ToolCompleted(from_value(value)?),
             "tool.failed" => Self::ToolFailed(from_value(value)?),
             "approval.requested" => Self::ApprovalRequested(from_value(value)?),
-            "permission.reviewed" => Self::PermissionReviewed(from_value(value)?),
             "approval.resolved" => Self::ApprovalResolved(from_value(value)?),
+            "permission.reviewed" => Self::PermissionReviewed(from_value(value)?),
             "policy.denied" => Self::PolicyDenied(from_value(value)?),
             "task.created" => Self::TaskCreated(from_value(value)?),
             "task.updated" => Self::TaskUpdated(from_value(value)?),
@@ -1036,6 +1053,7 @@ impl KnownPayload {
             "artifact.updated" => Self::ArtifactUpdated(from_value(value)?),
             "artifact.deleted" => Self::ArtifactDeleted(from_value(value)?),
             "artifact.presented" => Self::ArtifactPresented(from_value(value)?),
+            "ui.presented" => Self::UiPresented(from_value(value)?),
             "structured.output" => Self::StructuredOutput(from_value(value)?),
             "goal.updated" => Self::GoalUpdated(from_value(value)?),
             "team.created" => Self::TeamCreated(from_value(value)?),

@@ -680,6 +680,18 @@ pub(super) fn transcript_lines(
                     _ => {}
                 }
             }
+            TranscriptItem::Ui { document, .. } => {
+                push_block(
+                    &mut out,
+                    "Blora",
+                    theme.sage,
+                    &blora_ui_protocol::plain_text(document),
+                    width,
+                    needle.as_deref(),
+                    message_roles,
+                    theme,
+                );
+            }
             TranscriptItem::Routing {
                 from_provider,
                 to_provider,
@@ -850,6 +862,9 @@ fn item_matches(item: &TranscriptItem, needle: Option<&str>) -> bool {
                     .as_deref()
                     .is_some_and(|text| text.to_ascii_lowercase().contains(needle))
         }
+        TranscriptItem::Ui { document, .. } => blora_ui_protocol::plain_text(document)
+            .to_ascii_lowercase()
+            .contains(needle),
         TranscriptItem::Routing {
             to_provider,
             to_model,

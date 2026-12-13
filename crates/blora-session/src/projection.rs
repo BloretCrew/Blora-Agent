@@ -16,6 +16,7 @@ mod run_projection;
 mod session_projection;
 mod tool_projection;
 mod transcript_projection;
+mod ui_projection;
 mod view_types;
 mod work_projection;
 pub use event_router::apply_event;
@@ -663,6 +664,143 @@ mod tests {
         .unwrap();
         let statuses = tool_statuses(&projection);
         assert_eq!(statuses, vec!["completed", "completed"]);
+    }
+
+    #[test]
+    fn published_interfaces_are_replayed_once_and_keep_the_newest_revision() {
+        use blora_events::UiPresented;
+        use blora_ui_protocol::{UiComponent, UiDocument};
+
+        let session_id = SessionId::generate();
+        let created = envelope(
+            &session_id,
+            1,
+            KnownPayload::SessionCreated(SessionCreated {
+                title: None,
+                workspace_path: "/tmp/ws".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            }),
+        );
+        let document = |revision: u64| UiDocument {
+            ui_id: "ui_1".to_owned(),
+            version: 1,
+            revision,
+            summary: "数据库取舍".to_owned(),
+            components: vec![UiComponent::Card(blora_ui_protocol::CardBlock {
+                title: "数据库取舍".to_owned(),
+                body: Some("正文".to_owned()),
+                items: Vec::new(),
+            })],
+        };
+        let published = |sequence: u64, revision: u64| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::UiPresented(UiPresented {
+                    document: document(revision),
+                    call_id: Some("call-1".to_owned()),
+                }),
+            )
+        };
+
+        let projection = rebuild(&[created, published(2, 1)]).unwrap();
+        let interfaces = projection
+            .transcript
+            .iter()
+            .filter(|item| matches!(item, TranscriptItem::Ui { .. }))
+            .count();
+        assert_eq!(interfaces, 1);
+
+        // Re-delivering the same document must not add a second entry.
+        let mut replayed = published(2, 1);
+        replayed.event_id = EventId::generate();
+        let mut projection = projection;
+        projection.last_sequence = 1;
+        projection.apply(&replayed).unwrap();
+        assert_eq!(
+            projection
+                .transcript
+                .iter()
+                .filter(|item| matches!(item, TranscriptItem::Ui { .. }))
+                .count(),
+            1
+        );
+
+        // A newer revision replaces the older one in place.
+        let mut newer = published(3, 2);
+        newer.event_id = EventId::generate();
+        projection.apply(&newer).unwrap();
+        let items = projection
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Ui { document, .. } => Some(document.revision),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(items, vec![2]);
+    }
+
+    #[test]
+    fn an_older_revision_never_replaces_a_newer_one() {
+        use blora_events::UiPresented;
+        use blora_ui_protocol::{UiComponent, UiDocument};
+
+        let session_id = SessionId::generate();
+        let created = envelope(
+            &session_id,
+            1,
+            KnownPayload::SessionCreated(SessionCreated {
+                title: None,
+                workspace_path: "/tmp/ws".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            }),
+        );
+        let document = |revision: u64| UiDocument {
+            ui_id: "ui_1".to_owned(),
+            version: 1,
+            revision,
+            summary: "摘要".to_owned(),
+            components: vec![UiComponent::Card(blora_ui_protocol::CardBlock {
+                title: "标题".to_owned(),
+                body: None,
+                items: Vec::new(),
+            })],
+        };
+        let projection = rebuild(&[
+            created,
+            envelope(
+                &session_id,
+                2,
+                KnownPayload::UiPresented(UiPresented {
+                    document: document(5),
+                    call_id: None,
+                }),
+            ),
+        ])
+        .unwrap();
+        let mut older = envelope(
+            &session_id,
+            3,
+            KnownPayload::UiPresented(UiPresented {
+                document: document(2),
+                call_id: None,
+            }),
+        );
+        older.event_id = EventId::generate();
+        let mut projection = projection;
+        projection.apply(&older).unwrap();
+        let revision = projection
+            .transcript
+            .iter()
+            .find_map(|item| match item {
+                TranscriptItem::Ui { document, .. } => Some(document.revision),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(revision, 5);
     }
 
     fn tool_statuses(projection: &SessionProjection) -> Vec<&str> {

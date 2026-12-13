@@ -23,6 +23,7 @@ blora-storage.workspace = true
 blora-tools.workspace = true
 blora-web.workspace = true
 blora-types.workspace = true
+blora-ui-protocol.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 serde.workspace = true

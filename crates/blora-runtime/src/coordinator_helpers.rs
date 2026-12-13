@@ -193,6 +193,7 @@ pub(super) fn runtime_handled_tool(name: &str) -> bool {
             | "handoff"
             | "delegate"
             | "structured_output"
+            | "present_ui"
             | "goal"
             | "team"
             | "team_task"

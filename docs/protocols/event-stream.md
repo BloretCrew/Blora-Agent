@@ -5,6 +5,7 @@
 - 实时：SSE，首次连接发送 `snapshot`（当前 sequence 与 run 状态）；重连可传 `?after=N`，先注册 live subscription，再发送 sequence > N 的 canonical history pages，随后接续 buffered live stream。cursor 模式 snapshot 的 sequence 保持 N、payload 带 replay 起点和 latest sequence，客户端按序去重后继续实时流。每追加一个事件推送 `{sequence,type,status,payload}`；`tool.output` 不随流发送。推送由 Runtime 订阅驱动，history 补放以 SQLite canonical log 为准。
 - Web 客户端按类型增量处理：`assistant.delta` 直接追加到进行中的气泡，`user.input` / `tool.requested` 追加条目，`approval.*` 与 `task.*` 只刷新对应面板，其余事件重新拉取会话。
 - `plan.updated` 覆盖 `projection.plan` / `plan_note`；`run.created.permission_mode` 记入 `projection.permission_mode`。
+- `ui.presented` 携带一个已校验的生成界面：`document`（`ui_id`、`version`、`revision`、`summary`、`components`）与 `call_id`。同一 `ui_id` 重发或更低 `revision` 不产生新条目；更高 `revision` 原位覆盖。`components` 是只读显示，唯一交互入口仍是待答的 `ask_user`（`input.requested`/`input.provided`），组件内没有可提交控件。未知组件类型按文本降级显示，不能断流。
 - `subagent.resumed` 携带 `agent_id` 和新一轮的 `child_run_id`，在同一个子会话中启动执行。父投影清除上一轮的终态、摘要和进度。历史事件可省略 `child_run_id`。普通进度事件不能把终态改为运行中。
 - 新写入的 `subagent.failed` 携带 `status`，取值为 `failed`、`cancelled` 或 `interrupted`。旧事件缺少该字段时沿用从 `error` 推断状态的规则。
 - 回放：`GET /api/sessions/:id/events/history` 返回 canonical envelope 页。应用游标按 `(session_id, sequence)` 记录，不使用收到的 SSE 心跳或控制帧作为 canonical event。

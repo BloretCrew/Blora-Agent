@@ -28,11 +28,11 @@ impl Runtime {
         else {
             return Ok(());
         };
+        let backend = &backend;
         let mut effective = options.clone();
         effective.permission = Some(backend.policy().mode());
         effective.auto_approve = backend.policy().mode().auto_approve();
         let options = &effective;
-        let backend = &backend;
         let execute = |backend: &LocalBackend| -> Result<ToolOutcome> {
             let result: Result<String> = match call.name.as_str() {
                 "web_search" | "web_fetch" => self.execute_web(
@@ -51,6 +51,9 @@ impl Runtime {
                 "handoff" => self.handoff_tool(session_id, &arguments),
                 "structured_output" => {
                     self.structured_output_tool(session_id, run_id, turn_id, &arguments, options)
+                }
+                "present_ui" => {
+                    self.present_ui_tool(session_id, run_id, turn_id, &call.id, &arguments)
                 }
                 "read_file" | "view_image" | "list_dir" | "search" | "grep" | "glob"
                     if !self.config.context.git_snapshot =>

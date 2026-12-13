@@ -1435,3 +1435,83 @@ blora-sidebar-layout[hidden],
   color: var(--ba-text-dim, var(--blora-color-text-muted));
   font-size: 0.875rem;
 }
+
+/* Generated interfaces (present_ui). Read-only display; interaction stays in
+   the ask_user dialog. */
+.ba-ui {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.ba-ui__card {
+  padding: 0.875rem 1rem;
+}
+
+.ba-ui__title {
+  margin: 0 0 0.375rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.ba-ui__note {
+  margin: 0.125rem 0 0;
+  color: var(--blora-color-text-muted, inherit);
+  font-size: 0.8125rem;
+}
+
+.ba-ui__items,
+.ba-ui__list {
+  margin: 0.25rem 0 0;
+  padding-left: 1.125rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.8125rem;
+}
+
+.ba-ui__item {
+  display: flex;
+  align-items: baseline;
+  gap: 0.375rem;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.ba-ui__mark {
+  color: var(--blora-color-text-muted, inherit);
+}
+
+.ba-ui__mark.is-done,
+.ba-ui__item .is-done {
+  color: var(--blora-color-success, inherit);
+}
+
+.ba-ui__badge {
+  font-size: 0.6875rem;
+}
+
+.ba-ui__table {
+  width: 100%;
+  font-size: 0.8125rem;
+}
+
+.ba-ui__table th,
+.ba-ui__table td {
+  text-align: left;
+  padding: 0.3125rem 0.5rem;
+  border-bottom: 1px solid var(--blora-border-subtle, currentColor);
+}
+
+.ba-ui__cell-label {
+  color: var(--blora-color-text-muted, inherit);
+  white-space: nowrap;
+}
+
+.ba-ui__fallback {
+  margin: 0;
+  color: var(--blora-color-text-muted, inherit);
+  font-size: 0.8125rem;
+  font-style: italic;
+}

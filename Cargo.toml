@@ -7,6 +7,7 @@ members = [
     "crates/blora-automation",
     "crates/blora-events",
     "crates/blora-session",
+    "crates/blora-ui-protocol",
     "crates/blora-storage",
     "crates/blora-context",
     "crates/blora-policy",
@@ -50,6 +51,7 @@ blora-server = { path = "crates/blora-server" }
 blora-events = { path = "crates/blora-events" }
 blora-context = { path = "crates/blora-context" }
 blora-session = { path = "crates/blora-session" }
+blora-ui-protocol = { path = "crates/blora-ui-protocol" }
 blora-storage = { path = "crates/blora-storage" }
 blora-policy = { path = "crates/blora-policy" }
 blora-exec = { path = "crates/blora-exec" }

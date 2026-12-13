@@ -223,6 +223,16 @@ impl RecapMode {
     }
 }
 
+/// Generated interfaces stay off until a host asks for them.
+fn intelligent_ui_from_env() -> bool {
+    std::env::var("BLORA_INTELLIGENT_UI").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
 /// Feature switches for optional subsystems.
 #[derive(Clone, Debug)]
 pub struct Features {
@@ -241,6 +251,8 @@ pub struct Features {
     pub auto_title: bool,
     pub auto_compact: bool,
     pub recap: RecapMode,
+    /// Let the model publish generated interfaces with `present_ui`.
+    pub intelligent_ui: bool,
 }
 
 impl Default for Features {
@@ -261,6 +273,7 @@ impl Default for Features {
             auto_title: true,
             auto_compact: true,
             recap: RecapMode::Off,
+            intelligent_ui: false,
         }
     }
 }
@@ -368,6 +381,7 @@ impl RuntimeConfig {
             web_profile_lock: false,
             features: Features {
                 recap: RecapMode::from_env(),
+                intelligent_ui: intelligent_ui_from_env(),
                 ..Features::default()
             },
         }
@@ -426,6 +440,7 @@ impl RuntimeConfig {
                 auto_title: false,
                 auto_compact: true,
                 recap: RecapMode::Off,
+                intelligent_ui: false,
             },
         }
     }

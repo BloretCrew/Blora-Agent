@@ -100,6 +100,9 @@ pub(crate) enum TranscriptDetail {
         options: Vec<String>,
         status: String,
     },
+    Ui {
+        document: blora_ui_protocol::UiDocument,
+    },
 }
 
 #[derive(Serialize)]
@@ -388,6 +391,14 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
                         details: Some(TranscriptDetail::Question {
                             options: options.clone(),
                             status: status.clone(),
+                        }),
+                    },
+                    TranscriptItem::Ui { document, .. } => TranscriptJson {
+                        kind: "ui".to_owned(),
+                        text: blora_ui_protocol::plain_text(document),
+                        attachments: Vec::new(),
+                        details: Some(TranscriptDetail::Ui {
+                            document: document.clone(),
                         }),
                     },
                     TranscriptItem::Routing {

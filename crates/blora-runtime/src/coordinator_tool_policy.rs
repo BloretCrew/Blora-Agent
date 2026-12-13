@@ -108,6 +108,7 @@ impl Runtime {
                     && !matches!(self.config.home, HomeMode::Disabled)
             }
             "browser" | "computer" | "process" | "artifact" => features.background_processes,
+            "present_ui" => features.intelligent_ui,
             "git_worktree" => features.worktree,
             _ => true,
         }
@@ -210,9 +211,9 @@ impl Runtime {
                 format!("{} blocked in read-only role", call.name),
             )?;
             return Ok(None);
+        }
         if call.name == "shell" && arguments["cwd"].as_str().is_none_or(|s|s.trim().is_empty()) {
             arguments["cwd"] = json!(self.show_session(session_id)?.shell_cwd.unwrap_or_else(|| ".".into()));
-        }
         }
         let before = hooks::run_in(
             self.config.hooks_dir().as_deref(),

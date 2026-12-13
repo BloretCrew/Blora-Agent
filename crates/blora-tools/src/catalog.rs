@@ -56,6 +56,7 @@ pub(super) fn specs() -> Vec<ToolSpec> {
         super::interaction_schemas::enter_plan_mode(),
         super::interaction_schemas::exit_plan_mode(),
         super::interaction_schemas::ask_user(),
+        super::ui_schemas::present_ui(),
         super::external_schemas::web_search(),
         super::external_schemas::web_fetch(),
         super::external_schemas::read_document(),

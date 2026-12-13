@@ -81,6 +81,7 @@ impl Profile {
                     auto_title: false,
                     auto_compact: true,
                     recap: blora_runtime::RecapMode::Off,
+                    intelligent_ui: false,
                 };
                 config.context.include_rules = false;
                 config.context.include_skills = false;
@@ -118,6 +119,7 @@ impl Profile {
                     auto_title: false,
                     auto_compact: true,
                     recap: blora_runtime::RecapMode::Off,
+                    intelligent_ui: false,
                 };
                 config.context.include_rules = true;
                 config.context.include_skills = false;

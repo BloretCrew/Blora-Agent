@@ -73,6 +73,9 @@ pub(crate) fn format_projection(projection: &SessionProjection) -> String {
                     lines.push(format!("    answer: {answer}"));
                 }
             }
+            TranscriptItem::Ui { document, .. } => {
+                lines.push(format!("  ui: {}", document.summary));
+            }
             TranscriptItem::Routing {
                 from_provider,
                 to_provider,

@@ -14,6 +14,7 @@ use super::run_projection::apply_run_event;
 use super::session_projection::apply_session_event;
 use super::tool_projection::apply_tool_event;
 use super::transcript_projection::apply_model_event;
+use super::ui_projection::apply_ui_event;
 use super::work_projection::apply_work_event;
 
 pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) -> Result<()> {
@@ -85,6 +86,9 @@ pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) ->
         | KnownPayload::SubagentCompleted(_)
         | KnownPayload::SubagentFailed(_) => {
             apply_work_event(projection, event, &payload);
+        }
+        KnownPayload::UiPresented(_) => {
+            apply_ui_event(projection, event, payload)?;
         }
         KnownPayload::ModelRequested(_)
         | KnownPayload::RoutingChanged(_)

@@ -1994,6 +1994,211 @@ fn ask_user_does_not_block_non_interactive_runs() {
 }
 
 #[test]
+fn present_ui_publishes_a_validated_interface_and_keeps_it_in_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.inherit_env = false;
+    config.features.intelligent_ui = true;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "u1",
+                "present_ui",
+                r#"{"component":{"type":"comparison","title":"数据库取舍","columns":["PostgreSQL","SQLite"],"rows":[{"label":"部署","values":["独立服务","单文件"]}]}}"#,
+            ),
+            text_reply("我建议 PostgreSQL。", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "选一个数据库", &CancelToken::new(), &yolo())
+        .unwrap();
+
+    let events = runtime.events(&session).unwrap();
+    let published = events
+        .iter()
+        .find(|event| event.event_type == "ui.presented")
+        .expect("the interface was published");
+    assert_eq!(published.payload["document"]["components"][0]["type"], "comparison");
+    assert_eq!(
+        published.payload["document"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("数据库取舍"),
+        true
+    );
+
+    // The document survives the run and is readable from the transcript.
+    let projection = runtime.show_session(&session).unwrap();
+    let document = projection
+        .transcript
+        .iter()
+        .find_map(|item| match item {
+            TranscriptItem::Ui { document, .. } => Some(document),
+            _ => None,
+        })
+        .expect("the interface is in the transcript");
+    assert_eq!(document.components.len(), 1);
+    assert!(document.ui_id.starts_with("ui_"));
+
+    // The model is told the interface was shown, and the answer still reads
+    // as text on its own.
+    let requests = recorder.requests.lock().unwrap();
+    let tool = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "tool")
+        .unwrap();
+    assert_eq!(
+        tool.content.as_deref(),
+        Some("interface presented to the user")
+    );
+}
+
+#[test]
+fn a_choice_ui_and_ask_user_stay_one_interaction_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.inherit_env = false;
+    config.features.intelligent_ui = true;
+    let runtime = std::sync::Arc::new(Runtime::with_config(
+        SqliteStore::open_in_memory().unwrap(),
+        config,
+    ));
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "u1",
+                "present_ui",
+                r#"{"component":{"type":"choice","title":"选择数据库","description":"给出推荐","options":[{"id":"pg","label":"PostgreSQL","recommended":true},{"id":"lite","label":"SQLite"}]}}"#,
+            ),
+            tool_reply(
+                "u2",
+                "ask_user",
+                r#"{"questions":[{"type":"single","question":"用哪个数据库？","options":[{"label":"PostgreSQL"},{"label":"SQLite"}]}]}"#,
+            ),
+            text_reply("好。", "stop"),
+        ],
+        None,
+    );
+    let worker = {
+        let runtime = runtime.clone();
+        let session = session.clone();
+        std::thread::spawn(move || {
+            runtime.run(
+                &session,
+                "选数据库",
+                &CancelToken::new(),
+                &RunOptions { interactive: true, ..yolo() },
+            )
+        })
+    };
+    let pending = loop {
+        if let Some(pending) = runtime.show_session(&session).unwrap().pending_input {
+            break pending;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let answer = crate::format_question_answers(&pending.questions, &["PostgreSQL".to_owned()])
+        .unwrap();
+    runtime
+        .answer_input(&session, &pending.request_id, Some(answer))
+        .unwrap();
+    worker.join().unwrap().unwrap();
+
+    // The interface is a display of the options; the pending question is the
+    // only interactive control. Both live in the same transcript.
+    let projection = runtime.show_session(&session).unwrap();
+    let question = projection
+        .transcript
+        .iter()
+        .find_map(|item| match item {
+            TranscriptItem::Question { answer, status, .. } => Some((answer.clone(), status.clone())),
+            _ => None,
+        })
+        .expect("the question is in the transcript");
+    assert_eq!(question, (Some("1. 用哪个数据库？：PostgreSQL".to_owned()), "answered".to_owned()));
+    assert!(projection.transcript.iter().any(|item| matches!(
+        item,
+        TranscriptItem::Ui { document, .. } if document.components[0].title() == Some("选择数据库")
+    )));
+    let _ = recorder;
+}
+
+#[test]
+fn present_ui_rejects_an_invalid_interface_without_publishing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.inherit_env = false;
+    config.features.intelligent_ui = true;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "u1",
+                "present_ui",
+                r#"{"component":{"type":"comparison","title":"缺列","columns":["A","B"],"rows":[{"label":"标准","values":["只有一个"]}]}}"#,
+            ),
+            text_reply("好的。", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "选一个数据库", &CancelToken::new(), &yolo())
+        .unwrap();
+
+    let events = runtime.events(&session).unwrap();
+    assert!(!events.iter().any(|event| event.event_type == "ui.presented"));
+    let failure = events
+        .iter()
+        .find(|event| event.event_type == "tool.failed")
+        .expect("the call failed");
+    let error = failure.payload["error"].as_str().unwrap();
+    assert!(error.contains("2 columns"), "{error}");
+}
+
+#[test]
+fn present_ui_is_unavailable_when_the_feature_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.inherit_env = false;
+    config.features.intelligent_ui = false;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "u1",
+                "present_ui",
+                r#"{"component":{"type":"card","title":"卡片","body":"正文"}}"#,
+            ),
+            text_reply("好的。", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "显示一个卡片", &CancelToken::new(), &yolo())
+        .unwrap();
+
+    // The tool is not even offered to the model.
+    let requests = recorder.requests.lock().unwrap();
+    let names: Vec<&str> = requests[0].tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert!(!names.contains(&"present_ui"), "{names:?}");
+
+    let events = runtime.events(&session).unwrap();
+    assert!(!events.iter().any(|event| event.event_type == "ui.presented"));
+}
+
+#[test]
 fn agent_saves_skills_and_searches_past_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().to_str().unwrap();

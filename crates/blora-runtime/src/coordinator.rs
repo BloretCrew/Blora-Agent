@@ -37,6 +37,8 @@ use crate::recap::RecapGate;
 
 #[path = "coordinator_artifacts.rs"]
 mod artifacts;
+#[path = "coordinator/auto_review.rs"]
+mod auto_review;
 #[path = "coordinator_batch.rs"]
 mod batch;
 #[path = "coordinator_code_execution.rs"]
@@ -81,16 +83,14 @@ mod tool_dispatch;
 mod tool_lifecycle;
 #[path = "coordinator_tool_output.rs"]
 mod tool_output;
-#[path = "coordinator/auto_review.rs"]
-mod auto_review;
-#[path = "coordinator_ui.rs"]
-mod ui;
 #[path = "coordinator_tool_policy.rs"]
 mod tool_policy;
 #[path = "coordinator_turn_inputs.rs"]
 mod turn_inputs;
 #[path = "coordinator_turn_policy.rs"]
 mod turn_policy;
+#[path = "coordinator_ui.rs"]
+mod ui;
 #[path = "coordinator_usage.rs"]
 mod usage;
 #[path = "web_access.rs"]

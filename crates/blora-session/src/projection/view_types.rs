@@ -7,6 +7,7 @@ use blora_types::{
     AgentId, ApprovalId, EventId, HarnessKind, Mode, RunId, RunStatus, SessionId, SessionStatus,
     TaskId, TaskStatus, TurnId,
 };
+use blora_ui_protocol::UiDocument;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +90,11 @@ pub enum TranscriptItem {
         answer: Option<String>,
         /// `pending`, `answered`, or `dismissed`.
         status: String,
+        event_id: EventId,
+    },
+    /// A generated interface published by the agent.
+    Ui {
+        document: UiDocument,
         event_id: EventId,
     },
 }
