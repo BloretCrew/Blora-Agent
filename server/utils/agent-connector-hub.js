@@ -142,7 +142,10 @@ class ConnectorHub {
       });
     });
     ws.on('pong', () => { connection.alive = true; connection.lastActivity = Date.now(); });
-    ws.on('close', () => void this._onClose(connection));
+    ws.on('close', (code, reason) => {
+      Logger.info(`[连接器] 连接关闭 connector=${connector.id} code=${code} reason=${String(reason || '').slice(0, 200)}`);
+      void this._onClose(connection);
+    });
     ws.on('error', (error) => Logger.warn(`[连接器] WebSocket 错误 connector=${connector.id}: ${error.message}`));
     const helloTimeout = setTimeout(() => {
       if (!connection.hello && this.connections.get(connector.id) === connection) {
