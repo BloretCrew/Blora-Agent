@@ -566,7 +566,7 @@ router.get('/manage/attachments/:id/content', requireAuth, requireAdmin, async (
       id: Number(req.params.id),
       userId: req.authUser.id
     });
-    if (!row) return res.status(404).json({ error: '图片附件不存在', code: 'attachment_not_found' });
+    if (!row) return res.status(404).json({ error: '附件不存在', code: 'attachment_not_found' });
     res.setHeader('Content-Type', row.mime || 'application/octet-stream');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, max-age=3600');

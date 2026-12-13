@@ -915,14 +915,24 @@
         ? `<span class="ba-attachment ba-attachment--uploading"><span class="ba-attachment__meta"><strong>${Dom.escapeHtml(t('上传中...'))}</strong><small>${this.uploads}</small></span></span>`
         : '';
       host.hidden = !items.length && !uploading;
+      const kindLabel = { image: t('图片'), video: t('视频'), audio: t('音频') };
       setHTML(host, uploading + items.map(item => {
-        const image = item.kind === 'image'
-          ? `<img class="ba-attachment__thumb" alt="" src="/api/agent/manage/attachments/${Number(item.id)}/content">`
-          : '';
-        return `<span class="ba-attachment" data-attachment-id="${Number(item.id)}">${image}`
+        const id = Number(item.id);
+        const content = `/api/agent/manage/attachments/${id}/content`;
+        const remove = `<button type="button" class="ba-attachment__remove" data-remove-attachment="${id}" aria-label="${Dom.escapeHtml(t('移除'))}">&times;</button>`;
+        if (item.kind === 'image') {
+          return `<span class="ba-attachment ba-attachment--media" data-attachment-id="${id}" title="${Dom.escapeHtml(item.filename || '')}">`
+            + `<img class="ba-attachment__thumb" alt="${Dom.escapeHtml(item.filename || '')}" src="${content}">${remove}</span>`;
+        }
+        if (item.kind === 'video') {
+          return `<span class="ba-attachment ba-attachment--media" data-attachment-id="${id}" title="${Dom.escapeHtml(item.filename || '')}">`
+            + `<video class="ba-attachment__thumb" muted preload="metadata" src="${content}"></video>${remove}</span>`;
+        }
+        const label = kindLabel[item.kind] || (item.truncated ? t('已截断') : t('资料'));
+        return `<span class="ba-attachment" data-attachment-id="${id}">`
           + `<span class="ba-attachment__meta"><strong>${Dom.escapeHtml(item.filename || '')}</strong>`
-          + `<small>${Dom.escapeHtml(item.kind === 'image' ? t('图片') : (item.truncated ? t('已截断') : t('资料')))} · ${Dom.escapeHtml(this.formatBytes(item.bytes))}</small></span>`
-          + `<button type="button" class="ba-attachment__remove" data-remove-attachment="${Number(item.id)}" aria-label="${Dom.escapeHtml(t('移除'))}">&times;</button></span>`;
+          + `<small>${Dom.escapeHtml(label)} · ${Dom.escapeHtml(this.formatBytes(item.bytes))}</small></span>`
+          + `${remove}</span>`;
       }).join(''));
     },
 
@@ -940,17 +950,20 @@
       }
       const total = files.reduce((sum, file) => sum + file.size, 0)
         + (this.draftAttachments || []).reduce((sum, item) => sum + Number(item.bytes || 0), 0);
-      if (total > 20 * 1024 * 1024) {
-        this.appendError(t('附件总大小不能超过 20 MiB'));
+      if (total > 48 * 1024 * 1024) {
+        this.appendError(t('附件总大小不能超过 48 MiB'));
         return;
       }
       for (const file of files) {
-        const image = /^image\//.test(file.type);
-        if (image && file.size > 4 * 1024 * 1024) {
+        if (/^image\//.test(file.type) && file.size > 4 * 1024 * 1024) {
           this.appendError(t('单张图片不能超过 4 MiB'));
           return;
         }
-        if (!image && file.size > 8 * 1024 * 1024) {
+        if (/^(video|audio)\//.test(file.type) && file.size > 16 * 1024 * 1024) {
+          this.appendError(t('单个视频或音频不能超过 16 MiB'));
+          return;
+        }
+        if (!/^(image|video|audio)\//.test(file.type) && file.size > 8 * 1024 * 1024) {
           this.appendError(t('单个文档不能超过 8 MiB'));
           return;
         }

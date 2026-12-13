@@ -5529,5 +5529,9 @@
   "没有报错信息": "No error message",
   "报错": "Error",
   "完成度复核": "Completion review",
-  "用户在 Agent 工具调用失败后同意分享的完整会话与报错信息（试用阶段反馈通道，仅在用户明确同意后收集）。": "Full conversations and errors that users agreed to share after an Agent tool call failed (trial feedback channel; collected only with explicit user consent)."
+  "用户在 Agent 工具调用失败后同意分享的完整会话与报错信息（试用阶段反馈通道，仅在用户明确同意后收集）。": "Full conversations and errors that users agreed to share after an Agent tool call failed (trial feedback channel; collected only with explicit user consent).",
+  "视频": "Video",
+  "音频": "Audio",
+  "单个视频或音频不能超过 16 MiB": "A single video or audio file cannot exceed 16 MiB",
+  "附件总大小不能超过 48 MiB": "Total attachment size cannot exceed 48 MiB"
 }
