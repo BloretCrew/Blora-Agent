@@ -863,6 +863,11 @@ router.post('/threads/:threadId/runs', requireAuth, async (req, res) => {
   const permission = connectorPermission(req.body?.permission);
   if (permission === null) return fail(res, 400, 'invalid_permission', '运行权限无效');
   const effectivePermission = permission || thread.permission_mode || '';
+  // 新版 daemon 要求 bypass 权限每次运行都带显式确认（44c23b4 收紧一次性授权）。
+  const confirmed = req.body?.confirmed === true;
+  if (effectivePermission === 'bypassPermissions' && !confirmed) {
+    return fail(res, 400, 'confirmation_required', '全自动权限需要每次运行前确认');
+  }
   const connector = await ownedConnector(userId, thread.connector_id);
   if (!connector || connector.status !== 'active') return fail(res, 409, 'connector_offline', '连接器不可用');
   const lastRun = await pool.query(`SELECT status, reviewed_at FROM agent_connector_runs
@@ -948,6 +953,7 @@ router.post('/threads/:threadId/runs', requireAuth, async (req, res) => {
       ...(model ? { model } : {}),
       ...(recap !== undefined ? { recap } : {}),
       ...(effectivePermission ? { permission: effectivePermission } : {}),
+      ...(confirmed ? { confirmed: true } : {}),
     });
     if (!['running', 'succeeded', 'failed', 'cancelled', 'interrupted'].includes(result?.status)) throw Object.assign(new Error('连接器返回无效运行状态'), { status: 502 });
     const updated = await pool.query(`UPDATE agent_connector_runs

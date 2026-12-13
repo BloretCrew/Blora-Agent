@@ -2840,6 +2840,16 @@
       input.value = '';
       input.style.height = '';
       this.localRecap = null;
+      if (this.mode === 'chat' && this.runLocation === 'local'
+        && this.selectedPermission() === 'bypassPermissions') {
+        const confirmed = await Dialog.confirm(t('跳过权限确认'),
+          t('本次运行将跳过权限审批（全自动），Agent 可直接执行写文件与命令等操作。允许本次执行吗？'),
+          { danger: true, confirmText: t('允许本次') });
+        if (!confirmed) {
+          if (input) input.value = text;
+          return;
+        }
+      }
       if (this.mode === 'imagine') return this.sendImage(text, model);
       if (this.mode === 'chat' && this.runLocation === 'local') {
         await this.sendLocal(text);
@@ -3131,7 +3141,8 @@
         const response = await fetch(`/api/connectors/threads/${threadId}/runs`, {
           method: 'POST', credentials: 'same-origin',
           headers: await this.csrfHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ prompt, requestId, recap, ...(model ? { model } : {}), permission }),
+          body: JSON.stringify({ prompt, requestId, recap, ...(model ? { model } : {}), permission,
+            ...(permission === 'bypassPermissions' ? { confirmed: true } : {}) }),
         });
         const data = await response.json().catch(() => ({}));
         return { response, data };
