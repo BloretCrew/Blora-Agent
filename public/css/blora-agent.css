@@ -842,6 +842,17 @@
 .ba-tool-wrap { align-self: stretch; width: min(760px, 100%); min-width: 0; }
 .ba-tool-wrap .ba-tool { width: 100%; }
 
+.ba-queued-tag {
+  display: inline-block;
+  margin-block-start: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lg-accent, #3b82f6) 14%, transparent);
+  color: var(--lg-accent, #3b82f6);
+  font-size: 11px;
+  font-weight: 600;
+}
+
 .ba-share-ask {
   margin: 6px 0 2px;
   padding: 10px 14px;

@@ -1170,6 +1170,50 @@ router.post('/threads/:threadId/mode', requireAuth, async (req, res) => {
   } catch (error) { return connectorErrorResponse(res, error); }
 });
 
+// 运行中发送：经会话收件箱排队（steer 注入当前任务 / follow_up 任务后独立执行）。
+router.post('/threads/:threadId/inputs', requireAuth, async (req, res) => {
+  const userId = userIdOf(req);
+  if (!rateLimit(req, res, 'connector-input', 60, 60_000)) return;
+  const thread = await ownedThread(userId, req.params.threadId);
+  if (!thread || !thread.connector_id || !thread.daemon_session_id) return fail(res, 404, 'thread_not_found', '会话不存在');
+  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  if (!text || Buffer.byteLength(text, 'utf8') > 256 * 1024) return fail(res, 400, 'invalid_request', '消息无效');
+  const mode = req.body?.mode === 'follow_up' ? 'follow_up' : 'steer';
+  const clientMessageId = typeof req.body?.clientMessageId === 'string' && isSafeId(req.body.clientMessageId)
+    ? req.body.clientMessageId : `cr-${randomUUID()}`;
+  const connector = await ownedConnector(userId, thread.connector_id);
+  if (!connector || connector.status !== 'active') return fail(res, 409, 'connector_offline', '连接器不可用');
+  if (!hub.isOnline(connector.id)) return fail(res, 409, 'connector_offline', '连接器当前离线');
+  try {
+    const result = await hub.request(connector.id, 'inputs.submit', {
+      sessionId: thread.daemon_session_id,
+      mode,
+      text,
+      clientMessageId,
+    });
+    return res.json({ id: result?.id ?? null, mode: result?.mode || mode, status: result?.status || 'pending', clientMessageId });
+  } catch (error) {
+    if (error?.code === 'unsupported_capability') {
+      return fail(res, 409, 'unsupported_capability', '当前连接器版本过旧，不支持运行中排队，请升级本机 Blora');
+    }
+    return connectorErrorResponse(res, error);
+  }
+});
+
+router.get('/threads/:threadId/inputs', requireAuth, async (req, res) => {
+  const userId = userIdOf(req);
+  const thread = await ownedThread(userId, req.params.threadId);
+  if (!thread || !thread.connector_id || !thread.daemon_session_id) return fail(res, 404, 'thread_not_found', '会话不存在');
+  const connector = await ownedConnector(userId, thread.connector_id);
+  if (!connector || connector.status !== 'active' || !hub.isOnline(connector.id)) {
+    return res.json({ inputs: [] });
+  }
+  try {
+    const result = await hub.request(connector.id, 'inputs.list', { sessionId: thread.daemon_session_id });
+    return res.json({ inputs: Array.isArray(result?.inputs) ? result.inputs : [] });
+  } catch (error) { return connectorErrorResponse(res, error); }
+});
+
 router.post('/threads/:threadId/permission', requireAuth, async (req, res) => {
   const userId = userIdOf(req);
   if (!rateLimit(req, res, 'connector-permission', 60, 60_000)) return;

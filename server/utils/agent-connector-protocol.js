@@ -20,6 +20,8 @@ const CONNECTOR_RELAY_METHODS = Object.freeze([
   'runs.start',
   'runs.cancel',
   'runs.status',
+  'inputs.submit',
+  'inputs.list',
   'pending.list',
   'approval.resolve',
   'input.answer',

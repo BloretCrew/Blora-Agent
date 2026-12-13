@@ -5537,5 +5537,8 @@
   "跳过权限确认": "Skip permission checks",
   "本次运行将跳过权限审批（全自动），Agent 可直接执行写文件与命令等操作。允许本次执行吗？": "This run will skip permission approvals (full auto): the agent may write files and run commands directly. Allow this run?",
   "允许本次": "Allow this run",
-  "全自动权限需要每次运行前确认": "Full-auto permission requires confirmation for each run"
+  "全自动权限需要每次运行前确认": "Full-auto permission requires confirmation for each run",
+  "已排队 · 将注入当前任务": "Queued · will be injected into the current task",
+  "排队失败": "Failed to queue message",
+  "当前连接器版本过旧，不支持运行中排队，请升级本机 Blora": "The connector is too old to queue messages during a run; please update local Blora"
 }

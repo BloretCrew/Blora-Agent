@@ -2520,12 +2520,14 @@
         return ask ? `<div class="ba-tool-wrap">${card}${ask}</div>` : card;
       }
       const role = message.role === 'user' ? 'user' : 'assistant';
+      const queuedTag = role === 'user' && message._queued
+        ? `<span class="ba-queued-tag">${t('已排队 · 将注入当前任务')}</span>` : '';
       const content = role === 'user' ? Dom.escapeHtml(message.content || '').replace(/\n/g, '<br>') : this.renderRich(message.content || '');
       const reasoning = message.reasoning
         ? `<details class="ba-thinking-detail"><summary><span class="ba-activity__dot ba-activity__dot--thinking" aria-hidden="true"></span><span>${t('思考')}</span></summary><pre>${Dom.escapeHtml(String(message.reasoning))}</pre></details>`
         : '';
       const attachments = role === 'user' ? this.messageAttachmentsHtml(message.attachments) : '';
-      return `<div class="ba-bubble ba-bubble--${role}${message._new ? ' cr-fade-in' : ''}">${reasoning}<div class="ba-markdown">${content}</div>${attachments}</div>`;
+      return `<div class="ba-bubble ba-bubble--${role}${message._new ? ' cr-fade-in' : ''}">${reasoning}<div class="ba-markdown">${content}</div>${queuedTag}${attachments}</div>`;
     },
 
     riskLabel(flag) {
@@ -2825,7 +2827,13 @@
         await this.runLocalCommand(text);
         return;
       }
-      if (this.streaming || this.pendingApproval) return;
+      if (this.streaming || this.pendingApproval) {
+        if (this.streaming && !this.pendingApproval && this.mode === 'chat' && this.runLocation === 'local'
+          && text && !text.startsWith('/')) {
+          return this.queueLocalInput(text, input);
+        }
+        return;
+      }
       const attachmentIds = this.mode === 'manage' ? this.collectAttachmentIds() : [];
       if (!text && !attachmentIds.length) return;
       if (attachmentIds.length && this.uploads > 0) {
@@ -2941,6 +2949,33 @@
       this.renderWorkspaceSelection();
       this.syncRightPanel();
       return data.id;
+    },
+
+    async queueLocalInput(text, input) {
+      const localText = text;
+      if (input) { input.value = ''; input.style.height = ''; }
+      const node = { role: 'user', content: localText, _queued: true, _new: true };
+      this.messages.push(node);
+      // daemon 投递时会回显 user.input，先登记去重。
+      this.pendingUserEchoes.push(localText);
+      this.renderThread();
+      try {
+        const response = await fetch(`/api/connectors/threads/${this.localThreadId}/inputs`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: await this.csrfHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ text: localText, mode: 'steer' })
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || t('排队失败'));
+      } catch (error) {
+        const index = this.messages.indexOf(node);
+        if (index >= 0) this.messages.splice(index, 1);
+        this.pendingUserEchoes = this.pendingUserEchoes.filter(item => item !== localText);
+        this.renderThread();
+        this.appendError(error.message || t('排队失败'));
+        if (input) { input.value = localText; }
+      }
     },
 
     async sendLocal(text) {
@@ -3421,6 +3456,9 @@
           const echoIndex = this.pendingUserEchoes.indexOf(text);
           if (echoIndex >= 0) {
             this.pendingUserEchoes.splice(echoIndex, 1);
+            // 排队消息投递成功：去掉乐观气泡上的「已排队」标记。
+            const queued = [...this.messages].reverse().find(item => item._queued && item.content === text);
+            if (queued) { queued._queued = false; this.renderThread(); }
             return;
           }
           const last = this.messages[this.messages.length - 1];
