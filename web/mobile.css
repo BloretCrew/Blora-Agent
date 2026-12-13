@@ -1108,18 +1108,27 @@ body .chat-identity {
   background: transparent;
   font: 600 13px/1.25 system-ui;
 }
-body .chat-identity::before, #session-list .chat-row::before {
-  content: '✦';
+body .chat-avatar {
   display: grid;
   place-items: center;
   width: 42px;
   height: 42px;
   border-radius: 50%;
-  font: 600 24px/1 system-ui;
   color: white;
   background: var(--chat-avatar);
 }
-body .chat-identity span {
+#session-list .chat-row::before {
+  content: attr(data-initial);
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  font: 600 17px/1 system-ui;
+  color: white;
+  background: var(--chat-avatar);
+}
+body .chat-identity > span:last-child {
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
@@ -1130,7 +1139,16 @@ body .chat-identity span {
   background: var(--chat-glass);
   backdrop-filter: blur(18px);
 }
-body .chat-identity span::after { content: ' ›'; color: var(--chat-muted); }
+body .chat-identity > span:last-child::after {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--chat-muted);
+  border-bottom: 1.5px solid var(--chat-muted);
+  transform: rotate(-45deg);
+  margin: 1px 0 2px 3px;
+}
 #session-list .chat-row {
   position: relative;
   display: grid;
@@ -1159,7 +1177,15 @@ body .chat-identity span::after { content: ' ›'; color: var(--chat-muted); }
 #session-list .chat-row small, #session-list .chat-row time { color: var(--chat-muted); font-size: .89em; }
 #session-list .chat-row small { grid-column: 2 / -1; align-self: start; margin: 0; }
 #session-list .chat-row time { font-variant-numeric: tabular-nums; }
-#session-list .chat-row[data-status=running] strong::before { content: '● '; color: #43d680; }
+#session-list .chat-row[data-status=running] strong::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #43d680;
+  margin-right: 4px;
+}
 #thread {
   display: flex;
   flex-direction: column;
@@ -1255,7 +1281,6 @@ body .chat-identity span::after { content: ' ›'; color: var(--chat-muted); }
   border-radius: 50%;
   color: var(--chat-ink);
   border: 1px solid var(--chat-line);
-  font: 400 25px/1 system-ui;
   cursor: pointer;
 }
 #view-session #composer .chat-plus { order: 1; }
@@ -1278,7 +1303,8 @@ body .chat-identity span::after { content: ' ›'; color: var(--chat-muted); }
   box-shadow: none;
   cursor: pointer;
 }
-#view-session #composer #send::before { content: '↑'; font: 600 20px/1 system-ui; }
+#view-session #composer #send .send-arrow { display: grid; place-items: center; }
+#view-session #composer #send svg { width: 20px; height: 20px; }
 body .chat-heading > button:not(.chat-identity) { position: absolute; inset: 10px 14px auto auto; }
 body [popover]:not(:popover-open) { display: none !important; }
 body [popover]:popover-open {
@@ -1323,16 +1349,16 @@ body #chat-tools button, body #chat-tools label:not([hidden]) {
   cursor: pointer;
 }
 body #chat-tools button:hover { background: var(--chat-line); }
-body #chat-tools i, body #chat-tools :is(#baAttachBtn,#baLinkBtn)::before {
+body #chat-tools i {
   display: grid;
   place-items: center;
   width: 36px;
   height: 36px;
   background: var(--chat-avatar);
   color: white;
-  font: 600 21px/1 system-ui;
   border-radius: 50%;
 }
+body #chat-tools i svg { width: 20px; height: 20px; }
 body #chat-tools [data-pick=photo] i { background: conic-gradient(#ffa555,#f36277,#936ed9,#558df8,#62cda6,#ffa555); }
 body #chat-tools [data-pick=camera] i { background: radial-gradient(#99d9ff,#162442 32%,#35363a 52%,#d7d7dd 60%); }
 body #chat-tools button:last-child i { background: linear-gradient(150deg,#ee9b64,#f25442); }
@@ -1349,7 +1375,16 @@ body #chat-tools button:last-child i { background: linear-gradient(150deg,#ee9b6
   #view-session #composer { padding: 8px 14px max(12px,env(safe-area-inset-bottom)); }
   #view-session #composer #prompt { font-size: 16px; }
   #session-list .chat-row, #session-list .chat-row:is(.is-active,[aria-current]) { padding-block: 17px; background: transparent; color: var(--chat-ink); font-size: 17px; --chat-muted: #909098; }
-  #session-list .chat-row time::after { content: '  ›'; }
+  #session-list .chat-row time::after {
+    content: '';
+    display: inline-block;
+    width: 6px; height: 6px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(-45deg);
+    margin-left: 4px;
+    opacity: .55;
+  }
   body #chat-tools button { min-height: 62px; font-size: 20px; }
 }
 @media (prefers-reduced-transparency: reduce) {
