@@ -4,11 +4,10 @@
 //! Fail-closed workspace policy.
 //!
 //! A [`PermissionMode`] decides how much the agent may do without asking. Shell
-//! commands are additionally classified by [`classify_shell`] so that read-only
-//! inspection never nags and dangerous commands confirm unless permissions are explicitly bypassed.
+//! commands are additionally classified by [`classify_shell`]. Default confirms all shell commands.
 
 /// Increment when capability defaults change. Recorded on approval events.
-pub const POLICY_VERSION: u32 = 5;
+pub const POLICY_VERSION: u32 = 6;
 
 use std::path::{Path, PathBuf};
 
@@ -23,25 +22,26 @@ pub enum Decision {
 
 /// How much the agent may do without a human in the loop.
 ///
-/// `Shift+Tab` cycles default, acceptEdits, and plan; bypass requires opt-in.
+/// `Shift+Tab` cycles default, acceptEdits, and auto; bypass requires opt-in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PermissionMode {
     /// Read-only exploration. The only writable path is `.blora/plan.md`;
     /// every mutating shell command is denied outright.
     Plan,
-    /// Confirm every write and every shell command that is not read-only
-    /// inspection.
+    /// Confirm every write and every shell command.
     #[default]
     Ask,
     /// Workspace file edits are allowed without asking; shell commands that
     /// mutate anything still confirm.
     AutoEdit,
+    /// Independent review of eligible actions, never blanket approval.
+    Auto,
     /// Skip approvals, including dangerous commands; hard restrictions still apply.
     Yolo,
 }
 
 impl PermissionMode {
-    pub const ALL: [Self; 4] = [Self::Ask, Self::AutoEdit, Self::Plan, Self::Yolo];
+    pub const ALL: [Self; 5] = [Self::Ask, Self::AutoEdit, Self::Auto, Self::Plan, Self::Yolo];
 
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -49,6 +49,7 @@ impl PermissionMode {
             Self::Plan => "plan",
             Self::Ask => "default",
             Self::AutoEdit => "acceptEdits",
+            Self::Auto => "auto",
             Self::Yolo => "bypassPermissions",
         }
     }
@@ -62,10 +63,24 @@ impl PermissionMode {
             "acceptedits" | "auto-edit" | "autoedit" | "edit" | "accept-edits" | "edits" => {
                 Some(Self::AutoEdit)
             }
-            "bypasspermissions" | "yolo" | "auto" | "always-approve" | "bypass" | "yes" => {
+            "auto" | "reviewed" => Some(Self::Auto),
+            "bypasspermissions" | "full-access" | "yolo" | "always-approve" | "bypass" | "yes" => {
                 Some(Self::Yolo)
             }
             _ => None,
+        }
+    }
+
+    /// Subagents may inherit restrictions, never a broader parent mode.
+    #[must_use]
+    pub fn restrict(self, parent: Self) -> Self {
+        use PermissionMode::*;
+        match (self, parent) {
+            (Plan, _) | (_, Plan) => Plan,
+            (Ask, _) | (_, Ask) => Ask,
+            (AutoEdit, _) | (_, AutoEdit) => AutoEdit,
+            (Auto, _) | (_, Auto) => Auto,
+            _ => Yolo,
         }
     }
 
@@ -75,7 +90,8 @@ impl PermissionMode {
         match self {
             Self::Plan => Self::Ask,
             Self::Ask => Self::AutoEdit,
-            Self::AutoEdit => Self::Plan,
+            Self::AutoEdit => Self::Auto,
+            Self::Auto => Self::Ask,
             Self::Yolo => Self::Ask,
         }
     }
@@ -92,8 +108,9 @@ impl PermissionMode {
     pub fn describe(self) -> &'static str {
         match self {
             Self::Plan => "read-only; only .blora/plan.md is writable",
-            Self::Ask => "confirm writes and mutating commands",
+            Self::Ask => "confirm writes and shell commands",
             Self::AutoEdit => "edits allowed; mutating commands confirm",
+            Self::Auto => "edits allowed; independent review for eligible actions",
             Self::Yolo => "skip approvals; network and sandbox restrictions remain",
         }
     }
@@ -124,9 +141,7 @@ pub const PLAN_FILE: &str = ".blora/plan.md";
 pub struct Policy {
     workspace: PathBuf,
     mode: PermissionMode,
-    /// Set by [`Policy::granting`] after the user approved an action: every
-    /// `Ask` becomes `Allow` for the retried call. `Deny` stays `Deny`.
-    granted: bool,
+    grant: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     /// Explicit network permission. `None` falls back to `BLORA_NETWORK`.
     network: Option<bool>,
 }
@@ -157,7 +172,7 @@ impl Policy {
         Ok(Self {
             workspace,
             mode,
-            granted: false,
+            grant: None,
             network: None,
         })
     }
@@ -185,17 +200,10 @@ impl Policy {
         self.mode.auto_approve()
     }
 
-    /// A copy that treats one approved action as granted. Used after the user
-    /// says yes so the retried call does not ask again (even for dangerous
-    /// commands in modes that require confirmation).
+    /// One matching check can consume this grant, even across backend clones.
     #[must_use]
-    pub fn granting(&self) -> Self {
-        Self {
-            workspace: self.workspace.clone(),
-            mode: self.mode,
-            granted: true,
-            network: self.network,
-        }
+    pub fn granting(&self, summary: &str) -> Self {
+        Self { grant: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(summary.into())))), ..self.clone() }
     }
 
     pub fn resolve(&self, requested: &str) -> Result<PathBuf> {
@@ -209,9 +217,22 @@ impl Policy {
         } else {
             self.workspace.join(raw)
         };
-        let resolved = candidate
-            .canonicalize()
-            .unwrap_or_else(|_| normalize_path(&candidate));
+        // New files have no canonical path. Resolve the deepest existing ancestor
+        // before any directory creation, and never follow dangling links on write.
+        let mut ancestor = candidate.as_path();
+        let mut missing = Vec::new();
+        let mut resolved = loop {
+            match ancestor.canonicalize() {
+                Ok(path) => break path,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && ancestor.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound) => {
+                    let Some(name) = ancestor.file_name() else {return Err(BloraError::Policy(format!("invalid path: {requested}")));};
+                    missing.push(name);
+                    ancestor = ancestor.parent().ok_or_else(|| BloraError::Policy("invalid parent".into()))?;
+                }
+                Err(_) => return Err(BloraError::Policy(format!("cannot resolve path: {requested}"))),
+            }
+        };
+        for part in missing.into_iter().rev() {resolved.push(part);}
         if !resolved.starts_with(&self.workspace) {
             return Err(BloraError::Policy(format!(
                 "path escapes workspace: {requested}"
@@ -227,7 +248,7 @@ impl Policy {
 
     #[must_use]
     pub fn file_read_path(&self, path: &str) -> Decision {
-        if looks_secret(path) {
+        if looks_secret(path) || self.resolve(path).is_ok_and(|target| looks_secret(&target.to_string_lossy())) {
             self.secrets()
         } else {
             Decision::Allow
@@ -240,7 +261,7 @@ impl Policy {
         match self.mode {
             PermissionMode::Plan => Decision::Deny,
             PermissionMode::Ask => Decision::Ask,
-            PermissionMode::AutoEdit | PermissionMode::Yolo => Decision::Allow,
+            PermissionMode::AutoEdit | PermissionMode::Auto | PermissionMode::Yolo => Decision::Allow,
         }
     }
 
@@ -248,14 +269,17 @@ impl Policy {
     #[must_use]
     pub fn file_write_path(&self, path: &str) -> Decision {
         if self.mode == PermissionMode::Plan {
-            return if is_plan_file(path) {
+            return if is_plan_file(path) && self.resolve(path).is_ok_and(|p| p == self.workspace.join(PLAN_FILE)) {
                 Decision::Allow
             } else {
                 Decision::Deny
             };
         }
-        if looks_secret(path) {
+        if looks_secret(path) || self.resolve(path).is_ok_and(|target| looks_secret(&target.to_string_lossy())) {
             return self.secrets();
+        }
+        if self.mode != PermissionMode::Yolo && (protected(path) || self.resolve(path).is_ok_and(|target| protected(&target.to_string_lossy()))) {
+            return Decision::Ask;
         }
         self.file_write()
     }
@@ -270,7 +294,7 @@ impl Policy {
     pub fn shell(&self) -> Decision {
         match self.mode {
             PermissionMode::Plan => Decision::Deny,
-            PermissionMode::Ask | PermissionMode::AutoEdit => Decision::Ask,
+            PermissionMode::Ask | PermissionMode::AutoEdit | PermissionMode::Auto => Decision::Ask,
             PermissionMode::Yolo => Decision::Allow,
         }
     }
@@ -288,10 +312,8 @@ impl Policy {
                 PermissionMode::Yolo => Decision::Allow,
                 _ => Decision::Ask,
             },
-            ShellClass::ReadOnly => match self.mode {
-                PermissionMode::Ask => Decision::Ask,
-                _ => Decision::Allow,
-            },
+            ShellClass::ReadOnly if self.mode != PermissionMode::Ask && inspection(command) => Decision::Allow,
+            ShellClass::ReadOnly => self.shell(),
             ShellClass::Mutating => {
                 if looks_git_destructive(command) {
                     return self.git_destructive();
@@ -363,7 +385,8 @@ impl Policy {
         match self.mode {
             PermissionMode::Plan => Decision::Allow,
             PermissionMode::Ask => Decision::Ask,
-            PermissionMode::AutoEdit | PermissionMode::Yolo => Decision::Allow,
+            PermissionMode::AutoEdit | PermissionMode::Auto => Decision::Ask,
+            PermissionMode::Yolo => Decision::Allow,
         }
     }
 
@@ -373,7 +396,8 @@ impl Policy {
         match self.mode {
             PermissionMode::Plan => Decision::Allow,
             PermissionMode::Ask => Decision::Ask,
-            PermissionMode::AutoEdit | PermissionMode::Yolo => Decision::Allow,
+            PermissionMode::AutoEdit | PermissionMode::Auto => Decision::Ask,
+            PermissionMode::Yolo => Decision::Allow,
         }
     }
 
@@ -421,27 +445,55 @@ impl Policy {
         match self.mode {
             PermissionMode::Plan => Decision::Deny,
             PermissionMode::Ask => Decision::Ask,
-            PermissionMode::AutoEdit | PermissionMode::Yolo => Decision::Allow,
+            PermissionMode::AutoEdit | PermissionMode::Auto => Decision::Ask,
+            PermissionMode::Yolo => Decision::Allow,
         }
     }
 
     pub fn require(&self, decision: Decision, summary: &str) -> Result<()> {
         match decision {
             Decision::Allow => Ok(()),
-            Decision::Ask if self.granted => Ok(()),
+            
             Decision::Deny => Err(BloraError::Policy(if self.mode == PermissionMode::Plan {
                 format!("{summary}: denied in plan mode (read-only; only {PLAN_FILE} is writable)")
             } else {
                 summary.to_owned()
             })),
-            Decision::Ask => Err(BloraError::ApprovalRequired(summary.to_owned())),
+            Decision::Ask => {
+                if let Some(grant) = &self.grant {
+                    let mut target = grant.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if target.as_deref() == Some(summary) {
+                        *target = None;
+                        return Ok(());
+                    }
+                }
+                Err(BloraError::ApprovalRequired(summary.to_owned()))
+            },
         }
+    }
+}
+
+fn protected(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| matches!(part.to_ascii_lowercase().as_str(),
+        ".git" | ".github" | ".blora" | ".ssh" | ".claude" | ".npmrc" | ".gitconfig" | ".gitmodules"))
+}
+
+// Classification is advisory. Only a closed set of complete invocations can skip approval.
+fn inspection(command: &str) -> bool {
+    let command = command.trim();
+    if command.contains(['\n', '\r']) { return false; }
+    let words = command.split_ascii_whitespace().collect::<Vec<_>>();
+    match words.as_slice() {
+        ["pwd" | "whoami" | "uname" | "true" | "false"] => true,
+        ["ls", args @ ..] => args.iter().all(|arg| *arg == "." || (arg.starts_with('-') && arg[1..].chars().all(|c| "alhAF1tSr".contains(c)))),
+        ["git", "status" | "log" | "diff" | "ls-files", args @ ..] => args.iter().all(|arg| matches!(*arg, "--short" | "--stat" | "--oneline" | "--name-only" | "--cached" | "--staged" | "--porcelain" | "-s")),
+        _ => false,
     }
 }
 
 fn is_plan_file(path: &str) -> bool {
     let normalized = path.trim().trim_start_matches("./").replace('\\', "/");
-    normalized == PLAN_FILE || normalized.ends_with(&format!("/{PLAN_FILE}"))
+    normalized == PLAN_FILE
 }
 
 fn env_flag(name: &str) -> bool {
@@ -554,42 +606,7 @@ fn subcommand_mutates(bin: &str, sub: &str) -> bool {
                 | "help"
                 | ""
         ),
-        "cargo" => !matches!(
-            sub,
-            "check"
-                | "clippy"
-                | "test"
-                | "build"
-                | "fmt"
-                | "doc"
-                | "tree"
-                | "metadata"
-                | "bench"
-                | "run"
-                | "--version"
-                | "version"
-                | "help"
-                | ""
-        ),
-        "npm" | "pnpm" | "yarn" | "bun" => !matches!(
-            sub,
-            "test"
-                | "run"
-                | "ls"
-                | "list"
-                | "outdated"
-                | "view"
-                | "info"
-                | "why"
-                | "audit"
-                | "--version"
-                | "-v"
-                | ""
-        ),
-        "go" => !matches!(
-            sub,
-            "test" | "build" | "vet" | "list" | "version" | "env" | ""
-        ),
+        "cargo" | "rustc" | "npm" | "pnpm" | "yarn" | "bun" | "go" => true,
         "sed" => sub.starts_with("-i") || sub == "--in-place",
         _ => false,
     }
@@ -802,21 +819,6 @@ fn looks_secret(path: &str) -> bool {
         || name == "secrets.json"
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,6 +827,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let policy = Policy::with_mode(dir.path(), mode).unwrap();
         (dir, policy)
+    }
+
+    #[test]
+    fn daily_modes_never_cycle_to_bypass_and_review_is_scoped() {
+        assert_eq!(PermissionMode::parse("auto"),Some(PermissionMode::Auto));
+        assert_eq!(PermissionMode::Auto.cycle(),PermissionMode::Ask);
+        assert_eq!(PermissionMode::Auto.restrict(PermissionMode::AutoEdit),PermissionMode::AutoEdit);
+        assert_eq!(PermissionMode::Yolo.restrict(PermissionMode::Plan),PermissionMode::Plan);
+        for mode in [PermissionMode::Auto,PermissionMode::AutoEdit] {
+            let (_dir,p) = policy(mode);
+            assert!(!p.auto_approve());
+            assert_eq!(p.file_write_path("src/main.rs"),Decision::Allow);
+            assert_eq!(p.file_write_path(".github/workflows/check.yml"),Decision::Ask);
+            for cmd in ["cargo test", "npm run build", "ls && echo hi", "env", "./ls", "git diff --output=x"] {assert_eq!(p.shell_command(cmd),Decision::Ask,"{cmd}");}
+            for decision in [p.code_exec(),p.computer_use(),p.process_control(),p.mcp_server("x")] {assert_eq!(decision,Decision::Ask);}
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_files_cannot_follow_external_or_dangling_links() {
+        let (root,p) = policy(PermissionMode::Plan);
+        let out = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(out.path(),root.path().join(".blora")).unwrap();
+        std::os::unix::fs::symlink(out.path().join("missing"),root.path().join("link")).unwrap();
+        assert_eq!(p.file_write_path(PLAN_FILE),Decision::Deny);
+        assert!(p.resolve(".blora/new/child").is_err());
+        assert!(p.resolve("link").is_err());
+        assert_eq!(p.file_write_path("nested/.blora/plan.md"), Decision::Deny);
     }
 
     #[test]
@@ -855,7 +886,7 @@ mod tests {
         );
         assert_eq!(
             classify_shell("cargo test -p blora-policy"),
-            ShellClass::ReadOnly
+            ShellClass::Mutating
         );
         assert_eq!(
             classify_shell("grep -rn \"a;b\" src | head"),
@@ -864,7 +895,7 @@ mod tests {
         assert_eq!(classify_shell("echo hi > out.txt"), ShellClass::Mutating);
         assert_eq!(
             classify_shell("cargo test 2>&1 | tail"),
-            ShellClass::ReadOnly
+            ShellClass::Mutating
         );
         assert_eq!(
             classify_shell("cargo build &> log.txt"),
@@ -941,7 +972,7 @@ mod tests {
         assert_eq!(yolo.shell_command("curl x"), Decision::Deny);
         assert!(yolo.resolve("../outside").is_err());
         assert!(
-            yolo.granting()
+            yolo.granting("shell rm -rf build")
                 .require(Decision::Deny, "hard restriction")
                 .is_err()
         );
@@ -984,7 +1015,7 @@ mod tests {
             assert_eq!(PermissionMode::parse(name), Some(mode));
         }
         assert_eq!(PermissionMode::Ask.cycle(), PermissionMode::AutoEdit);
-        assert_eq!(PermissionMode::AutoEdit.cycle(), PermissionMode::Plan);
+        assert_eq!(PermissionMode::AutoEdit.cycle(), PermissionMode::Auto);
         assert_eq!(PermissionMode::parse("nope"), None);
         assert_eq!(PermissionMode::Plan.cycle(), PermissionMode::Ask);
         assert_eq!(PermissionMode::Yolo.cycle(), PermissionMode::Ask);
@@ -1003,7 +1034,9 @@ mod tests {
     fn granting_turns_ask_into_allow_but_keeps_deny() {
         let (_d, yolo) = policy(PermissionMode::Ask);
         assert_eq!(yolo.shell_command("rm -rf build"), Decision::Ask);
-        let granted = yolo.granting();
+        let granted = yolo.granting("shell rm -rf build");
+        assert!(granted.require(Decision::Ask,"other").is_err());
+        let cloned = granted.clone();
         assert!(
             granted
                 .require(granted.shell_command("rm -rf build"), "shell rm -rf build")
@@ -1014,9 +1047,10 @@ mod tests {
                 .require(granted.shell_command("curl x"), "shell curl x")
                 .is_err()
         );
+        assert!(cloned.require(Decision::Ask,"shell rm -rf build").is_err());
         let (_d, plan) = policy(PermissionMode::Plan);
         assert!(
-            plan.granting()
+            plan.granting("write_file src/main.rs")
                 .require(plan.file_write_path("src/a.rs"), "write")
                 .is_err()
         );
