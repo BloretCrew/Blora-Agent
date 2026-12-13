@@ -716,9 +716,11 @@ pub(super) fn apply_settings_row(
                 permission_mode.cycle()
             } else {
                 match permission_mode {
-                    PermissionMode::Ask => PermissionMode::Plan,
-                    PermissionMode::AutoEdit => PermissionMode::Ask,
-                    _ => PermissionMode::AutoEdit,
+                    PermissionMode::Ask => PermissionMode::Auto,
+                    PermissionMode::Auto => PermissionMode::AutoEdit,
+                    PermissionMode::AutoEdit | PermissionMode::Plan | PermissionMode::Yolo => {
+                        PermissionMode::Ask
+                    }
                 }
             };
         }
@@ -785,15 +787,22 @@ pub(super) fn apply_settings(
                 SlashOutcome::Status(i18n::permission_changed(mode))
             }
             None => SlashOutcome::Status(
-                "权限模式：default、acceptEdits、plan、bypassPermissions".to_owned(),
+                crate::slash_commands::PERMISSION_USAGE.to_owned(),
             ),
         },
-        "auto-approve" | "auto" => match parse_setting_bool(value) {
+        "auto-approve" => match parse_setting_bool(value) {
             Some(enabled) => {
                 *permission_mode = legacy_permission(enabled);
                 SlashOutcome::Status(format!("auto-approve={enabled}"))
             }
             None => SlashOutcome::Status("布尔设置使用 on 或 off".to_owned()),
+        },
+        "auto" => match parse_setting_bool(value) {
+            Some(false) => {
+                *permission_mode = PermissionMode::Ask;
+                SlashOutcome::Status(i18n::permission_changed(*permission_mode))
+            }
+            _ => SlashOutcome::Status("旧 auto 开关已停用；请使用 /settings permission=auto 自动审核，或 /yes 显式申请完全访问".to_owned()),
         },
         "hide-tools" | "tools" => match parse_setting_bool(value) {
             Some(enabled) => {

@@ -22,6 +22,8 @@ pub(super) struct ModeBody {
 #[derive(Deserialize)]
 pub(super) struct PermissionBody {
     permission_mode: String,
+    #[serde(default)]
+    confirmed: bool,
     expected_sequence: Option<u64>,
 }
 
@@ -87,6 +89,11 @@ pub(super) async fn set_permission(
     ensure_session(&state, &headers, &session_id)?;
     let mode = PermissionMode::parse(&body.permission_mode)
         .ok_or_else(|| ApiError(format!("unknown permission_mode: {}", body.permission_mode)))?;
+    if mode == PermissionMode::Yolo && !body.confirmed {
+        return Err(
+            ApiError("confirmed: true is required for bypassPermissions".to_owned()).into(),
+        );
+    }
     let _guard = session_edit_guard(&state, &session_id, body.expected_sequence)?;
     if body.expected_sequence.is_some() {
         workbench::idle(&state, &session_id)?;

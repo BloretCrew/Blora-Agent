@@ -2714,7 +2714,55 @@ fn artifact_create_writes_file_and_event() {
 }
 
 #[test]
-fn plan_mode_switches_tools_and_restores_permission() {
+fn auto_uses_separate_tool_free_review_and_fails_closed() {
+    for (reply, expected) in [("ALLOW", "allow"), ("DENY", "deny"), ("maybe", "ask")] {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+        let recorded = Recorder::install(&runtime,vec![tool_reply("test","shell",r#"{"command":"cargo test --help"}"#),text_reply(reply,"stop"),text_reply("done","stop")],None);
+        let result = runtime.run(&session,"show test help", &CancelToken::new(), &RunOptions { permission:Some(PermissionMode::Auto),recap:Some(false),..RunOptions::default() });
+        let events=runtime.events(&session).unwrap();
+        let reviewed=events.iter().find(|e|e.event_type=="permission.reviewed").unwrap();
+        assert_eq!(reviewed.payload["decision"],expected);
+        assert_eq!(events.iter().any(|e|e.event_type=="tool.completed"), expected=="allow");
+        assert_eq!(result.is_ok(),expected!="ask");
+        let requests=recorded.requests.lock().unwrap();
+        assert_eq!(requests[1].messages.len(),2);
+        assert!(requests[1].tools.is_empty());
+        assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn plan_exit_requires_trusted_approval_and_restores_previous_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    runtime.set_permission_mode(&session,PermissionMode::AutoEdit,"user").unwrap();
+    runtime.set_permission_mode(&session,PermissionMode::Plan,"user").unwrap();
+    Recorder::install(&runtime,vec![tool_reply("p","exit_plan_mode",r#"{"plan":"review this","approve":true}"#),text_reply("done","stop")],None);
+    std::thread::scope(|scope| {
+        let cancel = CancelToken::new();
+        let token = cancel.clone();
+        let rt=&runtime; let id=&session;
+        scope.spawn(move || {
+            for _ in 0..300 {
+                if let Some(row)=rt.pending_approvals(id).unwrap().first() {
+                    assert!(row.summary.contains("review this"));
+                    rt.resolve_approval(&row.id,true).unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            token.cancel(); panic!("no approval prompt");
+        });
+        runtime.run(&session,"plan",&cancel,&RunOptions {interactive:true, recap:Some(false), ..RunOptions::default()}).unwrap();
+    });
+    assert_eq!(runtime.session_permission_setting(&session).unwrap(),Some(PermissionMode::AutoEdit));
+}
+
+#[test]
+fn model_approval_cannot_restore_permissions_in_plan_mode() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
@@ -2753,7 +2801,8 @@ fn plan_mode_switches_tools_and_restores_permission() {
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    assert!(restored.contains(&"write_file"));
+    assert!(!restored.contains(&"write_file"));
+    assert_eq!(runtime.session_permission_setting(&session).unwrap(),Some(PermissionMode::Plan));
     assert!(!dir.path().join("blocked.txt").exists());
     assert!(dir.path().join(".blora/plan.md").exists());
     let events = runtime.events(&session).unwrap();

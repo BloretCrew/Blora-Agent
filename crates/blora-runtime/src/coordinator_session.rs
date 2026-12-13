@@ -69,8 +69,10 @@ impl Runtime {
         if from == to {
             return Ok(());
         }
-        self.store
-            .set_session_setting(session_id, "permission_mode", to.as_str())?;
+        if to == PermissionMode::Plan {
+            self.store.set_session_setting(session_id,"permission.before_plan",from.as_str())?;
+        }
+        self.store.set_session_setting(session_id, "permission_mode", to.as_str())?;
         self.emit(
             session_id,
             None,

@@ -112,19 +112,6 @@ fn chain_for(kind: HostShell, cwd: &str, command: &str) -> String {
     }
 }
 
-/// `PATH` used when a sandbox drops the inherited environment.
-#[must_use]
-pub fn sandbox_path() -> String {
-    #[cfg(windows)]
-    {
-        std::env::var("PATH").unwrap_or_else(|_| r"C:\Windows\System32".to_owned())
-    }
-    #[cfg(not(windows))]
-    {
-        "/usr/bin:/bin".to_owned()
-    }
-}
-
 /// Stop a process spawned by Blora. Unix signals its process group; Windows uses `taskkill /T /F`.
 pub fn terminate_pid(pid: u32) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(windows)]

@@ -681,12 +681,8 @@ impl RpcContext {
         let sid_str = req_id(params, "sessionId")?;
         let session_id = SessionId::parse(sid_str)
             .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
-        let raw = params
-            .get("permission")
-            .and_then(Value::as_str)
+        let mode = opt_permission(params)?
             .ok_or_else(|| ("invalid_request", "permission is required".to_owned()))?;
-        let mode = PermissionMode::parse(raw)
-            .ok_or_else(|| ("invalid_request", "permission is invalid".to_owned()))?;
         let projection = self
             .app
             .runtime
@@ -1243,9 +1239,17 @@ fn opt_model(params: &Value) -> Result<Option<&str>, (&'static str, String)> {
 fn opt_permission(params: &Value) -> Result<Option<PermissionMode>, (&'static str, String)> {
     match params.get("permission") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => PermissionMode::parse(value)
-            .map(Some)
-            .ok_or_else(|| ("invalid_request", "permission is invalid".to_owned())),
+        Some(Value::String(value)) => {
+            let mode = PermissionMode::parse(value)
+                .ok_or_else(|| ("invalid_request", "permission is invalid".to_owned()))?;
+            if mode == PermissionMode::Yolo && params.get("confirmed") != Some(&Value::Bool(true)) {
+                return Err((
+                    "invalid_request",
+                    "confirmed: true is required for bypassPermissions".to_owned(),
+                ));
+            }
+            Ok(Some(mode))
+        }
         Some(_) => Err(("invalid_request", "permission must be a string".to_owned())),
     }
 }
@@ -1416,7 +1420,16 @@ mod tests {
             Some(PermissionMode::AutoEdit)
         );
         assert_eq!(
-            opt_permission(&json!({"permission": "bypassPermissions"})).unwrap(),
+            opt_permission(&json!({"permission": "auto"})).unwrap(),
+            Some(PermissionMode::Auto)
+        );
+        assert!(opt_permission(&json!({"permission": "yolo"})).is_err());
+        assert!(
+            opt_permission(&json!({"permission": "bypassPermissions", "confirmed": "true"}))
+                .is_err()
+        );
+        assert_eq!(
+            opt_permission(&json!({"permission": "bypassPermissions", "confirmed": true})).unwrap(),
             Some(PermissionMode::Yolo)
         );
         assert!(opt_permission(&json!({"permission": "nope"})).is_err());
@@ -1495,7 +1508,7 @@ mod tests {
             .cancels
             .lock()
             .unwrap()
-            .insert(session_id.to_string(), CancelToken::new());
+            .insert(session_id.to_string(), CancelToken::new().into());
 
         let mut rpc = RpcContext::new(state.clone(), "conn_test".to_owned(), "test".to_owned());
         let (response, events) = rpc.handle_request("req_daemon", "daemon.status", json!({}));
@@ -1580,7 +1593,7 @@ mod tests {
             .cancels
             .lock()
             .unwrap()
-            .insert(session_id.to_string(), CancelToken::new());
+            .insert(session_id.to_string(), CancelToken::new().into());
 
         let mut rpc = RpcContext::new(state.clone(), "conn_test".to_owned(), "test".to_owned());
         let (subscribed, _) = rpc.handle_request(
@@ -1627,7 +1640,7 @@ mod tests {
         let (set, _) = rpc.handle_request(
             "req_perm_set",
             "sessions.permission",
-            json!({"sessionId": session_id.to_string(), "permission": "bypassPermissions"}),
+            json!({"sessionId": session_id.to_string(), "permission": "bypassPermissions", "confirmed": true}),
         );
         assert_eq!(set["ok"], true, "{set}");
         assert_eq!(set["result"]["permissionMode"], "bypassPermissions");

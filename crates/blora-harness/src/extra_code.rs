@@ -49,6 +49,7 @@ pub(crate) fn invocation(request: &RunRequest) -> Result<Vec<OsString>> {
             let mode = match request.permission {
                 Ask => "default",
                 AutoEdit => "auto-edit",
+                Auto => return Err(HarnessError::UnsupportedPermission("Qwen headless auto review is not verified".into())), 
                 Yolo => "yolo",
                 Plan => return Err(HarnessError::UnsupportedPermission(
                     "Qwen plan mode is not a verified read-only sandbox; external allow rules remain effective".into(),

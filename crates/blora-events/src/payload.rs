@@ -230,6 +230,15 @@ pub struct ApprovalResolved {
     pub approval_id: ApprovalId,
     pub decision: String,
 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PermissionReviewed {
+    pub call_id: String,
+    pub capability: String,
+    pub source: String,
+    pub decision: String,
+    pub elapsed_ms: u64,
+}
+
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PolicyDenied {
@@ -709,6 +718,7 @@ pub enum KnownPayload {
     ToolCompleted(ToolCompleted),
     ToolFailed(ToolFailed),
     ApprovalRequested(ApprovalRequested),
+    PermissionReviewed(PermissionReviewed),
     ApprovalResolved(ApprovalResolved),
     PolicyDenied(PolicyDenied),
     TaskCreated(TaskCreated),
@@ -791,6 +801,7 @@ impl KnownPayload {
             Self::ToolCompleted(_) => "tool.completed",
             Self::ToolFailed(_) => "tool.failed",
             Self::ApprovalRequested(_) => "approval.requested",
+            Self::PermissionReviewed(_) => "permission.reviewed",
             Self::ApprovalResolved(_) => "approval.resolved",
             Self::PolicyDenied(_) => "policy.denied",
             Self::TaskCreated(_) => "task.created",
@@ -910,6 +921,7 @@ impl KnownPayload {
             Self::ToolCompleted(v) => serde_json::to_value(v),
             Self::ToolFailed(v) => serde_json::to_value(v),
             Self::ApprovalRequested(v) => serde_json::to_value(v),
+            Self::PermissionReviewed(v) => serde_json::to_value(v),
             Self::ApprovalResolved(v) => serde_json::to_value(v),
             Self::PolicyDenied(v) => serde_json::to_value(v),
             Self::TaskCreated(v) => serde_json::to_value(v),
@@ -993,6 +1005,7 @@ impl KnownPayload {
             "tool.completed" => Self::ToolCompleted(from_value(value)?),
             "tool.failed" => Self::ToolFailed(from_value(value)?),
             "approval.requested" => Self::ApprovalRequested(from_value(value)?),
+            "permission.reviewed" => Self::PermissionReviewed(from_value(value)?),
             "approval.resolved" => Self::ApprovalResolved(from_value(value)?),
             "policy.denied" => Self::PolicyDenied(from_value(value)?),
             "task.created" => Self::TaskCreated(from_value(value)?),

@@ -14,6 +14,9 @@ impl Runtime {
         options: &RunOptions,
         cancel: &CancelToken,
     ) -> Result<String> {
+        if !backend.isolation().supports_host_code() {
+            return Err(BloraError::Policy("execute_code cannot guarantee the configured isolation".into()));
+        }
         backend
             .policy()
             .require(backend.policy().code_exec(), "execute_code")?;
@@ -40,6 +43,9 @@ impl Runtime {
                 .map_or(50, |value| value.clamp(1, 200) as usize),
         };
         let output = blora_ptc::run(&request, backend.policy().workspace(), |tool, args| {
+            if !self.tool_enabled_for_run(tool, options) || self.session_permission_mode(session_id, backend.policy().mode())? != backend.policy().mode() || cancel.is_cancelled() {
+                return Err(BloraError::Policy("nested tool blocked by current policy".into()));
+            }
             if matches!(tool, "web_search" | "web_fetch") {
                 return self.execute_web(session_id, backend, options, tool, args, cancel, None);
             }

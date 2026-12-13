@@ -37,14 +37,20 @@ impl Runtime {
         workspace: &str,
         nudge: bool,
     ) -> Result<()> {
-        let all_read_only = calls.len() > 1
+        let current_backend = self.backend_for_permission(session_id, backend)?;
+        let backend = &current_backend;
+        let mut effective = options.clone();
+        effective.permission = Some(backend.policy().mode());
+        effective.auto_approve = backend.policy().mode().auto_approve();
+        let options = &effective;
+        let all_read_only = calls.len() > 1 && self.config.context.git_snapshot
             && self.config.hooks_dir().is_none()
             && calls.iter().all(|call| {
                 self.host_tool(&call.name).is_none()
                     && self.tool_enabled_for_run(&call.name, options)
                     && ToolRegistry::is_read_only(&call.name)
             });
-        let child_batch = calls.len() > 1
+        let child_batch = calls.len() > 1 && backend.policy().mode() != PermissionMode::Plan
             && !cancel.is_cancelled()
             && !options.read_only
             && mode != Mode::Imagine

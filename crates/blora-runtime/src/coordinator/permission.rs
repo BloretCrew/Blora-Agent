@@ -76,36 +76,24 @@ impl Runtime {
             .and_then(Value::as_str)
             .filter(|plan| !plan.trim().is_empty())
             .ok_or_else(|| BloraError::Other("exit_plan_mode needs a plan".to_owned()))?;
-        let approve = arguments
-            .get("approve")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if options.interactive && !approve {
-            let summary = "leave plan mode and write .blora/plan.md";
-            if !self.await_approval(
-                session_id,
-                run_id,
-                turn_id,
-                "exit_plan_mode",
-                summary,
-                cancel,
-            )? {
-                return Err(BloraError::Policy("plan not approved".to_owned()));
-            }
-        } else if !approve {
-            return Err(BloraError::Other(
-                "non-interactive exit_plan_mode requires approve=true".to_owned(),
-            ));
+        if plan.chars().count() > 200_000 { return Err(BloraError::Other("plan exceeds 200000 characters".into())); }
+        backend.write_file(".blora/plan.md", plan)?;
+        if !options.interactive || options.read_only {
+            return Ok("Plan saved. Remain in plan mode until the user changes permissions.".into());
         }
-        let plan: String = plan.chars().take(200_000).collect();
-        backend.write_file(".blora/plan.md", &plan)?;
         let restore = self
             .store
             .get_session_setting(session_id, "permission.before_plan")?
             .and_then(|value| PermissionMode::parse(&value))
             .unwrap_or(PermissionMode::Ask);
-        self.store
-            .set_session_setting(session_id, "permission_mode", restore.as_str())?;
+        let summary = format!("Approve .blora/plan.md and restore {}?\n{}", restore.as_str(), plan);
+        if !self.await_human(session_id,run_id,turn_id,"exit_plan_mode",&summary,cancel)? {
+            return Err(BloraError::Policy("plan not approved".into()));
+        }
+        if cancel.is_cancelled() || self.session_permission_mode(session_id, options.permission_mode())? != PermissionMode::Plan || backend.read_file(".blora/plan.md")? != plan {
+            return Err(BloraError::Policy("plan or permission changed during approval".into()));
+        }
+        self.store.set_session_setting(session_id, "permission_mode", restore.as_str())?;
         self.emit(
             session_id,
             Some(run_id),
@@ -136,11 +124,17 @@ impl Runtime {
         session_id: &SessionId,
         fallback: PermissionMode,
     ) -> Result<PermissionMode> {
-        Ok(self
-            .store
-            .get_session_setting(session_id, "permission_mode")?
-            .and_then(|value| PermissionMode::parse(&value))
-            .unwrap_or(fallback))
+        let mut mode = self.session_permission_setting(session_id)?.unwrap_or(fallback);
+        let mut current = session_id.clone();
+        for _ in 0..=crate::MAX_SUBAGENT_DEPTH {
+            let parent = self.subagent_owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&current).map(|(id,_)|id.clone());
+            let Some(parent) = parent else { break; };
+            if let Some(limit) = self.session_permission_setting(&parent)? {
+                mode = mode.restrict(limit);
+            }
+            current = parent;
+        }
+        Ok(mode)
     }
 
     pub(super) fn backend_for_permission(
@@ -154,6 +148,6 @@ impl Runtime {
                 .with_network(self.config.network_allowed()),
         )
         .with_process_session(session_id)
-        .with_isolation(backend.isolation()))
+        .with_isolation(backend.isolation()).with_pty_enabled(self.config.tool_services.pty_enabled))
     }
 }

@@ -866,6 +866,17 @@ mod tests {
     fn legacy_commands_and_settings_update_the_canonical_mode() {
         let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
         for (command, expected) in [
+            ("/auto", PermissionMode::Auto),
+            ("/auto off", PermissionMode::Ask),
+            ("/plan", PermissionMode::Plan),
+            ("/full-access", PermissionMode::Yolo),
+            ("/permissions auto", PermissionMode::Auto),
+            ("/permissions plan", PermissionMode::Plan),
+            ("/permissions bypassPermissions", PermissionMode::Yolo),
+            ("/permissions invalid", PermissionMode::AutoEdit),
+            ("/settings auto=on", PermissionMode::AutoEdit),
+            ("/settings auto=off", PermissionMode::Ask),
+            ("/settings permission=auto", PermissionMode::Auto),
             ("/yes on", PermissionMode::Yolo),
             ("/yes off", PermissionMode::Ask),
             ("/yes", PermissionMode::Yolo),
@@ -932,12 +943,34 @@ mod tests {
             assert_eq!(
                 mode,
                 match initial {
-                    PermissionMode::Ask => PermissionMode::Plan,
-                    PermissionMode::AutoEdit => PermissionMode::Ask,
-                    _ => PermissionMode::AutoEdit,
+                    PermissionMode::Ask => PermissionMode::Auto,
+                    PermissionMode::Auto => PermissionMode::AutoEdit,
+                    PermissionMode::AutoEdit | PermissionMode::Plan | PermissionMode::Yolo =>
+                        PermissionMode::Ask,
                 }
             );
         }
+    }
+
+    #[test]
+    fn permission_status_and_explicit_modes_are_distinct() {
+        use crate::slash_commands::{permission_command, permission_summary};
+        let mut mode = PermissionMode::Auto;
+        let summary = permission_summary(mode);
+        assert!(summary.contains("permission=auto"));
+        assert!(summary.contains("bypassPermissions"));
+        assert!(summary.contains("Shift+Tab"));
+        assert!(permission_command("permissions", "", &mut mode).is_none());
+        assert_eq!(mode, PermissionMode::Auto);
+        permission_command("plan", "", &mut mode).unwrap();
+        assert_eq!(mode, PermissionMode::Plan);
+        permission_command("plan", "", &mut mode).unwrap();
+        assert_eq!(mode, PermissionMode::Ask);
+        permission_command("yes", "invalid", &mut mode).unwrap();
+        assert_eq!(mode, PermissionMode::Ask);
+        let message = permission_command("auto", "", &mut mode).unwrap();
+        assert!(message.contains("bypassPermissions"));
+        assert_eq!(mode, PermissionMode::Auto);
     }
 
     #[test]
@@ -945,6 +978,7 @@ mod tests {
         for initial in [
             PermissionMode::Ask,
             PermissionMode::AutoEdit,
+            PermissionMode::Auto,
             PermissionMode::Plan,
         ] {
             let mut requested = PermissionMode::Yolo;

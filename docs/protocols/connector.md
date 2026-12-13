@@ -313,15 +313,17 @@ Only the following methods are accepted by the connector. Any other method (or p
     }
   }
   ```
-- `permissionMode` is the effective setting for the next run (`plan`, `default`, `acceptEdits`, `bypassPermissions`), not only the last run's mode.
+- `permissionMode` is the effective setting for the next run (`plan`, `default`, `acceptEdits`, `auto`, `bypassPermissions`), not only the last run's mode.
 - `plan` is the latest checklist from `update_plan` (`pending`, `in_progress`, `done`), so clients can restore it when reopening a session.
 - **Errors:** `session_not_found`
 
 ### 5.4.1 `sessions.permission`
 Updates the session permission mode so both the local TUI and CrewRouter-started runs use the same setting.
-- **Params:** `{ "sessionId": string, "permission": string }` (canonical names or aliases accepted by `PermissionMode::parse`)
+- **Params:** `{ "sessionId": string, "permission": string, "confirmed"?: boolean }` (canonical names or aliases accepted by `PermissionMode::parse`)
 - **Result:** `{ "sessionId": string, "permissionMode": string }`
 - **Errors:** `session_not_found`, `invalid_request`
+
+Full Access (`bypassPermissions` and aliases) requires explicit `confirmed: true` for both `sessions.permission` and `runs.start`. `auto` is independent review, not an alias for bypass.
 
 ### 5.4.2 `sessions.mode`
 Updates the session mode for the next run.
@@ -345,7 +347,7 @@ Starts a run on a session with idempotency and single-active-run enforcement.
   - `prompt`: non-empty string, `<= maxPromptBytes`.
   - `recap` (optional boolean, requires `runs.recap`): omit to inherit the daemon policy (default: tool work), `false` skips review and `true` enables it for this run.
   - `model` (optional, `<= 200` bytes): a CrewRouter model id selected in the CR console. When present, the connector runs the request through the locally configured `crewrouter` provider with that model and records it as the session's routing. CR must only send ids from its own model library. Connectors advertise the `runs.model` capability when they accept this field; omit it otherwise.
-  - `permission` (optional): `default` (confirm writes/shell), `plan` (read-only), `acceptEdits` (auto-approve workspace edits), or `bypassPermissions` (skip approvals; hard restrictions still apply). Unknown values are rejected. CR must treat `bypassPermissions` as an explicit user choice and never enable it implicitly.
+  - `permission` (optional): `default` (confirm writes/shell), `plan` (read-only), `acceptEdits` (auto-approve ordinary workspace edits), `auto` (review eligible requests), or `bypassPermissions` (skip approvals; hard restrictions still apply). Unknown values are rejected. CR must treat `bypassPermissions` as an explicit user choice and never enable it implicitly.
 - **Result:**
   ```json
   {

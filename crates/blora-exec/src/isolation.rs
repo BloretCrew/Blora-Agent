@@ -13,7 +13,7 @@ use crate::host;
 pub enum Isolation {
     #[default]
     Local,
-    /// Drop extra env; use `unshare -n` when available so the command has no network.
+    /// Drop extra env and require a private Linux network namespace.
     Sandbox,
     /// OS-level sandbox via bubblewrap: read-only root, writable workspace, no network.
     Bwrap,
@@ -42,6 +42,13 @@ impl Isolation {
         }
     }
 
+    /// Whether a direct host interpreter (e.g. PTC) respects this execution boundary.
+    /// This does not itself grant permission to execute code.
+    #[must_use]
+    pub fn supports_host_code(self) -> bool {
+        matches!(self, Self::Local | Self::Pty)
+    }
+
     pub fn shell_command(self, workspace: &Path, command: &str) -> Result<Command> {
         match self {
             Self::Local => Ok(host::shell_command(workspace, command)),
@@ -54,32 +61,40 @@ impl Isolation {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sandbox_command(workspace: &Path, command: &str) -> Result<Command> {
-    let unshare_ok = host::command("unshare")
-        .args(["-n", "true"])
+    // Probe with the same restricted PATH as the real launch, before a background
+    // job can be reported as started. The real launch must still use unshare.
+    let unshare = || {
+        let mut cmd = host::command("unshare");
+        cmd.current_dir(workspace)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", workspace)
+            .env("LANG", "C")
+            .args(["-n", "--"]);
+        cmd
+    };
+    let unavailable = "BLORA_EXEC=sandbox requires network isolation via `unshare -n`";
+    let status = unshare()
+        .arg("true")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    let mut cmd = if unshare_ok {
-        let mut cmd = host::command("unshare");
-        cmd.args(["-n", "--", "sh", "-c", command]);
-        cmd
-    } else {
-        host::shell_command(workspace, command)
-    };
-    let workspace_home = workspace.display().to_string();
-    cmd.current_dir(workspace)
-        .env_clear()
-        .env("PATH", host::sandbox_path())
-        .env("HOME", &workspace_home)
-        .env("LANG", "C");
-    #[cfg(windows)]
-    {
-        cmd.env("USERPROFILE", &workspace_home);
+        .map_err(|err| BloraError::Exec(format!("{unavailable}: {err}")))?;
+    if !status.success() {
+        return Err(BloraError::Exec(format!("{unavailable}: {status}")));
     }
+    let mut cmd = unshare();
+    cmd.args(["sh", "-c", command]);
     Ok(cmd)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sandbox_command(_workspace: &Path, _command: &str) -> Result<Command> {
+    Err(BloraError::Exec(
+        "BLORA_EXEC=sandbox requires Linux network isolation via `unshare -n`".to_owned(),
+    ))
 }
 
 /// Bubblewrap sandbox: the host filesystem is visible read-only, only the
@@ -206,23 +221,47 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_builds_a_command() {
+    fn only_local_and_pty_allow_host_interpreters() {
+        assert!(Isolation::Local.supports_host_code());
+        assert!(Isolation::Pty.supports_host_code());
+        for mode in [
+            Isolation::Sandbox,
+            Isolation::Bwrap,
+            Isolation::Container,
+            Isolation::Remote,
+        ] {
+            assert!(!mode.supports_host_code(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn sandbox_requires_network_isolation_or_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let cmd = Isolation::Sandbox
-            .shell_command(dir.path(), "true")
-            .unwrap();
-        let program = cmd.get_program().to_string_lossy().to_ascii_lowercase();
-        assert!(
-            program == "unshare"
-                || program == "sh"
-                || program.ends_with("sh.exe")
-                || program.ends_with("bash")
-                || program.ends_with("bash.exe")
-                || program.contains("cmd")
-                || program.contains("powershell")
-                || program.contains("pwsh"),
-            "{program}"
-        );
+        match Isolation::Sandbox.shell_command(dir.path(), "true") {
+            #[cfg(target_os = "linux")]
+            Ok(cmd) => {
+                assert_eq!(cmd.get_program(), "unshare");
+                assert!(cmd.get_args().eq(["-n", "--", "sh", "-c", "true"]));
+            }
+            #[cfg(not(target_os = "linux"))]
+            Ok(_) => panic!("unsupported platform must reject sandbox execution"),
+            Err(err) => {
+                assert!(err.to_string().contains("unshare -n"));
+                let backend =
+                    crate::LocalBackend::new(blora_policy::Policy::new(dir.path(), true).unwrap())
+                        .with_isolation(Isolation::Sandbox);
+                for result in [
+                    backend.shell("echo hi"),
+                    backend.shell_background("echo hi"),
+                    backend
+                        .shell_prepared("echo hi", ".", crate::ShellKind::Background)
+                        .map(|out| out.text),
+                ] {
+                    assert!(result.unwrap_err().to_string().contains("unshare -n"));
+                }
+                assert!(!dir.path().join(".blora/processes").exists());
+            }
+        }
     }
 
     #[cfg(not(windows))]

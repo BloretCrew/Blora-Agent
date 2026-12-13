@@ -52,6 +52,10 @@ const DENIED_TOOLS: &[&str] = &[
 ];
 
 /// Run user code and let it call allowed Blora tools through `call_tool`.
+///
+/// This launches a host interpreter directly. Callers must authorize host code
+/// execution (including `Isolation::supports_host_code`) before invoking it.
+/// Bridge restrictions do not sandbox Python or Node.
 pub fn run<F>(request: &PtcRequest, workspace: &Path, mut call_tool: F) -> Result<PtcOutput>
 where
     F: FnMut(&str, &Value) -> Result<String>,

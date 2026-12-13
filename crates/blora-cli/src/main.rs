@@ -468,6 +468,7 @@ mod tests {
             ("ask", PermissionMode::Ask),
             ("acceptEdits", PermissionMode::AutoEdit),
             ("auto-edit", PermissionMode::AutoEdit),
+            ("auto", PermissionMode::Auto),
             ("plan", PermissionMode::Plan),
             ("bypassPermissions", PermissionMode::Yolo),
             ("yolo", PermissionMode::Yolo),
@@ -475,6 +476,35 @@ mod tests {
             let cli =
                 Cli::try_parse_from(["blora", "--permission", name, "--print", "hello"]).unwrap();
             assert_eq!(cli.permission, Some(expected));
+        }
+    }
+
+    #[test]
+    fn auto_is_not_a_bypass_even_with_yes() {
+        for args in [
+            vec!["blora", "--permission", "auto", "--yes", "--print", "hi"],
+            vec![
+                "blora",
+                "run",
+                "--session",
+                "ses_x",
+                "--permission",
+                "auto",
+                "--yes",
+                "hi",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let (permission, yes) = match cli.command {
+                Some(Commands::Run {
+                    permission, yes, ..
+                }) => (permission, yes),
+                None => (cli.permission, cli.yes),
+                _ => unreachable!(),
+            };
+            assert!(yes);
+            assert_eq!(permission, Some(PermissionMode::Auto));
+            assert!(!permission.map_or(yes, PermissionMode::auto_approve));
         }
     }
 
@@ -644,9 +674,13 @@ mod tests {
             Some(Commands::Github {
                 command:
                     GithubCommands::Install {
-                        force, provider, ..
+                        force,
+                        provider,
+                        permission,
+                        ..
                     },
             }) => {
+                assert_eq!(permission, "default");
                 assert!(force);
                 assert_eq!(provider.as_deref(), Some("openai"));
             }

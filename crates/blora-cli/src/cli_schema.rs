@@ -50,10 +50,10 @@ pub(crate) struct Cli {
     /// Existing session for `--print` (`ses_…`). Omit to create one.
     #[arg(long)]
     pub(crate) session: Option<String>,
-    /// Permission mode for `--print`: default, acceptEdits, plan, or bypassPermissions.
+    /// Permission mode for `--print`: default, acceptEdits, auto (risk review, no longer a bypass), plan, or bypassPermissions (Full Access). Overrides --yes.
     #[arg(long, value_parser = parse_permission)]
     pub(crate) permission: Option<PermissionMode>,
-    /// Same as `--permission bypassPermissions` for `--print`.
+    /// Request Full Access (`--permission bypassPermissions`) for `--print`.
     #[arg(long)]
     pub(crate) yes: bool,
     /// Model override for `--print`.
@@ -101,10 +101,10 @@ pub(crate) enum Commands {
         session: String,
         /// User prompt.
         prompt: String,
-        /// Auto-approve write_file and shell (same as `--permission bypassPermissions`).
+        /// Request Full Access (same as `--permission bypassPermissions`).
         #[arg(long)]
         yes: bool,
-        /// Permission mode: default, acceptEdits, plan, or bypassPermissions. Overrides --yes.
+        /// Permission mode: default, acceptEdits, auto (risk review, no longer a bypass), plan, or bypassPermissions (Full Access). Overrides --yes.
         #[arg(long, value_parser = parse_permission)]
         permission: Option<PermissionMode>,
         /// Model name override.

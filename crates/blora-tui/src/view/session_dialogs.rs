@@ -121,7 +121,7 @@ pub fn render_permission_dialog(
     theme: &Theme,
 ) -> HitMap {
     let mut hits = HitMap::default();
-    let Some(modal) = dialog_outer(area, 76, 14, dialog.fullscreen, dialog.minimized) else {
+    let Some(modal) = dialog_outer(area, 76, 16, dialog.fullscreen, dialog.minimized) else {
         return hits;
     };
     let inner = paint_dialog_frame(
@@ -162,7 +162,7 @@ pub fn render_permission_dialog(
         );
         return hits;
     }
-    let compact = inner.height < 10;
+    let compact = inner.height < 12;
     let row_height = if compact { 1 } else { 2 };
     let capacity = (inner.height.saturating_sub(2) / row_height).max(1) as usize;
     let start = dialog.selected.saturating_sub(capacity.saturating_sub(1));
@@ -202,11 +202,14 @@ pub fn render_permission_dialog(
         } else {
             format!("{title}\n  {}", permission_description(*mode))
         };
-        let style = if index == dialog.selected {
-            theme.base().bg(theme.bg_select)
+        let mut style = if *mode == PermissionMode::Yolo {
+            theme.fg(theme.rust)
         } else {
             theme.base()
         };
+        if index == dialog.selected {
+            style = style.bg(theme.bg_select);
+        }
         frame.render_widget(Paragraph::new(text).style(style), rect);
         hits.permission_rows.push((rect, index));
     }

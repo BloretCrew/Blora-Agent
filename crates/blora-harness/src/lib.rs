@@ -198,6 +198,7 @@ fn invocation(request: &RunRequest) -> Result<Vec<OsString>> {
             let mode = match request.permission {
                 Ask => "dontAsk",
                 AutoEdit => "acceptEdits",
+                Auto => "auto",
                 Yolo => "bypassPermissions",
                 Plan => {
                     return Err(HarnessError::UnsupportedPermission(
@@ -219,6 +220,7 @@ fn invocation(request: &RunRequest) -> Result<Vec<OsString>> {
             .collect()
         }
         Codex => {
+            if request.permission == Auto { return Err(HarnessError::UnsupportedPermission("Codex headless does not provide Blora auto review".into())); }
             if request.permission == AutoEdit {
                 return Err(HarnessError::UnsupportedPermission("Codex workspace-write also permits mutating shell commands; acceptEdits is unsupported".into()));
             }
@@ -241,6 +243,7 @@ fn invocation(request: &RunRequest) -> Result<Vec<OsString>> {
             let mode = match request.permission {
                 Ask => "default",
                 AutoEdit => "acceptEdits",
+                Auto => "auto",
                 Yolo => "bypassPermissions",
                 Plan => {
                     return Err(HarnessError::UnsupportedPermission(

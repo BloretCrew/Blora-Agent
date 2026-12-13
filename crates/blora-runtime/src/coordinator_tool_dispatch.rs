@@ -28,6 +28,10 @@ impl Runtime {
         else {
             return Ok(());
         };
+        let mut effective = options.clone();
+        effective.permission = Some(backend.policy().mode());
+        effective.auto_approve = backend.policy().mode().auto_approve();
+        let options = &effective;
         let backend = &backend;
         let execute = |backend: &LocalBackend| -> Result<ToolOutcome> {
             let result: Result<String> = match call.name.as_str() {
@@ -102,9 +106,12 @@ impl Runtime {
                 ),
                 "mcp_list_resources" | "mcp_read_resource" | "mcp_list_prompts"
                 | "mcp_get_prompt" => self.mcp_tools(&call.name, &arguments, mcp),
-                name if name.starts_with("mcp__") => mcp
+                name if name.starts_with("mcp__") => {
+                    backend.policy().require(backend.policy().mcp_server(name),name)?;
+                    mcp
                     .ok_or_else(|| BloraError::Other("MCP client is not connected".to_owned()))
-                    .and_then(|client| client.call(name, &arguments)),
+                    .and_then(|client| client.call(name, &arguments))
+                },
                 name if name.starts_with("plugin__") => {
                     crate::plugins::execute(backend, plugins, name, &arguments)
                 }
@@ -195,18 +202,8 @@ impl Runtime {
         let first = if let Some(host) = self.host_tool(&call.name) {
             let mut allowed = true;
             if host.requires_approval() && options.permission_mode() != PermissionMode::Yolo {
-                if !options.interactive {
-                    return self.record_tool_failure_output(
-                        session_id,
-                        run_id,
-                        turn_id,
-                        call,
-                        format!("{} requires approval", call.name),
-                    );
-                }
                 let summary = format!("{} requires approval", call.name);
-                allowed =
-                    self.await_approval(session_id, run_id, turn_id, &call.name, &summary, cancel)?;
+                allowed = self.authorize_action(session_id,run_id,turn_id,call,&arguments,&summary,options,backend,cancel)?;
             }
             if allowed {
                 let context = KernelToolContext {
@@ -232,13 +229,13 @@ impl Runtime {
         };
         let intercepted = match first {
             Err(BloraError::ApprovalRequired(summary))
-                if options.interactive
+                if (options.interactive || backend.policy().mode() == PermissionMode::Auto)
                     && !matches!(call.name.as_str(), "web_search" | "web_fetch") =>
             {
-                if self.await_approval(session_id, run_id, turn_id, &call.name, &summary, cancel)? {
-                    let granted = LocalBackend::new(backend.policy().granting())
+                if self.authorize_action(session_id,run_id,turn_id,call,&arguments,&summary,options,backend,cancel)? {
+                    let granted = LocalBackend::new(backend.policy().granting(&summary))
                         .with_process_session(session_id)
-                        .with_isolation(backend.isolation());
+                        .with_isolation(backend.isolation()).with_pty_enabled(self.config.tool_services.pty_enabled);
                     execute(&granted)
                 } else {
                     Err(BloraError::Policy(summary))

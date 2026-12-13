@@ -119,9 +119,13 @@ impl Runtime {
             })
             .unwrap_or_else(|| options.permission_mode());
         if let Some(explicit) = options.permission {
-            let _ =
-                self.store
-                    .set_session_setting(session_id, "permission_mode", explicit.as_str());
+            if explicit == PermissionMode::Plan {
+                let previous = self.session_permission_setting(session_id)?.unwrap_or_default();
+                if previous != PermissionMode::Plan {
+                    self.store.set_session_setting(session_id, "permission.before_plan", previous.as_str())?;
+                }
+            }
+            self.store.set_session_setting(session_id, "permission_mode", explicit.as_str())?;
         }
         let policy = Policy::with_mode(&exec_root, permission_mode)?
             .with_network(self.config.network_allowed());

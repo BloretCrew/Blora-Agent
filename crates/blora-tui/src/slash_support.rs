@@ -137,7 +137,7 @@ pub(super) fn queue_task(
             })
             .map(|id| {
                 format!(
-                    "queued {id}（后台权限={}；任务仅保存自动批准开关，不继承 plan / auto-edit）",
+                    "queued {id}（后台权限={}；任务仅保存自动批准开关，不继承 plan / acceptEdits / auto）",
                     legacy_permission(permission_mode.auto_approve())
                 )
             })

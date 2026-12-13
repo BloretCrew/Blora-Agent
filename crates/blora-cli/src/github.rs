@@ -25,8 +25,8 @@ pub(crate) enum GithubCommands {
         /// Model written into the workflow.
         #[arg(long)]
         model: Option<String>,
-        /// Permission mode used by the workflow.
-        #[arg(long, default_value = "yolo")]
+        /// Workflow permissions: default, acceptEdits, auto (risk review, not Full Access), plan, or bypassPermissions.
+        #[arg(long, default_value = "default")]
         permission: String,
         /// Comma-separated trigger phrases.
         #[arg(long, default_value = blora_github::DEFAULT_MENTIONS)]
@@ -83,9 +83,7 @@ pub fn install(
     permission: String,
     mentions: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if PermissionMode::parse(&permission).is_none() {
-        return Err(format!("无法识别的权限模式：{permission}").into());
-    }
+    crate::startup::parse_permission(&permission)?;
     let opts = WorkflowOptions {
         provider: provider.unwrap_or_default(),
         model: model.unwrap_or_default(),
@@ -113,10 +111,8 @@ pub fn run(
         .map_err(|err| format!("无法读取 {}：{err}", event_path.display()))?;
     let event_json: serde_json::Value =
         serde_json::from_str(&raw).map_err(|err| format!("GitHub 事件不是 JSON：{err}"))?;
-    let permission = env_nonempty("BLORA_GITHUB_PERMISSION").unwrap_or_else(|| "yolo".into());
-    if PermissionMode::parse(&permission).is_none() {
-        return Err(format!("无法识别的权限模式：{permission}").into());
-    }
+    let permission = env_nonempty("BLORA_GITHUB_PERMISSION").unwrap_or_else(|| "default".into());
+    crate::startup::parse_permission(&permission)?;
     let max_turns = env_nonempty("BLORA_GITHUB_MAX_TURNS")
         .as_deref()
         .map(str::parse::<u32>)

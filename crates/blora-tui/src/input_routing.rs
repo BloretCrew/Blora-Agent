@@ -998,10 +998,19 @@ mod tests {
     #[test]
     fn main_permission_cycle_requires_backtab_without_dialog() {
         let key = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
-        assert_eq!(
-            next_main_permission_mode(None, &key, blora_policy::PermissionMode::Ask),
-            Some(blora_policy::PermissionMode::AutoEdit)
-        );
+        use blora_policy::PermissionMode::{Ask, Auto, AutoEdit, Plan, Yolo};
+        for (current, expected) in [
+            (Ask, AutoEdit),
+            (AutoEdit, Auto),
+            (Auto, Ask),
+            (Plan, Ask),
+            (Yolo, Ask),
+        ] {
+            assert_eq!(
+                next_main_permission_mode(None, &key, current),
+                Some(expected)
+            );
+        }
         assert_eq!(
             next_main_permission_mode(
                 Some(DialogId::Permission),

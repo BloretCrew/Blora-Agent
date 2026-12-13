@@ -102,6 +102,10 @@ pub(crate) fn permission_description(mode: PermissionMode) -> String {
             "permission.accept_edits.description",
             "工作区文件编辑免确认；修改命令仍需确认",
         ),
+        PermissionMode::Auto => (
+            "permission.auto.description",
+            "允许工作区编辑；符合条件的操作独立审核，不确定时转人工确认",
+        ),
         PermissionMode::Yolo => (
             "permission.bypass.description",
             "跳过所有审批（含危险命令）；硬性网络与沙盒限制保留",
@@ -165,12 +169,15 @@ mod tests {
     #[test]
     fn mouse_selection_uses_the_same_bypass_confirmation_gate() {
         let mut dialog = PermissionDialog::new(PermissionMode::Ask);
-        assert_eq!(
-            dialog.select(2),
-            PermissionAction::Apply(PermissionMode::Plan)
-        );
+        for mode in [PermissionMode::Auto, PermissionMode::Plan] {
+            let index = PermissionDialog::new(mode).selected;
+            assert_eq!(dialog.select(index), PermissionAction::Apply(mode));
+        }
         let mut bypass = PermissionDialog::new(PermissionMode::Ask);
-        assert_eq!(bypass.select(3), PermissionAction::None);
+        assert_eq!(
+            bypass.select(PermissionDialog::new(PermissionMode::Yolo).selected),
+            PermissionAction::None
+        );
         assert!(bypass.confirm_bypass);
         assert_eq!(
             bypass.key(crossterm::event::KeyCode::Char('y')),
