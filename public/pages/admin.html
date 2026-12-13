@@ -1269,6 +1269,11 @@
               <button type="button" class="blora-button" data-variant="outline" data-size="sm" onclick="adminApp.loadErrorLogs()"><span data-i18n="刷新">刷新</span></button>
             </div>
           </div>
+          <div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
+            <button type="button" id="errorSourceApiBtn" class="blora-button" data-variant="primary" data-size="sm" onclick="adminApp.showErrorSource('api')"><span data-i18n="接口错误">接口错误</span></button>
+            <button type="button" id="errorSourceAgentBtn" class="blora-button" data-variant="ghost" data-size="sm" onclick="adminApp.showErrorSource('agent')"><span data-i18n="Agent 会话上报">Agent 会话上报</span></button>
+          </div>
+          <div id="errorSourceApiPane">
           <div class="admin-filter-bar cr-log-filters" style="margin-bottom:16px;">
             <div class="m-search-row">
               <input type="search" id="errorLogUserFilter" class="blora-input input" placeholder="用户 ID 或用户名..." data-i18n-placeholder="用户 ID 或用户名...">
@@ -1299,6 +1304,18 @@
             <button type="button" id="errorLogPrevBtn" class="blora-button" data-variant="outline" data-size="sm" onclick="adminApp.loadErrorLogs(adminApp.errorLogPage - 1)" disabled><span data-i18n="上一页">上一页</span></button>
             <span id="errorLogPageInfo" style="padding:8px 12px;color:var(--muted-foreground);"></span>
             <button type="button" id="errorLogNextBtn" class="blora-button" data-variant="outline" data-size="sm" onclick="adminApp.loadErrorLogs(adminApp.errorLogPage + 1)"><span data-i18n="下一页">下一页</span></button>
+          </div>
+          </div>
+          <div id="errorSourceAgentPane" hidden>
+            <p style="font-size:12px;color:var(--muted-foreground);margin:0 0 12px;"><span data-i18n="用户在 Agent 工具调用失败后同意分享的完整会话与报错信息（试用阶段反馈通道，仅在用户明确同意后收集）。">用户在 Agent 工具调用失败后同意分享的完整会话与报错信息（试用阶段反馈通道，仅在用户明确同意后收集）。</span></p>
+            <div id="agentReportsList" class="models-table">
+              <div class="page-loading"><div class="loading-spinner" role="status" aria-label="加载中" data-i18n-title="加载中" data-i18n-aria-label="加载中"></div><div class="page-loading-text"><span data-i18n="加载中...">加载中...</span></div></div>
+            </div>
+            <div style="display:flex;justify-content:center;gap:8px;margin-top:16px;">
+              <button type="button" id="agentReportsPrevBtn" class="blora-button" data-variant="outline" data-size="sm" onclick="adminApp.loadAgentErrorReports(adminApp.agentReportsPage - 1)" disabled><span data-i18n="上一页">上一页</span></button>
+              <span id="agentReportsPageInfo" style="padding:8px 12px;color:var(--muted-foreground);"></span>
+              <button type="button" id="agentReportsNextBtn" class="blora-button" data-variant="outline" data-size="sm" onclick="adminApp.loadAgentErrorReports(adminApp.agentReportsPage + 1)"><span data-i18n="下一页">下一页</span></button>
+            </div>
           </div>
         </div>
       </div>
@@ -2982,7 +2999,7 @@
   <script src="/js/admin/stats-02-message-latency.js?v=refactor-20261129" defer></script>
   <script src="/js/admin/stats-03-chart-engine.js?v=refactor-20261129" defer></script>
   <script src="/js/admin/stats-04-chart-tables.js?v=refactor-20261129" defer></script>
-  <script src="/js/admin/logs-00-error-logs.js?v=refactor-20261129" defer></script>
+  <script src="/js/admin/logs-00-error-logs.js?v=share-ask-1" defer></script>
   <script src="/js/shared/harness-icons.js" defer></script>
   <script src="/js/admin/logs-01-usage-logs.js?v=harness-icons-1" defer></script>
   <script src="/js/admin/logs-02-audit.js?v=refactor-20261129" defer></script>

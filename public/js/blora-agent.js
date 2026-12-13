@@ -198,6 +198,8 @@
     starTick: 0,
     _newApprovals: new Set(),
     _newInputs: new Set(),
+    _shareOffered: new Set(),
+    _shareAnswered: new Set(),
     _pendingRefresh: null,
     daemonCloseTimer: null,
 
@@ -333,6 +335,20 @@
         const localReview = event.target.closest('[data-local-review]');
         if (localReview) {
           this.reviewLocalRun(localReview.dataset.localReview);
+          return;
+        }
+        const shareReport = event.target.closest('[data-share-report]');
+        if (shareReport) {
+          this.submitErrorShare(shareReport.dataset.shareReport, shareReport.closest('[data-share-ask]'));
+          return;
+        }
+        const shareDismiss = event.target.closest('[data-share-dismiss]');
+        if (shareDismiss) {
+          const callId = shareDismiss.dataset.shareDismiss;
+          this._shareAnswered.add(callId);
+          const shareMessage = this.messages.find(item => item.role === 'tool' && (item._shareKey === callId || String(item.tool_call_id || '') === callId));
+          if (shareMessage) shareMessage._shareOffer = false;
+          this.renderThread();
           return;
         }
         const button = event.target.closest('[data-decision]');
@@ -2467,7 +2483,9 @@
           return this.localToolCard(message);
         }
         const pending = this.pendingApproval && this.pendingApproval.id === message.tool_call_id;
-        return this.toolCard(message.tool_name || 'tool', message.content, pending, pending ? this.pendingApproval.preview : null);
+        const card = this.toolCard(message.tool_name || 'tool', message.content, pending, pending ? this.pendingApproval.preview : null);
+        const ask = this.shareAskHtml(message);
+        return ask ? `<div class="ba-tool-wrap">${card}${ask}</div>` : card;
       }
       const role = message.role === 'user' ? 'user' : 'assistant';
       const content = role === 'user' ? Dom.escapeHtml(message.content || '').replace(/\n/g, '<br>') : this.renderRich(message.content || '');
@@ -2575,7 +2593,7 @@
       const summary = this.toolSummaryLine(meta.arguments);
       const output = String(message.content || '');
       const error = typeof meta.error === 'string' ? meta.error : '';
-      return `<details class="ba-tool${message._new ? ' cr-fade-in' : ''}" data-call="${Dom.escapeHtml(message.tool_call_id || '')}" data-status="${status}"${status === 'failed' ? ' open' : ''}>
+      const card = `<details class="ba-tool${message._new ? ' cr-fade-in' : ''}" data-call="${Dom.escapeHtml(message.tool_call_id || '')}" data-status="${status}"${status === 'failed' ? ' open' : ''}>
         <summary class="ba-tool__line">
           <span class="ba-tool__dot" aria-hidden="true"></span>
           <span class="ba-tool__name">${Dom.escapeHtml(message.tool_name || 'tool')}</span>
@@ -2586,6 +2604,8 @@
         ${output ? `<div class="ba-tool__result"><pre>${Dom.escapeHtml(output)}</pre></div>` : ''}
         ${error ? `<pre class="ba-tool__error">${Dom.escapeHtml(error)}</pre>` : ''}
       </details>`;
+      const ask = this.shareAskHtml(message);
+      return ask ? `<div class="ba-tool-wrap">${card}${ask}</div>` : card;
     },
 
     toolSummaryLine(args) {
@@ -2627,6 +2647,125 @@
         return message;
       }
       return null;
+    },
+
+    toolLooksFailed(message) {
+      if (message.role !== 'tool') return false;
+      const meta = message.tool_calls;
+      if (meta && typeof meta === 'object' && meta.status === 'failed') return true;
+      const text = String(message.content || '').trim();
+      if (!text.startsWith('{')) return false;
+      try {
+        const parsed = JSON.parse(text);
+        return !!parsed && typeof parsed === 'object' && typeof parsed.error === 'string' && parsed.error.length > 0;
+      } catch (_) {
+        return false;
+      }
+    },
+
+    shareKeyOf(message) {
+      return String(message.tool_call_id || message._shareKey || '');
+    },
+
+    offerErrorShare(message) {
+      const key = this.shareKeyOf(message) || `anon-${Date.now()}`;
+      message._shareKey = key;
+      if (!this._shareAnswered.has(key) && !this._shareOffered.has(key)) {
+        this._shareOffered.add(key);
+        message._shareOffer = true;
+      }
+      this.renderThread();
+    },
+
+    offerErrorShareForNewFailures() {
+      let changed = false;
+      for (const message of this.messages) {
+        if (!this.toolLooksFailed(message) || message._shareOffer || message._shareAnswered) continue;
+        const key = this.shareKeyOf(message);
+        if (!key || this._shareOffered.has(key) || this._shareAnswered.has(key)) continue;
+        this._shareOffered.add(key);
+        message._shareKey = key;
+        message._shareOffer = true;
+        changed = true;
+      }
+      if (changed) this.renderThread();
+    },
+
+    shareAskHtml(message) {
+      if (!message._shareOffer || message._shareAnswered || message._shareDismissed) return '';
+      const callId = Dom.escapeHtml(message._shareKey || message.tool_call_id || '');
+      return `<div class="ba-share-ask cr-fade-in" data-share-ask="${callId}" role="status">
+        <p class="ba-share-ask__text">${t('这次工具调用失败了。愿意把这段会话和报错信息分享给 CrewRouter 帮助改进吗？')}</p>
+        <p class="ba-share-ask__hint">${t('仅在你同意后上传；内容只有管理员在后台错误记录中可见。')}</p>
+        <div class="ba-share-ask__actions">
+          <button type="button" class="blora-button" data-variant="primary" data-size="sm" data-share-report="${callId}">${t('愿意分享')}</button>
+          <button type="button" class="blora-button" data-variant="outline" data-size="sm" data-share-dismiss="${callId}">${t('不用了')}</button>
+          <span class="ba-share-ask__status" data-share-status></span>
+        </div>
+      </div>`;
+    },
+
+    buildShareTranscript() {
+      return this.messages.slice(-80).map((message) => {
+        if (message.role === 'tool') {
+          const meta = message.tool_calls && typeof message.tool_calls === 'object' ? message.tool_calls : {};
+          return {
+            role: 'tool',
+            tool_name: String(message.tool_name || meta.name || '').slice(0, 120),
+            tool_call_id: String(message.tool_call_id || '').slice(0, 120),
+            content: String(message.content || '').slice(0, 6000),
+            tool_calls: {
+              status: String(meta.status || ''),
+              arguments: String(typeof meta.arguments === 'string' ? meta.arguments : JSON.stringify(meta.arguments ?? '')).slice(0, 4000),
+              error: String(meta.error || '').slice(0, 4000)
+            }
+          };
+        }
+        if (['user', 'assistant', 'system', 'reasoning'].includes(message.role)) {
+          const item = { role: message.role, content: String(message.content || '').slice(0, 6000) };
+          if (message.reasoning) item.reasoning = String(message.reasoning).slice(0, 3000);
+          return item;
+        }
+        if (message.role === 'recap') {
+          return { role: 'system', content: `[${t('完成度复核')}] ${String(message.content || '').slice(0, 2000)}` };
+        }
+        return null;
+      }).filter(Boolean);
+    },
+
+    async submitErrorShare(callId, cardEl) {
+      const message = this.messages.find(item => item.role === 'tool' && (item._shareKey === callId || String(item.tool_call_id || '') === callId));
+      if (!message) return;
+      const statusEl = cardEl?.querySelector('[data-share-status]');
+      const firstFailed = this.messages.find(item => this.toolLooksFailed(item));
+      const payload = {
+        thread_id: Number(this.activeId) || null,
+        tool_name: message.tool_name || '',
+        tool_call_id: String(message.tool_call_id || ''),
+        error_message: (message.tool_calls && message.tool_calls.error)
+          || (() => { try { return JSON.parse(String(message.content || '{}')).error || ''; } catch (_) { return ''; } })(),
+        transcript: this.buildShareTranscript()
+      };
+      if (!payload.error_message && firstFailed) {
+        payload.error_message = (firstFailed.tool_calls && firstFailed.tool_calls.error) || '';
+      }
+      try {
+        const response = await fetch('/api/agent/error-reports', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: await this.csrfHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify(payload)
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || t('分享失败，请稍后重试'));
+        this._shareAnswered.add(callId);
+        message._shareOffer = false;
+        message._shareAnswered = true;
+        if (statusEl) statusEl.textContent = t('已分享，感谢反馈！');
+        setTimeout(() => this.renderThread(), 2500);
+      } catch (error) {
+        if (statusEl) statusEl.textContent = error.message || t('分享失败，请稍后重试');
+      }
     },
 
     renderRich(text) {
@@ -3337,7 +3476,8 @@
               meta.error = payload.error;
             }
             message.tool_calls = meta;
-            this.renderThread();
+            if (meta.status === 'failed') this.offerErrorShare(message);
+            else this.renderThread();
           }
         }
       }
@@ -3779,6 +3919,7 @@
         this.abort = null;
         this.loadBalance();
         if (this.activeId) await this.loadThread(this.activeId);
+        this.offerErrorShareForNewFailures();
         if (failure) this.appendError(failure);
       }
     },

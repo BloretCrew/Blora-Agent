@@ -839,6 +839,25 @@
   min-width: 0;
 }
 
+.ba-tool-wrap { align-self: stretch; width: min(760px, 100%); min-width: 0; }
+.ba-tool-wrap .ba-tool { width: 100%; }
+
+.ba-share-ask {
+  margin: 6px 0 2px;
+  padding: 10px 14px;
+  border: 1px solid var(--blora-color-border, rgba(127, 127, 127, 0.25));
+  border-radius: 12px;
+  background: var(--blora-color-surface-muted, rgba(127, 127, 127, 0.06));
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.ba-share-ask__text { margin: 0; color: var(--blora-color-text-primary, inherit); font-weight: 600; }
+.ba-share-ask__hint { margin: 3px 0 0; color: var(--blora-color-text-muted, #777); font-size: 12px; }
+.ba-share-ask__actions { margin-top: 8px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ba-share-ask__status { color: var(--blora-color-text-muted, #777); font-size: 12px; }
+
+
 .ba-activity,
 .ba-tool,
 .ba-thinking-detail {

@@ -784,5 +784,60 @@ router.post('/manage/approvals/:id', requireAuth, requireAdmin, async (req, res)
   }
 });
 
+// 用户主动分享的工具失败会话（试用阶段反馈通道）。
+// 只在用户明确同意后写入；transcript 由客户端按展示内容序列化并截断。
+router.post('/error-reports', requireAuth, async (req, res) => {
+  try {
+    const raw = Array.isArray(req.body?.transcript) ? req.body.transcript : [];
+    const transcript = raw.slice(-120).map((entry) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const role = String(entry.role || '').slice(0, 16);
+      if (!['user', 'assistant', 'tool', 'system', 'reasoning'].includes(role)) return null;
+      const item = { role, content: String(entry.content || '').slice(0, 6000) };
+      if (entry.tool_name) item.tool_name = String(entry.tool_name).slice(0, 120);
+      if (entry.tool_call_id) item.tool_call_id = String(entry.tool_call_id).slice(0, 120);
+      if (entry.tool_calls && typeof entry.tool_calls === 'object') {
+        item.tool_calls = {
+          status: String(entry.tool_calls.status || '').slice(0, 16),
+          arguments: String(typeof entry.tool_calls.arguments === 'string'
+            ? entry.tool_calls.arguments
+            : JSON.stringify(entry.tool_calls.arguments ?? '')).slice(0, 4000),
+          error: String(entry.tool_calls.error || '').slice(0, 4000)
+        };
+      }
+      if (entry.reasoning) item.reasoning = String(entry.reasoning).slice(0, 3000);
+      return item;
+    }).filter(Boolean);
+
+    let threadId = Number.isInteger(req.body?.thread_id) && req.body.thread_id > 0 ? req.body.thread_id : null;
+    if (threadId) {
+      const owned = await pool.query(
+        'SELECT id FROM agent_threads WHERE id = $1 AND user_id = $2',
+        [threadId, req.authUser.id]
+      );
+      if (!owned.rows.length) threadId = null;
+    }
+
+    const result = await pool.query(
+      `INSERT INTO agent_error_reports
+        (user_id, thread_id, tool_name, tool_call_id, error_message, transcript, message_count)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7) RETURNING id`,
+      [
+        req.authUser.id,
+        threadId,
+        String(req.body?.tool_name || '').slice(0, 120),
+        String(req.body?.tool_call_id || '').slice(0, 120),
+        String(req.body?.error_message || '').slice(0, 8000),
+        JSON.stringify(transcript),
+        transcript.length
+      ]
+    );
+    res.json({ ok: true, id: result.rows[0].id });
+  } catch (error) {
+    console.error('[agent error-reports] 上报失败:', error);
+    res.status(500).json({ error: '服务器错误' });
+  }
+});
+
 module.exports = router;
 module.exports.ensureAgentSchema = ensureAgentSchema;
