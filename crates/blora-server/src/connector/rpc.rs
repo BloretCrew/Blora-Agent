@@ -412,6 +412,11 @@ impl RpcContext {
             .map_err(|e| ("internal_error", e.to_string()))?;
         let mut sessions = Vec::with_capacity(rows.len());
         for row in rows {
+            // 子会话（recap 复核、subagent 等）只服务内部流程，
+            // 不应出现在连接器的会话列表里，否则 CR 历史会把它们当成可打开的会话。
+            if row.parent_session_id.is_some() {
+                continue;
+            }
             let sid = row.id.to_string();
             let events = self.app.runtime.events(&row.id).unwrap_or_default();
             let last_sequence = events.last().map_or(0, |e| e.sequence);
