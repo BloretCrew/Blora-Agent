@@ -2016,3 +2016,51 @@
   #bloraAgentPage #baHistory { inset-block-start: calc(56px + env(safe-area-inset-top, 0px)); block-size: calc(100dvh - 56px - env(safe-area-inset-top, 0px)); padding-bottom: max(16px,env(safe-area-inset-bottom)); }
   #bloraAgentPage #baNew { bottom: max(16px,env(safe-area-inset-bottom)); }
 }
+
+/* ---------- 会话视图：侧栏只是聊天列表，不再承担应用导航 ---------- */
+#bloraAgentPage.active #baDetails ~ * {}
+
+/* ---------- 发送键：iMessage 箭头，有内容才变蓝 ---------- */
+#bloraAgentPage #baComposer :is(#baSend,#baStop):not([hidden]) { display: grid !important; }
+#bloraAgentPage #baComposer:has(#baInput:placeholder-shown) #baSend:not([hidden]) {
+  background: var(--chat-reply); color: var(--chat-muted); cursor: default; pointer-events: none;
+}
+
+/* ---------- 桌面端：限制阅读列宽 ---------- */
+@media (min-width: 801px) {
+  #bloraAgentPage #baThread { max-width: min(100%, 1040px); margin-inline: auto; }
+  #bloraAgentPage #baComposer { max-width: min(100%, 900px); margin-inline: auto; }
+  #bloraAgentPage #baHistoryTitle { display: none; }
+  #bloraAgentPage #baNew { font-size: 0; width: 36px; height: 36px; min-width: 36px; padding: 0; background: var(--chat-glass); color: var(--chat-ink); border: 1px solid var(--chat-line); border-radius: 50%; }
+  #bloraAgentPage #baNew::before { content: '+'; font-size: 24px; }
+}
+
+/* ---------- 动效：气泡、弹层与按压反馈 ---------- */
+#bloraAgentPage .chat-row, #bloraAgentPage .chat-identity, #bloraAgentPage #baNew,
+#bloraAgentPage #chat-tools button, #bloraAgentPage :is(#baSend,#baStop), #bloraAgentPage #baHistoryBack {
+  transition: transform 0.16s ease-out, background 0.16s ease, opacity 0.2s ease;
+}
+#bloraAgentPage .chat-row:active, #bloraAgentPage .chat-identity:active,
+#bloraAgentPage #chat-tools button:active, #bloraAgentPage :is(#baSend,#baStop):active { transform: scale(0.96); }
+
+#bloraAgentPage #chat-tools, #bloraAgentPage #baDetails {
+  transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.2, 0.9, 0.3, 1.2), display 0.26s allow-discrete, overlay 0.26s allow-discrete;
+}
+#bloraAgentPage #chat-tools { transform-origin: bottom left; }
+#bloraAgentPage #baDetails { transform-origin: top center; }
+@starting-style {
+  #bloraAgentPage #chat-tools:popover-open { opacity: 0; transform: translateY(10px) scale(0.94); }
+  #bloraAgentPage #baDetails:popover-open { opacity: 0; transform: translateY(-8px) scale(0.96); }
+}
+
+#bloraAgentPage #baThread > * {
+  transition: opacity 0.22s ease, transform 0.3s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+@starting-style {
+  #bloraAgentPage #baThread > * { opacity: 0; transform: translateY(10px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #bloraAgentPage :is(.chat-row,.chat-identity,#baNew,#baSend,#baStop,#chat-tools,#baDetails,#baThread > *) { transition: none !important; }
+  @starting-style { #bloraAgentPage :is(#chat-tools:popover-open,#baDetails:popover-open,#baThread > *) { opacity: 0; transform: none; } }
+}
