@@ -5,7 +5,9 @@ set -eu
 : "${XDG_CONFIG_HOME:=$BLORA_HOME/.config}"
 : "${HOME:=$BLORA_HOME}"
 : "${BLORA_CONNECTOR_CONFIG:=$XDG_CONFIG_HOME/blora/connector.json}"
-export BLORA_HOME XDG_CONFIG_HOME HOME BLORA_CONNECTOR_CONFIG
+# 会话级交互终端需要 daemon 显式声明 terminal.pty；置 0 可关闭。
+: "${BLORA_CONNECTOR_PTY:=1}"
+export BLORA_HOME XDG_CONFIG_HOME HOME BLORA_CONNECTOR_CONFIG BLORA_CONNECTOR_PTY
 
 mkdir -p "$BLORA_HOME" "$XDG_CONFIG_HOME/blora" /workspace
 

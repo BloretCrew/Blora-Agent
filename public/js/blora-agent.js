@@ -263,6 +263,17 @@
       document.getElementById('baHistoryBack')?.addEventListener('click', () => this.toggleHistory(false));
       document.getElementById('baPickModel')?.addEventListener('click', () => this.openModelLibrary());
       const details = document.getElementById('baDetails');
+      details?.addEventListener('beforetoggle', event => {
+        if (event.newState !== 'open') return;
+        const identity = document.querySelector('#bloraAgentPage .chat-identity');
+        if (!identity) return;
+        const rect = identity.getBoundingClientRect();
+        const halfW = Math.min(225, window.innerWidth * 0.47);
+        const centerX = Math.min(Math.max(rect.left + rect.width / 2, halfW + 8), window.innerWidth - halfW - 8);
+        details.style.left = `${Math.round(centerX)}px`;
+        details.style.top = `${Math.round(rect.bottom + 10)}px`;
+        details.style.maxHeight = `${Math.max(160, window.innerHeight - rect.bottom - 24)}px`;
+      });
       details?.addEventListener('click', event => {
         if (event.target.closest('button') && !event.target.closest('#baModeSwitch')) details.hidePopover();
       });
@@ -1577,16 +1588,19 @@
           const id = escape(connector.id);
           const seen = connector.lastSeenAt && new Date(connector.lastSeenAt).toLocaleString();
           const info = [connector.version, !connector.online && seen && `${t('上次连接')} ${seen}`, connector.tokenPrefix].filter(Boolean).join(' · ');
+          const isCloudSandbox = Boolean(connector.isCloudSandbox || connector.source === 'cloud-worker');
           return `<article class="ba-connector-card" data-connector-id="${id}" data-current="${current(connector)}">
             <div><strong>${escape(connector.name)}</strong>
               <span class="ba-connector-online" data-online="${!!connector.online}">${connector.online ? t('在线') : t('离线')}</span>
               <small>${escape(info)}</small>${rotation}</div>
             <div class="ba-connector-card__actions">
               ${current(connector) ? `<span class="blora-tag">${t('当前设备')}</span>` : connector.online ? `<button type="button" class="blora-button" data-variant="secondary" data-size="sm" data-use-device="${id}" ${this.streaming ? 'disabled' : ''}>${t('切换到此设备')}</button>` : ''}
-              <details><summary>${t('管理')}</summary>
-                <button type="button" class="blora-button" data-variant="outline" data-size="sm" data-rotate="${id}">${t('轮换')}</button>
-                <button type="button" class="blora-button" data-variant="danger" data-size="sm" data-revoke="${id}">${t('撤销')}</button>
-              </details>
+              ${isCloudSandbox
+                ? `<span class="blora-tag">${t('云端沙箱 · 不可移除')}</span>`
+                : `<button type="button" class="blora-button" data-variant="danger" data-size="sm" data-revoke="${id}">${t('移除')}</button>
+                  <details><summary>${t('管理')}</summary>
+                    <button type="button" class="blora-button" data-variant="outline" data-size="sm" data-rotate="${id}">${t('轮换')}</button>
+                  </details>`}
             </div></article>`;
         }).join(''));
       };
@@ -1764,13 +1778,16 @@
         if (!revoke && !rotate) return;
         const id = (revoke || rotate).dataset.revoke || (revoke || rotate).dataset.rotate;
         const connector = this.connectorById(id);
-        if (!connector) return;
-        if (revoke && !await Dialog.confirm(t('撤销设备'), `${escape(connector.name)}：${t('连接将断开，再次使用需要重新配对。')}`, { danger: true, confirmText: t('撤销') })) return;
+        if (!connector || connector.isCloudSandbox || connector.source === 'cloud-worker') return;
+        if (revoke && !await Dialog.confirm(t('移除设备'), `${escape(connector.name)}：${t('连接将断开，再次使用需要重新配对。')}`, { danger: true, confirmText: t('移除') })) return;
         if (closed || !(await ensureSudo())) return;
         try {
           if (revoke) {
             await postWithSudo(`/api/connectors/${encodeURIComponent(id)}/revoke`, {});
             await this.loadConnectors();
+            if (this.runLocation === 'local' && this.connectorId === id) {
+              await this.selectRunLocation('cloud');
+            }
             render();
             return;
           }
@@ -1810,6 +1827,8 @@
             const data = await sessionsResponse.json().catch(() => ({}));
             unbound = (Array.isArray(data.sessions) ? data.sessions : [])
               .filter(session => session?.sessionId && !boundSessions.has(session.sessionId))
+              // 旧版 daemon 仍会把 [recap] 复核子会话列进来，这里按标题前缀兜底隐藏。
+              .filter(session => !/^\[recap/.test(String(session.title || '')))
               .slice(0, 100)
               .map(session => ({ ...session, unbound: true }));
           }
@@ -2933,6 +2952,7 @@
         if (this.localThreadId === threadId) this.saveRecapChoice();
         if (version !== this.localContextVersion) return;
         const requestId = `req_${crypto.randomUUID()}`;
+        this.currentRequestId = requestId;
         this.localRequestId = requestId;
         this.crRunRequestId = requestId;
         const { response, data } = await this.startLocalRunWithRecovery(threadId, requestId, text);
@@ -3048,16 +3068,27 @@
     async stopCurrentRun() {
       if (this.runLocation !== 'local') {
         this.abort?.abort();
+        this.setStreaming(false);
         return;
       }
-      if (!this.localThreadId || !this.currentRequestId) return;
+      const requestId = this.currentRequestId || this.localRequestId || this.crRunRequestId;
+      if (!this.localThreadId || !requestId) {
+        this.setStreaming(false);
+        return;
+      }
       const button = document.getElementById('baStop');
       if (button) button.disabled = true;
       try {
-        const response = await fetch(`/api/connectors/threads/${this.localThreadId}/runs/${encodeURIComponent(this.currentRequestId)}/cancel`, {
+        const response = await fetch(`/api/connectors/threads/${this.localThreadId}/runs/${encodeURIComponent(requestId)}/cancel`, {
           method: 'POST', credentials: 'same-origin', headers: await this.csrfHeaders({ 'Content-Type': 'application/json' }), body: '{}',
         });
         const data = await response.json().catch(() => ({}));
+        if (response.status === 409) {
+          this.localStopped = true;
+          this.setStreaming(false);
+          this.renderThread();
+          return;
+        }
         if (!response.ok) throw new Error(data.error || t('取消运行失败'));
         // Wait for the connector's terminal status event before closing the
         // event stream. Closing immediately can race the status relay.
