@@ -1667,6 +1667,95 @@ fn malformed_tool_arguments_return_a_correctable_error() {
 }
 
 #[test]
+fn length_truncated_tool_arguments_fail_closed_and_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let truncated = Completion {
+        tool_calls: vec![ToolCall {
+            id: "t1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path": "a.txt""#.into(),
+        }],
+        finish_reason: "length".into(),
+        ..Default::default()
+    };
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            truncated.clone(),
+            truncated,
+            tool_reply("ok", "read_file", r#"{"path": "a.txt"}"#),
+            text_reply("done", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "read it", &CancelToken::new(), &yolo())
+        .unwrap();
+    let requests = recorder.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    // The truncated batch was never executed: no read_file output for its id,
+    // only the truncation guidance.
+    let tool = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "tool")
+        .unwrap();
+    let text = tool.content.as_deref().unwrap();
+    assert!(text.contains("[truncated]"), "{text}");
+    assert!(text.contains("apply_patch"), "{text}");
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "tool")
+            .map(|m| m.tool_call_id.as_deref() == Some("t1"))
+            .unwrap_or(false),
+        "failure output references the truncated call id"
+    );
+}
+
+#[test]
+fn malformed_tool_arguments_still_dispatch_when_finish_reason_is_tool_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            Completion {
+                tool_calls: vec![ToolCall {
+                    id: "bad".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path": "a.txt""#.into(),
+                }],
+                finish_reason: "tool_calls".into(),
+                ..Default::default()
+            },
+            text_reply("fixed", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "read it", &CancelToken::new(), &yolo())
+        .unwrap();
+    let requests = recorder.requests.lock().unwrap();
+    let tool = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "tool")
+        .unwrap();
+    let text = tool.content.as_deref().unwrap();
+    assert!(text.contains("invalid tool arguments"), "{text}");
+}
+
+#[test]
 fn custom_role_applies_input_and_output_limits_to_child_requests() {
     let workspace = tempfile::tempdir().unwrap();
     let roles = workspace.path().join(".blora/agents");

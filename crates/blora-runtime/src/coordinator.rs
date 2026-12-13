@@ -108,8 +108,9 @@ pub(crate) use crate::coordinator_helpers::derive_session_title;
 #[cfg(test)]
 use crate::coordinator_helpers::generate_session_title;
 use crate::coordinator_helpers::{
-    MAX_REASONING_CHARS, SharedProvider, TURN_LIMIT_PROMPT, declared_tools, parse_tool_arguments,
-    render_plan, runtime_handled_tool, sleep_cancellable, validate_json,
+    MAX_REASONING_CHARS, SharedProvider, TRUNCATED_TOOL_ARGUMENTS_PROMPT, TURN_LIMIT_PROMPT,
+    declared_tools, parse_tool_arguments, render_plan, runtime_handled_tool, sleep_cancellable,
+    validate_json,
 };
 use crate::hooks::{self, HookDecision};
 use crate::host_tools::{HostToolRegistry, KernelTool, KernelToolContext};
@@ -691,6 +692,33 @@ impl Runtime {
                     RecapGate::Paused(reason) => {
                         return self.pause_run(session_id, &run_id, &turn_id, &reason);
                     }
+                }
+            } else if completion
+                .tool_calls
+                .iter()
+                .any(|call| parse_tool_arguments(&call.arguments).is_err())
+            {
+                // The output limit cut the stream mid tool-call arguments, so
+                // the JSON can never parse. Dispatching would only produce a
+                // parse error the model repeats verbatim; fail the batch with
+                // guidance and spend a length continuation instead. Once the
+                // continuation budget is spent, fall through to the normal
+                // parse-error path so the doom-loop guard still bounds it.
+                if turn_policy.should_continue_after_length_limit(
+                    &completion.finish_reason,
+                    turn,
+                    options.max_turns,
+                ) {
+                    for call in &completion.tool_calls {
+                        self.record_tool_failure_output(
+                            session_id,
+                            &run_id,
+                            &turn_id,
+                            call,
+                            TRUNCATED_TOOL_ARGUMENTS_PROMPT.to_owned(),
+                        )?;
+                    }
+                    continue;
                 }
             }
 

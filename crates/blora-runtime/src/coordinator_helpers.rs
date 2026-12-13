@@ -348,4 +348,6 @@ pub(super) const MAX_LENGTH_CONTINUATIONS: u32 = 2;
 /// Cap on reasoning text recorded per model call.
 pub(super) const MAX_REASONING_CHARS: usize = 32_000;
 pub(super) const CONTINUE_PROMPT: &str = "[auto-continue] Your previous reply hit the output limit. Continue exactly where it stopped, without repeating earlier text.";
+/// Tool output for calls whose arguments JSON was cut off by the output limit.
+pub(super) const TRUNCATED_TOOL_ARGUMENTS_PROMPT: &str = "[truncated] The tool arguments above were cut off before the JSON finished, so the call did not run. Re-issue the call with much shorter arguments: for long file contents, make several small apply_patch edits or write the file in pieces instead of one write_file.";
 pub(super) const TURN_LIMIT_PROMPT: &str = "[turn-limit] This run has used its model-turn budget. Do not call any more tools. Reply to the user now with: what was completed, what is still unfinished, and the next concrete step.";
