@@ -249,6 +249,7 @@ class ConnectorHub {
       connection.pending.delete(message.id);
       const error = new Error(String(message.error?.message || 'Connector request failed'));
       error.code = isSafeId(message.error?.code) ? message.error.code : 'request_failed';
+      Logger.warn(`[连接器] 请求失败 connector=${connection.connector.id} method=${pending.method || '?'} code=${error.code}: ${error.message}`);
       pending.reject(error);
       return;
     }
@@ -291,6 +292,7 @@ class ConnectorHub {
       connection.connectorVersion = typeof params.connector?.version === 'string'
         ? params.connector.version.slice(0, 40)
         : null;
+      Logger.info(`[连接器] 握手完成 connector=${connection.connector.id} version=${connection.connectorVersion || '?'} capabilities=${params.capabilities.join(',')}`);
       if (typeof params.limits?.maxPromptBytes === 'number' && Number.isSafeInteger(params.limits.maxPromptBytes)) {
         connection.maxPromptBytes = Math.max(1, Math.min(params.limits.maxPromptBytes, 1024 * 1024));
       }
