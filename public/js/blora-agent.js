@@ -2840,16 +2840,8 @@
       input.value = '';
       input.style.height = '';
       this.localRecap = null;
-      if (this.mode === 'chat' && this.runLocation === 'local'
-        && this.selectedPermission() === 'bypassPermissions') {
-        const confirmed = await Dialog.confirm(t('跳过权限确认'),
-          t('本次运行将跳过权限审批（全自动），Agent 可直接执行写文件与命令等操作。允许本次执行吗？'),
-          { danger: true, confirmText: t('允许本次') });
-        if (!confirmed) {
-          if (input) input.value = text;
-          return;
-        }
-      }
+      // 用户选择「全部允许」即为显式意图，发送时自动携带 confirmed 标记，
+      // 不再逐次弹确认框（daemon 侧协议仍要求该标记）。
       if (this.mode === 'imagine') return this.sendImage(text, model);
       if (this.mode === 'chat' && this.runLocation === 'local') {
         await this.sendLocal(text);
