@@ -74,10 +74,10 @@ async function main() {
     };
     const path = '/api/connectors/threads/1/terminal';
     const open = path + '/open', pty = path + '/pty1', size = { cols: 90, rows: 30 };
-    delete process.env.CR_CONNECTOR_PTY;
+    process.env.CR_CONNECTOR_PTY = '0';
     assert.deepEqual((await call('/api/connectors'))[0].capabilities, ['files.read']);
     await call(open, size, {}, 404);
-    process.env.CR_CONNECTOR_PTY = '1';
+    delete process.env.CR_CONNECTOR_PTY;
     assert.ok((await call('/api/connectors'))[0].capabilities.includes('terminal.pty'));
     const scope = SCOPE_CONNECTOR_TERMINAL;
     const methods = '/api/security/step-up/methods?scope=' + scope;

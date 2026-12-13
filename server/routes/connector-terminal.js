@@ -6,7 +6,8 @@ const { SCOPE_CONNECTOR_TERMINAL, getSudoState } = require('../utils/step-up');
 const { isSafeId } = require('../utils/agent-connector-protocol');
 const { logAction, ACTIONS } = require('../utils/audit-log');
 
-const terminalEnabled = () => process.env.CR_CONNECTOR_PTY === '1';
+// On by default; set CR_CONNECTOR_PTY=0 to opt out entirely.
+const terminalEnabled = () => process.env.CR_CONNECTOR_PTY !== '0';
 const BUFFER_LIMIT = 512 * 1024;
 const ATTACH_MS = 15_000;
 const IDLE_MS = 5 * 60_000;
