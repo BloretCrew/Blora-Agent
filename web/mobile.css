@@ -1455,3 +1455,56 @@ body .blora-sidebar-layout .blora-sidebar-layout__aside {
   body[data-mobile-view=session] .ba-rail { display: flex; flex-wrap: wrap; gap: 2px; justify-content: space-between; }
   body[data-mobile-view=session] .ba-rail__link { padding: 4px; font-size: 13px; }
 }
+
+/* ---------- Session view: the sidebar is a chat list, not an app menu ---------- */
+body:has(#view-session:not([hidden])) .ba-rail:not(.ba-rail--sheet),
+body:has(#view-session:not([hidden])) .ba-account { display: none !important; }
+.ba-rail--sheet { margin: 2px 0 10px; }
+#session-details .ba-rail__link { color: var(--chat-muted); }
+#session-details .ba-rail__link[aria-current="page"] { color: var(--chat-blue); }
+
+/* ---------- Composer: iMessage arrow — grey until there is something to send ---------- */
+#view-session #composer #send:not([hidden]) { display: grid !important; }
+#view-session #composer:has(#prompt:placeholder-shown) #send {
+  background: var(--chat-reply); color: var(--chat-muted); cursor: default; pointer-events: none;
+}
+
+/* ---------- Desktop: keep a comfortable reading column ---------- */
+@media (min-width: 641px) {
+  #thread { max-width: min(100%, 1040px); margin-inline: auto; }
+  #view-session #composer { max-width: min(100%, 900px); margin-inline: auto; }
+}
+
+/* ---------- Motion: bubbles, popovers and press feedback ---------- */
+.chat-row, .chat-list-head button, #new-session, .chat-identity, #chat-tools button,
+#session-search, #send, #chat-stop, #follow-up, #chat-plus {
+  transition: transform 0.16s var(--ease-out, ease-out), background 0.16s ease, opacity 0.2s ease;
+}
+.chat-row:active, #new-session:active, .chat-identity:active,
+#chat-tools button:active, #send:active, #chat-stop:active { transform: scale(0.96); }
+
+#chat-tools, #session-details, #session-filters {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.2, 0.9, 0.3, 1.2), display 0.26s allow-discrete, overlay 0.26s allow-discrete;
+}
+#chat-tools { transform-origin: bottom left; }
+#session-details, #session-filters { transform-origin: top center; }
+@starting-style {
+  #chat-tools:popover-open { opacity: 0; transform: translateY(10px) scale(0.94); }
+  #session-details:popover-open, #session-filters:popover-open { opacity: 0; transform: translateY(-8px) scale(0.96); }
+}
+
+/* New bubbles slide in like iMessage */
+#thread .blora-chat {
+  transition: opacity 0.22s ease, transform 0.3s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+@starting-style {
+  #thread .blora-chat { opacity: 0; transform: translateY(10px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-row, #new-session, .chat-identity, #chat-tools button, #send, #chat-stop, #follow-up,
+  #chat-tools, #session-details, #session-filters, #thread .blora-chat { transition: none !important; }
+  @starting-style { #chat-tools:popover-open, #session-details:popover-open, #session-filters:popover-open, #thread .blora-chat { opacity: 0; transform: none; } }
+}

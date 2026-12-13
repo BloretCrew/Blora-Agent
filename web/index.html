@@ -117,7 +117,7 @@
           <header class="mobile-topbar" id="mobile-topbar" aria-label="移动端导航栏">
             <div class="mobile-topbar__left">
               <button type="button" class="mobile-glass-btn" id="mobile-sessions-btn" aria-label="会话列表" title="会话列表">
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M15 4l-8 8 8 8"/></svg>
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h12M4 17h16"/></svg>
               </button>
               <button type="button" class="mobile-glass-btn mobile-back-btn" id="mobile-back-btn" aria-label="返回" hidden>
                 <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
@@ -139,6 +139,14 @@
             <button type="button" id="chat-panel" aria-label="右侧面板">◧</button>
           </div>
           <div class="ba-header-capsules" id="session-details" popover>
+          <nav class="ba-rail ba-rail--sheet" aria-label="工作台">
+            <a class="ba-rail__link" href="#/tasks">任务</a>
+            <a class="ba-rail__link" href="#/approvals">审批</a>
+            <a class="ba-rail__link" href="#/workspace">工作区</a>
+            <a class="ba-rail__link" href="#/timeline">时间线</a>
+            <a class="ba-rail__link" href="#/artifacts">产物</a>
+            <a class="ba-rail__link" href="#/settings">设置</a>
+          </nav>
           <header class="ba-toolbar liq-glass-bar">
             <div class="ba-toolbar__identity">
               <div class="ba-toolbar__top-row">
@@ -317,6 +325,9 @@
                 </label>
                 <button type="button" data-insert="mention"><i aria-hidden="true">＠</i>引用工作区</button>
                 <button type="button" data-insert="slash"><i aria-hidden="true">／</i>命令</button>
+                <button type="button" data-workbench="model"><i aria-hidden="true">◈</i>模型</button>
+                <button type="button" data-workbench="context"><i aria-hidden="true">◔</i>统计</button>
+                <button type="button" popovertarget="session-details"><i aria-hidden="true">•••</i>更多</button>
               </div>
               <button type="submit" class="blora-button" data-variant="primary" id="send">发送</button>
               <button type="submit" id="follow-up" hidden title="本轮结束后发送 (Alt+Enter)" aria-keyshortcuts="Alt+Enter">排队</button>
