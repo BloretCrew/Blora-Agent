@@ -26,6 +26,9 @@
     const old = previous?.textContent || '';
     let start = 0;
     while (start < text.length && text[start] === old[start]) start++;
+    const added = text.length - start;
+    // Per-glyph spans only pay off for a small tail; long replies stream as plain text.
+    if (!added || added > 200 || text.length > 6000 || body.childElementCount > 160) return;
     const now = performance.now();
     const times = new Map();
     for (const [offset, time] of previous?._fadeTimes || []) {
@@ -37,7 +40,7 @@
     let offset = 0;
     let next = Math.max(now, ...times.values());
     const step = Math.min(24, 320 / Math.max(1, text.length - start));
-    const floor = Math.max(0, text.length - 512);
+    const floor = Math.max(0, start - 64);
     const first = Math.max(floor, Math.min(start, ...times.keys()));
     for (const node of nodes) {
       const base = offset;
@@ -81,10 +84,16 @@
     const calls = new Map([...thread.querySelectorAll('details[data-call]')]
       .filter(node => node.dataset.call).map(node => [node.dataset.call, node.open]));
     let cursor = thread.firstElementChild;
-    for (const [key, html, identity] of rows) {
+    for (const [key, html, identity, message] of rows) {
       let row = old.get(key);
       const source = identity || html.replace(/ cr-fade-in"/g, '"');
-      if (!row || row._source !== source) {
+      let inPlace = false;
+      if (row && row._source !== source && message?.role === 'assistant'
+        && row.classList.contains('ba-bubble--assistant')) {
+        inPlace = this.updateStreamingBubble(row, message, live);
+        if (inPlace) row._source = source;
+      }
+      if (!inPlace && (!row || row._source !== source)) {
         const fresh = Dom.parseHTML(html).firstElementChild;
         if (!fresh) continue;
         const thought = fresh.querySelector('.ba-thinking-detail pre') || (fresh.matches('.ba-thinking-detail') && fresh.querySelector('pre'));
@@ -2111,7 +2120,14 @@
         + (plan.note ? `<p class="ba-plan__note">${Dom.escapeHtml(String(plan.note))}</p>` : ''));
     },
 
-    renderThread() {
+    renderThread(force = false) {
+      if (!force && this.streaming) {
+        if (this._renderQueued) return;
+        this._renderQueued = true;
+        this._renderTimer = setTimeout(() => { this._renderQueued = false; this._renderTimer = null; this.renderThread(true); }, 40);
+        return;
+      }
+      if (this._renderQueued) { this._renderQueued = false; clearTimeout(this._renderTimer); this._renderTimer = null; }
       this.renderLocalPlan();
       const thread = document.getElementById('baThread');
       if (!thread) return;
@@ -2194,7 +2210,7 @@
         else blocks.push({ type: 'activity', items: [message] });
       }
       return blocks.flatMap((block, i) => {
-        if (block.type === 'message') return [[`${i}:${block.message.role}`, this.bubbleHtml(block.message)]];
+        if (block.type === 'message') return [[`${i}:${block.message.role}`, this.bubbleHtml(block.message), null, block.message]];
         const tools = block.items.filter(item => item.role === 'tool');
         const thoughts = block.items.filter(item => item.role === 'reasoning');
         if (tools.length >= 3) return [[`${i}:group`, this.toolSummaryHtml(block.items, tools, thoughts)]];
@@ -3325,6 +3341,33 @@
           }
         }
       }
+    },
+
+    updateStreamingBubble(row, message, live) {
+      const body = row.querySelector('.ba-markdown');
+      const thought = row.querySelector('.ba-thinking-detail pre');
+      if (!body) return false;
+      const reasoning = message.reasoning ? String(message.reasoning) : '';
+      if (reasoning && !thought) return false;
+      if (thought) thought.textContent = reasoning;
+      const content = String(message.content || '');
+      if (this.streaming && live) {
+        body.classList.add('ba-markdown--streaming');
+        const previous = body.textContent;
+        if (previous !== content) {
+          body.textContent = content;
+          if (motion()) revealText(body, { textContent: previous, _fadeTimes: body._fadeTimes });
+        }
+        return true;
+      }
+      body.classList.remove('ba-markdown--streaming');
+      const rendered = this.renderRich(content);
+      if (body.innerHTML !== rendered) {
+        const previous = { textContent: body.textContent, _fadeTimes: body._fadeTimes };
+        body.innerHTML = rendered;
+        if (live && motion()) revealText(body, previous);
+      }
+      return true;
     },
 
     latestRecapRow() {

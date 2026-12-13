@@ -315,6 +315,7 @@
 
 .ba-thread > * { flex-shrink: 0; }
 .ba-markdown { min-width: 0; overflow-wrap: anywhere; overflow-x: auto; }
+.ba-markdown--streaming { white-space: pre-wrap; }
 .ba-markdown > :first-child { margin-block-start: 0; }
 .ba-markdown > :last-child { margin-block-end: 0; }
 .ba-markdown :is(h1,h2,h3,h4,h5,h6) { margin: 1em 0 .4em; line-height: 1.35; font-weight: 650; }
