@@ -138,6 +138,8 @@ impl RpcContext {
             "pending.list" => self.pending_list(&params),
             "approval.resolve" => self.approval_resolve(&params),
             "input.answer" => self.input_answer(&params),
+            "inputs.submit" => self.inputs_submit(&params),
+            "inputs.list" => self.inputs_list(&params),
             "events.subscribe" => self.events_subscribe(&params, &mut events),
             "events.unsubscribe" => self.events_unsubscribe(&params),
             "daemon.status" => self.daemon_status(),
@@ -874,6 +876,81 @@ impl RpcContext {
             "requestId": request_id,
             "runId": record.run_id,
         }))
+    }
+
+    // CR 端在运行中发送的消息通过会话收件箱排队：steer 在下一次模型请求前
+    // 注入当前任务，follow_up 在当前任务结束后作为独立运行执行。
+    fn inputs_submit(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let text = params
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if text.is_empty() || text.len() > MAX_PROMPT_BYTES {
+            return Err((
+                "invalid_request",
+                "text must be non-empty and within maxPromptBytes".to_owned(),
+            ));
+        }
+        let mode = match params.get("mode").and_then(Value::as_str) {
+            Some("steer") | None => "steer",
+            Some("follow_up") => "follow_up",
+            Some(_) => {
+                return Err(("invalid_request", "mode must be steer or follow_up".to_owned()))
+            }
+        };
+        let key = params
+            .get("clientMessageId")
+            .and_then(Value::as_str)
+            .filter(|value| value.len() <= 256)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("cr-{}", SessionId::generate()));
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let projection = self
+            .app
+            .runtime
+            .show_session(&session_id)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        if projection.session.is_none() {
+            return Err(("session_not_found", "Session not found".to_owned()));
+        }
+        let item = self
+            .app
+            .runtime
+            .submit_input(&session_id, mode, &text, Vec::new(), &key)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        Ok(json!({
+            "id": item.id,
+            "mode": item.mode,
+            "status": item.status,
+            "clientMessageId": item.client_message_id,
+        }))
+    }
+
+    fn inputs_list(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let items = self
+            .app
+            .runtime
+            .pending_inputs(&session_id)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        Ok(json!({ "inputs": items
+            .iter()
+            .map(|item| {
+                json!({
+                    "id": item.id,
+                    "mode": item.mode,
+                    "text": item.text,
+                    "status": item.status,
+                    "clientMessageId": item.client_message_id,
+                })
+            })
+            .collect::<Vec<_>>() }))
     }
 
     fn runs_status(&self, params: &Value) -> Result<Value, (&'static str, String)> {
