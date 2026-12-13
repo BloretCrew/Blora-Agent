@@ -1167,8 +1167,8 @@
         <div class="ba-body">
           <aside id="baHistory" class="ba-history">
             <div class="ba-history__bar">
-              <button type="button" id="baHistoryBack" aria-label="返回聊天">‹</button><strong id="baHistoryTitle"><span data-i18n="对话历史">对话历史</span></strong>
-              <button type="button" id="baNew" aria-label="新对话" class="blora-button" data-variant="primary" data-size="sm"><span data-i18n="新对话">新对话</span></button>
+              <button type="button" id="baHistoryBack" aria-label="返回聊天"><span data-fluent-icon="arrow-left-20-regular" data-fluent-size="20" aria-hidden="true"></span></button><strong id="baHistoryTitle"><span data-i18n="对话历史">对话历史</span></strong>
+              <button type="button" id="baNew" aria-label="新对话" class="blora-button" data-variant="primary" data-size="sm"><span data-fluent-icon="add-20-regular" data-fluent-size="20" aria-hidden="true"></span><span data-i18n="新对话">新对话</span></button>
             </div>
             <div class="ba-history__filter" style="padding:0 10px 8px;">
               <blora-search id="baHistorySearch" class="ba-history__search" label="搜索历史" placeholder="搜索标题或模型..." data-i18n-label="搜索历史" data-i18n-placeholder="搜索标题或模型..."></blora-search>
@@ -1179,10 +1179,10 @@
           <section class="ba-main">
             <div class="chat-heading">
           <button type="button" id="baHistoryToggle" class="blora-button ba-history-toggle" data-variant="ghost" data-size="icon" title="历史" data-i18n-title="历史" aria-label="历史" data-i18n-aria-label="历史">
-            ‹
+            <span data-fluent-icon="chevron-left-16-regular" data-fluent-size="20" aria-hidden="true"></span>
           </button>
-              <button type="button" class="chat-identity" popovertarget="baDetails"><span id="baChatName">Blora Agent</span></button>
-          <button type="button" id="baRightToggle" aria-label="右侧面板" class="blora-button" data-variant="outline" data-size="sm" aria-controls="baRightPanel" aria-expanded="false" aria-keyshortcuts="Control+i" title="Ctrl+I" hidden>◧ <span data-i18n="面板">面板</span></button>
+              <button type="button" class="chat-identity" popovertarget="baDetails"><span class="chat-avatar" data-fluent-icon="sparkle-20-regular" data-fluent-size="22" aria-hidden="true"></span><span id="baChatName">Blora Agent</span></button>
+          <button type="button" id="baRightToggle" aria-label="右侧面板" class="blora-button" data-variant="outline" data-size="sm" aria-controls="baRightPanel" aria-expanded="false" aria-keyshortcuts="Control+i" title="Ctrl+I" hidden><span data-fluent-icon="board-20-regular" data-fluent-size="20" aria-hidden="true"></span> <span data-i18n="面板">面板</span></button>
             </div>
             <div id="baConnectorStatus" class="ba-connector-status" role="status" aria-live="polite" hidden></div>
             <div id="baDaemonPanel" class="ba-daemon" hidden></div>
@@ -1216,19 +1216,19 @@
                 <blora-option value="1792x1024">1792×1024</blora-option>
               </blora-select>
               <input type="file" id="baAttachInput" multiple hidden accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.docx,.xlsx,.csv,.txt,.md,.json,.yaml,.yml,.log">
-              <button type="button" class="chat-plus" aria-label="更多操作" popovertarget="chat-tools">+</button>
+              <button type="button" class="chat-plus" aria-label="更多操作" popovertarget="chat-tools"><span data-fluent-icon="add-20-regular" data-fluent-size="20" aria-hidden="true"></span></button>
               <div id="chat-tools" popover>
-                <div id="baPhotoActions"><button type="button" data-pick="photo"><i aria-hidden="true">✿</i>照片</button>
-                <button type="button" data-pick="camera"><i aria-hidden="true">◉</i>拍照</button></div>
-              <button type="button" id="baAttachBtn" class="blora-button" data-variant="outline" hidden><span data-i18n="附件">附件</span></button>
-              <button type="button" id="baLinkBtn" class="blora-button" data-variant="outline" hidden><span data-i18n="链接">链接</span></button>
-                <button type="button" id="baPickModel"><i aria-hidden="true">✦</i><span data-i18n="模型库">模型库</span></button>
-                <button type="button" popovertarget="baDetails"><i aria-hidden="true">◔</i><span data-i18n="统计与设置">统计与设置</span></button>
-                <button type="button" popovertarget="baDetails"><i aria-hidden="true">•••</i><span data-i18n="会话设置">会话设置</span></button>
+                <div id="baPhotoActions"><button type="button" data-pick="photo"><i aria-hidden="true"><span data-fluent-icon="color-20-regular" data-fluent-size="20"></span></i>照片</button>
+                <button type="button" data-pick="camera"><i aria-hidden="true"><span data-fluent-icon="image-16-regular" data-fluent-size="20"></span></i>拍照</button></div>
+              <button type="button" id="baAttachBtn" class="blora-button" data-variant="outline" hidden><span data-fluent-icon="arrow-upload-20-regular" data-fluent-size="16" aria-hidden="true"></span><span data-i18n="附件">附件</span></button>
+              <button type="button" id="baLinkBtn" class="blora-button" data-variant="outline" hidden><span data-fluent-icon="open-20-regular" data-fluent-size="16" aria-hidden="true"></span><span data-i18n="链接">链接</span></button>
+                <button type="button" id="baPickModel"><i aria-hidden="true"><span data-fluent-icon="library-20-regular" data-fluent-size="20"></span></i><span data-i18n="模型库">模型库</span></button>
+                <button type="button" popovertarget="baDetails"><i aria-hidden="true"><span data-fluent-icon="data-pie-20-regular" data-fluent-size="20"></span></i><span data-i18n="统计与设置">统计与设置</span></button>
+                <button type="button" popovertarget="baDetails"><i aria-hidden="true"><span data-fluent-icon="options-20-regular" data-fluent-size="20"></span></i><span data-i18n="会话设置">会话设置</span></button>
               </div>
               <span id="baStar" class="ba-star" aria-hidden="true" hidden>✦</span>
-              <button type="submit" id="baSend" class="blora-button" data-variant="primary"><span data-i18n="发送">发送</span></button>
-              <button type="button" id="baStop" class="blora-button" data-variant="danger" hidden><span data-i18n="停止">停止</span></button>
+              <button type="submit" id="baSend" class="blora-button" data-variant="primary" aria-label="发送"><span data-fluent-icon="arrow-up-16-regular" data-fluent-size="20" aria-hidden="true"></span><span data-i18n="发送">发送</span></button>
+              <button type="button" id="baStop" class="blora-button" data-variant="danger" hidden><span data-fluent-icon="record-stop-20-regular" data-fluent-size="20" aria-hidden="true"></span><span data-i18n="停止">停止</span></button>
             </form>
           </section>
           <div id="baRightResizer" role="separator" aria-orientation="vertical" aria-label="面板宽度" tabindex="0" hidden></div>
