@@ -337,7 +337,7 @@ pub const COMMANDS: &[SlashCommand] = &[
         "status",
         &["info", "session-info"],
         "",
-        "Show session id, mode, and run status",
+        "Show session id, mode, permission and run status",
         "session",
     ),
     cmd("id", &[], "", "Show the current session id", "session"),
@@ -386,6 +386,7 @@ pub const COMMANDS: &[SlashCommand] = &[
         "session",
     ),
     cmd("copy", &[], "", "Copy the last assistant reply", "session"),
+    cmd("queue", &[], "[edit ID text | cancel ID | promote ID | clear | resume]", "View or change pending messages (Alt+Enter queues a follow-up)", "run"),
     cmd("cancel", &["stop"], "", "Cancel the in-flight run", "run"),
     cmd(
         "steer",
@@ -396,17 +397,24 @@ pub const COMMANDS: &[SlashCommand] = &[
     ),
     cmd(
         "yes",
-        &["yolo", "always-approve", "auto"],
+        &["yolo", "always-approve", "full-access"],
         "[on|off]",
-        "Request bypassPermissions (risk confirmation required), or restore default",
+        "Request Full Access (bypassPermissions, requires confirmation), or restore default",
         "run",
     ),
     cmd("no", &[], "", "Restore default permission mode", "run"),
     cmd(
+        "auto",
+        &[],
+        "[on|off]",
+        "Auto reviews actions by risk, asks when uncertain; no longer Full Access",
+        "run",
+    ),
+    cmd(
         "permissions",
-        &["policy"],
-        "",
-        "Show permission mode, network, and isolation",
+        &["policy", "permission"],
+        "[mode]",
+        "Show mode, network and isolation, or select default, acceptEdits, auto, plan or bypassPermissions",
         "run",
     ),
     cmd(
@@ -451,8 +459,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     cmd(
         "plan",
         &[],
-        "",
-        "Toggle read-only plan permission mode",
+        "[on|off]",
+        "Toggle read-only Plan independently of Shift+Tab",
         "run",
     ),
     cmd("exec", &["sandbox"], "", "Show BLORA_EXEC isolation", "run"),
@@ -769,6 +777,7 @@ pub fn keymap_text() -> String {
     [
         "Enter          发送消息，或执行选中的斜杠命令",
         "Tab            补全选中的斜杠命令",
+        "Shift+Tab      default → acceptEdits → auto → default；/plan 独立切换计划，/yes 申请完全访问",
         "↑ / ↓          在命令菜单中移动（输入 / 后打开）",
         "Ctrl+P         打开命令菜单",
         "Esc            关闭命令菜单、面板或弹窗",
@@ -1084,6 +1093,10 @@ mod tests {
 
     #[test]
     fn aliases_are_discoverable() {
+        assert_eq!(matches("/auto")[0].name, "auto");
+        assert_eq!(matches("/full-access")[0].name, "yes");
+        assert!(help_text("auto").contains("no longer Full Access"));
+        assert!(keymap_text().contains("default → acceptEdits → auto → default"));
         let found = matches("/yolo");
         assert_eq!(found[0].name, "yes");
         let found = matches("/q");

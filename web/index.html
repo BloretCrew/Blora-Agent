@@ -161,7 +161,7 @@
               <p class="ba-toolbar__path" id="session-usage"></p>
             </div>
             <div class="ba-toolbar__actions" id="session-actions" hidden>
-              <blora-switch id="auto-approve" name="auto_approve" value="on">自动批准</blora-switch>
+              <blora-switch id="auto-approve" name="auto_approve" value="off">跳过权限确认</blora-switch>
               <button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-icon="git-branch" id="fork">
                 派生
               </button>
@@ -253,6 +253,7 @@
             <form class="ba-composer liq-glass-bar" id="composer">
               <div id="slash-menu" class="ba-slash liq-glass-menu" hidden role="listbox" aria-label="斜杠命令"></div>
               <div id="mentions-menu" class="ba-mentions liq-glass-menu" hidden role="listbox" aria-label="引用文件或会话"></div>
+              <section id="input-queue" hidden aria-label="消息队列" aria-live="polite"></section>
               <div id="composer-attachments" class="ba-composer__attachments" hidden></div>
               <canvas
                 id="work-orb"
@@ -305,17 +306,21 @@
                 <label class="ba-perm">
                   <span>权限</span>
                   <select id="permission-mode" class="blora-input">
-                    <option value="ask">默认确认</option>
-                    <option value="plan">计划</option>
-                    <option value="auto-edit">自动接受编辑</option>
-                    <option value="yolo">跳过权限确认</option>
+                    <option value="default">默认确认</option>
+                    <option value="acceptEdits">自动接受编辑</option>
+                    <option value="auto">自动判断</option>
+                    <optgroup label="特殊模式">
+                      <option value="plan">计划（只读）</option>
+                      <option value="bypassPermissions">跳过权限确认（需确认）</option>
+                    </optgroup>
                   </select>
                 </label>
                 <button type="button" data-insert="mention"><i aria-hidden="true">＠</i>引用工作区</button>
                 <button type="button" data-insert="slash"><i aria-hidden="true">／</i>命令</button>
               </div>
-              <button type="button" id="chat-stop" hidden aria-label="停止运行">■</button>
-                <button type="submit" class="blora-button" data-variant="primary" id="send">发送</button>
+              <button type="submit" class="blora-button" data-variant="primary" id="send">发送</button>
+              <button type="submit" id="follow-up" hidden title="本轮结束后发送 (Alt+Enter)" aria-keyshortcuts="Alt+Enter">排队</button>
+              <button type="button" id="chat-stop" hidden aria-label="停止运行" title="停止运行">■</button>
               <div class="ba-composer__meta-row">
                 <div class="ba-composer__tui-meta">
                   <button type="button" id="composer-meta-model" data-workbench="model">◈ 默认模型</button>
@@ -388,10 +393,13 @@
               <label class="ba-settings__row">
                 <span>权限</span>
                 <select id="settings-permission" class="blora-input">
-                  <option value="ask">默认确认</option>
-                  <option value="plan">计划（只读）</option>
-                  <option value="auto-edit">自动接受编辑</option>
-                  <option value="yolo">跳过权限确认</option>
+                  <option value="default">默认确认</option>
+                  <option value="acceptEdits">自动接受编辑</option>
+                  <option value="auto">自动判断</option>
+                  <optgroup label="特殊模式">
+                    <option value="plan">计划（只读）</option>
+                    <option value="bypassPermissions">跳过权限确认（需确认）</option>
+                  </optgroup>
                 </select>
               </label>
               <label class="ba-settings__row">

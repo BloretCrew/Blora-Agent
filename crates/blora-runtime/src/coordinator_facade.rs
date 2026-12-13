@@ -17,7 +17,8 @@ impl Runtime {
         if message.trim().is_empty() {
             return Err(BloraError::Other("steer message is empty".to_owned()));
         }
-        self.store.queue_steer(session_id, message.trim())
+        self.submit_input(session_id, "steer", message, Vec::new(), "")
+            .map(|_| ())
     }
 
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {

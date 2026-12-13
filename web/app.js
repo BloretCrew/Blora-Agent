@@ -35,7 +35,8 @@ const SLASH = [
   ["archive", "归档当前会话"],
   ["resume", "恢复当前会话"],
   ["export", "导出事件日志"],
-  ["yes", "权限设为全部允许"],
+  ["auto", "权限设为自动判断"],
+  ["yes", "跳过权限确认（需确认）"],
   ["no", "权限设为询问"],
   ["plan", "权限设为计划"],
   ["model", "设置模型，例如 /model gpt-4o-mini"],
@@ -53,6 +54,7 @@ const SLASH = [
   ["imagine", "新建 Imagine 生图会话"],
   ["install", "安装市场插件"],
   ["read", "读取工作区文件"],
+  ["queue", "管理待发送消息"],
   ["steer", "向运行中的回合插话"],
   ["steer-agent", "向运行中的子代理插话"],
   ["cancel-agent", "取消单个子代理"],
@@ -405,6 +407,10 @@ function bubbleParts(kind) {
     author.textContent = "思考过程";
     avatar.textContent = "…";
     avatar.dataset.variant = "neutral";
+  } else if (kind === "ui") {
+    author.textContent = "界面";
+    avatar.textContent = "◈";
+    avatar.dataset.variant = "info";
   } else if (kind.startsWith("question")) {
     author.textContent = "Blora 提问";
     avatar.textContent = "?";
@@ -417,7 +423,215 @@ function bubbleParts(kind) {
   return { root, body };
 }
 
-function setBubbleText(body, kind, text) {
+// A generated interface rendered from the component protocol. Everything is
+// read-only display: the interactive control is the existing ask_user dialog,
+// never a component button.
+function renderUiDocument(body, kind, text, details) {
+  const doc = details && details.type === "ui" ? details.document : null;
+  if (doc) {
+    body.replaceChildren(uiDocumentNode(doc));
+    return body;
+  }
+  body.replaceChildren(document.createTextNode(text));
+  return body;
+}
+
+function uiDocumentNode(doc) {
+  const host = document.createElement("div");
+  host.className = "ba-ui";
+  for (const component of doc.components || []) {
+    host.append(uiComponentNode(component) || uiFallbackNode(component));
+  }
+  return host;
+}
+
+function uiComponentNode(component) {
+  switch (component && component.type) {
+    case "card": return uiCardNode(component);
+    case "comparison": return uiTableNode(component.title, component.columns, component.rows?.map((row) => [row.label, ...(row.values || [])]), 1);
+    case "table": return uiTableNode(component.title, component.columns, component.rows?.map((row) => row.cells || []), 0);
+    case "checklist": return uiChecklistNode(component);
+    case "choice": return uiChoiceNode(component);
+    case "form": return uiFormNode(component);
+    default: return null;
+  }
+}
+
+function uiFallbackNode(component) {
+  const note = document.createElement("p");
+  note.className = "ba-ui__fallback";
+  note.textContent = `此版本不支持「${(component && component.type) || "未知"}」组件。`;
+  return note;
+}
+
+function uiCardNode(component) {
+  const card = document.createElement("div");
+  card.className = "blora-card ba-ui__card";
+  const title = document.createElement("h4");
+  title.className = "ba-ui__title";
+  title.textContent = component.title || "";
+  card.append(title);
+  if (component.body) {
+    const markdown = document.createElement("blora-markdown");
+    markdown.setAttribute("source", component.body);
+    card.append(markdown);
+  }
+  if (component.items?.length) {
+    const list = document.createElement("ul");
+    list.className = "ba-ui__items";
+    for (const item of component.items) {
+      const entry = document.createElement("li");
+      entry.textContent = item;
+      list.append(entry);
+    }
+    card.append(list);
+  }
+  return card;
+}
+
+function uiTableNode(title, columns, rows, leading) {
+  const card = document.createElement("div");
+  card.className = "blora-card ba-ui__card";
+  const header = document.createElement("h4");
+  header.className = "ba-ui__title";
+  header.textContent = title || "";
+  card.append(header);
+  const table = document.createElement("table");
+  table.className = "blora-table ba-ui__table";
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const name of columns || []) {
+    const cell = document.createElement("th");
+    cell.scope = "col";
+    cell.textContent = name;
+    headRow.append(cell);
+  }
+  head.append(headRow);
+  const body = document.createElement("tbody");
+  for (const row of rows || []) {
+    const tr = document.createElement("tr");
+    for (const value of row) {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      if (leading > 0 && tr.children.length === 0) cell.classList.add("ba-ui__cell-label");
+      tr.append(cell);
+    }
+    body.append(tr);
+  }
+  table.append(head, body);
+  card.append(table);
+  return card;
+}
+
+function uiChecklistNode(component) {
+  const card = document.createElement("div");
+  card.className = "blora-card ba-ui__card";
+  const title = document.createElement("h4");
+  title.className = "ba-ui__title";
+  title.textContent = component.title || "";
+  card.append(title);
+  const list = document.createElement("ul");
+  list.className = "ba-ui__list";
+  for (const item of component.items || []) {
+    const entry = document.createElement("li");
+    entry.className = "ba-ui__item";
+    const mark = document.createElement("span");
+    mark.className = "ba-ui__mark";
+    mark.textContent = item.checked ? "✓" : "○";
+    if (item.checked) mark.classList.add("is-done");
+    const text = document.createElement("span");
+    text.textContent = item.label || "";
+    if (item.checked) text.classList.add("is-done");
+    entry.append(mark, text);
+    if (item.description) {
+      const note = document.createElement("span");
+      note.className = "ba-ui__note";
+      note.textContent = item.description;
+      entry.append(note);
+    }
+    list.append(entry);
+  }
+  card.append(list);
+  return card;
+}
+
+function uiChoiceNode(component) {
+  const card = document.createElement("div");
+  card.className = "blora-card ba-ui__card";
+  const title = document.createElement("h4");
+  title.className = "ba-ui__title";
+  title.textContent = component.title || "";
+  card.append(title);
+  if (component.description) {
+    const note = document.createElement("p");
+    note.className = "ba-ui__note";
+    note.textContent = component.description;
+    card.append(note);
+  }
+  const list = document.createElement("ul");
+  list.className = "ba-ui__list";
+  for (const option of component.options || []) {
+    const entry = document.createElement("li");
+    entry.className = "ba-ui__item";
+    const label = document.createElement("span");
+    label.textContent = option.label || "";
+    entry.append(label);
+    if (option.recommended) {
+      const badge = document.createElement("span");
+      badge.className = "blora-badge ba-ui__badge";
+      badge.textContent = "推荐";
+      entry.append(badge);
+    }
+    if (option.description) {
+      const note = document.createElement("span");
+      note.className = "ba-ui__note";
+      note.textContent = option.description;
+      entry.append(note);
+    }
+    list.append(entry);
+  }
+  card.append(list);
+  return card;
+}
+
+function uiFormNode(component) {
+  const card = document.createElement("div");
+  card.className = "blora-card ba-ui__card";
+  const title = document.createElement("h4");
+  title.className = "ba-ui__title";
+  title.textContent = component.title || "";
+  card.append(title);
+  if (component.description) {
+    const note = document.createElement("p");
+    note.className = "ba-ui__note";
+    note.textContent = component.description;
+    card.append(note);
+  }
+  const list = document.createElement("ul");
+  list.className = "ba-ui__list";
+  for (const field of component.fields || []) {
+    const entry = document.createElement("li");
+    entry.className = "ba-ui__item";
+    const kind = field.kind === "select" ? "单选" : field.kind === "boolean" ? "是/否" : "文本";
+    const label = document.createElement("span");
+    label.textContent = `${field.label || ""}${field.required ? " *" : ""}（${kind}）`;
+    entry.append(label);
+    if (field.options?.length) {
+      const note = document.createElement("span");
+      note.className = "ba-ui__note";
+      note.textContent = field.options.join(" / ");
+      entry.append(note);
+    }
+    list.append(entry);
+  }
+  card.append(list);
+  return card;
+}
+
+function setBubbleText(body, kind, text, details) {
+  if (kind === "ui") {
+    return renderUiDocument(body, kind, text, details);
+  }
   if (kind === "reasoning") {
     // Folded by default; the model's reasoning is for inspection only.
     const details = document.createElement("details");
@@ -814,7 +1028,7 @@ function renderTranscript(items) {
     if (query && !String(item.text || "").toLowerCase().includes(query)) continue;
     const kind = item.kind || "system";
     const bubble = bubbleParts(kind);
-    setBubbleText(bubble.body, kind, item.text || "");
+    setBubbleText(bubble.body, kind, item.text || "", item.details);
     appendAttachmentImages(bubble.body, item.attachments);
     frag.append(bubble.root);
   }
@@ -1280,6 +1494,7 @@ async function selectSession(id) {
   if (state.reconnectTimer) { clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
   state.reconnecting = false;
   state.reconnectAttempt = 0;
+  if (previousId !== id) state.inputQueue?.select(previousId, id);
   state.sessionId = id;
   state.stick = true;
   hideAlert();
@@ -1288,7 +1503,9 @@ async function selectSession(id) {
   state.session = session;
   state.eventCursor = Number(session.last_sequence || 0);
   if (state.agentParent && state.agentParent.childSessionId !== id) state.agentParent = null;
-  setRunning(["running", "waiting_approval", "waiting_input"].includes(session.run_status));
+  const running = ["running", "waiting_approval", "waiting_input"].includes(session.run_status);
+  if (state.running === running) state.inputQueue?.refresh(id);
+  setRunning(running);
   window.dispatchEvent(new CustomEvent("blora-session", { detail: session }));
   title.textContent = sessionTitle(session);
   renderSessionBreadcrumb(session);
@@ -1306,7 +1523,7 @@ async function selectSession(id) {
   if (previousId !== id && state.permission === "yolo") applyPermission("ask", false);
   if (session.permission_mode) {
     applyPermission(["bypassPermissions", "yolo"].includes(session.permission_mode)
-      ? previousId === id && state.permission === "yolo" ? "yolo" : "ask"
+      ? previousId === id && state.permission === "yolo" ? "bypassPermissions" : "default"
       : session.permission_mode, false);
   }
   if (session.mode) {
@@ -1385,6 +1602,7 @@ function scheduleSessionReconnect(id, version) {
       state.session = latest;
       state.eventCursor = latestSequence;
       renderSessionSnapshot(latest);
+      state.inputQueue.refresh(id);
       connectSessionEvents(id, version);
     } catch (_) {
       scheduleSessionReconnect(id, version);
@@ -1425,7 +1643,9 @@ async function handleSessionEvent(id, data) {
     return;
   }
   if (kind === "user.input") {
-    appendBubble("user", payload.text || "");
+    state.inputQueue.refresh(id);
+    resetStreamingState();
+    appendBubble("user", payload.text || "", payload.attachments);
     return;
   }
   if (kind === "tool.requested") {
@@ -1499,7 +1719,7 @@ function renderSessionBreadcrumb(session) {
   host.hidden = false;
 }
 
-function appendBubble(kind, text) {
+function appendBubble(kind, text, attachments) {
   if (currentRunMode() === "imagine") {
     return;
   }
@@ -1510,6 +1730,7 @@ function appendBubble(kind, text) {
   }
   const bubble = bubbleParts(kind);
   const node = setBubbleText(bubble.body, kind, text);
+  appendAttachmentImages(bubble.body, attachments);
   thread.append(bubble.root);
   followTail(false);
   return node;
@@ -1641,15 +1862,250 @@ document.querySelector("#new-session").addEventListener("click", async () => {
   location.hash = `#/session/${session.id}`;
 });
 
+// Session inputs are durable on the server. Ignore stale reads, including a
+// poll that finishes after a mutation or after switching away and back.
+const inputQueueHost = document.querySelector("#input-queue");
+const composerDrafts = new Map();
+const inputAttempts = new Map();
+const inputsPath = id => `/api/sessions/${encodeURIComponent(id)}/inputs`;
+const inputQueue = state.inputQueue = {
+  revision: 0,
+  select(previous, id) {
+    this.revision++;
+    this.snapshot = null;
+    this.busy = null;
+    this.reading = null;
+    inputQueueHost.hidden = true;
+    inputQueueHost.replaceChildren();
+    if (!previous) return;
+    if (prompt.value || state.pendingAttachments?.length) {
+      composerDrafts.set(previous, { text: prompt.value, files: state.pendingAttachments || [] });
+    }
+    const draft = composerDrafts.get(id);
+    composerDrafts.delete(id);
+    prompt.value = draft?.text || "";
+    prompt.style.height = "";
+    state.pendingAttachments = draft?.files || [];
+    renderPendingAttachments();
+    hideSlash();
+    hideMentions();
+  },
+  async refresh(id = state.sessionId, poll = false) {
+    if (!id || id !== state.sessionId || (poll && this.reading)) return;
+    const revision = ++this.revision;
+    this.reading = revision;
+    try {
+      const snapshot = await api(inputsPath(id), { silent: true });
+      if (revision !== this.revision || id !== state.sessionId) return;
+      if (JSON.stringify(this.snapshot) === JSON.stringify(snapshot)) return;
+      this.snapshot = snapshot;
+      renderInputQueue(id);
+    } catch (error) {
+      if (revision === this.revision && !poll) showAlert(`消息队列同步失败：${error.message}`);
+    } finally {
+      if (this.reading === revision) this.reading = null;
+    }
+  },
+};
+
+// Queue changes from other clients have no dedicated SSE event.
+setInterval(() => {
+  if (!document.hidden && state.view === "session") inputQueue.refresh(state.sessionId, true);
+}, 4000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) inputQueue.refresh();
+});
+
+function confirmInputPermission() {
+  if (currentPermission() !== "bypassPermissions") return undefined;
+  return window.confirm("当前会话将跳过权限确认。允许这次队列操作在该权限下执行吗？");
+}
+
+async function changeInput(id, suffix, method = "POST", body = {}) {
+  if (id !== state.sessionId || inputQueue.busy) return false;
+  if (suffix !== "clear" && method !== "DELETE") {
+    body.confirmed = confirmInputPermission();
+    if (body.confirmed === false) return false;
+  }
+  const action = inputQueue.busy = { id };
+  renderInputQueue(id);
+  try {
+    await api(`${inputsPath(id)}/${suffix}`, {
+      method, body: method === "DELETE" ? undefined : JSON.stringify(body),
+    });
+    return true;
+  } catch (error) {
+    if (id === state.sessionId) showAlert(error.message);
+    return false;
+  } finally {
+    await inputQueue.refresh(id);
+    if (inputQueue.busy === action) {
+      inputQueue.busy = null;
+      renderInputQueue(id);
+    }
+  }
+}
+
+async function queueCommand(id, args) {
+  if (!id) return showAlert("先打开一个会话");
+  if (!args) {
+    await inputQueue.refresh(id);
+    if (id === state.sessionId && inputQueue.snapshot && inputQueueHost.hidden) {
+      showNotice("没有待发送的消息", "info", "消息队列");
+    }
+    return;
+  }
+  if (args === "clear") {
+    if (window.confirm("清空所有待发送消息？")) return changeInput(id, "clear");
+    return;
+  }
+  if (args === "resume") return changeInput(id, "resume");
+  const match = args.match(/^(edit|cancel|promote)\s+([1-9]\d*)(?:\s+([\s\S]+))?$/);
+  if (!match || (match[1] === "edit") !== Boolean(match[3])) {
+    return showAlert("用法：/queue [edit ID 内容 | cancel ID | promote ID | clear | resume]");
+  }
+  const [, action, item, text] = match;
+  if (action === "edit") return changeInput(id, item, "PATCH", { text });
+  if (action === "cancel") return changeInput(id, item, "DELETE");
+  return changeInput(id, `${item}/promote`);
+}
+
+function editInput(id, item) {
+  const win = window.BloraDialogs.open(`input-${id}-${item.id}`, { title: "编辑排队消息" });
+  const box = document.createElement("textarea");
+  box.className = "blora-textarea";
+  box.value = item.text;
+  box.rows = 4;
+  box.setAttribute("aria-label", "排队消息");
+  const save = agentButton("保存", "primary", async () => {
+    if (!box.value.trim() || id !== state.sessionId) return;
+    save.disabled = true;
+    if (await changeInput(id, item.id, "PATCH", { text: box.value.trim() })) win.close();
+    save.disabled = false;
+  });
+  win.body.replaceChildren(box, save, agentButton("取消", "ghost", () => win.close()));
+  box.focus();
+}
+
+function renderInputQueue(id) {
+  const { inputs = [], paused } = inputQueue.snapshot || {};
+  inputQueueHost.hidden = !inputs.length && !paused;
+  inputQueueHost.replaceChildren();
+  if (inputQueueHost.hidden) return;
+  function row(text) {
+    const line = document.createElement("div");
+    const label = document.createElement("span");
+    label.textContent = text;
+    line.append(label);
+    inputQueueHost.append(line);
+    return (title, action) => line.append(agentButton(title, "ghost", action, inputQueue.busy));
+  }
+  const header = row(`${paused ? "队列已暂停" : "消息队列"} · ${inputs.length}`);
+  if (paused) header("恢复发送", () => changeInput(id, "resume"));
+  if (inputs.some(item => item.status === "pending")) header("清空", () => queueCommand(id, "clear"));
+  for (const item of inputs) {
+    const names = (item.attachments || []).map(file => file.name || file.path).join("、");
+    const mode = item.mode === "steer" ? "引导" : "后续";
+    const action = row(`#${item.id} ${mode}${item.status === "claimed" ? " · 送达中" : ""}：${item.text}${names ? `\n附件：${names}` : ""}`);
+    if (item.status !== "pending") continue;
+    action("编辑", () => editInput(id, item));
+    action("撤回", () => changeInput(id, item.id, "DELETE"));
+    if (item.mode === "follow_up") action("提升为引导", () => changeInput(id, `${item.id}/promote`));
+  }
+}
+
+async function uploadAttachments(id, files, refs = []) {
+  for (const file of files.slice(refs.length)) {
+    const data = await readFileBase64(file);
+    refs.push(await api(`/api/sessions/${encodeURIComponent(id)}/attachments`, {
+      method: "POST",
+      body: JSON.stringify({ kind: file.type.startsWith("image/") ? "image" : "file",
+        mime: file.type || "application/octet-stream", name: file.name, data }),
+    }));
+  }
+  return refs;
+}
+
+function matchesInput(attempt, text, files) {
+  return attempt && attempt.text === text && attempt.files.length === files.length
+    && files.every((file, index) => file === attempt.files[index]);
+}
+
+async function sendInput(id, text, mode, files) {
+  let attempt = inputAttempts.get(id);
+  if (attempt?.busy) return false;
+  const confirmed = confirmInputPermission();
+  if (confirmed === false) return false;
+  // Keep the same key and uploaded refs on ambiguous network failures.
+  if (!matchesInput(attempt, text, files) || attempt.mode !== mode) {
+    const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+    attempt = { text, mode, files, key, refs: [] };
+    inputAttempts.set(id, attempt);
+  }
+  attempt.busy = true;
+  try {
+    await uploadAttachments(id, files, attempt.refs);
+    await api(inputsPath(id), { method: "POST", body: JSON.stringify({
+      text: text || "请查看附件", mode, client_message_id: attempt.key, confirmed,
+      attachments: attempt.refs.length ? attempt.refs : undefined,
+    }) });
+    inputAttempts.delete(id);
+    return true;
+  } finally {
+    attempt.busy = false;
+    inputQueue.refresh(id);
+  }
+}
+
+function clearSubmittedDraft(id, box, value, files) {
+  const active = state.sessionId === id;
+  const draft = active ? { text: box.value, files: state.pendingAttachments || [] } : composerDrafts.get(id);
+  if (!draft) return;
+  if (draft.text === value) draft.text = "";
+  draft.files = draft.files.filter(file => !files.includes(file));
+  if (!active) return;
+  if (!draft.text) {
+    box.value = "";
+    box.style.height = "";
+    hideSlash();
+    hideMentions();
+  }
+  state.pendingAttachments = draft.files;
+  renderPendingAttachments();
+}
+
 document.querySelector("#composer").addEventListener("submit", async (event) => {
   event.preventDefault();
   hideAlert();
   const box = fieldInput("#prompt") || prompt;
-  const text = (box?.value || "").trim();
-  const pendingFiles = state.pendingAttachments || [];
-  if (!text && pendingFiles.length === 0) {
+  const value = box.value;
+  const text = value.trim();
+  const pendingFiles = [...(state.pendingAttachments || [])];
+  if (!text && !pendingFiles.length) return;
+  const id = state.sessionId;
+  const slash = text.startsWith("/") && !pendingFiles.length;
+  const steer = slash && text.match(/^\/(?:steer|interject)\s+([\s\S]+)$/i);
+  // A retry after the run finished must not create a second, unrelated /run.
+  const previous = inputAttempts.get(id);
+  const retry = !state.running && matchesInput(previous, text, pendingFiles);
+  if (id && (steer || ((state.running || retry) && !slash))) {
+    const mode = retry ? previous.mode : !steer && event.submitter?.id === "follow-up" ? "follow_up" : "steer";
+    try {
+      if (!await sendInput(id, steer ? steer[1] : text, mode, pendingFiles)) return;
+      clearSubmittedDraft(id, box, value, pendingFiles);
+      if (id === state.sessionId) {
+        state.history.push(text);
+        state.historyIndex = -1;
+        state.draft = "";
+        state.stick = true;
+      }
+    } catch (error) {
+      if (id === state.sessionId) showAlert(error.message);
+    }
     return;
   }
+  if (previous?.busy && !slash) return;
+  if (!slash) inputAttempts.delete(id);
   state.history.push(text);
   state.historyIndex = -1;
   state.draft = "";
@@ -1662,60 +2118,44 @@ document.querySelector("#composer").addEventListener("submit", async (event) => 
     try { await runSlash(text); } catch (error) { showAlert(error.message); }
     return;
   }
-  if (!state.sessionId) {
-    const session = await api("/api/sessions", {
-      method: "POST", body: JSON.stringify({ mode: currentRunMode() }),
-    });
-    await selectSession(session.id);
-    location.hash = `#/session/${session.id}`;
-  }
-  const runSessionId = state.sessionId;
-  // While a run is in flight the composer becomes a steering channel: the
-  // message is queued and delivered at the next model-turn boundary.
-  if (state.running) {
-    await api(`/api/sessions/${state.sessionId}/steer`, {
-      method: "POST",
-      body: JSON.stringify({ message: text }),
-    });
-    showNotice("消息已排队，将在下一轮送达", "info", "插话已排队");
-    return;
-  }
-  setRunning(true);
+  let runSessionId = id;
   try {
-    const uploadedAttachments = [];
-    for (const file of pendingFiles) {
-      const b64 = await readFileBase64(file);
-      const ref = await api(`/api/sessions/${runSessionId}/attachments`, {
-        method: "POST",
-        body: JSON.stringify({
-          kind: file.type.startsWith("image/") ? "image" : "file",
-          mime: file.type || "application/octet-stream",
-          name: file.name,
-          data: b64,
-        }),
+    if (!runSessionId) {
+      const session = await api("/api/sessions", {
+        method: "POST", body: JSON.stringify({ mode: currentRunMode() }),
       });
-      uploadedAttachments.push(ref);
+      runSessionId = session.id;
+      await selectSession(runSessionId);
+      if (state.sessionId !== runSessionId) return;
+      location.hash = `#/session/${runSessionId}`;
     }
-    state.pendingAttachments = [];
-    renderPendingAttachments();
-    await api(`/api/sessions/${runSessionId}/run`, {
-      method: "POST",
-      body: JSON.stringify({
-        prompt: imaginePrompt(text || "请查看附件"),
-        attachments: uploadedAttachments.length ? uploadedAttachments : undefined,
-        permission_mode: currentPermission(),
-        auto_approve: currentPermission() === "yolo",
-        confirmed: currentPermission() === "yolo",
-        provider: state.session?.provider || stored("blora-provider"),
-        model: state.session?.model || stored("blora-model"),
-        worktree: stored("blora-worktree") === "on" || isChecked(document.querySelector("#pref-worktree")),
-      }),
-    });
+    setRunning(true);
+    clearSubmittedDraft(runSessionId, box, "", pendingFiles);
+    // Freeze the session's options before the asynchronous attachment upload.
+    const options = {
+      prompt: imaginePrompt(text || "请查看附件"),
+      permission_mode: currentPermission(),
+      auto_approve: currentPermission() === "bypassPermissions",
+      confirmed: currentPermission() === "bypassPermissions",
+      provider: state.session?.provider || stored("blora-provider"),
+      model: state.session?.model || stored("blora-model"),
+      worktree: stored("blora-worktree") === "on" || isChecked(document.querySelector("#pref-worktree")),
+    };
+    const uploadedAttachments = await uploadAttachments(runSessionId, pendingFiles);
+    if (uploadedAttachments.length) options.attachments = uploadedAttachments;
+    await api(`/api/sessions/${runSessionId}/run`, { method: "POST", body: JSON.stringify(options) });
   } catch (error) {
-    showAlert(error.message);
-    if (state.sessionId === runSessionId && !box.value) box.value = text;
-  } finally {
-    if (state.sessionId === runSessionId) setRunning(false);
+    if (state.sessionId === runSessionId) {
+      if (!box.value) box.value = value;
+      state.pendingAttachments = [...new Set([...pendingFiles, ...(state.pendingAttachments || [])])];
+      renderPendingAttachments();
+      setRunning(false);
+      showAlert(error.message);
+    } else {
+      const draft = composerDrafts.get(runSessionId);
+      composerDrafts.set(runSessionId, { text: draft?.text || value, files: [...pendingFiles, ...(draft?.files || [])] });
+    }
+    return;
   }
   if (state.sessionId === runSessionId) await selectSession(runSessionId);
 });
@@ -1747,16 +2187,11 @@ function setWorkOrb(running) {
 }
 
 function setRunning(running) {
+  if (state.running !== running) inputQueue.refresh();
   state.running = running;
   document.querySelector("#chat-stop").hidden = !running;
-  const send = document.querySelector("#send");
-  if (send) {
-    send.textContent = running ? "排队发送" : currentRunMode() === "imagine" ? "生成" : "发送";
-  }
-  const box = fieldInput("#prompt") || prompt;
-  if (box) {
-    box.placeholder = running ? "运行中，输入会在下一轮送达" : "发送消息";
-  }
+  document.querySelector("#follow-up").hidden = !running;
+  paintComposer(currentRunMode());
   setWorkOrb(running);
 }
 
@@ -2598,7 +3033,9 @@ document.querySelector("#cancel-run").addEventListener("click", async () => {
   }
   hideAlert();
   try {
-    await api(`/api/sessions/${state.sessionId}/cancel`, { method: "POST", body: "{}" });
+    const id = state.sessionId;
+    await api(`/api/sessions/${id}/cancel`, { method: "POST", body: "{}" });
+    inputQueue.refresh(id);
   } catch (error) {
     showAlert(error.message);
   }
@@ -2660,7 +3097,7 @@ if (settingsPermission) {
   settingsPermission.addEventListener("change", async () => {
     const next = settingsPermission.value;
     settingsPermission.value = currentPermission();
-    if (next === "yolo") {
+    if (next === "bypassPermissions") {
       if (window.BloraWorkbench && await window.BloraWorkbench.requestPermission("bypassPermissions")) {
         applyPermission("bypassPermissions");
       }
@@ -2805,6 +3242,7 @@ if (promptBox) {
     renderSlash(promptBox.value);
   });
   promptBox.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     const menu = document.querySelector("#slash-menu");
     const open = menu && !menu.hidden;
     if (open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
@@ -2844,7 +3282,8 @@ if (promptBox) {
     }
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
-      document.querySelector("#composer").requestSubmit();
+      const submitter = state.running && event.altKey ? "#follow-up" : "#send";
+      document.querySelector("#composer").requestSubmit(document.querySelector(submitter));
     }
   });
 }
@@ -2859,8 +3298,7 @@ function imaginePrompt(text) {
 }
 
 function currentPermission() {
-  const select = document.querySelector("#permission-mode");
-  return select?.value || stored("blora-permission", "ask");
+  return canonicalPermission(state.permission);
 }
 
 let syncingPermission = false;
@@ -2885,6 +3323,15 @@ const IMAGINE_CHIPS = [
   ["一张几何海报，只有色块和细线", "几何海报"],
 ];
 
+function paintComposer(mode) {
+  const send = document.querySelector("#send");
+  send.textContent = state.running ? "引导" : mode === "imagine" ? "生成" : "发送";
+  send.title = state.running ? "引导当前运行 (Enter)" : "发送 (Enter)";
+  const box = fieldInput("#prompt") || prompt;
+  box.placeholder = state.running ? "Enter 引导，Alt+Enter 排队" : mode === "imagine"
+    ? "描述要生成的画面" : "发送消息";
+}
+
 function paintStudio(mode) {
   const imagine = mode === "imagine";
   const view = document.querySelector("#view-session");
@@ -2894,14 +3341,7 @@ function paintStudio(mode) {
   document.querySelectorAll(".ba-imagine-only").forEach((node) => {
     node.hidden = !imagine;
   });
-  const send = document.querySelector("#send");
-  if (send) {
-    send.textContent = imagine ? "生成" : "发送";
-  }
-  const box = fieldInput("#prompt") || prompt;
-  if (box) {
-    box.placeholder = imagine ? "描述要生成的画面" : "发送消息";
-  }
+  paintComposer(mode);
   const kicker = document.querySelector(".ba-hero__kicker");
   const hero = document.querySelector("#hero-title");
   const lede = document.querySelector(".ba-hero__lede");
@@ -2949,12 +3389,17 @@ function applyRunMode(mode, persist = true) {
   }
 }
 
-function applyPermission(mode, persist = true) {
-  const aliases = { default: "ask", acceptEdits: "auto-edit", bypassPermissions: "yolo" };
+function canonicalPermission(mode) {
+  const aliases = { ask: "default", "auto-edit": "acceptEdits", yolo: "bypassPermissions" };
   mode = aliases[mode] || mode;
-  const allowed = ["ask", "plan", "auto-edit", "yolo"];
-  const next = allowed.includes(mode) ? mode : "ask";
-  state.permission = next;
+  const allowed = ["default", "acceptEdits", "auto", "plan", "bypassPermissions"];
+  return allowed.includes(mode) ? mode : "default";
+}
+
+function applyPermission(mode, persist = true) {
+  const next = canonicalPermission(mode);
+  // Keep the legacy bridge state for embedded clients; persist and send canonical names.
+  state.permission = ({ default: "ask", acceptEdits: "auto-edit", bypassPermissions: "yolo" })[next] || next;
   const select = document.querySelector("#permission-mode");
   if (select) {
     select.value = next;
@@ -2964,7 +3409,7 @@ function applyPermission(mode, persist = true) {
     settingsSelect.value = next;
   }
   if (autoApprove) {
-    const value = next === "yolo" ? "on" : "off";
+    const value = next === "bypassPermissions" ? "on" : "off";
     if (autoApprove.getAttribute("value") !== value) {
       syncingPermission = true;
       autoApprove.setAttribute("value", value);
@@ -2972,7 +3417,7 @@ function applyPermission(mode, persist = true) {
     }
   }
   if (persist) {
-    store("blora-permission", next);
+    store("blora-permission", next === "bypassPermissions" ? "default" : next);
   }
 }
 
@@ -3041,6 +3486,7 @@ async function runSlash(raw) {
   const parts = raw.trim().slice(1).split(/\s+/);
   const token = (parts.shift() || "").toLowerCase();
   const name = window.BloraCommands?.resolve(token)?.name || token;
+  if (name === "queue") return queueCommand(state.sessionId, raw.trim().slice(6).trim());
   const rest = parts.join(" ");
   const go = (view) => {
     location.hash = `#/${view}`;
@@ -3079,11 +3525,11 @@ async function runSlash(raw) {
     return;
   }
   if (name === "no") {
-    applyPermission("ask");
+    applyPermission("default");
     return;
   }
-  if (name === "plan") {
-    applyPermission("plan");
+  if (name === "plan" || name === "auto") {
+    applyPermission(name);
     return;
   }
   if (name === "model") {
@@ -3161,7 +3607,9 @@ async function runSlash(raw) {
     return;
   }
   if (name === "cancel" || name === "stop") {
-    await api(`/api/sessions/${state.sessionId}/cancel`, { method: "POST", body: "{}" });
+    const id = state.sessionId;
+    await api(`/api/sessions/${id}/cancel`, { method: "POST", body: "{}" });
+    inputQueue.refresh(id);
     return;
   }
   if (name === "archive") {
@@ -3183,10 +3631,7 @@ async function runSlash(raw) {
       showAlert("用法：/steer 要补充的话");
       return;
     }
-    await api(`/api/sessions/${state.sessionId}/steer`, {
-      method: "POST",
-      body: JSON.stringify({ message: rest }),
-    });
+    await sendInput(state.sessionId, rest, "steer", []);
     return;
   }
   showAlert(`未知命令 /${name}。输入 /help 查看。`);
@@ -3232,8 +3677,8 @@ document.querySelector("#hero-chips")?.addEventListener("click", (event) => {
   box.focus();
 });
 
-const savedPermission = stored("blora-permission", "ask");
-applyPermission(["yolo", "bypassPermissions"].includes(savedPermission) ? "ask" : savedPermission, false);
+const savedPermission = stored("blora-permission", "default");
+applyPermission(["yolo", "bypassPermissions"].includes(savedPermission) ? "default" : savedPermission, false);
 const runModeSelect = document.querySelector("#run-mode");
 if (runModeSelect) {
   applyRunMode(stored("blora-run-mode", "code"), false);
@@ -3264,7 +3709,7 @@ const permissionSelect = document.querySelector("#permission-mode");
 if (permissionSelect) {
   permissionSelect.addEventListener("change", async () => {
     const next = permissionSelect.value;
-    applyPermission(state.permission || "ask", false);
+    applyPermission(state.permission || "default", false);
     if (window.BloraWorkbench && await window.BloraWorkbench.requestPermission(next)) applyPermission(next);
     else if (!["yolo", "bypassPermissions"].includes(next)) applyPermission(next);
   });
@@ -3274,8 +3719,8 @@ if (autoApprove) {
     if (syncingPermission) {
       return;
     }
-    const next = isChecked(autoApprove) ? "yolo" : "ask";
-    applyPermission(state.permission || "ask", false);
+    const next = isChecked(autoApprove) ? "bypassPermissions" : "default";
+    applyPermission(state.permission || "default", false);
     window.BloraWorkbench?.requestPermission(next).then(allowed => { if (allowed) applyPermission(next); });
   });
 }
@@ -3488,7 +3933,7 @@ document.addEventListener("keydown", event => {
   }
   if (event.shiftKey && event.key === "Tab") {
     event.preventDefault();
-    const order = ["ask", "plan", "auto-edit", "yolo"];
+    const order = ["default", "acceptEdits", "auto"];
     const next = order[(order.indexOf(currentPermission()) + 1) % order.length];
     applyPermission(next);
     window.BloraToast?.show(`权限模式: ${next}`, "neutral", 1800);

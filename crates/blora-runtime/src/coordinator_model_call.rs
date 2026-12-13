@@ -172,7 +172,22 @@ impl Runtime {
                         }
                         break Ok((completion, streamed));
                     }
-                    Err(BloraError::Cancelled) => return Err(BloraError::Cancelled),
+                    Err(BloraError::Cancelled) => {
+                        if !streamed.trim().is_empty() {
+                            self.emit(
+                                session_id,
+                                Some(run_id),
+                                Some(turn_id),
+                                KnownPayload::AssistantMessageCompleted(
+                                    AssistantMessageCompleted {
+                                        text: format!("{streamed}\n[stream interrupted]"),
+                                        ..Default::default()
+                                    },
+                                ),
+                            )?;
+                        }
+                        return Err(BloraError::Cancelled);
+                    }
                     Err(err) => {
                         if !streamed.trim().is_empty() {
                             self.emit(

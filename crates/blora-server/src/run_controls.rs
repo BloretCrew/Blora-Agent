@@ -7,7 +7,7 @@ use blora_types::ApprovalId;
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/sessions/{id}/cancel", post(cancel_session))
-        .route("/api/sessions/{id}/steer", post(steer_session))
+        .merge(session_inputs::routes())
         .route("/api/sessions/{id}/input", post(answer_input))
         .route("/api/tasks/pump", post(pump_tasks))
         .route("/api/artifacts", get(list_artifacts))
@@ -40,21 +40,6 @@ pub(super) struct ApprovalJson {
 #[derive(Deserialize)]
 pub(super) struct ResolveBody {
     allow: bool,
-}
-
-pub(super) async fn steer_session(
-    State(state): State<AppState>,
-    headers: HttpHeaderMap,
-    Path(id): Path<String>,
-    Json(body): Json<SteerBody>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
-    ensure_session(&state, &headers, &session_id)?;
-    state
-        .runtime
-        .queue_steer(&session_id, &body.message)
-        .map_err(ApiError::from)?;
-    Ok(Json(serde_json::json!({ "queued": true })))
 }
 
 pub(super) async fn answer_input(

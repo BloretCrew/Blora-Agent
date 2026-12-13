@@ -30,6 +30,7 @@ pub(crate) use git_dialog::selected_git_paths;
 use git_dialog::toggle_git_file;
 use git_status::parse_git_status;
 use slash_outcome::{SlashOutcome, panel};
+mod inbox;
 mod input_routing;
 mod interaction_state;
 use input_routing::{PasteTargets, route_paste};
@@ -268,7 +269,7 @@ fn run_main(
             let _ = daemon_ui.dispatch(daemon, main_daemon::Command::LoadSettings);
         }
         loop {
-            traffic_controls::prepare_loop_permission_state(
+            if traffic_controls::prepare_loop_permission_state(
                 &mut permission_mode,
                 &mut confirmed_permission,
                 &mut right_panel,
@@ -277,10 +278,13 @@ fn run_main(
                 &mut permission_dialog,
                 context_dialog.is_some(),
                 &mut dialog_stack,
-            );
+            ) {
+                status = i18n::permission_changed(permission_mode);
+            }
             if let Some(daemon) = &daemon {
                 let drained = daemon_ui.drain(
                     daemon,
+                    &mut input,
                     &mut sessions,
                     &mut index,
                     &mut cached,
@@ -724,6 +728,7 @@ fn run_main(
                     git_status: &mut git_status,
                 },
             );
+            if let Some(runtime) = runtime { foreground.recheck(scope, runtime, &cancel, &mut status); }
             if finished {
                 // Work can finish after this frame was drawn. Request one more
                 // frame so running indicators and status text stop immediately.
@@ -887,6 +892,7 @@ fn run_main(
                             &mut slash_selected,
                             main_daemon::DaemonDialogTargets {
                                 top_dialog,
+                                confirmed_permission: &mut confirmed_permission,
                                 dialog_stack: &mut dialog_stack,
                                 settings_dialog: &mut settings_dialog,
                                 provider_dialog: &mut provider_dialog,
@@ -1121,6 +1127,10 @@ fn run_main(
                             },
                         }) {
                             main_keyboard::KeyboardOutcome::Consumed => {}
+                            main_keyboard::KeyboardOutcome::Stop => {
+                                cancel.cancel();
+                                status = "已请求停止".into();
+                            }
                             main_keyboard::KeyboardOutcome::Submit(submit) => {
                                 pending_submit = Some(submit);
                             }
@@ -1368,6 +1378,9 @@ fn run_main(
                                 model: &mut model_override,
                                 provider: &mut provider_override,
                             });
+                            if matches!(split_slash(&command).0, "queue" | "steer" | "interject") && !foreground.running() && (command.trim()=="/queue resume" || split_slash(&command).0!="queue") {
+                                foreground.wake(id, run_policy::tui_run_options(permission_mode, &model_override, &provider_override, passport_user_token.clone()));
+                            }
                             if matches!(outcome, slash_outcome::SlashOutcome::SessionPicker) {
                                 dialog_stack.activate(dialogs::DialogId::Session);
                                 session_picker =

@@ -29,6 +29,7 @@ mod session_editor_workspace;
 mod session_events;
 mod session_json;
 mod session_lifecycle_api;
+mod session_inputs;
 mod session_runs;
 mod system_api;
 mod tasks_api;
@@ -81,7 +82,7 @@ use tower_http::cors::CorsLayer;
 pub(crate) struct AppState {
     runtime: Arc<Runtime>,
     workspace: PathBuf,
-    cancels: Arc<Mutex<HashMap<String, CancelToken>>>,
+    cancels: Arc<Mutex<HashMap<String, session_runs::ActiveRun>>>,
     require_auth: bool,
     passport: Option<PassportConfig>,
     device_attempts: Arc<Mutex<HashMap<String, auth_api::DeviceAttempt>>>,

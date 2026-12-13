@@ -429,6 +429,31 @@ impl RuntimeStore for InMemoryStore {
     fn recover_interrupted_run_requests(&self) -> Result<usize> {
         self.inner.recover_interrupted_run_requests()
     }
+    fn inbox_push(
+        &self,
+        session: &SessionId,
+        mode: &str,
+        text: &str,
+        attachments: &serde_json::Value,
+        key: &str,
+    ) -> Result<InboxItem> {
+        self.inner.inbox_push(session, mode, text, attachments, key)
+    }
+    fn inbox_list(&self, session: &SessionId) -> Result<Vec<InboxItem>> {
+        self.inner.inbox_list(session)
+    }
+    fn inbox_update(
+        &self,
+        session: &SessionId,
+        id: i64,
+        action: &str,
+        text: Option<&str>,
+    ) -> Result<bool> {
+        self.inner.inbox_update(session, id, action, text)
+    }
+    fn inbox_paused(&self, session: &SessionId) -> Result<bool> {
+        self.inner.inbox_paused(session)
+    }
     fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()> {
         self.inner.queue_steer(session_id, message)
     }

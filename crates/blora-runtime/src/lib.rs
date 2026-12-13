@@ -15,6 +15,7 @@ mod external;
 mod goals;
 pub mod hooks;
 pub mod host_tools;
+mod inbox;
 mod input;
 mod market;
 mod mcp;

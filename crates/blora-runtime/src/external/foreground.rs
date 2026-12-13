@@ -7,6 +7,21 @@ use crate::Runtime;
 use crate::run_options::RunOptions;
 
 impl Runtime {
+    fn enter_foreground<'a>(&'a self, session_id: &'a SessionId) -> Result<ForegroundGuard<'a>> {
+        let mut active = self
+            .foreground_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !active.insert(session_id.clone()) {
+            return Err(BloraError::Other("当前会话已有前台请求".to_owned()));
+        }
+        drop(active);
+        Ok(ForegroundGuard {
+            runtime: self,
+            session_id,
+        })
+    }
+
     /// TUI foreground entry; external kernels never resolve native providers or models.
     pub fn run_foreground(
         &self,
@@ -30,18 +45,7 @@ impl Runtime {
         cancel: &CancelToken,
         options: &RunOptions,
     ) -> Result<RunId> {
-        let mut active = self
-            .foreground_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !active.insert(session_id.clone()) {
-            return Err(BloraError::Other("当前会话已有前台请求".to_owned()));
-        }
-        drop(active);
-        let _guard = ForegroundGuard {
-            runtime: self,
-            session_id,
-        };
+        let _guard = self.enter_foreground(session_id)?;
         let projection = self.show_session(session_id)?;
         if projection.harness != HarnessKind::Blora {
             return Err(BloraError::Other(
@@ -59,35 +63,31 @@ impl Runtime {
         cancel: &CancelToken,
         options: &RunOptions,
     ) -> Result<RunId> {
-        let mut active = self
-            .foreground_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !active.insert(session_id.clone()) {
-            return Err(BloraError::Other("当前会话已有前台请求".to_owned()));
-        }
-        drop(active);
-        let _guard = ForegroundGuard {
-            runtime: self,
-            session_id,
-        };
+        let _guard = self.enter_foreground(session_id)?;
         let projection = self.show_session(session_id)?;
         let harness = projection.harness;
         if harness == HarnessKind::Blora {
             return self.run_with_id(session_id, run_id, prompt, cancel, options);
         }
-        let first = self.run_external(session_id, run_id, prompt, cancel, options, harness)?;
-        super::queue::drain(self, session_id, cancel, |message| {
-            self.run_external(
-                session_id,
-                RunId::generate(),
-                message,
-                cancel,
-                options,
-                harness,
-            )
-        })?;
+        let result = self.run_external(session_id, run_id, prompt, cancel, options, harness, None);
+        let first = self.settle_run(session_id, result, cancel)?;
+        self.drain_inputs(session_id, cancel, options, harness)?;
         Ok(first)
+    }
+
+    pub fn run_pending_inputs(
+        &self,
+        session_id: &SessionId,
+        cancel: &CancelToken,
+        options: &RunOptions,
+    ) -> Result<()> {
+        let _guard = self.enter_foreground(session_id)?;
+        let projection = self.show_session(session_id)?;
+        if projection.runs.iter().any(|run| !run.status.is_terminal()) {
+            self.pause_remaining(session_id)?;
+            return Ok(());
+        }
+        self.drain_inputs(session_id, cancel, options, projection.harness)
     }
 }
 

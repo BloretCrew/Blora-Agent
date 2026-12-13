@@ -138,7 +138,8 @@ pub fn render_composer(
     let perm_style = match model.permission_mode {
         PermissionMode::Ask => theme.fg(theme.amber),
         PermissionMode::Plan => theme.dim(),
-        _ => theme.fg(theme.sage),
+        PermissionMode::Yolo => theme.fg(theme.rust),
+        PermissionMode::AutoEdit | PermissionMode::Auto => theme.fg(theme.sage),
     };
     let model_label = if provider.is_empty()
         || provider == "—"
@@ -295,9 +296,9 @@ pub(crate) fn hint_entries(model: &FrameModel<'_>, compact: bool) -> Vec<(String
     for (key, label, action) in items {
         let text = if matches!(action, HintAction::Send) && model.running {
             if compact {
-                i18n::tr("hint.queue.compact", "⏎ 排队")
+                i18n::tr("hint.queue.compact", "⏎ 引导")
             } else {
-                i18n::tr("hint.queue", "⏎ 排队")
+                i18n::tr("hint.queue", "⏎ 引导 · Alt+⏎ 排队 · Esc 停止")
             }
         } else if compact {
             match action {

@@ -15,6 +15,7 @@ pub(super) struct RunLifecycleRequest<'a> {
     pub(super) run_id: &'a RunId,
     pub(super) prompt: &'a str,
     pub(super) references: Option<Value>,
+    pub(super) inbox_id: Option<i64>,
     pub(super) attachments: Vec<blora_content::AttachmentRef>,
     pub(super) cancel: &'a CancelToken,
     pub(super) mode: Mode,
@@ -98,6 +99,7 @@ impl Runtime {
             prompt,
             references,
             attachments,
+            inbox_id,
             cancel,
             mode,
             permission_mode,
@@ -144,6 +146,7 @@ impl Runtime {
             prompt.to_owned(),
             references,
             attachments,
+            inbox_id,
         )?;
         self.maybe_generate_run_title(
             session_id,

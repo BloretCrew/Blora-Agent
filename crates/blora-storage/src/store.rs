@@ -234,6 +234,23 @@ pub trait RuntimeStore: Send + Sync {
     ) -> Result<()>;
     /// Mark in-flight requests interrupted after acquiring exclusive runtime ownership.
     fn recover_interrupted_run_requests(&self) -> Result<usize>;
+    fn inbox_push(
+        &self,
+        session: &SessionId,
+        mode: &str,
+        text: &str,
+        attachments: &serde_json::Value,
+        key: &str,
+    ) -> Result<InboxItem>;
+    fn inbox_list(&self, session: &SessionId) -> Result<Vec<InboxItem>>;
+    fn inbox_update(
+        &self,
+        session: &SessionId,
+        id: i64,
+        action: &str,
+        text: Option<&str>,
+    ) -> Result<bool>;
+    fn inbox_paused(&self, session: &SessionId) -> Result<bool>;
     fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()>;
     fn reschedule_task(
         &self,
@@ -800,6 +817,31 @@ impl RuntimeStore for SqliteStore {
     }
     fn recover_interrupted_run_requests(&self) -> Result<usize> {
         SqliteStore::recover_interrupted_run_requests(self)
+    }
+    fn inbox_push(
+        &self,
+        session: &SessionId,
+        mode: &str,
+        text: &str,
+        attachments: &serde_json::Value,
+        key: &str,
+    ) -> Result<InboxItem> {
+        SqliteStore::inbox_push(self, session, mode, text, attachments, key)
+    }
+    fn inbox_list(&self, session: &SessionId) -> Result<Vec<InboxItem>> {
+        SqliteStore::inbox_list(self, session)
+    }
+    fn inbox_update(
+        &self,
+        session: &SessionId,
+        id: i64,
+        action: &str,
+        text: Option<&str>,
+    ) -> Result<bool> {
+        SqliteStore::inbox_update(self, session, id, action, text)
+    }
+    fn inbox_paused(&self, session: &SessionId) -> Result<bool> {
+        SqliteStore::inbox_paused(self, session)
     }
     fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()> {
         SqliteStore::queue_steer(self, session_id, message)

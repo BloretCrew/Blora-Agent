@@ -93,6 +93,7 @@ impl Runtime {
         Ok(Some(json!(snapshots)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_referenced_input(
         &self,
         session_id: &SessionId,
@@ -101,6 +102,7 @@ impl Runtime {
         text: String,
         references: Option<Value>,
         attachments: Vec<blora_content::AttachmentRef>,
+        inbox_id: Option<i64>,
     ) -> Result<()> {
         let mut event = NewEvent::new(
             session_id.clone(),
@@ -112,6 +114,9 @@ impl Runtime {
             event
                 .metadata
                 .insert("session_reference_context".to_owned(), references);
+        }
+        if let Some(id) = inbox_id {
+            event.metadata.insert("inbox_id".into(), json!(id));
         }
         let stored = self.store.append(event)?;
         self.notify(&stored);

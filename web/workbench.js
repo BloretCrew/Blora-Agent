@@ -91,7 +91,7 @@
     }
     return Boolean(await win.result);
   }
-  const permissions = { ask: 'default', default: 'default', 'auto-edit': 'acceptEdits', acceptEdits: 'acceptEdits', plan: 'plan', yolo: 'bypassPermissions', bypassPermissions: 'bypassPermissions' };
+  const permissions = { ask: 'default', default: 'default', 'auto-edit': 'acceptEdits', acceptEdits: 'acceptEdits', auto: 'auto', plan: 'plan', yolo: 'bypassPermissions', bypassPermissions: 'bypassPermissions' };
   async function requestPermission(mode) {
     const canonical = permissions[mode]; if (!canonical) return false;
     if (canonical !== 'bypassPermissions') return true;
@@ -338,7 +338,8 @@
   }
   function permissionDialog(win) {
     note(win.body, `当前权限：${permissions[state().permission || state().session?.permission_mode || state().projection?.session?.permission_mode || bridge().stored('blora-permission', 'default')] || 'default'}`);
-    for (const [mode, label] of [['default', '默认确认'], ['plan', '计划（只读）'], ['acceptEdits', '自动接受编辑'], ['bypassPermissions', '跳过权限确认']]) action(win, win.body, label, async () => {
+    note(win.body, 'Shift+Tab 只切换三种日常模式。自动判断按风险审核操作，不代表跳过权限确认。');
+    for (const [mode, label] of [['default', '默认确认'], ['acceptEdits', '自动接受编辑'], ['auto', '自动判断'], ['plan', '计划（只读）'], ['bypassPermissions', '跳过权限确认（需确认）']]) action(win, win.body, label, async () => {
       if (!await requestPermission(mode)) return;
       await bridge().applyPermission(mode); win.close(true);
     });
@@ -615,7 +616,7 @@
     const projection = current.projection || session;
     const id = sessionId(); const harness = projection.harness || session.harness || 'blora';
     const permission = permissions[current.permission || projection.permission_mode || session.permission_mode || bridge().stored('blora-permission', 'default')];
-    const labels = { default: '默认确认', plan: '计划', acceptEdits: '自动接受编辑', bypassPermissions: '跳过权限确认' };
+    const labels = { default: '默认确认', plan: '计划', acceptEdits: '自动接受编辑', auto: '自动判断', bypassPermissions: '跳过权限确认' };
     const model = projection.external_model || session.external_model || projection.model || session.model || (id ? '默认模型（未报告）' : '未选择');
     const values = { harness: `内核 · ${id ? harness : '未选择'}`, model: `模型 · ${model}`, permission: `权限 · ${labels[permission] || '默认确认'}`, git: `Git · ${gitState.id === id ? gitState.label : id ? '加载中' : '未选择'}` };
     for (const [key, value] of Object.entries(values)) {

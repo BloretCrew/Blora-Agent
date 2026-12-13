@@ -32,6 +32,7 @@ pub(crate) enum Command {
     Select(SessionId),
     Create(Option<SessionId>, Mode),
     Submit(
+        bool,
         SessionId,
         String,
         blora_policy::PermissionMode,
@@ -73,6 +74,7 @@ pub(crate) enum Command {
 
 pub(crate) enum Reply {
     View(Box<ViewUpdate>),
+    RejectedInput(SessionId,String,String),
     Status(String),
     CrewRouted(String, Result<String, String>),
     Panel(String),
@@ -478,6 +480,10 @@ impl Worker {
     }
 
     fn command(&mut self, command: Command) -> bool {
+        let mut draft = match &command {
+            Command::Submit(_,id,prompt,..) => Some((id.clone(),prompt.clone())),
+            _=>None,
+        };
         let action = (|| -> Result<(), String> {
             match command {
                 Command::Exit(decision) => {
@@ -597,7 +603,7 @@ impl Worker {
                         .map_err(text)?;
                     self.select(id)?;
                 }
-                Command::Submit(id, prompt, permission, provider, model) => {
+                Command::Submit(follow, id, prompt, permission, provider, model) => {
                     let active = self.active(&id)?;
                     let snapshot = self.client.show_session(id.as_str()).map_err(text)?;
                     if snapshot.id != id.as_str() {
@@ -620,7 +626,10 @@ impl Worker {
                         return Err("当前提交结果尚未确认，不会发起新请求".into());
                     }
                     if active.running {
-                        self.client.steer(id.as_str(), &prompt).map_err(text)?;
+                        let mode = if follow {"follow_up"} else {"steer"};
+                        let item=self.client.submit_input(id.as_str(), &prompt, mode, permission.auto_approve()).map_err(text)?;
+                        let message=if follow {format!("已排队 #{} · /queue 查看",item["id"])} else {crate::slash_outcome::steer_queued(active.projection.harness)};
+                        self.send(Reply::Status(message));
                     } else {
                         let request =
                             replacement.unwrap_or_else(|| SessionId::generate().to_string());
@@ -648,6 +657,7 @@ impl Worker {
                             _ => return Err(format!("Run {request}: 提交结果未知；不会自动重试")),
                         }
                     }
+                    draft=None;
                 }
                 Command::Mode(id, mode) => {
                     let sequence = self.active(&id)?.projection.last_sequence;
@@ -883,6 +893,11 @@ impl Worker {
                 Command::Query(id, query, args) => {
                     self.active(&id)?;
                     let result = match query.as_str() {
+                        "queue" => self.client.inbox_command(id.as_str(),&args)?,
+                        "steer" | "interject" => {
+                            self.client.submit_input(id.as_str(),&args,"steer",false).map_err(text)?;
+                            "已提交引导消息".into()
+                        }
                         "usage" => {
                             let usage = self.client.usage(Some(id.as_str())).map_err(text)?;
                             format!(
@@ -979,24 +994,26 @@ impl Worker {
                             }
                         }
                         "permissions" | "web-access" => {
-                            let status = self
+                            let permissions = query == "permissions";
+                            let web = self
                                 .client
                                 .web_access_status(id.as_str())
-                                .map_err(crate::web_access::daemon_error)?;
-                            let permissions = query == "permissions";
-                            let web = crate::web_access::run(
-                                "daemon",
-                                if permissions { "" } else { &args },
-                                status,
-                                |body| {
-                                    self.client
-                                        .set_web_access(id.as_str(), body)
-                                        .map_err(crate::web_access::daemon_error)
-                                },
-                            )
-                            .unwrap_or_else(|error| error);
+                                .map_err(crate::web_access::daemon_error)
+                                .and_then(|status| {
+                                    crate::web_access::run(
+                                        "daemon",
+                                        if permissions { "" } else { &args },
+                                        status,
+                                        |body| {
+                                            self.client
+                                                .set_web_access(id.as_str(), body)
+                                                .map_err(crate::web_access::daemon_error)
+                                        },
+                                    )
+                                })
+                                .unwrap_or_else(|error| error);
                             if permissions {
-                                format!("permission={args}\n{web}")
+                                format!("{args}\n{web}")
                             } else {
                                 web
                             }
@@ -1123,6 +1140,7 @@ impl Worker {
             self.update()
         })();
         if let Err(error) = action {
+            if let Some((id,prompt))=draft {return self.send(Reply::RejectedInput(id,prompt,error));}
             return self.send(Reply::Status(error));
         }
         true
@@ -1389,6 +1407,7 @@ pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
     pub theme_dialog: &'a mut Option<crate::view::ThemeDialog>,
     pub connect_dialog: &'a mut Option<crate::view::ConnectDialog>,
     pub permission_dialog: &'a mut Option<crate::view::PermissionDialog>,
+    pub confirmed_permission: &'a mut blora_policy::PermissionMode,
     pub harness_dialog: &'a mut Option<crate::view::HarnessDialog>,
     pub tool_dialog: &'a mut Option<crate::view::ToolDialog>,
     pub tool_detail_dialog: &'a mut Option<crate::view::ToolDetailDialog>,
@@ -1509,6 +1528,7 @@ impl Ui {
     pub fn drain(
         &mut self,
         daemon: &MainDaemon,
+        input: &mut String,
         sessions: &mut Vec<SessionSummary>,
         index: &mut usize,
         cached: &mut Option<(SessionId, SessionProjection)>,
@@ -1576,6 +1596,12 @@ impl Ui {
                         self.running = running;
                         self.switching = false;
                     }
+                }
+                Ok(Reply::RejectedInput(id,prompt,error)) => {
+                    changed=true;
+                    *status=error;
+                    if self.active.as_ref()==Some(&id) && input.is_empty() { *input=prompt; }
+                    else { *notice=Some(format!("未确认发送 · {id}\n{prompt}")); }
                 }
                 Ok(Reply::Status(message)) => {
                     changed = true;
@@ -2392,22 +2418,21 @@ impl Ui {
                 }
             }
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Permission)
-                && let Some(dialog) = dialogs.permission_dialog.as_mut()
+                && dialogs.permission_dialog.is_some()
             {
-                use crate::view::PermissionAction;
-                let action = match (key_for_dialog, hit_for_dialog.as_ref()) {
-                    (Some(code), _) => dialog.key(code),
-                    (_, Some(Hit::PermissionRow(row))) => dialog.select(*row),
-                    _ => PermissionAction::None,
+                use crate::traffic_controls::{PickerInput, handle_permission_picker};
+                let input = match key_for_dialog {
+                    Some(code) => PickerInput::Key(code),
+                    None => PickerInput::Click(hit_for_dialog.as_ref()),
                 };
-                match action {
-                    PermissionAction::None => {}
-                    PermissionAction::Close => *dialogs.permission_dialog = None,
-                    PermissionAction::Apply(mode) => {
-                        *permission = mode;
-                        *dialogs.permission_dialog = None;
-                        *status = crate::i18n::permission_changed(mode);
-                    }
+                if let Some(message) = handle_permission_picker(
+                    input,
+                    dialogs.permission_dialog,
+                    right,
+                    permission,
+                    dialogs.confirmed_permission,
+                ) {
+                    *status = message;
                 }
                 if key_for_dialog.is_some() || hit_for_dialog.is_some() {
                     return;
@@ -2805,6 +2830,11 @@ impl Ui {
                     self.open_settings(daemon, &mut dialogs);
                     None
                 }
+                (Some(KeyCode::BackTab), _) if dialogs.top_dialog.is_none() => {
+                    *permission = permission.cycle();
+                    *status = crate::i18n::permission_changed(*permission);
+                    None
+                }
                 (_, Some(Hit::ToggleApprove)) => {
                     dialogs
                         .dialog_stack
@@ -2886,6 +2916,7 @@ impl Ui {
                     *scroll = scroll.saturating_sub(10);
                     None
                 }
+                (Some(KeyCode::Esc), _) if self.running && notice.is_none() && sidebar.drawer()==MobileDrawer::None && !input.starts_with('/') => id.clone().map(|id| Command::Query(id,"cancel".into(),String::new())),
                 (Some(KeyCode::Esc), _) => {
                     *notice = None;
                     sidebar.set_drawer(MobileDrawer::None);
@@ -2904,6 +2935,13 @@ impl Ui {
                         input.clear();
                     }
                     let (name, args) = crate::split_slash(&command);
+                    if let Some(spec) = crate::slash::resolve(name)
+                        && let Some(message) =
+                            crate::slash_commands::permission_command(spec.name, args, permission)
+                    {
+                        *status = message;
+                        return;
+                    }
                     match name {
                         "quit" | "exit" => {
                             if self.running {
@@ -2973,43 +3011,17 @@ impl Ui {
                             );
                             None
                         }
-                        "permission" => {
-                            if args.is_empty() {
-                                dialogs
-                                    .dialog_stack
-                                    .activate(crate::dialogs::DialogId::Permission);
-                                *dialogs.permission_dialog =
-                                    Some(crate::view::PermissionDialog::new(*permission));
-                            } else if let Some(mode) = blora_policy::PermissionMode::parse(args) {
-                                *permission = mode;
-                                *status = crate::i18n::permission_changed(mode);
+                        "status" | "info" | "session-info" => {
+                            if let Some(session) = projection.and_then(|p| p.session.as_ref()) {
+                                *status = format!(
+                                    "permission={permission} · {}  {}  {}",
+                                    session.id,
+                                    session.mode.as_str(),
+                                    session.status.as_str()
+                                );
                             } else {
-                                *status =
-                                    "可用权限模式：default、acceptEdits、plan、bypassPermissions"
-                                        .into();
+                                *status = format!("permission={permission}");
                             }
-                            None
-                        }
-                        "yes" => {
-                            *permission = match args {
-                                "off" | "false" | "0" | "no" => blora_policy::PermissionMode::Ask,
-                                _ => blora_policy::PermissionMode::AutoEdit,
-                            };
-                            *status = crate::i18n::permission_changed(*permission);
-                            None
-                        }
-                        "no" => {
-                            *permission = blora_policy::PermissionMode::Ask;
-                            *status = crate::i18n::permission_changed(*permission);
-                            None
-                        }
-                        "plan" => {
-                            *permission = if *permission == blora_policy::PermissionMode::Plan {
-                                blora_policy::PermissionMode::Ask
-                            } else {
-                                blora_policy::PermissionMode::Plan
-                            };
-                            *status = crate::i18n::permission_changed(*permission);
                             None
                         }
                         "tools" => {
@@ -3195,8 +3207,12 @@ impl Ui {
                             }
                         }
                         "recovery" => id.clone().map(Command::Review),
-                        "permissions" | "policy" => id.clone().map(|id| {
-                            Command::Query(id, "permissions".into(), permission.to_string())
+                        "permissions" | "policy" | "permission" => id.clone().map(|id| {
+                            Command::Query(
+                                id,
+                                "permissions".into(),
+                                crate::slash_commands::permission_summary(*permission),
+                            )
                         }),
                         _ => id
                             .clone()
@@ -3213,6 +3229,7 @@ impl Ui {
                     } else {
                         id.clone().map(|id| {
                             Command::Submit(
+                                key.is_some_and(|key|key.modifiers.contains(KeyModifiers::ALT)),
                                 id,
                                 input.clone(),
                                 *permission,

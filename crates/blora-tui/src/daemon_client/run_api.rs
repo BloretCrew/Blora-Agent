@@ -103,3 +103,39 @@ impl DaemonClient {
         )
     }
 }
+
+impl DaemonClient {
+    pub(crate) fn submit_input(
+        &self,
+        id: &str,
+        text: &str,
+        mode: &str,
+        confirmed: bool,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(&format!("/api/sessions/{id}/inputs"),&serde_json::json!({"text":text,"mode":mode,"confirmed":confirmed,"client_message_id":blora_types::EventId::generate().to_string()}))
+    }
+
+    pub(crate) fn inbox_command(&self, id: &str, args: &str) -> Result<String, String> {
+        let command = crate::inbox::parse(args)?;
+        let base = format!("/api/sessions/{id}/inputs");
+        let path = format!("{base}/{}", command.id);
+        let result: Result<Value, DaemonClientError> = match command.action {
+            "cancel" => self.delete_json(&path),
+            "edit" => self.execute(false, |connection| {
+                let mut request = self
+                    .agent
+                    .request("PATCH", &format!("{}{path}", connection.base_url));
+                if let Some(token) = &connection.bearer_token {
+                    request = request.set("Authorization", &format!("Bearer {token}"));
+                }
+                request.send_json(serde_json::json!({"text":command.text}))
+            }),
+            "promote" => self.post_empty_json(&format!("{path}/promote")),
+            "resume" | "clear" => self.post_empty_json(&format!("{base}/{}", command.action)),
+            _ => Ok(Value::Null),
+        };
+        result.map_err(|e| e.to_string())?;
+        let value = self.get_json(&base).map_err(|e| e.to_string())?;
+        Ok(crate::inbox::render(&value))
+    }
+}

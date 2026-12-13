@@ -3641,7 +3641,7 @@ mod tests {
             let label: String = (send.x..send.right())
                 .map(|x| terminal.backend().buffer()[(x, send.y)].symbol())
                 .collect();
-            assert!(label.contains("排") || label.contains("queue"), "{label}");
+            assert!(label.contains("引") || label.contains("steer"), "{label}");
             assert!(matches!(
                 hits.hit(send.x, send.y),
                 Some(Hit::Hint(HintAction::Send))

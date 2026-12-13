@@ -26,7 +26,10 @@ impl SqliteStore {
         let pending: Vec<(i64, String)> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT id, message FROM steers WHERE session_id = ?1 AND consumed_at IS NULL ORDER BY id ASC",
+                    "SELECT id, message FROM steers WHERE session_id = ?1 AND consumed_at IS NULL
+                     AND mode = 'steer' AND status = 'pending'
+                     AND NOT EXISTS (SELECT 1 FROM session_settings WHERE session_id = ?1
+                                     AND key = 'inbox.paused' AND value = 'true') ORDER BY id ASC",
                 )
                 .map_err(BloraError::storage)?;
             let rows = stmt
@@ -43,7 +46,7 @@ impl SqliteStore {
         let now = Utc::now().to_rfc3339();
         for (id, _) in &pending {
             tx.execute(
-                "UPDATE steers SET consumed_at = ?1 WHERE id = ?2",
+                "UPDATE steers SET consumed_at = ?1, status = 'delivered' WHERE id = ?2",
                 params![now, id],
             )
             .map_err(BloraError::storage)?;

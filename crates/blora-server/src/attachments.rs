@@ -119,6 +119,61 @@ async fn upload_attachment(
     Ok(Json(reference))
 }
 
+/// A reference is not a capability. Only accept the exact content-addressed file
+/// in the authenticated session, not an arbitrary path inside the workspace.
+pub(super) async fn validate(
+    state: &AppState,
+    session: &SessionId,
+    refs: &[blora_content::AttachmentRef],
+) -> Result<(), ApiError> {
+    use sha2::Digest;
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let workspace = crate::workbench::session_workspace(state, session)?;
+    let prefix = format!(".blora/attachments/{session}/");
+    let refs = refs.to_vec();
+    crate::workbench::blocking(move || {
+        let mut seen = std::collections::HashSet::new();
+        for item in refs {
+            let Some((hash, ext)) = item
+                .path
+                .strip_prefix(&prefix)
+                .and_then(|name| name.split_once('.'))
+            else {
+                return Err(ApiError::forbidden());
+            };
+            if hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                || ext.len() > 8
+                || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                || hash != item.sha256
+                || item.id != format!("att_{hash}")
+                || !(1..=20 * 1024 * 1024).contains(&item.bytes)
+            {
+                return Err(ApiError::forbidden());
+            }
+            let path = workspace.join(&item.path);
+            if !seen.insert((path.clone(), item.bytes)) {
+                continue;
+            }
+            if path.canonicalize().ok().as_ref() != Some(&path)
+                || !path
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == item.bytes)
+            {
+                return Err(ApiError::forbidden());
+            }
+            let bytes = std::fs::read(path).map_err(|_| ApiError::forbidden())?;
+            if format!("{:x}", sha2::Sha256::digest(bytes)) != hash {
+                return Err(ApiError::forbidden());
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
 async fn session_attachment(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,

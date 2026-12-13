@@ -51,6 +51,51 @@ fn persist_explicit_route(
         runtime.set_tui_workspace_default(&workspace_preference_key(workspace), provider, model);
 }
 
+pub(super) const PERMISSION_USAGE: &str =
+    "权限模式：default、acceptEdits、auto、plan、bypassPermissions";
+
+/// Both TUI backends guard requested Full Access before the next event.
+pub(super) fn permission_command(
+    name: &str,
+    args: &str,
+    mode: &mut PermissionMode,
+) -> Option<String> {
+    let next = match name {
+        "permissions" if !args.is_empty() => match PermissionMode::parse(args) {
+            Some(mode) => mode,
+            None => return Some(PERMISSION_USAGE.to_owned()),
+        },
+        "auto" | "yes" | "plan" => {
+            let target = match name {
+                "auto" => PermissionMode::Auto,
+                "plan" => PermissionMode::Plan,
+                _ => PermissionMode::Yolo,
+            };
+            let enable = if args.is_empty() {
+                target == PermissionMode::Auto || *mode != target
+            } else if let Some(enable) = settings::parse_setting_bool(args) {
+                enable
+            } else {
+                return Some(format!("用法：/{name} [on|off]"));
+            };
+            if enable { target } else { PermissionMode::Ask }
+        }
+        "no" => PermissionMode::Ask,
+        _ => return None,
+    };
+    *mode = next;
+    Some(i18n::permission_changed(next))
+}
+
+pub(super) fn permission_summary(mode: PermissionMode) -> String {
+    format!(
+        "permission={mode} ({}) · {}\n{PERMISSION_USAGE}\nShift+Tab: default → acceptEdits → auto · /plan 计划 · /yes 完全访问（需确认）\n{}",
+        i18n::permission_name(mode),
+        view::permission_description(mode),
+        i18n::auto_migration_hint()
+    )
+}
+
 pub(super) struct SlashContext<'a> {
     pub runtime: &'a Runtime,
     pub approval_backend: &'a dyn approval_backend::ApprovalBackend,
@@ -95,6 +140,9 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
     let Some(spec) = slash::resolve(raw) else {
         return SlashOutcome::Status(format!("unknown command /{raw}  try /help"));
     };
+    if let Some(status) = permission_command(spec.name, args, permission_mode) {
+        return SlashOutcome::Status(status);
+    }
     match spec.name {
         "help" => panel("help", slash::help_text(args)),
         "login" => SlashOutcome::Login,
@@ -126,7 +174,10 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         "new" => open_session(runtime, workspace, sessions, index, Mode::Code, "tui"),
         "sessions" => SlashOutcome::SessionPicker,
         "goto" => goto_session(sessions, index, args),
-        "status" => SlashOutcome::Status(session_status(runtime, session_id)),
+        "status" => SlashOutcome::Status(format!(
+            "permission={permission_mode} · {}",
+            session_status(runtime, session_id)
+        )),
         "id" => SlashOutcome::Status(session_id.to_string()),
         "context" => SlashOutcome::Status(
             runtime
@@ -207,6 +258,18 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             cancel.cancel();
             SlashOutcome::Status("cancel requested".to_owned())
         }
+        "queue" => {
+            let result = (|| -> std::result::Result<String,String> {
+                let command = crate::inbox::parse(args)?;
+                if !command.action.is_empty() && !runtime.update_input(session_id, command.id, command.action, command.text).map_err(|e| e.to_string())? {
+                    return Err("该消息已处理或不可修改".into());
+                }
+                let items=runtime.pending_inputs(session_id).map_err(|e| e.to_string())?;
+                let paused=runtime.inbox_paused(session_id).map_err(|e| e.to_string())?;
+                Ok(crate::inbox::render(&serde_json::json!({"inputs":items,"paused":paused})))
+            })();
+            match result {Ok(body)=>panel("queue",body),Err(e)=>SlashOutcome::Status(e)}
+        }
         "steer" => {
             if args.is_empty() {
                 SlashOutcome::Status("usage: /steer <message>".to_owned())
@@ -225,18 +288,6 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
                         .unwrap_or_else(|err| err.to_string()),
                 )
             }
-        }
-        "yes" => {
-            *permission_mode = legacy_permission(match args {
-                "off" | "false" | "0" | "no" => false,
-                "on" | "true" | "1" => true,
-                _ => !permission_mode.auto_approve(),
-            });
-            SlashOutcome::Status(i18n::permission_changed(*permission_mode))
-        }
-        "no" => {
-            *permission_mode = PermissionMode::Ask;
-            SlashOutcome::Status(i18n::permission_changed(PermissionMode::Ask))
         }
         "permissions" | "web-access" => {
             let permissions = spec.name == "permissions";
@@ -260,7 +311,8 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
                 panel(
                     spec.name,
                     format!(
-                        "permission={permission_mode}  exec={}  pty={}  worktree={}\n{result}",
+                        "{}\nexec={}  pty={}  worktree={}\n{result}",
+                        permission_summary(*permission_mode),
                         env_flag("BLORA_EXEC", "local"),
                         env_flag("BLORA_PTY", "0"),
                         env_flag("BLORA_WORKTREE", "0"),
@@ -337,16 +389,6 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             Mode::Imagine,
             "imagine",
         ),
-        // `/plan` toggles the read-only plan permission mode, matching the
-        // permission picker; it used to open an Agent session titled "plan".
-        "plan" => {
-            *permission_mode = if *permission_mode == PermissionMode::Plan {
-                PermissionMode::Ask
-            } else {
-                PermissionMode::Plan
-            };
-            SlashOutcome::Status(i18n::permission_changed(*permission_mode))
-        }
         "exec" => SlashOutcome::Status(env_flag("BLORA_EXEC", "local")),
         "worktree" => SlashOutcome::Status(format!(
             "BLORA_WORKTREE={}",

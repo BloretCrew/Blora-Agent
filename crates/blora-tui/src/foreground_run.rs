@@ -6,11 +6,13 @@ use std::thread;
 
 #[derive(Default)]
 pub(super) struct ForegroundRun<'scope> {
+    retry: Option<(SessionId, blora_runtime::RunOptions)>,
     job: Option<thread::ScopedJoinHandle<'scope, Result<RunId>>>,
 }
 
 pub(super) enum SubmitSource {
     Keyboard,
+    FollowUp,
     Mouse,
 }
 
@@ -79,7 +81,53 @@ impl<'scope> ForegroundRun<'scope> {
     }
 
     pub(super) fn finish(&mut self, cancel: &mut CancelToken, status: &mut String) -> bool {
-        run_result::finish_into(&mut self.job, cancel, status)
+        let stopped = cancel.is_cancelled();
+        let finished = run_result::finish_into(&mut self.job, cancel, status);
+        if finished && (stopped || status != "done") {
+            self.retry = None;
+        }
+        finished
+    }
+
+    pub(super) fn recheck(
+        &mut self,
+        scope: &'scope thread::Scope<'scope, '_>,
+        runtime: &'scope Runtime,
+        cancel: &CancelToken,
+        status: &mut String,
+    ) {
+        if self.running() {
+            return;
+        }
+        let Some((session, options)) = self.retry.take() else {
+            return;
+        };
+        if runtime
+            .last_paused_run(&session)
+            .is_ok_and(|run| run.is_some())
+            || runtime.inbox_paused(&session).unwrap_or(true)
+            || !runtime
+                .pending_inputs(&session)
+                .is_ok_and(|items| items.iter().any(|i| i.status == "pending"))
+        {
+            return;
+        }
+        self.retry = Some((session.clone(), options.clone()));
+        let cancel = cancel.clone();
+        self.job = Some(scope.spawn(move || {
+            runtime.run_pending_inputs(&session, &cancel, &options)?;
+            runtime
+                .show_session(&session)?
+                .runs
+                .last()
+                .map(|run| run.id.clone())
+                .ok_or_else(|| blora_types::BloraError::Other("队列为空".into()))
+        }));
+        *status = "正在处理排队消息".into();
+    }
+
+    pub(super) fn wake(&mut self, session: &SessionId, options: blora_runtime::RunOptions) {
+        self.retry = Some((session.clone(), options));
     }
 
     pub(super) fn submit(
@@ -104,11 +152,30 @@ impl<'scope> ForegroundRun<'scope> {
                 && provider_dialog::passport_login_required(target.provider, target.passport_token),
         ) {
             MainInputSubmitAction::QueueSteer => {
-                let text = std::mem::take(draft.input);
-                SubmitOutcome::Status(match runtime.queue_steer(session, &text) {
-                    Ok(()) => slash_outcome::steer_queued(target.harness),
-                    Err(error) => error.to_string(),
-                })
+                if cancel.is_cancelled()
+                    || self
+                        .retry
+                        .as_ref()
+                        .is_some_and(|(owner, _)| owner != session)
+                {
+                    return SubmitOutcome::Status("运行正在停止或属于其他会话，已保留草稿".into());
+                }
+                let follow = matches!(source, SubmitSource::FollowUp);
+                let mode = if follow { "follow_up" } else { "steer" };
+                SubmitOutcome::Status(
+                    match runtime.submit_input(session, mode, draft.input, vec![], "") {
+                        Ok(item) => {
+                            draft.input.clear();
+                            *draft.paste_preview = None;
+                            if follow {
+                                format!("已排队 #{} · /queue 查看", item.id)
+                            } else {
+                                slash_outcome::steer_queued(target.harness)
+                            }
+                        }
+                        Err(error) => error.to_string(),
+                    },
+                )
             }
             MainInputSubmitAction::RequireLogin => {
                 SubmitOutcome::Status("PassPort 未登录或令牌已过期，请执行 /login".to_owned())
@@ -118,7 +185,7 @@ impl<'scope> ForegroundRun<'scope> {
                     draft.input,
                     draft.history,
                     draft.paste_preview,
-                    matches!(source, SubmitSource::Keyboard),
+                    !matches!(source, SubmitSource::Mouse),
                 );
                 let options = run_policy::tui_run_options(
                     target.permission,
@@ -126,6 +193,7 @@ impl<'scope> ForegroundRun<'scope> {
                     target.provider,
                     target.passport_token.map(str::to_owned),
                 );
+                self.wake(session, options.clone());
                 let cancel = cancel.clone();
                 let session = session.clone();
                 self.job =
@@ -227,6 +295,7 @@ mod tests {
         thread::scope(|scope| {
             let (sender, receiver) = std::sync::mpsc::channel();
             let mut run = ForegroundRun {
+                retry: None,
                 job: Some(scope.spawn(move || {
                     let _ = receiver.recv();
                     Ok(RunId::generate())

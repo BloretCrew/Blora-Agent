@@ -12,7 +12,7 @@ use blora_events::{
     ProviderChanged, RetryStarted, RoutingChanged, RunCompleted, RunCreated, RunFailed, RunStarted,
     SessionArchived, SessionCwdChanged, SessionResumed, SessionTitleChanged, StructuredOutput,
     TaskCompleted, TaskFailed, TaskPaused, TaskStarted, ToolCompleted, ToolDiscovered, ToolFailed,
-    ToolOutput, ToolRequested, ToolStarted, UsageRecorded,
+    ToolOutput, ToolRequested, ToolStarted, UiPresented, UsageRecorded,
 };
 use blora_exec::{LocalBackend, WorktreeHandle};
 use blora_model::retry::{self, RetryClass};
@@ -27,6 +27,7 @@ use blora_tools::ToolRegistry;
 use blora_types::{
     AgentId, BloraError, CancelToken, Mode, Result, RunId, SessionId, TaskId, TaskStatus, TurnId,
 };
+use blora_ui_protocol::UiRequest;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Mutex;
@@ -80,6 +81,10 @@ mod tool_dispatch;
 mod tool_lifecycle;
 #[path = "coordinator_tool_output.rs"]
 mod tool_output;
+#[path = "coordinator/auto_review.rs"]
+mod auto_review;
+#[path = "coordinator_ui.rs"]
+mod ui;
 #[path = "coordinator_tool_policy.rs"]
 mod tool_policy;
 #[path = "coordinator_turn_inputs.rs"]
@@ -131,6 +136,11 @@ pub struct Runtime {
     pub(crate) multi_user_web: bool,
     pub(crate) store: std::sync::Arc<dyn RuntimeStore>,
     pub(crate) config: std::sync::Arc<RuntimeConfig>,
+    review_counts:
+        std::sync::Arc<Mutex<std::collections::HashMap<SessionId, auto_review::ReviewCounts>>>,
+    pub(crate) sampling: std::sync::Arc<Mutex<std::collections::HashMap<SessionId, CancelToken>>>,
+    /// Let a steering message interrupt an in-flight model response.
+    pub(crate) instant_steer: bool,
     custom_tools: std::sync::Arc<Mutex<HostToolRegistry>>,
     pub(crate) foreground_sessions: std::sync::Arc<Mutex<std::collections::HashSet<SessionId>>>,
     /// Live event subscribers (SSE, TUI). Lossy: a slow subscriber drops events
@@ -175,11 +185,21 @@ impl Runtime {
     /// Construct a runtime over a custom object-safe store implementation.
     #[must_use]
     pub fn from_store(store: std::sync::Arc<dyn RuntimeStore>, config: RuntimeConfig) -> Self {
+        let instant_steer = config.inherit_env
+            && std::env::var("BLORA_INSTANT_STEER").is_ok_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "on" | "true" | "yes"
+                )
+            });
         Self {
             store,
             background_web: false,
             multi_user_web: false,
             config: std::sync::Arc::new(config),
+            review_counts: Default::default(),
+            sampling: Default::default(),
+            instant_steer,
             custom_tools: std::sync::Arc::new(Mutex::new(HostToolRegistry::new())),
             foreground_sessions: std::sync::Arc::new(Mutex::new(std::collections::HashSet::new())),
             subscribers: std::sync::Arc::new(Mutex::new(Vec::new())),
@@ -234,7 +254,7 @@ impl Runtime {
         options: &RunOptions,
     ) -> Result<RunId> {
         if let Some(run_id) = self.last_paused_run(session_id)? {
-            return self.run_inner(session_id, run_id, prompt, cancel, options, true);
+            return self.run_native_queue(session_id, run_id, prompt, cancel, options, true);
         }
         self.run_with_id(session_id, RunId::generate(), prompt, cancel, options)
     }
@@ -345,7 +365,7 @@ impl Runtime {
         let run_id = self.last_paused_run(session_id)?.ok_or_else(|| {
             BloraError::Other("no paused run is waiting to be resumed".to_owned())
         })?;
-        self.run_inner(session_id, run_id, prompt, cancel, options, true)
+        self.run_native_queue(session_id, run_id, prompt, cancel, options, true)
     }
 
     /// Resume a specific paused run. Used by callers that pinned the run id
@@ -358,7 +378,7 @@ impl Runtime {
         cancel: &CancelToken,
         options: &RunOptions,
     ) -> Result<RunId> {
-        self.run_inner(session_id, run_id, prompt, cancel, options, true)
+        self.run_native_queue(session_id, run_id, prompt, cancel, options, true)
     }
 
     /// Run with a caller-supplied id so an SDK can subscribe to this run's
@@ -371,10 +391,11 @@ impl Runtime {
         cancel: &CancelToken,
         options: &RunOptions,
     ) -> Result<RunId> {
-        self.run_inner(session_id, run_id, prompt, cancel, options, false)
+        self.run_native_queue(session_id, run_id, prompt, cancel, options, false)
     }
 
-    fn run_inner(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_inner(
         &self,
         session_id: &SessionId,
         run_id: RunId,
@@ -382,6 +403,7 @@ impl Runtime {
         cancel: &CancelToken,
         options: &RunOptions,
         resume: bool,
+        inbox_id: Option<i64>,
     ) -> Result<RunId> {
         if prompt.trim().is_empty() {
             return Err(BloraError::Other("prompt must not be empty".to_owned()));
@@ -417,9 +439,9 @@ impl Runtime {
             None
         };
         if resumed_task.is_some() && !self.background_web {
-            return self
-                .for_background()
-                .run_inner(session_id, run_id, prompt, cancel, options, resume);
+            return self.for_background().run_inner(
+                session_id, run_id, prompt, cancel, options, resume, inbox_id,
+            );
         }
         let setup = self.prepare_run(session_id, options)?;
         let projection = setup.projection;
@@ -458,6 +480,7 @@ impl Runtime {
             prompt: &prompt,
             references,
             attachments: options.attachments.clone(),
+            inbox_id,
             cancel,
             mode,
             permission_mode,
@@ -535,7 +558,7 @@ impl Runtime {
                 lifecycle::RunGate::Cancelled(run_id) => return Ok(run_id),
                 lifecycle::RunGate::Failed(error) => return Err(error),
             }
-            let turn_inputs = self.prepare_turn_inputs(
+            let turn_inputs = match self.prepare_turn_inputs(
                 session_id,
                 &run_id,
                 &turn_id,
@@ -544,7 +567,13 @@ impl Runtime {
                 &mut permission_mode,
                 &mut env,
                 &mut tool_catalog,
-            )?;
+            ) {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    self.record_run_failure(session_id, &run_id, &turn_id, error.to_string())?;
+                    return Err(error);
+                }
+            };
             tools = turn_inputs.tools;
             tool_names = turn_inputs.tool_names;
             let mut messages = match context::prepare_turn_messages(context::TurnMessageContext {
@@ -567,7 +596,16 @@ impl Runtime {
                 }
             };
             turn_policy.append_continuation_prompt(&mut messages);
-            let (completion, streamed) = match self.request_completion(model_call::CompletionCall {
+            let sampling = cancel.child();
+            let interruptible =
+                !options.internal && turn + 1 < options.max_turns && self.instant_steer;
+            if interruptible {
+                self.sampling
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(session_id.clone(), sampling.clone());
+            }
+            let response = self.request_completion(model_call::CompletionCall {
                 session_id,
                 run_id: &run_id,
                 turn_id: &turn_id,
@@ -577,8 +615,26 @@ impl Runtime {
                 messages,
                 tools: tools.clone(),
                 options,
-                cancel,
-            }) {
+                cancel: &sampling,
+            });
+            if interruptible {
+                self.sampling
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(session_id);
+            }
+            let (completion, streamed) = match response {
+                Err(BloraError::Cancelled) if sampling.is_cancelled() && !cancel.is_cancelled() => {
+                    self.emit(
+                        session_id,
+                        Some(&run_id),
+                        Some(&turn_id),
+                        KnownPayload::ModelResponseCompleted(ModelResponseCompleted {
+                            finish_reason: Some("steer".into()),
+                        }),
+                    )?;
+                    continue;
+                }
                 Ok(pair) => pair,
                 Err(BloraError::Cancelled) => {
                     return self.cancel_run(session_id, &run_id, &turn_id);
@@ -603,6 +659,12 @@ impl Runtime {
                     let error = BloraError::provider("模型达到输出限制，未返回正文或工具调用");
                     self.record_run_failure(session_id, &run_id, &turn_id, error.to_string())?;
                     return Err(error);
+                }
+                if !options.internal
+                    && turn + 1 < options.max_turns
+                    && self.has_steer(session_id)?
+                {
+                    continue;
                 }
                 match self.recap_gate(
                     session_id,
@@ -632,6 +694,12 @@ impl Runtime {
                 }
             }
 
+            if !options.internal && turn + 1 < options.max_turns && self.has_steer(session_id)? {
+                for call in &completion.tool_calls {
+                    self.record_tool_failure_output(session_id,&run_id,&turn_id,call,"Skipped before execution: new user guidance arrived. Re-evaluate this call.".into())?;
+                }
+                continue;
+            }
             // Doom-loop guard across turns: identical batch repeated.
             let batch_policy = turn_policy.observe_tool_batch(&completion.tool_calls);
             if matches!(batch_policy, ToolBatchPolicy::Abort) {

@@ -713,18 +713,47 @@ impl Session {
         let active_run_id = run_id.clone();
         let prompt = request.prompt;
         let join = std::thread::spawn(move || {
-            let result = runtime.run_with_id(
+            let mut result = runtime.run_with_id(
                 &session_id,
                 thread_run_id,
                 &prompt,
                 &thread_cancel,
                 &options,
             );
-            thread_done.store(true, Ordering::SeqCst);
-            active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&active_run_id);
+            loop {
+                let mut guard = active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ready = result.is_ok()
+                    && !thread_cancel.is_cancelled()
+                    && runtime
+                        .inbox_paused(&session_id)
+                        .is_ok_and(|paused| !paused)
+                    && runtime
+                        .last_paused_run(&session_id)
+                        .is_ok_and(|run| run.is_none())
+                    && runtime.pending_inputs(&session_id).is_ok_and(|items| {
+                        !items.is_empty() && items.iter().all(|item| item.status == "pending")
+                    });
+                if !ready {
+                    if (result.is_err() || thread_cancel.is_cancelled())
+                        && runtime
+                            .pending_inputs(&session_id)
+                            .is_ok_and(|items| !items.is_empty())
+                    {
+                        let _ = runtime.update_input(&session_id, 0, "pause", None);
+                    }
+                    guard.remove(&active_run_id);
+                    thread_done.store(true, Ordering::SeqCst);
+                    break;
+                }
+                drop(guard);
+                if let Err(error) =
+                    runtime.run_pending_native_inputs(&session_id, &thread_cancel, &options)
+                {
+                    result = Err(error);
+                }
+            }
             result
         });
 
@@ -740,8 +769,34 @@ impl Session {
     }
 
     pub fn steer(&self, message: &str) -> Result<()> {
-        self.inner.runtime.queue_steer(&self.id, message)?;
-        Ok(())
+        self.enqueue("steer", message, vec![], "").map(|_| ())
+    }
+
+    pub fn follow_up(&self, message: &str) -> Result<crate::InboxItem> {
+        self.enqueue("follow_up", message, vec![], "")
+    }
+
+    /// Submit to the active session worker. Idle sessions use `run_with` instead.
+    pub fn enqueue(
+        &self,
+        mode: &str,
+        message: &str,
+        attachments: Vec<crate::AttachmentRef>,
+        key: &str,
+    ) -> Result<crate::InboxItem> {
+        self.inner
+            .enqueue(&self.id, mode, message, attachments, key)
+    }
+
+    pub fn pending_inputs(&self) -> Result<Vec<crate::InboxItem>> {
+        Ok(self.inner.runtime.pending_inputs(&self.id)?)
+    }
+
+    pub fn update_input(&self, id: i64, action: &str, text: Option<&str>) -> Result<bool> {
+        Ok(self
+            .inner
+            .runtime
+            .update_input(&self.id, id, action, text)?)
     }
 
     pub fn resolve_approval(&self, id: &blora_types::ApprovalId, allow: bool) -> Result<()> {
@@ -811,5 +866,23 @@ impl Drop for AgentInner {
         for run in active.values() {
             run.cancel.cancel();
         }
+    }
+}
+
+impl AgentInner {
+    /// Queue a message for the session. A steer reaches the running turn at its
+    /// next boundary; a follow-up runs after the current task. Both wait for the
+    /// next run while the session is idle.
+    pub(crate) fn enqueue(
+        &self,
+        session: &SessionId,
+        mode: &str,
+        message: &str,
+        attachments: Vec<crate::AttachmentRef>,
+        key: &str,
+    ) -> Result<crate::InboxItem> {
+        Ok(self
+            .runtime
+            .submit_input(session, mode, message, attachments, key)?)
     }
 }

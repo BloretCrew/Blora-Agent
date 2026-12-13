@@ -22,7 +22,9 @@ impl Runtime {
     ) -> Result<TurnInputs> {
         let current = self.show_session(session_id)?;
         run_context::refresh_environment(environment, &current);
-        self.record_turn_boundary_inputs(session_id, run_id, turn_id)?;
+        if !options.internal {
+            self.record_turn_boundary_inputs(session_id, run_id, turn_id)?;
+        }
         let mut tools = tool_catalog.refresh_for_turn(
             self,
             session_id,
@@ -43,9 +45,26 @@ impl Runtime {
         run_id: &RunId,
         turn_id: &TurnId,
     ) -> Result<()> {
-        for steer in self.store.take_steers(session_id)? {
-            let references = self.session_reference_context(session_id, &steer)?;
-            self.emit_referenced_input(session_id, run_id, turn_id, steer, references, Vec::new())?;
+        for pending in self.pending_inputs(session_id)? {
+            if pending.mode != "steer" || pending.status != "pending" {
+                continue;
+            }
+            let Some(claim) = self.claim_input(session_id, pending.id)? else {
+                continue;
+            };
+            let item = claim.item();
+            let references = self.session_reference_context(session_id, &item.text)?;
+            let mut text = item.text.clone();
+            self.apply_user_prompt_submit_hook(session_id, &mut text)?;
+            self.emit_referenced_input(
+                session_id,
+                run_id,
+                turn_id,
+                text,
+                references,
+                crate::inbox::attachments(item)?,
+                Some(item.id),
+            )?;
         }
         let summaries = self.undelivered_subagents(session_id)?;
         let per_summary_budget = self

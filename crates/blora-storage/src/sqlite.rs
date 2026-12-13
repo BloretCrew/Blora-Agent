@@ -22,6 +22,7 @@ mod attachments;
 mod connection;
 mod event_store;
 mod goals;
+mod inbox;
 mod memories;
 mod record_rows;
 mod records;
@@ -34,6 +35,7 @@ mod team_records;
 mod teams;
 mod value;
 
+pub use inbox::InboxItem;
 pub use records::{
     ArtifactRecord, CreateSession, GoalRecord, MemoryRecord, RunRequestRecord, SessionSpan,
     SessionSummary, TeamAttachmentRecord, TeamColumnRecord, TeamLinkRecord, TeamRecord,
@@ -60,7 +62,7 @@ impl SqliteStore {
     }
 
     /// Current storage schema version written by this build.
-    pub const STORE_VERSION: u32 = 25;
+    pub const STORE_VERSION: u32 = 27;
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn

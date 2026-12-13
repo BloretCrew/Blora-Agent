@@ -24,6 +24,7 @@ use crate::{
 
 pub(super) enum KeyboardOutcome {
     Consumed,
+    Stop,
     Submit(PendingSubmit),
 }
 
@@ -445,7 +446,12 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         KeyCode::Enter
             if composer_enter_submits(top_dialog, context.modal_presence.mode_menu.is_some()) =>
         {
-            return KeyboardOutcome::Submit(PendingSubmit::Input(SubmitSource::Keyboard));
+            let source = if key.modifiers.contains(KeyModifiers::ALT) {
+                SubmitSource::FollowUp
+            } else {
+                SubmitSource::Keyboard
+            };
+            return KeyboardOutcome::Submit(PendingSubmit::Input(source));
         }
         KeyCode::Backspace | KeyCode::Char(_) => {
             if matches!(
@@ -460,6 +466,15 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
             ) {
                 return KeyboardOutcome::Consumed;
             }
+        }
+        KeyCode::Esc
+            if top_dialog.is_none()
+                && context.values.foreground_running
+                && context.sidebar.drawer() == view::MobileDrawer::None
+                && context.notice.is_none()
+                && !context.input.starts_with('/') =>
+        {
+            return KeyboardOutcome::Stop;
         }
         KeyCode::Esc if top_dialog.is_none() => {
             if slash::apply_dismiss(

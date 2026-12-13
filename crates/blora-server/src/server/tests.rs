@@ -6,12 +6,15 @@ use super::*;
 use std::time::Instant;
 use tower::ServiceExt;
 
+#[path = "session_inputs_http.rs"]
+mod session_inputs_http;
+
 #[test]
 fn cancel_map_cleanup_removes_session_after_panic() {
     let map = Arc::new(Mutex::new(HashMap::new()));
     map.lock()
         .unwrap()
-        .insert("ses_panic".to_owned(), CancelToken::new());
+        .insert("ses_panic".to_owned(), CancelToken::new().into());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
         let map = map.clone();
         move || {
@@ -511,7 +514,7 @@ async fn daemon_control_routes_require_token_and_stop_gracefully() {
         .cancels
         .lock()
         .unwrap()
-        .insert("ses_active".to_owned(), active_cancel.clone());
+        .insert("ses_active".to_owned(), active_cancel.clone().into());
     let rejected = daemon_stop(
         State(authorized_state.clone()),
         authorized.clone(),
@@ -2175,7 +2178,7 @@ async fn client_exit_atomically_preserves_work_for_other_clients() {
         .cancels
         .lock()
         .unwrap()
-        .insert(session_id.to_owned(), cancel.clone());
+        .insert(session_id.to_owned(), cancel.clone().into());
     let (first_status, _, first_body) = h
         .request(
             &format!(
@@ -2874,7 +2877,7 @@ async fn workbench_api_rejects_unsafe_paths_and_unconfirmed_mutations() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.to_owned(), CancelToken::new());
+        .insert(id.to_owned(), CancelToken::new().into());
     assert_eq!(
         h.request(
             &format!("/api/sessions/{id}/harness"),
@@ -2886,6 +2889,60 @@ async fn workbench_api_rejects_unsafe_paths_and_unconfirmed_mutations() {
         .0,
         400
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_permission_separates_auto_from_confirmed_bypass() {
+    let h = OAuthHarness::new(false).await;
+    let (status, _, created) = h
+        .request(
+            "/api/sessions",
+            "",
+            Some(serde_json::json!({"title":"api-test"})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/api/sessions/{id}/permission");
+    for mode in ["default", "acceptEdits", "auto", "plan"] {
+        let (status, _, body) = h
+            .request(&path, "", Some(json!({"permission_mode": mode})), "")
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["permission_mode"],
+            mode
+        );
+    }
+    for mode in ["bypassPermissions", "yolo"] {
+        let (status, _, body) = h
+            .request(&path, "", Some(json!({"permission_mode": mode})), "")
+            .await;
+        assert_eq!(status, 400, "{body}");
+    }
+    let (status, _, body) = h
+        .request(
+            &path,
+            "",
+            Some(json!({"permission_mode": "bypassPermissions", "confirmed": true})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    for endpoint in ["run", "runs"] {
+        let (status, _, body) = h
+            .request(
+                &format!("/api/sessions/{id}/{endpoint}"),
+                "",
+                Some(json!({"prompt": "do not inherit unconfirmed bypass"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("confirmed"), "{body}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3704,7 +3761,7 @@ async fn workbench_session_workspace_and_actions_protocol() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.to_owned(), CancelToken::new());
+        .insert(id.to_owned(), CancelToken::new().into());
     for action in ["init", "distill", "uninstall"] {
         assert_eq!(
             h.request(
@@ -4995,7 +5052,7 @@ async fn request_scoped_run_cancel_targets_only_the_admitted_request() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.clone(), active.clone());
+        .insert(id.clone(), active.clone().into());
     let path = format!("/api/sessions/{id}/runs/req-a/cancel");
     let (status, _, body) = h.request(&path, "", Some(serde_json::json!({})), "").await;
     assert_eq!(status, 200, "{body}");
@@ -5021,7 +5078,7 @@ async fn request_scoped_run_cancel_targets_only_the_admitted_request() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.clone(), newer.clone());
+        .insert(id.clone(), newer.clone().into());
     let (status, _, body) = h.request(&path, "", Some(serde_json::json!({})), "").await;
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("run_not_active"), "{body}");
@@ -5048,7 +5105,7 @@ async fn request_scoped_run_cancel_targets_only_the_admitted_request() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.clone(), concurrent.clone());
+        .insert(id.clone(), concurrent.clone().into());
     let path = format!("/api/sessions/{id}/runs/req-c/cancel");
     let (first, second) = tokio::join!(
         h.request(&path, "", Some(serde_json::json!({})), ""),
@@ -5119,7 +5176,7 @@ async fn request_scoped_run_cancel_requires_session_ownership() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.clone(), token.clone());
+        .insert(id.clone(), token.clone().into());
     let path = format!("/api/sessions/{id}/runs/owned-req/cancel");
     let (status, _, body) = h
         .request(&path, "", Some(serde_json::json!({})), &other)

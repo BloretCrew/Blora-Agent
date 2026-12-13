@@ -115,6 +115,42 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
     record_migration(&tx, 24, &now)?;
     // The idempotent schema above creates web_access_settings for existing homes.
     record_migration(&tx, 25, &now)?;
+    // Legacy raw `auto` was a bypass alias. Never opt an old session into model review.
+    for statement in [
+        "UPDATE session_settings SET value='default' WHERE key IN ('permission_mode','permission.before_plan') AND lower(trim(value))='auto'",
+        "UPDATE sessions SET permission_mode='default' WHERE lower(trim(permission_mode))='auto'",
+    ] {
+        tx.execute(&format!("{statement} AND NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version=26)"), []).map_err(BloraError::storage)?;
+    }
+    record_migration(&tx, 26, &now)?;
+    // Extend steers in place so legacy writers (including agent steers) keep working.
+    if !tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('steers') WHERE name = 'status')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(BloraError::storage)?
+    {
+        tx.execute_batch(
+            "ALTER TABLE steers ADD COLUMN mode TEXT NOT NULL DEFAULT 'steer';
+             ALTER TABLE steers ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE steers ADD COLUMN client_message_id TEXT NOT NULL DEFAULT '';
+             ALTER TABLE steers ADD COLUMN owner_pid INTEGER;
+             ALTER TABLE steers ADD COLUMN submission_hash TEXT;
+             ALTER TABLE steers ADD COLUMN status TEXT NOT NULL DEFAULT 'pending';
+             UPDATE steers SET status='delivered' WHERE consumed_at IS NOT NULL;",
+        )
+        .map_err(BloraError::storage)?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_steers_client_message
+         ON steers(session_id, client_message_id) WHERE client_message_id <> '';
+         CREATE INDEX IF NOT EXISTS idx_steers_claimed_owner ON steers(owner_pid) WHERE status='claimed';",
+    )
+    .map_err(BloraError::storage)?;
+    record_migration(&tx, 27, &now)?;
+    inbox::recover_abandoned(&tx)?;
     tx.commit().map_err(BloraError::storage)
 }
 

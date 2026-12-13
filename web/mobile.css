@@ -1377,8 +1377,28 @@ body:has(#view-session:not([hidden])) .ba-workspace-frame { padding: 0; backgrou
 #composer #composer-attachments { flex-basis: 100%; max-height: 20vh; overflow: auto; }
 #composer #work-orb { order: 1; align-self: center; }
 #composer #chat-stop { order: 4; height: 40px; width: 40px; border: none; background: #dc3545; color: white; border-radius: 50%; cursor: pointer; }
-#composer:has(#chat-stop:not([hidden])) #send { font: 500 12px system-ui; width: auto; padding-inline: 8px; margin-left: 0; }
-#composer:has(#chat-stop:not([hidden])) #send::before { content: none; }
+#view-session #composer:has(#chat-stop:not([hidden])) #prompt { padding-right: 12px; }
+#view-session #composer:has(#chat-stop:not([hidden])) #send, #composer #follow-up {
+  order: 3; font: 500 14px system-ui; width: auto; height: 40px; border-radius: 20px;
+  padding: 0 12px; margin: 0; cursor: pointer;
+}
+#view-session #composer:has(#chat-stop:not([hidden])) #send::before { content: none; }
+#composer #follow-up { background: var(--chat-glass); color: var(--chat-blue); border: 1px solid var(--chat-line); }
+#input-queue {
+  flex: 0 0 100%; min-width: 0; max-height: min(13rem, 24dvh); overflow: auto;
+  overscroll-behavior: contain; font: 14px/1.4 system-ui; color: var(--chat-ink);
+}
+#input-queue > div { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--chat-line); }
+#input-queue span { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+#input-queue button { min-height: 38px; padding: 0 7px; color: var(--chat-blue); border: 0; background: none; cursor: pointer; }
+#input-queue button:disabled { opacity: .55; cursor: default; }
+#composer .ba-attachment-chip { max-width: 100%; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  #view-session #composer:has(#chat-stop:not([hidden])) #prompt { flex-basis: 100%; order: 0; }
+  #composer #work-orb { margin-right: auto; }
+  #input-queue span { flex-basis: 100%; }
+  #input-queue button { min-height: 40px; padding-inline: 10px; }
+}
 #composer #chat-tools select { width: auto; flex: 1; min-width: 0; }
 #composer #chat-tools label { font-size: 14px; }
 #session-details:popover-open { display: block; }

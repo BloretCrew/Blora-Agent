@@ -5,7 +5,6 @@ mod context;
 mod event_stream;
 mod events;
 mod foreground;
-mod queue;
 mod runner;
 
 use blora_events::{HarnessChanged, KnownPayload};
@@ -49,7 +48,6 @@ impl Runtime {
 mod tests {
     use super::context::context_prompt;
     use super::events::collect_warning;
-    use super::queue;
     use super::{HarnessChanged, HarnessKind, KnownPayload, Runtime};
     use crate::RunOptions;
     use blora_events::{
@@ -556,26 +554,36 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
             runtime.queue_steer(&id, message).unwrap();
         }
         let cancel = CancelToken::new();
-        let mut calls = 0;
-        let result = queue::drain(&runtime, &id, &cancel, |message| {
-            calls += 1;
+        let pending = runtime.pending_inputs(&id).unwrap();
+        let first = runtime.claim_input(&id, pending[0].id).unwrap().unwrap();
+        runtime
+            .emit_referenced_input(
+                &id,
+                &RunId::generate(),
+                &TurnId::generate(),
+                first.item().text.clone(),
+                None,
+                vec![],
+                Some(first.item().id),
+            )
+            .unwrap();
+        drop(first);
+        cancel.cancel();
+        assert!(
             runtime
-                .emit(
-                    &id,
-                    None,
-                    None,
-                    KnownPayload::UserInput(UserInput {
-                        text: message.into(),
-                        ..Default::default()
-                    }),
-                )
-                .unwrap();
-            cancel.cancel();
-            Ok(RunId::generate())
-        });
-        assert!(matches!(result, Err(BloraError::Cancelled)));
-        assert_eq!(calls, 1);
-        assert_eq!(runtime.store.take_steers(&id).unwrap(), ["second", "third"]);
+                .drain_inputs(&id, &cancel, &RunOptions::default(), HarnessKind::Codex)
+                .is_err()
+        );
+        assert!(runtime.inbox_paused(&id).unwrap());
+        assert_eq!(
+            runtime
+                .pending_inputs(&id)
+                .unwrap()
+                .into_iter()
+                .map(|item| item.text)
+                .collect::<Vec<_>>(),
+            ["second", "third"]
+        );
     }
 
     #[test]
@@ -584,14 +592,9 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
         let id = session(&runtime, "/tmp");
         runtime.queue_steer(&id, "first").unwrap();
         runtime.queue_steer(&id, "second").unwrap();
-        let cancel = CancelToken::new();
-        assert!(
-            queue::drain(&runtime, &id, &cancel, |_| {
-                cancel.cancel();
-                Err(BloraError::Cancelled)
-            })
-            .is_err()
-        );
+        let pending = runtime.pending_inputs(&id).unwrap();
+        let first = runtime.claim_input(&id, pending[0].id).unwrap().unwrap();
+        drop(first);
         assert_eq!(runtime.store.take_steers(&id).unwrap(), ["first", "second"]);
     }
 

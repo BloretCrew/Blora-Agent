@@ -368,3 +368,50 @@ fn approval_deny_blocks_custom_tool() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(outcome.final_text, "denied");
 }
+
+#[test]
+fn live_input_and_follow_up_have_distinct_run_boundaries() {
+    struct Gate(std::sync::Barrier, AtomicUsize);
+    impl blora_model::Provider for Gate {
+        fn name(&self) -> &str {
+            "gate"
+        }
+        fn complete(
+            &self,
+            _: &blora_model::CompletionRequest,
+            _: &blora_types::CancelToken,
+            _: &mut dyn FnMut(StreamEvent) -> blora_types::Result<()>,
+        ) -> blora_types::Result<Completion> {
+            let index = self.1.fetch_add(1, Ordering::SeqCst);
+            if index == 0 {
+                self.0.wait();
+            }
+            Ok(text_completion(&format!("reply {index}")))
+        }
+    }
+    let provider = Arc::new(Gate(std::sync::Barrier::new(2), AtomicUsize::new(0)));
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Agent::builder()
+        .profile(Profile::full())
+        .workspace(dir.path())
+        .storage(Storage::memory())
+        .provider(ProviderConfig::custom(provider.clone()))
+        .auto_title(false)
+        .build()
+        .unwrap();
+    let session = agent.create_session().unwrap();
+    let handle = session.run("start").unwrap();
+    let item = handle.follow_up("later").unwrap();
+    assert!(
+        session
+            .update_input(item.id, "edit", Some("edited"))
+            .unwrap()
+    );
+    let extra = session.follow_up("cancel me").unwrap();
+    assert!(session.update_input(extra.id, "cancel", None).unwrap());
+    provider.0.wait();
+    assert_eq!(handle.wait().unwrap().final_text, "reply 0");
+    assert_eq!(session.projection().unwrap().runs.len(), 2);
+    assert!(session.pending_inputs().unwrap().is_empty());
+    assert_eq!(provider.1.load(Ordering::SeqCst), 2);
+}
