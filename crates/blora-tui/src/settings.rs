@@ -751,11 +751,13 @@ pub(super) fn apply_settings_row(
             *permission_mode = if increase {
                 permission_mode.cycle()
             } else {
-                PermissionMode::ALL
-                    .iter()
-                    .copied()
-                    .find(|mode| mode.cycle() == *permission_mode)
-                    .unwrap_or(PermissionMode::Auto)
+                match *permission_mode {
+                    PermissionMode::Auto => PermissionMode::Yolo,
+                    PermissionMode::AutoEdit => PermissionMode::Auto,
+                    PermissionMode::Ask => PermissionMode::AutoEdit,
+                    PermissionMode::Plan => PermissionMode::Ask,
+                    PermissionMode::Yolo => PermissionMode::Plan,
+                }
             };
         }
         (0, 1) => *hide_tools = if increase { true } else { !*hide_tools },

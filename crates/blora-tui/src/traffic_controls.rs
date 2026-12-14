@@ -1001,29 +1001,17 @@ mod tests {
             assert!(matches!(outcome, SlashOutcome::Status(_)));
             assert_eq!(mode, expected, "{command}");
         }
-        for initial in PermissionMode::ALL {
-            let mut mode = initial;
-            apply_settings_row(
-                &runtime,
-                &mut false,
-                &mut true,
-                0,
-                0,
-                false,
-                &mut mode,
-                &mut false,
-                &mut String::new(),
-                &mut String::new(),
-            )
-            .unwrap();
-            assert_eq!(mode, initial.cycle());
-        }
-        for (initial, expected) in [
-            (PermissionMode::Auto, PermissionMode::AutoEdit),
-            (PermissionMode::AutoEdit, PermissionMode::Ask),
-            (PermissionMode::Ask, PermissionMode::Plan),
-            (PermissionMode::Plan, PermissionMode::Yolo),
-            (PermissionMode::Yolo, PermissionMode::Auto),
+        for (increase, initial, expected) in [
+            (true, PermissionMode::Auto, PermissionMode::AutoEdit),
+            (true, PermissionMode::AutoEdit, PermissionMode::Ask),
+            (true, PermissionMode::Ask, PermissionMode::Plan),
+            (true, PermissionMode::Plan, PermissionMode::Yolo),
+            (true, PermissionMode::Yolo, PermissionMode::Auto),
+            (false, PermissionMode::Auto, PermissionMode::Yolo),
+            (false, PermissionMode::Yolo, PermissionMode::Plan),
+            (false, PermissionMode::Plan, PermissionMode::Ask),
+            (false, PermissionMode::Ask, PermissionMode::AutoEdit),
+            (false, PermissionMode::AutoEdit, PermissionMode::Auto),
         ] {
             let mut mode = initial;
             runtime
@@ -1035,14 +1023,14 @@ mod tests {
                 &mut true,
                 0,
                 0,
-                true,
+                increase,
                 &mut mode,
                 &mut false,
                 &mut String::new(),
                 &mut String::new(),
             )
             .unwrap();
-            assert_eq!(mode, expected, "reverse from {initial:?}");
+            assert_eq!(mode, expected, "increase={increase} from {initial:?}");
         }
     }
 

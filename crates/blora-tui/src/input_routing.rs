@@ -1000,10 +1000,10 @@ mod tests {
         let key = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
         use blora_policy::PermissionMode::{Ask, Auto, AutoEdit, Plan, Yolo};
         for (current, expected) in [
-            (Ask, Auto),
+            (Ask, Plan),
             (Auto, AutoEdit),
             (AutoEdit, Ask),
-            (Plan, Auto),
+            (Plan, Yolo),
             (Yolo, Auto),
         ] {
             assert_eq!(

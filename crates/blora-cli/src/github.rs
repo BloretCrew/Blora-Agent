@@ -111,7 +111,8 @@ pub fn run(
         .map_err(|err| format!("无法读取 {}：{err}", event_path.display()))?;
     let event_json: serde_json::Value =
         serde_json::from_str(&raw).map_err(|err| format!("GitHub 事件不是 JSON：{err}"))?;
-    let permission = env_nonempty("BLORA_GITHUB_PERMISSION").unwrap_or_else(|| "auto".into());
+    let permission = env_nonempty("BLORA_GITHUB_PERMISSION")
+        .unwrap_or_else(|| PermissionMode::default().as_str().to_owned());
     crate::startup::parse_permission(&permission)?;
     let max_turns = env_nonempty("BLORA_GITHUB_MAX_TURNS")
         .as_deref()
