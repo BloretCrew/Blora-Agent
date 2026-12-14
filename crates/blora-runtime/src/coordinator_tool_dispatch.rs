@@ -1,8 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
+use super::auto_review::AuthorizationResult;
 use super::*;
 use blora_content::ToolOutcome;
+
+fn record_review_denial(
+    runtime: &Runtime,
+    session_id: &SessionId,
+    run_id: &RunId,
+    turn_id: &TurnId,
+    call: &ToolCall,
+    reason: String,
+) -> Result<()> {
+    runtime.record_tool_failure_output(
+        session_id,
+        run_id,
+        turn_id,
+        call,
+        format!("{reason} (do not retry the same action without a changed request)"),
+    )
+}
 
 impl Runtime {
     #[allow(clippy::too_many_arguments)]
@@ -123,7 +141,15 @@ impl Runtime {
             );
             let allowed = self.authorize_action(
                 session_id, run_id, turn_id, call, &arguments, &summary, options, &backend, cancel,
-            )?;
+            );
+            let allowed = match allowed? {
+                AuthorizationResult::Allowed => true,
+                AuthorizationResult::Denied(reason) => {
+                    record_review_denial(self, session_id, run_id, turn_id, call, reason)?;
+                    return Ok(());
+                }
+                AuthorizationResult::AwaitingApproval => false,
+            };
             if !allowed {
                 self.record_tool_failure_output(
                     session_id,
@@ -144,9 +170,16 @@ impl Runtime {
                 "High-impact action requires your confirmation: {}",
                 call.name
             );
-            auto_preapproved = self.authorize_action(
+            auto_preapproved = match self.authorize_action(
                 session_id, run_id, turn_id, call, &arguments, &summary, options, &backend, cancel,
-            )?;
+            )? {
+                AuthorizationResult::Allowed => true,
+                AuthorizationResult::Denied(reason) => {
+                    record_review_denial(self, session_id, run_id, turn_id, call, reason)?;
+                    return Ok(());
+                }
+                AuthorizationResult::AwaitingApproval => false,
+            };
             if !auto_preapproved {
                 self.record_tool_failure_output(
                     session_id,
@@ -165,7 +198,7 @@ impl Runtime {
             let rule_grant = if rule == blora_policy::Decision::Ask
                 && backend.policy().mode() == PermissionMode::Auto
             {
-                self.authorize_action(
+                match self.authorize_action(
                     session_id,
                     run_id,
                     turn_id,
@@ -175,7 +208,15 @@ impl Runtime {
                     options,
                     &backend,
                     cancel,
-                )?
+                )? {
+                    AuthorizationResult::Allowed => true,
+                    AuthorizationResult::Denied(reason) => {
+                        return record_review_denial(
+                            self, session_id, run_id, turn_id, call, reason,
+                        );
+                    }
+                    AuthorizationResult::AwaitingApproval => false,
+                }
             } else {
                 false
             };
@@ -227,10 +268,17 @@ impl Runtime {
                 );
                 let allowed = if backend.policy().mode() == PermissionMode::Auto && review_eligible
                 {
-                    self.authorize_action(
+                    match self.authorize_action(
                         session_id, run_id, turn_id, call, &arguments, &summary, options, &backend,
                         cancel,
-                    )?
+                    )? {
+                        AuthorizationResult::Allowed => true,
+                        AuthorizationResult::Denied(reason) => {
+                            record_review_denial(self, session_id, run_id, turn_id, call, reason)?;
+                            return Ok(());
+                        }
+                        AuthorizationResult::AwaitingApproval => false,
+                    }
                 } else if backend.policy().mode() == PermissionMode::Auto {
                     true
                 } else if baseline == Some(blora_policy::Decision::Ask)
@@ -429,10 +477,17 @@ impl Runtime {
             let mut allowed = true;
             if host.requires_approval() && options.permission_mode() != PermissionMode::Yolo {
                 let summary = format!("{} requires approval", call.name);
-                allowed = self.authorize_action(
+                allowed = match self.authorize_action(
                     session_id, run_id, turn_id, call, &arguments, &summary, options, backend,
                     cancel,
-                )?;
+                )? {
+                    AuthorizationResult::Allowed => true,
+                    AuthorizationResult::Denied(reason) => {
+                        record_review_denial(self, session_id, run_id, turn_id, call, reason)?;
+                        return Ok(());
+                    }
+                    AuthorizationResult::AwaitingApproval => false,
+                };
             }
             if allowed {
                 let context = KernelToolContext {
@@ -485,32 +540,37 @@ impl Runtime {
                         && !policy_ask))
                     && !matches!(call.name.as_str(), "web_search" | "web_fetch") =>
             {
-                if self.authorize_action(
+                match self.authorize_action(
                     session_id, run_id, turn_id, call, &arguments, &summary, options, backend,
                     cancel,
                 )? {
-                    let grant_summary = if plan_mode
-                        && matches!(call.name.as_str(), "write_file" | "apply_patch")
-                    {
-                        format!(
-                            "write_file {}",
-                            arguments["path"].as_str().unwrap_or_default()
-                        )
-                    } else if review_eligible {
-                        format!(
-                            "shell {}",
-                            arguments["command"].as_str().unwrap_or_default()
-                        )
-                    } else {
-                        summary.clone()
-                    };
-                    let granted = LocalBackend::new(backend.policy().granting(&grant_summary))
-                        .with_process_session(session_id)
-                        .with_isolation(backend.isolation())
-                        .with_pty_enabled(self.config.tool_services.pty_enabled);
-                    execute(&granted)
-                } else {
-                    Err(BloraError::Policy(summary))
+                    AuthorizationResult::Denied(reason) => {
+                        record_review_denial(self, session_id, run_id, turn_id, call, reason)?;
+                        return Ok(());
+                    }
+                    AuthorizationResult::Allowed => {
+                        let grant_summary = if plan_mode
+                            && matches!(call.name.as_str(), "write_file" | "apply_patch")
+                        {
+                            format!(
+                                "write_file {}",
+                                arguments["path"].as_str().unwrap_or_default()
+                            )
+                        } else if review_eligible {
+                            format!(
+                                "shell {}",
+                                arguments["command"].as_str().unwrap_or_default()
+                            )
+                        } else {
+                            summary.clone()
+                        };
+                        let granted = LocalBackend::new(backend.policy().granting(&grant_summary))
+                            .with_process_session(session_id)
+                            .with_isolation(backend.isolation())
+                            .with_pty_enabled(self.config.tool_services.pty_enabled);
+                        execute(&granted)
+                    }
+                    AuthorizationResult::AwaitingApproval => Err(BloraError::Policy(summary)),
                 }
             }
             other => other,

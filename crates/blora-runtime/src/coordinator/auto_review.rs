@@ -6,6 +6,12 @@ use crate::ApprovalDecision;
 use blora_events::PermissionReviewed;
 use std::time::{Duration, Instant};
 
+pub(super) enum AuthorizationResult {
+    Allowed,
+    Denied(String),
+    AwaitingApproval,
+}
+
 #[derive(Default)]
 pub(super) struct ReviewCounts {
     consecutive: u32,
@@ -130,7 +136,7 @@ impl Runtime {
         options: &RunOptions,
         backend: &LocalBackend,
         cancel: &CancelToken,
-    ) -> Result<bool> {
+    ) -> Result<AuthorizationResult> {
         let mode = backend.policy().mode();
         let auto = mode == PermissionMode::Auto;
         let command = args["command"].as_str().unwrap_or_default();
@@ -198,9 +204,11 @@ impl Runtime {
         }
         let allowed = match decision {
             ApprovalDecision::Allow => true,
-            ApprovalDecision::Deny => false,
+            ApprovalDecision::Deny => {
+                return Ok(AuthorizationResult::Denied(summary.into()));
+            }
             ApprovalDecision::AskUser if !options.interactive => {
-                return Err(BloraError::ApprovalRequired(summary.into()));
+                return Ok(AuthorizationResult::AwaitingApproval);
             }
             ApprovalDecision::AskUser if human => {
                 self.await_human(session, run, turn, &call.name, summary, cancel)?
@@ -223,7 +231,11 @@ impl Runtime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&owner);
         }
-        Ok(allowed)
+        if allowed {
+            Ok(AuthorizationResult::Allowed)
+        } else {
+            Ok(AuthorizationResult::AwaitingApproval)
+        }
     }
 }
 

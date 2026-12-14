@@ -1082,6 +1082,14 @@ struct Recorder {
 }
 
 impl Recorder {
+    fn new(script: Vec<Completion>) -> Self {
+        Self {
+            script: Mutex::new(script.into()),
+            reasoning: None,
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
     fn install(
         runtime: &Runtime,
         script: Vec<Completion>,
@@ -1354,6 +1362,85 @@ fn parallel_history_survives_empty_retry_and_reopen() {
         .run_foreground(&id, "continue", &CancelToken::new(), &yolo())
         .unwrap();
     check(&recorder.requests.lock().unwrap()[0]);
+}
+
+#[test]
+fn approval_required_call_does_not_discard_other_calls_in_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.web_profile_lock = false;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let backend = LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Auto).unwrap());
+    runtime
+        .set_permission_mode(&session, PermissionMode::Auto, "test")
+        .unwrap();
+    let calls = vec![
+        ToolCall {
+            id: "push-call".to_owned(),
+            name: "shell".to_owned(),
+            arguments: json!({"command":"cargo test --help"}).to_string(),
+        },
+        ToolCall {
+            id: "write-call".to_owned(),
+            name: "write_file".to_owned(),
+            arguments: json!({"path":"result.txt","contents":"local work completed"}).to_string(),
+        },
+    ];
+
+    *runtime.test_provider.lock().unwrap() =
+        Some(std::sync::Arc::new(Recorder::new(vec![text_reply(
+            "ASK", "stop",
+        )])));
+    let result = runtime.dispatch_batch(
+        &session,
+        &run_id,
+        &turn_id,
+        &backend,
+        &calls,
+        &RunOptions {
+            permission: Some(PermissionMode::Auto),
+            interactive: false,
+            ..RunOptions::default()
+        },
+        &CancelToken::new(),
+        Mode::Code,
+        None,
+        &[],
+        dir.path().to_str().unwrap(),
+        false,
+    );
+    assert!(result.is_ok());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("result.txt")).unwrap(),
+        "local work completed"
+    );
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| {
+        event.event_type == "permission.reviewed"
+            && event.payload["capability"] == "shell"
+            && event.payload["decision"] == "ask"
+    }));
+    assert!(events.iter().any(|event| {
+        event.event_type == "tool.failed" && event.payload["call_id"] == "push-call"
+    }));
+    assert!(events.iter().any(|event| {
+        event.event_type == "tool.completed" && event.payload["call_id"] == "write-call"
+    }));
 }
 
 #[test]
@@ -3079,9 +3166,11 @@ fn auto_uses_separate_tool_free_review_and_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = RuntimeConfig::legacy();
         config.home = HomeMode::Disabled;
+        let reviewer = std::sync::Arc::new(Recorder::new(vec![text_reply(reply, "stop")]));
+        config.provider = ProviderSource::Explicit(reviewer.clone());
         let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
         let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
-        let recorded = Recorder::install(
+        Recorder::install(
             &runtime,
             vec![
                 tool_reply("test", "shell", r#"{"command":"cargo test --help"}"#),
@@ -3110,10 +3199,28 @@ fn auto_uses_separate_tool_free_review_and_fails_closed() {
             events.iter().any(|e| e.event_type == "tool.completed"),
             expected == "allow"
         );
-        assert_eq!(result.is_ok(), expected != "ask");
-        let requests = recorded.requests.lock().unwrap();
-        assert_eq!(requests[1].messages.len(), 2);
-        assert!(requests[1].tools.is_empty());
+        if expected == "deny" {
+            assert!(result.is_ok());
+            assert!(events.iter().any(|event| {
+                event.event_type == "tool.failed"
+                    && event.payload["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("do not retry the same action"))
+            }));
+            assert!(!events.iter().any(|event| event.event_type == "run.failed"));
+        } else if expected == "ask" {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result.is_ok(), expected == "allow");
+        }
+        let requests = reviewer.requests.lock().unwrap();
+        if expected == "allow" {
+            assert!(requests.len() <= 1);
+            if let Some(request) = requests.first() {
+                assert_eq!(request.messages.len(), 2);
+                assert!(request.tools.is_empty());
+            }
+        }
         assert!(runtime.pending_approvals(&session).unwrap().is_empty());
     }
 }

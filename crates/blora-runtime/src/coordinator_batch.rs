@@ -149,6 +149,7 @@ impl Runtime {
         } else {
             calls.iter().map(|_| None).collect()
         };
+        let mut approval_failure = None;
         for (index, call) in calls.iter().enumerate() {
             if cancel.is_cancelled() {
                 return self.cancel_run(session_id, run_id, turn_id).map(|_| ());
@@ -157,7 +158,11 @@ impl Runtime {
                 .as_ref()
                 .filter(|result| !matches!(result, Err(BloraError::ApprovalRequired(_))))
                 .cloned_result();
-            self.dispatch_tool_with_policy(
+            // A single tool's approval failure must not discard the remaining
+            // independent calls in this model response. Keep non-interactive
+            // approval-required errors visible to the caller after the batch
+            // has recorded every call result.
+            if let Err(error) = self.dispatch_tool_with_policy(
                 session_id,
                 run_id,
                 turn_id,
@@ -171,8 +176,21 @@ impl Runtime {
                 workspace,
                 ready,
                 nudge && index == calls.len() - 1,
-            )?;
+            ) {
+                match error {
+                    BloraError::ApprovalRequired(summary) => {
+                        approval_failure.get_or_insert(summary);
+                    }
+                    BloraError::Policy(message)
+                        if message.contains("do not retry the same action") => {}
+                    error => return Err(error),
+                }
+            }
         }
-        Ok(())
+        if let Some(summary) = approval_failure {
+            Err(BloraError::ApprovalRequired(summary))
+        } else {
+            Ok(())
+        }
     }
 }
