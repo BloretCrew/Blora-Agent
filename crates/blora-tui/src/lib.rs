@@ -216,10 +216,34 @@ fn run_main(
     }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).map_err(blora_types::BloraError::exec)?;
+    let (mut permission_mode, permission_load_warning) = match preferences.permission_mode() {
+        Ok(Some(mode)) => (mode, None),
+        Ok(None) => (PermissionMode::Auto, None),
+        Err(error) => (
+            PermissionMode::Auto,
+            Some(format!("读取权限模式偏好失败，已回退到自动模式：{error}")),
+        ),
+    };
+    let mut last_main_permission_mode = permission_mode;
+    let mut confirmed_permission = if permission_mode == PermissionMode::Yolo {
+        PermissionMode::Auto
+    } else {
+        permission_mode
+    };
+    let mut persisted_permission = permission_mode;
+    let mut main_permission_dirty = false;
+    let mut last_permission_save_error: Option<String> = None;
     let mut input = String::new();
     let mut input_history = conversation::InputHistory::default();
     let mut paste_preview: Option<String> = None;
-    let mut status = if daemon.is_some() {
+    let mut status = if let Some(warning) = permission_load_warning {
+        warning
+    } else if permission_mode == PermissionMode::Yolo {
+        format!(
+            "⚠ {} · 跳过操作审批",
+            i18n::permission_changed(permission_mode)
+        )
+    } else if daemon.is_some() {
         "Daemon 主界面 · /sessions 选择 · /new 新建 · /quit 退出".to_owned()
     } else if passport_needs_login {
         passport_startup_error
@@ -227,8 +251,6 @@ fn run_main(
     } else {
         String::new()
     };
-    let mut permission_mode = PermissionMode::Ask;
-    let mut confirmed_permission = permission_mode;
     let mut scroll = 0usize;
     let mut scroll_animation = ScrollAnimation::default();
     let mut sidebar = view::SidebarState::default();
@@ -262,6 +284,8 @@ fn run_main(
         let mut session_job = session_picker::PickerJob::new();
         let mut git_jobs = git_dialog::GitJobs::default();
         let mut foreground = ForegroundRun::default();
+        let mut right_panel = right_panel::RightPanel::default();
+        let mut right_permission_mode = permission_mode;
         let mut side_jobs = side_jobs::SideJobs::default();
         let mut git_frame = git_status::GitFrameCoordinator::new();
         let mut needs_redraw = true;
@@ -269,17 +293,53 @@ fn run_main(
             let _ = daemon_ui.dispatch(daemon, main_daemon::Command::LoadSettings);
         }
         loop {
-            if traffic_controls::prepare_loop_permission_state(
-                &mut permission_mode,
+            let main_owner = matches!(right_panel.control_owner, right_panel::ControlOwner::Main);
+            let main_mode = if main_owner {
+                permission_mode
+            } else {
+                right_permission_mode
+            };
+            if !main_owner {
+                confirmed_permission = main_mode;
+            }
+            let entered_bypass = traffic_controls::prepare_loop_permission_state(
+                main_mode,
                 &mut confirmed_permission,
                 &mut right_panel,
                 provider_dialog.is_some(),
                 add_provider_dialog.is_some(),
-                &mut permission_dialog,
+                permission_dialog.is_some(),
                 context_dialog.is_some(),
                 &mut dialog_stack,
-            ) {
-                status = i18n::permission_changed(permission_mode);
+            );
+            if main_owner && permission_mode != last_main_permission_mode {
+                last_main_permission_mode = permission_mode;
+                main_permission_dirty = true;
+                last_permission_save_error = None;
+                if permission_mode != PermissionMode::Yolo {
+                    status = i18n::permission_changed(permission_mode);
+                }
+            }
+            if main_owner && main_permission_dirty && permission_mode != persisted_permission {
+                match preferences.set_permission_mode(permission_mode) {
+                    Ok(()) => {
+                        persisted_permission = permission_mode;
+                        main_permission_dirty = false;
+                        last_permission_save_error = None;
+                    }
+                    Err(error) => {
+                        if last_permission_save_error.as_deref() != Some(error.as_str()) {
+                            status = format!("权限模式已切换，但保存失败：{error}");
+                            last_permission_save_error = Some(error);
+                        }
+                        main_permission_dirty = false;
+                    }
+                }
+            } else if main_owner && main_permission_dirty {
+                main_permission_dirty = false;
+            }
+            if entered_bypass && main_owner {
+                status = format!("⚠ {} · 跳过操作审批", i18n::permission_changed(main_mode));
             }
             if let Some(daemon) = &daemon {
                 let drained = daemon_ui.drain(
@@ -728,7 +788,9 @@ fn run_main(
                     git_status: &mut git_status,
                 },
             );
-            if let Some(runtime) = runtime { foreground.recheck(scope, runtime, &cancel, &mut status); }
+            if let Some(runtime) = runtime {
+                foreground.recheck(scope, runtime, &cancel, &mut status);
+            }
             if finished {
                 // Work can finish after this frame was drawn. Request one more
                 // frame so running indicators and status text stop immediately.
@@ -885,7 +947,11 @@ fn run_main(
                             projection,
                             &mut question_dialog,
                             &active_workspace,
-                            &mut permission_mode,
+                            if main_owner {
+                                &mut permission_mode
+                            } else {
+                                &mut right_permission_mode
+                            },
                             &mut right_panel,
                             &mut context_dialog,
                             &mut git_dialog,
@@ -893,6 +959,7 @@ fn run_main(
                             main_daemon::DaemonDialogTargets {
                                 top_dialog,
                                 confirmed_permission: &mut confirmed_permission,
+                                main_permission_owner: main_owner,
                                 dialog_stack: &mut dialog_stack,
                                 settings_dialog: &mut settings_dialog,
                                 provider_dialog: &mut provider_dialog,
@@ -941,6 +1008,7 @@ fn run_main(
                     model_override: &model_override,
                     provider_override: &provider_override,
                     permission_mode,
+                    right_permission_mode: &mut right_permission_mode,
                     logged_in,
                     active_workspace: &active_workspace,
                     notice_visible: notice.is_some(),
@@ -1020,7 +1088,7 @@ fn run_main(
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         if let Some(action) =
-                            main_keyboard::global_shortcut(top_dialog, &key, &input)
+                            main_keyboard::global_shortcut(top_dialog, &key, &input, main_owner)
                         {
                             match action {
                                 main_keyboard::GlobalShortcut::NewSession => {
@@ -1045,7 +1113,11 @@ fn run_main(
                                         action,
                                         top_dialog,
                                         &key,
-                                        &mut permission_mode,
+                                        if main_owner {
+                                            &mut permission_mode
+                                        } else {
+                                            &mut right_permission_mode
+                                        },
                                         &mut status,
                                     );
                                 }
@@ -1108,7 +1180,11 @@ fn run_main(
                                 dialog_stack: &mut dialog_stack,
                             },
                             values: main_keyboard::KeyboardValues {
-                                permission_mode: &mut permission_mode,
+                                permission_mode: if main_owner {
+                                    &mut permission_mode
+                                } else {
+                                    &mut right_permission_mode
+                                },
                                 confirmed_permission: &mut confirmed_permission,
                                 reduce_motion: &mut reduce_motion,
                                 message_roles: &mut message_roles,
@@ -1326,7 +1402,11 @@ fn run_main(
                                     slash_hits: &slash_hits,
                                     notice: &mut notice,
                                     status: &mut status,
-                                    permission_mode: &mut permission_mode,
+                                    permission_mode: if main_owner {
+                                        &mut permission_mode
+                                    } else {
+                                        &mut right_permission_mode
+                                    },
                                     confirmed_permission: &mut confirmed_permission,
                                 }) {
                                     main_pointer::PointerOutcome::Consumed => {}
@@ -1368,7 +1448,11 @@ fn run_main(
                                 message_roles: &mut message_roles,
                                 command: &command,
                                 session_id: id,
-                                permission_mode: &mut permission_mode,
+                                permission_mode: if main_owner {
+                                    &mut permission_mode
+                                } else {
+                                    &mut right_permission_mode
+                                },
                                 sessions: &mut sessions,
                                 index: &mut index,
                                 workspace: &active_workspace,
@@ -1378,8 +1462,20 @@ fn run_main(
                                 model: &mut model_override,
                                 provider: &mut provider_override,
                             });
-                            if matches!(split_slash(&command).0, "queue" | "steer" | "interject") && !foreground.running() && (command.trim()=="/queue resume" || split_slash(&command).0!="queue") {
-                                foreground.wake(id, run_policy::tui_run_options(permission_mode, &model_override, &provider_override, passport_user_token.clone()));
+                            if matches!(split_slash(&command).0, "queue" | "steer" | "interject")
+                                && !foreground.running()
+                                && (command.trim() == "/queue resume"
+                                    || split_slash(&command).0 != "queue")
+                            {
+                                foreground.wake(
+                                    id,
+                                    run_policy::tui_run_options(
+                                        permission_mode,
+                                        &model_override,
+                                        &provider_override,
+                                        passport_user_token.clone(),
+                                    ),
+                                );
                             }
                             if matches!(outcome, slash_outcome::SlashOutcome::SessionPicker) {
                                 dialog_stack.activate(dialogs::DialogId::Session);
@@ -1533,7 +1629,7 @@ fn legacy_permission(enabled: bool) -> PermissionMode {
     if enabled {
         PermissionMode::Yolo
     } else {
-        PermissionMode::Ask
+        PermissionMode::Auto
     }
 }
 

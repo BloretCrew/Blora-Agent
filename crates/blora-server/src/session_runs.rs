@@ -48,7 +48,7 @@ impl From<CancelToken> for ActiveRun {
         Self {
             cancel,
             subject: Some("local".into()),
-            permission: PermissionMode::Ask,
+            permission: PermissionMode::Auto,
         }
     }
 }
@@ -355,7 +355,7 @@ fn run_permission(
             .unwrap_or(if body.auto_approve {
                 PermissionMode::Yolo
             } else {
-                PermissionMode::Ask
+                PermissionMode::Auto
             }),
         Some(text) => PermissionMode::parse(text)
             .ok_or_else(|| ApiError(format!("unknown permission_mode: {text}")))?,

@@ -51,14 +51,14 @@ fn persist_explicit_route(
         runtime.set_tui_workspace_default(&workspace_preference_key(workspace), provider, model);
 }
 
-pub(super) const PERMISSION_USAGE: &str =
-    "权限模式：default、acceptEdits、auto、plan、bypassPermissions";
+pub(super) const PERMISSION_USAGE: &str = "权限模式：auto（自动模式）、acceptEdits（允许编辑）、default（默认确认）、plan（计划只读）、bypassPermissions（全自动）";
 
-/// Both TUI backends guard requested Full Access before the next event.
+/// Explicitly selected modes take effect immediately; the UI persists the choice.
 pub(super) fn permission_command(
     name: &str,
     args: &str,
     mode: &mut PermissionMode,
+    default_mode: PermissionMode,
 ) -> Option<String> {
     let next = match name {
         "permissions" if !args.is_empty() => match PermissionMode::parse(args) {
@@ -78,9 +78,9 @@ pub(super) fn permission_command(
             } else {
                 return Some(format!("用法：/{name} [on|off]"));
             };
-            if enable { target } else { PermissionMode::Ask }
+            if enable { target } else { default_mode }
         }
-        "no" => PermissionMode::Ask,
+        "no" => default_mode,
         _ => return None,
     };
     *mode = next;
@@ -89,7 +89,7 @@ pub(super) fn permission_command(
 
 pub(super) fn permission_summary(mode: PermissionMode) -> String {
     format!(
-        "permission={mode} ({}) · {}\n{PERMISSION_USAGE}\nShift+Tab: default → acceptEdits → auto · /plan 计划 · /yes 完全访问（需确认）\n{}",
+        "permission={mode} ({}) · {}\n{PERMISSION_USAGE}\nShift+Tab: 自动模式 → 允许编辑 → 默认确认 · /plan 计划 · /yes 全自动\n{}",
         i18n::permission_name(mode),
         view::permission_description(mode),
         i18n::auto_migration_hint()
@@ -140,7 +140,8 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
     let Some(spec) = slash::resolve(raw) else {
         return SlashOutcome::Status(format!("unknown command /{raw}  try /help"));
     };
-    if let Some(status) = permission_command(spec.name, args, permission_mode) {
+    if let Some(status) = permission_command(spec.name, args, permission_mode, PermissionMode::Auto)
+    {
         return SlashOutcome::Status(status);
     }
     match spec.name {
@@ -259,16 +260,29 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             SlashOutcome::Status("cancel requested".to_owned())
         }
         "queue" => {
-            let result = (|| -> std::result::Result<String,String> {
+            let result = (|| -> std::result::Result<String, String> {
                 let command = crate::inbox::parse(args)?;
-                if !command.action.is_empty() && !runtime.update_input(session_id, command.id, command.action, command.text).map_err(|e| e.to_string())? {
+                if !command.action.is_empty()
+                    && !runtime
+                        .update_input(session_id, command.id, command.action, command.text)
+                        .map_err(|e| e.to_string())?
+                {
                     return Err("该消息已处理或不可修改".into());
                 }
-                let items=runtime.pending_inputs(session_id).map_err(|e| e.to_string())?;
-                let paused=runtime.inbox_paused(session_id).map_err(|e| e.to_string())?;
-                Ok(crate::inbox::render(&serde_json::json!({"inputs":items,"paused":paused})))
+                let items = runtime
+                    .pending_inputs(session_id)
+                    .map_err(|e| e.to_string())?;
+                let paused = runtime
+                    .inbox_paused(session_id)
+                    .map_err(|e| e.to_string())?;
+                Ok(crate::inbox::render(
+                    &serde_json::json!({"inputs":items,"paused":paused}),
+                ))
             })();
-            match result {Ok(body)=>panel("queue",body),Err(e)=>SlashOutcome::Status(e)}
+            match result {
+                Ok(body) => panel("queue", body),
+                Err(e) => SlashOutcome::Status(e),
+            }
         }
         "steer" => {
             if args.is_empty() {

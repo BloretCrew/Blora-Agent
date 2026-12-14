@@ -43,14 +43,16 @@ impl Runtime {
         effective.permission = Some(backend.policy().mode());
         effective.auto_approve = backend.policy().mode().auto_approve();
         let options = &effective;
-        let all_read_only = calls.len() > 1 && self.config.context.git_snapshot
+        let all_read_only = calls.len() > 1
+            && self.config.context.git_snapshot
             && self.config.hooks_dir().is_none()
             && calls.iter().all(|call| {
                 self.host_tool(&call.name).is_none()
                     && self.tool_enabled_for_run(&call.name, options)
                     && ToolRegistry::is_read_only(&call.name)
             });
-        let child_batch = calls.len() > 1 && backend.policy().mode() != PermissionMode::Plan
+        let child_batch = calls.len() > 1
+            && backend.policy().mode() != PermissionMode::Plan
             && !cancel.is_cancelled()
             && !options.read_only
             && mode != Mode::Imagine

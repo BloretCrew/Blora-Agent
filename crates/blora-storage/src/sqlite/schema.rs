@@ -120,7 +120,13 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         "UPDATE session_settings SET value='default' WHERE key IN ('permission_mode','permission.before_plan') AND lower(trim(value))='auto'",
         "UPDATE sessions SET permission_mode='default' WHERE lower(trim(permission_mode))='auto'",
     ] {
-        tx.execute(&format!("{statement} AND NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version=26)"), []).map_err(BloraError::storage)?;
+        tx.execute(
+            &format!(
+                "{statement} AND NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version=26)"
+            ),
+            [],
+        )
+        .map_err(BloraError::storage)?;
     }
     record_migration(&tx, 26, &now)?;
     // Extend steers in place so legacy writers (including agent steers) keep working.

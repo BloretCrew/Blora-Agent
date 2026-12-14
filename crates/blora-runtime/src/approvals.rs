@@ -44,7 +44,15 @@ impl Runtime {
         summary: &str,
         cancel: &CancelToken,
     ) -> Result<bool> {
-        self.await_with_policy(session_id,run_id,turn_id,capability,summary,cancel,self.config.callbacks.approval.clone())
+        self.await_with_policy(
+            session_id,
+            run_id,
+            turn_id,
+            capability,
+            summary,
+            cancel,
+            self.config.callbacks.approval.clone(),
+        )
     }
 
     pub(crate) fn await_human(
@@ -61,7 +69,15 @@ impl Runtime {
             ApprovalPolicy::Manual { timeout } => timeout,
             _ => Some(Duration::from_secs(300)),
         };
-        self.await_with_policy(session_id,run_id,turn_id,capability,summary,cancel,ApprovalPolicy::Manual{timeout})
+        self.await_with_policy(
+            session_id,
+            run_id,
+            turn_id,
+            capability,
+            summary,
+            cancel,
+            ApprovalPolicy::Manual { timeout },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -220,7 +236,11 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn approval_owner(&self, session_id: &SessionId, summary: &str) -> (SessionId, String) {
+    pub(crate) fn approval_owner(
+        &self,
+        session_id: &SessionId,
+        summary: &str,
+    ) -> (SessionId, String) {
         let owners = self
             .subagent_owners
             .lock()

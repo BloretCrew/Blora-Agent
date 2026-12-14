@@ -141,27 +141,6 @@ pub fn render_permission_dialog(
     if dialog.minimized || inner.height == 0 {
         return hits;
     }
-    if dialog.confirm_bypass {
-        frame.render_widget(
-            Paragraph::new(if model.projection.is_some_and(|p| p.harness != blora_types::HarnessKind::Blora) {
-                i18n::tr("harness.bypass_warning", "将跳过外部 CLI 权限确认，仅在可信工作区启用。\n\ny 确认启用 · n / Esc 取消")
-            } else {
-                i18n::tr("permission.bypass.warning", "将跳过工具权限确认，仅在可信工作区启用。\n\ny 确认启用 · n / Esc 取消")
-            })
-                .wrap(ratatui::widgets::Wrap { trim: false })
-                .style(theme.fg(theme.rust)),
-            Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)),
-        );
-        frame.render_widget(
-            Paragraph::new(i18n::tr(
-                "permission.bypass.confirm_hint",
-                "y 启用 · n/Esc 取消",
-            ))
-            .style(theme.fg(theme.rust)),
-            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-        );
-        return hits;
-    }
     let compact = inner.height < 12;
     let row_height = if compact { 1 } else { 2 };
     let capacity = (inner.height.saturating_sub(2) / row_height).max(1) as usize;
@@ -197,8 +176,21 @@ pub fn render_permission_dialog(
                 current
             )
         };
+        let title = if *mode == blora_policy::PermissionMode::Yolo {
+            format!("{title} ⚠")
+        } else {
+            title
+        };
         let text = if compact {
             title
+        } else if *mode == blora_policy::PermissionMode::Yolo {
+            format!(
+                "{title}\n  {}",
+                i18n::tr(
+                    "permission.bypass.warning",
+                    "全自动会跳过工具审批；硬性拒绝、网络与沙盒限制仍生效。",
+                )
+            )
         } else {
             format!("{title}\n  {}", permission_description(*mode))
         };

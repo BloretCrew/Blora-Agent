@@ -47,7 +47,7 @@ impl Profile {
     pub fn default_permission(self) -> blora_runtime::PermissionMode {
         match self {
             Self::ReadOnlyWorkspace => blora_runtime::PermissionMode::Plan,
-            Self::Full | Self::Web => blora_runtime::PermissionMode::Ask,
+            Self::Full | Self::Web => blora_runtime::PermissionMode::Auto,
         }
     }
 

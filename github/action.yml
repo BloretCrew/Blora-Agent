@@ -14,9 +14,9 @@ inputs:
     required: false
     default: ""
   permission:
-    description: plan、ask、auto-edit 或 yolo
+    description: auto、acceptEdits、default、plan 或 bypassPermissions
     required: false
-    default: yolo
+    default: auto
   mentions:
     description: 逗号分隔的触发词，大小写不敏感
     required: false

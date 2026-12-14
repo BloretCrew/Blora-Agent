@@ -564,6 +564,12 @@ impl RuntimeStore for InMemoryStore {
     fn tui_reduce_motion(&self) -> Result<bool> {
         self.inner.tui_reduce_motion()
     }
+    fn tui_permission_mode(&self) -> Result<Option<String>> {
+        self.inner.tui_permission_mode()
+    }
+    fn set_tui_permission_mode(&self, mode: &str) -> Result<()> {
+        self.inner.set_tui_permission_mode(mode)
+    }
     fn tui_workspace_default(&self, workspace: &str) -> Result<Option<WorkspaceDefault>> {
         self.inner.tui_workspace_default(workspace)
     }

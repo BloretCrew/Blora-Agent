@@ -934,11 +934,11 @@ mod tests {
                 ),
                 (
                     "GET /api/tui/preferences",
-                    r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":0}"#,
+                    r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":0,"permission_mode":null}"#,
                 ),
                 (
                     "POST /api/tui/preferences",
-                    r#"{"reduce_motion":true,"message_roles":false,"onboarding_version":2}"#,
+                    r#"{"reduce_motion":true,"message_roles":false,"onboarding_version":2,"permission_mode":"auto"}"#,
                 ),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -968,6 +968,7 @@ mod tests {
                     assert_eq!(body["reduce_motion"], true);
                     assert_eq!(body["message_roles"], false);
                     assert_eq!(body["onboarding_version"], 2);
+                    assert_eq!(body["permission_mode"], "auto");
                 }
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
@@ -1002,12 +1003,21 @@ mod tests {
         assert!(preferences.message_roles);
         assert_eq!(preferences.onboarding_version, 0);
         let preferences = client
-            .update_tui_preferences(Some(true), Some(false), Some(2))
+            .update_tui_preferences(Some(true), Some(false), Some(2), Some("auto"))
             .unwrap();
         assert!(preferences.reduce_motion);
         assert!(!preferences.message_roles);
         assert_eq!(preferences.onboarding_version, 2);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn tui_preferences_accept_older_responses_without_permission_mode() {
+        let preferences: super::dto::TuiPreferences = serde_json::from_str(
+            r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":0}"#,
+        )
+        .unwrap();
+        assert_eq!(preferences.permission_mode, None);
     }
 
     #[test]

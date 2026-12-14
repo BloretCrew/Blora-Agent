@@ -108,6 +108,30 @@ async fn paused_queue_mutations_retries_legacy_and_resume() {
 }
 
 #[tokio::test]
+async fn idle_input_run_defaults_to_auto_and_keeps_bypass_confirmation_gate() {
+    let h = OAuthHarness::new(false).await;
+    let id = session(&h);
+    let options = session_runs::input_options(&h.state, &HttpHeaderMap::new(), &id, false);
+    let (_, options) = options.unwrap();
+    assert_eq!(
+        options.permission_mode(),
+        blora_runtime::PermissionMode::Auto
+    );
+
+    h.state
+        .runtime
+        .set_permission_mode(&id, blora_runtime::PermissionMode::Yolo, "test")
+        .unwrap();
+    assert!(session_runs::input_options(&h.state, &HttpHeaderMap::new(), &id, false).is_err());
+    let (_, options) =
+        session_runs::input_options(&h.state, &HttpHeaderMap::new(), &id, true).unwrap();
+    assert_eq!(
+        options.permission_mode(),
+        blora_runtime::PermissionMode::Yolo
+    );
+}
+
+#[tokio::test]
 async fn ownership_attachments_and_admission_precede_enqueue() {
     let h = OAuthHarness::new(true).await;
     let id = session(&h);

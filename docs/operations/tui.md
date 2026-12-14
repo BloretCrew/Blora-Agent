@@ -44,7 +44,7 @@ daemon 每次启动都会发布新的 `daemon.json`（默认使用新的临时�
 | 滚轮 | 滚动 transcript；在斜杠列表上则移动选中项 |
 | 单击 | 执行斜杠命令、审批、切换会话、底栏动作 |
 
-鼠标（终端需支持 SGR 鼠标）：滚轮滚动对话；斜杠列表悬停高亮、单击执行（需要参数则补全）；点 `y allow` / `n deny` 审批；顶栏 `‹ ›` 切换会话；点 `running` 取消当前 run；点当前权限名称（如 `default` / `bypassPermissions`）打开独立权限模式选择器；底栏快捷键可点。点斜杠菜单或结果面板以外的区域会关闭它们。
+鼠标（终端需支持 SGR 鼠标）：滚轮滚动对话；斜杠列表悬停高亮、单击执行（需要参数则补全）；点 `y allow` / `n deny` 审批；顶栏 `‹ ›` 切换会话；点 `running` 取消当前 run；点当前权限名称（如“默认确认”或“全自动”）打开独立权限模式选择器；底栏快捷键可点。点斜杠菜单或结果面板以外的区域会关闭它们。
 
 `/help`、`/git`、`/files` 等较长输出显示在 prompt 上方的结果面板，`Esc` 或点击关闭。
 
@@ -77,13 +77,13 @@ daemon 每次启动都会发布新的 `daemon.json`（默认使用新的临时�
 
 权限选择仅映射到 CLI 支持的能力，不支持的组合由运行层拒绝；Blora 原生网络、路径及沙盒约束不覆盖外部 CLI。跳过确认仍需显式风险确认。仅前台会话请求走外部内核；后台任务、Git 辅助生成和 Imagine 保持 Blora 原生边界，外部内核与 Imagine 的不支持组合会被拒绝。本次不改变 Web 路由。
 
-| 内核 | 默认确认 | 自动接受编辑 | 计划 | 跳过权限确认 |
+| 内核 | 默认确认 | 允许编辑 | 计划 | 全自动 |
 |---|---|---|---|---|
 | Claude Code | `dontAsk`，拒绝未预批准操作 | `acceptEdits`，需要额外确认的操作由 CLI 拒绝 | 暂不支持可靠只读约束 | 显式 `bypassPermissions` |
 | Codex | 只读沙盒，审批策略 `never` | 暂无安全等价映射 | 只读沙盒，审批策略 `never` | 显式绕过审批及沙盒 |
 | Grok Build | `default`，无头接口拒绝无法审批的操作 | `acceptEdits` | 暂不支持已验证的只读沙盒映射 | 显式 `bypassPermissions` |
 
-新增内核的权限能力取决于对应 CLI 的已验证无头协议；不保证与 Blora 四种权限模式逐项等价，不支持或无法保证的组合会被拒绝。
+新增内核的权限能力取决于对应 CLI 的已验证无头协议；不保证与 Blora 五种权限模式逐项等价，不支持或无法保证的组合会被拒绝。
 
 | Hermes Agent | 暂不支持 | 暂不支持 | 暂不支持 | oneshot 模式，仅最终文本 |
 | OpenClaw | 暂不支持 | 暂不支持 | 暂不支持 | 本地请求，核对已配置工作区后执行 |
@@ -101,27 +101,26 @@ Hermes 和当前安装版本的 DeepSeek 每次发起独立请求，由 Blora �
 
 | 模式 | 说明 |
 |---|---|
-| `plan` | 只读探索；仅允许写入 `.blora/plan.md`，禁止修改性 shell 命令 |
-| `default` | 文件写入和修改性 shell 命令需要确认 |
-| `acceptEdits` | 工作区文件编辑免确认；修改性 shell 命令仍需确认 |
-| `bypassPermissions` | 跳过普通及危险操作审批；硬性网络禁用、工作区边界与沙盒限制仍有效 |
+| `auto`（默认） | 自动模式：符合条件的本地测试/构建由独立审核器判断；不确定或审核器不可用时转人工 |
+| `acceptEdits` | 允许编辑：工作区文件编辑免确认；修改性 shell 命令仍需确认 |
+| `default` | 默认确认：文件写入和修改性 shell 命令需要确认 |
+| `plan` | 计划（只读）：仅允许写入 `.blora/plan.md`，禁止修改性 shell 命令 |
+| `bypassPermissions` | 全自动：跳过工具审批；硬性拒绝、网络开关与沙盒限制仍生效 |
 
-主界面 `Shift+Tab` 按 `default → acceptEdits → plan → default` 循环，不进入 `bypassPermissions`；从绕过模式切换则回到 `default`。选择 `bypassPermissions` 或使用 `/yes on`、`/settings auto-approve=on`、`/settings permission=bypassPermissions` 时，必须先阅读风险提示并按 `y` 明确确认；`Enter` 和重复鼠标点击不会确认，`n` / `Esc` 取消且保留原模式。
+主界面 `Shift+Tab` 按 `自动模式 → 允许编辑 → 默认确认 → 自动模式` 循环；计划和全自动通过权限选择器或显式命令切换。选择全自动后立即生效，不再弹二次确认；界面显示 ⚠ 警示。CLI 的 `--yes` / `--permission` 可显式指定权限模式。API bypass 请求仍必须带 `confirmed: true`。
 
 此窗口复用共享窗口栈、亮度动画和红/黄/绿标题栏控件，支持关闭、最小化、展开；最小化后 `Enter` 只恢复，不确认。窄屏使用紧凑单行选项，说明显示在下方，选择会自动保持可见。弹窗输入不会穿透后台。
 
 当前权限以完整模式传给后续前台运行（包括键盘/鼠标发送及插话后续运行），Git 提交说明生成的 RunOptions 也携带当前模式。切换不会改变已经启动的运行；此权限不是会话工作模式，`/plan` 仍用于切换工作模式。Git 手动提交/同步等显式 UI 操作不是模型工具审批。
 
-兼容入口 `/yes` 保留自动批准开关的切换语义（`/yes on` 为 `bypassPermissions`，`/yes off` 为 `default`），`/no` 设置 `default`；设置中的「权限模式」在三个普通模式间循环； `/settings auto-approve=on/off` 兼容开关映射为 `bypassPermissions` / `default`，不会留下另一份独立布尔状态。`/permissions` 显示完整当前模式。权限选择仅对当前 TUI 进程有效，重启默认为 `default`。
-
-后台 `/task`、`/cron`、`/loop` 保留已有任务语义：只保存自动批准布尔开关，`bypassPermissions` 对应开启，其他模式对应关闭，不保存或继承 `plan` / `acceptEdits`。排队成功状态会明确显示这一差异；`/pump` 仍按任务中已保存的设置运行，不使用之后切换的前台权限。
+兼容入口 `/yes` 显式启用 `bypassPermissions`，`/yes off` 与 `/no` 恢复自动模式；`/settings permission=...` 可选择具体模式。旧 `auto-approve=on/off` 仍兼容为全自动/默认确认。用户选择的主界面权限模式会保存在 TUI 偏好中，重启后恢复；没有保存过偏好时默认为自动模式。会话中显式保存的权限模式仍优先于运行默认。后台 `/task`、`/cron`、`/loop` 的既有自动批准语义保持不变。
 
 ## 手机与窄屏终端
 
 通过手机终端或 SSH 使用时，界面会根据终端列数和行数自动调整，无需开启额外选项：
 
 - 小于 60 列时减少左右留白，底栏使用紧凑中文操作按钮；支持 SGR 鼠标的终端可以直接点按。
-- 模型信息优先显示 当前权限模式名称（`plan` / `default` / `acceptEdits` / `bypassPermissions`），长模型名按可用宽度省略，点击可见模型名称打开选择器。
+- 模型信息优先显示 当前权限模式名称（自动模式 / 允许编辑 / 默认确认 / 计划（只读）/ 全自动），长模型名按可用宽度省略，点击可见模型名称打开选择器。
 - 供应商与模型窗口在内容宽度不足 60 列时改为上下排列，方向键和点按保留原有行为，选中项自动保持可见。
 - 少于 14 行时省去顶栏分隔行；软键盘打开或终端缩小时，命令菜单缩短，并保留输入区与对话空间。
 - 长中文输入显示完整字符的末尾，并为输入光标保留一列。
@@ -184,13 +183,13 @@ Git 窗口默认打开“操作”页。单击文件行选中并查看差异，�
 
 也可以执行 `/settings message-roles=off` 关闭，或 `/settings message-roles=on` 恢复。
 
-`/settings permission=default|acceptEdits|plan|bypassPermissions` 设置完整模式。CLI/API 支持旧别名 `ask`、`auto-edit`、`yolo`；CLI 显式 `--permission bypassPermissions` 或 `--yes` 视为非交互式风险授权，不另弹 TUI 确认。
+`/settings permission=auto|acceptEdits|default|plan|bypassPermissions` 设置完整模式。没有显式设置时默认为 `auto`。CLI/API 支持旧别名 `ask`、`auto-edit`、`yolo`。CLI 显式 `--permission bypassPermissions` 或 `--yes` 仍视为非交互式风险授权。API bypass 请求必须带 `confirmed: true`。
 
 ### 权限名称与语言
 
-权限选择器、底栏、设置项、模式切换反馈和风险提示使用同一套翻译资源。默认中文显示「默认确认」「自动接受编辑」「计划」「跳过权限确认」；设置 `BLORA_LOCALE=en` 后使用英文界面名称。内置中文与英文资源支持离线显示，远程翻译按键覆盖，缺失或空白译文保留内置回退。
+权限选择器、底栏、设置项、模式切换反馈和风险提示使用同一套翻译资源。默认中文显示「自动模式」「允许编辑」「默认确认」「计划（只读）」「全自动」；设置 `BLORA_LOCALE=en` 后使用英文界面名称。内置中文与英文资源支持离线显示，远程翻译按键覆盖，缺失或空白译文保留内置回退。
 
-命令、配置和事件仍使用 `default`、`acceptEdits`、`plan`、`bypassPermissions` 标识，旧别名继续兼容。
+命令、配置和事件使用 `auto`、`acceptEdits`、`default`、`plan`、`bypassPermissions` 标识，旧别名继续兼容。
 
 ## 主界面提示
 
@@ -331,4 +330,4 @@ Git 工作区中的快速打开与全文搜索通过本机 Git 读取忽略规�
 
 侧聊输入底部新增一行权限、上下文用量、供应商/模型入口，直接复用主对话现有的 PermissionDialog、ContextDialog 和 ProviderDialog，支持相同键盘、鼠标和最小化行为。弹窗边框标明「主对话」或「侧聊 · 实际标题」；打开时锁定目标会话 ID，不因输入焦点或主会话切换而误写其他会话。侧聊聚焦时 Shift+Tab 打开自己的权限选择器，Ctrl+G 返回后主控件仍保持主对话配置。
 
-侧聊供应商/模型写入该侧会话的 session routing，权限只更新侧聊下一次运行的选项。运行中切换不会改写已经启动的 RunOptions；队列中的下一条使用新配置。旁路权限与主对话相同，必须先阅读风险提示并按 `y` 明确确认，Enter 不会启用。新侧聊创建时不写固定标题，由运行层自动命名；TUI 不覆盖已有用户自定义标题，旧默认标题的识别与修复由运行层处理。
+侧聊供应商/模型写入该侧会话的 session routing，权限只更新侧聊下一次运行的选项。运行中切换不会改写已经启动的 RunOptions；队列中的下一条使用新配置。显式选择全自动后立即生效并显示非阻塞警示。新侧聊创建时不写固定标题，由运行层自动命名；TUI 不覆盖已有用户自定义标题，旧默认标题的识别与修复由运行层处理。

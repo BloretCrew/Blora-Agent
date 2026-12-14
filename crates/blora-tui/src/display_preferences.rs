@@ -8,6 +8,13 @@ pub trait DisplayPreferencesBackend {
     fn set_reduce_motion(&self, enabled: bool) -> Result<(), String>;
     fn message_roles(&self) -> Result<bool, String>;
     fn set_message_roles(&self, enabled: bool) -> Result<(), String>;
+    fn permission_mode(&self) -> Result<Option<blora_policy::PermissionMode>, String> {
+        Ok(None)
+    }
+    fn set_permission_mode(&self, mode: blora_policy::PermissionMode) -> Result<(), String> {
+        let _ = mode;
+        Ok(())
+    }
     /// Provider/model new sessions in `workspace` should inherit. Backends
     /// without persistence return `None`.
     fn workspace_default(&self, workspace: &str) -> Result<Option<(String, String)>, String> {
@@ -44,6 +51,17 @@ impl DisplayPreferencesBackend for blora_runtime::Runtime {
             .map_err(|error| error.to_string())
     }
 
+    fn permission_mode(&self) -> Result<Option<blora_policy::PermissionMode>, String> {
+        blora_runtime::Runtime::tui_permission_mode(self)
+            .map(|value| value.and_then(|value| blora_policy::PermissionMode::parse(&value)))
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_permission_mode(&self, mode: blora_policy::PermissionMode) -> Result<(), String> {
+        blora_runtime::Runtime::set_tui_permission_mode(self, mode.as_str())
+            .map_err(|error| error.to_string())
+    }
+
     fn workspace_default(&self, workspace: &str) -> Result<Option<(String, String)>, String> {
         blora_runtime::Runtime::tui_workspace_default(self, workspace)
             .map(|default| default.map(|item| (item.provider, item.model)))
@@ -69,7 +87,7 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
     }
 
     fn set_reduce_motion(&self, enabled: bool) -> Result<(), String> {
-        self.update_tui_preferences(Some(enabled), None, None)
+        self.update_tui_preferences(Some(enabled), None, None, None)
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
@@ -81,7 +99,24 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
     }
 
     fn set_message_roles(&self, enabled: bool) -> Result<(), String> {
-        self.update_tui_preferences(None, Some(enabled), None)
+        self.update_tui_preferences(None, Some(enabled), None, None)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn permission_mode(&self) -> Result<Option<blora_policy::PermissionMode>, String> {
+        self.tui_preferences()
+            .map(|preferences| {
+                preferences
+                    .permission_mode
+                    .as_deref()
+                    .and_then(blora_policy::PermissionMode::parse)
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_permission_mode(&self, mode: blora_policy::PermissionMode) -> Result<(), String> {
+        self.update_tui_preferences(None, None, None, Some(mode.as_str()))
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
@@ -111,10 +146,14 @@ mod tests {
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> String {
         let mut bytes = Vec::new();
-        while !bytes.ends_with(b"\r\n\r\n") {
+        let mut request_terminator_found = false;
+        while !request_terminator_found {
             let mut byte = [0u8; 1];
-            stream.read_exact(&mut byte).unwrap();
+            if stream.read_exact(&mut byte).is_err() {
+                break;
+            }
             bytes.push(byte[0]);
+            request_terminator_found = bytes.ends_with(b"\r\n\r\n");
         }
         let headers = String::from_utf8_lossy(&bytes);
         let body_len = headers
@@ -146,12 +185,12 @@ mod tests {
                 (
                     "GET /api/tui/preferences",
                     None,
-                    r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":4}"#,
+                    r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":4,"permission_mode":null}"#,
                 ),
                 (
                     "GET /api/tui/preferences",
                     None,
-                    r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":4}"#,
+                    r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":4,"permission_mode":null}"#,
                 ),
                 (
                     "POST /api/tui/preferences",
@@ -162,6 +201,16 @@ mod tests {
                     "POST /api/tui/preferences",
                     Some("message_roles"),
                     r#"{"reduce_motion":true,"message_roles":false,"onboarding_version":4}"#,
+                ),
+                (
+                    "GET /api/tui/preferences",
+                    None,
+                    r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":4}"#,
+                ),
+                (
+                    "POST /api/tui/preferences",
+                    Some("permission_mode"),
+                    r#"{"reduce_motion":true,"message_roles":false,"onboarding_version":4,"permission_mode":"auto"}"#,
                 ),
             ];
             for (path, changed_field, response) in cases {
@@ -185,10 +234,16 @@ mod tests {
                             assert!(body["reduce_motion"].is_null());
                             assert_eq!(body["message_roles"], false);
                         }
+                        "permission_mode" => {
+                            assert!(body["reduce_motion"].is_null());
+                            assert!(body["message_roles"].is_null());
+                            assert_eq!(body["permission_mode"], "auto");
+                        }
                         _ => unreachable!(),
                     }
                 }
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                stream.flush().unwrap();
             }
         });
         let client = crate::daemon_client::DaemonClient::connect_with_token(
@@ -200,6 +255,12 @@ mod tests {
         assert!(DisplayPreferencesBackend::message_roles(&client).unwrap());
         DisplayPreferencesBackend::set_reduce_motion(&client, true).unwrap();
         DisplayPreferencesBackend::set_message_roles(&client, false).unwrap();
+        assert_eq!(
+            DisplayPreferencesBackend::permission_mode(&client).unwrap(),
+            None
+        );
+        DisplayPreferencesBackend::set_permission_mode(&client, blora_policy::PermissionMode::Auto)
+            .unwrap();
         server.join().unwrap();
     }
 
@@ -208,6 +269,24 @@ mod tests {
         let runtime = blora_runtime::Runtime::new(SqliteStore::open_in_memory().unwrap());
         assert!(!DisplayPreferencesBackend::reduce_motion(&runtime).unwrap());
         assert!(DisplayPreferencesBackend::message_roles(&runtime).unwrap());
+        assert_eq!(
+            DisplayPreferencesBackend::permission_mode(&runtime).unwrap(),
+            None
+        );
+        DisplayPreferencesBackend::set_permission_mode(
+            &runtime,
+            blora_policy::PermissionMode::AutoEdit,
+        )
+        .unwrap();
+        assert_eq!(
+            DisplayPreferencesBackend::permission_mode(&runtime).unwrap(),
+            Some(blora_policy::PermissionMode::AutoEdit)
+        );
+        blora_runtime::Runtime::set_tui_permission_mode(&runtime, "not-a-mode").unwrap();
+        assert_eq!(
+            DisplayPreferencesBackend::permission_mode(&runtime).unwrap(),
+            None
+        );
         DisplayPreferencesBackend::set_reduce_motion(&runtime, true).unwrap();
         DisplayPreferencesBackend::set_message_roles(&runtime, false).unwrap();
         assert!(DisplayPreferencesBackend::reduce_motion(&runtime).unwrap());

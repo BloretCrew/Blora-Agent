@@ -360,23 +360,45 @@ fn control_owner_permissions_and_run_options_are_independent() {
     assert_eq!(panel.chat.as_ref().unwrap().permission(main), Yolo);
 }
 #[test]
-fn side_bypass_uses_shared_explicit_confirmation() {
-    use blora_policy::PermissionMode::{Ask, Yolo};
+fn side_bypass_applies_from_the_shared_permission_picker() {
+    use blora_policy::PermissionMode::{Ask, Auto, Yolo};
     let mut dialog = crate::view::PermissionDialog::new(Ask);
     let index = blora_policy::PermissionMode::ALL
         .iter()
         .position(|mode| *mode == Yolo)
         .unwrap();
-    assert_eq!(dialog.select(index), crate::view::PermissionAction::None);
-    assert!(dialog.confirm_bypass);
     assert_eq!(
-        dialog.key(KeyCode::Enter),
-        crate::view::PermissionAction::None
-    );
-    assert_eq!(
-        dialog.key(KeyCode::Char('y')),
+        dialog.select(index),
         crate::view::PermissionAction::Apply(Yolo)
     );
+    let mut panel = RightPanel::default();
+    let main_mode = Ask;
+    panel.chat = Some(crate::right_panel::SideChat::new(
+        blora_types::SessionId::generate(),
+        Path::new("/tmp"),
+    ));
+    panel.control_owner = ControlOwner::Side(panel.chat.as_ref().unwrap().id.clone());
+    let mut side_mode = Auto;
+    let mut confirmed = main_mode;
+    let mut picker = Some(crate::view::PermissionDialog::new(Auto));
+    let selected = blora_policy::PermissionMode::ALL
+        .iter()
+        .position(|mode| *mode == Yolo)
+        .unwrap();
+    let row = crate::view::Hit::PermissionRow(selected);
+    assert!(
+        crate::traffic_controls::handle_permission_picker(
+            crate::traffic_controls::PickerInput::Click(Some(&row)),
+            &mut picker,
+            &mut panel,
+            &mut side_mode,
+            &mut confirmed,
+        )
+        .is_some()
+    );
+    assert_eq!(side_mode, Auto);
+    assert_eq!(panel.control_chat().unwrap().permission(main_mode), Yolo);
+    assert_eq!(confirmed, main_mode);
 }
 #[test]
 fn tabs_deduplicate_and_chat_keeps_original_project_and_history() {

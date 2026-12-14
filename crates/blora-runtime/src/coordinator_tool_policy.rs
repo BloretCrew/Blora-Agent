@@ -197,9 +197,24 @@ impl Runtime {
                 call_id: Some(call.id.clone()),
             }),
         )?;
-        let read_only = self.host_tool(&call.name).map_or_else(|| ToolRegistry::is_read_only(&call.name), |tool| tool.read_only());
-        if backend.policy().mode() == PermissionMode::Plan && !read_only && !matches!(call.name.as_str(), "exit_plan_mode" | "ask_user" | "write_file" | "apply_patch" | "shell") {
-            self.record_tool_failure_output(session_id, run_id, turn_id, call, format!("{} blocked in plan mode",call.name))?;
+        let read_only = self.host_tool(&call.name).map_or_else(
+            || ToolRegistry::is_read_only(&call.name),
+            |tool| tool.read_only(),
+        );
+        if backend.policy().mode() == PermissionMode::Plan
+            && !read_only
+            && !matches!(
+                call.name.as_str(),
+                "exit_plan_mode" | "ask_user" | "write_file" | "apply_patch" | "shell"
+            )
+        {
+            self.record_tool_failure_output(
+                session_id,
+                run_id,
+                turn_id,
+                call,
+                format!("{} blocked in plan mode", call.name),
+            )?;
             return Ok(None);
         }
         if options.read_only && !read_only {
@@ -212,8 +227,16 @@ impl Runtime {
             )?;
             return Ok(None);
         }
-        if call.name == "shell" && arguments["cwd"].as_str().is_none_or(|s|s.trim().is_empty()) {
-            arguments["cwd"] = json!(self.show_session(session_id)?.shell_cwd.unwrap_or_else(|| ".".into()));
+        if call.name == "shell"
+            && arguments["cwd"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            arguments["cwd"] = json!(
+                self.show_session(session_id)?
+                    .shell_cwd
+                    .unwrap_or_else(|| ".".into())
+            );
         }
         let before = hooks::run_in(
             self.config.hooks_dir().as_deref(),
@@ -251,12 +274,12 @@ impl Runtime {
             )?;
             return Ok(None);
         }
-        if before.decision == HookDecision::Ask
-        {
+        if before.decision == HookDecision::Ask {
             let summary = format!("hook requested confirmation for {}", call.name);
             let allowed = options.interactive
-                && self
-                    .await_human(session_id, run_id, turn_id, &call.name, &summary, cancel)? && self.session_permission_mode(session_id,backend.policy().mode())? == backend.policy().mode();
+                && self.await_human(session_id, run_id, turn_id, &call.name, &summary, cancel)?
+                && self.session_permission_mode(session_id, backend.policy().mode())?
+                    == backend.policy().mode();
             if !allowed {
                 self.record_tool_failure_output(
                     session_id,

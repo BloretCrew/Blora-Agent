@@ -13,6 +13,7 @@ pub(super) struct TuiPreferencesBody {
     reduce_motion: Option<bool>,
     message_roles: Option<bool>,
     onboarding_version: Option<u32>,
+    permission_mode: Option<String>,
     workspace: Option<String>,
     provider: Option<String>,
     model: Option<String>,
@@ -49,6 +50,7 @@ fn preferences_json(
         "reduce_motion": state.runtime.tui_reduce_motion().map_err(ApiError::from)?,
         "message_roles": state.runtime.tui_message_roles().map_err(ApiError::from)?,
         "onboarding_version": state.runtime.tui_onboarding_version().map_err(ApiError::from)?,
+        "permission_mode": state.runtime.tui_permission_mode().map_err(ApiError::from)?,
         "workspace_provider": workspace_default.as_ref().map(|default| default.provider.clone()),
         "workspace_model": workspace_default.as_ref().map(|default| default.model.clone()),
     }))
@@ -85,6 +87,14 @@ pub(super) async fn update_tui_preferences(
         state
             .runtime
             .complete_tui_onboarding(version)
+            .map_err(ApiError::from)?;
+    }
+    if let Some(mode) = body.permission_mode {
+        let parsed = blora_runtime::PermissionMode::parse(&mode)
+            .ok_or_else(|| ApiError("unknown permission_mode".to_owned()))?;
+        state
+            .runtime
+            .set_tui_permission_mode(parsed.as_str())
             .map_err(ApiError::from)?;
     }
     let has_route_fields = body.provider.is_some() || body.model.is_some();

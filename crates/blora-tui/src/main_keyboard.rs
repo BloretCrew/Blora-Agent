@@ -42,6 +42,7 @@ pub(super) fn global_shortcut(
     top_dialog: Option<DialogId>,
     key: &KeyEvent,
     input: &str,
+    main_owner: bool,
 ) -> Option<GlobalShortcut> {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
         return (top_dialog.is_none()).then_some(GlobalShortcut::NewSession);
@@ -59,7 +60,9 @@ pub(super) fn global_shortcut(
     ) {
         return Some(GlobalShortcut::OpenSlashMenu);
     }
-    if input_routing::next_main_permission_mode(top_dialog, key, PermissionMode::Ask).is_some() {
+    if main_owner
+        && input_routing::next_main_permission_mode(top_dialog, key, PermissionMode::Ask).is_some()
+    {
         return Some(GlobalShortcut::NextPermissionMode);
     }
     None
@@ -790,7 +793,8 @@ mod tests {
             global_shortcut(
                 None,
                 &key(KeyCode::Char('n'), KeyModifiers::CONTROL),
-                "draft"
+                "draft",
+                true
             ),
             Some(GlobalShortcut::NewSession)
         );
@@ -798,12 +802,18 @@ mod tests {
             global_shortcut(
                 Some(DialogId::Settings),
                 &key(KeyCode::Char('n'), KeyModifiers::CONTROL),
-                "draft"
+                "draft",
+                true
             ),
             None
         );
         assert_eq!(
-            global_shortcut(None, &key(KeyCode::Char('p'), KeyModifiers::CONTROL), ""),
+            global_shortcut(
+                None,
+                &key(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                "",
+                true
+            ),
             Some(GlobalShortcut::OpenSlashMenu)
         );
 
@@ -816,7 +826,11 @@ mod tests {
             &mut permission,
             &mut status,
         ));
-        assert_ne!(permission, PermissionMode::Ask);
+        assert_eq!(permission, PermissionMode::Auto);
         assert!(!status.is_empty());
+        assert_eq!(
+            global_shortcut(None, &key(KeyCode::BackTab, KeyModifiers::SHIFT), "", false),
+            None
+        );
     }
 }

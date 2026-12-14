@@ -25,8 +25,8 @@ pub(crate) enum GithubCommands {
         /// Model written into the workflow.
         #[arg(long)]
         model: Option<String>,
-        /// Workflow permissions: default, acceptEdits, auto (risk review, not Full Access), plan, or bypassPermissions.
-        #[arg(long, default_value = "default")]
+        /// Workflow permissions: auto, acceptEdits, default, plan, or bypassPermissions.
+        #[arg(long, default_value = "auto")]
         permission: String,
         /// Comma-separated trigger phrases.
         #[arg(long, default_value = blora_github::DEFAULT_MENTIONS)]
@@ -111,7 +111,7 @@ pub fn run(
         .map_err(|err| format!("无法读取 {}：{err}", event_path.display()))?;
     let event_json: serde_json::Value =
         serde_json::from_str(&raw).map_err(|err| format!("GitHub 事件不是 JSON：{err}"))?;
-    let permission = env_nonempty("BLORA_GITHUB_PERMISSION").unwrap_or_else(|| "default".into());
+    let permission = env_nonempty("BLORA_GITHUB_PERMISSION").unwrap_or_else(|| "auto".into());
     crate::startup::parse_permission(&permission)?;
     let max_turns = env_nonempty("BLORA_GITHUB_MAX_TURNS")
         .as_deref()

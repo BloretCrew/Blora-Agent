@@ -34,6 +34,7 @@ impl DaemonClient {
         reduce_motion: Option<bool>,
         message_roles: Option<bool>,
         onboarding_version: Option<u32>,
+        permission_mode: Option<&str>,
     ) -> Result<TuiPreferences, DaemonClientError> {
         self.post_json(
             "/api/tui/preferences",
@@ -41,6 +42,7 @@ impl DaemonClient {
                 "reduce_motion": reduce_motion,
                 "message_roles": message_roles,
                 "onboarding_version": onboarding_version,
+                "permission_mode": permission_mode,
             }),
         )
     }

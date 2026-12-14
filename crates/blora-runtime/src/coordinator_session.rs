@@ -65,14 +65,16 @@ impl Runtime {
             .store
             .get_session_setting(session_id, "permission_mode")?
             .and_then(|value| PermissionMode::parse(&value))
-            .unwrap_or(PermissionMode::Ask);
+            .unwrap_or(PermissionMode::default());
         if from == to {
             return Ok(());
         }
         if to == PermissionMode::Plan {
-            self.store.set_session_setting(session_id,"permission.before_plan",from.as_str())?;
+            self.store
+                .set_session_setting(session_id, "permission.before_plan", from.as_str())?;
         }
-        self.store.set_session_setting(session_id, "permission_mode", to.as_str())?;
+        self.store
+            .set_session_setting(session_id, "permission_mode", to.as_str())?;
         self.emit(
             session_id,
             None,

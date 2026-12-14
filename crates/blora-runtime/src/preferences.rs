@@ -25,6 +25,14 @@ impl Runtime {
         self.store.set_tui_message_roles(enabled)
     }
 
+    pub fn tui_permission_mode(&self) -> Result<Option<String>> {
+        self.store.tui_permission_mode()
+    }
+
+    pub fn set_tui_permission_mode(&self, mode: &str) -> Result<()> {
+        self.store.set_tui_permission_mode(mode)
+    }
+
     pub fn tui_workspace_default(
         &self,
         workspace: &str,

@@ -477,6 +477,10 @@ mod tests {
                 Cli::try_parse_from(["blora", "--permission", name, "--print", "hello"]).unwrap();
             assert_eq!(cli.permission, Some(expected));
         }
+        assert_eq!(
+            blora_runtime::RunOptions::default().permission_mode(),
+            PermissionMode::Auto
+        );
     }
 
     #[test]

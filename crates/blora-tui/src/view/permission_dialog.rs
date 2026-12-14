@@ -9,7 +9,6 @@ use blora_policy::PermissionMode;
 #[derive(Clone, Debug)]
 pub struct PermissionDialog {
     pub selected: usize,
-    pub confirm_bypass: bool,
     pub fullscreen: bool,
     pub minimized: bool,
 }
@@ -23,34 +22,21 @@ pub enum PermissionAction {
 
 impl PermissionDialog {
     pub fn hover(&mut self, index: usize) {
-        if !self.minimized && !self.confirm_bypass && index < PermissionMode::ALL.len() {
+        if !self.minimized && index < PermissionMode::ALL.len() {
             self.selected = index;
         }
     }
 
-    pub fn bypass_warning() -> Self {
-        let mut dialog = Self::new(PermissionMode::Yolo);
-        dialog.confirm_bypass = true;
-        dialog
-    }
-
     pub fn select(&mut self, index: usize) -> PermissionAction {
-        if self.confirm_bypass || index >= PermissionMode::ALL.len() {
+        if index >= PermissionMode::ALL.len() {
             return PermissionAction::None;
         }
         self.selected = index;
-        let mode = PermissionMode::ALL[index];
-        if mode == PermissionMode::Yolo {
-            self.confirm_bypass = true;
-            PermissionAction::None
-        } else {
-            PermissionAction::Apply(mode)
-        }
+        PermissionAction::Apply(PermissionMode::ALL[index])
     }
 
     pub fn new(current: PermissionMode) -> Self {
         Self {
-            confirm_bypass: false,
             selected: PermissionMode::ALL
                 .iter()
                 .position(|mode| *mode == current)
@@ -70,13 +56,6 @@ impl PermissionDialog {
                 self.minimized = false;
             }
             return PermissionAction::None;
-        }
-        if self.confirm_bypass {
-            return match key {
-                KeyCode::Char('y') => PermissionAction::Apply(PermissionMode::Yolo),
-                KeyCode::Char('n') => PermissionAction::Close,
-                _ => PermissionAction::None,
-            };
         }
         match key {
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
@@ -104,11 +83,11 @@ pub(crate) fn permission_description(mode: PermissionMode) -> String {
         ),
         PermissionMode::Auto => (
             "permission.auto.description",
-            "允许工作区编辑；符合条件的操作独立审核，不确定时转人工确认",
+            "符合条件的本地测试/构建由独立审核器判断；不确定或审核器不可用时转人工",
         ),
         PermissionMode::Yolo => (
             "permission.bypass.description",
-            "跳过所有审批（含危险命令）；硬性网络与沙盒限制保留",
+            "跳过工具审批；硬性拒绝、网络开关与沙盒限制仍生效",
         ),
     };
     i18n::tr(key, fallback)
@@ -124,18 +103,7 @@ mod tests {
         for (index, mode) in PermissionMode::ALL.iter().enumerate() {
             let mut dialog = PermissionDialog::new(*mode);
             assert_eq!(dialog.selected, index);
-            if *mode == PermissionMode::Yolo {
-                assert_eq!(dialog.key(KeyCode::Enter), PermissionAction::None);
-                assert!(dialog.confirm_bypass);
-                assert_eq!(dialog.key(KeyCode::Enter), PermissionAction::None);
-                assert_eq!(dialog.select(index), PermissionAction::None);
-                assert_eq!(
-                    dialog.key(KeyCode::Char('y')),
-                    PermissionAction::Apply(*mode)
-                );
-            } else {
-                assert_eq!(dialog.key(KeyCode::Enter), PermissionAction::Apply(*mode));
-            }
+            assert_eq!(dialog.key(KeyCode::Enter), PermissionAction::Apply(*mode));
             assert_eq!(dialog.key(KeyCode::Esc), PermissionAction::Close);
             dialog.minimized = true;
             assert_eq!(dialog.key(KeyCode::Down), PermissionAction::None);
@@ -145,7 +113,13 @@ mod tests {
         }
         let mut dialog = PermissionDialog::new(PermissionMode::Ask);
         dialog.key(KeyCode::Up);
-        assert_eq!(dialog.selected, 0);
+        assert_eq!(
+            dialog.selected,
+            PermissionMode::ALL
+                .iter()
+                .position(|mode| *mode == PermissionMode::AutoEdit)
+                .unwrap()
+        );
         for _ in 0..10 {
             dialog.key(KeyCode::Down);
         }
@@ -153,40 +127,34 @@ mod tests {
     }
 
     #[test]
-    fn bypass_warning_rejects_enter_and_mouse_selection() {
-        let mut dialog = PermissionDialog::bypass_warning();
+    fn bypass_mode_applies_without_a_second_confirmation() {
+        let mut dialog = PermissionDialog::new(PermissionMode::Ask);
+        let bypass_index = PermissionDialog::new(PermissionMode::Yolo).selected;
         assert_eq!(
-            dialog.key(crossterm::event::KeyCode::Enter),
+            dialog.select(bypass_index),
+            PermissionAction::Apply(PermissionMode::Yolo)
+        );
+        assert_eq!(
+            dialog.key(crossterm::event::KeyCode::Char('y')),
             PermissionAction::None
         );
-        assert_eq!(
-            dialog.key(crossterm::event::KeyCode::Char('n')),
-            PermissionAction::Close
-        );
-        assert_eq!(dialog.select(0), PermissionAction::None);
     }
 
     #[test]
-    fn mouse_selection_uses_the_same_bypass_confirmation_gate() {
+    fn mouse_selection_applies_auto_plan_and_bypass_directly() {
         let mut dialog = PermissionDialog::new(PermissionMode::Ask);
-        for mode in [PermissionMode::Auto, PermissionMode::Plan] {
+        for mode in [
+            PermissionMode::Auto,
+            PermissionMode::Plan,
+            PermissionMode::Yolo,
+        ] {
             let index = PermissionDialog::new(mode).selected;
             assert_eq!(dialog.select(index), PermissionAction::Apply(mode));
         }
-        let mut bypass = PermissionDialog::new(PermissionMode::Ask);
-        assert_eq!(
-            bypass.select(PermissionDialog::new(PermissionMode::Yolo).selected),
-            PermissionAction::None
-        );
-        assert!(bypass.confirm_bypass);
-        assert_eq!(
-            bypass.key(crossterm::event::KeyCode::Char('y')),
-            PermissionAction::Apply(PermissionMode::Yolo)
-        );
     }
 
     #[test]
-    fn hover_selection_respects_minimize_confirmation_and_bounds() {
+    fn hover_selection_respects_minimize_and_bounds() {
         let mut dialog = PermissionDialog::new(PermissionMode::Ask);
         dialog.hover(0);
         assert_eq!(dialog.selected, 0);
@@ -194,11 +162,9 @@ mod tests {
         dialog.hover(1);
         assert_eq!(dialog.selected, 0);
         dialog.minimized = false;
-        dialog.confirm_bypass = true;
         dialog.hover(1);
-        assert_eq!(dialog.selected, 0);
-        dialog.confirm_bypass = false;
+        assert_eq!(dialog.selected, 1);
         dialog.hover(PermissionMode::ALL.len());
-        assert_eq!(dialog.selected, 0);
+        assert_eq!(dialog.selected, 1);
     }
 }

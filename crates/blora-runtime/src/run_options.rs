@@ -26,7 +26,7 @@ pub struct WorkspaceInfo {
 pub struct RunOptions {
     pub model: String,
     /// Legacy switch: `true` means [`PermissionMode::Yolo`] unless `permission`
-    /// is set explicitly.
+    /// is set explicitly. `false` falls through to [`PermissionMode::Auto`].
     pub auto_approve: bool,
     pub interactive: bool,
     pub max_turns: u32,
@@ -75,7 +75,7 @@ impl RunOptions {
     }
 
     /// Effective permission mode: explicit `permission` wins, then `read_only`
-    /// forces plan mode, then the legacy `auto_approve` flag.
+    /// forces plan mode, then the legacy `auto_approve` flag, otherwise auto.
     #[must_use]
     pub fn permission_mode(&self) -> PermissionMode {
         if let Some(mode) = self.permission {
@@ -87,7 +87,7 @@ impl RunOptions {
         if self.auto_approve {
             PermissionMode::Yolo
         } else {
-            PermissionMode::Ask
+            PermissionMode::default()
         }
     }
 }
@@ -150,6 +150,9 @@ mod tests {
             .permission_mode(),
             PermissionMode::Yolo
         );
-        assert_eq!(RunOptions::default().permission_mode(), PermissionMode::Ask);
+        assert_eq!(
+            RunOptions::default().permission_mode(),
+            PermissionMode::Auto
+        );
     }
 }

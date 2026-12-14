@@ -110,11 +110,12 @@ impl Runtime {
                 "mcp_list_resources" | "mcp_read_resource" | "mcp_list_prompts"
                 | "mcp_get_prompt" => self.mcp_tools(&call.name, &arguments, mcp),
                 name if name.starts_with("mcp__") => {
-                    backend.policy().require(backend.policy().mcp_server(name),name)?;
-                    mcp
-                    .ok_or_else(|| BloraError::Other("MCP client is not connected".to_owned()))
-                    .and_then(|client| client.call(name, &arguments))
-                },
+                    backend
+                        .policy()
+                        .require(backend.policy().mcp_server(name), name)?;
+                    mcp.ok_or_else(|| BloraError::Other("MCP client is not connected".to_owned()))
+                        .and_then(|client| client.call(name, &arguments))
+                }
                 name if name.starts_with("plugin__") => {
                     crate::plugins::execute(backend, plugins, name, &arguments)
                 }
@@ -206,7 +207,10 @@ impl Runtime {
             let mut allowed = true;
             if host.requires_approval() && options.permission_mode() != PermissionMode::Yolo {
                 let summary = format!("{} requires approval", call.name);
-                allowed = self.authorize_action(session_id,run_id,turn_id,call,&arguments,&summary,options,backend,cancel)?;
+                allowed = self.authorize_action(
+                    session_id, run_id, turn_id, call, &arguments, &summary, options, backend,
+                    cancel,
+                )?;
             }
             if allowed {
                 let context = KernelToolContext {
@@ -235,10 +239,14 @@ impl Runtime {
                 if (options.interactive || backend.policy().mode() == PermissionMode::Auto)
                     && !matches!(call.name.as_str(), "web_search" | "web_fetch") =>
             {
-                if self.authorize_action(session_id,run_id,turn_id,call,&arguments,&summary,options,backend,cancel)? {
+                if self.authorize_action(
+                    session_id, run_id, turn_id, call, &arguments, &summary, options, backend,
+                    cancel,
+                )? {
                     let granted = LocalBackend::new(backend.policy().granting(&summary))
                         .with_process_session(session_id)
-                        .with_isolation(backend.isolation()).with_pty_enabled(self.config.tool_services.pty_enabled);
+                        .with_isolation(backend.isolation())
+                        .with_pty_enabled(self.config.tool_services.pty_enabled);
                     execute(&granted)
                 } else {
                     Err(BloraError::Policy(summary))

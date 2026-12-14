@@ -24,16 +24,17 @@
 
 ## 权限模式
 
-`PermissionMode` 有四档，从严到松：
+`PermissionMode` 有五档，按用途区分如下：
 
 | 模式 | 文件写入 | 只读命令 | 改动状态的命令 | 危险命令 | 网络 |
 |---|---|---|---|---|---|
 | `plan` | 只允许 `.blora/plan.md`，其余 Deny | Allow | Deny | Deny | Deny |
-| `default`（默认） | Ask | Ask | Ask | Ask | `BLORA_NETWORK=1` 时 Ask |
-| `acceptEdits` | Allow（密钥文件仍 Ask） | Allow | Ask | Ask | `BLORA_NETWORK=1` 时 Ask |
-| `bypassPermissions` | Allow | Allow | Allow | Allow | `BLORA_NETWORK=1` 时 Allow |
+| `auto`（默认，自动模式） | 工作区编辑 Allow | Ask 规则交独立审核，审核器不处理时转人工 | Ask 规则只审核符合条件的本地测试/构建；其余转人工 | 按硬性策略拒绝或转人工，不自动放行 | 前台 Web 搜索/读取 Allow，Shell 网络仍受宿主策略约束 |
+| `acceptEdits`（允许编辑） | Allow（密钥文件仍 Ask） | Allow | Ask | Ask | 前台 Web 搜索/读取 Allow，Shell 网络仍受宿主策略约束 |
+| `default`（默认确认） | Ask | Ask | Ask | Ask | 前台 Web 搜索/读取 Ask，Shell 网络默认拒绝 |
+| `bypassPermissions`（全自动） | Allow | Allow | Allow | Allow | 前台 Web 搜索/读取 Allow，Shell 网络仍受宿主策略约束 |
 
-`--yes` 等价于 `--permission bypassPermissions`；`--permission` 显式指定时覆盖 `--yes`。Web API 通过请求体 `permission_mode` 指定。只读角色的子代理固定为 `plan`。运行时把模式写进 `run.created.permission_mode`、投影的 `permission_mode` 和 `<environment_context>`，让模型知道当前能做什么。用户批准一次后，重试用的 `Policy::granting()` 只把 Ask 变 Allow，Deny 仍是 Deny。
+`auto` 是新安装及未指定模式时的默认值。它不是全自动放行，符合条件的本地测试/构建命令交由独立审核器判断，不确定或审核器不可用时转人工，非交互 run 按无审批通道失败关闭。显式配置的会话模式优先于缺省值。`--yes` 等价于显式选择 `--permission bypassPermissions`；`--permission` 显式指定时覆盖 `--yes`。Web API 未指定模式时默认 `auto`，bypass 请求仍需 `confirmed: true`。只读角色的子代理固定为 `plan`。运行时把模式写进 `run.created.permission_mode`、投影的 `permission_mode` 和 `<environment_context>`，让模型知道当前能做什么。用户批准一次后，重试用的 `Policy::granting()` 只把 Ask 变 Allow，Deny 仍是 Deny。
 
 ### shell 命令分级
 
@@ -49,6 +50,6 @@
 
 结果只有 `allow`、`deny`、`ask`。默认 fail-closed。`tool-before` hook 返回 `ask` 时同样进入审批（bypassPermissions 跳过），返回 `block` 直接拒绝。
 
-能力：文件读取默认允许，`.env` / 密钥文件名需审批；网络默认拒绝（`BLORA_NETWORK=1` 后才 Ask/Allow）；Git commit/push/reset/clean/rebase/merge 为破坏性操作，按上表处理。审批事件记录 capability、摘要、决定和 `policy_version`（当前 3，跳过危险操作审批时递增）。单次 run 还受 turn 上限、`BLORA_MAX_TOKENS`、`BLORA_MAX_WALL_SECS`（默认 900）约束；后台任务另有 180 秒硬上限。
+能力：文件读取默认允许，`.env` / 密钥文件名需审批；Shell 网络默认拒绝（`BLORA_NETWORK=1` 后再按权限模式判定）；前台 web_search/web_fetch 默认启用并按上表判定，宿主可用 `BLORA_NETWORK=0` 硬性禁用；Git commit/push/reset/clean/rebase/merge 为破坏性操作，按上表处理。审批事件记录 capability、摘要、决定和 `policy_version`（当前 3，跳过危险操作审批时递增）。单次 run 还受 turn 上限、`BLORA_MAX_TOKENS`、`BLORA_MAX_WALL_SECS`（默认 900）约束；后台任务另有 180 秒硬上限。
 
-标准名称为 `default`、`acceptEdits`、`plan`、`bypassPermissions`；旧别名 `ask`、`auto-edit`、`yolo` 继续兼容。bypassPermissions 只跳过审批，不改变硬性 Deny、网络默认禁用、路径边界、沙盒或 hook block。TUI 进入绕过模式需要风险提示后的显式 `y` 确认；CLI/API 显式参数本身视为授权。
+标准名称为 `auto`、`acceptEdits`、`default`、`plan`、`bypassPermissions`；`auto` 是未指定模式时的新默认，对用户显示为“自动模式”，旧配置和 CLI 别名继续兼容。bypassPermissions 只跳过审批，不改变硬性 Deny、网络默认禁用、路径边界、沙盒或 hook block。TUI 中显式选择全自动后立即生效并显示一次风险提示，不再弹二次确认；CLI/API 的 bypass 仍要求显式参数，API 还要求 `confirmed: true`。

@@ -31,26 +31,57 @@ impl ReviewCounts {
 
 // Never forward code bodies, arbitrary tool payloads or compound shell input to the reviewer.
 fn reviewable(command: &str) -> bool {
-    if command.len() > 1024 || !command.bytes().all(|b| b.is_ascii_alphanumeric() || b" _-.".contains(&b)) {
+    if command.len() > 1024
+        || !command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" _-.".contains(&b))
+    {
         return false;
     }
     let words: Vec<_> = command.split_ascii_whitespace().collect();
-    matches!(words.as_slice(),
-        ["cargo", "test" | "check" | "build" | "clippy" | "fmt" | "bench", ..]
-        | ["npm" | "pnpm" | "yarn" | "bun", "test" | "build" | "lint", ..]
-        | ["npm" | "pnpm" | "yarn" | "bun", "run", "test" | "build" | "lint", ..]
-        | ["go", "test" | "build" | "vet", ..]
-        | ["pytest", ..] | ["python" | "python3", "-m", "pytest", ..])
-        && !command.contains("..") && !sensitive(command)
+    matches!(
+        words.as_slice(),
+        [
+            "cargo",
+            "test" | "check" | "build" | "clippy" | "fmt" | "bench",
+            ..
+        ] | [
+            "npm" | "pnpm" | "yarn" | "bun",
+            "test" | "build" | "lint",
+            ..
+        ] | [
+            "npm" | "pnpm" | "yarn" | "bun",
+            "run",
+            "test" | "build" | "lint",
+            ..
+        ] | ["go", "test" | "build" | "vet", ..]
+            | ["pytest", ..]
+            | ["python" | "python3", "-m", "pytest", ..]
+    ) && !command.contains("..")
+        && !sensitive(command)
 }
 
 fn sensitive(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    ["password", "secret", "token", "api_key", "api-key", "bearer ", "private key", "sk-", ".env", "credential"].iter().any(|key| lower.contains(key))
+    [
+        "password",
+        "secret",
+        "token",
+        "api_key",
+        "api-key",
+        "bearer ",
+        "private key",
+        "sk-",
+        ".env",
+        "credential",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
 }
 
 fn verdict(reply: Completion) -> ApprovalDecision {
-    if !reply.tool_calls.is_empty() || !matches!(reply.finish_reason.as_str(), "stop" | "end_turn") {
+    if !reply.tool_calls.is_empty() || !matches!(reply.finish_reason.as_str(), "stop" | "end_turn")
+    {
         return ApprovalDecision::AskUser;
     }
     match reply.text.trim() {
@@ -61,16 +92,47 @@ fn verdict(reply: Completion) -> ApprovalDecision {
 }
 
 impl Runtime {
-    fn independent_review(&self, owner: &SessionId, options: &RunOptions, command: &str, cwd: &str, cancel: &CancelToken) -> Option<ApprovalDecision> {
+    fn independent_review(
+        &self,
+        owner: &SessionId,
+        options: &RunOptions,
+        command: &str,
+        cwd: &str,
+        cancel: &CancelToken,
+    ) -> Option<ApprovalDecision> {
         let projection = self.show_session(owner).ok()?;
-        let user = projection.transcript.iter().rev().find_map(|item| match item {
-            blora_session::TranscriptItem::User {text, ..} => Some(text.as_str()),
-            _ => None,
-        })?;
-        if user.trim().is_empty() || user.len() > 8192 || sensitive(user) || sensitive(cwd) || cancel.is_cancelled() { return None; }
-        let requested = if options.provider.is_empty() { projection.provider.as_deref().unwrap_or_default() } else { &options.provider };
-        let provider = self.provider_chain(options, requested).ok()?.into_iter().next()?;
-        let model = config::resolve_run_model(options, &projection, provider.as_ref(), self.config.default_model());
+        let user = projection
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                blora_session::TranscriptItem::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })?;
+        if user.trim().is_empty()
+            || user.len() > 8192
+            || sensitive(user)
+            || sensitive(cwd)
+            || cancel.is_cancelled()
+        {
+            return None;
+        }
+        let requested = if options.provider.is_empty() {
+            projection.provider.as_deref().unwrap_or_default()
+        } else {
+            &options.provider
+        };
+        let provider = self
+            .provider_chain(options, requested)
+            .ok()?
+            .into_iter()
+            .next()?;
+        let model = config::resolve_run_model(
+            options,
+            &projection,
+            provider.as_ref(),
+            self.config.default_model(),
+        );
         let request = CompletionRequest {
             capabilities: provider.capabilities(&model), model,
             messages: vec![
@@ -81,10 +143,16 @@ impl Runtime {
         let token = cancel.child();
         let worker = token.clone();
         let (tx, rx) = sync_channel(1);
-        std::thread::Builder::new().name("blora-review".into()).spawn(move || {
-            let result = provider.complete(&request, &worker, &mut |_| Ok(())).ok().map(verdict);
-            let _ = tx.send(result);
-        }).ok()?;
+        std::thread::Builder::new()
+            .name("blora-review".into())
+            .spawn(move || {
+                let result = provider
+                    .complete(&request, &worker, &mut |_| Ok(()))
+                    .ok()
+                    .map(verdict);
+                let _ = tx.send(result);
+            })
+            .ok()?;
         let start = Instant::now();
         while !cancel.is_cancelled() && start.elapsed() < Duration::from_secs(15) {
             match rx.recv_timeout(Duration::from_millis(50)) {
@@ -98,49 +166,115 @@ impl Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn authorize_action(&self, session: &SessionId, run: &RunId, turn: &TurnId, call: &ToolCall, args: &Value, summary: &str, options: &RunOptions, backend: &LocalBackend, cancel: &CancelToken) -> Result<bool> {
+    pub(super) fn authorize_action(
+        &self,
+        session: &SessionId,
+        run: &RunId,
+        turn: &TurnId,
+        call: &ToolCall,
+        args: &Value,
+        summary: &str,
+        options: &RunOptions,
+        backend: &LocalBackend,
+        cancel: &CancelToken,
+    ) -> Result<bool> {
         let mode = backend.policy().mode();
         let auto = mode == PermissionMode::Auto;
         let command = args["command"].as_str().unwrap_or_default();
-        let eligible = call.name == "shell" && reviewable(command) && !args["background"].as_bool().unwrap_or_default() && !args["pty"].as_bool().unwrap_or_default() && backend.isolation() != blora_exec::Isolation::Remote;
+        let eligible = call.name == "shell"
+            && reviewable(command)
+            && !args["background"].as_bool().unwrap_or_default()
+            && !args["pty"].as_bool().unwrap_or_default()
+            && backend.isolation() != blora_exec::Isolation::Remote;
         let (owner, _) = self.approval_owner(session, "");
         let mut human = auto && !eligible;
         let mut decision = ApprovalDecision::AskUser;
         let mut source = "manual";
         let start = Instant::now();
-        if auto && eligible && matches!(self.config.callbacks.approval, ApprovalPolicy::Manual {..}) {
-            let paused = self.review_counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&owner).is_some_and(ReviewCounts::paused);
+        if auto
+            && eligible
+            && matches!(
+                self.config.callbacks.approval,
+                ApprovalPolicy::Manual { .. }
+            )
+        {
+            let paused = self
+                .review_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&owner)
+                .is_some_and(ReviewCounts::paused);
             if !paused {
                 source = "model";
                 let cwd = args["cwd"].as_str().unwrap_or(".");
-                decision = self.independent_review(&owner, options, command, cwd, cancel).unwrap_or(ApprovalDecision::AskUser);
-                let mut counters = self.review_counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                decision = self
+                    .independent_review(&owner, options, command, cwd, cancel)
+                    .unwrap_or(ApprovalDecision::AskUser);
+                let mut counters = self
+                    .review_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let counts = counters.entry(owner.clone()).or_default();
-                if counts.paused() { decision = ApprovalDecision::AskUser; }
+                if counts.paused() {
+                    decision = ApprovalDecision::AskUser;
+                }
                 counts.record(decision);
-                if counts.paused() { decision = ApprovalDecision::AskUser; }
-            } else { source = "limit"; }
+                if counts.paused() {
+                    decision = ApprovalDecision::AskUser;
+                }
+            } else {
+                source = "limit";
+            }
             human = decision == ApprovalDecision::AskUser;
         }
-        if cancel.is_cancelled() { return Err(BloraError::Cancelled); }
+        if cancel.is_cancelled() {
+            return Err(BloraError::Cancelled);
+        }
         if auto {
-            self.emit(session,Some(run),Some(turn), KnownPayload::PermissionReviewed(PermissionReviewed {
-                call_id: call.id.clone(), capability: call.name.clone(), source: source.into(),
-                decision: match decision { ApprovalDecision::Allow => "allow", ApprovalDecision::Deny => "deny", ApprovalDecision::AskUser => "ask" }.into(),
-                elapsed_ms: start.elapsed().as_millis() as u64,
-            }))?;
+            self.emit(
+                session,
+                Some(run),
+                Some(turn),
+                KnownPayload::PermissionReviewed(PermissionReviewed {
+                    call_id: call.id.clone(),
+                    capability: call.name.clone(),
+                    source: source.into(),
+                    decision: match decision {
+                        ApprovalDecision::Allow => "allow",
+                        ApprovalDecision::Deny => "deny",
+                        ApprovalDecision::AskUser => "ask",
+                    }
+                    .into(),
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                }),
+            )?;
         }
         let allowed = match decision {
             ApprovalDecision::Allow => true,
             ApprovalDecision::Deny => false,
-            ApprovalDecision::AskUser if !options.interactive => return Err(BloraError::ApprovalRequired(summary.into())),
-            ApprovalDecision::AskUser if human => self.await_human(session,run,turn,&call.name,summary,cancel)?,
-            ApprovalDecision::AskUser => self.await_approval(session,run,turn,&call.name,summary,cancel)?,
+            ApprovalDecision::AskUser if !options.interactive => {
+                return Err(BloraError::ApprovalRequired(summary.into()));
+            }
+            ApprovalDecision::AskUser if human => {
+                self.await_human(session, run, turn, &call.name, summary, cancel)?
+            }
+            ApprovalDecision::AskUser => {
+                self.await_approval(session, run, turn, &call.name, summary, cancel)?
+            }
         };
-        if cancel.is_cancelled() { return Err(BloraError::Cancelled); }
-        if self.session_permission_mode(session,mode)? != mode { return Err(BloraError::Policy("permissions changed during approval".into())); }
+        if cancel.is_cancelled() {
+            return Err(BloraError::Cancelled);
+        }
+        if self.session_permission_mode(session, mode)? != mode {
+            return Err(BloraError::Policy(
+                "permissions changed during approval".into(),
+            ));
+        }
         if human && allowed {
-            self.review_counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&owner);
+            self.review_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&owner);
         }
         Ok(allowed)
     }
@@ -152,12 +286,32 @@ mod tests {
     #[test]
     fn review_scope_and_limits() {
         assert!(reviewable("cargo test -p blora-policy"));
-        for cmd in ["cargo test && echo more", "npm run deploy", "git push", "cargo test\nls", "cargo test secret"] { assert!(!reviewable(cmd)); }
+        for cmd in [
+            "cargo test && echo more",
+            "npm run deploy",
+            "git push",
+            "cargo test\nls",
+            "cargo test secret",
+        ] {
+            assert!(!reviewable(cmd));
+        }
         let mut counts = ReviewCounts::default();
-        for _ in 0..17 {counts.record(ApprovalDecision::Deny); counts.record(ApprovalDecision::Allow);}
+        for _ in 0..17 {
+            counts.record(ApprovalDecision::Deny);
+            counts.record(ApprovalDecision::Allow);
+        }
         assert!(!counts.paused());
-        for _ in 0..3 {counts.record(ApprovalDecision::Deny);}
+        for _ in 0..3 {
+            counts.record(ApprovalDecision::Deny);
+        }
         assert!(counts.paused());
-        assert_eq!(verdict(Completion {text:"ALLOW".into(),finish_reason:"length".into(),..Default::default()}),ApprovalDecision::AskUser);
+        assert_eq!(
+            verdict(Completion {
+                text: "ALLOW".into(),
+                finish_reason: "length".into(),
+                ..Default::default()
+            }),
+            ApprovalDecision::AskUser
+        );
     }
 }

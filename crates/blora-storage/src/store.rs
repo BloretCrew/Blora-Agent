@@ -309,6 +309,13 @@ pub trait RuntimeStore: Send + Sync {
     fn take_steers(&self, session_id: &SessionId) -> Result<Vec<String>>;
     fn tui_message_roles(&self) -> Result<bool>;
     fn tui_reduce_motion(&self) -> Result<bool>;
+    fn tui_permission_mode(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn set_tui_permission_mode(&self, mode: &str) -> Result<()> {
+        let _ = mode;
+        Ok(())
+    }
     /// Provider/model remembered for new sessions in `workspace`.
     ///
     /// Defaulted so third-party `RuntimeStore` implementations (the SDK
@@ -951,6 +958,12 @@ impl RuntimeStore for SqliteStore {
     }
     fn tui_reduce_motion(&self) -> Result<bool> {
         SqliteStore::tui_reduce_motion(self)
+    }
+    fn tui_permission_mode(&self) -> Result<Option<String>> {
+        SqliteStore::tui_permission_mode(self)
+    }
+    fn set_tui_permission_mode(&self, mode: &str) -> Result<()> {
+        SqliteStore::set_tui_permission_mode(self, mode)
     }
     fn tui_workspace_default(&self, workspace: &str) -> Result<Option<WorkspaceDefault>> {
         SqliteStore::tui_workspace_default(self, workspace)

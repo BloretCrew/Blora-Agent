@@ -175,18 +175,28 @@ fn static_response(
     (headers, body).into_response()
 }
 
-fn bytes_response(request_headers: &HeaderMap, content_type: &'static str, body: &'static [u8]) -> Response {
+fn bytes_response(
+    request_headers: &HeaderMap,
+    content_type: &'static str,
+    body: &'static [u8],
+) -> Response {
     let etag = asset_etag(body);
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, must-revalidate"),
     );
-    headers.insert(header::ETAG, HeaderValue::from_str(&etag).expect("valid hex etag"));
+    headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag).expect("valid hex etag"),
+    );
     if request_headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|raw| raw.split(',').any(|tag| tag.trim() == etag || tag.trim() == "*"))
+        .is_some_and(|raw| {
+            raw.split(',')
+                .any(|tag| tag.trim() == etag || tag.trim() == "*")
+        })
     {
         return (StatusCode::NOT_MODIFIED, headers).into_response();
     }

@@ -788,7 +788,7 @@ impl RpcContext {
             auto_approve: false,
             interactive: true,
             can_ask: true,
-            permission: Some(requested_permission.unwrap_or_default()),
+            permission: Some(requested_permission.unwrap_or(PermissionMode::Auto)),
             recap,
             provider: requested_model.map_or_else(String::new, |_| "crewrouter".to_owned()),
             model: requested_model.unwrap_or_default().to_owned(),
@@ -898,7 +898,10 @@ impl RpcContext {
             Some("steer") | None => "steer",
             Some("follow_up") => "follow_up",
             Some(_) => {
-                return Err(("invalid_request", "mode must be steer or follow_up".to_owned()))
+                return Err((
+                    "invalid_request",
+                    "mode must be steer or follow_up".to_owned(),
+                ));
             }
         };
         let key = params

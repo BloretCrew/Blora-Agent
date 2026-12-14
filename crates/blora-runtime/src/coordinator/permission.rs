@@ -76,24 +76,46 @@ impl Runtime {
             .and_then(Value::as_str)
             .filter(|plan| !plan.trim().is_empty())
             .ok_or_else(|| BloraError::Other("exit_plan_mode needs a plan".to_owned()))?;
-        if plan.chars().count() > 200_000 { return Err(BloraError::Other("plan exceeds 200000 characters".into())); }
+        if plan.chars().count() > 200_000 {
+            return Err(BloraError::Other("plan exceeds 200000 characters".into()));
+        }
         backend.write_file(".blora/plan.md", plan)?;
         if !options.interactive || options.read_only {
-            return Ok("Plan saved. Remain in plan mode until the user changes permissions.".into());
+            return Ok(
+                "Plan saved. Remain in plan mode until the user changes permissions.".into(),
+            );
         }
         let restore = self
             .store
             .get_session_setting(session_id, "permission.before_plan")?
             .and_then(|value| PermissionMode::parse(&value))
-            .unwrap_or(PermissionMode::Ask);
-        let summary = format!("Approve .blora/plan.md and restore {}?\n{}", restore.as_str(), plan);
-        if !self.await_human(session_id,run_id,turn_id,"exit_plan_mode",&summary,cancel)? {
+            .unwrap_or(PermissionMode::default());
+        let summary = format!(
+            "Approve .blora/plan.md and restore {}?\n{}",
+            restore.as_str(),
+            plan
+        );
+        if !self.await_human(
+            session_id,
+            run_id,
+            turn_id,
+            "exit_plan_mode",
+            &summary,
+            cancel,
+        )? {
             return Err(BloraError::Policy("plan not approved".into()));
         }
-        if cancel.is_cancelled() || self.session_permission_mode(session_id, options.permission_mode())? != PermissionMode::Plan || backend.read_file(".blora/plan.md")? != plan {
-            return Err(BloraError::Policy("plan or permission changed during approval".into()));
+        if cancel.is_cancelled()
+            || self.session_permission_mode(session_id, options.permission_mode())?
+                != PermissionMode::Plan
+            || backend.read_file(".blora/plan.md")? != plan
+        {
+            return Err(BloraError::Policy(
+                "plan or permission changed during approval".into(),
+            ));
         }
-        self.store.set_session_setting(session_id, "permission_mode", restore.as_str())?;
+        self.store
+            .set_session_setting(session_id, "permission_mode", restore.as_str())?;
         self.emit(
             session_id,
             Some(run_id),
@@ -124,11 +146,20 @@ impl Runtime {
         session_id: &SessionId,
         fallback: PermissionMode,
     ) -> Result<PermissionMode> {
-        let mut mode = self.session_permission_setting(session_id)?.unwrap_or(fallback);
+        let mut mode = self
+            .session_permission_setting(session_id)?
+            .unwrap_or(fallback);
         let mut current = session_id.clone();
         for _ in 0..=crate::MAX_SUBAGENT_DEPTH {
-            let parent = self.subagent_owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&current).map(|(id,_)|id.clone());
-            let Some(parent) = parent else { break; };
+            let parent = self
+                .subagent_owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&current)
+                .map(|(id, _)| id.clone());
+            let Some(parent) = parent else {
+                break;
+            };
             if let Some(limit) = self.session_permission_setting(&parent)? {
                 mode = mode.restrict(limit);
             }
@@ -148,6 +179,7 @@ impl Runtime {
                 .with_network(self.config.network_allowed()),
         )
         .with_process_session(session_id)
-        .with_isolation(backend.isolation()).with_pty_enabled(self.config.tool_services.pty_enabled))
+        .with_isolation(backend.isolation())
+        .with_pty_enabled(self.config.tool_services.pty_enabled))
     }
 }

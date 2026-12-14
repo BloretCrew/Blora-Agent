@@ -275,6 +275,7 @@ mod tests {
             let options = RunOptions {
                 provider: "invalid-native-provider".into(),
                 model: "do-not-send".into(),
+                permission: Some(crate::PermissionMode::Ask),
                 ..Default::default()
             };
             runtime.queue_steer(&id, "queued-message").unwrap();

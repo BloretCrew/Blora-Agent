@@ -1377,6 +1377,14 @@ async fn interrupted_pending_approval_is_visible_but_cannot_be_resolved() {
     assert_eq!(status, 200, "{created}");
     let created: serde_json::Value = serde_json::from_str(&created).unwrap();
     let session_id = created["id"].as_str().unwrap().to_owned();
+    h.state
+        .runtime
+        .set_permission_mode(
+            &SessionId::parse(&session_id).unwrap(),
+            blora_runtime::PermissionMode::Ask,
+            "test",
+        )
+        .unwrap();
     let (accepted_status, _, accepted_body) = h
         .request(
             &format!("/api/sessions/{session_id}/runs"),
@@ -2395,6 +2403,7 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
     assert_eq!(initial["reduce_motion"], false);
     assert_eq!(initial["message_roles"], true);
     assert_eq!(initial["onboarding_version"], 0);
+    assert_eq!(initial["permission_mode"], serde_json::Value::Null);
 
     let (status, _, body) = harness
         .request(
@@ -2403,7 +2412,8 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
             Some(serde_json::json!({
                 "reduce_motion":true,
                 "message_roles":false,
-                "onboarding_version":2
+                "onboarding_version":2,
+                "permission_mode":"acceptEdits"
             })),
             "prefs-test-token",
         )
@@ -2413,6 +2423,7 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
     assert_eq!(updated["reduce_motion"], true);
     assert_eq!(updated["message_roles"], false);
     assert_eq!(updated["onboarding_version"], 2);
+    assert_eq!(updated["permission_mode"], "acceptEdits");
 
     let (status, _, body) = harness
         .request(
@@ -2427,6 +2438,16 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
     assert_eq!(unchanged["onboarding_version"], 2);
     assert_eq!(unchanged["reduce_motion"], true);
     assert_eq!(unchanged["message_roles"], false);
+    assert_eq!(unchanged["permission_mode"], "acceptEdits");
+    let (status, _, _) = harness
+        .request(
+            "/api/tui/preferences",
+            "",
+            Some(serde_json::json!({"permission_mode":"not-a-mode"})),
+            "prefs-test-token",
+        )
+        .await;
+    assert_eq!(status, 400);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

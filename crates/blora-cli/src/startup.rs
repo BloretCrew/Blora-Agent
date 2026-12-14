@@ -116,11 +116,11 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 pub(crate) fn parse_permission(text: &str) -> Result<PermissionMode, String> {
     let mode = PermissionMode::parse(text).ok_or_else(|| {
-        format!("expected default, acceptEdits, auto, plan, or bypassPermissions (got {text})")
+        format!("expected auto, acceptEdits, default, plan, or bypassPermissions (got {text})")
     })?;
     if mode == PermissionMode::Auto {
         eprintln!(
-            "Note: auto now means risk-based review, not Full Access. Use bypassPermissions only to explicitly skip approvals."
+            "Note: auto mode routes eligible actions to independent review and asks when uncertain."
         );
     }
     Ok(mode)

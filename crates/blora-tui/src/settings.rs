@@ -716,11 +716,10 @@ pub(super) fn apply_settings_row(
                 permission_mode.cycle()
             } else {
                 match permission_mode {
-                    PermissionMode::Ask => PermissionMode::Auto,
-                    PermissionMode::Auto => PermissionMode::AutoEdit,
-                    PermissionMode::AutoEdit | PermissionMode::Plan | PermissionMode::Yolo => {
-                        PermissionMode::Ask
-                    }
+                    PermissionMode::Auto => PermissionMode::Ask,
+                    PermissionMode::AutoEdit => PermissionMode::Auto,
+                    PermissionMode::Ask => PermissionMode::AutoEdit,
+                    PermissionMode::Plan | PermissionMode::Yolo => PermissionMode::Auto,
                 }
             };
         }
@@ -799,10 +798,10 @@ pub(super) fn apply_settings(
         },
         "auto" => match parse_setting_bool(value) {
             Some(false) => {
-                *permission_mode = PermissionMode::Ask;
+                *permission_mode = PermissionMode::Auto;
                 SlashOutcome::Status(i18n::permission_changed(*permission_mode))
             }
-            _ => SlashOutcome::Status("旧 auto 开关已停用；请使用 /settings permission=auto 自动审核，或 /yes 显式申请完全访问".to_owned()),
+            _ => SlashOutcome::Status("旧 auto 开关已停用；请使用 /settings permission=auto 自动模式，或 /yes 显式开启全自动".to_owned()),
         },
         "hide-tools" | "tools" => match parse_setting_bool(value) {
             Some(enabled) => {

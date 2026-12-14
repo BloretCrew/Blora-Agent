@@ -386,7 +386,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         "session",
     ),
     cmd("copy", &[], "", "Copy the last assistant reply", "session"),
-    cmd("queue", &[], "[edit ID text | cancel ID | promote ID | clear | resume]", "View or change pending messages (Alt+Enter queues a follow-up)", "run"),
+    cmd(
+        "queue",
+        &[],
+        "[edit ID text | cancel ID | promote ID | clear | resume]",
+        "View or change pending messages (Alt+Enter queues a follow-up)",
+        "run",
+    ),
     cmd("cancel", &["stop"], "", "Cancel the in-flight run", "run"),
     cmd(
         "steer",
@@ -399,22 +405,22 @@ pub const COMMANDS: &[SlashCommand] = &[
         "yes",
         &["yolo", "always-approve", "full-access"],
         "[on|off]",
-        "Request Full Access (bypassPermissions, requires confirmation), or restore default",
+        "显式启用全自动权限，或恢复自动模式",
         "run",
     ),
-    cmd("no", &[], "", "Restore default permission mode", "run"),
+    cmd("no", &[], "", "Restore automatic permission mode", "run"),
     cmd(
         "auto",
         &[],
         "[on|off]",
-        "Auto reviews actions by risk, asks when uncertain; no longer Full Access",
+        "自动模式审查符合条件的操作，不确定时转人工；全自动仍需显式选择",
         "run",
     ),
     cmd(
         "permissions",
         &["policy", "permission"],
         "[mode]",
-        "Show mode, network and isolation, or select default, acceptEdits, auto, plan or bypassPermissions",
+        "Show mode, network and isolation, or select auto, acceptEdits, default, plan or bypassPermissions",
         "run",
     ),
     cmd(
@@ -777,7 +783,7 @@ pub fn keymap_text() -> String {
     [
         "Enter          发送消息，或执行选中的斜杠命令",
         "Tab            补全选中的斜杠命令",
-        "Shift+Tab      default → acceptEdits → auto → default；/plan 独立切换计划，/yes 申请完全访问",
+        "Shift+Tab      自动模式 → 允许编辑 → 默认确认 → 自动模式；/plan 独立切换计划，/yes 显式开启全自动",
         "↑ / ↓          在命令菜单中移动（输入 / 后打开）",
         "Ctrl+P         打开命令菜单",
         "Esc            关闭命令菜单、面板或弹窗",
@@ -1095,8 +1101,8 @@ mod tests {
     fn aliases_are_discoverable() {
         assert_eq!(matches("/auto")[0].name, "auto");
         assert_eq!(matches("/full-access")[0].name, "yes");
-        assert!(help_text("auto").contains("no longer Full Access"));
-        assert!(keymap_text().contains("default → acceptEdits → auto → default"));
+        assert!(help_text("auto").contains("自动模式"));
+        assert!(keymap_text().contains("自动模式 → 允许编辑 → 默认确认 → 自动模式"));
         let found = matches("/yolo");
         assert_eq!(found[0].name, "yes");
         let found = matches("/q");

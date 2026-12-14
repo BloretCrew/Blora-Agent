@@ -252,6 +252,11 @@ CREATE TABLE IF NOT EXISTS tui_preferences (
     value INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tui_text_preferences (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tui_workspace_defaults (
     workspace TEXT PRIMARY KEY NOT NULL,
     provider TEXT NOT NULL,

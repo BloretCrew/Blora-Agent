@@ -122,6 +122,8 @@ pub struct TuiPreferences {
     pub workspace_provider: Option<String>,
     #[serde(default)]
     pub workspace_model: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
 }
 
 impl TuiPreferences {

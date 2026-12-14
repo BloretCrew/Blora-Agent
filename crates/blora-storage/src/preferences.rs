@@ -113,6 +113,29 @@ impl SqliteStore {
             .map_err(BloraError::storage)?;
         Ok(())
     }
+
+    pub fn tui_permission_mode(&self) -> Result<Option<String>> {
+        self.lock()
+            .query_row(
+                "SELECT value FROM tui_text_preferences WHERE key = 'permission-mode'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(BloraError::storage)
+    }
+
+    pub fn set_tui_permission_mode(&self, mode: &str) -> Result<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO tui_text_preferences (key, value) VALUES ('permission-mode', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [mode],
+            )
+            .map_err(BloraError::storage)?;
+        Ok(())
+    }
+
     pub fn tui_workspace_default(&self, workspace: &str) -> Result<Option<WorkspaceDefault>> {
         self.lock()
             .query_row(
@@ -228,6 +251,26 @@ mod tests {
             Some("second")
         );
     }
+    #[test]
+    fn permission_mode_preference_round_trips_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("permission.sqlite");
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.tui_permission_mode().unwrap(), None);
+        store.set_tui_permission_mode("auto").unwrap();
+        drop(store);
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            store.tui_permission_mode().unwrap().as_deref(),
+            Some("auto")
+        );
+        store.set_tui_permission_mode("acceptEdits").unwrap();
+        assert_eq!(
+            store.tui_permission_mode().unwrap().as_deref(),
+            Some("acceptEdits")
+        );
+    }
+
     #[test]
     fn message_roles_default_to_visible_and_survive_restart() {
         let dir = tempfile::tempdir().unwrap();
