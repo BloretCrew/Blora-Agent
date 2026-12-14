@@ -13,6 +13,7 @@ pub(super) struct TuiPreferencesBody {
     reduce_motion: Option<bool>,
     message_roles: Option<bool>,
     onboarding_version: Option<u32>,
+    #[serde(default)]
     permission_mode: Option<String>,
     workspace: Option<String>,
     provider: Option<String>,

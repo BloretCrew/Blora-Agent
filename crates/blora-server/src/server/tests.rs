@@ -2439,6 +2439,17 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
     assert_eq!(unchanged["reduce_motion"], true);
     assert_eq!(unchanged["message_roles"], false);
     assert_eq!(unchanged["permission_mode"], "acceptEdits");
+    let (status, _, body) = harness
+        .request(
+            "/api/tui/preferences",
+            "",
+            Some(serde_json::json!({"reduce_motion":false})),
+            "prefs-test-token",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let legacy_update: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(legacy_update["permission_mode"], "acceptEdits");
     let (status, _, _) = harness
         .request(
             "/api/tui/preferences",
