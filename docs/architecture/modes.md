@@ -59,7 +59,7 @@ Blora 的 Code、Work、Agent 三种模式共用一个 Runtime 和同一套事�
 - `web_fetch` 只抓取 http(s) 地址，HTML 转成可读文本。
   - 防护：拒绝私网、回环和链路本地地址，DNS 解析和每次重定向都会检查；最大 2 MB，超时 20 秒。
   - `BLORA_WEB_ALLOW_PRIVATE=1` 可以关闭私网拦截，只适合可信内网。
-- 前台联网搜索和网页读取在 auto / acceptEdits / bypassPermissions 下自动放行，default 模式逐次审批，plan 模式拒绝。`BLORA_NETWORK=0` 可由宿主硬性禁网，`BLORA_NETWORK=1` 只影响 Shell 网络命令，不是启用 web 工具的前置条件。后台联网仍须在联网设置中显式开启。
+- 前台联网搜索和网页读取按权限策略、网络宿主开关及 Web 域规则判定。Auto 模式在宿主允许联网且域规则允许时放行，未获准时进入审批；`BLORA_NETWORK=0` 可由宿主硬性禁网，`BLORA_NETWORK=1` 只影响 Shell 网络命令。后台联网仍须在联网设置中显式开启。
 - `read_document` 读取 `.pdf`（需要系统安装 `pdftotext`）、`.docx`、`.xlsx`、`.pptx`。Office 文件由内置的 zip 解析器加 `flate2` 解压读取，不依赖外部程序。
 
 ## 向用户提问
