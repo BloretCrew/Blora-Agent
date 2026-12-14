@@ -602,7 +602,7 @@ impl Runtime {
                     "approval required for {summary}. Approve interactively or configure the applicable permission before retrying."
                 );
                 self.record_tool_failure_output(session_id, run_id, turn_id, call, message)?;
-                if !options.interactive {
+                if !options.interactive && backend.policy().mode() != PermissionMode::Auto {
                     Err(BloraError::ApprovalRequired(summary))
                 } else {
                     Ok(())

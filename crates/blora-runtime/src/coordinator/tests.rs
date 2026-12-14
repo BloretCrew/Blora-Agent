@@ -3674,6 +3674,62 @@ fn auto_review_runs_with_the_existing_provider_configuration() {
 }
 
 #[test]
+fn noninteractive_auto_review_ask_does_not_stop_later_safe_tool_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.home = HomeMode::Disabled;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorded = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "reviewed-check",
+                "shell",
+                r#"{"command":"cargo test --help"}"#,
+            ),
+            text_reply("ASK", "stop"),
+            tool_reply(
+                "safe-write",
+                "write_file",
+                r#"{"path":"notes.txt","contents":"continued"}"#,
+            ),
+            text_reply("The check needs approval, and I saved the note.", "stop"),
+        ],
+        None,
+    );
+
+    runtime
+        .run(
+            &session,
+            "check the command and save a note",
+            &CancelToken::new(),
+            &RunOptions {
+                permission: Some(PermissionMode::Auto),
+                interactive: false,
+                recap: Some(false),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+        "continued"
+    );
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "permission.reviewed" && event.payload["decision"] == "ask"
+    }));
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.failed" && event.payload["call_id"] == "reviewed-check"
+    }));
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.completed" && event.payload["call_id"] == "safe-write"
+    }));
+    assert!(recorded.requests.lock().unwrap().len() >= 3);
+}
+
+#[test]
 fn update_plan_tool_emits_plan_updated() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
