@@ -115,10 +115,11 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
     record_migration(&tx, 24, &now)?;
     // The idempotent schema above creates web_access_settings for existing homes.
     record_migration(&tx, 25, &now)?;
-    // Legacy raw `auto` was a bypass alias. Never opt an old session into model review.
+    // Legacy raw `auto` was a bypass alias. Preserve the old session permission.
     for statement in [
-        "UPDATE session_settings SET value='default' WHERE key IN ('permission_mode','permission.before_plan') AND lower(trim(value))='auto'",
-        "UPDATE sessions SET permission_mode='default' WHERE lower(trim(permission_mode))='auto'",
+        "UPDATE session_settings SET value='bypassPermissions' WHERE key='permission_mode' AND lower(trim(value))='auto'",
+        "UPDATE session_settings SET value='default' WHERE key='permission.before_plan' AND lower(trim(value))='auto'",
+        "UPDATE sessions SET permission_mode='bypassPermissions' WHERE lower(trim(permission_mode))='auto'",
     ] {
         tx.execute(
             &format!(

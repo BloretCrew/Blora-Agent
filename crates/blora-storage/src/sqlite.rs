@@ -1264,6 +1264,73 @@ mod tests {
     }
 
     #[test]
+    fn migrates_legacy_auto_session_permissions_to_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations VALUES (25, 'legacy');
+                 CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, title TEXT, workspace_path TEXT NOT NULL,
+                    mode TEXT NOT NULL, status TEXT NOT NULL, parent_session_id TEXT,
+                    user_id TEXT, permission_mode TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE session_settings (
+                    session_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    PRIMARY KEY (session_id, key)
+                 );
+                 INSERT INTO sessions VALUES ('legacy-session', NULL, '/legacy', 'code', 'active', NULL, NULL, 'auto', 'now', 'now');
+                 INSERT INTO session_settings VALUES ('legacy-session', 'permission_mode', 'auto', 'now');
+                 INSERT INTO session_settings VALUES ('legacy-session', 'permission.before_plan', 'auto', 'now');",
+            )
+            .unwrap();
+        }
+
+        let migrated = SqliteStore::open(&path).unwrap();
+        let conn = migrated.lock();
+        let session_mode: String = conn
+            .query_row(
+                "SELECT permission_mode FROM sessions WHERE id='legacy-session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(session_mode, "bypassPermissions");
+        for key in ["permission_mode", "permission.before_plan"] {
+            let value: String = conn
+                .query_row(
+                    "SELECT value FROM session_settings WHERE session_id='legacy-session' AND key=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                value,
+                if key == "permission_mode" {
+                    "bypassPermissions"
+                } else {
+                    "default"
+                }
+            );
+        }
+        drop(conn);
+        drop(migrated);
+
+        let reopened = SqliteStore::open(&path).unwrap();
+        let conn = reopened.lock();
+        let session_mode: String = conn
+            .query_row(
+                "SELECT permission_mode FROM sessions WHERE id='legacy-session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(session_mode, "bypassPermissions");
+    }
+
+    #[test]
     fn recovery_reconciles_only_terminal_events_linked_to_the_request() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("state.sqlite");
