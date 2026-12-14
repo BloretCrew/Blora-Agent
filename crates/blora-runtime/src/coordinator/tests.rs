@@ -3195,6 +3195,19 @@ fn auto_uses_separate_tool_free_review_and_fails_closed() {
             .find(|e| e.event_type == "permission.reviewed")
             .unwrap();
         assert_eq!(reviewed.payload["decision"], expected);
+        assert_eq!(reviewed.payload["capability"], "shell");
+        assert_eq!(reviewed.payload["target"], "cargo test --help");
+        assert_eq!(reviewed.payload["rule_source"], "mode");
+        assert_eq!(reviewed.payload["rule_decision"], serde_json::Value::Null);
+        assert_eq!(reviewed.payload["execution_backend"], "local");
+        assert_eq!(
+            reviewed.payload["policy_version"],
+            blora_policy::POLICY_VERSION
+        );
+        assert_eq!(reviewed.payload["source"], "model");
+        if expected == "ask" {
+            assert_eq!(reviewed.payload["fallback_reason"], "reviewer_ask");
+        }
         assert_eq!(
             events.iter().any(|e| e.event_type == "tool.completed"),
             expected == "allow"

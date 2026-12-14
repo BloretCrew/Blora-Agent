@@ -124,7 +124,7 @@ GET    /ws
 
 `POST /api/sessions/:id/runs/:request_id/cancel` 在 run-admission 锁内同时检查请求 ledger 与该 session 的活动 cancel token：request 必须属于该 session；只有 ledger 状态为 `running` 且存在活动 run 时才取消。客户端不需要传 `run_id`，服务端从 ledger 解析。响应 `{cancelled:true,session_id,request_id,run_id}`，其中 `run_id` 可能为 `null`（登记后、`run.created` 落盘前）。活动期间重复取消同一 request 幂等；请求已终态时返回 HTTP 409 `conflict: run_not_active`；未知 request 返回 HTTP 404 `not_found: run_request_not_found`，不会静默成功。ledger 为 `interrupted`（包括登记后、RunId 尚未落盘的情况）时按未知/中断语义返回 409，不猜测、不改写历史。取消是协作式的：已经开始的 provider 请求或外部工具副作用不保证被撤销，调用方应检查响应与 canonical history。`POST /api/sessions/:id/cancel` 保留兼容，但它只取消当前活跃 run，不能定位历史 run；需要定位时使用 request-scoped 接口。
 
-`GET /api/approvals`（可带 `?session=`）每项返回 `{id,summary,status,session_id,run_id,capability}`；`run_id` 指向登记该审批的 canonical Run，父会话级审批可能为 `null`。session snapshot 的 `pending_input` 返回 `{request_id,question,options,questions,run_id}`，旧事件省略 `run_id`。审批 resolve 与 input answer 仍要求该 session 存在活动 run；run 已结束时返回 409。
+`GET /api/approvals`（可带 `?session=`）每项返回 `{id,summary,status,session_id,run_id,capability}`；`run_id` 指向登记该审批的 canonical Run，父会话级审批可能为 `null`。自动权限审查的结构化说明以 canonical `permission.reviewed` 事件发布在会话事件历史中，包含脱敏目标、规则来源/效果、判定来源、执行后端、回退原因、耗时和策略版本。可通过 `GET /api/sessions/:id/events/history?after=&limit=` 或 SSE `GET /api/sessions/:id/events` 按序号读取；字段缺省的旧事件继续兼容。session snapshot 的 `pending_input` 返回 `{request_id,question,options,questions,run_id}`，旧事件省略 `run_id`。审批 resolve 与 input answer 仍要求该 session 存在活动 run；run 已结束时返回 409。
 
 ### Interrupted run 的人工核对流程
 

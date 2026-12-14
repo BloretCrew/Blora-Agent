@@ -949,7 +949,7 @@ mod tests {
         let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
         for (command, expected) in [
             ("/auto", PermissionMode::Auto),
-            ("/auto off", PermissionMode::Auto),
+            ("/auto off", PermissionMode::AutoEdit),
             ("/plan", PermissionMode::Plan),
             ("/full-access", PermissionMode::Yolo),
             ("/permissions auto", PermissionMode::Auto),
@@ -973,6 +973,9 @@ mod tests {
             ),
         ] {
             let mut mode = PermissionMode::AutoEdit;
+            runtime
+                .set_tui_permission_mode(PermissionMode::AutoEdit.as_str())
+                .unwrap();
             let mut reduce_motion = false;
             let mut message_roles = true;
             let outcome = slash(crate::slash_commands::SlashContext {
@@ -1023,6 +1026,9 @@ mod tests {
             (PermissionMode::Yolo, PermissionMode::Auto),
         ] {
             let mut mode = initial;
+            runtime
+                .set_tui_permission_mode(PermissionMode::Auto.as_str())
+                .unwrap();
             apply_settings_row(
                 &runtime,
                 &mut false,

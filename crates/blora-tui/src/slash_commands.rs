@@ -58,7 +58,7 @@ pub(super) fn permission_command(
     name: &str,
     args: &str,
     mode: &mut PermissionMode,
-    _default_mode: PermissionMode,
+    default_mode: PermissionMode,
 ) -> Option<String> {
     let next = match name {
         "permissions" if !args.is_empty() => match PermissionMode::parse(args) {
@@ -78,7 +78,7 @@ pub(super) fn permission_command(
             } else {
                 return Some(format!("用法：/{name} [on|off]"));
             };
-            if enable { target } else { _default_mode }
+            if enable { target } else { default_mode }
         }
         "no" => PermissionMode::Auto,
         "permissions" => return None,
@@ -161,6 +161,11 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         }
     } else {
         right_session_default
+    };
+    let default_mode = if spec.name == "yes" && !args.is_empty() {
+        PermissionMode::Auto
+    } else {
+        default_mode
     };
     if let Some(status) = permission_command(spec.name, args, permission_mode, default_mode) {
         if main_permission_owner && *permission_mode != previous_permission {

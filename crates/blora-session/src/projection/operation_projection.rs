@@ -12,6 +12,36 @@ pub(super) fn apply_operation_event(
     payload: KnownPayload,
 ) -> Result<bool> {
     match payload {
+        KnownPayload::PermissionReviewed(reviewed) => {
+            let target = reviewed
+                .target
+                .as_deref()
+                .map(|target| format!("; target={target}"))
+                .unwrap_or_default();
+            let backend = reviewed
+                .execution_backend
+                .as_deref()
+                .map(|backend| format!("; execution={backend}"))
+                .unwrap_or_default();
+            let fallback = reviewed
+                .fallback_reason
+                .as_deref()
+                .map(|reason| format!("; fallback={reason}"))
+                .unwrap_or_default();
+            projection.transcript.push(TranscriptItem::System {
+                summary: format!(
+                    "permission reviewed: {} {} via {}{}{}{} (policy v{})",
+                    reviewed.capability,
+                    reviewed.decision,
+                    reviewed.source,
+                    target,
+                    backend,
+                    fallback,
+                    reviewed.policy_version
+                ),
+                event_id: event.event_id.clone(),
+            });
+        }
         KnownPayload::PermissionChanged(changed) => {
             projection.permission_mode = Some(changed.to.clone());
             projection.plan_mode = changed.to == "plan";

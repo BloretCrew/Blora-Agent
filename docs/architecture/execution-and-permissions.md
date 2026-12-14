@@ -50,7 +50,7 @@
 
 结果只有 `allow`、`deny`、`ask`。默认 fail-closed。`tool-before` hook 返回 `ask` 时同样进入审批（bypassPermissions 跳过），返回 `block` 直接拒绝。
 
-能力：文件读取默认允许，`.env` / 密钥文件名需审批；Shell 网络在 `BLORA_NETWORK=1` 后仍按权限模式判定；Web 搜索/读取受权限策略、网络宿主开关和域规则共同约束，`BLORA_NETWORK=0` 硬性禁网。Auto 下策略识别的高影响 shell 命令及外部控制工具需要人工确认，具体边界见策略实现。审批事件记录 capability、摘要、决定和 `policy_version`（当前 7）。单次 run 还受 turn 上限、`BLORA_MAX_TOKENS`、`BLORA_MAX_WALL_SECS`（默认 900）约束；后台任务另有 180 秒硬上限。
+能力：文件读取默认允许，`.env` / 密钥文件名需审批；Shell 网络在 `BLORA_NETWORK=1` 后仍按权限模式判定；Web 搜索/读取受权限策略、网络宿主开关和域规则共同约束，`BLORA_NETWORK=0` 硬性禁网。Auto 下策略识别的高影响 shell 命令及外部控制工具需要人工确认，具体边界见策略实现。自动审查产生 canonical `permission.reviewed` 事件，记录审查来源、决定、规则来源与命中效果、脱敏且限长的目标、执行后端、回退原因、耗时和策略版本。新字段可选，旧事件继续回放；会话 transcript 显示精简审查摘要，事件历史保留结构化详情。审批请求仍记录 capability、摘要和 `policy_version`（当前 7）。单次 run 还受 turn 上限、`BLORA_MAX_TOKENS`、`BLORA_MAX_WALL_SECS`（默认 900）约束；后台任务另有 180 秒硬上限。
 
 标准名称为 `auto`、`acceptEdits`、`default`、`plan`、`bypassPermissions`；`auto` 是未指定模式时的新默认，对用户显示为“自动模式”，旧配置和 CLI 别名继续兼容。bypassPermissions 只跳过审批，不改变硬性 Deny、网络默认禁用、路径边界、沙盒或 hook block。TUI 中显式选择全自动后立即生效并显示一次风险提示，不再弹二次确认；CLI/API 的 bypass 仍要求显式参数，API 还要求 `confirmed: true`。
 

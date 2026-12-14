@@ -44,6 +44,7 @@ pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) ->
             apply_session_event(projection, event, payload)?;
         }
         KnownPayload::PermissionChanged(_)
+        | KnownPayload::PermissionReviewed(_)
         | KnownPayload::PlanModeChanged(_)
         | KnownPayload::StructuredOutput(_)
         | KnownPayload::SessionCwdChanged(_)
@@ -82,7 +83,11 @@ pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) ->
         | KnownPayload::TaskWakeup(_)
         | KnownPayload::SubagentSpawned(_)
         | KnownPayload::SubagentResumed(_)
+        | KnownPayload::SubagentResumeFailed(_)
         | KnownPayload::SubagentMessage(_)
+        | KnownPayload::AgentMessageQueued(_)
+        | KnownPayload::AgentMessageDelivered(_)
+        | KnownPayload::AgentMessageRejected(_)
         | KnownPayload::SubagentCompleted(_)
         | KnownPayload::SubagentFailed(_) => {
             apply_work_event(projection, event, &payload);

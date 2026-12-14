@@ -239,6 +239,23 @@ pub struct PermissionReviewed {
     pub source: String,
     pub decision: String,
     pub elapsed_ms: u64,
+    /// A bounded, redacted description of the requested target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// `user`, `project`, `mode`, or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_source: Option<String>,
+    /// `allow`, `ask`, `deny`, or `none` for the matching explicit rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_decision: Option<String>,
+    /// The configured execution boundary, such as `local` or `bwrap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_backend: Option<String>,
+    /// Why model review was bypassed or fell back to human approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default = "default_policy_version")]
+    pub policy_version: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

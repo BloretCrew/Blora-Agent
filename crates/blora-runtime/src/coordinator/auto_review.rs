@@ -4,6 +4,7 @@
 use super::*;
 use crate::ApprovalDecision;
 use blora_events::PermissionReviewed;
+use blora_policy::{Action, Decision};
 use std::time::{Duration, Instant};
 
 pub(super) enum AuthorizationResult {
@@ -32,6 +33,73 @@ impl ReviewCounts {
             }
             ApprovalDecision::AskUser => {}
         }
+    }
+}
+
+fn audit_target(call: &ToolCall, args: &Value) -> Option<String> {
+    let target = match call.name.as_str() {
+        "shell" => args.get("command")?.as_str()?.to_owned(),
+        "write_file" | "apply_patch" | "read_file" | "view_image" => {
+            args.get("path")?.as_str()?.to_owned()
+        }
+        "web_search" | "web_fetch" => {
+            let url = args.get("url")?.as_str()?;
+            let parsed = url::Url::parse(url).ok()?;
+            parsed.host_str()?.to_owned()
+        }
+        _ => args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or(call.name.as_str())
+            .to_owned(),
+    };
+    if blora_policy::sensitive(&target) {
+        Some("[redacted sensitive target]".to_owned())
+    } else {
+        Some(target.chars().take(256).collect())
+    }
+}
+
+fn matching_rule_source(backend: &LocalBackend, action: &Action<'_>) -> (String, Option<Decision>) {
+    let project = backend.policy().project_rules().matching_effect(action);
+    let user = backend.policy().rules().matching_effect(action);
+    for effect in [
+        blora_policy::RuleEffect::Deny,
+        blora_policy::RuleEffect::Ask,
+        blora_policy::RuleEffect::Allow,
+    ] {
+        if user == Some(effect) {
+            return (
+                "user".to_owned(),
+                Some(match effect {
+                    blora_policy::RuleEffect::Deny => Decision::Deny,
+                    blora_policy::RuleEffect::Ask => Decision::Ask,
+                    blora_policy::RuleEffect::Allow => Decision::Allow,
+                }),
+            );
+        }
+        if project == Some(effect) {
+            return (
+                "project".to_owned(),
+                Some(match effect {
+                    blora_policy::RuleEffect::Deny => Decision::Deny,
+                    blora_policy::RuleEffect::Ask => Decision::Ask,
+                    blora_policy::RuleEffect::Allow => Decision::Allow,
+                }),
+            );
+        }
+    }
+    ("mode".to_owned(), None)
+}
+
+fn execution_backend_name(isolation: blora_exec::Isolation) -> &'static str {
+    match isolation {
+        blora_exec::Isolation::Local => "local",
+        blora_exec::Isolation::Sandbox => "sandbox",
+        blora_exec::Isolation::Bwrap => "bwrap",
+        blora_exec::Isolation::Container => "container",
+        blora_exec::Isolation::Pty => "pty",
+        blora_exec::Isolation::Remote => "remote",
     }
 }
 
@@ -145,10 +213,34 @@ impl Runtime {
             && !args["background"].as_bool().unwrap_or_default()
             && !args["pty"].as_bool().unwrap_or_default()
             && backend.isolation() != blora_exec::Isolation::Remote;
+        let paths = args
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(|path| backend.policy().action_paths(path).ok())
+            .unwrap_or_default();
+        let domain = args
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|url| url::Url::parse(url).ok())
+            .and_then(|url| url.host_str().map(str::to_owned));
+        let action = Action {
+            tool: Some(&call.name),
+            command: (call.name == "shell").then_some(command),
+            paths: &paths,
+            domain: domain.as_deref(),
+        };
+        let (rule_source, explicit_rule_decision) = matching_rule_source(backend, &action);
+        let rule_source = if auto { rule_source } else { "none".to_owned() };
+        let rule_decision = explicit_rule_decision.map(|decision| match decision {
+            Decision::Allow => "allow",
+            Decision::Ask => "ask",
+            Decision::Deny => "deny",
+        });
         let (owner, _) = self.approval_owner(session, "");
         let mut human = auto && !eligible;
         let mut decision = ApprovalDecision::AskUser;
         let mut source = "manual";
+        let mut fallback_reason = None;
         let start = Instant::now();
         if auto && eligible {
             let paused = self
@@ -160,23 +252,39 @@ impl Runtime {
             if !paused {
                 source = "model";
                 let cwd = args["cwd"].as_str().unwrap_or(".");
-                decision = self
-                    .independent_review(&owner, options, command, cwd, cancel)
-                    .unwrap_or(ApprovalDecision::AskUser);
+                decision = match self.independent_review(&owner, options, command, cwd, cancel) {
+                    Some(ApprovalDecision::Allow) => ApprovalDecision::Allow,
+                    Some(ApprovalDecision::Deny) => ApprovalDecision::Deny,
+                    Some(ApprovalDecision::AskUser) => {
+                        fallback_reason = Some("reviewer_ask".to_owned());
+                        ApprovalDecision::AskUser
+                    }
+                    None => {
+                        fallback_reason = Some("reviewer_unavailable_or_invalid".to_owned());
+                        ApprovalDecision::AskUser
+                    }
+                };
                 let mut counters = self
                     .review_counts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let counts = counters.entry(owner.clone()).or_default();
-                if counts.paused() {
-                    decision = ApprovalDecision::AskUser;
-                }
+                let paused_before_decision = counts.paused();
                 counts.record(decision);
                 if counts.paused() {
                     decision = ApprovalDecision::AskUser;
+                    fallback_reason = Some(
+                        if paused_before_decision {
+                            "review_budget_exhausted"
+                        } else {
+                            "review_deny_limit_reached"
+                        }
+                        .to_owned(),
+                    );
                 }
             } else {
                 source = "limit";
+                fallback_reason = Some("review_budget_exhausted".to_owned());
             }
             human = decision == ApprovalDecision::AskUser;
         }
@@ -199,6 +307,12 @@ impl Runtime {
                     }
                     .into(),
                     elapsed_ms: start.elapsed().as_millis() as u64,
+                    target: audit_target(call, args),
+                    rule_source: Some(rule_source),
+                    rule_decision: rule_decision.map(str::to_owned),
+                    execution_backend: Some(execution_backend_name(backend.isolation()).into()),
+                    fallback_reason: fallback_reason.clone(),
+                    policy_version: blora_policy::POLICY_VERSION,
                 }),
             )?;
         }
@@ -242,6 +356,40 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_target_is_bounded_and_redacts_sensitive_values() {
+        let shell = ToolCall {
+            id: "call".into(),
+            name: "shell".into(),
+            arguments: String::new(),
+        };
+        assert_eq!(
+            audit_target(&shell, &json!({"command": "cat .env"})).as_deref(),
+            Some("[redacted sensitive target]")
+        );
+        assert_eq!(
+            audit_target(&shell, &json!({"command": "x".repeat(300)}))
+                .unwrap()
+                .chars()
+                .count(),
+            256
+        );
+        let web = ToolCall {
+            id: "web".into(),
+            name: "web_fetch".into(),
+            arguments: String::new(),
+        };
+        assert_eq!(
+            audit_target(
+                &web,
+                &json!({"url": "https://docs.example.test/guide?token=secret"}),
+            )
+            .as_deref(),
+            Some("docs.example.test")
+        );
+    }
+
     #[test]
     fn review_scope_and_limits() {
         assert!(reviewable("cargo test -p blora-policy"));

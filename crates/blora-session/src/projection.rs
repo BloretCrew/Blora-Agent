@@ -108,7 +108,9 @@ mod tests {
     use crate::presentation::format_routing_switch;
     use crate::projection::transcript_projection::visible_user_input;
     use crate::rebuild;
-    use blora_events::{NewEvent, RunCreated, SessionCreated, UsageRecorded, UserInput};
+    use blora_events::{
+        NewEvent, PermissionReviewed, RunCreated, SessionCreated, UsageRecorded, UserInput,
+    };
     use blora_types::Mode;
     use blora_types::{RunId, SessionId};
 
@@ -148,6 +150,47 @@ mod tests {
         assert_eq!(projection.input_tokens, 150);
         assert_eq!(projection.output_tokens, 35);
         assert_eq!(projection.cached_tokens, 120);
+    }
+
+    #[test]
+    fn permission_review_is_visible_in_transcript_without_sensitive_body() {
+        let id = SessionId::generate();
+        let created = envelope(
+            &id,
+            1,
+            KnownPayload::SessionCreated(SessionCreated {
+                title: None,
+                workspace_path: "/tmp".into(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            }),
+        );
+        let review = envelope(
+            &id,
+            2,
+            KnownPayload::PermissionReviewed(PermissionReviewed {
+                call_id: "call".into(),
+                capability: "shell".into(),
+                source: "model".into(),
+                decision: "ask".into(),
+                elapsed_ms: 7,
+                target: Some("[redacted sensitive target]".into()),
+                rule_source: Some("mode".into()),
+                rule_decision: None,
+                execution_backend: Some("local".into()),
+                fallback_reason: Some("reviewer_ask".into()),
+                policy_version: 7,
+            }),
+        );
+        let projection = rebuild(&[created, review]).unwrap();
+        assert!(matches!(
+            projection.transcript.last(),
+            Some(TranscriptItem::System { summary, .. })
+                if summary.contains("permission reviewed: shell ask via model")
+                    && summary.contains("execution=local")
+                    && summary.contains("fallback=reviewer_ask")
+                    && !summary.contains("secret-value")
+        ));
     }
 
     #[test]

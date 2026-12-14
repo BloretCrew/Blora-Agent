@@ -353,6 +353,42 @@ impl RuleSet {
         Ok(())
     }
 
+    /// Return the highest-priority effect among rules that match this action.
+    pub fn matching_effect(&self, action: &Action<'_>) -> Option<RuleEffect> {
+        let mut asks = false;
+        let mut allows = false;
+        for rule in &self.rules {
+            let matches = match &rule.target {
+                RuleTarget::Tool(pattern) => {
+                    action.tool.is_some_and(|value| glob_match(pattern, value))
+                }
+                RuleTarget::Command(pattern) => action
+                    .command
+                    .is_some_and(|value| glob_match(pattern, value)),
+                RuleTarget::Path(pattern) => {
+                    action.paths.iter().any(|value| glob_match(pattern, value))
+                }
+                RuleTarget::Domain(pattern) => action
+                    .domain
+                    .is_some_and(|value| domain_match(pattern, value)),
+            };
+            if matches {
+                match rule.effect {
+                    RuleEffect::Deny => return Some(RuleEffect::Deny),
+                    RuleEffect::Ask => asks = true,
+                    RuleEffect::Allow => allows = true,
+                }
+            }
+        }
+        if asks {
+            Some(RuleEffect::Ask)
+        } else if allows {
+            Some(RuleEffect::Allow)
+        } else {
+            None
+        }
+    }
+
     pub fn effect(&self, action: &Action<'_>) -> Option<RuleEffect> {
         self.effect_with_floor(action, None)
     }
@@ -598,6 +634,30 @@ mod tests {
                 ..Action::default()
             }),
             Some(RuleEffect::Deny)
+        );
+    }
+
+    #[test]
+    fn matching_effect_reports_explicit_rule_priority() {
+        let rules = RuleSet {
+            version: 1,
+            rules: vec![
+                PermissionRule {
+                    effect: RuleEffect::Allow,
+                    target: RuleTarget::Command("cargo *".into()),
+                },
+                PermissionRule {
+                    effect: RuleEffect::Ask,
+                    target: RuleTarget::Command("cargo test *".into()),
+                },
+            ],
+        };
+        assert_eq!(
+            rules.matching_effect(&Action {
+                command: Some("cargo test -p crate"),
+                ..Action::default()
+            }),
+            Some(RuleEffect::Ask)
         );
     }
 
