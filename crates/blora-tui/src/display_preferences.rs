@@ -52,9 +52,14 @@ impl DisplayPreferencesBackend for blora_runtime::Runtime {
     }
 
     fn permission_mode(&self) -> Result<Option<blora_policy::PermissionMode>, String> {
-        blora_runtime::Runtime::tui_permission_mode(self)
-            .map(|value| value.and_then(|value| blora_policy::PermissionMode::parse(&value)))
-            .map_err(|error| error.to_string())
+        let stored =
+            blora_runtime::Runtime::tui_permission_mode(self).map_err(|error| error.to_string())?;
+        match stored {
+            Some(value) => blora_policy::PermissionMode::parse(&value)
+                .map(Some)
+                .ok_or_else(|| format!("unknown stored permission mode: {value}")),
+            None => Ok(None),
+        }
     }
 
     fn set_permission_mode(&self, mode: blora_policy::PermissionMode) -> Result<(), String> {
@@ -105,20 +110,26 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
     }
 
     fn permission_mode(&self) -> Result<Option<blora_policy::PermissionMode>, String> {
-        self.tui_preferences()
-            .map(|preferences| {
-                preferences
-                    .permission_mode
-                    .as_deref()
-                    .and_then(blora_policy::PermissionMode::parse)
-            })
-            .map_err(|error| error.to_string())
+        let stored = self
+            .tui_preferences()
+            .map_err(|error| error.to_string())?
+            .permission_mode;
+        match stored {
+            Some(value) => blora_policy::PermissionMode::parse(&value)
+                .map(Some)
+                .ok_or_else(|| format!("unknown stored permission mode: {value}")),
+            None => Ok(None),
+        }
     }
 
     fn set_permission_mode(&self, mode: blora_policy::PermissionMode) -> Result<(), String> {
-        self.update_tui_preferences(None, None, None, Some(mode.as_str()))
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        let preferences = self
+            .update_tui_preferences(None, None, None, Some(mode.as_str()))
+            .map_err(|error| error.to_string())?;
+        match preferences.permission_mode.as_deref() {
+            Some(saved) if blora_policy::PermissionMode::parse(saved) == Some(mode) => Ok(()),
+            _ => Err("daemon did not confirm the saved permission mode".to_owned()),
+        }
     }
 
     fn workspace_default(&self, workspace: &str) -> Result<Option<(String, String)>, String> {
@@ -210,7 +221,7 @@ mod tests {
                 (
                     "POST /api/tui/preferences",
                     Some("permission_mode"),
-                    r#"{"reduce_motion":true,"message_roles":false,"onboarding_version":4,"permission_mode":"auto"}"#,
+                    r#"{"reduce_motion":true,"message_roles":false,"onboarding_version":4}"#,
                 ),
             ];
             for (path, changed_field, response) in cases {
@@ -259,8 +270,13 @@ mod tests {
             DisplayPreferencesBackend::permission_mode(&client).unwrap(),
             None
         );
-        DisplayPreferencesBackend::set_permission_mode(&client, blora_policy::PermissionMode::Auto)
-            .unwrap();
+        assert!(
+            DisplayPreferencesBackend::set_permission_mode(
+                &client,
+                blora_policy::PermissionMode::Auto
+            )
+            .is_err()
+        );
         server.join().unwrap();
     }
 
@@ -283,14 +299,20 @@ mod tests {
             Some(blora_policy::PermissionMode::AutoEdit)
         );
         blora_runtime::Runtime::set_tui_permission_mode(&runtime, "not-a-mode").unwrap();
-        assert_eq!(
-            DisplayPreferencesBackend::permission_mode(&runtime).unwrap(),
-            None
-        );
+        assert!(DisplayPreferencesBackend::permission_mode(&runtime).is_err());
         DisplayPreferencesBackend::set_reduce_motion(&runtime, true).unwrap();
         DisplayPreferencesBackend::set_message_roles(&runtime, false).unwrap();
         assert!(DisplayPreferencesBackend::reduce_motion(&runtime).unwrap());
         assert!(!DisplayPreferencesBackend::message_roles(&runtime).unwrap());
+    }
+
+    #[test]
+    fn invalid_stored_permission_preference_returns_a_load_warning() {
+        let runtime = blora_runtime::Runtime::new(SqliteStore::open_in_memory().unwrap());
+        blora_runtime::Runtime::set_tui_permission_mode(&runtime, "corrupt-mode").unwrap();
+
+        let error = DisplayPreferencesBackend::permission_mode(&runtime).unwrap_err();
+        assert!(error.contains("corrupt-mode"));
     }
 
     #[test]

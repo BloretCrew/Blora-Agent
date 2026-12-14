@@ -172,6 +172,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_tui_preferences_requests_without_permission_mode_still_decode() {
+        let body: TuiPreferencesBody = serde_json::from_str(
+            r#"{"reduce_motion":true,"message_roles":false,"onboarding_version":2}"#,
+        )
+        .unwrap();
+        assert!(body.permission_mode.is_none());
+        assert_eq!(body.reduce_motion, Some(true));
+        assert_eq!(body.message_roles, Some(false));
+    }
+
+    #[test]
     fn workspace_keys_reject_empty_control_and_oversized_values() {
         assert_eq!(
             validate_workspace_key("  /work/project  ").ok().as_deref(),

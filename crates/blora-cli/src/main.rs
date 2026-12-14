@@ -684,7 +684,7 @@ mod tests {
                         ..
                     },
             }) => {
-                assert_eq!(permission, "default");
+                assert_eq!(permission, "auto");
                 assert!(force);
                 assert_eq!(provider.as_deref(), Some("openai"));
             }

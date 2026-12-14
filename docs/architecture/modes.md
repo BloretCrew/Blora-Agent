@@ -53,13 +53,13 @@ Blora 的 Code、Work、Agent 三种模式共用一个 Runtime 和同一套事�
 
 ## 联网与文档（Code、Work、Agent）
 
-- `web_search` 根据环境变量自动选择后端：`SEARXNG_URL`、`BRAVE_SEARCH_API_KEY`、`TAVILY_API_KEY`、`EXA_API_KEY`，按此顺序选第一个已配置的。也可以用 `BLORA_SEARCH_BACKEND` 强制指定后端。
+- `web_search` 自动优先选择已配置后端：`SEARXNG_URL`、`BRAVE_SEARCH_API_KEY`、`TAVILY_API_KEY`、`EXA_API_KEY`。都未配置时使用匿名 DuckDuckGo HTML 搜索，可用 `BLORA_SEARCH_BACKEND=duckduckgo` 固定选择。匿名服务可能限流或拒绝请求。
   - Blora 直接调用各服务公开的 HTTP 接口，没有引入任何 SDK。
-  - 都没有配置时，返回配置说明。
+  - 没有配置凭据时使用匿名 DuckDuckGo HTML 搜索。
 - `web_fetch` 只抓取 http(s) 地址，HTML 转成可读文本。
   - 防护：拒绝私网、回环和链路本地地址，DNS 解析和每次重定向都会检查；最大 2 MB，超时 20 秒。
   - `BLORA_WEB_ALLOW_PRIVATE=1` 可以关闭私网拦截，只适合可信内网。
-- 前台联网搜索和网页读取默认可用：auto / acceptEdits 按权限放行，default 模式逐次审批，plan 模式拒绝。`BLORA_NETWORK=0` 可由宿主硬性禁网，`BLORA_NETWORK=1` 只影响 Shell 网络命令，不是启用 web 工具的前置条件。后台联网仍须在联网设置中显式开启。
+- 前台联网搜索和网页读取在 auto / acceptEdits / bypassPermissions 下自动放行，default 模式逐次审批，plan 模式拒绝。`BLORA_NETWORK=0` 可由宿主硬性禁网，`BLORA_NETWORK=1` 只影响 Shell 网络命令，不是启用 web 工具的前置条件。后台联网仍须在联网设置中显式开启。
 - `read_document` 读取 `.pdf`（需要系统安装 `pdftotext`）、`.docx`、`.xlsx`、`.pptx`。Office 文件由内置的 zip 解析器加 `flate2` 解压读取，不依赖外部程序。
 
 ## 向用户提问
