@@ -656,16 +656,20 @@ mod tests {
     }
 
     #[test]
-    fn side_bypass_picker_never_changes_the_main_permission_or_confirmation_state() {
+    fn side_bypass_picker_keeps_main_permission_and_confirmation_separate() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
         let main_mode = PermissionMode::AutoEdit;
         let mut side_mode = main_mode;
         let mut panel = right_panel::RightPanel::default();
-        let side_id = blora_types::SessionId::generate();
-        panel.chat = Some(right_panel::SideChat::new(
-            side_id.clone(),
+        panel.open(
+            right_panel::Tab::Chat,
+            &runtime,
             std::path::Path::new("/tmp"),
-        ));
-        panel.control_owner = crate::right_panel::ControlOwner::Side(side_id.clone());
+        );
+        panel.inherit_controls(main_mode, "", "");
+        let side_id = panel.chat.as_ref().unwrap().id.clone();
+        panel.control_owner = crate::right_panel::ControlOwner::Side(side_id);
         let selected = PermissionMode::ALL
             .iter()
             .position(|mode| *mode == PermissionMode::Yolo)
@@ -867,7 +871,6 @@ mod tests {
         let mut dialog = Some(view::PermissionDialog::new(PermissionMode::Ask));
         let mut panel = right_panel::RightPanel::default();
         let mut permission = PermissionMode::Ask;
-        let mut confirmed = PermissionMode::Ask;
         let row = view::Hit::PermissionRow(
             PermissionMode::ALL
                 .iter()

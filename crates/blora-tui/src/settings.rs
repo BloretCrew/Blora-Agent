@@ -255,7 +255,6 @@ pub(super) fn handle_input(
     let Some(dialog) = slot.as_mut() else {
         return false;
     };
-    let previous_permission = *values.permission;
     match action.apply(dialog) {
         InputOutcome::Stay => {}
         InputOutcome::Close => *slot = None,
