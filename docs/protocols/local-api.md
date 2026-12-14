@@ -52,7 +52,7 @@ GET    /api/sessions/search?q=&limit=&cursor=  paginated transcript hits with op
 POST   /api/sessions/previews {"ids":["ses_…"]} batch latest-message previews and sequence numbers
 POST   /api/sessions
 GET    /api/sessions/:id
-POST   /api/sessions/:id/run         {"prompt", "permission_mode": "plan|default|acceptEdits|bypassPermissions", "attachments": [AttachmentRef], "output_schema": {...}, ...}
+POST   /api/sessions/:id/run         {"prompt", "permission_mode": "auto|acceptEdits|default|plan|bypassPermissions", "attachments": [AttachmentRef], "output_schema": {...}, ...} (permission_mode is optional and defaults to auto)
 POST   /api/sessions/:id/runs        asynchronous submission with stable request_id and nullable run_id
 GET    /api/sessions/:id/runs/:request_id
 POST   /api/sessions/:id/runs/:request_id/cancel  cancel only this request's active run
@@ -173,6 +173,7 @@ Loopback 地址不构成本机 API 普通 `/api` 的客户端授权边界；daem
 - `POST /api/agents/:id/steer` 返回 `queued: true` 和字符串 `message_id`。已请求取消或已结束的子代理返回 HTTP 409。执行结束前未被读取的插话不会进入下一次恢复的执行。
 - `POST /api/agents/:id/cancel` 返回 `agent_id`、`outcome` 和 `owner_online`。后者表示登记请求时记录的执行进程通过了存活检测，终态子代理返回 `false`。执行进程离线时，请求仍可写入持久存储。
 - `POST /api/agents/:id/resume` 返回 `agent_id`、`resumed: true` 和子会话的 `run_id`。父会话的 `subagent.resumed` 事件以 `child_run_id` 记录相同标识。历史事件可省略该字段。子代理控制接口用 404 表示 ID 不存在、403 表示无权限、409 表示状态或工作区冲突、429 表示并发额度耗尽、503 表示 daemon 正在停机、500 表示持久化故障。
+- `POST /api/agents/:id/messages` 接受 `message`、`message_id` 和可选 `delivery=queue|wake`。可选 `sender_session_id` 必须是目标 Agent 的 parent session，缺省时使用 parent session。`GET /api/agents/:id/messages` 支持 `status=pending|delivered|rejected|failed`、非负 `after` 和 `limit=1..100`，默认 50。Agent 消息另有独立幂等键，长度最多 20,000 字符，并在接收 Agent 的 turn 边界写入会话历史。
 - `POST /api/sessions/:id/harness`，请求 `{harness:"blora|claude-code|codex|grok-build|hermes-agent|openclaw|opencode|qwen-code|deepseek-harness"}` → 完整 SessionJson。运行中或 CLI 未安装拒绝。
 - `POST /api/sessions/:id/routing`，请求 `{provider:"供应商ID",model:"模型ID"}` → SessionJson。model 可省略默认空字符串；运行中及外部内核会话拒绝。
 - SessionJson 提供 `run_status`（string/null）、`harness`、`provider`（string/null）、`model`（string/null）、`external_model`（string/null）、`external_sessions`（`[{harness,external_session_id}]`）。daemon mode 另在当前 session 有 interrupted request 时提供可选 `interrupted_request_id` 与 `recovery_replacement_request_id`，供只读核对和 viewer 重启恢复已审计的 replacement ID；不存在时省略。外部内核实际模型以 `external_model` 为准，不能把原生 model 显示为实际模型。普通 Web 的 `run_status` 来自 `projection.runs.last().status`；daemon mode 对应 ledger RunRecord 的 interrupted 状态覆盖为 `interrupted`，在 request 登记与 `run.created` 间崩溃、无 RunId 时也会按最新 ledger 状态显示 interrupted。值为 `queued|running|waiting_approval|waiting_input|waiting_task|compacting|paused|completed|failed|cancelled|interrupted`；completed/failed/cancelled 是 canonical terminal run states，interrupted 表示结果未知且不代表仍有活动 run。

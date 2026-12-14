@@ -10,6 +10,7 @@ pub(crate) fn dispatch(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Commands::License
+        | Commands::Permissions { .. }
         | Commands::Web { .. }
         | Commands::Serve { .. }
         | Commands::Acp

@@ -108,16 +108,16 @@ impl Runtime {
         {
             return Err(BloraError::Other(format!("token budget exceeded ({used})")));
         }
-        let permission_mode = options
-            .permission
-            .or_else(|| {
-                self.store
-                    .get_session_setting(session_id, "permission_mode")
-                    .ok()
-                    .flatten()
-                    .and_then(|value| PermissionMode::parse(&value))
-            })
-            .unwrap_or_else(|| options.permission_mode());
+        let permission_mode = if let Some(explicit) = options.permission {
+            explicit
+        } else if let Some(saved) = self
+            .store
+            .get_session_setting(session_id, "permission_mode")?
+        {
+            PermissionMode::parse(&saved).unwrap_or(PermissionMode::Auto)
+        } else {
+            options.permission_mode()
+        };
         if let Some(explicit) = options.permission {
             if explicit == PermissionMode::Plan {
                 let previous = self
@@ -134,8 +134,38 @@ impl Runtime {
             self.store
                 .set_session_setting(session_id, "permission_mode", explicit.as_str())?;
         }
+        let mut permission_rules = (*self.permission_rules).clone();
+        let user_rules = if let Some(home) = self.config.home_directory() {
+            blora_policy::RuleSet::load_files(&[home.join("permissions.json")])
+        } else {
+            Ok(blora_policy::RuleSet::default())
+        }
+        .map_err(|error| BloraError::Policy(format!("cannot load permission rules: {error}")))?;
+        let project_path = Path::new(&workspace)
+            .join(".blora")
+            .join("permissions.json");
+        let project_rules =
+            blora_policy::RuleSet::load_files(&[project_path]).map_err(|error| {
+                BloraError::Policy(format!("cannot load permission rules: {error}"))
+            })?;
+        if project_rules.rules.iter().any(|rule| {
+            rule.effect == blora_policy::RuleEffect::Allow
+                || matches!(
+                    rule.target,
+                    blora_policy::RuleTarget::Tool(ref name)
+                        if name == "write_file" || name == "apply_patch"
+                )
+        }) {
+            return Err(BloraError::Policy(
+                "project permission rules may only ask or deny non-write tool targets".to_owned(),
+            ));
+        }
+        permission_rules.rules.extend(user_rules.rules);
+        permission_rules.validate().map_err(BloraError::Policy)?;
         let policy = Policy::with_mode(&exec_root, permission_mode)?
-            .with_network(self.config.network_allowed());
+            .with_network(self.config.network_allowed())
+            .with_rules(permission_rules)
+            .with_project_rules(project_rules);
         let backend = LocalBackend::new(policy)
             .with_process_session(session_id)
             .with_isolation(self.config.isolation)

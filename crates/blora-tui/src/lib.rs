@@ -225,11 +225,7 @@ fn run_main(
         ),
     };
     let mut last_main_permission_mode = permission_mode;
-    let mut confirmed_permission = if permission_mode == PermissionMode::Yolo {
-        PermissionMode::Auto
-    } else {
-        permission_mode
-    };
+    let mut confirmed_permission = permission_mode;
     let mut persisted_permission = permission_mode;
     let mut main_permission_dirty = false;
     let mut last_permission_save_error: Option<String> = None;
@@ -299,9 +295,6 @@ fn run_main(
             } else {
                 right_permission_mode
             };
-            if !main_owner {
-                confirmed_permission = main_mode;
-            }
             let entered_bypass = traffic_controls::prepare_loop_permission_state(
                 main_mode,
                 &mut confirmed_permission,
@@ -969,12 +962,12 @@ fn run_main(
                                 theme_dialog: &mut theme_dialog,
                                 connect_dialog: &mut connect_dialog,
                                 permission_dialog: &mut permission_dialog,
+                                display_preferences: preferences,
                                 harness_dialog: &mut harness_dialog,
                                 tool_dialog: &mut tool_dialog,
                                 tool_detail_dialog: &mut tool_detail_dialog,
                                 onboarding: &mut onboarding,
                                 logged_in,
-                                preferences: client.as_ref().expect("daemon client"),
                                 reduce_motion: &mut reduce_motion,
                                 message_roles: &mut message_roles,
                                 hide_tools: &mut hide_tools,
@@ -1109,17 +1102,26 @@ fn run_main(
                                     slash::open(&mut input, &mut slash_selected);
                                 }
                                 main_keyboard::GlobalShortcut::NextPermissionMode => {
-                                    let _ = main_keyboard::apply_global_shortcut(
-                                        action,
-                                        top_dialog,
-                                        &key,
-                                        if main_owner {
-                                            &mut permission_mode
-                                        } else {
-                                            &mut right_permission_mode
-                                        },
-                                        &mut status,
-                                    );
+                                    if main_owner {
+                                        let _ =
+                                            main_keyboard::apply_global_shortcut_with_preferences(
+                                                action,
+                                                top_dialog,
+                                                &key,
+                                                &mut permission_mode,
+                                                &mut confirmed_permission,
+                                                preferences,
+                                                &mut status,
+                                            );
+                                    } else {
+                                        let _ = main_keyboard::apply_right_permission_shortcut(
+                                            action,
+                                            top_dialog,
+                                            &key,
+                                            &mut right_permission_mode,
+                                            &mut status,
+                                        );
+                                    }
                                 }
                                 main_keyboard::GlobalShortcut::ToggleInfoPanel => {
                                     let (w, h) = crossterm::terminal::size().unwrap_or((124, 24));
@@ -1200,6 +1202,8 @@ fn run_main(
                                 git_status: &mut git_status,
                                 git_file_click: &mut git_file_click,
                                 question_frame: &question_frame,
+                                display_preferences: preferences,
+                                main_permission_owner: main_owner,
                             },
                         }) {
                             main_keyboard::KeyboardOutcome::Consumed => {}
@@ -1367,6 +1371,8 @@ fn run_main(
                                         provider: &mut provider_override,
                                         picker_backend,
                                     },
+                                    main_permission_owner: main_owner,
+                                    display_preferences: preferences,
                                     tool_summary_click: &mut tool_summary_click,
                                     transcript_selection: &mut transcript_selection,
                                     question: &mut question_dialog,
@@ -1453,6 +1459,7 @@ fn run_main(
                                 } else {
                                     &mut right_permission_mode
                                 },
+                                main_permission_owner: main_owner,
                                 sessions: &mut sessions,
                                 index: &mut index,
                                 workspace: &active_workspace,

@@ -14,6 +14,7 @@ mod daemon_session_commands;
 mod github;
 mod memory_commands;
 mod output;
+mod permission_commands;
 mod plugin_commands;
 mod port_conflict;
 mod run_commands;

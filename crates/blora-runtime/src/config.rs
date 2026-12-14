@@ -353,6 +353,32 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// Files that may provide explicit permissions. User rules load before
+    /// project rules, with conflicts resolved by deny > ask > allow.
+    #[must_use]
+    pub fn permission_rule_paths(&self, workspace: &std::path::Path) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(home) = self.home_directory() {
+            paths.push(home.join("permissions.json"));
+        }
+        paths.push(workspace.join(".blora").join("permissions.json"));
+        paths
+    }
+
+    #[must_use]
+    pub fn home_directory(&self) -> Option<PathBuf> {
+        match &self.home {
+            HomeMode::Disabled => None,
+            HomeMode::Explicit(path) => Some(path.clone()),
+            HomeMode::EnvironmentDefault if self.inherit_env => std::env::var_os("BLORA_HOME")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".blora"))
+                }),
+            HomeMode::EnvironmentDefault => None,
+        }
+    }
+
     /// Historical behavior: exactly what the CLI, TUI, and web server do.
     #[must_use]
     pub fn legacy() -> Self {

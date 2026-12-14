@@ -183,6 +183,6 @@ pub fn permission_changed(mode: blora_policy::PermissionMode) -> String {
 pub(super) fn auto_migration_hint() -> String {
     tr(
         "permission.auto.migration",
-        "安全操作由审核器判断；不确定时转人工",
+        "工作区编辑和前台联网工具按策略放行；其余操作按范围审查或请求人工审批",
     )
 }

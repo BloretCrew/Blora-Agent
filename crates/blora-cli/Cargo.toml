@@ -15,6 +15,7 @@ path = "src/main.rs"
 blora-crewrouter.workspace = true
 blora-github.workspace = true
 blora-runtime.workspace = true
+blora-policy.workspace = true
 blora-sdk-protocol.workspace = true
 blora-server.workspace = true
 blora-session.workspace = true

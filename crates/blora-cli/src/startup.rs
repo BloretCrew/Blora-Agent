@@ -8,8 +8,8 @@ use crate::session_commands::SessionCommands;
 use crate::state_commands::{open_store, resolve_home};
 use crate::{
     acp, command_dispatch, connect_commands, daemon_commands, daemon_session_commands, github,
-    memory_commands, plugin_commands, run_commands, session_commands, state_commands, tui_commands,
-    usage_commands, user_commands, web_service,
+    memory_commands, permission_commands, plugin_commands, run_commands, session_commands,
+    state_commands, tui_commands, usage_commands, user_commands, web_service,
 };
 use blora_runtime::PermissionMode;
 
@@ -30,6 +30,10 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => {
             let home = resolve_home(cli.home.as_deref())?;
             tui_commands::run(&home, cli.workspace.as_deref(), None)
+        }
+        Some(Commands::Permissions { command }) => {
+            let home = resolve_home(cli.home.as_deref())?;
+            permission_commands::dispatch(&home, command)
         }
         Some(Commands::Daemon { command }) => {
             daemon_commands::dispatch(cli.home.as_deref(), cli.workspace.as_deref(), command)
@@ -115,13 +119,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 pub(crate) fn parse_permission(text: &str) -> Result<PermissionMode, String> {
-    let mode = PermissionMode::parse(text).ok_or_else(|| {
+    PermissionMode::parse(text).ok_or_else(|| {
         format!("expected auto, acceptEdits, default, plan, or bypassPermissions (got {text})")
-    })?;
-    if mode == PermissionMode::Auto {
-        eprintln!(
-            "Note: auto mode routes eligible actions to independent review and asks when uncertain."
-        );
-    }
-    Ok(mode)
+    })
 }

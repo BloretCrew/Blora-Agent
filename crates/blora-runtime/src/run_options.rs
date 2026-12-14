@@ -154,5 +154,14 @@ mod tests {
             RunOptions::default().permission_mode(),
             PermissionMode::Auto
         );
+        assert_eq!(
+            RunOptions {
+                auto_approve: false,
+                permission: None,
+                ..RunOptions::default()
+            }
+            .permission_mode(),
+            PermissionMode::Auto
+        );
     }
 }

@@ -462,13 +462,7 @@ pub const COMMANDS: &[SlashCommand] = &[
         "Open a new Imagine session for image generation",
         "session",
     ),
-    cmd(
-        "plan",
-        &[],
-        "[on|off]",
-        "Toggle read-only Plan independently of Shift+Tab",
-        "run",
-    ),
+    cmd("plan", &[], "[on|off]", "Toggle read-only Plan mode", "run"),
     cmd("exec", &["sandbox"], "", "Show BLORA_EXEC isolation", "run"),
     cmd("worktree", &[], "", "Show worktree execution flag", "run"),
     cmd("tasks", &[], "", "List background tasks", "work"),
@@ -783,7 +777,7 @@ pub fn keymap_text() -> String {
     [
         "Enter          发送消息，或执行选中的斜杠命令",
         "Tab            补全选中的斜杠命令",
-        "Shift+Tab      自动模式 → 允许编辑 → 默认确认 → 自动模式；/plan 独立切换计划，/yes 显式开启全自动",
+        "Shift+Tab      自动模式 → 允许编辑 → 默认确认 → 计划（只读） → 全自动 → 自动模式",
         "↑ / ↓          在命令菜单中移动（输入 / 后打开）",
         "Ctrl+P         打开命令菜单",
         "Esc            关闭命令菜单、面板或弹窗",
@@ -1102,7 +1096,10 @@ mod tests {
         assert_eq!(matches("/auto")[0].name, "auto");
         assert_eq!(matches("/full-access")[0].name, "yes");
         assert!(help_text("auto").contains("自动模式"));
-        assert!(keymap_text().contains("自动模式 → 允许编辑 → 默认确认 → 自动模式"));
+        assert!(
+            keymap_text()
+                .contains("自动模式 → 允许编辑 → 默认确认 → 计划（只读） → 全自动 → 自动模式")
+        );
         let found = matches("/yolo");
         assert_eq!(found[0].name, "yes");
         let found = matches("/q");

@@ -87,6 +87,11 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
+    /// Inspect or edit deterministic permission rules in the user config.
+    Permissions {
+        #[command(subcommand)]
+        command: PermissionCommands,
+    },
     /// Print license information.
     License,
     /// Session commands.
@@ -212,6 +217,20 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: ConnectCommands,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PermissionCommands {
+    /// List configured rules.
+    List,
+    /// Add an allow, ask, or deny rule for a tool, command, path, or domain.
+    Add {
+        effect: String,
+        kind: String,
+        pattern: String,
+    },
+    /// Remove a rule by its zero-based list index.
+    Remove { index: usize },
 }
 
 #[derive(Debug, Subcommand)]

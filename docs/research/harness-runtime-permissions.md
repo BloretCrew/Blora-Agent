@@ -1,8 +1,8 @@
 # Agent 运行权限：八个 harness 的差异与 Blora 改造建议
 
-2026-12-12 · 静态源码对照与设计建议，不是已实现的功能。Blora 基于 `703ba2d` 加调研时工作区，特别是 Web 权限相关代码尚有未提交改动。外部路径相对 `materials/`，仅描述本地快照；不运行第三方代码，不把产品名称当成版本保证。
+2026-12-12 · 静态源码对照与设计建议，不是已实现的功能。Blora 基于 `703ba2d` 加调研时工作区，特别是 Web 权限相关代码尚有未提交改动。外部路径相对 `materials/`，仅描述本地快照；不运行第三方代码，不把产品名称当成版本保证。后续 Blora 权限设计与实施记录见 `docs/plans/blora-permission-model.md`。
 
-**结论：先把「能做什么」「谁能批准」「实际在哪执行」拆开，再加自动审核。** 用户选择少弹窗不代表同意在宿主机执行任意代码；批准一次工具也不代表批准工具内部的所有操作。建议先解决 Plan 退出、授权作用域和执行隔离，再把独立审核接到剩余的询问上。保留普通模式作为默认值。
+**当时的结论：先把「能做什么」「谁能批准」「实际在哪执行」拆开，再加自动审核。** 用户选择少弹窗不代表同意在宿主机执行任意代码；批准一次工具也不代表批准工具内部的所有操作。当前实施以 Auto 为未指定模式时的默认，继续保留 Plan、单次授权和执行隔离边界。
 
 ## 横向对照
 
@@ -10,7 +10,7 @@
 
 ### Claude Code：Auto 审查的是上下文中的动作，不是跳过权限
 
-**现行文档**：[Auto mode 配置](https://code.claude.com/docs/en/auto-mode-config) 与 [Permission modes](https://code.claude.com/docs/en/permission-modes)。注意两层规则不是同一种语言：
+**调研时的现行文档**：[Auto mode 配置](https://code.claude.com/docs/en/auto-mode-config) 与 [Permission modes](https://code.claude.com/docs/en/permission-modes)。注意两层规则不是同一种语言：
 
 - 工具权限规则先判定，`permissions.deny` 硬拦，内容型 `permissions.ask` 默认仍询问。分类器中的 `hard_deny` 不可豁免，`soft_deny` 可由明确具体的用户授权或 `allow` 豁免；`environment` 描述可信环境。自然语言规则不是操作系统强制限制。默认信任范围包含工作目录和仓库已配置的远端，不能把它理解成默认禁止向主分支推送。
 - 自动审核配置读用户、托管和显式 settings/SDK 来源，不接受仓库项目及项目本地设置放宽。四组列表自定义时要用 `"$defaults"` 保留相应默认项。`classifyAllShell` 可让原本窄范围免审的 Shell 操作也送审。`claude auto-mode defaults` 与 `claude auto-mode config` 可对照默认值与生效配置，但不能据此看到所有服务端规则。
@@ -87,7 +87,7 @@
 | `code_exec`、桌面控制、进程控制策略 | 询问 | 放行 | 拒绝 | 放行 |
 | Web 工具，宿主未设、无偏好、普通前台 | 询问 | 询问 | 拒绝 | 询问 |
 
-1. **模式名称与实际决策。** `crates/blora-policy/src/lib.rs:58,74,92` 的 `auto` 是 Yolo 的别名，不是自动审核；Shift+Tab 不循环到 Yolo。`default` 描述只提变更命令，但测试要求 `ls` 也问。`acceptEdits` 的 `external_control()` 远超文件编辑。`classify_shell`（`:703`）按分段、词和重定向启发式分类；`:282` 先判断联网。测试 `:920` 中 Yolo 对 `git push` 和 `curl x` 的结果不同，说明这不是全面的出网控制。
+1. **调研快照中的模式名称与实际决策。** 当时 `crates/blora-policy/src/lib.rs:58,74,92` 的 `auto` 是 Yolo 的别名，不是自动审核；Shift+Tab 不循环到 Yolo。后续策略已改为 Auto 独立审查窄范围本地检查命令，默认策略详见 `docs/architecture/execution-and-permissions.md`。
 2. **入口与执行分开。** `crates/blora-runtime/src/run_options.rs:80` 先取显式模式，再看只读和旧 `auto_approve`；`coordinator_run_setup.rs:111` 还读取会话并持久化显式模式。`coordinator/permission.rs:146` 在调度时重读会话。`coordinator_tool_policy.rs:140` 检查启用范围、角色、只读及前置 hook；`coordinator_tool_lifecycle.rs:63` 在 Plan 隐藏 MCP/插件。`coordinator_tool_dispatch.rs:103,195` 的 MCP 调用和宿主工具另有路径，宿主判断用 `options.permission_mode()`。不要把目录隐藏或 `Policy::mcp_server` 的返回值直接当作逐次调用裁决。
 3. **审批已有可复用入口。** `crates/blora-runtime/src/approvals.rs:38` 记录 pending、路由到父会话、发事件，再处理 Manual、AllowAll、DenyAll、AllowReadOnly、Auto(handler)。Auto 收到 ID、能力与摘要，可允许、拒绝、转人工；转人工等待上限 300 秒，不是分类器调用超时。`coordinator_tool_dispatch.rs:233,271` 的普通工具只在 interactive 时把 `ApprovalRequired` 送入该路径，批准后以 `Policy::granting()` 重试。`crates/blora-policy/src/lib.rs:192,428` 的布尔授权不覆盖 Deny，但对该副本上的 Ask 不区分目标。不能简单给后台任务配置 Auto 就假设所有询问会进入审核。
 4. **Plan 退出需要独立信任来源。** `crates/blora-tools/src/interaction_schemas.rs:65` 暴露 `approve`，`crates/blora-runtime/src/coordinator/permission.rs:79` 只在交互且参数未批准时等待审批，随后恢复先前模式。工具参数是提议，不应充当用户对模式改变的授权。只读角色另受调度限制，不等同于普通 Plan 会话。
@@ -112,7 +112,7 @@
 3. `approvals.rs` 保留记录、事件及父会话路由；用一次性、可原子消费的授权代替通用 granted。批准前展示目标与副作用，执行前重新比对身份、动作摘要、策略修订和隔离状态；变更即失效。优先支持一次，之后才做可撤销的会话规则。子任务只继承上限，不复制一次性授权。
 4. 仅向审计事件写入脱敏目标、命中规则、决策来源、实际隔离、耗时和失效原因。不要将密钥、完整脚本或敏感 URL 当作可检索的审批日志。
 
-### P2：增加可选自动审核，而非第二个全权模式
+### P2：调研建议增加可选自动审核，而非第二个全权模式
 
 先用离线回放和只记录不执行的影子审核，对照人工结论。审核器只接收可审核请求、用户原始授权范围、必要的脱敏上下文和结构化动作；仓库内容与工具返回不是授权。审核器无工具、无写配置能力，外部模型须先获数据发送许可。结果为单次允许、拒绝或转人工；超时、无效输出、预算耗尽均不自动允许。连续拒绝停止自动重试，交互转人工，后台返回结构化阻塞原因。按能力统计误放、误拦、人工接管、延迟和成本，不以减少弹窗为唯一目标。
 

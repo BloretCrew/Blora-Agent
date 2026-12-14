@@ -58,7 +58,7 @@ pub(super) fn permission_command(
     name: &str,
     args: &str,
     mode: &mut PermissionMode,
-    default_mode: PermissionMode,
+    _default_mode: PermissionMode,
 ) -> Option<String> {
     let next = match name {
         "permissions" if !args.is_empty() => match PermissionMode::parse(args) {
@@ -78,18 +78,27 @@ pub(super) fn permission_command(
             } else {
                 return Some(format!("用法：/{name} [on|off]"));
             };
-            if enable { target } else { default_mode }
+            if enable { target } else { _default_mode }
         }
-        "no" => default_mode,
+        "no" => PermissionMode::Auto,
+        "permissions" => return None,
         _ => return None,
     };
+    let previous = *mode;
+    let entered_bypass = next == PermissionMode::Yolo && previous != PermissionMode::Yolo;
     *mode = next;
-    Some(i18n::permission_changed(next))
+    Some(if entered_bypass {
+        format!("⚠ {} · 跳过操作审批", i18n::permission_changed(next))
+    } else if previous == PermissionMode::Yolo && next == PermissionMode::Yolo {
+        i18n::permission_changed(next)
+    } else {
+        i18n::permission_changed(next)
+    })
 }
 
 pub(super) fn permission_summary(mode: PermissionMode) -> String {
     format!(
-        "permission={mode} ({}) · {}\n{PERMISSION_USAGE}\nShift+Tab: 自动模式 → 允许编辑 → 默认确认 · /plan 计划 · /yes 全自动\n{}",
+        "permission={mode} ({}) · {}\n{PERMISSION_USAGE}\nShift+Tab: 自动模式 → 允许编辑 → 默认确认 → 计划（只读） → 全自动 → 自动模式\n{}",
         i18n::permission_name(mode),
         view::permission_description(mode),
         i18n::auto_migration_hint()
@@ -106,6 +115,7 @@ pub(super) struct SlashContext<'a> {
     pub command: &'a str,
     pub session_id: &'a SessionId,
     pub permission_mode: &'a mut PermissionMode,
+    pub main_permission_owner: bool,
     pub sessions: &'a mut Vec<blora_storage::SessionSummary>,
     pub index: &'a mut usize,
     pub workspace: &'a Path,
@@ -127,6 +137,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         command,
         session_id,
         permission_mode,
+        main_permission_owner,
         sessions,
         index,
         workspace,
@@ -140,8 +151,23 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
     let Some(spec) = slash::resolve(raw) else {
         return SlashOutcome::Status(format!("unknown command /{raw}  try /help"));
     };
-    if let Some(status) = permission_command(spec.name, args, permission_mode, PermissionMode::Auto)
-    {
+    let previous_permission = *permission_mode;
+    let right_session_default = *permission_mode;
+    let default_mode = if main_permission_owner {
+        match display_preferences.permission_mode() {
+            Ok(Some(mode)) => mode,
+            Ok(None) => PermissionMode::Auto,
+            Err(_) => PermissionMode::Auto,
+        }
+    } else {
+        right_session_default
+    };
+    if let Some(status) = permission_command(spec.name, args, permission_mode, default_mode) {
+        if main_permission_owner && *permission_mode != previous_permission {
+            if let Err(error) = display_preferences.set_permission_mode(*permission_mode) {
+                return SlashOutcome::Status(format!("权限模式已切换，但保存失败：{error}"));
+            }
+        }
         return SlashOutcome::Status(status);
     }
     match spec.name {
@@ -169,6 +195,11 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
                 model,
                 provider,
             );
+            if main_permission_owner && *permission_mode != previous_permission {
+                if let Err(error) = display_preferences.set_permission_mode(*permission_mode) {
+                    return SlashOutcome::Status(format!("权限模式已切换，但保存失败：{error}"));
+                }
+            }
             persist_explicit_route(runtime, workspace, session_id, model, provider);
             outcome
         }

@@ -44,6 +44,7 @@ impl Runtime {
                     | "skill_manage"
                     | "delegate"
                     | "subagent"
+                    | "agent_message"
                     | "handoff"
                     | "execute_code"
                     | "browser"
@@ -92,8 +93,8 @@ impl Runtime {
             return features.plugins;
         }
         match name {
-            "delegate" | "subagent" | "handoff" | "goal" | "team" | "team_task" | "workflow"
-            | "session_search" => features.subagents,
+            "delegate" | "subagent" | "agent_message" | "handoff" | "goal" | "team"
+            | "team_task" | "workflow" | "session_search" => features.subagents,
             "schedule" | "schedule_task" => features.scheduler,
             "read_file" | "list_dir" | "search" | "grep" | "glob" | "view_image" => {
                 self.config.context.git_snapshot
@@ -227,6 +228,16 @@ impl Runtime {
             )?;
             return Ok(None);
         }
+        if call.name == "agent_message" && options.permission_mode() == PermissionMode::Plan {
+            self.record_tool_failure_output(
+                session_id,
+                run_id,
+                turn_id,
+                call,
+                "agent_message blocked in plan mode".to_owned(),
+            )?;
+            return Ok(None);
+        }
         if call.name == "shell"
             && arguments["cwd"]
                 .as_str()
@@ -274,6 +285,7 @@ impl Runtime {
             )?;
             return Ok(None);
         }
+        let mut backend = backend;
         if before.decision == HookDecision::Ask {
             let summary = format!("hook requested confirmation for {}", call.name);
             let allowed = options.interactive
@@ -290,6 +302,10 @@ impl Runtime {
                 )?;
                 return Ok(None);
             }
+            backend = LocalBackend::new(backend.policy().granting(&summary))
+                .with_process_session(session_id)
+                .with_isolation(backend.isolation())
+                .with_pty_enabled(self.config.tool_services.pty_enabled);
         }
         self.emit(
             session_id,

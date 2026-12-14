@@ -7,11 +7,18 @@
 //! commands are additionally classified by [`classify_shell`]. Default confirms all shell commands.
 
 /// Increment when capability defaults change. Recorded on approval events.
-pub const POLICY_VERSION: u32 = 6;
+pub const POLICY_VERSION: u32 = 7;
 
 use std::path::{Path, PathBuf};
 
 use blora_types::{BloraError, Result};
+
+mod rules;
+pub use rules::{
+    Action, ActionDecision, PermissionRule, RuleEffect, RuleSet, RuleTarget,
+    is_high_impact_command, requires_human_confirmation_command, requires_human_confirmation_tool,
+    reviewable_command, sensitive,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -22,7 +29,7 @@ pub enum Decision {
 
 /// How much the agent may do without a human in the loop.
 ///
-/// `Shift+Tab` cycles auto, acceptEdits, and default; plan and bypass require explicit selection.
+/// `Shift+Tab` cycles auto, acceptEdits, default, plan, and bypassPermissions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PermissionMode {
     /// Read-only exploration. The only writable path is `.blora/plan.md`;
@@ -33,7 +40,8 @@ pub enum PermissionMode {
     /// Workspace file edits are allowed without asking; shell commands that
     /// mutate anything still confirm.
     AutoEdit,
-    /// Independent review of eligible actions, never blanket approval.
+    /// Allow ordinary workspace edits, independently review scoped local checks,
+    /// and require human confirmation for high-impact or uncertain actions.
     #[default]
     Auto,
     /// Skip approvals, including dangerous commands; hard restrictions still apply.
@@ -94,8 +102,8 @@ impl PermissionMode {
     #[must_use]
     pub fn cycle(self) -> Self {
         match self {
-            Self::Plan => Self::Auto,
-            Self::Ask => Self::Auto,
+            Self::Plan => Self::Yolo,
+            Self::Ask => Self::Plan,
             Self::AutoEdit => Self::Ask,
             Self::Auto => Self::AutoEdit,
             Self::Yolo => Self::Auto,
@@ -117,7 +125,7 @@ impl PermissionMode {
             Self::Ask => "confirm writes and shell commands",
             Self::AutoEdit => "edits allowed; mutating commands confirm",
             Self::Auto => {
-                "review eligible local tests and builds independently; ask when uncertain"
+                "allow ordinary workspace edits, review scoped local checks, and ask for high-impact or uncertain actions"
             }
             Self::Yolo => "skip approvals; network and sandbox restrictions remain",
         }
@@ -152,6 +160,8 @@ pub struct Policy {
     grant: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     /// Explicit network permission. `None` falls back to `BLORA_NETWORK`.
     network: Option<bool>,
+    rules: RuleSet,
+    project_rules: RuleSet,
 }
 
 impl Policy {
@@ -182,6 +192,8 @@ impl Policy {
             mode,
             grant: None,
             network: None,
+            rules: RuleSet::default(),
+            project_rules: RuleSet::default(),
         })
     }
 
@@ -191,6 +203,96 @@ impl Policy {
     pub fn with_network(mut self, allowed: Option<bool>) -> Self {
         self.network = allowed;
         self
+    }
+
+    #[must_use]
+    pub fn with_rules(mut self, rules: RuleSet) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    #[must_use]
+    pub fn with_project_rules(mut self, rules: RuleSet) -> Self {
+        self.project_rules = rules;
+        self
+    }
+
+    pub fn has_rules(&self) -> bool {
+        !self.rules.rules.is_empty()
+    }
+
+    #[must_use]
+    pub fn rules(&self) -> &RuleSet {
+        &self.rules
+    }
+
+    #[must_use]
+    pub fn project_rules(&self) -> &RuleSet {
+        &self.project_rules
+    }
+
+    pub fn action_paths(&self, requested: &str) -> Result<Vec<String>> {
+        let resolved = self.resolve(requested)?;
+        let raw = Path::new(requested.trim());
+        let raw = raw.strip_prefix(&self.workspace).unwrap_or(raw);
+        let relative = resolved.strip_prefix(&self.workspace).unwrap_or(&resolved);
+        Ok([raw, relative]
+            .into_iter()
+            .map(|p| {
+                let clean = p
+                    .components()
+                    .filter(|c| !matches!(c, std::path::Component::CurDir))
+                    .collect::<PathBuf>();
+                if clean.as_os_str().is_empty() {
+                    ".".into()
+                } else {
+                    clean.to_string_lossy().replace('\\', "/")
+                }
+            })
+            .collect())
+    }
+
+    /// Enumeration can include only files that may be read without an extra decision.
+    pub fn discoverable(&self, path: &Path) -> bool {
+        let Some(path) = path.to_str() else {
+            return false;
+        };
+        self.action_paths(path).is_ok_and(|paths| {
+            self.file_read_path(path) == Decision::Allow
+                && !matches!(
+                    self.rules.effect(&Action {
+                        paths: &paths,
+                        ..Action::default()
+                    }),
+                    Some(RuleEffect::Ask | RuleEffect::Deny)
+                )
+        })
+    }
+
+    pub fn protected_path(&self, path: &str, write: bool) -> bool {
+        self.action_paths(path).is_ok_and(|paths| {
+            paths
+                .iter()
+                .any(|path| looks_secret(path) || (write && protected(path)))
+        })
+    }
+
+    #[must_use]
+    pub fn tool_decision(&self, tool: &str) -> Option<Decision> {
+        let action = Action {
+            tool: Some(tool),
+            ..Action::default()
+        };
+        self.rule_decision(&action)
+    }
+
+    #[must_use]
+    pub fn domain_decision(&self, domain: &str) -> Option<Decision> {
+        let action = Action {
+            domain: Some(domain),
+            ..Action::default()
+        };
+        self.rule_decision(&action)
     }
 
     #[must_use]
@@ -276,14 +378,24 @@ impl Policy {
 
     #[must_use]
     pub fn file_read_path(&self, path: &str) -> Decision {
+        let Ok(paths) = self.action_paths(path) else {
+            return Decision::Deny;
+        };
+        let action = Action {
+            paths: &paths,
+            ..Action::default()
+        };
         if looks_secret(path)
             || self
                 .resolve(path)
                 .is_ok_and(|target| looks_secret(&target.to_string_lossy()))
         {
-            self.secrets()
-        } else {
-            Decision::Allow
+            return self.secrets();
+        }
+        match self.rule_decision(&action) {
+            Some(Decision::Deny) => Decision::Deny,
+            Some(Decision::Ask) => Decision::Ask,
+            Some(Decision::Allow) | None => Decision::Allow,
         }
     }
 
@@ -302,15 +414,26 @@ impl Policy {
     /// Write capability for a specific workspace-relative path.
     #[must_use]
     pub fn file_write_path(&self, path: &str) -> Decision {
+        let Ok(paths) = self.action_paths(path) else {
+            return Decision::Deny;
+        };
+        let action = Action {
+            paths: &paths,
+            ..Action::default()
+        };
         if self.mode == PermissionMode::Plan {
-            return if is_plan_file(path)
-                && self
-                    .resolve(path)
-                    .is_ok_and(|p| p == self.workspace.join(PLAN_FILE))
-            {
-                Decision::Allow
-            } else {
-                Decision::Deny
+            return match self.rule_decision(&action) {
+                Some(Decision::Deny) => Decision::Deny,
+                Some(Decision::Ask) => Decision::Ask,
+                Some(Decision::Allow) | None
+                    if is_plan_file(path)
+                        && self
+                            .resolve(path)
+                            .is_ok_and(|p| p == self.workspace.join(PLAN_FILE)) =>
+                {
+                    Decision::Allow
+                }
+                Some(Decision::Allow) | None => Decision::Deny,
             };
         }
         if looks_secret(path)
@@ -320,6 +443,9 @@ impl Policy {
         {
             return self.secrets();
         }
+        if self.mode == PermissionMode::Auto && self.protected_path(path, true) {
+            return Decision::Ask;
+        }
         if self.mode != PermissionMode::Yolo
             && (protected(path)
                 || self
@@ -328,7 +454,11 @@ impl Policy {
         {
             return Decision::Ask;
         }
-        self.file_write()
+        match self.rule_decision(&action) {
+            Some(Decision::Deny) => Decision::Deny,
+            Some(Decision::Ask) => Decision::Ask,
+            Some(Decision::Allow) | None => self.file_write(),
+        }
     }
 
     #[must_use]
@@ -350,8 +480,61 @@ impl Policy {
     /// [`Policy::network`]; otherwise the [`ShellClass`] and the mode decide.
     #[must_use]
     pub fn shell_command(&self, command: &str) -> Decision {
+        let action = Action {
+            command: Some(command),
+            ..Action::default()
+        };
         if looks_network(command) {
             return self.network();
+        }
+        if self.rule_decision(&action) == Some(Decision::Deny) {
+            return Decision::Deny;
+        }
+        if self.mode == PermissionMode::Plan {
+            return match classify_shell(command) {
+                ShellClass::ReadOnly if inspection(command) => Decision::Allow,
+                ShellClass::ReadOnly | ShellClass::Mutating | ShellClass::Dangerous => {
+                    Decision::Deny
+                }
+            };
+        }
+        if self.mode == PermissionMode::Auto && is_high_impact_command(command) {
+            return Decision::Ask;
+        }
+        if self.mode == PermissionMode::Auto
+            && matches!(
+                command.split_ascii_whitespace().next(),
+                Some(
+                    "cargo"
+                        | "npm"
+                        | "pnpm"
+                        | "yarn"
+                        | "bun"
+                        | "go"
+                        | "pytest"
+                        | "python"
+                        | "python3"
+                )
+            )
+            && !reviewable_command(command)
+        {
+            return Decision::Ask;
+        }
+        if self.mode == PermissionMode::Auto && sensitive(command) {
+            return Decision::Ask;
+        }
+        if self.mode == PermissionMode::Auto && requires_human_confirmation_command(command) {
+            return Decision::Ask;
+        }
+        if let Some(decision) = self.rule_decision(&action) {
+            match decision {
+                Decision::Deny => return Decision::Deny,
+                Decision::Ask => return Decision::Ask,
+                Decision::Allow => {}
+            }
+        }
+        if self.mode == PermissionMode::Auto && reviewable_command(command) {
+            return Decision::Ask;
         }
         match classify_shell(command) {
             ShellClass::Dangerous => match self.mode {
@@ -378,7 +561,17 @@ impl Policy {
     pub fn web_decision(&self, ceiling: Option<bool>, preference: Option<Decision>) -> Decision {
         match (self.mode, ceiling, preference) {
             (PermissionMode::Plan, _, _) | (_, Some(false), _) => Decision::Deny,
-            (_, _, Some(choice)) => choice,
+            (_, _, Some(Decision::Deny)) => Decision::Deny,
+            (_, _, Some(Decision::Ask)) => Decision::Ask,
+            (PermissionMode::Auto, _, Some(Decision::Allow))
+                if self.network() == Decision::Deny =>
+            {
+                Decision::Deny
+            }
+            (PermissionMode::Auto, _, Some(Decision::Allow)) => Decision::Allow,
+            (PermissionMode::AutoEdit, _, Some(Decision::Allow)) => Decision::Allow,
+            (PermissionMode::Ask, _, Some(Decision::Allow)) => Decision::Ask,
+            (PermissionMode::Yolo, _, Some(Decision::Allow)) => Decision::Allow,
             (PermissionMode::Yolo, Some(true), None) => Decision::Allow,
             _ => Decision::Ask,
         }
@@ -484,6 +677,21 @@ impl Policy {
         self.network()
     }
 
+    fn rule_decision(&self, action: &Action<'_>) -> Option<Decision> {
+        self.rules
+            .effect_with_floor(action, self.project_rules.effect(action))
+            .map(|effect| match effect {
+                RuleEffect::Allow => Decision::Allow,
+                RuleEffect::Ask => Decision::Ask,
+                RuleEffect::Deny => Decision::Deny,
+            })
+    }
+
+    #[must_use]
+    pub fn action_decision(&self, action: &Action<'_>) -> Option<Decision> {
+        self.rule_decision(action)
+    }
+
     /// Write a user-visible artifact.
     #[must_use]
     pub fn artifact_write(&self) -> Decision {
@@ -509,6 +717,9 @@ impl Policy {
                 summary.to_owned()
             })),
             Decision::Ask => {
+                if self.project_rule_decision_from_summary(summary) == Some(Decision::Ask) {
+                    return Err(BloraError::ApprovalRequired(summary.to_owned()));
+                }
                 if let Some(grant) = &self.grant {
                     let mut target = grant
                         .lock()
@@ -521,6 +732,37 @@ impl Policy {
                 Err(BloraError::ApprovalRequired(summary.to_owned()))
             }
         }
+    }
+
+    fn project_rule_decision_from_summary(&self, summary: &str) -> Option<Decision> {
+        if let Some(command) = summary.strip_prefix("shell ") {
+            return self
+                .project_rules
+                .project_effect(&Action {
+                    command: Some(command),
+                    ..Action::default()
+                })
+                .map(|effect| match effect {
+                    RuleEffect::Allow => Decision::Allow,
+                    RuleEffect::Ask => Decision::Ask,
+                    RuleEffect::Deny => Decision::Deny,
+                });
+        }
+        if let Some(path) = summary.strip_prefix("write_file ") {
+            let paths = self.action_paths(path).ok()?;
+            return self
+                .project_rules
+                .project_effect(&Action {
+                    paths: &paths,
+                    ..Action::default()
+                })
+                .map(|effect| match effect {
+                    RuleEffect::Allow => Decision::Allow,
+                    RuleEffect::Ask => Decision::Ask,
+                    RuleEffect::Deny => Decision::Deny,
+                });
+        }
+        None
     }
 }
 
@@ -971,6 +1213,85 @@ mod tests {
     }
 
     #[test]
+    fn explicit_rules_cannot_override_plan_secrets_network_or_auto_publish_fence() {
+        let (root, _) = policy(PermissionMode::Auto);
+        let rules = RuleSet {
+            version: 1,
+            rules: vec![
+                PermissionRule {
+                    effect: RuleEffect::Allow,
+                    target: RuleTarget::Path("**".into()),
+                },
+                PermissionRule {
+                    effect: RuleEffect::Allow,
+                    target: RuleTarget::Command("**".into()),
+                },
+                PermissionRule {
+                    effect: RuleEffect::Allow,
+                    target: RuleTarget::Domain("**".into()),
+                },
+            ],
+        };
+        let policy = Policy::with_mode(root.path(), PermissionMode::Auto)
+            .unwrap()
+            .with_network(Some(false))
+            .with_rules(rules);
+        assert_eq!(policy.file_read_path("../outside"), Decision::Deny);
+        assert_eq!(policy.file_write_path("../outside"), Decision::Deny);
+        assert_eq!(policy.shell_command("git push origin main"), Decision::Ask);
+        assert_eq!(policy.shell_command("git commit -m done"), Decision::Ask);
+        assert_eq!(
+            policy.shell_command("curl https://example.com"),
+            Decision::Deny
+        );
+        assert_eq!(
+            policy.shell_command("curl https://example.com"),
+            Decision::Deny
+        );
+        assert_eq!(
+            policy.web_decision(Some(false), Some(Decision::Allow)),
+            Decision::Deny
+        );
+        assert_eq!(
+            policy.web_decision(Some(true), Some(Decision::Allow)),
+            Decision::Deny
+        );
+        assert_eq!(
+            policy.web_decision(None, Some(Decision::Allow)),
+            Decision::Deny
+        );
+
+        let plan = Policy::with_mode(root.path(), PermissionMode::Plan)
+            .unwrap()
+            .with_rules(policy.rules().clone());
+        assert_eq!(plan.file_write_path("src/main.rs"), Decision::Deny);
+        assert_eq!(plan.shell_command("mkdir src/new"), Decision::Deny);
+    }
+
+    #[test]
+    fn deny_rules_override_mode_allow_and_target_rules_cover_file_operations() {
+        let (root, _) = policy(PermissionMode::Yolo);
+        let policy = Policy::with_mode(root.path(), PermissionMode::Yolo)
+            .unwrap()
+            .with_rules(RuleSet {
+                version: 1,
+                rules: vec![
+                    PermissionRule {
+                        effect: RuleEffect::Deny,
+                        target: RuleTarget::Path("secrets/**".into()),
+                    },
+                    PermissionRule {
+                        effect: RuleEffect::Deny,
+                        target: RuleTarget::Command("git push **".into()),
+                    },
+                ],
+            });
+        assert_eq!(policy.file_read_path("secrets/key.txt"), Decision::Deny);
+        assert_eq!(policy.file_write_path("secrets/key.txt"), Decision::Deny);
+        assert_eq!(policy.shell_command("git push origin main"), Decision::Deny);
+    }
+
+    #[test]
     fn denies_network_by_default() {
         let (_dir, policy) = policy(PermissionMode::Ask);
         assert_eq!(policy.network(), Decision::Deny);
@@ -1100,6 +1421,57 @@ mod tests {
     }
 
     #[test]
+    fn project_ask_rule_is_not_consumed_by_a_one_shot_grant() {
+        let (root, _) = policy(PermissionMode::Auto);
+        let policy = Policy::with_mode(root.path(), PermissionMode::Auto)
+            .unwrap()
+            .with_project_rules(RuleSet {
+                version: 1,
+                rules: vec![PermissionRule {
+                    effect: RuleEffect::Ask,
+                    target: RuleTarget::Path("src/**".into()),
+                }],
+            });
+        let decision = policy.file_write_path("src/main.rs");
+        assert_eq!(decision, Decision::Ask);
+        assert!(
+            policy
+                .granting("write_file src/main.rs")
+                .require(decision, "write_file src/main.rs")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn project_ask_rule_cannot_be_overridden_by_user_allow() {
+        let (root, _) = policy(PermissionMode::Auto);
+        let policy = Policy::with_mode(root.path(), PermissionMode::Auto)
+            .unwrap()
+            .with_rules(RuleSet {
+                version: 1,
+                rules: vec![PermissionRule {
+                    effect: RuleEffect::Allow,
+                    target: RuleTarget::Path("src/**".into()),
+                }],
+            })
+            .with_project_rules(RuleSet {
+                version: 1,
+                rules: vec![PermissionRule {
+                    effect: RuleEffect::Ask,
+                    target: RuleTarget::Path("src/**".into()),
+                }],
+            });
+        let decision = policy.file_write_path("src/main.rs");
+        assert_eq!(decision, Decision::Ask);
+        assert!(
+            policy
+                .granting("write_file src/main.rs")
+                .require(decision, "write_file src/main.rs")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn mode_names_round_trip_and_cycle() {
         for mode in PermissionMode::ALL {
             assert_eq!(PermissionMode::parse(mode.as_str()), Some(mode));
@@ -1120,11 +1492,11 @@ mod tests {
             assert_eq!(PermissionMode::parse(name), Some(mode));
         }
         assert_eq!(PermissionMode::Auto.cycle(), PermissionMode::AutoEdit);
-        assert_eq!(PermissionMode::Ask.cycle(), PermissionMode::Auto);
         assert_eq!(PermissionMode::AutoEdit.cycle(), PermissionMode::Ask);
-        assert_eq!(PermissionMode::parse("nope"), None);
-        assert_eq!(PermissionMode::Plan.cycle(), PermissionMode::Auto);
+        assert_eq!(PermissionMode::Ask.cycle(), PermissionMode::Plan);
+        assert_eq!(PermissionMode::Plan.cycle(), PermissionMode::Yolo);
         assert_eq!(PermissionMode::Yolo.cycle(), PermissionMode::Auto);
+        assert_eq!(PermissionMode::parse("nope"), None);
         assert!(
             Policy::new(std::env::temp_dir(), true)
                 .unwrap()

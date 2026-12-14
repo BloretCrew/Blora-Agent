@@ -2937,6 +2937,30 @@ async fn session_permission_separates_auto_from_confirmed_bypass() {
     assert_eq!(status, 200, "{created}");
     let created: serde_json::Value = serde_json::from_str(&created).unwrap();
     let id = created["id"].as_str().unwrap();
+    for endpoint in ["run", "runs"] {
+        let (status, _, body) = h
+            .request(
+                &format!("/api/sessions/{id}/{endpoint}"),
+                "",
+                Some(json!({"prompt": "default permission mode"})),
+                "",
+            )
+            .await;
+        assert_ne!(
+            status, 400,
+            "Auto is the default and needs no bypass confirmation: {body}"
+        );
+    }
+    let (status, _, body) = h
+        .request(
+            &format!("/api/sessions/{id}/run"),
+            "",
+            Some(json!({"prompt": "unconfirmed bypass", "permission_mode": "bypassPermissions"})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("confirmed"), "{body}");
     let path = format!("/api/sessions/{id}/permission");
     for mode in ["default", "acceptEdits", "auto", "plan"] {
         let (status, _, body) = h

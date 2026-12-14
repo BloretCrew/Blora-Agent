@@ -61,6 +61,7 @@ pub(super) fn global_shortcut(
         return Some(GlobalShortcut::OpenSlashMenu);
     }
     if main_owner
+        && top_dialog.is_none()
         && input_routing::next_main_permission_mode(top_dialog, key, PermissionMode::Ask).is_some()
     {
         return Some(GlobalShortcut::NextPermissionMode);
@@ -73,6 +74,7 @@ pub(super) fn apply_global_shortcut(
     top_dialog: Option<DialogId>,
     key: &KeyEvent,
     permission_mode: &mut PermissionMode,
+    confirmed_permission: &mut PermissionMode,
     status: &mut String,
 ) -> bool {
     match action {
@@ -87,10 +89,70 @@ pub(super) fn apply_global_shortcut(
                 return false;
             };
             *permission_mode = next;
-            *status = crate::i18n::permission_changed(next);
+            if next == PermissionMode::Yolo {
+                *confirmed_permission = next;
+            }
+            *status = if next == PermissionMode::Yolo {
+                format!("⚠ {} · 跳过操作审批", crate::i18n::permission_changed(next))
+            } else {
+                crate::i18n::permission_changed(next)
+            };
             true
         }
     }
+}
+
+pub(super) fn apply_global_shortcut_with_preferences(
+    action: GlobalShortcut,
+    top_dialog: Option<DialogId>,
+    key: &KeyEvent,
+    permission_mode: &mut PermissionMode,
+    confirmed_permission: &mut PermissionMode,
+    preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
+    status: &mut String,
+) -> bool {
+    if !apply_global_shortcut(
+        action,
+        top_dialog,
+        key,
+        permission_mode,
+        confirmed_permission,
+        status,
+    ) {
+        return false;
+    }
+    if action == GlobalShortcut::NextPermissionMode {
+        if *permission_mode == PermissionMode::Yolo {
+            *confirmed_permission = PermissionMode::Yolo;
+        }
+        if let Err(error) = preferences.set_permission_mode(*permission_mode) {
+            *status = format!("权限模式已切换，但保存失败：{error}");
+        }
+    }
+    true
+}
+
+pub(super) fn apply_right_permission_shortcut(
+    action: GlobalShortcut,
+    top_dialog: Option<DialogId>,
+    key: &KeyEvent,
+    permission_mode: &mut PermissionMode,
+    status: &mut String,
+) -> bool {
+    if action != GlobalShortcut::NextPermissionMode || top_dialog.is_some() {
+        return false;
+    }
+    let Some(next) = input_routing::next_main_permission_mode(top_dialog, key, *permission_mode)
+    else {
+        return false;
+    };
+    *permission_mode = next;
+    *status = if next == PermissionMode::Yolo {
+        format!("⚠ {} · 跳过操作审批", crate::i18n::permission_changed(next))
+    } else {
+        crate::i18n::permission_changed(next)
+    };
+    true
 }
 
 /// Application state borrowed for one main-loop key transaction.
@@ -160,6 +222,8 @@ pub(super) struct KeyboardValues<'a, 'scope> {
     pub git_status: &'a mut Option<view::GitStatusInfo>,
     pub git_file_click: &'a mut git_dialog::FileClickState,
     pub question_frame: &'a question::FrameSync,
+    pub display_preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
+    pub main_permission_owner: bool,
 }
 
 pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutcome {
@@ -400,6 +464,8 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                         provider: context.values.provider,
                     },
                     context.values.status,
+                    context.values.main_permission_owner,
+                    context.values.display_preferences,
                 );
                 let now_focus = settings::focus_mode();
                 if now_focus != was_focus {
@@ -818,15 +884,17 @@ mod tests {
         );
 
         let mut permission = PermissionMode::Ask;
+        let mut confirmed_permission = PermissionMode::Ask;
         let mut status = String::new();
         assert!(apply_global_shortcut(
             GlobalShortcut::NextPermissionMode,
             None,
             &key(KeyCode::BackTab, KeyModifiers::SHIFT),
             &mut permission,
+            &mut confirmed_permission,
             &mut status,
         ));
-        assert_eq!(permission, PermissionMode::Auto);
+        assert_eq!(permission, PermissionMode::Plan);
         assert!(!status.is_empty());
         assert_eq!(
             global_shortcut(None, &key(KeyCode::BackTab, KeyModifiers::SHIFT), "", false),

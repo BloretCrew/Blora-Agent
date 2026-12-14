@@ -1425,7 +1425,7 @@ pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
     pub tool_detail_dialog: &'a mut Option<crate::view::ToolDetailDialog>,
     pub onboarding: &'a mut Option<crate::onboarding::Onboarding>,
     pub logged_in: bool,
-    pub preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
+    pub display_preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
     pub reduce_motion: &'a mut bool,
     pub message_roles: &'a mut bool,
     pub hide_tools: &'a mut bool,
@@ -2302,7 +2302,8 @@ impl Ui {
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Settings)
                 && dialogs.settings_dialog.is_some()
             {
-                let values = crate::settings::Values {
+                let previous_permission = *permission;
+                let mut values = crate::settings::Values {
                     reduce_motion: dialogs.reduce_motion,
                     message_roles: dialogs.message_roles,
                     permission,
@@ -2321,11 +2322,18 @@ impl Ui {
                         dialogs.settings_dialog,
                         dialogs.dialog_stack,
                         dialogs.onboarding,
-                        dialogs.preferences,
-                        values,
+                        dialogs.display_preferences,
+                        &mut values,
                         status,
                         &mut daemon_action,
                     );
+                    if dialogs.main_permission_owner
+                        && *permission != previous_permission
+                        && let Err(error) =
+                            dialogs.display_preferences.set_permission_mode(*permission)
+                    {
+                        *status = format!("权限模式已切换，但保存失败：{error}");
+                    }
                     let now_focus = crate::settings::focus_mode();
                     if now_focus != was_focus {
                         sidebar.collapsed = now_focus;
@@ -2350,12 +2358,19 @@ impl Ui {
                         dialogs.settings_dialog,
                         dialogs.dialog_stack,
                         dialogs.onboarding,
-                        dialogs.preferences,
-                        values,
+                        dialogs.display_preferences,
+                        &mut values,
                         status,
                         &mut daemon_action,
                     )
                 {
+                    if dialogs.main_permission_owner
+                        && *permission != previous_permission
+                        && let Err(error) =
+                            dialogs.display_preferences.set_permission_mode(*permission)
+                    {
+                        *status = format!("权限模式已切换，但保存失败：{error}");
+                    }
                     let now_focus = crate::settings::focus_mode();
                     if now_focus != was_focus {
                         sidebar.collapsed = now_focus;
@@ -2450,6 +2465,20 @@ impl Ui {
                     dialogs.confirmed_permission,
                 ) {
                     *status = message;
+                }
+                if dialogs.main_permission_owner && *picker_permission != previous_mode {
+                    match dialogs
+                        .display_preferences
+                        .set_permission_mode(*picker_permission)
+                    {
+                        Ok(()) => {
+                            *dialogs.confirmed_permission = *picker_permission;
+                        }
+                        Err(error) => {
+                            *dialogs.confirmed_permission = *picker_permission;
+                            *status = format!("权限模式已切换，但保存失败：{error}");
+                        }
+                    }
                 }
                 if !dialogs.main_permission_owner
                     && let Some(chat) = right.control_chat()
@@ -2852,23 +2881,6 @@ impl Ui {
                     self.open_settings(daemon, &mut dialogs);
                     None
                 }
-                (Some(KeyCode::BackTab), _)
-                    if dialogs.top_dialog.is_none() && dialogs.main_permission_owner =>
-                {
-                    *permission = permission.cycle();
-                    *status = crate::i18n::permission_changed(*permission);
-                    None
-                }
-                (Some(KeyCode::BackTab), _) if dialogs.top_dialog.is_none() => {
-                    if let Some(mode) = right
-                        .control_chat()
-                        .map(|chat| chat.permission(*permission).cycle())
-                    {
-                        right.apply_permission(mode, permission);
-                        *status = crate::i18n::permission_changed(mode);
-                    }
-                    None
-                }
                 (_, Some(Hit::ToggleApprove)) => {
                     dialogs
                         .dialog_stack
@@ -2985,10 +2997,30 @@ impl Ui {
                             spec.name,
                             args,
                             permission,
-                            blora_policy::PermissionMode::Auto,
+                            if dialogs.main_permission_owner {
+                                dialogs
+                                    .display_preferences
+                                    .permission_mode()
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(blora_policy::PermissionMode::Auto)
+                            } else {
+                                *permission
+                            },
                         )
                     {
                         *status = message;
+                        if dialogs.main_permission_owner
+                            && let Err(error) =
+                                dialogs.display_preferences.set_permission_mode(*permission)
+                        {
+                            *status = format!("权限模式已切换，但保存失败：{error}");
+                        }
+                        if dialogs.main_permission_owner
+                            && *permission == blora_policy::PermissionMode::Yolo
+                        {
+                            *dialogs.confirmed_permission = *permission;
+                        }
                         return;
                     }
                     match name {
@@ -3007,7 +3039,7 @@ impl Ui {
                         }
                         "settings" => {
                             match crate::settings::apply_settings(
-                                dialogs.preferences,
+                                dialogs.display_preferences,
                                 dialogs.reduce_motion,
                                 dialogs.message_roles,
                                 args,

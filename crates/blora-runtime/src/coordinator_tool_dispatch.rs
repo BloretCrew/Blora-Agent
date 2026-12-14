@@ -28,6 +28,228 @@ impl Runtime {
         else {
             return Ok(());
         };
+        let paths = if let Some(path) = arguments["path"].as_str() {
+            match backend.policy().action_paths(path) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    self.record_tool_failure_output(
+                        session_id,
+                        run_id,
+                        turn_id,
+                        call,
+                        format!("path rejected by policy: {error}"),
+                    )?;
+                    return Ok(());
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let command = (call.name == "shell")
+            .then(|| arguments["command"].as_str())
+            .flatten();
+        let domain = arguments["url"]
+            .as_str()
+            .and_then(|url| url::Url::parse(url).ok())
+            .and_then(|url| url.host_str().map(str::to_owned));
+        let action = blora_policy::Action {
+            tool: Some(&call.name),
+            command,
+            paths: &paths,
+            domain: domain.as_deref(),
+        };
+        let rule = backend.policy().action_decision(&action);
+        let project_rule_ask =
+            backend.policy().project_rules().effect(&action) == Some(blora_policy::RuleEffect::Ask);
+        let effective_rule = rule;
+        let plan_mode = backend.policy().mode() == PermissionMode::Plan;
+        let baseline = match call.name.as_str() {
+            "write_file" | "apply_patch" => arguments["path"]
+                .as_str()
+                .map(|path| backend.policy().file_write_path(path)),
+            "read_file" | "view_image" => arguments["path"]
+                .as_str()
+                .map(|path| backend.policy().file_read_path(path)),
+            "shell" => command.map(|command| backend.policy().shell_command(command)),
+            "web_search" | "web_fetch" => Some(
+                backend.policy().web_decision(
+                    self.web_ceiling(),
+                    domain
+                        .as_deref()
+                        .and_then(|host| backend.policy().domain_decision(host)),
+                ),
+            ),
+            _ => None,
+        };
+        let high_impact = blora_policy::requires_human_confirmation_tool(&call.name, &arguments)
+            || (call.name == "web_fetch" && domain.as_deref().is_some_and(blora_policy::sensitive));
+        let review_eligible = backend.policy().mode() == PermissionMode::Auto
+            && call.name == "shell"
+            && command.is_some_and(blora_policy::reviewable_command)
+            && !arguments["background"].as_bool().unwrap_or_default()
+            && !arguments["pty"].as_bool().unwrap_or_default()
+            && backend.isolation() != blora_exec::Isolation::Remote
+            && rule != Some(blora_policy::Decision::Deny);
+        let human_confirmation_required = (backend.policy().mode() == PermissionMode::Auto
+            && high_impact)
+            || (plan_mode && matches!(call.name.as_str(), "write_file" | "apply_patch"))
+            || (project_rule_ask && rule == Some(blora_policy::Decision::Ask))
+            || (baseline == Some(blora_policy::Decision::Ask)
+                && !review_eligible
+                && backend.policy().mode() != PermissionMode::Auto);
+        let policy_ask = (rule == Some(blora_policy::Decision::Ask) && project_rule_ask)
+            || (baseline == Some(blora_policy::Decision::Ask) && !review_eligible)
+            || (rule == Some(blora_policy::Decision::Ask) && !review_eligible);
+        if effective_rule == Some(blora_policy::Decision::Deny) {
+            self.record_tool_failure_output(
+                session_id,
+                run_id,
+                turn_id,
+                call,
+                format!("{} denied by permission rule", call.name),
+            )?;
+            return Ok(());
+        }
+        let rule_ask_summary = format!("permission rule requires approval for {}", call.name);
+        let mut auto_preapproved = false;
+        if backend.policy().mode() == PermissionMode::Auto
+            && high_impact
+            && !review_eligible
+            && rule != Some(blora_policy::Decision::Ask)
+        {
+            let summary = format!(
+                "High-impact action requires your confirmation: {}",
+                call.name
+            );
+            let allowed = self.authorize_action(
+                session_id, run_id, turn_id, call, &arguments, &summary, options, &backend, cancel,
+            )?;
+            if !allowed {
+                self.record_tool_failure_output(
+                    session_id,
+                    run_id,
+                    turn_id,
+                    call,
+                    format!("approval required: {summary}"),
+                )?;
+                return Err(BloraError::ApprovalRequired(summary));
+            }
+            auto_preapproved = true;
+        }
+        if backend.policy().mode() == PermissionMode::Auto
+            && (call.name.starts_with("plugin__") || call.name.starts_with("mcp__"))
+            && !auto_preapproved
+        {
+            let summary = format!(
+                "High-impact action requires your confirmation: {}",
+                call.name
+            );
+            auto_preapproved = self.authorize_action(
+                session_id, run_id, turn_id, call, &arguments, &summary, options, &backend, cancel,
+            )?;
+            if !auto_preapproved {
+                self.record_tool_failure_output(
+                    session_id,
+                    run_id,
+                    turn_id,
+                    call,
+                    format!("approval required: {summary}"),
+                )?;
+                if !options.interactive {
+                    return Err(BloraError::ApprovalRequired(summary));
+                }
+                return Ok(());
+            }
+        }
+        if let Some(rule) = rule.filter(|_| !auto_preapproved) {
+            let rule_grant = if rule == blora_policy::Decision::Ask
+                && backend.policy().mode() == PermissionMode::Auto
+            {
+                self.authorize_action(
+                    session_id,
+                    run_id,
+                    turn_id,
+                    call,
+                    &arguments,
+                    &rule_ask_summary,
+                    options,
+                    &backend,
+                    cancel,
+                )?
+            } else {
+                false
+            };
+            let allowed = match rule {
+                blora_policy::Decision::Allow => auto_preapproved || (!plan_mode && !high_impact),
+                blora_policy::Decision::Deny => unreachable!("deny handled above"),
+                blora_policy::Decision::Ask => rule_grant,
+            };
+            if !allowed {
+                self.record_tool_failure_output(
+                    session_id,
+                    run_id,
+                    turn_id,
+                    call,
+                    format!("{} denied by permission rule", call.name),
+                )?;
+                if !options.interactive {
+                    return Err(BloraError::ApprovalRequired(rule_ask_summary.clone()));
+                }
+                return Ok(());
+            }
+            if rule == blora_policy::Decision::Ask && !project_rule_ask {
+                auto_preapproved = true;
+            }
+        }
+        if !review_eligible
+            && !auto_preapproved
+            && !matches!(call.name.as_str(), "write_file" | "apply_patch")
+            && rule != Some(blora_policy::Decision::Allow)
+        {
+            if matches!(baseline, Some(blora_policy::Decision::Deny)) {
+                self.record_tool_failure_output(
+                    session_id,
+                    run_id,
+                    turn_id,
+                    call,
+                    if plan_mode {
+                        format!("{} denied in plan mode", call.name)
+                    } else {
+                        format!("{} denied by baseline policy", call.name)
+                    },
+                )?;
+                return Ok(());
+            }
+            if matches!(baseline, Some(blora_policy::Decision::Ask)) {
+                let summary = format!(
+                    "{} requires confirmation under its permission mode",
+                    call.name
+                );
+                let allowed = if backend.policy().mode() == PermissionMode::Auto && review_eligible
+                {
+                    self.authorize_action(
+                        session_id, run_id, turn_id, call, &arguments, &summary, options, &backend,
+                        cancel,
+                    )?
+                } else if backend.policy().mode() == PermissionMode::Auto {
+                    true
+                } else if baseline == Some(blora_policy::Decision::Ask)
+                    && backend.policy().mode() == PermissionMode::Yolo
+                {
+                    true
+                } else {
+                    options.interactive
+                        && self.await_human(
+                            session_id, run_id, turn_id, &call.name, &summary, cancel,
+                        )?
+                };
+                if !allowed {
+                    self.record_tool_failure_output(session_id, run_id, turn_id, call, summary)?;
+                    return Ok(());
+                }
+                auto_preapproved = true;
+            }
+        }
         let backend = &backend;
         let mut effective = options.clone();
         effective.permission = Some(backend.policy().mode());
@@ -235,15 +457,54 @@ impl Runtime {
             }
         };
         let intercepted = match first {
+            Err(BloraError::ApprovalRequired(summary)) if auto_preapproved => {
+                let grant_summary =
+                    if plan_mode && matches!(call.name.as_str(), "write_file" | "apply_patch") {
+                        format!(
+                            "write_file {}",
+                            arguments["path"].as_str().unwrap_or_default()
+                        )
+                    } else if review_eligible {
+                        format!(
+                            "shell {}",
+                            arguments["command"].as_str().unwrap_or_default()
+                        )
+                    } else {
+                        summary.clone()
+                    };
+                let granted = LocalBackend::new(backend.policy().granting(&grant_summary))
+                    .with_process_session(session_id)
+                    .with_isolation(backend.isolation())
+                    .with_pty_enabled(self.config.tool_services.pty_enabled);
+                execute(&granted)
+            }
             Err(BloraError::ApprovalRequired(summary))
-                if (options.interactive || backend.policy().mode() == PermissionMode::Auto)
+                if (options.interactive
+                    || (backend.policy().mode() == PermissionMode::Auto
+                        && !human_confirmation_required
+                        && !policy_ask))
                     && !matches!(call.name.as_str(), "web_search" | "web_fetch") =>
             {
                 if self.authorize_action(
                     session_id, run_id, turn_id, call, &arguments, &summary, options, backend,
                     cancel,
                 )? {
-                    let granted = LocalBackend::new(backend.policy().granting(&summary))
+                    let grant_summary = if plan_mode
+                        && matches!(call.name.as_str(), "write_file" | "apply_patch")
+                    {
+                        format!(
+                            "write_file {}",
+                            arguments["path"].as_str().unwrap_or_default()
+                        )
+                    } else if review_eligible {
+                        format!(
+                            "shell {}",
+                            arguments["command"].as_str().unwrap_or_default()
+                        )
+                    } else {
+                        summary.clone()
+                    };
+                    let granted = LocalBackend::new(backend.policy().granting(&grant_summary))
                         .with_process_session(session_id)
                         .with_isolation(backend.isolation())
                         .with_pty_enabled(self.config.tool_services.pty_enabled);

@@ -25,8 +25,62 @@ pub(super) fn prepare_loop_permission_state(
         panel.control_owner = crate::right_panel::ControlOwner::Main;
     }
     let entered_bypass = mode == PermissionMode::Yolo && *confirmed != PermissionMode::Yolo;
-    *confirmed = mode;
+    if mode == PermissionMode::Yolo {
+        *confirmed = mode;
+    } else if *confirmed != PermissionMode::Yolo {
+        *confirmed = mode;
+    }
     entered_bypass
+}
+
+#[cfg(test)]
+mod permission_warning_tests {
+    use super::*;
+
+    #[test]
+    fn restored_bypass_is_already_confirmed_and_does_not_reenter_warning_state() {
+        let mut panel = crate::right_panel::RightPanel::default();
+        let mut confirmed = PermissionMode::Yolo;
+        let mut stack = crate::dialogs::DialogStack::default();
+        assert!(!prepare_loop_permission_state(
+            PermissionMode::Yolo,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut stack,
+        ));
+    }
+
+    #[test]
+    fn leaving_restored_bypass_does_not_rearm_the_one_shot_warning() {
+        let mut panel = crate::right_panel::RightPanel::default();
+        let mut confirmed = PermissionMode::Yolo;
+        let mut stack = crate::dialogs::DialogStack::default();
+        assert!(!prepare_loop_permission_state(
+            PermissionMode::Auto,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut stack,
+        ));
+        assert_eq!(confirmed, PermissionMode::Yolo);
+        assert!(!prepare_loop_permission_state(
+            PermissionMode::Yolo,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut stack,
+        ));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -562,7 +616,7 @@ mod tests {
     fn loop_permission_preparation_restores_main_owner_only_without_owner_dialogs() {
         let mut panel = right_panel::RightPanel::default();
         panel.control_owner = right_panel::ControlOwner::Side(blora_types::SessionId::generate());
-        let mut mode = PermissionMode::Ask;
+        let mode = PermissionMode::Ask;
         let mut confirmed = PermissionMode::Ask;
         let mut stack = DialogStack::default();
 
@@ -761,6 +815,33 @@ mod tests {
     }
 
     #[test]
+    fn cycling_into_bypass_warns_once_and_applies_immediately() {
+        let mut panel = right_panel::RightPanel::default();
+        let mut confirmed = PermissionMode::Plan;
+        assert!(prepare_loop_permission_state(
+            PermissionMode::Yolo,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut DialogStack::default(),
+        ));
+        assert_eq!(confirmed, PermissionMode::Yolo);
+        assert!(!prepare_loop_permission_state(
+            PermissionMode::Yolo,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut DialogStack::default(),
+        ));
+    }
+
+    #[test]
     fn minimized_window_only_restores_top_on_enter_and_passes_escape_through() {
         let mut session = true;
         let mut git = true;
@@ -899,6 +980,7 @@ mod tests {
                 approval_backend: &runtime,
                 session_usage_backend: &runtime,
                 display_preferences: &runtime,
+                main_permission_owner: true,
                 reduce_motion: &mut reduce_motion,
                 message_roles: &mut message_roles,
                 command,
@@ -931,21 +1013,13 @@ mod tests {
                 &mut String::new(),
             )
             .unwrap();
-            assert_eq!(
-                mode,
-                match initial {
-                    PermissionMode::Auto => PermissionMode::Ask,
-                    PermissionMode::AutoEdit => PermissionMode::Auto,
-                    PermissionMode::Ask => PermissionMode::AutoEdit,
-                    PermissionMode::Plan | PermissionMode::Yolo => PermissionMode::Auto,
-                }
-            );
+            assert_eq!(mode, initial.cycle());
         }
         for (initial, expected) in [
             (PermissionMode::Auto, PermissionMode::AutoEdit),
             (PermissionMode::AutoEdit, PermissionMode::Ask),
-            (PermissionMode::Ask, PermissionMode::Auto),
-            (PermissionMode::Plan, PermissionMode::Auto),
+            (PermissionMode::Ask, PermissionMode::Plan),
+            (PermissionMode::Plan, PermissionMode::Yolo),
             (PermissionMode::Yolo, PermissionMode::Auto),
         ] {
             let mut mode = initial;
@@ -985,6 +1059,26 @@ mod tests {
         let message = permission_command("auto", "", &mut mode, PermissionMode::Auto).unwrap();
         assert!(message.contains("Auto mode") || message.contains("自动模式"));
         assert_eq!(mode, PermissionMode::Auto);
+    }
+
+    #[test]
+    fn side_permission_commands_restore_the_side_mode_without_persisting_global_preference() {
+        use crate::slash_commands::permission_command;
+
+        for command in [
+            (
+                "yes",
+                "off",
+                PermissionMode::AutoEdit,
+                PermissionMode::AutoEdit,
+            ),
+            ("no", "", PermissionMode::Plan, PermissionMode::Auto),
+            ("auto", "", PermissionMode::Plan, PermissionMode::Auto),
+        ] {
+            let mut side_mode = command.2;
+            permission_command(command.0, command.1, &mut side_mode, command.3).unwrap();
+            assert_eq!(side_mode, command.3, "/{0} {1}", command.0, command.1);
+        }
     }
 
     #[test]

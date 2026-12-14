@@ -85,6 +85,8 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub status: &'a mut String,
     pub permission_mode: &'a mut PermissionMode,
     pub confirmed_permission: &'a mut PermissionMode,
+    pub main_permission_owner: bool,
+    pub display_preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
 }
 
 pub(super) struct PointerDialogs<'a> {
@@ -451,6 +453,8 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
             provider: context.settings_values.provider,
         },
         context.status,
+        context.main_permission_owner,
+        context.display_preferences,
     ) {
         let now_focus = settings::focus_mode();
         if now_focus != was_focus {

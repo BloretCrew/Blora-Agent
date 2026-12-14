@@ -97,23 +97,23 @@ Hermes 和当前安装版本的 DeepSeek 每次发起独立请求，由 Blora �
 
 ## 权限模式选择器
 
-点击底栏当前权限名称打开「权限模式」窗口，使用 `↑` / `↓` 选择，`Enter` 确认，`Esc` 取消；鼠标单击可见普通选项立即确认，悬停或窗口内滚轮只移动选择。选项旁标记「当前」，未确认前不会改变权限。
+点击底栏当前权限名称打开「权限模式」窗口，使用 `↑` / `↓` 选择，`Enter` 确认，`Esc` 取消；鼠标单击可见普通选项立即生效，悬停或窗口内滚轮只移动选择。选项旁标记「当前」；选择全自动后立即生效并显示一次非阻塞警示。
 
 | 模式 | 说明 |
 |---|---|
-| `auto`（默认） | 自动模式：工作区编辑和联网工具自动放行；其余符合条件的本地测试/构建由独立审核器判断，不确定或审核器不可用时转人工 |
+| `auto`（默认） | 自动模式：普通工作区编辑和前台联网工具受网络宿主开关和域规则控制，未获准时需审批；密钥及受保护路径仍需审批。限定范围的本地测试/构建 Shell 命令交由无工具权限的独立审查模型判断，其他操作需要人工审批 |
 | `acceptEdits` | 允许编辑：工作区文件编辑免确认；修改性 shell 命令仍需确认 |
 | `default` | 默认确认：文件写入和修改性 shell 命令需要确认 |
 | `plan` | 计划（只读）：仅允许写入 `.blora/plan.md`，禁止修改性 shell 命令 |
 | `bypassPermissions` | 全自动：跳过工具审批；硬性拒绝、网络开关与沙盒限制仍生效 |
 
-主界面 `Shift+Tab` 按 `自动模式 → 允许编辑 → 默认确认 → 自动模式` 循环；计划和全自动通过权限选择器或显式命令切换。选择全自动后立即生效，不再弹二次确认；界面显示 ⚠ 警示。CLI 的 `--yes` / `--permission` 可显式指定权限模式。API bypass 请求仍必须带 `confirmed: true`。
+主界面 `Shift+Tab` 按 `自动模式 → 允许编辑 → 默认确认 → 计划（只读） → 全自动 → 自动模式` 循环。选择全自动后立即生效，不再弹二次确认；界面显示一次非阻塞警示。CLI 的 `--yes` / `--permission` 可显式指定权限模式。API bypass 请求仍必须带 `confirmed: true`。
 
 此窗口复用共享窗口栈、亮度动画和红/黄/绿标题栏控件，支持关闭、最小化、展开；最小化后 `Enter` 只恢复，不确认。窄屏使用紧凑单行选项，说明显示在下方，选择会自动保持可见。弹窗输入不会穿透后台。
 
 当前权限以完整模式传给后续前台运行（包括键盘/鼠标发送及插话后续运行），Git 提交说明生成的 RunOptions 也携带当前模式。切换不会改变已经启动的运行；此权限不是会话工作模式，`/plan` 仍用于切换工作模式。Git 手动提交/同步等显式 UI 操作不是模型工具审批。
 
-兼容入口 `/yes` 显式启用 `bypassPermissions`，`/yes off` 与 `/no` 恢复自动模式；`/settings permission=...` 可选择具体模式。旧 `auto-approve=on/off` 仍兼容为全自动/默认确认。用户选择的主界面权限模式会保存在 TUI 偏好中，重启后恢复；没有保存过偏好时默认为自动模式。会话中显式保存的权限模式仍优先于运行默认。后台 `/task`、`/cron`、`/loop` 的既有自动批准语义保持不变。
+兼容入口 `/yes` 显式启用 `bypassPermissions`，`/yes off` 与 `/no` 恢复自动模式，`/auto` 显式恢复自动模式；`/settings permission=...` 可选择具体模式。旧 `auto-approve=on/off` 仍兼容为全自动/自动模式。用户选择的主界面权限模式会保存在 TUI 偏好中，重启后恢复；没有保存过偏好时默认为自动模式。会话中显式保存的权限模式仍优先于运行默认。后台 `/task`、`/cron`、`/loop` 的既有自动批准语义保持不变。GitHub Action 未指定权限模式时默认使用自动模式，需要无人值守全自动时显式配置 `bypassPermissions`。CLI 与 TUI 的无参默认均为自动模式。
 
 ## 手机与窄屏终端
 
@@ -184,6 +184,8 @@ Git 窗口默认打开“操作”页。单击文件行选中并查看差异，�
 也可以执行 `/settings message-roles=off` 关闭，或 `/settings message-roles=on` 恢复。
 
 `/settings permission=auto|acceptEdits|default|plan|bypassPermissions` 设置完整模式。没有显式设置时默认为 `auto`。CLI/API 支持旧别名 `ask`、`auto-edit`、`yolo`。CLI 显式 `--permission bypassPermissions` 或 `--yes` 仍视为非交互式风险授权。API bypass 请求必须带 `confirmed: true`。
+
+确定性权限规则可用 `blora permissions list` 查看、`blora permissions add allow|ask|deny tool|command|path|domain PATTERN` 添加，并用 `blora permissions remove INDEX` 删除。用户规则保存在 Blora home 的 `permissions.json`；项目规则位于 `.blora/permissions.json`，只可收紧策略，允许 `ask` 或 `deny`。规则匹配优先级为 `deny > ask > allow`，路径越界、宿主禁网、Plan 限制和 Auto 下的高影响操作确认优先于规则 Allow。审批卡片仍只有单次允许或拒绝。
 
 ### 权限名称与语言
 

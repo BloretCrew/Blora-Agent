@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use super::*;
-use crate::{ApprovalDecision, ApprovalPolicy};
+use crate::ApprovalDecision;
 use blora_events::PermissionReviewed;
 use std::time::{Duration, Instant};
 
@@ -30,54 +30,7 @@ impl ReviewCounts {
 }
 
 // Never forward code bodies, arbitrary tool payloads or compound shell input to the reviewer.
-fn reviewable(command: &str) -> bool {
-    if command.len() > 1024
-        || !command
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b" _-.".contains(&b))
-    {
-        return false;
-    }
-    let words: Vec<_> = command.split_ascii_whitespace().collect();
-    matches!(
-        words.as_slice(),
-        [
-            "cargo",
-            "test" | "check" | "build" | "clippy" | "fmt" | "bench",
-            ..
-        ] | [
-            "npm" | "pnpm" | "yarn" | "bun",
-            "test" | "build" | "lint",
-            ..
-        ] | [
-            "npm" | "pnpm" | "yarn" | "bun",
-            "run",
-            "test" | "build" | "lint",
-            ..
-        ] | ["go", "test" | "build" | "vet", ..]
-            | ["pytest", ..]
-            | ["python" | "python3", "-m", "pytest", ..]
-    ) && !command.contains("..")
-        && !sensitive(command)
-}
-
-fn sensitive(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    [
-        "password",
-        "secret",
-        "token",
-        "api_key",
-        "api-key",
-        "bearer ",
-        "private key",
-        "sk-",
-        ".env",
-        "credential",
-    ]
-    .iter()
-    .any(|key| lower.contains(key))
-}
+use blora_policy::{reviewable_command as reviewable, sensitive};
 
 fn verdict(reply: Completion) -> ApprovalDecision {
     if !reply.tool_calls.is_empty() || !matches!(reply.finish_reason.as_str(), "stop" | "end_turn")
@@ -191,13 +144,7 @@ impl Runtime {
         let mut decision = ApprovalDecision::AskUser;
         let mut source = "manual";
         let start = Instant::now();
-        if auto
-            && eligible
-            && matches!(
-                self.config.callbacks.approval,
-                ApprovalPolicy::Manual { .. }
-            )
-        {
+        if auto && eligible {
             let paused = self
                 .review_counts
                 .lock()

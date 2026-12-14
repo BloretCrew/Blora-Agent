@@ -155,6 +155,18 @@ mod tests {
     use blora_storage::SqliteStore;
     use std::io::{Read, Write};
 
+    #[test]
+    fn old_daemon_preference_response_without_permission_mode_uses_no_override() {
+        let old_response = serde_json::json!({
+            "reduce_motion": false,
+            "message_roles": true,
+            "onboarding_version": 0
+        });
+        let preferences: crate::daemon_client::TuiPreferences =
+            serde_json::from_value(old_response).unwrap();
+        assert_eq!(preferences.permission_mode, None);
+    }
+
     fn read_http_request(stream: &mut std::net::TcpStream) -> String {
         let mut bytes = Vec::new();
         let mut request_terminator_found = false;

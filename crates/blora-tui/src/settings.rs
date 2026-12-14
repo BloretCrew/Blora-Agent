@@ -291,21 +291,30 @@ pub(super) fn dispatch_input(
     stack: &mut crate::dialogs::DialogStack,
     onboarding: &mut Option<crate::onboarding::Onboarding>,
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
-    values: Values<'_>,
+    mut values: Values<'_>,
     status: &mut String,
+    persist_permission: bool,
+    display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
 ) -> bool {
+    let previous_permission = *values.permission;
     let mut daemon_action = None;
-    dispatch_input_with(
+    let handled = dispatch_input_with(
         action,
         top,
         slot,
         stack,
         onboarding,
         preferences,
-        values,
+        &mut values,
         status,
         &mut daemon_action,
-    )
+    );
+    if handled && persist_permission && *values.permission != previous_permission {
+        if let Err(error) = display_preferences.set_permission_mode(*values.permission) {
+            *status = format!("权限模式已切换，但保存失败：{error}");
+        }
+    }
+    handled
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,14 +325,28 @@ pub(super) fn dispatch_input_with(
     stack: &mut crate::dialogs::DialogStack,
     onboarding: &mut Option<crate::onboarding::Onboarding>,
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
-    values: Values<'_>,
+    values: &mut Values<'_>,
     status: &mut String,
     daemon_action: &mut Option<DaemonAction>,
 ) -> bool {
     if top != Some(crate::dialogs::DialogId::Settings) || slot.is_none() {
         return false;
     }
-    if handle_input(action, slot, preferences, values, status, daemon_action) {
+    if handle_input(
+        action,
+        slot,
+        preferences,
+        Values {
+            reduce_motion: values.reduce_motion,
+            message_roles: values.message_roles,
+            permission: values.permission,
+            hide_tools: values.hide_tools,
+            model: values.model,
+            provider: values.provider,
+        },
+        status,
+        daemon_action,
+    ) {
         stack.activate(crate::dialogs::DialogId::Onboarding);
         *onboarding = Some(crate::onboarding::Onboarding::new(false));
     }
@@ -337,21 +360,30 @@ pub(super) fn dispatch_pointer(
     stack: &mut crate::dialogs::DialogStack,
     onboarding: &mut Option<crate::onboarding::Onboarding>,
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
-    values: Values<'_>,
+    mut values: Values<'_>,
     status: &mut String,
+    persist_permission: bool,
+    display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
 ) -> bool {
+    let previous_permission = *values.permission;
     let mut daemon_action = None;
-    dispatch_pointer_with(
+    let handled = dispatch_pointer_with(
         hit,
         top,
         slot,
         stack,
         onboarding,
         preferences,
-        values,
+        &mut values,
         status,
         &mut daemon_action,
-    )
+    );
+    if handled && persist_permission && *values.permission != previous_permission {
+        if let Err(error) = display_preferences.set_permission_mode(*values.permission) {
+            *status = format!("权限模式已切换，但保存失败：{error}");
+        }
+    }
+    handled
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,7 +394,7 @@ pub(super) fn dispatch_pointer_with(
     stack: &mut crate::dialogs::DialogStack,
     onboarding: &mut Option<crate::onboarding::Onboarding>,
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
-    values: Values<'_>,
+    values: &mut Values<'_>,
     status: &mut String,
     daemon_action: &mut Option<DaemonAction>,
 ) -> bool {
@@ -535,6 +567,8 @@ mod input_tests {
                 provider: &mut provider,
             },
             &mut status,
+            true,
+            &runtime,
         ));
         assert!(onboarding.is_none());
         assert!(dispatch_input(
@@ -553,6 +587,8 @@ mod input_tests {
                 provider: &mut provider,
             },
             &mut status,
+            true,
+            &runtime,
         ));
         assert_eq!(stack.top(), Some(crate::dialogs::DialogId::Onboarding));
         assert!(onboarding.is_some());
@@ -715,12 +751,11 @@ pub(super) fn apply_settings_row(
             *permission_mode = if increase {
                 permission_mode.cycle()
             } else {
-                match permission_mode {
-                    PermissionMode::Auto => PermissionMode::Ask,
-                    PermissionMode::AutoEdit => PermissionMode::Auto,
-                    PermissionMode::Ask => PermissionMode::AutoEdit,
-                    PermissionMode::Plan | PermissionMode::Yolo => PermissionMode::Auto,
-                }
+                PermissionMode::ALL
+                    .iter()
+                    .copied()
+                    .find(|mode| mode.cycle() == *permission_mode)
+                    .unwrap_or(PermissionMode::Auto)
             };
         }
         (0, 1) => *hide_tools = if increase { true } else { !*hide_tools },
@@ -791,7 +826,8 @@ pub(super) fn apply_settings(
         },
         "auto-approve" => match parse_setting_bool(value) {
             Some(enabled) => {
-                *permission_mode = legacy_permission(enabled);
+                let mode = legacy_permission(enabled);
+                *permission_mode = mode;
                 SlashOutcome::Status(format!("auto-approve={enabled}"))
             }
             None => SlashOutcome::Status("布尔设置使用 on 或 off".to_owned()),

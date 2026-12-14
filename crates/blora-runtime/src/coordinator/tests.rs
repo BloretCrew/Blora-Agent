@@ -1037,6 +1037,43 @@ fn plan_mode_blocks_workspace_writes_but_records_the_mode() {
     assert_eq!(created.payload["permission_mode"], "plan");
 }
 
+#[test]
+fn auto_mode_allows_ordinary_file_edits_without_creating_an_approval() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.web_profile_lock = false;
+    config.callbacks.approval = crate::ApprovalPolicy::DenyAll;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let provider = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "auto-write",
+                "write_file",
+                r#"{"path":"src/created.rs","contents":"ok"}"#,
+            ),
+            text_reply("written", "stop"),
+        ],
+        None,
+    );
+    let session = session(&runtime, Mode::Code, directory.path().to_str().unwrap());
+    runtime
+        .run(
+            &session,
+            "write the requested source file",
+            &CancelToken::new(),
+            &RunOptions::default(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("src/created.rs")).unwrap(),
+        "ok"
+    );
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+}
+
 /// Scripted provider that records every request it receives.
 struct Recorder {
     script: Mutex<std::collections::VecDeque<Completion>>,
@@ -3040,7 +3077,9 @@ fn artifact_create_writes_file_and_event() {
 fn auto_uses_separate_tool_free_review_and_fails_closed() {
     for (reply, expected) in [("ALLOW", "allow"), ("DENY", "deny"), ("maybe", "ask")] {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let mut config = RuntimeConfig::legacy();
+        config.home = HomeMode::Disabled;
+        let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
         let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
         let recorded = Recorder::install(
             &runtime,
@@ -3268,6 +3307,250 @@ fn parses_tool_arguments() {
     assert!(parse_tool_arguments("{oops").is_err());
     assert!(turn_policy::is_output_limit("max_tokens") && turn_policy::is_output_limit("length"));
     assert!(!turn_policy::is_output_limit("stop"));
+}
+
+#[test]
+fn auto_permission_tool_rules_cannot_bypass_external_impact_or_plan_restrictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let policy = Policy::with_mode(dir.path(), PermissionMode::Auto)
+        .unwrap()
+        .with_rules(blora_policy::RuleSet {
+            version: 1,
+            rules: vec![blora_policy::PermissionRule {
+                effect: blora_policy::RuleEffect::Allow,
+                target: blora_policy::RuleTarget::Command("git push **".to_owned()),
+            }],
+        });
+    let backend = LocalBackend::new(policy);
+    let call = ToolCall {
+        id: "call_push".to_owned(),
+        name: "shell".to_owned(),
+        arguments: json!({"command": "git push origin main"}).to_string(),
+    };
+    let _result = runtime.dispatch_tool_with_policy(
+        &session,
+        &run_id,
+        &turn_id,
+        &backend,
+        &call,
+        &RunOptions {
+            permission: Some(PermissionMode::Auto),
+            interactive: false,
+            ..RunOptions::default()
+        },
+        &CancelToken::new(),
+        Mode::Code,
+        None,
+        &[],
+        dir.path().to_str().unwrap(),
+        None,
+        false,
+    );
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "permission.reviewed" && event.payload["decision"] == "ask"
+    }));
+
+    let plan_policy = Policy::with_mode(dir.path(), PermissionMode::Plan)
+        .unwrap()
+        .with_rules(blora_policy::RuleSet {
+            version: 1,
+            rules: vec![blora_policy::PermissionRule {
+                effect: blora_policy::RuleEffect::Allow,
+                target: blora_policy::RuleTarget::Tool("write_file".to_owned()),
+            }],
+        });
+    assert_eq!(
+        plan_policy.file_write_path("src/main.rs"),
+        blora_policy::Decision::Deny
+    );
+
+    let user_allow = Policy::with_mode(dir.path(), PermissionMode::Auto)
+        .unwrap()
+        .with_rules(blora_policy::RuleSet {
+            version: 1,
+            rules: vec![blora_policy::PermissionRule {
+                effect: blora_policy::RuleEffect::Allow,
+                target: blora_policy::RuleTarget::Path("src/**".to_owned()),
+            }],
+        })
+        .with_project_rules(blora_policy::RuleSet {
+            version: 1,
+            rules: vec![blora_policy::PermissionRule {
+                effect: blora_policy::RuleEffect::Deny,
+                target: blora_policy::RuleTarget::Path("src/secret/**".to_owned()),
+            }],
+        });
+    assert_eq!(
+        user_allow.file_write_path("src/secret/key.rs"),
+        blora_policy::Decision::Deny
+    );
+}
+
+#[test]
+fn auto_mode_keeps_project_ask_rules_on_the_human_approval_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.web_profile_lock = false;
+    config.callbacks.approval = crate::ApprovalPolicy::DenyAll;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let backend = LocalBackend::new(
+        Policy::with_mode(dir.path(), PermissionMode::Auto)
+            .unwrap()
+            .with_project_rules(blora_policy::RuleSet {
+                version: 1,
+                rules: vec![blora_policy::PermissionRule {
+                    effect: blora_policy::RuleEffect::Ask,
+                    target: blora_policy::RuleTarget::Path("src/**".to_owned()),
+                }],
+            }),
+    );
+    let call = ToolCall {
+        id: "call_ask_write".to_owned(),
+        name: "write_file".to_owned(),
+        arguments: json!({"path":"src/created.rs","contents":"approved"}).to_string(),
+    };
+    let result = runtime.dispatch_tool_with_policy(
+        &session,
+        &run_id,
+        &turn_id,
+        &backend,
+        &call,
+        &RunOptions {
+            permission: Some(PermissionMode::Auto),
+            interactive: false,
+            ..RunOptions::default()
+        },
+        &CancelToken::new(),
+        Mode::Code,
+        None,
+        &[],
+        dir.path().to_str().unwrap(),
+        None,
+        false,
+    );
+    assert!(matches!(result, Err(BloraError::ApprovalRequired(_))));
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert!(!dir.path().join("src/created.rs").exists());
+}
+
+#[test]
+fn auto_mode_keeps_high_impact_shell_actions_on_the_human_approval_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::with_config(
+        SqliteStore::open_in_memory().unwrap(),
+        RuntimeConfig::legacy(),
+    );
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let backend = LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Auto).unwrap());
+    let call = ToolCall {
+        id: "call_push_human".to_owned(),
+        name: "shell".to_owned(),
+        arguments: json!({"command": "git push origin main"}).to_string(),
+    };
+    let result = runtime.dispatch_tool_with_policy(
+        &session,
+        &run_id,
+        &turn_id,
+        &backend,
+        &call,
+        &RunOptions {
+            permission: Some(PermissionMode::Auto),
+            interactive: false,
+            ..RunOptions::default()
+        },
+        &CancelToken::new(),
+        Mode::Code,
+        None,
+        &[],
+        dir.path().to_str().unwrap(),
+        None,
+        false,
+    );
+    assert!(matches!(result, Err(BloraError::ApprovalRequired(_))));
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| {
+        event.event_type == "permission.reviewed" && event.payload["decision"] == "ask"
+    }));
+}
+
+#[test]
+fn auto_review_runs_with_the_existing_provider_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorded = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("test", "shell", r#"{"command":"cargo test --help"}"#),
+            text_reply("ALLOW", "stop"),
+            text_reply("done", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(
+            &session,
+            "show test help",
+            &CancelToken::new(),
+            &RunOptions {
+                permission: Some(PermissionMode::Auto),
+                recap: Some(false),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    let requests = recorded.requests.lock().unwrap();
+    assert_eq!(requests[1].messages.len(), 2);
+    assert!(requests[1].tools.is_empty());
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "permission.reviewed" && event.payload["decision"] == "allow"
+    }));
 }
 
 #[test]

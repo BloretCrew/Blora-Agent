@@ -2,7 +2,7 @@
 
 2026-12-13 · 调研文档,基于 `materials/` 下三家源码快照逐行核实。补充 `harness-runtime-permissions.md`(2026-12-12,八家横向)未覆盖的角度:**进入最宽松模式的确认时机、确认状态是否跨会话记住、非交互授权**。
 
-动因:ba 目前每次启动都强制重新确认 bypassPermissions(`blora-tui/src/lib.rs:230` 把 `permission_mode` / `confirmed_permission` 硬编码重置为 `Ask`,确认状态只活在内存),三家对照说明这是唯一的做法,且三家都提供了不阻塞流程的替代设计。
+调研时的动因:当时 ba 每次启动都强制重新确认 bypassPermissions(`blora-tui/src/lib.rs:230` 把 `permission_mode` / `confirmed_permission` 硬编码重置为 `Ask`,确认状态只活在内存)。2026-12-14 的权限模式实施已改变这一行为，当前状态见 `docs/plans/blora-permission-model.md`。
 
 ---
 
@@ -42,7 +42,7 @@
 
 ## 2. 三家共性(与 ba 的差距所在)
 
-| 维度 | Claude Code | Codex | Grok Build | ba 现状 |
+| 维度 | Claude Code | Codex | Grok Build | ba 调研时快照（2026-12-13） |
 |---|---|---|---|---|
 | 进入 bypass 的模态确认 | 启动流程一次,接受永久记住 | TUI 预设路径每次,旗标路径无 | 无(确认前置到权限提示) | 每次进入都弹 |
 | 确认/模式跨会话记忆 | 接受状态 + 可选 defaultMode | 模式不持久(持久化的是信任) | 模式每次切换写全局配置 | 完全不持久 |
@@ -52,7 +52,7 @@
 | bypass 硬闸门 | root/沙箱硬门 + 组织 killswitch | 危险命令裁决 | 策略 pin + 环境变量防注入 | `confirmed: true` 每次强制 |
 | 工作区信任门 | TrustDialog(正交) | directory trust(正交) | folder trust(正交) | 无 |
 
-共同点:**没有任何一家在"每次启动"时强制重新确认 bypass**。风险沟通被拆成了三个独立的、各自的更优位置:一次性持久化决定(Claude)、启动参数即授权(三家 CLI 一致)、权限提示里的顺路升级选项(grok)。同时三家的 bypass 都不是"跳过一切",恒有不可放宽的保护地板。
+调研结论:**没有任何一家在"每次启动"时强制重新确认 bypass**。风险沟通被拆成了三个独立的位置:一次性持久化决定(Claude)、启动参数即授权(三家 CLI 一致)、权限提示里的顺路升级选项(grok)。同时三家的 bypass 都不是"跳过一切",恒有不可放宽的保护地板。Blora 当时的状态及建议均为 2026-12-13 快照，不代表 2026-12-14 起的实现。
 
 ---
 
