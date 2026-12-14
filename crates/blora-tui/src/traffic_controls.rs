@@ -215,7 +215,6 @@ pub(super) fn handle_permission_picker(
     slot: &mut Option<view::PermissionDialog>,
     panel: &mut right_panel::RightPanel,
     permission: &mut PermissionMode,
-    confirmed: &mut PermissionMode,
 ) -> Option<String> {
     let dialog = slot.as_mut()?;
     let action = match input {
@@ -243,16 +242,11 @@ pub(super) fn handle_permission_picker(
             let main_owner = matches!(panel.control_owner, crate::right_panel::ControlOwner::Main);
             if main_owner {
                 *permission = mode;
-                *confirmed = mode;
             } else {
                 panel.apply_permission(mode, permission);
             }
             *slot = None;
-            Some(if main_owner && mode == PermissionMode::Yolo {
-                format!("⚠ {} · 跳过操作审批", i18n::permission_changed(mode))
-            } else {
-                i18n::permission_changed(mode)
-            })
+            Some(i18n::permission_changed(mode))
         }
         view::PermissionAction::Close => {
             *slot = None;
@@ -274,8 +268,14 @@ pub(super) fn dispatch_permission_picker(
     if top != Some(DialogId::Permission) || slot.is_none() {
         return false;
     }
-    if let Some(message) = handle_permission_picker(input, slot, panel, permission, confirmed) {
+    let previous_mode = *permission;
+    if let Some(message) = handle_permission_picker(input, slot, panel, permission) {
         *status = message;
+    }
+    if matches!(panel.control_owner, crate::right_panel::ControlOwner::Main)
+        && *permission != previous_mode
+    {
+        *confirmed = previous_mode;
     }
     true
 }
@@ -292,7 +292,8 @@ pub(super) fn dispatch_permission_pointer(
     status: &mut String,
 ) -> bool {
     if top == Some(DialogId::Permission) {
-        return dispatch_permission_picker(
+        let previous_mode = *permission;
+        let handled = dispatch_permission_picker(
             top,
             PickerInput::Click(hit),
             slot,
@@ -301,6 +302,13 @@ pub(super) fn dispatch_permission_pointer(
             confirmed,
             status,
         );
+        if handled
+            && matches!(panel.control_owner, crate::right_panel::ControlOwner::Main)
+            && *permission != previous_mode
+        {
+            *confirmed = previous_mode;
+        }
+        return handled;
     }
     if !allow_open || top.is_some() || !matches!(hit, Some(view::Hit::ToggleApprove)) {
         return false;
@@ -587,11 +595,10 @@ mod tests {
     }
 
     #[test]
-    fn explicit_bypass_picker_returns_one_nonblocking_warning() {
+    fn bypass_picker_applies_selection_and_main_loop_owns_the_warning() {
         let mut dialog = Some(view::PermissionDialog::new(PermissionMode::Auto));
         let mut panel = right_panel::RightPanel::default();
         let mut mode = PermissionMode::Auto;
-        let mut confirmed = PermissionMode::Auto;
         let bypass_index = PermissionMode::ALL
             .iter()
             .position(|mode| *mode == PermissionMode::Yolo)
@@ -602,13 +609,82 @@ mod tests {
             &mut dialog,
             &mut panel,
             &mut mode,
-            &mut confirmed,
         )
         .unwrap();
 
         assert_eq!(mode, PermissionMode::Yolo);
+        assert!(!status.contains("⚠"));
+        assert!(dialog.is_none());
+    }
+
+    #[test]
+    fn dispatched_main_bypass_picker_commits_mode_and_confirmation_for_loop_warning() {
+        let mut dialog = Some(view::PermissionDialog::new(PermissionMode::Auto));
+        let mut panel = right_panel::RightPanel::default();
+        let mut mode = PermissionMode::Auto;
+        let mut confirmed = PermissionMode::Auto;
+        let mut status = String::new();
+        let bypass_index = PermissionMode::ALL
+            .iter()
+            .position(|mode| *mode == PermissionMode::Yolo)
+            .unwrap();
+
+        assert!(dispatch_permission_picker(
+            Some(DialogId::Permission),
+            PickerInput::Click(Some(&view::Hit::PermissionRow(bypass_index))),
+            &mut dialog,
+            &mut panel,
+            &mut mode,
+            &mut confirmed,
+            &mut status,
+        ));
+        assert_eq!(mode, PermissionMode::Yolo);
+        assert_eq!(confirmed, PermissionMode::Auto);
+        assert!(!status.contains("⚠"));
+
+        assert!(prepare_loop_permission_state(
+            mode,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut DialogStack::default(),
+        ));
         assert_eq!(confirmed, PermissionMode::Yolo);
-        assert!(status.contains("⚠"));
+    }
+
+    #[test]
+    fn side_bypass_picker_never_changes_the_main_permission_or_confirmation_state() {
+        let main_mode = PermissionMode::AutoEdit;
+        let mut side_mode = main_mode;
+        let mut panel = right_panel::RightPanel::default();
+        let side_id = blora_types::SessionId::generate();
+        panel.chat = Some(right_panel::SideChat::new(
+            side_id.clone(),
+            std::path::Path::new("/tmp"),
+        ));
+        panel.control_owner = crate::right_panel::ControlOwner::Side(side_id.clone());
+        let selected = PermissionMode::ALL
+            .iter()
+            .position(|mode| *mode == PermissionMode::Yolo)
+            .unwrap();
+        let mut dialog = Some(view::PermissionDialog::new(side_mode));
+        let message = handle_permission_picker(
+            PickerInput::Click(Some(&view::Hit::PermissionRow(selected))),
+            &mut dialog,
+            &mut panel,
+            &mut side_mode,
+        )
+        .unwrap();
+
+        assert_eq!(side_mode, main_mode);
+        assert_eq!(
+            panel.control_chat().unwrap().permission(main_mode),
+            PermissionMode::Yolo
+        );
+        assert!(!message.contains("⚠"));
         assert!(dialog.is_none());
     }
 
@@ -798,20 +874,12 @@ mod tests {
                 .position(|mode| *mode == PermissionMode::Yolo)
                 .unwrap(),
         );
-        let mut input = |action| {
-            handle_permission_picker(
-                action,
-                &mut dialog,
-                &mut panel,
-                &mut permission,
-                &mut confirmed,
-            )
-        };
+        let mut input =
+            |action| handle_permission_picker(action, &mut dialog, &mut panel, &mut permission);
         let message = input(PickerInput::Click(Some(&row))).unwrap();
-        assert!(message.starts_with("⚠"));
+        assert!(!message.starts_with("⚠"));
         assert!(dialog.is_none());
         assert_eq!(permission, PermissionMode::Yolo);
-        assert_eq!(confirmed, PermissionMode::Yolo);
     }
 
     #[test]

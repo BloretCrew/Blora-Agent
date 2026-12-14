@@ -255,6 +255,7 @@ pub(super) fn handle_input(
     let Some(dialog) = slot.as_mut() else {
         return false;
     };
+    let previous_permission = *values.permission;
     match action.apply(dialog) {
         InputOutcome::Stay => {}
         InputOutcome::Close => *slot = None,
@@ -311,7 +312,9 @@ pub(super) fn dispatch_input(
     );
     if handled && persist_permission && *values.permission != previous_permission {
         if let Err(error) = display_preferences.set_permission_mode(*values.permission) {
-            *status = format!("权限模式已切换，但保存失败：{error}");
+            *status = permission_change_status(*values.permission, Some(&error));
+        } else {
+            *status = permission_change_status(*values.permission, None);
         }
     }
     handled
@@ -380,10 +383,25 @@ pub(super) fn dispatch_pointer(
     );
     if handled && persist_permission && *values.permission != previous_permission {
         if let Err(error) = display_preferences.set_permission_mode(*values.permission) {
-            *status = format!("权限模式已切换，但保存失败：{error}");
+            *status = permission_change_status(*values.permission, Some(&error));
+        } else {
+            *status = permission_change_status(*values.permission, None);
         }
     }
     handled
+}
+
+fn permission_change_status(mode: PermissionMode, save_error: Option<&str>) -> String {
+    let changed = crate::i18n::permission_changed(mode);
+    let warning = if mode == PermissionMode::Yolo {
+        format!("⚠ {changed} · 跳过操作审批")
+    } else {
+        changed
+    };
+    match save_error {
+        Some(error) => format!("{warning}，但保存失败：{error}"),
+        None => warning,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

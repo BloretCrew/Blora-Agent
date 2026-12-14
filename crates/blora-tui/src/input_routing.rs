@@ -1171,6 +1171,7 @@ mod tests {
                 approval_backend: &runtime,
                 session_usage_backend: &runtime,
                 display_preferences: &runtime,
+                main_permission_owner: true,
                 reduce_motion: &mut false,
                 message_roles: &mut true,
                 command,

@@ -57,6 +57,10 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub permission_dialog: &'a mut Option<view::PermissionDialog>,
     pub cancel: &'a mut CancelToken,
     pub pending: &'a [ApprovalSummary],
+    pub main_permission_owner: bool,
+    pub permission_mode: &'a mut PermissionMode,
+    pub confirmed_permission: &'a mut PermissionMode,
+    pub display_preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
     pub project_picker: &'a mut Option<view::ProjectPicker>,
     pub session_coordinator: &'a session_picker::PickerCoordinator,
     pub session_picker: &'a mut Option<session_picker::SessionPicker>,
@@ -83,10 +87,6 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub slash_hits: &'a [&'a slash::SlashCommand],
     pub notice: &'a mut Option<String>,
     pub status: &'a mut String,
-    pub permission_mode: &'a mut PermissionMode,
-    pub confirmed_permission: &'a mut PermissionMode,
-    pub main_permission_owner: bool,
-    pub display_preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
 }
 
 pub(super) struct PointerDialogs<'a> {
@@ -190,6 +190,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     ) {
         return PointerOutcome::Consumed;
     }
+    let previous_permission = *context.permission_mode;
     if traffic_controls::dispatch_permission_pointer(
         top_dialog,
         context.hit.as_ref(),
@@ -201,6 +202,14 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.dialog_stack,
         context.status,
     ) {
+        if context.main_permission_owner && *context.permission_mode != previous_permission {
+            if let Err(error) = context
+                .display_preferences
+                .set_permission_mode(*context.permission_mode)
+            {
+                *context.status = format!("权限模式已切换，但保存失败：{error}");
+            }
+        }
         return PointerOutcome::Consumed;
     }
     if traffic_controls::handle_traffic_light(

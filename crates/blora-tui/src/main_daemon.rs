@@ -2457,28 +2457,33 @@ impl Ui {
                 };
                 let picker_permission = &mut *permission;
                 let previous_mode = *picker_permission;
+                let mut picker_status = None;
                 if let Some(message) = handle_permission_picker(
                     input,
                     dialogs.permission_dialog,
                     right,
                     picker_permission,
-                    dialogs.confirmed_permission,
                 ) {
-                    *status = message;
+                    picker_status = Some(message);
                 }
                 if dialogs.main_permission_owner && *picker_permission != previous_mode {
-                    match dialogs
+                    *dialogs.confirmed_permission = *picker_permission;
+                    if let Err(error) = dialogs
                         .display_preferences
                         .set_permission_mode(*picker_permission)
                     {
-                        Ok(()) => {
-                            *dialogs.confirmed_permission = *picker_permission;
-                        }
-                        Err(error) => {
-                            *dialogs.confirmed_permission = *picker_permission;
-                            *status = format!("权限模式已切换，但保存失败：{error}");
-                        }
+                        *status = format!("权限模式已切换，但保存失败：{error}");
                     }
+                }
+                if let Some(message) = picker_status {
+                    *status = if dialogs.main_permission_owner
+                        && *picker_permission == blora_policy::PermissionMode::Yolo
+                        && *picker_permission != previous_mode
+                    {
+                        format!("⚠ {message} · 跳过操作审批")
+                    } else {
+                        message
+                    };
                 }
                 if !dialogs.main_permission_owner
                     && let Some(chat) = right.control_chat()
@@ -2992,6 +2997,8 @@ impl Ui {
                         input.clear();
                     }
                     let (name, args) = crate::split_slash(&command);
+                    let previous_permission = *permission;
+                    let mut permission_message = None;
                     if let Some(spec) = crate::slash::resolve(name)
                         && let Some(message) = crate::slash_commands::permission_command(
                             spec.name,
@@ -3009,18 +3016,26 @@ impl Ui {
                             },
                         )
                     {
-                        *status = message;
                         if dialogs.main_permission_owner
+                            && *permission != previous_permission
                             && let Err(error) =
                                 dialogs.display_preferences.set_permission_mode(*permission)
                         {
-                            *status = format!("权限模式已切换，但保存失败：{error}");
+                            permission_message =
+                                Some(format!("权限模式已切换，但保存失败：{error}"));
                         }
                         if dialogs.main_permission_owner
                             && *permission == blora_policy::PermissionMode::Yolo
                         {
                             *dialogs.confirmed_permission = *permission;
+                            if *permission != previous_permission {
+                                permission_message = Some(format!(
+                                    "⚠ {} · 跳过操作审批",
+                                    crate::i18n::permission_changed(*permission)
+                                ));
+                            }
                         }
+                        *status = permission_message.unwrap_or(message);
                         return;
                     }
                     match name {

@@ -331,6 +331,9 @@ fn run_main(
             } else if main_owner && main_permission_dirty {
                 main_permission_dirty = false;
             }
+            if main_owner && permission_mode == PermissionMode::Yolo {
+                confirmed_permission = PermissionMode::Yolo;
+            }
             if entered_bypass && main_owner {
                 status = format!("⚠ {} · 跳过操作审批", i18n::permission_changed(main_mode));
             }
@@ -1372,6 +1375,12 @@ fn run_main(
                                         picker_backend,
                                     },
                                     main_permission_owner: main_owner,
+                                    permission_mode: if main_owner {
+                                        &mut permission_mode
+                                    } else {
+                                        &mut right_permission_mode
+                                    },
+                                    confirmed_permission: &mut confirmed_permission,
                                     display_preferences: preferences,
                                     tool_summary_click: &mut tool_summary_click,
                                     transcript_selection: &mut transcript_selection,
@@ -1408,12 +1417,6 @@ fn run_main(
                                     slash_hits: &slash_hits,
                                     notice: &mut notice,
                                     status: &mut status,
-                                    permission_mode: if main_owner {
-                                        &mut permission_mode
-                                    } else {
-                                        &mut right_permission_mode
-                                    },
-                                    confirmed_permission: &mut confirmed_permission,
                                 }) {
                                     main_pointer::PointerOutcome::Consumed => {}
                                     main_pointer::PointerOutcome::Submit(submit) => {

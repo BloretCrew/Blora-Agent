@@ -89,8 +89,6 @@ pub(super) fn permission_command(
     *mode = next;
     Some(if entered_bypass {
         format!("⚠ {} · 跳过操作审批", i18n::permission_changed(next))
-    } else if previous == PermissionMode::Yolo && next == PermissionMode::Yolo {
-        i18n::permission_changed(next)
     } else {
         i18n::permission_changed(next)
     })
@@ -152,6 +150,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         return SlashOutcome::Status(format!("unknown command /{raw}  try /help"));
     };
     let previous_permission = *permission_mode;
+    let mut permission_persistence_error = None;
     let right_session_default = *permission_mode;
     let default_mode = if main_permission_owner {
         match display_preferences.permission_mode() {
@@ -170,8 +169,11 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
     if let Some(status) = permission_command(spec.name, args, permission_mode, default_mode) {
         if main_permission_owner && *permission_mode != previous_permission {
             if let Err(error) = display_preferences.set_permission_mode(*permission_mode) {
-                return SlashOutcome::Status(format!("权限模式已切换，但保存失败：{error}"));
+                permission_persistence_error = Some(error);
             }
+        }
+        if let Some(error) = permission_persistence_error {
+            return SlashOutcome::Status(format!("权限模式已切换，但保存失败：{error}"));
         }
         return SlashOutcome::Status(status);
     }
@@ -202,8 +204,11 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             );
             if main_permission_owner && *permission_mode != previous_permission {
                 if let Err(error) = display_preferences.set_permission_mode(*permission_mode) {
-                    return SlashOutcome::Status(format!("权限模式已切换，但保存失败：{error}"));
+                    permission_persistence_error = Some(error);
                 }
+            }
+            if let Some(error) = permission_persistence_error {
+                return SlashOutcome::Status(format!("权限模式已切换，但保存失败：{error}"));
             }
             persist_explicit_route(runtime, workspace, session_id, model, provider);
             outcome
