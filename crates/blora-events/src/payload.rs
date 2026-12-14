@@ -239,9 +239,15 @@ pub struct PermissionReviewed {
     pub source: String,
     pub decision: String,
     pub elapsed_ms: u64,
+    /// Permission mode active when the decision was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
     /// A bounded, redacted description of the requested target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// Stable audit correlation digest over the redacted target, capability, and call ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_digest: Option<String>,
     /// `user`, `project`, `mode`, or `none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_source: Option<String>,

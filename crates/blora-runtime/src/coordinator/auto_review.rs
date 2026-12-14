@@ -60,6 +60,23 @@ fn audit_target(call: &ToolCall, args: &Value) -> Option<String> {
     }
 }
 
+fn audit_request_digest(call: &ToolCall, target: Option<&str>) -> Option<String> {
+    let target = target?;
+    let mut digest = sha2::Sha256::new();
+    use sha2::Digest;
+    digest.update(call.name.as_bytes());
+    digest.update([0]);
+    digest.update(call.id.as_bytes());
+    digest.update([0]);
+    digest.update(target.as_bytes());
+    let hash = digest.finalize();
+    let encoded = hash[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Some(format!("sha256:{encoded}"))
+}
+
 fn matching_rule_source(backend: &LocalBackend, action: &Action<'_>) -> (String, Option<Decision>) {
     let project = backend.policy().project_rules().matching_effect(action);
     let user = backend.policy().rules().matching_effect(action);
@@ -307,7 +324,9 @@ impl Runtime {
                     }
                     .into(),
                     elapsed_ms: start.elapsed().as_millis() as u64,
+                    permission_mode: Some(mode.as_str().to_owned()),
                     target: audit_target(call, args),
+                    request_digest: audit_request_digest(call, audit_target(call, args).as_deref()),
                     rule_source: Some(rule_source),
                     rule_decision: rule_decision.map(str::to_owned),
                     execution_backend: Some(execution_backend_name(backend.isolation()).into()),
@@ -388,6 +407,20 @@ mod tests {
             .as_deref(),
             Some("docs.example.test")
         );
+    }
+
+    #[test]
+    fn audit_request_digest_is_stable_and_uses_only_redacted_target() {
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "shell".into(),
+            arguments: String::new(),
+        };
+        let first = audit_request_digest(&call, Some("[redacted sensitive target]"));
+        let second = audit_request_digest(&call, Some("[redacted sensitive target]"));
+        assert_eq!(first, second);
+        assert_eq!(first.unwrap().len(), "sha256:".len() + 16);
+        assert_eq!(audit_request_digest(&call, None), None);
     }
 
     #[test]
