@@ -1235,17 +1235,18 @@
                 <blora-option value="1024x1792">1024×1792</blora-option>
                 <blora-option value="1792x1024">1792×1024</blora-option>
               </blora-select>
-              <input type="file" id="baAttachInput" multiple hidden accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.docx,.xlsx,.csv,.txt,.md,.json,.yaml,.yml,.log">
+              <input type="file" id="baAttachInput" multiple hidden accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime,audio/mpeg,audio/wav,audio/ogg,audio/webm,audio/flac,.mp4,.webm,.mov,.mp3,.wav,.m4a,.pdf,.docx,.xlsx,.csv,.txt,.md,.json,.yaml,.yml,.log">
               <button type="button" class="chat-plus" aria-label="更多操作" popovertarget="chat-tools"><span data-fluent-icon="add-20-regular" data-fluent-size="20" aria-hidden="true"></span></button>
               <div id="chat-tools" popover>
-                <div id="baPhotoActions"><button type="button" data-pick="camera"><i aria-hidden="true"><span data-fluent-icon="camera-20-regular" data-fluent-size="20"></span></i><span data-i18n="相机">相机</span></button>
-                <button type="button" data-pick="photo"><i aria-hidden="true"><span data-fluent-icon="image-20-regular" data-fluent-size="20"></span></i><span data-i18n="照片">照片</span></button></div>
-              <button type="button" id="baAttachBtn"><i aria-hidden="true"><span data-fluent-icon="document-20-regular" data-fluent-size="20"></span></i><span data-i18n="文件">文件</span></button>
-              <button type="button" id="baLinkBtn" hidden><i aria-hidden="true"><span data-fluent-icon="open-20-regular" data-fluent-size="20"></span></i><span data-i18n="链接">链接</span></button>
+                <div id="baPhotoActions"><button type="button" data-pick="photo"><i aria-hidden="true"><span data-fluent-icon="color-20-regular" data-fluent-size="20"></span></i>照片</button>
+                <button type="button" data-pick="camera"><i aria-hidden="true"><span data-fluent-icon="image-16-regular" data-fluent-size="20"></span></i>拍照</button></div>
+              <button type="button" id="baAttachBtn" class="blora-button" data-variant="outline" hidden><span data-fluent-icon="arrow-upload-20-regular" data-fluent-size="16" aria-hidden="true"></span><span data-i18n="附件">附件</span></button>
+              <button type="button" id="baLinkBtn" class="blora-button" data-variant="outline" hidden><span data-fluent-icon="open-20-regular" data-fluent-size="16" aria-hidden="true"></span><span data-i18n="链接">链接</span></button>
                 <button type="button" id="baPickModel"><i aria-hidden="true"><span data-fluent-icon="library-20-regular" data-fluent-size="20"></span></i><span data-i18n="模型库">模型库</span></button>
                 <button type="button" popovertarget="baDetails"><i aria-hidden="true"><span data-fluent-icon="data-pie-20-regular" data-fluent-size="20"></span></i><span data-i18n="统计与设置">统计与设置</span></button>
                 <button type="button" popovertarget="baDetails"><i aria-hidden="true"><span data-fluent-icon="options-20-regular" data-fluent-size="20"></span></i><span data-i18n="会话设置">会话设置</span></button>
               </div>
+              <span id="baStar" class="ba-star" aria-hidden="true" hidden>✦</span>
               <button type="submit" id="baSend" class="blora-button" data-variant="primary" aria-label="发送"><span data-fluent-icon="arrow-up-16-regular" data-fluent-size="20" aria-hidden="true"></span><span data-i18n="发送">发送</span></button>
               <button type="button" id="baStop" class="blora-button" data-variant="danger" hidden><span data-fluent-icon="record-stop-20-regular" data-fluent-size="20" aria-hidden="true"></span><span data-i18n="停止">停止</span></button>
             </form>

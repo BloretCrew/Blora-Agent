@@ -64,7 +64,7 @@
   <link rel="stylesheet" href="/css/edition-badge.css?v=restore-0930-20261003">
   <link rel="stylesheet" href="/css/sidebar-blora.css?v=cr-liquid-31">
   <link rel="stylesheet" href="/css/admin-stats-blora.css?v=cr-liquid-27">
-  <link rel="stylesheet" href="/css/stats-bento-desktop.css?v=cr-liquid-27">
+  <link rel="stylesheet" href="/css/stats-bento-desktop.css?v=cr-liquid-28">
   <link rel="stylesheet" href="/css/multi-dimension-chart.css?v=quota-additive-20261012">
   <link rel="stylesheet" href="/css/badges-blora.css?v=restore-0930-20261003">
   <link rel="stylesheet" href="/css/progress-blora.css?v=restore-0930-20261003">
@@ -106,6 +106,7 @@
   <link rel="stylesheet" href="/css/quota-cycle-report.css?v=cr-liquid-46">
   <script src="/js/oauth-client-icon.js" defer></script>
   <link rel="stylesheet" href="/css/fluent-icons.css">
+  <link rel="stylesheet" href="/css/harness-icons.css">
   <link rel="stylesheet" href="/css/mobile-tabbar.css?v=cr-liquid-31">
   <link rel="stylesheet" href="/css/mobile-pages.css?v=stats-quota-42">
   <script src="/js/vendor/fluent-icons.js" defer></script>
@@ -1303,8 +1304,9 @@
             <button type="button" id="errorLogNextBtn" class="blora-button" data-variant="outline" data-size="sm" onclick="adminApp.loadErrorLogs(adminApp.errorLogPage + 1)"><span data-i18n="下一页">下一页</span></button>
           </div>
           <div id="errorSourceAgentPane" hidden>
+            <p style="font-size:12px;color:var(--muted-foreground);margin:0 0 12px;"><span data-i18n="用户在 Agent 工具调用失败后同意分享的完整会话与报错信息（试用阶段反馈通道，仅在用户明确同意后收集）。">用户在 Agent 工具调用失败后同意分享的完整会话与报错信息（试用阶段反馈通道，仅在用户明确同意后收集）。</span></p>
             <div id="agentReportsList" class="models-table">
-              <div class="page-loading"><div class="loading-spinner" role="status" aria-label="加载中"></div><div class="page-loading-text"><span data-i18n="加载中...">加载中...</span></div></div>
+              <div class="page-loading"><div class="loading-spinner" role="status" aria-label="加载中" data-i18n-title="加载中" data-i18n-aria-label="加载中"></div><div class="page-loading-text"><span data-i18n="加载中...">加载中...</span></div></div>
             </div>
             <div style="display:flex;justify-content:center;gap:8px;margin-top:16px;">
               <button type="button" id="agentReportsPrevBtn" class="blora-button" data-variant="outline" data-size="sm" onclick="adminApp.loadAgentErrorReports(adminApp.agentReportsPage - 1)" disabled><span data-i18n="上一页">上一页</span></button>
@@ -1959,7 +1961,7 @@
           <blora-option value="false"><span data-i18n="未开通">未开通</span></blora-option>
           <blora-option value="true"><span data-i18n="已授权">已授权</span></blora-option>
         </blora-select>
-        <small style="color:var(--muted-foreground);margin-top:4px;display:block;" data-i18n="授权后还需为该用户绑定云端 Worker，并为其 API Key 选择可用模型，用户才能在 Blora Agent 使用云端运行。">授权后还需为该用户绑定云端 Worker，并为其 API Key 选择可用模型，用户才能在 Blora Agent 使用云端运行。</small>
+        <small style="color:var(--muted-foreground);margin-top:4px;display:block;" data-i18n="授权后系统会为该用户创建专属云端 Worker（独立容器与模型 Key）；停用授权会停止并回收其 Worker。">授权后系统会为该用户创建专属云端 Worker（独立容器与模型 Key）；停用授权会停止并回收其 Worker。</small>
       </div>
       <div id="editUserCloudAgentFields" style="display:grid;gap:12px;">
         <div class="form-group">
@@ -1974,13 +1976,10 @@
           <input type="number" id="editUserCloudAgentQuotaMb" class="input" min="0" max="65536" value="512">
           <small style="color:var(--muted-foreground);margin-top:4px;display:block;" data-i18n="该用户云端 Worker 持久工作区的最大磁盘用量。">该用户云端 Worker 持久工作区的最大磁盘用量。</small>
         </div>
-      </div>
-      <div class="form-group" style="grid-column:1 / -1;">
-        <span data-i18n="云端 Worker 状态">云端 Worker 状态</span>
-        <small id="editUserCloudAgentStatus" style="color:var(--muted-foreground);margin-top:4px;display:block;" aria-live="polite"></small>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
-          <button type="button" id="editUserCloudAgentProvision" class="blora-button" data-variant="secondary" data-size="sm"><span data-i18n="立即开通 / 重建 Worker">立即开通 / 重建 Worker</span></button>
-          <button type="button" id="editUserCloudAgentTeardown" class="blora-button" data-variant="outline" data-size="sm"><span data-i18n="停止 Worker">停止 Worker</span></button>
+        <div id="editUserCloudAgentStatus" style="font-size:12px;color:var(--muted-foreground);"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="editUserCloudAgentProvision" class="blora-button" data-variant="outline" data-size="sm"><span data-i18n="立即开通/重建">立即开通/重建</span></button>
+          <button type="button" id="editUserCloudAgentTeardown" class="blora-button" data-variant="outline" data-size="sm"><span data-i18n="停止并回收">停止并回收</span></button>
         </div>
       </div>
     </div>
@@ -3017,8 +3016,9 @@
   <script src="/js/admin/stats-02-message-latency.js?v=refactor-20261129" defer></script>
   <script src="/js/admin/stats-03-chart-engine.js?v=refactor-20261129" defer></script>
   <script src="/js/admin/stats-04-chart-tables.js?v=refactor-20261129" defer></script>
-  <script src="/js/admin/logs-00-error-logs.js?v=refactor-20261129" defer></script>
-  <script src="/js/admin/logs-01-usage-logs.js?v=cr-liquid-27" defer></script>
+  <script src="/js/admin/logs-00-error-logs.js?v=share-ask-1" defer></script>
+  <script src="/js/shared/harness-icons.js" defer></script>
+  <script src="/js/admin/logs-01-usage-logs.js?v=harness-icons-1" defer></script>
   <script src="/js/admin/logs-02-audit.js?v=refactor-20261129" defer></script>
   <script src="/js/admin/logs-03-custom-prompts.js?v=refactor-20261129" defer></script>
   <script src="/js/admin/settings.js?v=database-stats-1" defer></script>
