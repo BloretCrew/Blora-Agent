@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
+use blora_context::{
+    CompileOptions, EnvSnapshot, compile_messages_with_options, compile_messages_with_tools,
+    estimate_messages,
+};
+use blora_events::{
+    AssistantDelta, AssistantMessageCompleted, AssistantReasoning, ContextSnapshotCreated,
+    EventEnvelope, HookCompleted, KnownPayload, ModeChanged, ModelRequested,
+    ModelResponseCompleted, NewEvent, PermissionChanged, PlanModeChanged, PlanStep, PlanUpdated,
+    ProviderChanged, RetryStarted, RoutingChanged, RunCompleted, RunCreated, RunFailed, RunStarted,
+    SessionArchived, SessionCwdChanged, SessionResumed, SessionTitleChanged, StructuredOutput,
+    ToolCompleted, ToolDiscovered, ToolFailed, ToolOutput, ToolRequested, ToolStarted,
+    UsageRecorded, UserInput,
+};
+use blora_exec::{LocalBackend, WorktreeHandle};
+use blora_model::retry::{self, RetryClass};
+use blora_model::{
+    ChatMessage, Completion, CompletionRequest, Provider, StreamEvent, ToolCall, ToolDeclaration,
+    resolve_provider_chain,
+};
+use blora_policy::{PermissionMode, Policy};
+use blora_session::SessionProjection;
+use blora_storage::{CreateSession, RuntimeStore, SessionSummary, SqliteStore};
+use blora_tools::ToolRegistry;
+use blora_types::{AgentId, BloraError, CancelToken, Mode, Result, RunId, SessionId, TurnId};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+
+#[path = "coordinator_artifacts.rs"]
+mod artifacts;
+#[path = "coordinator_batch.rs"]
+mod batch;
+#[path = "coordinator_code_execution.rs"]
+mod code_execution;
+#[path = "coordinator_config.rs"]
+mod config;
+#[path = "coordinator_context.rs"]
+mod context;
+#[path = "coordinator_context_budget.rs"]
+mod context_budget;
+#[path = "coordinator_events.rs"]
+mod events;
+#[path = "coordinator_facade.rs"]
+mod facade;
+#[path = "coordinator_lifecycle.rs"]
+mod lifecycle;
+#[path = "coordinator_mcp.rs"]
+mod mcp_tools;
+#[path = "coordinator_model_call.rs"]
+mod model_call;
+#[path = "coordinator/permission.rs"]
+mod permission;
+#[path = "coordinator_plan.rs"]
+mod plan;
+#[path = "coordinator_prompt.rs"]
+mod prompt;
+#[path = "coordinator_run_context.rs"]
+mod run_context;
+#[path = "coordinator_run_setup.rs"]
+mod run_setup;
+#[path = "coordinator_session.rs"]
+mod session_api;
+#[path = "coordinator_shell.rs"]
+mod shell;
+#[path = "coordinator_structured_output.rs"]
+mod structured_output;
+#[path = "coordinator_tool_catalog.rs"]
+mod tool_catalog;
+#[path = "coordinator_tool_dispatch.rs"]
+mod tool_dispatch;
+#[path = "coordinator_tool_lifecycle.rs"]
+mod tool_lifecycle;
+#[path = "coordinator_tool_output.rs"]
+mod tool_output;
+#[path = "coordinator_tool_policy.rs"]
+mod tool_policy;
+#[path = "coordinator_turn_inputs.rs"]
+mod turn_inputs;
+#[path = "coordinator_turn_policy.rs"]
+mod turn_policy;
+#[path = "coordinator_usage.rs"]
+mod usage;
+#[path = "coordinator_workspace.rs"]
+mod workspace;
+#[path = "coordinator_worktree.rs"]
+mod worktree;
+
+use crate::catalog;
+use crate::config::{HomeMode, ProviderSource, RuntimeConfig};
+#[cfg(test)]
+use crate::coordinator_helpers::CONTINUE_PROMPT;
+pub(crate) use crate::coordinator_helpers::derive_session_title;
+#[cfg(test)]
+use crate::coordinator_helpers::generate_session_title;
+use crate::coordinator_helpers::{
+    MAX_REASONING_CHARS, SharedProvider, TURN_LIMIT_PROMPT, declared_tools, parse_tool_arguments,
+    render_plan, runtime_handled_tool, sleep_cancellable, validate_json,
+};
+use crate::hooks::{self, HookDecision};
+use crate::host_tools::{HostToolRegistry, KernelTool, KernelToolContext};
+use context_budget::ContextBudget;
+use turn_policy::{ToolBatchPolicy, TurnPolicy};
+
+#[cfg(test)]
+pub(crate) use crate::run_options::DEFAULT_MAX_TURNS;
+pub(crate) use crate::run_options::{MockRunOptions, RunOptions, WorkspaceInfo};
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SubagentSpawnFault {
+    #[default]
+    None,
+    SpawnEvent,
+    WorkerLaunch,
+    WorkerPanic,
+}
+
+#[derive(Clone)]
+pub struct Runtime {
+    pub(crate) store: std::sync::Arc<dyn RuntimeStore>,
+    pub(crate) config: std::sync::Arc<RuntimeConfig>,
+    custom_tools: std::sync::Arc<Mutex<HostToolRegistry>>,
+    pub(crate) foreground_sessions: std::sync::Arc<Mutex<std::collections::HashSet<SessionId>>>,
+    /// Live event subscribers (SSE, TUI). Lossy: a slow subscriber drops events
+    /// and must resynchronise from the store, which it can always do.
+    subscribers: std::sync::Arc<Mutex<Vec<SyncSender<EventEnvelope>>>>,
+    /// Answers to open `ask_user` questions, keyed by request id. `None` is a dismissal.
+    pub(crate) input_answers:
+        std::sync::Arc<Mutex<std::collections::HashMap<String, Option<String>>>>,
+    /// Scripted provider used by unit tests in place of the resolved chain.
+    #[cfg(test)]
+    pub(crate) test_provider: std::sync::Arc<Mutex<Option<std::sync::Arc<dyn Provider>>>>,
+    /// Cancellation tokens for background subagents.
+    pub(crate) subagent_cancels:
+        std::sync::Arc<Mutex<std::collections::HashMap<AgentId, CancelToken>>>,
+    pub(crate) subagent_shutdown: CancelToken,
+    pub(crate) subagent_workers:
+        std::sync::Arc<Mutex<std::collections::HashMap<AgentId, std::thread::JoinHandle<()>>>>,
+    pub(crate) subagent_retiring: std::sync::Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    pub(crate) subagent_zombie: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(crate) subagent_spawn_fault: std::sync::Arc<Mutex<SubagentSpawnFault>>,
+    pub(crate) subagent_handoffs:
+        std::sync::Arc<Mutex<std::collections::HashMap<SessionId, String>>>,
+    pub(crate) subagent_owners:
+        std::sync::Arc<Mutex<std::collections::HashMap<SessionId, (SessionId, String)>>>,
+    pub(crate) subagent_metrics: std::sync::Arc<crate::agents::SubagentMetrics>,
+}
+
+impl Runtime {
+    /// Historical constructor: environment-driven configuration.
+    #[must_use]
+    pub fn new(store: SqliteStore) -> Self {
+        Self::with_config(store, RuntimeConfig::legacy())
+    }
+
+    /// Construct a runtime with explicit configuration.
+    #[must_use]
+    pub fn with_config(store: SqliteStore, config: RuntimeConfig) -> Self {
+        Self::from_store(std::sync::Arc::new(store), config)
+    }
+
+    /// Construct a runtime over a custom object-safe store implementation.
+    #[must_use]
+    pub fn from_store(store: std::sync::Arc<dyn RuntimeStore>, config: RuntimeConfig) -> Self {
+        Self {
+            store,
+            config: std::sync::Arc::new(config),
+            custom_tools: std::sync::Arc::new(Mutex::new(HostToolRegistry::new())),
+            foreground_sessions: std::sync::Arc::new(Mutex::new(std::collections::HashSet::new())),
+            subscribers: std::sync::Arc::new(Mutex::new(Vec::new())),
+            input_answers: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+            #[cfg(test)]
+            test_provider: std::sync::Arc::new(Mutex::new(None)),
+            subagent_cancels: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+            subagent_shutdown: CancelToken::new(),
+            subagent_workers: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+            subagent_retiring: std::sync::Arc::new(Mutex::new(Vec::new())),
+            subagent_zombie: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            subagent_spawn_fault: std::sync::Arc::new(Mutex::new(SubagentSpawnFault::None)),
+            subagent_handoffs: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+            subagent_owners: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+            subagent_metrics: std::sync::Arc::new(crate::agents::SubagentMetrics::default()),
+        }
+    }
+
+    /// The configuration this runtime was built with.
+    #[must_use]
+    pub fn config(&self) -> &RuntimeConfig {
+        &self.config
+    }
+
+    /// Register a host-provided tool. Names must not collide with built-ins.
+    pub fn register_tool(&self, tool: std::sync::Arc<dyn KernelTool>) -> Result<()> {
+        let name = tool.declaration().name;
+        if ToolRegistry::specs().iter().any(|spec| spec.name == name) {
+            return Err(BloraError::Other(format!(
+                "host tool `{name}` collides with a built-in tool"
+            )));
+        }
+        self.custom_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register(tool)
+    }
+
+    fn host_tool(&self, name: &str) -> Option<std::sync::Arc<dyn KernelTool>> {
+        self.custom_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+    }
+
+    pub fn run(
+        &self,
+        session_id: &SessionId,
+        prompt: &str,
+        cancel: &CancelToken,
+        options: &RunOptions,
+    ) -> Result<RunId> {
+        self.run_with_id(session_id, RunId::generate(), prompt, cancel, options)
+    }
+
+    /// Run with a caller-supplied id so an SDK can subscribe to this run's
+    /// events before the blocking loop returns.
+    pub fn run_with_id(
+        &self,
+        session_id: &SessionId,
+        run_id: RunId,
+        prompt: &str,
+        cancel: &CancelToken,
+        options: &RunOptions,
+    ) -> Result<RunId> {
+        if prompt.trim().is_empty() {
+            return Err(BloraError::Other("prompt must not be empty".to_owned()));
+        }
+        let setup = self.prepare_run(session_id, options)?;
+        let projection = setup.projection;
+        let auto_title_enabled = self.config.auto_title && self.config.features.auto_title;
+        let mode = setup.mode;
+        let _keep_worktree = setup.worktree;
+        let exec_root = setup.exec_root;
+        let permission_mode = setup.permission_mode;
+        let mut permission_mode = permission_mode;
+        let mut effective_options = options.clone();
+        effective_options.permission = Some(permission_mode);
+        let options = &effective_options;
+        let backend = setup.backend;
+        let providers = setup.providers;
+        let mut provider_index = 0;
+        let model = setup.model;
+
+        // Prompt-submit hook may block or enrich the prompt before anything is logged.
+        let title_prompt = prompt::title_prompt(&projection, prompt);
+        let references = self.session_reference_context(session_id, prompt)?;
+        let mut prompt = prompt.to_owned();
+        self.apply_user_prompt_submit_hook(session_id, &mut prompt)?;
+
+        let start = self.start_run_lifecycle(lifecycle::RunLifecycleRequest {
+            session_id,
+            run_id: &run_id,
+            prompt: &prompt,
+            references,
+            attachments: options.attachments.clone(),
+            cancel,
+            mode,
+            permission_mode,
+            model: &model,
+            projection: &projection,
+            auto_title_enabled,
+            provider: providers[provider_index].as_ref(),
+            title_prompt: &title_prompt,
+            exec_root: &exec_root,
+        })?;
+        let turn_id = start.turn_id;
+        let wall_started = start.wall_started;
+        let mut env = start.environment;
+
+        let imagine = mode == Mode::Imagine;
+        let resources = self.prepare_run_resources(
+            mode,
+            &exec_root,
+            backend.policy().workspace(),
+            &model,
+            options,
+            permission_mode,
+        );
+        let mcp = resources.mcp.as_ref();
+        let plugins = &resources.plugins;
+        let mut tool_catalog = resources.tool_catalog;
+        let mut tools = resources.tools;
+        let attachments = resources.attachments;
+        let attachments: &dyn blora_content::AttachmentResolver = &attachments;
+        let mut tool_names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+        let context_budget = resources.context_budget;
+        let mut turn_policy = TurnPolicy::default();
+
+        if imagine {
+            return self.run_imagine(
+                session_id, &run_id, &turn_id, &prompt, &backend, options, cancel, mode, mcp,
+                plugins, &exec_root,
+            );
+        }
+
+        for turn in 0..options.max_turns {
+            match self.check_run_gate(session_id, &run_id, &turn_id, wall_started, cancel)? {
+                lifecycle::RunGate::Continue => {}
+                lifecycle::RunGate::Cancelled(run_id) => return Ok(run_id),
+                lifecycle::RunGate::Failed(error) => return Err(error),
+            }
+            let turn_inputs = self.prepare_turn_inputs(
+                session_id,
+                &run_id,
+                &turn_id,
+                mode,
+                options,
+                &mut permission_mode,
+                &mut env,
+                &mut tool_catalog,
+            )?;
+            tools = turn_inputs.tools;
+            tool_names = turn_inputs.tool_names;
+            let mut messages = match context::prepare_turn_messages(context::TurnMessageContext {
+                runtime: self,
+                session_id,
+                model: &model,
+                provider: providers[provider_index].as_ref(),
+                cancel,
+                budget: &context_budget,
+                exec_root: &exec_root,
+                mode,
+                environment: &env,
+                tool_names: &tool_names,
+                attachments,
+            })? {
+                context::CompactionResult::NotNeeded(messages)
+                | context::CompactionResult::Compacted(messages) => messages,
+                context::CompactionResult::Cancelled => {
+                    return self.cancel_run(session_id, &run_id, &turn_id);
+                }
+            };
+            turn_policy.append_continuation_prompt(&mut messages);
+            let (completion, streamed) = match self.request_completion(model_call::CompletionCall {
+                session_id,
+                run_id: &run_id,
+                turn_id: &turn_id,
+                providers: &providers,
+                provider_index: &mut provider_index,
+                model: model.clone(),
+                messages,
+                tools: tools.clone(),
+                options,
+                cancel,
+            }) {
+                Ok(pair) => pair,
+                Err(BloraError::Cancelled) => {
+                    return self.cancel_run(session_id, &run_id, &turn_id);
+                }
+                Err(err) => {
+                    self.record_run_failure(session_id, &run_id, &turn_id, err.to_string())?;
+                    return Err(err);
+                }
+            };
+
+            self.record_model_response(session_id, &run_id, &turn_id, &completion, &streamed)?;
+
+            if completion.tool_calls.is_empty() {
+                match self.finish_tool_free_turn(
+                    session_id,
+                    &run_id,
+                    &turn_id,
+                    turn,
+                    &completion.finish_reason,
+                    options.max_turns,
+                    &mut turn_policy,
+                )? {
+                    lifecycle::ToolFreeTurn::Continue => continue,
+                    lifecycle::ToolFreeTurn::Completed(run_id) => return Ok(run_id),
+                }
+            }
+
+            // Doom-loop guard across turns: identical batch repeated.
+            let batch_policy = turn_policy.observe_tool_batch(&completion.tool_calls);
+            if matches!(batch_policy, ToolBatchPolicy::Abort) {
+                return self.abort_repeated_tool_batch(session_id, &run_id, &turn_id);
+            }
+            let ToolBatchPolicy::Dispatch { nudge } = batch_policy else {
+                unreachable!()
+            };
+
+            self.dispatch_batch(
+                session_id,
+                &run_id,
+                &turn_id,
+                &backend,
+                &completion.tool_calls,
+                options,
+                cancel,
+                mode,
+                mcp,
+                plugins,
+                &exec_root,
+                nudge,
+            )?;
+        }
+
+        // Out of turns: ask once, without tools, for a progress report so the
+        // user is not left with a bare failure.
+        if !cancel.is_cancelled() {
+            let events = self.store.load_events(session_id)?;
+            let messages = context::compile_turn_messages(
+                self,
+                &events,
+                &exec_root,
+                mode,
+                &env,
+                &tool_names,
+                attachments,
+            )?;
+            self.report_turn_limit_progress(
+                session_id,
+                &run_id,
+                &turn_id,
+                &providers,
+                &mut provider_index,
+                &model,
+                messages,
+                options,
+                cancel,
+            )?;
+        }
+
+        self.record_run_failure(session_id, &run_id, &turn_id, "maximum model turns reached")?;
+        Err(BloraError::Other("maximum model turns reached".to_owned()))
+    }
+}
+
+#[cfg(test)]
+#[path = "coordinator/tests.rs"]
+mod tests;

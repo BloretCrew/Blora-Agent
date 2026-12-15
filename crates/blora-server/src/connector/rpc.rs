@@ -1,0 +1,698 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
+//! CrewRouter connector RPC method dispatch and event subscription streaming.
+
+use crate::{AppState, session_runs};
+use blora_runtime::{PermissionMode, RunOptions};
+use blora_storage::CreateSession;
+use blora_types::{ApprovalId, Mode, SessionId};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+pub(crate) const PROTOCOL_VERSION: &str = "1.0";
+pub(crate) const MAX_PROMPT_BYTES: usize = 262_144;
+pub(crate) const MAX_EVENT_BATCH: usize = 200;
+pub(crate) const HEARTBEAT_MS: u64 = 15_000;
+pub(crate) const REQUEST_TIMEOUT_MS: u64 = 30_000;
+
+pub(crate) struct Subscription {
+    pub session_id: String,
+    pub run_id: Option<String>,
+    pub cursor: i64,
+    pub seen_approvals: HashSet<String>,
+    pub seen_inputs: HashSet<String>,
+    pub last_terminal_runs: HashSet<String>,
+}
+
+pub(crate) struct RpcContext {
+    pub app: AppState,
+    pub connector_id: String,
+    pub connector_name: String,
+    pub subscriptions: HashMap<String, Subscription>,
+    next_sub_id: u64,
+}
+
+impl RpcContext {
+    pub(crate) fn new(app: AppState, connector_id: String, connector_name: String) -> Self {
+        Self {
+            app,
+            connector_id,
+            connector_name,
+            subscriptions: HashMap::new(),
+            next_sub_id: 1,
+        }
+    }
+
+    pub(crate) fn hello_params(&self) -> Value {
+        json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "connector": {
+                "id": self.connector_id,
+                "name": self.connector_name,
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "capabilities": [
+                "sessions.read",
+                "sessions.create",
+                "runs.status",
+                "events.history",
+                "runs.cancel_by_request",
+            ],
+            "limits": {
+                "maxPromptBytes": MAX_PROMPT_BYTES,
+                "maxEventBatch": MAX_EVENT_BATCH,
+                "heartbeatMs": HEARTBEAT_MS,
+                "requestTimeoutMs": REQUEST_TIMEOUT_MS,
+            }
+        })
+    }
+
+    pub(crate) fn handle_request(
+        &mut self,
+        id: &str,
+        method: &str,
+        params: Value,
+    ) -> (Value, Vec<Value>) {
+        if !is_safe_id(id) {
+            return (
+                err_response(id, "invalid_request", "Invalid request id"),
+                Vec::new(),
+            );
+        }
+        let mut events = Vec::new();
+        let res = match method {
+            "hello" => Ok(json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "connector": {
+                    "id": self.connector_id,
+                    "name": self.connector_name,
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "capabilities": [
+                    "sessions.read",
+                    "sessions.create",
+                    "runs.status",
+                    "events.history",
+                    "runs.cancel_by_request",
+                ],
+            })),
+            "ping" => Ok(json!({
+                "pong": true,
+                "ts": chrono::Utc::now().timestamp_millis(),
+            })),
+            "pong" => Ok(json!({ "ok": true })),
+            "sessions.list" => self.sessions_list(),
+            "sessions.create" => self.sessions_create(&params),
+            "sessions.open" => self.sessions_open(&params),
+            "runs.start" => self.runs_start(&params),
+            "runs.cancel" => self.runs_cancel(&params),
+            "runs.status" => self.runs_status(&params),
+            "pending.list" => self.pending_list(&params),
+            "approval.resolve" => self.approval_resolve(&params),
+            "input.answer" => self.input_answer(&params),
+            "events.subscribe" => self.events_subscribe(&params, &mut events),
+            "events.unsubscribe" => self.events_unsubscribe(&params),
+            _ => Err(("unsupported_capability", format!("Unsupported method: {method}"))),
+        };
+        let envelope = match res {
+            Ok(result) => ok_response(id, result),
+            Err((code, message)) => err_response(id, code, &message),
+        };
+        (envelope, events)
+    }
+
+    pub(crate) fn poll_subscriptions(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        let sub_ids: Vec<String> = self.subscriptions.keys().cloned().collect();
+        for sub_id in sub_ids {
+            let Some(mut sub) = self.subscriptions.remove(&sub_id) else {
+                continue;
+            };
+            self.collect_subscription_events(&mut sub, &mut out);
+            self.subscriptions.insert(sub_id, sub);
+        }
+        out
+    }
+
+    fn collect_subscription_events(&self, sub: &mut Subscription, out: &mut Vec<Value>) {
+        let Ok(session_id) = SessionId::parse(&sub.session_id) else {
+            return;
+        };
+        let Ok(events) = self.app.runtime.events(&session_id) else {
+            return;
+        };
+        let mut emitted = 0usize;
+        for event in &events {
+            let seq = i64::try_from(event.sequence).unwrap_or(i64::MAX);
+            if seq <= sub.cursor {
+                continue;
+            }
+            if let Some(filter_run) = sub.run_id.as_deref() {
+                if event.run_id.as_ref().map(|r| r.as_str()) != Some(filter_run) {
+                    sub.cursor = seq;
+                    continue;
+                }
+            }
+            let event_run_id = event.run_id.clone();
+            let request_id = event
+                .payload
+                .get("request_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            out.push(json!({
+                "type": "event",
+                "event": "run.event",
+                "payload": {
+                    "sessionId": sub.session_id,
+                    "runId": event_run_id,
+                    "requestId": request_id,
+                    "sequence": seq,
+                    "event": {
+                        "sequence": seq,
+                        "type": event.event_type,
+                        "payload": event.payload,
+                    }
+                }
+            }));
+            sub.cursor = seq;
+            emitted += 1;
+            if emitted >= MAX_EVENT_BATCH {
+                break;
+            }
+        }
+
+        if let Ok(approvals) = self.app.runtime.pending_approvals(&session_id) {
+            for row in approvals {
+                let Some(run_id) = row.run_id else {
+                    continue;
+                };
+                if let Some(filter_run) = sub.run_id.as_deref() {
+                    if run_id.as_str() != filter_run {
+                        continue;
+                    }
+                }
+                let approval_id = row.id.to_string();
+                if sub.seen_approvals.insert(approval_id.clone()) {
+                    out.push(json!({
+                        "type": "event",
+                        "event": "approval.requested",
+                        "payload": {
+                            "sessionId": sub.session_id,
+                            "runId": run_id.to_string(),
+                            "approvalId": approval_id,
+                            "capability": row.capability,
+                            "summary": row.summary,
+                        }
+                    }));
+                }
+            }
+        }
+
+        if let Ok(projection) = self.app.runtime.show_session(&session_id) {
+            if let Some(pending) = projection.pending_input {
+                let run_ok = sub
+                    .run_id
+                    .as_deref()
+                    .is_none_or(|r| pending.run_id.as_ref().map(|id| id.as_str()) == Some(r));
+                if run_ok && sub.seen_inputs.insert(pending.request_id.clone()) {
+                    out.push(json!({
+                        "type": "event",
+                        "event": "input.requested",
+                        "payload": {
+                            "sessionId": sub.session_id,
+                            "runId": pending.run_id,
+                            "inputRequestId": pending.request_id,
+                            "question": pending.question,
+                            "options": pending.options,
+                        }
+                    }));
+                }
+            }
+
+            if let Some(run_id) = sub.run_id.as_deref()
+                && !sub.last_terminal_runs.contains(run_id)
+                && let Some(run) = projection.runs.iter().find(|r| r.id.as_str() == run_id)
+            {
+                let status = run.status.as_str();
+                if matches!(
+                    status,
+                    "succeeded" | "failed" | "cancelled" | "interrupted"
+                ) {
+                    sub.last_terminal_runs.insert(run_id.to_owned());
+                    let last_seq = events.last().map_or(0, |e| e.sequence);
+                    out.push(json!({
+                        "type": "event",
+                        "event": "run.status",
+                        "payload": {
+                            "sessionId": sub.session_id,
+                            "runId": run_id,
+                            "requestId": Value::Null,
+                            "status": status,
+                            "lastSequence": last_seq,
+                        }
+                    }));
+                }
+            }
+        }
+    }
+
+    fn sessions_list(&self) -> Result<Value, (&'static str, String)> {
+        let rows = self
+            .app
+            .runtime
+            .list_sessions()
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        let mut sessions = Vec::with_capacity(rows.len());
+        for row in rows {
+            let sid = row.id.to_string();
+            let events = self.app.runtime.events(&row.id).unwrap_or_default();
+            let last_sequence = events.last().map_or(0, |e| e.sequence);
+            let active = self
+                .app
+                .cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&sid);
+            sessions.push(json!({
+                "sessionId": sid,
+                "title": row.title,
+                "status": if active { "running" } else { "idle" },
+                "lastSequence": last_sequence,
+                "runStatus": if active { json!("running") } else { Value::Null },
+            }));
+        }
+        Ok(json!({ "sessions": sessions }))
+    }
+
+    fn sessions_create(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let title = match params.get("title") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                if s.len() > 256 {
+                    return Err(("invalid_request", "title exceeds 256 bytes".to_owned()));
+                }
+                Some(s.clone())
+            }
+            Some(_) => return Err(("invalid_request", "title must be a string".to_owned())),
+        };
+        let workspace_path = self.app.workspace.display().to_string();
+        let id = self
+            .app
+            .runtime
+            .create_session(CreateSession {
+                title: title.clone(),
+                workspace_path,
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        Ok(json!({
+            "sessionId": id.to_string(),
+            "title": title,
+            "lastSequence": 0,
+        }))
+    }
+
+    fn sessions_open(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let session_id =
+            SessionId::parse(sid_str).map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let projection = self
+            .app
+            .runtime
+            .show_session(&session_id)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        let session = projection
+            .session
+            .ok_or_else(|| ("session_not_found", "Session not found".to_owned()))?;
+        let active = self
+            .app
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(sid_str);
+        Ok(json!({
+            "sessionId": sid_str,
+            "title": session.title,
+            "status": if active { "running" } else { "idle" },
+            "lastSequence": projection.last_sequence,
+            "pendingInput": projection.pending_input,
+        }))
+    }
+
+    fn runs_start(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let request_id = req_id(params, "requestId")?;
+        let prompt = params
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ("invalid_request", "prompt is required".to_owned()))?;
+        if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
+            return Err((
+                "invalid_request",
+                "prompt must be non-empty and within maxPromptBytes".to_owned(),
+            ));
+        }
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let projection = self
+            .app
+            .runtime
+            .show_session(&session_id)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        if projection.session.is_none() {
+            return Err(("session_not_found", "Session not found".to_owned()));
+        }
+
+        let mock = params
+            .get("options")
+            .and_then(|o| o.get("mock"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let options = RunOptions {
+            mock,
+            auto_approve: false,
+            interactive: true,
+            can_ask: true,
+            permission: Some(PermissionMode::default()),
+            ..RunOptions::default()
+        };
+
+        let (_, accepted) = session_runs::submit_run(
+            self.app.clone(),
+            session_id.clone(),
+            prompt.to_owned(),
+            Some(request_id.to_owned()),
+            options,
+            Some("connector"),
+        )
+        .map_err(|err| {
+            let msg = err.0;
+            if msg.contains("conflict") || msg.contains("different prompt") {
+                ("request_conflict", msg)
+            } else if msg.contains("already") || msg.contains("active") || msg.contains("busy") {
+                ("session_busy", msg)
+            } else {
+                ("internal_error", msg)
+            }
+        })?;
+
+        let last_sequence = self
+            .app
+            .runtime
+            .events(&session_id)
+            .ok()
+            .and_then(|e| e.last().map(|ev| ev.sequence))
+            .unwrap_or(0);
+
+        Ok(json!({
+            "sessionId": sid_str,
+            "requestId": request_id,
+            "runId": accepted.0.run_id,
+            "status": "running",
+            "lastSequence": last_sequence,
+        }))
+    }
+
+    fn runs_cancel(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let request_id = req_id(params, "requestId")?;
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let _admission = self
+            .app
+            .run_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let record = self
+            .app
+            .runtime
+            .get_run_request(&session_id, request_id)
+            .map_err(|e| ("internal_error", e.to_string()))?
+            .ok_or_else(|| ("request_not_found", "Run request not found".to_owned()))?;
+        if record.status != "running" {
+            return Err(("run_not_active", "Run is not active".to_owned()));
+        }
+        let token = self
+            .app
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(sid_str)
+            .cloned()
+            .ok_or_else(|| ("run_not_active", "Run is not active".to_owned()))?;
+        token.cancel();
+        Ok(json!({
+            "cancelled": true,
+            "sessionId": sid_str,
+            "requestId": request_id,
+            "runId": record.run_id,
+        }))
+    }
+
+    fn runs_status(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let request_id = req_id(params, "requestId")?;
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let record = self
+            .app
+            .runtime
+            .get_run_request(&session_id, request_id)
+            .map_err(|e| ("internal_error", e.to_string()))?
+            .ok_or_else(|| ("request_not_found", "Run request not found".to_owned()))?;
+        let last_sequence = self
+            .app
+            .runtime
+            .events(&session_id)
+            .ok()
+            .and_then(|e| e.last().map(|ev| ev.sequence))
+            .unwrap_or(0);
+        Ok(json!({
+            "sessionId": sid_str,
+            "requestId": request_id,
+            "runId": record.run_id,
+            "status": record.status,
+            "lastSequence": last_sequence,
+        }))
+    }
+
+    fn pending_list(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let filter_run = opt_id(params, "runId")?;
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let projection = self
+            .app
+            .runtime
+            .show_session(&session_id)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        if projection.session.is_none() {
+            return Err(("session_not_found", "Session not found".to_owned()));
+        }
+        let approvals: Vec<Value> = self
+            .app
+            .runtime
+            .pending_approvals(&session_id)
+            .map_err(|e| ("internal_error", e.to_string()))?
+            .into_iter()
+            .filter_map(|row| {
+                let run_id = row.run_id?;
+                if let Some(f) = filter_run {
+                    if run_id.as_str() != f {
+                        return None;
+                    }
+                }
+                Some(json!({
+                    "approvalId": row.id.to_string(),
+                    "sessionId": sid_str,
+                    "runId": run_id.to_string(),
+                    "capability": row.capability,
+                    "summary": row.summary,
+                }))
+            })
+            .collect();
+        let mut inputs = Vec::new();
+        if let Some(pending) = projection.pending_input {
+            let run_ok = filter_run.is_none_or(|f| pending.run_id.as_ref().map(|id| id.as_str()) == Some(f));
+            if run_ok {
+                inputs.push(json!({
+                    "inputRequestId": pending.request_id,
+                    "sessionId": sid_str,
+                    "runId": pending.run_id,
+                    "question": pending.question,
+                    "options": pending.options,
+                }));
+            }
+        }
+        Ok(json!({
+            "approvals": approvals,
+            "inputs": inputs,
+        }))
+    }
+
+    fn approval_resolve(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let run_id_str = req_id(params, "runId")?;
+        let approval_id_str = req_id(params, "approvalId")?;
+        let allow = params
+            .get("allow")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| ("invalid_request", "allow boolean is required".to_owned()))?;
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        let approval = self
+            .app
+            .runtime
+            .pending_approvals(&session_id)
+            .map_err(|e| ("internal_error", e.to_string()))?
+            .into_iter()
+            .find(|row| row.id.as_str() == approval_id_str)
+            .ok_or_else(|| ("approval_expired", "Approval is no longer pending".to_owned()))?;
+        if approval.run_id.as_ref().map(|r| r.as_str()) != Some(run_id_str) {
+            return Err(("approval_expired", "Approval runId mismatch".to_owned()));
+        }
+        let aid = ApprovalId::parse(approval_id_str)
+            .map_err(|_| ("approval_expired", "Invalid approvalId".to_owned()))?;
+        self.app
+            .runtime
+            .resolve_approval(&aid, allow)
+            .map_err(|e| ("approval_expired", e.to_string()))?;
+        Ok(json!({
+            "resolved": approval_id_str,
+            "allow": allow,
+        }))
+    }
+
+    fn input_answer(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let _run_id_str = req_id(params, "runId")?;
+        let input_request_id = req_id(params, "inputRequestId")?;
+        let answer = match params.get("answer") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err(("invalid_request", "answer must be string or null".to_owned())),
+        };
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        self.app
+            .runtime
+            .answer_input(&session_id, input_request_id, answer)
+            .map_err(|e| ("approval_expired", e.to_string()))?;
+        Ok(json!({
+            "answered": true,
+            "inputRequestId": input_request_id,
+        }))
+    }
+
+    fn events_subscribe(
+        &mut self,
+        params: &Value,
+        out_events: &mut Vec<Value>,
+    ) -> Result<Value, (&'static str, String)> {
+        let sid_str = req_id(params, "sessionId")?;
+        let run_id = opt_id(params, "runId")?.map(str::to_owned);
+        let after = match params.get("after") {
+            None | Some(Value::Null) => 0i64,
+            Some(v) => v
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| ("invalid_request", "after must be a non-negative integer".to_owned()))?,
+        };
+        let session_id = SessionId::parse(sid_str)
+            .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
+        if self
+            .app
+            .runtime
+            .show_session(&session_id)
+            .map_err(|e| ("internal_error", e.to_string()))?
+            .session
+            .is_none()
+        {
+            return Err(("session_not_found", "Session not found".to_owned()));
+        }
+        let sub_id = format!("sub_{}", self.next_sub_id);
+        self.next_sub_id += 1;
+        let mut sub = Subscription {
+            session_id: sid_str.to_owned(),
+            run_id: run_id.clone(),
+            cursor: after,
+            seen_approvals: HashSet::new(),
+            seen_inputs: HashSet::new(),
+            last_terminal_runs: HashSet::new(),
+        };
+        self.collect_subscription_events(&mut sub, out_events);
+        self.subscriptions.insert(sub_id.clone(), sub);
+        Ok(json!({
+            "subscriptionId": sub_id,
+            "sessionId": sid_str,
+            "runId": run_id,
+            "after": after,
+        }))
+    }
+
+    fn events_unsubscribe(&mut self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let sub_id = req_id(params, "subscriptionId")?;
+        self.subscriptions.remove(sub_id);
+        Ok(json!({
+            "unsubscribed": true,
+            "subscriptionId": sub_id,
+        }))
+    }
+}
+
+pub(crate) fn is_safe_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+fn req_id<'a>(params: &'a Value, field: &str) -> Result<&'a str, (&'static str, String)> {
+    let value = params
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| ("invalid_request", format!("{field} is required")))?;
+    if !is_safe_id(value) {
+        return Err(("invalid_request", format!("Invalid {field}")));
+    }
+    Ok(value)
+}
+
+fn opt_id<'a>(params: &'a Value, field: &str) -> Result<Option<&'a str>, (&'static str, String)> {
+    match params.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if !is_safe_id(s) {
+                return Err(("invalid_request", format!("Invalid {field}")));
+            }
+            Ok(Some(s.as_str()))
+        }
+        Some(_) => Err(("invalid_request", format!("{field} must be a string"))),
+    }
+}
+
+fn ok_response(id: &str, result: Value) -> Value {
+    json!({
+        "type": "response",
+        "id": id,
+        "ok": true,
+        "result": result,
+    })
+}
+
+fn err_response(id: &str, code: &str, message: &str) -> Value {
+    json!({
+        "type": "response",
+        "id": id,
+        "ok": false,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}

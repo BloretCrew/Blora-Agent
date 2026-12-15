@@ -1,0 +1,1063 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Mobile-only Apple HIG / iOS Liquid Glass control layer, native navigation model & full-page adaptation (<= 640px).
+ * Adapted from CrewRouter mobile-tabbar.css & mobile-pages.css.
+ */
+
+.mobile-topbar,
+.mobile-large-title,
+.mobile-bottom-tabbar,
+.mobile-browse-page {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  /* ------------------------------------------------------------------
+     Shared Liquid Glass tokens for the mobile control layer.
+     Apple HIG: glass belongs only to the navigation/control layer that
+     floats above content — never to content itself.
+     ------------------------------------------------------------------ */
+  body.blora-page {
+    --m-ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+    --m-ease-bounce: cubic-bezier(0.34, 1.36, 0.64, 1);
+    --m-glass-bg: rgba(255, 255, 255, 0.64);
+    --m-glass-bg-strong: rgba(255, 255, 255, 0.84);
+    --m-glass-blur: blur(22px) saturate(185%);
+    --m-glass-rim:
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.95),
+      inset 0 -0.5px 0.5px rgba(255, 255, 255, 0.5),
+      inset 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+    --m-glass-shadow: 0 8px 26px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.08);
+    --m-glass-control: rgba(255, 255, 255, 0.68);
+    --m-glass-control-pressed: rgba(255, 255, 255, 0.92);
+    --m-label: rgba(0, 0, 0, 0.88);
+    --m-label-2: rgba(60, 60, 67, 0.6);
+    --m-label-3: rgba(60, 60, 67, 0.3);
+    --m-separator: rgba(60, 60, 67, 0.18);
+    --m-grouped-bg: rgba(255, 255, 255, 0.92);
+    --m-row-pressed: rgba(0, 0, 0, 0.05);
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  :root[data-blora-color-scheme="dark"] body.blora-page,
+  :root[data-theme="dark"] body.blora-page {
+    --m-glass-bg: rgba(30, 30, 34, 0.62);
+    --m-glass-bg-strong: rgba(30, 30, 34, 0.8);
+    --m-glass-rim:
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.22),
+      inset 0 -0.5px 0.5px rgba(255, 255, 255, 0.06),
+      inset 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+    --m-glass-shadow: 0 8px 28px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.18);
+    --m-glass-control: rgba(255, 255, 255, 0.11);
+    --m-glass-control-pressed: rgba(255, 255, 255, 0.2);
+    --m-label: rgba(255, 255, 255, 0.92);
+    --m-label-2: rgba(235, 235, 245, 0.6);
+    --m-label-3: rgba(235, 235, 245, 0.3);
+    --m-separator: rgba(84, 84, 88, 0.55);
+    --m-grouped-bg: rgba(28, 28, 30, 0.88);
+    --m-row-pressed: rgba(255, 255, 255, 0.08);
+  }
+
+  /* Native touch behavior: no 300ms delay, no grey tap flash, no callouts on chrome */
+  .blora-page :is(button, a, [role="button"], [role="tab"], label, summary, .blora-button) {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .blora-page :is(.mobile-topbar, .mobile-bottom-tabbar, .mobile-large-title, .mobile-browse-row) {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  /* iOS zooms into any focused field below 16px — keep text inputs at 16px */
+  .blora-page :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea, select) {
+    font-size: max(16px, 1em) !important;
+  }
+
+  /* Hide desktop sidebar FAB — mobile topbar owns the sessions drawer button */
+  .blora-sidebar-layout__toggle,
+  .blora-sidebar-layout__toggle.blora-fab {
+    display: none !important;
+  }
+
+  blora-sidebar-layout-sidebar {
+    padding-top: max(14px, env(safe-area-inset-top, 0px)) !important;
+    padding-bottom: max(16px, env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  #session-nav .blora-sidebar-nav__link,
+  .ba-rail__link {
+    min-height: 40px;
+    display: flex;
+    align-items: center;
+  }
+
+  .ba-rail__link {
+    justify-content: center;
+  }
+
+  .ba-workspace-frame {
+    padding: 0 !important;
+    gap: 0 !important;
+  }
+
+  .ba-shell {
+    display: flex !important;
+    flex-direction: column;
+    gap: 6px !important;
+    padding-top: calc(52px + env(safe-area-inset-top, 0px)) !important;
+    padding-inline: max(10px, env(safe-area-inset-left, 0px)) max(10px, env(safe-area-inset-right, 0px)) !important;
+    padding-bottom: 0 !important;
+    overflow: hidden;
+  }
+
+  /* ------------------------------------------------------------------
+     Navigation bar — transparent at rest; a soft scroll-edge blur
+     appears only once content scrolls underneath (iOS 26 behavior).
+     ------------------------------------------------------------------ */
+  .mobile-topbar {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 45;
+    height: calc(52px + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-inline: max(12px, env(safe-area-inset-left, 0px)) max(12px, env(safe-area-inset-right, 0px));
+    gap: 8px;
+    background: transparent;
+    isolation: isolate;
+  }
+
+  .mobile-topbar::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 -20px 0;
+    z-index: -1;
+    pointer-events: none;
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--wp-bg, #e8eaee) 84%, transparent) 0%,
+      color-mix(in srgb, var(--wp-bg, #e8eaee) 52%, transparent) 62%,
+      transparent 100%
+    );
+    -webkit-backdrop-filter: blur(14px) saturate(170%);
+    backdrop-filter: blur(14px) saturate(170%);
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 58%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 58%, transparent 100%);
+    opacity: 0;
+    transition: opacity 0.22s ease;
+  }
+
+  :root[data-blora-color-scheme="dark"] .mobile-topbar::before,
+  :root[data-theme="dark"] .mobile-topbar::before {
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--wp-bg, #18191e) 82%, transparent) 0%,
+      color-mix(in srgb, var(--wp-bg, #18191e) 48%, transparent) 62%,
+      transparent 100%
+    );
+  }
+
+  body[data-mobile-scrolled="true"] .mobile-topbar::before,
+  body[data-mobile-nav-depth="sub"] .mobile-topbar::before {
+    opacity: 1;
+  }
+
+  .mobile-topbar__left,
+  .mobile-topbar__right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .mobile-glass-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: 0;
+    border-radius: 9999px;
+    background: var(--m-glass-control);
+    -webkit-backdrop-filter: var(--m-glass-blur);
+    backdrop-filter: var(--m-glass-blur);
+    box-shadow: var(--m-glass-rim), 0 2px 10px rgba(0, 0, 0, 0.1);
+    color: var(--m-label);
+    cursor: pointer;
+    transition: transform 0.24s var(--m-ease-spring), background-color 0.16s ease;
+  }
+
+  .mobile-glass-btn:active {
+    transform: scale(0.92);
+    background: var(--m-glass-control-pressed);
+  }
+
+  .mobile-glass-btn[hidden] {
+    display: none !important;
+  }
+
+  .mobile-topbar__title {
+    text-align: center;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--m-label);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    opacity: 0;
+    transform: translateY(3px);
+    transition: opacity 0.2s ease, transform 0.2s var(--m-ease-spring);
+  }
+
+  body[data-mobile-title-collapsed="true"] .mobile-topbar__title,
+  body[data-mobile-nav-depth="sub"] .mobile-topbar__title,
+  body[data-mobile-view="session"] .mobile-topbar__title {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  /* Large title (root non-session views) */
+  .mobile-large-title {
+    display: block;
+    font-family: var(--font-display, inherit);
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+    color: var(--m-label);
+    padding: 2px 6px 4px;
+    flex: none;
+    transition: opacity 0.18s ease, transform 0.24s var(--m-ease-spring), max-height 0.24s var(--m-ease-spring), padding 0.24s ease;
+    max-height: 44px;
+    overflow: hidden;
+  }
+
+  .mobile-large-title:empty,
+  body[data-mobile-view="session"] .mobile-large-title,
+  body[data-mobile-nav-depth="sub"] .mobile-large-title,
+  body[data-mobile-title-collapsed="true"] .mobile-large-title {
+    opacity: 0;
+    max-height: 0;
+    padding-block: 0;
+    transform: translateY(-6px);
+    pointer-events: none;
+  }
+
+  /* ------------------------------------------------------------------
+     Compact header capsules & workbench on mobile
+     ------------------------------------------------------------------ */
+  .ba-header-capsules {
+    gap: 6px;
+    flex: none;
+  }
+
+  body:not([data-mobile-view="session"]) .ba-header-capsules {
+    display: none;
+  }
+
+  .ba-toolbar.liq-glass-bar {
+    padding: 6px 10px;
+    border-radius: 18px;
+    gap: 6px;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .ba-toolbar__identity {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .ba-toolbar__top-row {
+    width: 100%;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  #session-title,
+  #session-path,
+  #session-usage,
+  #session-breadcrumb,
+  #toggle-right-panel {
+    display: none !important;
+  }
+
+  .ba-toolbar__actions {
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 6px;
+    padding-bottom: 1px;
+  }
+
+  .ba-toolbar__actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  .ba-toolbar__actions > * {
+    flex-shrink: 0;
+  }
+
+  .ba-workbench.liq-glass-bar {
+    width: 100%;
+    padding: 4px 8px;
+    border-radius: 18px;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .ba-workbench__status {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 4px;
+  }
+
+  .ba-workbench__status::-webkit-scrollbar {
+    display: none;
+  }
+
+  .ba-workbench__status .blora-button {
+    flex: 0 0 auto;
+    min-height: 34px;
+    max-width: 11rem;
+    font-size: 12px;
+    padding-inline: 10px;
+  }
+
+  /* ------------------------------------------------------------------
+     Session view, thread & composer clearance above bottom tabbar
+     ------------------------------------------------------------------ */
+  .ba-session {
+    padding: 0 0 calc(72px + env(safe-area-inset-bottom, 0px)) !important;
+    transition: padding-bottom 0.25s var(--m-ease-spring);
+  }
+
+  body[data-mobile-composer-focused="true"] .ba-session {
+    padding-bottom: max(8px, env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  .ba-content-sheet {
+    border-radius: 22px;
+    padding: 12px 12px 10px;
+    box-shadow: inset 0 0 0 0.5px var(--liq-line-strong), 0 8px 24px rgba(0, 0, 0, 0.08);
+  }
+
+  .ba-thread {
+    gap: 10px;
+  }
+
+  .ba-thread .blora-chat__avatar {
+    width: 26px;
+    height: 26px;
+    font-size: 10px;
+  }
+
+  .ba-thread .ba-bubble {
+    padding: 9px 12px;
+    font-size: 14.5px;
+    line-height: 1.56;
+  }
+
+  .ba-hero {
+    padding: 16px 8px;
+  }
+
+  .ba-hero__title {
+    font-size: 1.55rem;
+  }
+
+  .ba-chips {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .ba-chip {
+    min-height: 42px;
+    padding: 8px 10px;
+    font-size: 13px;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ba-session--empty {
+    grid-template-rows: 1fr auto;
+    align-items: center;
+    justify-items: stretch;
+  }
+
+  .ba-session--empty .ba-composer {
+    margin-top: 0;
+  }
+
+  .ba-composer.liq-glass-bar {
+    border-radius: 22px;
+    padding: 8px 10px;
+    margin-top: 8px;
+    gap: 6px;
+  }
+
+  .ba-composer__bar {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .ba-composer__bar .ba-perm {
+    flex: 1 1 6.5rem;
+    min-width: 0;
+  }
+
+  .ba-composer__bar .ba-perm > span {
+    display: none;
+  }
+
+  .ba-composer__bar select.blora-input {
+    width: 100%;
+    min-width: 0;
+    min-height: 36px;
+    padding-inline: 8px;
+  }
+
+  .ba-composer__bar #send {
+    margin-left: auto;
+    min-height: 38px;
+    padding-inline: 14px;
+  }
+
+  .ba-composer__meta-row {
+    margin-top: 4px;
+    padding-top: 4px;
+  }
+
+  .ba-hints-bar {
+    display: none !important;
+  }
+
+  /* Content views padding above floating tabbar */
+  #view-tasks,
+  #view-approvals,
+  #view-timeline,
+  #view-artifacts,
+  #view-workspace,
+  #view-settings {
+    border-radius: 22px;
+    padding: 14px 14px calc(86px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  .ba-task-form {
+    grid-template-columns: 1fr !important;
+  }
+
+  :is(#view-tasks, #view-approvals, #view-timeline, #view-artifacts, #view-workspace, #view-settings) .blora-list {
+    display: grid;
+    gap: 10px;
+  }
+
+  :is(#view-tasks, #view-approvals, #view-timeline, #view-artifacts, #view-workspace, #view-settings) .blora-list__item {
+    border-radius: 18px;
+    background: var(--m-grouped-bg);
+    box-shadow: inset 0 0 0 0.5px var(--m-separator);
+    padding: 12px 14px;
+  }
+
+  #view-workspace .ba-pre {
+    border-radius: 16px;
+    max-height: 44dvh;
+    font-size: 12px;
+    padding: 10px 12px;
+  }
+
+  #view-settings .ba-settings {
+    max-width: none;
+    gap: 14px;
+  }
+
+  #view-settings .blora-button {
+    min-height: 42px;
+  }
+
+  /* ------------------------------------------------------------------
+     Mobile "更多" Browse Page — iOS Settings grouped list
+     ------------------------------------------------------------------ */
+  .mobile-browse-page {
+    display: block;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 4px 2px calc(88px + env(safe-area-inset-bottom, 0px));
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .mobile-browse-page[hidden] {
+    display: none !important;
+  }
+
+  .mobile-browse-profile {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 16px;
+    margin-bottom: 18px;
+    border-radius: 22px;
+    background: var(--m-grouped-bg);
+    box-shadow: inset 0 0 0 0.5px var(--m-separator);
+  }
+
+  .mobile-browse-profile__main {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .mobile-browse-profile__avatar {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    display: inline-grid;
+    place-items: center;
+    background: var(--liq-accent);
+    color: var(--liq-on-accent, #fff);
+    font-weight: 700;
+    font-size: 15px;
+    flex: none;
+  }
+
+  .mobile-browse-profile__meta {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .mobile-browse-profile__meta strong {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--m-label);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mobile-browse-profile__sub {
+    font-size: 12.5px;
+    color: var(--m-label-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mobile-browse-auth-btn {
+    border: 0;
+    border-radius: 999px;
+    padding: 7px 14px;
+    min-height: 36px;
+    background: var(--liq-accent-soft);
+    color: var(--liq-on-accent-soft);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    flex: none;
+  }
+
+  .mobile-browse-groups {
+    display: grid;
+    gap: 18px;
+  }
+
+  .mobile-browse-group__title {
+    margin: 0 0 6px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--m-label-2);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+
+  .mobile-browse-group__card {
+    border-radius: 20px;
+    background: var(--m-grouped-bg);
+    box-shadow: inset 0 0 0 0.5px var(--m-separator);
+    overflow: hidden;
+  }
+
+  .mobile-browse-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 50px;
+    padding: 10px 14px;
+    border: 0;
+    background: transparent;
+    color: var(--m-label);
+    font-family: inherit;
+    font-size: 15.5px;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.14s ease;
+  }
+
+  .mobile-browse-row:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 56px;
+    right: 0;
+    bottom: 0;
+    height: 0.5px;
+    background: var(--m-separator);
+  }
+
+  .mobile-browse-row:active {
+    background: var(--m-row-pressed);
+  }
+
+  .mobile-browse-row__icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    display: inline-grid;
+    place-items: center;
+    background: var(--tile, var(--liq-accent));
+    color: #fff;
+    flex: none;
+  }
+
+  .mobile-browse-row__label {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mobile-browse-row__chevron {
+    width: 8px;
+    height: 14px;
+    flex: none;
+    color: var(--m-label-3);
+  }
+
+  .mobile-browse-row__chevron::before {
+    content: "";
+    display: block;
+    width: 8px;
+    height: 8px;
+    margin-top: 3px;
+    border-top: 2px solid currentColor;
+    border-right: 2px solid currentColor;
+    transform: rotate(45deg);
+  }
+
+  /* ------------------------------------------------------------------
+     Floating Liquid Glass Bottom Tabbar (iOS 26 HIG)
+     ------------------------------------------------------------------ */
+  .mobile-bottom-tabbar {
+    display: block;
+    position: fixed;
+    left: 50%;
+    bottom: max(10px, calc(env(safe-area-inset-bottom, 0px) - 4px));
+    transform: translate3d(-50%, 0, 0);
+    z-index: 40;
+    width: min(calc(100vw - 32px), 400px);
+    padding: 4px;
+    border-radius: 9999px;
+    border: 0;
+    background: var(--m-glass-bg);
+    -webkit-backdrop-filter: var(--m-glass-blur);
+    backdrop-filter: var(--m-glass-blur);
+    box-shadow: var(--m-glass-rim), var(--m-glass-shadow);
+    isolation: isolate;
+    contain: layout style;
+    touch-action: none;
+    transition:
+      width 0.5s var(--m-ease-spring),
+      left 0.5s var(--m-ease-spring),
+      transform 0.4s var(--m-ease-spring),
+      opacity 0.22s ease,
+      padding 0.5s var(--m-ease-spring);
+  }
+
+  body[data-mobile-composer-focused="true"] .mobile-bottom-tabbar {
+    opacity: 0;
+    pointer-events: none;
+    transform: translate3d(-50%, 24px, 0);
+  }
+
+  .mobile-bottom-tabbar::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: linear-gradient(
+      150deg,
+      rgba(255, 255, 255, 1) 0%,
+      rgba(255, 255, 255, 0.3) 40%,
+      rgba(255, 255, 255, 0) 62%,
+      rgba(255, 255, 255, 0.6) 100%
+    );
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  :root[data-blora-color-scheme="dark"] .mobile-bottom-tabbar::before,
+  :root[data-theme="dark"] .mobile-bottom-tabbar::before {
+    background: linear-gradient(
+      150deg,
+      rgba(255, 255, 255, 0.34) 0%,
+      rgba(255, 255, 255, 0.04) 38%,
+      rgba(255, 255, 255, 0) 62%,
+      rgba(255, 255, 255, 0.14) 100%
+    );
+  }
+
+  .mobile-bottom-tabbar__list {
+    position: relative;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    align-items: center;
+    --tab-index: 0;
+  }
+
+  .mobile-bottom-tabbar__indicator {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 25%;
+    border-radius: 9999px;
+    background: rgba(0, 0, 0, 0.06);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+    transform: translate3d(calc(var(--tab-index, 0) * 100%), 0, 0);
+    will-change: transform;
+    transition:
+      transform 0.42s var(--m-ease-bounce),
+      scale 0.32s var(--m-ease-bounce),
+      background-color 0.2s ease,
+      box-shadow 0.2s ease;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  :root[data-blora-color-scheme="dark"] .mobile-bottom-tabbar__indicator,
+  :root[data-theme="dark"] .mobile-bottom-tabbar__indicator {
+    background: rgba(255, 255, 255, 0.14);
+    box-shadow:
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.2),
+      inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  }
+
+  .mobile-bottom-tabbar__list:is(.is-scrubbing, :active) .mobile-bottom-tabbar__indicator {
+    scale: 1.1 1.14;
+    background: rgba(255, 255, 255, 0.92);
+    box-shadow:
+      inset 0 1px 1px #ffffff,
+      inset 0 0 0 0.5px rgba(0, 0, 0, 0.05),
+      0 6px 18px rgba(15, 23, 42, 0.16);
+  }
+
+  :root[data-blora-color-scheme="dark"] .mobile-bottom-tabbar__list:is(.is-scrubbing, :active) .mobile-bottom-tabbar__indicator,
+  :root[data-theme="dark"] .mobile-bottom-tabbar__list:is(.is-scrubbing, :active) .mobile-bottom-tabbar__indicator {
+    background: rgba(255, 255, 255, 0.2);
+    box-shadow:
+      inset 0 1px 1px rgba(255, 255, 255, 0.36),
+      inset 0 0 0 0.5px rgba(255, 255, 255, 0.18),
+      0 6px 18px rgba(0, 0, 0, 0.22);
+  }
+
+  .mobile-bottom-tabbar__list.is-scrubbing .mobile-bottom-tabbar__indicator {
+    transition: scale 0.32s var(--m-ease-bounce), background-color 0.2s ease, box-shadow 0.2s ease;
+  }
+
+  .mobile-bottom-tab {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    min-height: 52px;
+    padding: 5px 6px 4px;
+    border: 0;
+    border-radius: 9999px;
+    background: transparent;
+    color: var(--m-label);
+    font-family: inherit;
+    cursor: pointer;
+    transition: color 0.2s ease, min-height 0.5s var(--m-ease-spring);
+  }
+
+  .mobile-bottom-tab.is-active {
+    color: var(--liq-accent, #0a84ff);
+  }
+
+  .mobile-bottom-tab__icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    flex: none;
+    transition: transform 0.36s var(--m-ease-bounce);
+  }
+
+  .mobile-bottom-tab:active .mobile-bottom-tab__icon {
+    transform: scale(0.9);
+  }
+
+  .mobile-bottom-tab__label {
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1.2;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+    transition: opacity 0.2s ease;
+  }
+
+  .mobile-bottom-tab.is-active .mobile-bottom-tab__label {
+    font-weight: 600;
+  }
+
+  /* Minimized tabbar pill on downward scroll */
+  body[data-mobile-tabbar="minimized"] .mobile-bottom-tabbar {
+    left: max(16px, env(safe-area-inset-left, 0px));
+    transform: translate3d(0, 0, 0);
+    width: 52px;
+    padding: 2px;
+  }
+
+  body[data-mobile-tabbar="minimized"] .mobile-bottom-tabbar__list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  body[data-mobile-tabbar="minimized"] .mobile-bottom-tabbar__indicator,
+  body[data-mobile-tabbar="minimized"] .mobile-bottom-tab:not(.is-active) {
+    display: none;
+  }
+
+  body[data-mobile-tabbar="minimized"] .mobile-bottom-tab.is-active {
+    min-height: 48px;
+    padding: 0;
+  }
+
+  body[data-mobile-tabbar="minimized"] .mobile-bottom-tab__label {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* ------------------------------------------------------------------
+     Directional push/pop & interactive edge swipe transitions
+     ------------------------------------------------------------------ */
+  @keyframes m-push-in {
+    from {
+      opacity: 0.92;
+      transform: translate3d(100%, 0, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes m-pop-in {
+    from {
+      opacity: 0.85;
+      transform: translate3d(-24%, 0, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes m-fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  body[data-mobile-nav-dir="push"] :is(#view-approvals, #view-timeline, #view-artifacts, #view-settings):not([hidden]) {
+    animation: m-push-in 0.34s var(--m-ease-spring) both;
+  }
+
+  body[data-mobile-nav-dir="pop"] #mobile-browse-page:not([hidden]) {
+    animation: m-pop-in 0.32s var(--m-ease-spring) both;
+  }
+
+  body[data-mobile-nav-dir="tab"] :is(#view-session, #view-tasks, #view-workspace, #mobile-browse-page):not([hidden]) {
+    animation: m-fade-in 0.18s ease both;
+  }
+
+  .is-swipe-top {
+    position: relative;
+    z-index: 36;
+    will-change: transform;
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.18);
+  }
+
+  .mobile-browse-page.is-swipe-underlay {
+    position: fixed;
+    inset: calc(52px + env(safe-area-inset-top, 0px)) max(10px, env(safe-area-inset-right, 0px)) 0 max(10px, env(safe-area-inset-left, 0px));
+    z-index: 30;
+    pointer-events: none;
+    will-change: transform, opacity;
+  }
+
+  /* ------------------------------------------------------------------
+     Bottom Floating Glass Sheets (Dialogs, Workbench Windows, Right Panel)
+     ------------------------------------------------------------------ */
+  .ba-window-layer {
+    align-items: flex-end !important;
+    padding: calc(env(safe-area-inset-top, 0px) + 14px) 8px max(8px, env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  .ba-window {
+    width: 100% !important;
+    height: auto !important;
+    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 24px) !important;
+    border-radius: 32px !important;
+    transition: transform 0.42s var(--m-ease-spring), opacity 0.2s ease !important;
+  }
+
+  @starting-style {
+    .ba-window-layer--active .ba-window {
+      transform: translate3d(0, 100%, 0);
+      opacity: 0.9;
+    }
+  }
+
+  .ba-window__header::before,
+  .ba-right-panel::before {
+    content: "";
+    position: absolute;
+    top: 7px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 36px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--m-label-3);
+    pointer-events: none;
+  }
+
+  .ba-window__header {
+    position: relative;
+    padding-top: 18px !important;
+  }
+
+  dialog.ba-dialog {
+    position: fixed;
+    inset: auto 8px max(8px, env(safe-area-inset-bottom, 0px)) 8px !important;
+    width: calc(100vw - 16px) !important;
+    max-width: none !important;
+    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 24px) !important;
+    margin: 0 !important;
+    padding-top: 18px !important;
+    border-radius: 32px !important;
+  }
+
+  dialog.ba-dialog::before {
+    content: "";
+    position: sticky;
+    top: 0;
+    display: block;
+    width: 36px;
+    height: 4px;
+    margin: -10px auto 8px;
+    border-radius: 999px;
+    background: var(--m-label-3);
+    z-index: 2;
+  }
+
+  @starting-style {
+    dialog.ba-dialog[open] {
+      opacity: 0.92;
+      transform: translateY(100%);
+    }
+  }
+
+  .ba-right-panel {
+    position: fixed !important;
+    top: auto !important;
+    left: 8px !important;
+    right: 8px !important;
+    bottom: max(8px, env(safe-area-inset-bottom, 0px)) !important;
+    width: calc(100vw - 16px) !important;
+    max-width: none !important;
+    height: min(82dvh, calc(100dvh - env(safe-area-inset-top, 0px) - 24px)) !important;
+    border-radius: 32px !important;
+    padding-top: 18px !important;
+    z-index: 65 !important;
+    transition: transform 0.42s var(--m-ease-spring), opacity 0.2s ease !important;
+  }
+
+  @starting-style {
+    .ba-right-panel:not([hidden]) {
+      opacity: 0.92;
+      transform: translate3d(0, 100%, 0);
+    }
+  }
+
+  /* Global text overflow protection & 44pt targets */
+  .blora-page :is(h1, h2, h3, p, span, a, code, pre, td, th, label) {
+    overflow-wrap: anywhere;
+  }
+
+  .blora-page .ba-toast-stack {
+    top: calc(56px + env(safe-area-inset-top, 0px));
+    left: 12px;
+    right: 12px;
+    max-width: none;
+  }
+}
+
+@media (max-width: 640px) and (prefers-reduced-motion: reduce) {
+  .mobile-bottom-tabbar,
+  .mobile-bottom-tabbar__indicator,
+  .mobile-bottom-tab__icon,
+  .mobile-topbar__title,
+  .mobile-large-title,
+  .ba-window,
+  .ba-right-panel {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+@media (max-width: 640px) and (prefers-reduced-transparency: reduce) {
+  .mobile-bottom-tabbar,
+  .mobile-glass-btn,
+  .mobile-topbar::before {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+    background: var(--m-grouped-bg) !important;
+  }
+}
