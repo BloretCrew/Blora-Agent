@@ -192,7 +192,7 @@ mod tests {
                         error: "worker launch failed".to_owned(),
                         message_id: Some(message_id),
                     }),
-                ))
+                 ))
                 .unwrap();
         }
         let metrics = store.agent_message_metrics("/tmp/retry-metrics").unwrap();
@@ -674,7 +674,7 @@ mod tests {
                     column_id: None,
                     title: title.to_owned(),
                     description: None,
-                    status: "in_progress".to_owned(),
+                        status: "ready".to_owned(),
                     priority: 0,
                     assignee_agent_id: None,
                     depends_on_json: None,
@@ -686,6 +686,7 @@ mod tests {
                     completed_at: None,
                 })
                 .unwrap();
+            store.claim_team_task(&task, None, None).unwrap();
             store.record_team_task_dispatch(&task, &agent).unwrap();
         }
         let target_task = blora_types::TeamTaskId::generate();
@@ -699,7 +700,7 @@ mod tests {
                 column_id: None,
                 title: "target".to_owned(),
                 description: None,
-                status: "in_progress".to_owned(),
+                status: "ready".to_owned(),
                 priority: 0,
                 assignee_agent_id: None,
                 depends_on_json: None,
@@ -711,6 +712,7 @@ mod tests {
                 completed_at: None,
             })
             .unwrap();
+        store.claim_team_task(&target_task, None, None).unwrap();
         store
             .record_team_task_dispatch(&target_task, &target)
             .unwrap();
@@ -758,18 +760,18 @@ mod tests {
         }
         let visible_sessions = [first_sender.clone(), second_sender.clone()];
         let page_one = store
-            .list_visible_agent_messages(&target, &visible_sessions, &[], None, 0, 1)
+            .list_visible_agent_messages(&target, &visible_sessions, &[], None, 0, 1, None)
             .unwrap();
         assert_eq!(page_one.len(), 1);
         assert_eq!(page_one[0].text, "message-0");
         let page_two = store
-            .list_visible_agent_messages(&target, &visible_sessions, &[], None, page_one[0].id, 2)
+            .list_visible_agent_messages(&target, &visible_sessions, &[], None, page_one[0].id, 2, None)
             .unwrap();
         assert_eq!(page_two.len(), 1);
         assert_eq!(page_two[0].text, "message-1");
         assert!(
             store
-                .list_visible_agent_messages(&target, &[], &[], None, 0, 10)
+                .list_visible_agent_messages(&target, &[], &[], None, 0, 10, None)
                 .unwrap()
                 .is_empty()
         );
@@ -927,7 +929,7 @@ mod tests {
             )
             .unwrap();
         let page = store
-            .list_visible_agent_messages(&target, &[], std::slice::from_ref(&team_id), None, 0, 10)
+            .list_visible_agent_messages(&target, &[], std::slice::from_ref(&team_id), None, 0, 10, None)
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].id, message.id);
@@ -983,6 +985,9 @@ mod tests {
                 .unwrap()
         );
         store
+            .set_team_task_status(&task, "review", None, None, None, None)
+            .unwrap();
+        store
             .set_team_task_status(&task, "done", None, None, None, None)
             .unwrap();
         assert!(!store.agent_is_active_in_team(&team_id, &sender).unwrap());
@@ -1007,7 +1012,7 @@ mod tests {
         );
         assert!(
             store
-                .list_visible_agent_messages(&target, &[], &[], None, 0, 10,)
+                .list_visible_agent_messages(&target, &[], &[], None, 0, 10, None)
                 .unwrap()
                 .is_empty()
         );
@@ -1549,6 +1554,9 @@ mod tests {
             )
             .unwrap();
         store.record_agent_message_delivered(request.id).unwrap();
+        store
+            .set_team_task_status(&sender_task, "review", None, None, None, None)
+            .unwrap();
         store
             .set_team_task_status(&sender_task, "done", None, None, None, None)
             .unwrap();
@@ -2170,99 +2178,88 @@ impl SqliteStore {
         status: Option<&str>,
         after: i64,
         limit: usize,
+        sender_session_id: Option<&SessionId>,
     ) -> Result<Vec<InboxItem>> {
-        if visible_sessions.is_empty() && team_ids.is_empty() {
+        if visible_sessions.is_empty() && team_ids.is_empty() && sender_session_id.is_none() {
             return Ok(Vec::new());
         }
-        let session_parameter_start = 2 + team_ids.len();
-        let session_clause = if visible_sessions.is_empty() {
-            "0".to_owned()
-        } else {
-            format!(
-                "sender_session_id IN ({}) OR session_id IN ({})",
-                (session_parameter_start..session_parameter_start + visible_sessions.len())
-                    .map(|index| format!("?{index}"))
-                    .collect::<Vec<_>>()
-                    .join(","),
-                (session_parameter_start + visible_sessions.len()
-                    ..session_parameter_start + visible_sessions.len() * 2)
-                    .map(|index| format!("?{index}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        };
-        let team_clause = if team_ids.is_empty() {
-            "0".to_owned()
-        } else {
-            format!(
-                "message_team_id IN ({})",
-                (2..2 + team_ids.len())
-                    .map(|index| format!("?{index}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        };
-        let status_parameter = 2 + team_ids.len() + visible_sessions.len() * 2;
-        let after_parameter = status_parameter + 1;
-        let limit_parameter = after_parameter + 1;
-        let sql = format!(
-            "SELECT id, mode, message, attachments, client_message_id, status, sender_session_id,
-                    sender_agent_id, target_agent_id, message_team_id, wake_requested, created_at,
-                    message_kind, correlation_id, rejection_reason
-             FROM steers
-             WHERE mode='agent_message' AND target_agent_id=?1
-               AND (
-                (message_team_id IS NOT NULL AND {team_clause}
-                 AND EXISTS (
-                   SELECT 1 FROM agents sender
-                   JOIN team_tasks sender_task ON sender_task.dispatch_agent_id=sender.id
-                   WHERE sender.child_session_id=steers.sender_session_id
-                     AND sender_task.team_id=steers.message_team_id
-                     AND sender_task.status IN ('in_progress','review')
-                 )
-                 AND EXISTS (
-                   SELECT 1 FROM team_tasks recipient_task
-                   WHERE recipient_task.dispatch_agent_id IN (
-                     SELECT id FROM agents WHERE id=?1
-                   )
-                     AND recipient_task.team_id=steers.message_team_id
-                     AND recipient_task.status IN ('in_progress','review')
-                 ))
-                 OR ({session_clause})
-               )
-               AND (?{status_parameter} IS NULL OR status=?{status_parameter})
-               AND id>?{after_parameter}
-             ORDER BY id LIMIT ?{limit_parameter}"
-        );
-        let mut values = vec![rusqlite::types::Value::Text(agent.to_string())];
-        values.extend(
-            visible_sessions
-                .iter()
-                .map(|session| rusqlite::types::Value::Text(session.to_string())),
-        );
-        values.extend(
-            team_ids
-                .iter()
-                .map(|team| rusqlite::types::Value::Text(team.to_string())),
-        );
-        values.extend(
-            visible_sessions
-                .iter()
-                .map(|session| rusqlite::types::Value::Text(session.to_string())),
-        );
-        values.push(status.map_or(rusqlite::types::Value::Null, |status| {
-            rusqlite::types::Value::Text(status.to_owned())
-        }));
-        values.push(rusqlite::types::Value::Integer(after.max(0)));
-        values.push(rusqlite::types::Value::Integer(limit.clamp(1, 101) as i64));
         let conn = self.lock();
         let now = self.clock.now();
-        let mut stmt = conn.prepare(&sql).map_err(BloraError::storage)?;
-        stmt.query_map(rusqlite::params_from_iter(values), move |row| {
-            read_item(row, now)
-        })
-        .map_err(BloraError::storage)?
-        .collect::<rusqlite::Result<Vec<_>>>()
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, mode, message, attachments, client_message_id, status, sender_session_id,
+                        sender_agent_id, target_agent_id, message_team_id, wake_requested, created_at,
+                        message_kind, correlation_id, rejection_reason
+                 FROM steers
+                 WHERE mode='agent_message' AND target_agent_id=?1
+                   AND id>?2
+                   AND (?3 IS NULL OR status=?3)
+                   AND (?4 IS NULL OR sender_session_id=?4)
+                 ORDER BY id",
+            )
+            .map_err(BloraError::storage)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    agent.as_str(),
+                    after.max(0),
+                    status,
+                    sender_session_id.map(SessionId::as_str),
+                ],
+                move |row| read_item(row, now),
+            )
+            .map_err(BloraError::storage)?;
+        let mut messages = Vec::new();
+        for row in rows {
+            let message = row.map_err(BloraError::storage)?;
+            let session_visible = message.sender_session_id.as_ref().is_some_and(|session| {
+                visible_sessions.contains(session)
+            });
+            let team_visible = message.message_team_id.as_ref().is_some_and(|team| {
+                team_ids.contains(team)
+                    && message.sender_session_id.as_ref().is_some_and(|sender| {
+                        self.store_team_message_is_active_in_transaction(
+                            &conn,
+                            agent,
+                            sender,
+                            team,
+                        )
+                        .unwrap_or(false)
+                    })
+            });
+            if session_visible || team_visible {
+                messages.push(message);
+            }
+            if messages.len() >= limit.clamp(1, 101) {
+                break;
+            }
+        }
+        Ok(messages)
+    }
+
+    fn store_team_message_is_active_in_transaction(
+        &self,
+        conn: &rusqlite::Connection,
+        agent: &AgentId,
+        sender_session: &SessionId,
+        team: &blora_types::TeamId,
+    ) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS (
+               SELECT 1 FROM team_tasks recipient_task
+               WHERE recipient_task.dispatch_agent_id=?1
+                 AND recipient_task.team_id=?2
+                 AND recipient_task.status IN ('in_progress','review')
+             ) AND EXISTS (
+               SELECT 1 FROM agents sender
+               JOIN team_tasks sender_task ON sender_task.dispatch_agent_id=sender.id
+               WHERE sender.child_session_id=?3
+                 AND sender_task.team_id=?2
+                 AND sender_task.status IN ('in_progress','review')
+             )",
+            params![agent.as_str(), team.as_str(), sender_session.as_str()],
+            |row| row.get(0),
+        )
         .map_err(BloraError::storage)
     }
 
