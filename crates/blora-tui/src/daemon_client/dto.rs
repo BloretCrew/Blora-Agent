@@ -40,6 +40,8 @@ pub struct AgentListEntry {
     pub agent_id: String,
     pub parent_session_id: String,
     pub child_session_id: String,
+    #[serde(default)]
+    pub workspace_path: String,
     pub role: String,
     pub status: String,
     #[serde(default)]
@@ -60,6 +62,19 @@ pub struct AgentListEntry {
     pub cancel_requested: bool,
     #[serde(default)]
     pub owner_online: bool,
+    #[serde(default)]
+    pub team_dispatches: Vec<AgentTeamDispatchEntry>,
+    #[serde(default)]
+    pub available_operations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AgentTeamDispatchEntry {
+    pub team_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub attempt: u32,
+    pub max_attempts: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]

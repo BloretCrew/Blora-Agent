@@ -345,6 +345,82 @@ pub struct SubagentResumed {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubagentResumeFailed {
+    pub agent_id: AgentId,
+    pub restored_status: String,
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentFollowUpTaskCreated {
+    pub task_id: TaskId,
+    pub agent_id: AgentId,
+    pub child_session_id: SessionId,
+    pub child_run_id: RunId,
+    pub request_key: String,
+    pub input_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentFollowUpTaskCompleted {
+    pub task_id: TaskId,
+    pub agent_id: AgentId,
+    pub child_session_id: SessionId,
+    pub child_run_id: RunId,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub message_id: i64,
+    #[serde(default = "agent_message_schema_version")]
+    pub schema_version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default = "default_agent_message_kind")]
+    pub kind: String,
+    pub sender_session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_agent_id: Option<AgentId>,
+    pub target_session_id: SessionId,
+    pub target_agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<blora_types::TeamId>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentMessageResponse {
+    pub request_message_id: i64,
+    pub response_message_id: Option<i64>,
+    pub correlation_id: String,
+    pub sender_session_id: SessionId,
+    pub sender_agent_id: Option<AgentId>,
+    pub target_session_id: SessionId,
+    pub target_agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+fn agent_message_schema_version() -> u16 {
+    1
+}
+
+fn default_agent_message_kind() -> String {
+    "text".to_owned()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubagentMessage {
     pub agent_id: AgentId,
     pub text: String,
@@ -508,6 +584,16 @@ pub struct TeamTaskUpdated {
     pub task_id: blora_types::TeamTaskId,
     pub status: String,
     pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -768,7 +854,16 @@ pub enum KnownPayload {
     TaskWakeup(TaskWakeup),
     SubagentSpawned(SubagentSpawned),
     SubagentResumed(SubagentResumed),
+    SubagentResumeFailed(SubagentResumeFailed),
+    AgentFollowUpTaskCreated(AgentFollowUpTaskCreated),
+    AgentFollowUpTaskCompleted(AgentFollowUpTaskCompleted),
     SubagentMessage(SubagentMessage),
+    AgentMessageQueued(AgentMessage),
+    AgentMessageDelivered(AgentMessage),
+    AgentMessageRead(AgentMessage),
+    AgentMessageRejected(AgentMessage),
+    AgentMessageResponded(AgentMessageResponse),
+    AgentMessageFailed(AgentMessageResponse),
     SubagentCompleted(SubagentCompleted),
     SubagentFailed(SubagentFailed),
     ContextSnapshotCreated(ContextSnapshotCreated),
@@ -852,7 +947,16 @@ impl KnownPayload {
             Self::TaskWakeup(_) => "task.wakeup",
             Self::SubagentSpawned(_) => "subagent.spawned",
             Self::SubagentResumed(_) => "subagent.resumed",
+            Self::SubagentResumeFailed(_) => "subagent.resume_failed",
+            Self::AgentFollowUpTaskCreated(_) => "agent.follow_up_task_created",
+            Self::AgentFollowUpTaskCompleted(_) => "agent.follow_up_task_completed",
             Self::SubagentMessage(_) => "subagent.message",
+            Self::AgentMessageQueued(_) => "agent.message.queued",
+            Self::AgentMessageDelivered(_) => "agent.message.delivered",
+            Self::AgentMessageRead(_) => "agent.message.read",
+            Self::AgentMessageRejected(_) => "agent.message.rejected",
+            Self::AgentMessageResponded(_) => "agent.message.responded",
+            Self::AgentMessageFailed(_) => "agent.message.failed",
             Self::SubagentCompleted(_) => "subagent.completed",
             Self::SubagentFailed(_) => "subagent.failed",
             Self::ContextSnapshotCreated(_) => "context.snapshot.created",
@@ -920,7 +1024,16 @@ impl KnownPayload {
             | Self::TaskWakeup(_) => Actor::Scheduler,
             Self::SubagentSpawned(_)
             | Self::SubagentResumed(_)
+            | Self::SubagentResumeFailed(_)
+            | Self::AgentFollowUpTaskCreated(_)
+            | Self::AgentFollowUpTaskCompleted(_)
             | Self::SubagentMessage(_)
+            | Self::AgentMessageQueued(_)
+            | Self::AgentMessageDelivered(_)
+            | Self::AgentMessageRead(_)
+            | Self::AgentMessageRejected(_)
+            | Self::AgentMessageResponded(_)
+            | Self::AgentMessageFailed(_)
             | Self::SubagentCompleted(_)
             | Self::SubagentFailed(_) => Actor::Subagent,
             _ => Actor::System,
@@ -974,7 +1087,15 @@ impl KnownPayload {
             Self::TaskWakeup(v) => serde_json::to_value(v),
             Self::SubagentSpawned(v) => serde_json::to_value(v),
             Self::SubagentResumed(v) => serde_json::to_value(v),
+            Self::SubagentResumeFailed(v) => serde_json::to_value(v),
+            Self::AgentFollowUpTaskCreated(v) => serde_json::to_value(v),
+            Self::AgentFollowUpTaskCompleted(v) => serde_json::to_value(v),
             Self::SubagentMessage(v) => serde_json::to_value(v),
+            Self::AgentMessageQueued(v)
+            | Self::AgentMessageDelivered(v)
+            | Self::AgentMessageRead(v)
+            | Self::AgentMessageRejected(v) => serde_json::to_value(v),
+            Self::AgentMessageResponded(v) | Self::AgentMessageFailed(v) => serde_json::to_value(v),
             Self::SubagentCompleted(v) => serde_json::to_value(v),
             Self::SubagentFailed(v) => serde_json::to_value(v),
             Self::ContextSnapshotCreated(v) => serde_json::to_value(v),
@@ -1059,7 +1180,18 @@ impl KnownPayload {
             "task.wakeup" => Self::TaskWakeup(from_value(value)?),
             "subagent.spawned" => Self::SubagentSpawned(from_value(value)?),
             "subagent.resumed" => Self::SubagentResumed(from_value(value)?),
+            "subagent.resume_failed" => Self::SubagentResumeFailed(from_value(value)?),
+            "agent.follow_up_task_created" => Self::AgentFollowUpTaskCreated(from_value(value)?),
+            "agent.follow_up_task_completed" => {
+                Self::AgentFollowUpTaskCompleted(from_value(value)?)
+            }
             "subagent.message" => Self::SubagentMessage(from_value(value)?),
+            "agent.message.queued" => Self::AgentMessageQueued(from_value(value)?),
+            "agent.message.delivered" => Self::AgentMessageDelivered(from_value(value)?),
+            "agent.message.read" => Self::AgentMessageRead(from_value(value)?),
+            "agent.message.rejected" => Self::AgentMessageRejected(from_value(value)?),
+            "agent.message.responded" => Self::AgentMessageResponded(from_value(value)?),
+            "agent.message.failed" => Self::AgentMessageFailed(from_value(value)?),
             "subagent.completed" => Self::SubagentCompleted(from_value(value)?),
             "subagent.failed" => Self::SubagentFailed(from_value(value)?),
             "context.snapshot.created" => Self::ContextSnapshotCreated(from_value(value)?),
@@ -1148,6 +1280,81 @@ mod harness_tests {
             KnownPayload::from_type("future.harness.event", &serde_json::json!({}))
                 .unwrap()
                 .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod permission_audit_tests {
+    use super::*;
+
+    #[test]
+    fn permission_review_audit_fields_roundtrip_and_legacy_payload_defaults() {
+        let legacy = serde_json::json!({
+            "call_id": "call-1",
+            "capability": "shell",
+            "source": "model",
+            "decision": "allow",
+            "elapsed_ms": 9
+        });
+        let old: PermissionReviewed = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old.target, None);
+        assert_eq!(old.permission_mode, None);
+        assert_eq!(old.request_digest, None);
+        assert_eq!(old.policy_version, default_policy_version());
+
+        let event = KnownPayload::PermissionReviewed(PermissionReviewed {
+            call_id: "call-2".into(),
+            capability: "shell".into(),
+            source: "model".into(),
+            decision: "allow".into(),
+            elapsed_ms: 12,
+            permission_mode: Some("auto".into()),
+            target: Some("cargo test -p blora-policy".into()),
+            request_digest: Some("sha256:0123456789abcdef".into()),
+            rule_source: Some("mode".into()),
+            rule_decision: Some("ask".into()),
+            execution_backend: Some("local".into()),
+            fallback_reason: None,
+            policy_version: 7,
+        });
+        assert_eq!(
+            KnownPayload::from_type(event.event_type(), &event.to_value().unwrap()).unwrap(),
+            Some(event)
+        );
+    }
+}
+
+#[cfg(test)]
+mod team_task_audit_tests {
+    use super::*;
+
+    #[test]
+    fn team_task_dispatch_audit_fields_roundtrip_and_legacy_payload_defaults() {
+        let legacy = serde_json::json!({
+            "task_id": blora_types::TeamTaskId::generate(),
+            "status": "in_progress",
+            "action": "dispatch"
+        });
+        let old: TeamTaskUpdated = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old.agent_id, None);
+        assert_eq!(old.agent_session_id, None);
+        assert_eq!(old.attempt, None);
+        assert_eq!(old.result_summary, None);
+
+        let event = KnownPayload::TeamTaskUpdated(TeamTaskUpdated {
+            task_id: blora_types::TeamTaskId::generate(),
+            status: "in_progress".to_owned(),
+            action: "dispatch".to_owned(),
+            agent_id: Some(AgentId::generate()),
+            agent_session_id: Some(SessionId::generate()),
+            attempt: Some(2),
+            occurred_at: Some("2026-12-14T00:00:00Z".to_owned()),
+            result_summary: None,
+        });
+        assert_eq!(
+            KnownPayload::from_type(event.event_type(), &event.to_value().unwrap()).unwrap(),
+            Some(event)
         );
     }
 }

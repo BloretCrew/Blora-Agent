@@ -158,6 +158,10 @@ impl Runtime {
         self.store.recover_interrupted_run_requests()
     }
 
+    pub fn recover_agent_follow_up_tasks(&self) -> Result<usize> {
+        self.store.recover_agent_follow_up_tasks(chrono::Utc::now())
+    }
+
     pub fn reserve_run_request(
         &self,
         session_id: &SessionId,

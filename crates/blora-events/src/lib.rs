@@ -9,6 +9,7 @@ mod payload;
 
 pub use envelope::{EventEnvelope, NewEvent};
 pub use payload::{
+    AgentFollowUpTaskCompleted, AgentFollowUpTaskCreated, AgentMessage, AgentMessageResponse,
     ApprovalRequested, ApprovalResolved, ArtifactCreated, ArtifactDeleted, ArtifactPresented,
     ArtifactUpdated, AskedQuestion, AssistantDelta, AssistantMessageCompleted, AssistantReasoning,
     CheckpointCreated, ContextCompactionCompleted, ContextCompactionFailed,
@@ -20,9 +21,9 @@ pub use payload::{
     RunCancelRequested, RunCancelled, RunCompleted, RunCreated, RunFailed, RunPaused,
     RunRecoveryAcknowledged, RunStarted, SessionArchived, SessionCreated, SessionCwdChanged,
     SessionForked, SessionResumed, SessionTitleChanged, SkillChanged, StructuredOutput,
-    SubagentCompleted, SubagentFailed, SubagentMessage, SubagentResumed, SubagentSpawned,
-    TaskCompleted, TaskCreated, TaskDeleted, TaskFailed, TaskPaused, TaskProgress, TaskStarted,
-    TaskUpdated, TaskWakeup, TeamCreated, TeamTaskUpdated, ToolCompleted, ToolDiscovered,
-    ToolFailed, ToolOutput, ToolRequested, ToolStarted, UiPresented, UsageRecorded, UserInput,
-    WorkflowUpdated,
+    SubagentCompleted, SubagentFailed, SubagentMessage, SubagentResumeFailed, SubagentResumed,
+    SubagentSpawned, TaskCompleted, TaskCreated, TaskDeleted, TaskFailed, TaskPaused, TaskProgress,
+    TaskStarted, TaskUpdated, TaskWakeup, TeamCreated, TeamTaskUpdated, ToolCompleted,
+    ToolDiscovered, ToolFailed, ToolOutput, ToolRequested, ToolStarted, UiPresented, UsageRecorded,
+    UserInput, WorkflowUpdated,
 };

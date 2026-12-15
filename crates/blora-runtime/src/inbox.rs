@@ -65,10 +65,11 @@ impl Runtime {
 
     pub(crate) fn has_steer(&self, session: &SessionId) -> Result<bool> {
         Ok(!self.inbox_paused(session)?
-            && self
+            && (self
                 .pending_inputs(session)?
                 .iter()
-                .any(|i| i.mode == "steer" && i.status == "pending"))
+                .any(|i| i.mode == "steer" && i.status == "pending")
+                || !self.store.pending_agent_messages(session)?.is_empty()))
     }
 
     pub(crate) fn claim_input(&self, session: &SessionId, id: i64) -> Result<Option<Claim<'_>>> {
@@ -219,7 +220,10 @@ impl Runtime {
         Ok(id)
     }
 
-    fn signal_steer(&self, session: &SessionId) {
+    pub(crate) fn signal_steer(&self, session: &SessionId) {
+        if !self.instant_steer {
+            return;
+        }
         if let Some(token) = self
             .sampling
             .lock()

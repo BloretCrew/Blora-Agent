@@ -108,9 +108,8 @@ pub(crate) use crate::coordinator_helpers::derive_session_title;
 #[cfg(test)]
 use crate::coordinator_helpers::generate_session_title;
 use crate::coordinator_helpers::{
-    MAX_REASONING_CHARS, SharedProvider, TRUNCATED_TOOL_ARGUMENTS_PROMPT, TURN_LIMIT_PROMPT,
-    declared_tools, parse_tool_arguments, render_plan, runtime_handled_tool, sleep_cancellable,
-    validate_json,
+    MAX_REASONING_CHARS, SharedProvider, TRUNCATED_TOOL_ARGUMENTS_PROMPT, declared_tools,
+    parse_tool_arguments, render_plan, runtime_handled_tool, sleep_cancellable, validate_json,
 };
 use crate::hooks::{self, HookDecision};
 use crate::host_tools::{HostToolRegistry, KernelTool, KernelToolContext};
@@ -139,6 +138,8 @@ pub struct Runtime {
     pub(crate) config: std::sync::Arc<RuntimeConfig>,
     pub(crate) permission_rules: std::sync::Arc<blora_policy::RuleSet>,
     pub(crate) permission_shadow_env_enabled: bool,
+    pub(crate) mcp_managers:
+        std::sync::Arc<Mutex<std::collections::HashMap<String, (String, crate::mcp::McpManager)>>>,
     review_counts:
         std::sync::Arc<Mutex<std::collections::HashMap<SessionId, auto_review::ReviewCounts>>>,
     pub(crate) sampling: std::sync::Arc<Mutex<std::collections::HashMap<SessionId, CancelToken>>>,
@@ -196,12 +197,8 @@ impl Runtime {
                 )
             });
         let permission_shadow_env_enabled = config.inherit_env
-            && std::env::var("BLORA_PERMISSION_SHADOW_EVALUATION").is_ok_and(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "on" | "true" | "yes"
-                )
-            });
+            && std::env::var("BLORA_PERMISSION_SHADOW_EVALUATION")
+                .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "on" | "yes"));
         Self {
             store,
             background_web: false,
@@ -209,6 +206,7 @@ impl Runtime {
             config: std::sync::Arc::new(config),
             permission_rules: std::sync::Arc::new(blora_policy::RuleSet::default()),
             permission_shadow_env_enabled,
+            mcp_managers: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
             review_counts: Default::default(),
             sampling: Default::default(),
             instant_steer,
@@ -551,7 +549,6 @@ impl Runtime {
         let mut tools = resources.tools;
         let attachments = resources.attachments;
         let attachments: &dyn blora_content::AttachmentResolver = &attachments;
-        let mut tool_names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
         let context_budget = resources.context_budget;
         let mut turn_policy = TurnPolicy::default();
         let mut recap_cycles: u32 = 0;
@@ -564,12 +561,45 @@ impl Runtime {
             );
         }
 
-        for turn in 0..options.max_turns {
+        let mut turn_limit = options.max_turns;
+        let mut turn = 0u32;
+        loop {
             match self.check_run_gate(session_id, &run_id, &turn_id, wall_started, cancel)? {
                 lifecycle::RunGate::Continue => {}
                 lifecycle::RunGate::Cancelled(run_id) => return Ok(run_id),
                 lifecycle::RunGate::Failed(error) => return Err(error),
             }
+            if turn >= turn_limit {
+                match self.review_turn_limit(
+                    session_id,
+                    &run_id,
+                    &turn_id,
+                    &providers,
+                    &mut provider_index,
+                    &model,
+                    options,
+                    cancel,
+                )? {
+                    lifecycle::TurnLimitReview::Continue(additional) => {
+                        turn_limit = turn_limit.saturating_add(additional);
+                    }
+                    lifecycle::TurnLimitReview::Pause(reason) => {
+                        return self.pause_run(session_id, &run_id, &turn_id, &reason);
+                    }
+                    lifecycle::TurnLimitReview::Cancelled => {
+                        return self.cancel_run(session_id, &run_id, &turn_id);
+                    }
+                    lifecycle::TurnLimitReview::NestedRunLimit => {
+                        return self.pause_run(
+                            session_id,
+                            &run_id,
+                            &turn_id,
+                            "maximum model turns reached",
+                        );
+                    }
+                }
+            }
+            turn += 1;
             let turn_inputs = match self.prepare_turn_inputs(
                 session_id,
                 &run_id,
@@ -587,7 +617,7 @@ impl Runtime {
                 }
             };
             tools = turn_inputs.tools;
-            tool_names = turn_inputs.tool_names;
+            let tool_names = turn_inputs.tool_names;
             let mut messages = match context::prepare_turn_messages(context::TurnMessageContext {
                 runtime: self,
                 session_id,
@@ -609,8 +639,7 @@ impl Runtime {
             };
             turn_policy.append_continuation_prompt(&mut messages);
             let sampling = cancel.child();
-            let interruptible =
-                !options.internal && turn + 1 < options.max_turns && self.instant_steer;
+            let interruptible = !options.internal && turn < turn_limit;
             if interruptible {
                 self.sampling
                     .lock()
@@ -663,7 +692,7 @@ impl Runtime {
                 if turn_policy.should_continue_after_length_limit(
                     &completion.finish_reason,
                     turn,
-                    options.max_turns,
+                    turn_limit,
                 ) {
                     continue;
                 }
@@ -672,10 +701,7 @@ impl Runtime {
                     self.record_run_failure(session_id, &run_id, &turn_id, error.to_string())?;
                     return Err(error);
                 }
-                if !options.internal
-                    && turn + 1 < options.max_turns
-                    && self.has_steer(session_id)?
-                {
+                if !options.internal && turn < turn_limit && self.has_steer(session_id)? {
                     continue;
                 }
                 match self.recap_gate(
@@ -695,7 +721,7 @@ impl Runtime {
                             session_id,
                             &run_id,
                             &turn_id,
-                            turn + 1,
+                            turn,
                             options.internal,
                         );
                     }
@@ -718,7 +744,7 @@ impl Runtime {
                 if turn_policy.should_continue_after_length_limit(
                     &completion.finish_reason,
                     turn,
-                    options.max_turns,
+                    turn_limit,
                 ) {
                     for call in &completion.tool_calls {
                         self.record_tool_failure_output(
@@ -733,7 +759,7 @@ impl Runtime {
                 }
             }
 
-            if !options.internal && turn + 1 < options.max_turns && self.has_steer(session_id)? {
+            if !options.internal && turn < turn_limit && self.has_steer(session_id)? {
                 for call in &completion.tool_calls {
                     self.record_tool_failure_output(session_id,&run_id,&turn_id,call,"Skipped before execution: new user guidance arrived. Re-evaluate this call.".into())?;
                 }
@@ -763,35 +789,6 @@ impl Runtime {
                 nudge,
             )?;
         }
-
-        // Out of turns: ask once, without tools, for a progress report so the
-        // user is not left with a bare failure.
-        if !cancel.is_cancelled() {
-            let events = self.store.load_events(session_id)?;
-            let messages = context::compile_turn_messages(
-                self,
-                &events,
-                &exec_root,
-                mode,
-                &env,
-                &tool_names,
-                attachments,
-            )?;
-            self.report_turn_limit_progress(
-                session_id,
-                &run_id,
-                &turn_id,
-                &providers,
-                &mut provider_index,
-                &model,
-                messages,
-                options,
-                cancel,
-            )?;
-        }
-
-        self.record_run_failure(session_id, &run_id, &turn_id, "maximum model turns reached")?;
-        Err(BloraError::Other("maximum model turns reached".to_owned()))
     }
 }
 

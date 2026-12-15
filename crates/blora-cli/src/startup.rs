@@ -7,9 +7,10 @@ use crate::cli_schema::{Cli, Commands};
 use crate::session_commands::SessionCommands;
 use crate::state_commands::{open_store, resolve_home};
 use crate::{
-    acp, command_dispatch, connect_commands, daemon_commands, daemon_session_commands, github,
-    memory_commands, permission_commands, plugin_commands, run_commands, session_commands,
-    state_commands, tui_commands, usage_commands, user_commands, web_service,
+    acp, agent_commands, command_dispatch, connect_commands, daemon, daemon_commands,
+    daemon_session_commands, github, memory_commands, permission_commands, plugin_commands,
+    run_commands, session_commands, state_commands, tui_commands, usage_commands, user_commands,
+    web_service,
 };
 use blora_runtime::PermissionMode;
 
@@ -106,6 +107,13 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
             let home = resolve_home(cli.home.as_deref())?;
             println!("{}", usage_commands::summary(&home, session.as_deref())?);
             Ok(())
+        }
+        Some(Commands::Agent {
+            command: agent_commands::AgentCommands::TeamBoard { session, command },
+        }) => {
+            let home = resolve_home(cli.home.as_deref())?;
+            let client = daemon::connect_required(&home)?;
+            agent_commands::dispatch_team_board(&client, &session, &command)
         }
         Some(other) => {
             if let Commands::Session { command } = &other {

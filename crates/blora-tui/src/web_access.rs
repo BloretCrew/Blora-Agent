@@ -4,7 +4,7 @@
 use crate::daemon_client::DaemonClientError;
 use serde_json::{Value, json};
 
-const USAGE: &str = "/web-access [search=ask fetch=deny background=off backend=auto fallback=off]\n搜索/读取：inherit、deny、ask、allow；后台/回退：on、off\n后端：auto、searxng、tavily、exa、brave、hosted、anthropic、responses";
+const USAGE: &str = "/web-access [search=ask fetch=deny background=off backend=auto fallback=off]\n搜索/读取：inherit、deny、ask、allow；后台/回退：on、off\n后端：auto、duckduckgo、searxng、tavily、exa、brave、hosted、anthropic、responses";
 
 pub(super) fn daemon_error(error: DaemonClientError) -> String {
     match error {
@@ -44,8 +44,8 @@ fn update(current: &Value, args: &str) -> Result<Value, String> {
             ("search" | "fetch", "inherit" | "deny" | "ask" | "allow")
             | (
                 "backend",
-                "auto" | "searxng" | "tavily" | "exa" | "brave" | "hosted" | "anthropic"
-                | "responses",
+                "auto" | "duckduckgo" | "ddgs" | "searxng" | "tavily" | "exa" | "brave" | "hosted"
+                | "anthropic" | "responses",
             ) => json!(value),
             ("background" | "fallback", "on" | "true") => json!(true),
             ("background" | "fallback", "off" | "false") => json!(false),

@@ -53,9 +53,9 @@ Blora 的 Code、Work、Agent 三种模式共用一个 Runtime 和同一套事�
 
 ## 联网与文档（Code、Work、Agent）
 
-- `web_search` 自动优先选择已配置后端：`SEARXNG_URL`、`BRAVE_SEARCH_API_KEY`、`TAVILY_API_KEY`、`EXA_API_KEY`。都未配置时使用匿名 DuckDuckGo HTML 搜索，可用 `BLORA_SEARCH_BACKEND=duckduckgo` 固定选择。匿名服务可能限流或拒绝请求。
+- `web_search` 自动优先选择已配置后端：`SEARXNG_URL`、`BRAVE_SEARCH_API_KEY`、`TAVILY_API_KEY`、`EXA_API_KEY`。都未配置时轮换匿名 DuckDuckGo HTML、Exa MCP 和 Parallel MCP 搜索。匿名服务可能限流或拒绝请求，查询会发送给相应服务。
   - Blora 直接调用各服务公开的 HTTP 接口，没有引入任何 SDK。
-  - 没有配置凭据时使用匿名 DuckDuckGo HTML 搜索。
+  - 没有配置凭据时使用匿名搜索轮换。
 - `web_fetch` 只抓取 http(s) 地址，HTML 转成可读文本。
   - 防护：拒绝私网、回环和链路本地地址，DNS 解析和每次重定向都会检查；最大 2 MB，超时 20 秒。
   - `BLORA_WEB_ALLOW_PRIVATE=1` 可以关闭私网拦截，只适合可信内网。

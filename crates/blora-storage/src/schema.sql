@@ -219,13 +219,43 @@ CREATE TABLE IF NOT EXISTS provider_usage (
 CREATE TABLE IF NOT EXISTS steers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'steer',
     message TEXT NOT NULL,
+    attachments TEXT NOT NULL DEFAULT '[]',
+    client_message_id TEXT NOT NULL DEFAULT '',
+    owner_pid INTEGER,
+    submission_hash TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
     created_at TEXT NOT NULL,
     consumed_at TEXT,
-    agent_id TEXT
+    agent_id TEXT,
+    sender_session_id TEXT,
+    sender_agent_id TEXT,
+    target_agent_id TEXT,
+    message_team_id TEXT,
+    agent_message_key TEXT,
+    wake_requested INTEGER NOT NULL DEFAULT 0,
+    message_kind TEXT,
+    correlation_id TEXT,
+    rejection_reason TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_steers_session ON steers(session_id, consumed_at);
+
+CREATE TABLE IF NOT EXISTS agent_follow_up_tasks (
+    id TEXT PRIMARY KEY,
+    owner_session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    child_session_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(owner_session_id, request_key)
+);
 
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
 BEGIN

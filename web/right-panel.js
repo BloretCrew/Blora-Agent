@@ -707,6 +707,96 @@
       actions.style.gap = '6px';
       const aid = a.id || a.agent_id;
       if (aid) {
+        const unread = document.createElement('small');
+        unread.className = 'blora-tag';
+        unread.dataset.variant = 'info';
+        unread.textContent = '消息…';
+        apiJson(`/api/agents/${encodeURIComponent(aid)}/messages?status=delivered&limit=20`)
+          .then(result => {
+            const count = Array.isArray(result?.messages) ? result.messages.length : 0;
+            unread.textContent = count ? `${count} 条未读` : '无未读';
+          })
+          .catch(() => { unread.textContent = '消息不可用'; });
+        top.append(unread);
+        const inbox = document.createElement('div');
+        inbox.hidden = true;
+        inbox.className = 'ba-agent-inbox';
+        const refreshInbox = async () => {
+          inbox.replaceChildren();
+          try {
+            const result = await apiJson(`/api/agents/${encodeURIComponent(aid)}/messages?limit=20`);
+            const messages = Array.isArray(result?.messages) ? result.messages : [];
+            if (!messages.length) {
+              const empty = document.createElement('p');
+              empty.textContent = '暂无消息';
+              inbox.append(empty);
+            }
+            for (const message of messages) {
+              const row = document.createElement('article');
+              row.className = 'ba-dialog__card';
+              const meta = document.createElement('small');
+              meta.textContent = `${message.message_kind || 'text'} · ${message.status}`;
+              const body = document.createElement('p');
+              body.textContent = message.text || '';
+              row.append(meta, body);
+              if (message.status === 'delivered') {
+                const read = document.createElement('button');
+                read.type = 'button';
+                read.className = 'blora-button';
+                read.dataset.variant = 'ghost';
+                read.dataset.size = 'sm';
+                read.textContent = '标记已读';
+                read.addEventListener('click', async () => {
+                  await apiJson(`/api/agents/${encodeURIComponent(aid)}/messages/${message.id}/read`, { method: 'POST', body: '{}' });
+                  await refreshInbox();
+                });
+                row.append(read);
+              }
+              inbox.append(row);
+            }
+          } catch (error) {
+            const failure = document.createElement('p');
+            failure.textContent = `消息读取失败：${error?.message || error}`;
+            inbox.append(failure);
+          }
+        };
+        const showInbox = document.createElement('button');
+        showInbox.type = 'button';
+        showInbox.className = 'blora-button';
+        showInbox.dataset.variant = 'ghost';
+        showInbox.dataset.size = 'sm';
+        showInbox.textContent = '消息';
+        showInbox.addEventListener('click', async () => {
+          inbox.hidden = !inbox.hidden;
+          if (inbox.hidden) return;
+          await refreshInbox();
+        });
+        const send = document.createElement('button');
+        send.type = 'button';
+        send.className = 'blora-button';
+        send.dataset.variant = 'ghost';
+        send.dataset.size = 'sm';
+        send.textContent = '发消息';
+        send.addEventListener('click', async () => {
+          const text = window.prompt(`发送消息给 ${a.role || aid}`);
+          if (!text?.trim()) return;
+          try {
+            await apiJson(`/api/agents/${encodeURIComponent(aid)}/messages`, {
+              method: 'POST',
+              body: JSON.stringify({
+                sender_session_id: sid,
+                message_id: crypto.randomUUID(),
+                message: text.trim(),
+                delivery: 'wake',
+              }),
+            });
+            inbox.hidden = false;
+            await refreshInbox();
+          } catch (error) {
+            window.alert(`消息发送失败：${error?.message || error}`);
+          }
+        });
+        actions.append(showInbox, send);
         const cancelBtn = document.createElement('button');
         cancelBtn.type = 'button';
         cancelBtn.className = 'blora-button';
@@ -718,8 +808,10 @@
           loadAgents();
         });
         actions.append(cancelBtn);
+        card.append(actions, inbox);
+      } else {
+        card.append(actions);
       }
-      card.append(actions);
       pane.append(card);
     });
   }

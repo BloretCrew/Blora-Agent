@@ -13,6 +13,229 @@ use chrono::{DateTime, Utc};
 /// event history, monotonically increasing per-session sequence numbers,
 /// atomic task claims, conditional approval updates, and FIFO steer consumption.
 pub trait RuntimeStore: Send + Sync {
+    fn get_team_task_for_agent(&self, _agent: &AgentId) -> Result<Option<TeamTaskRecord>> {
+        Err(BloraError::storage("team task lookup not supported"))
+    }
+    fn team_agent_ids(&self, _workspace: &str) -> Result<Vec<(blora_types::TeamId, AgentId)>> {
+        Err(BloraError::storage("team agent lookup not supported"))
+    }
+    fn agent_is_active_in_team(
+        &self,
+        _team: &blora_types::TeamId,
+        _agent: &AgentId,
+    ) -> Result<bool> {
+        Err(BloraError::storage("team agent lookup not supported"))
+    }
+    fn claim_team_task(
+        &self,
+        _id: &blora_types::TeamTaskId,
+        _assignee: Option<&str>,
+        _column_id: Option<&str>,
+    ) -> Result<bool> {
+        Err(BloraError::storage("team task claim not supported"))
+    }
+    fn record_team_task_dispatch(
+        &self,
+        _id: &blora_types::TeamTaskId,
+        _agent: &AgentId,
+    ) -> Result<()> {
+        Err(BloraError::storage("team task dispatch not supported"))
+    }
+    fn record_team_task_dispatch_with_event(
+        &self,
+        _id: &blora_types::TeamTaskId,
+        _agent: &AgentId,
+        _event: NewEvent,
+    ) -> Result<EventEnvelope> {
+        Err(BloraError::storage("team task dispatch not supported"))
+    }
+    fn set_team_task_status_with_event(
+        &self,
+        _id: &blora_types::TeamTaskId,
+        _status: &str,
+        _column_id: Option<&str>,
+        _assignee: Option<&str>,
+        _blocked_reason: Option<&str>,
+        _review_state: Option<&str>,
+        _event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        Err(BloraError::storage("team task event update not supported"))
+    }
+    fn retry_team_task(
+        &self,
+        _id: &blora_types::TeamTaskId,
+        _column_id: Option<&str>,
+    ) -> Result<bool> {
+        Err(BloraError::storage("team task retry not supported"))
+    }
+    fn retry_team_task_with_event(
+        &self,
+        _id: &blora_types::TeamTaskId,
+        _column_id: Option<&str>,
+        _event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        Err(BloraError::storage("team task retry not supported"))
+    }
+    fn cancel_team_task(&self, _id: &blora_types::TeamTaskId) -> Result<bool> {
+        Err(BloraError::storage("team task cancellation not supported"))
+    }
+    fn cancel_team_task_with_event(
+        &self,
+        _id: &blora_types::TeamTaskId,
+        _event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        Err(BloraError::storage("team task cancellation not supported"))
+    }
+    fn reconcile_stale_team_dispatches(
+        &self,
+        _stale_before: DateTime<Utc>,
+    ) -> Result<Vec<(blora_types::TeamTaskId, AgentId, SessionId, SessionId, u32)>> {
+        Err(BloraError::storage("team task recovery not supported"))
+    }
+    fn finish_agent_and_team_task_with_events(
+        &self,
+        _id: &AgentId,
+        _agent_status: &str,
+        _summary: Option<&str>,
+        _agent_event: NewEvent,
+        _team_status: Option<&str>,
+        _team_event: Option<NewEvent>,
+        _follow_up_run: Option<&RunId>,
+        _now: DateTime<Utc>,
+        _expected_updated_at: Option<DateTime<Utc>>,
+    ) -> Result<(Option<EventEnvelope>, Option<EventEnvelope>)> {
+        Err(BloraError::storage("atomic agent completion not supported"))
+    }
+    fn reserve_agent_follow_up(
+        &self,
+        _owner: &SessionId,
+        _agent: &AgentId,
+        _task: &TaskId,
+        _run: &RunId,
+        _request_key: &str,
+        _input_hash: &str,
+        _now: DateTime<Utc>,
+        _parent_max: u32,
+        _global_max: u32,
+        _owner_pid: u32,
+        _read_only: bool,
+    ) -> Result<FollowUpReservation> {
+        Err(BloraError::storage("agent follow-up not supported"))
+    }
+    fn get_agent_follow_up(
+        &self,
+        _owner: &SessionId,
+        _request_key: &str,
+    ) -> Result<Option<AgentFollowUpTask>> {
+        Err(BloraError::storage("agent follow-up not supported"))
+    }
+    fn update_agent_follow_up(
+        &self,
+        _task: &TaskId,
+        _status: &str,
+        _error: Option<&str>,
+        _now: DateTime<Utc>,
+    ) -> Result<()> {
+        Err(BloraError::storage("agent follow-up not supported"))
+    }
+    fn restore_agent_after_resume_launch_failure(
+        &self,
+        _id: &AgentId,
+        _status: &str,
+        _summary: Option<&str>,
+        _expected_updated_at: DateTime<Utc>,
+        _now: DateTime<Utc>,
+        _error: &str,
+        _message_id: Option<i64>,
+    ) -> Result<bool> {
+        Err(BloraError::storage("agent resume recovery not supported"))
+    }
+    fn agent_message_metrics(&self, _workspace: &str) -> Result<AgentMessageMetrics> {
+        Err(BloraError::storage("agent message metrics not supported"))
+    }
+    fn agent_run_duration_metrics(&self, _workspace: &str) -> Result<AgentRunDurationMetrics> {
+        Err(BloraError::storage("agent run metrics not supported"))
+    }
+    fn pending_agent_messages(&self, _session: &SessionId) -> Result<Vec<InboxItem>> {
+        Err(BloraError::storage("agent message inbox not supported"))
+    }
+    fn deliver_agent_message(
+        &self,
+        _id: i64,
+        _event: NewEvent,
+    ) -> Result<Option<Vec<EventEnvelope>>> {
+        Err(BloraError::storage("agent message delivery not supported"))
+    }
+    fn record_agent_message_delivered(&self, _id: i64) -> Result<bool> {
+        Err(BloraError::storage("agent message delivery not supported"))
+    }
+    fn list_agent_messages(
+        &self,
+        _agent: &AgentId,
+        _status: Option<&str>,
+        _after: i64,
+        _limit: usize,
+    ) -> Result<Vec<InboxItem>> {
+        Err(BloraError::storage("agent message listing not supported"))
+    }
+    fn list_visible_agent_messages(
+        &self,
+        _agent: &AgentId,
+        _visible_sessions: &[SessionId],
+        _team_ids: &[blora_types::TeamId],
+        _status: Option<&str>,
+        _after: i64,
+        _limit: usize,
+    ) -> Result<Vec<InboxItem>> {
+        Err(BloraError::storage("agent message listing not supported"))
+    }
+    fn insert_agent_message(
+        &self,
+        _target_session: &SessionId,
+        _sender_session: &SessionId,
+        _sender_agent: Option<&AgentId>,
+        _target_agent: &AgentId,
+        _team: Option<&blora_types::TeamId>,
+        _key: &str,
+        _text: &str,
+        _wake: bool,
+        _kind: &str,
+        _correlation_id: Option<&str>,
+        _event: Box<dyn FnOnce(i64) -> KnownPayload + Send>,
+    ) -> Result<(InboxItem, Option<EventEnvelope>)> {
+        Err(BloraError::storage("agent message insertion not supported"))
+    }
+    fn get_agent_message(&self, _id: i64) -> Result<Option<InboxItem>> {
+        Err(BloraError::storage("agent message lookup not supported"))
+    }
+    fn mark_agent_message_read_for_agent(
+        &self,
+        _id: i64,
+        _agent: &AgentId,
+        _team_ids: &[blora_types::TeamId],
+    ) -> Result<Option<EventEnvelope>> {
+        Err(BloraError::storage("agent message read not supported"))
+    }
+    fn complete_agent_message_response(
+        &self,
+        _request_id: i64,
+        _responder_session: &SessionId,
+        _response_key: &str,
+        _response_text: Option<&str>,
+        _failure_reason: Option<&str>,
+        _event: Box<dyn FnOnce(blora_events::AgentMessageResponse) -> KnownPayload + Send>,
+    ) -> Result<Option<(i64, EventEnvelope)>> {
+        Err(BloraError::storage("agent message response not supported"))
+    }
+    fn list_agents_for_message_wakeup(&self) -> Result<Vec<AgentRecord>> {
+        Err(BloraError::storage("agent message wakeup not supported"))
+    }
+    fn recover_agent_follow_up_tasks(&self, _now: DateTime<Utc>) -> Result<usize> {
+        Err(BloraError::storage(
+            "agent follow-up recovery not supported",
+        ))
+    }
+
     /// Read the version and non-secret settings JSON for an owner and canonical workspace.
     /// Only a missing record is `Ok(None)` (version zero); errors must fail closed.
     fn web_access(&self, _owner: &str, _workspace: &str) -> Result<Option<(u64, String)>> {
@@ -453,6 +676,293 @@ pub trait RuntimeStore: Send + Sync {
 }
 
 impl RuntimeStore for SqliteStore {
+    fn get_team_task_for_agent(&self, agent: &AgentId) -> Result<Option<TeamTaskRecord>> {
+        SqliteStore::get_team_task_for_agent(self, agent)
+    }
+    fn team_agent_ids(&self, workspace: &str) -> Result<Vec<(blora_types::TeamId, AgentId)>> {
+        SqliteStore::team_agent_ids(self, workspace)
+    }
+    fn agent_is_active_in_team(&self, team: &blora_types::TeamId, agent: &AgentId) -> Result<bool> {
+        SqliteStore::agent_is_active_in_team(self, team, agent)
+    }
+    fn claim_team_task(
+        &self,
+        id: &blora_types::TeamTaskId,
+        assignee: Option<&str>,
+        column_id: Option<&str>,
+    ) -> Result<bool> {
+        SqliteStore::claim_team_task(self, id, assignee, column_id)
+    }
+    fn record_team_task_dispatch(
+        &self,
+        id: &blora_types::TeamTaskId,
+        agent: &AgentId,
+    ) -> Result<()> {
+        SqliteStore::record_team_task_dispatch(self, id, agent)
+    }
+    fn record_team_task_dispatch_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        agent: &AgentId,
+        event: NewEvent,
+    ) -> Result<EventEnvelope> {
+        SqliteStore::record_team_task_dispatch_with_event(self, id, agent, event)
+    }
+    fn set_team_task_status_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        status: &str,
+        column_id: Option<&str>,
+        assignee: Option<&str>,
+        blocked_reason: Option<&str>,
+        review_state: Option<&str>,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        SqliteStore::set_team_task_status_with_event(
+            self,
+            id,
+            status,
+            column_id,
+            assignee,
+            blocked_reason,
+            review_state,
+            event,
+        )
+    }
+    fn retry_team_task(
+        &self,
+        id: &blora_types::TeamTaskId,
+        column_id: Option<&str>,
+    ) -> Result<bool> {
+        SqliteStore::retry_team_task(self, id, column_id)
+    }
+    fn retry_team_task_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        column_id: Option<&str>,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        SqliteStore::retry_team_task_with_event(self, id, column_id, event)
+    }
+    fn cancel_team_task(&self, id: &blora_types::TeamTaskId) -> Result<bool> {
+        SqliteStore::cancel_team_task(self, id)
+    }
+    fn cancel_team_task_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        SqliteStore::cancel_team_task_with_event(self, id, event)
+    }
+    fn reconcile_stale_team_dispatches(
+        &self,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Vec<(blora_types::TeamTaskId, AgentId, SessionId, SessionId, u32)>> {
+        SqliteStore::reconcile_stale_team_dispatches(self, stale_before)
+    }
+    fn finish_agent_and_team_task_with_events(
+        &self,
+        id: &AgentId,
+        agent_status: &str,
+        summary: Option<&str>,
+        agent_event: NewEvent,
+        team_status: Option<&str>,
+        team_event: Option<NewEvent>,
+        follow_up_run: Option<&RunId>,
+        now: DateTime<Utc>,
+        expected_updated_at: Option<DateTime<Utc>>,
+    ) -> Result<(Option<EventEnvelope>, Option<EventEnvelope>)> {
+        SqliteStore::finish_agent_and_team_task_with_events(
+            self,
+            id,
+            agent_status,
+            summary,
+            agent_event,
+            team_status,
+            team_event,
+            follow_up_run,
+            now,
+            expected_updated_at,
+        )
+    }
+    fn reserve_agent_follow_up(
+        &self,
+        owner: &SessionId,
+        agent: &AgentId,
+        task: &TaskId,
+        run: &RunId,
+        request_key: &str,
+        input_hash: &str,
+        now: DateTime<Utc>,
+        parent_max: u32,
+        global_max: u32,
+        owner_pid: u32,
+        read_only: bool,
+    ) -> Result<FollowUpReservation> {
+        SqliteStore::reserve_agent_follow_up(
+            self,
+            owner,
+            agent,
+            task,
+            run,
+            request_key,
+            input_hash,
+            now,
+            parent_max,
+            global_max,
+            owner_pid,
+            read_only,
+        )
+    }
+    fn get_agent_follow_up(
+        &self,
+        owner: &SessionId,
+        request_key: &str,
+    ) -> Result<Option<AgentFollowUpTask>> {
+        SqliteStore::get_agent_follow_up(self, owner, request_key)
+    }
+    fn update_agent_follow_up(
+        &self,
+        task: &TaskId,
+        status: &str,
+        error: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        SqliteStore::update_agent_follow_up(self, task, status, error, now)
+    }
+    fn restore_agent_after_resume_launch_failure(
+        &self,
+        id: &AgentId,
+        status: &str,
+        summary: Option<&str>,
+        expected_updated_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        error: &str,
+        message_id: Option<i64>,
+    ) -> Result<bool> {
+        SqliteStore::restore_agent_after_resume_launch_failure(
+            self,
+            id,
+            status,
+            summary,
+            expected_updated_at,
+            now,
+            error,
+            message_id,
+        )
+    }
+    fn agent_message_metrics(&self, workspace: &str) -> Result<AgentMessageMetrics> {
+        SqliteStore::agent_message_metrics(self, workspace)
+    }
+    fn agent_run_duration_metrics(&self, workspace: &str) -> Result<AgentRunDurationMetrics> {
+        SqliteStore::agent_run_duration_metrics(self, workspace)
+    }
+    fn pending_agent_messages(&self, session: &SessionId) -> Result<Vec<InboxItem>> {
+        SqliteStore::pending_agent_messages(self, session)
+    }
+    fn deliver_agent_message(
+        &self,
+        id: i64,
+        event: NewEvent,
+    ) -> Result<Option<Vec<EventEnvelope>>> {
+        SqliteStore::deliver_agent_message(self, id, event)
+    }
+    fn record_agent_message_delivered(&self, id: i64) -> Result<bool> {
+        SqliteStore::record_agent_message_delivered(self, id)
+    }
+    fn list_agent_messages(
+        &self,
+        agent: &AgentId,
+        status: Option<&str>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<InboxItem>> {
+        SqliteStore::list_agent_messages(self, agent, status, after, limit)
+    }
+    fn list_visible_agent_messages(
+        &self,
+        agent: &AgentId,
+        visible_sessions: &[SessionId],
+        team_ids: &[blora_types::TeamId],
+        status: Option<&str>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<InboxItem>> {
+        SqliteStore::list_visible_agent_messages(
+            self,
+            agent,
+            visible_sessions,
+            team_ids,
+            status,
+            after,
+            limit,
+        )
+    }
+    fn insert_agent_message(
+        &self,
+        target_session: &SessionId,
+        sender_session: &SessionId,
+        sender_agent: Option<&AgentId>,
+        target_agent: &AgentId,
+        team: Option<&blora_types::TeamId>,
+        key: &str,
+        text: &str,
+        wake: bool,
+        kind: &str,
+        correlation_id: Option<&str>,
+        event: Box<dyn FnOnce(i64) -> KnownPayload + Send>,
+    ) -> Result<(InboxItem, Option<EventEnvelope>)> {
+        SqliteStore::insert_agent_message(
+            self,
+            target_session,
+            sender_session,
+            sender_agent,
+            target_agent,
+            team,
+            key,
+            text,
+            wake,
+            kind,
+            correlation_id,
+            event,
+        )
+    }
+    fn get_agent_message(&self, id: i64) -> Result<Option<InboxItem>> {
+        SqliteStore::get_agent_message(self, id)
+    }
+    fn mark_agent_message_read_for_agent(
+        &self,
+        id: i64,
+        agent: &AgentId,
+        team_ids: &[blora_types::TeamId],
+    ) -> Result<Option<EventEnvelope>> {
+        SqliteStore::mark_agent_message_read_for_agent(self, id, agent, team_ids)
+    }
+    fn complete_agent_message_response(
+        &self,
+        request_id: i64,
+        responder_session: &SessionId,
+        response_key: &str,
+        response_text: Option<&str>,
+        failure_reason: Option<&str>,
+        event: Box<dyn FnOnce(blora_events::AgentMessageResponse) -> KnownPayload + Send>,
+    ) -> Result<Option<(i64, EventEnvelope)>> {
+        SqliteStore::complete_agent_message_response(
+            self,
+            request_id,
+            responder_session,
+            response_key,
+            response_text,
+            failure_reason,
+            event,
+        )
+    }
+    fn list_agents_for_message_wakeup(&self) -> Result<Vec<AgentRecord>> {
+        SqliteStore::list_agents_for_message_wakeup(self)
+    }
+    fn recover_agent_follow_up_tasks(&self, now: DateTime<Utc>) -> Result<usize> {
+        SqliteStore::recover_agent_follow_up_tasks(self, now)
+    }
     fn tui_shadow_evaluation(&self) -> Result<bool> {
         SqliteStore::tui_shadow_evaluation(self)
     }

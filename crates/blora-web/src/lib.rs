@@ -22,7 +22,7 @@ pub use fetch::{FetchOptions, FetchedPage, fetch, fetch_checked};
 pub use html::html_to_text;
 pub use search::{
     SearchBackend, SearchConfig, SearchHit, format_hits, format_route_hits, search,
-    search_with_timeout,
+    search_keyless_checked, search_keyless_with_timeout, search_with_timeout,
 };
 pub use search_http::retryable_search_error;
 pub use search_routes::{route_available, search_route, search_route_checked};

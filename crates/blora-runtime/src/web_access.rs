@@ -67,12 +67,14 @@ struct Snapshot {
 enum Route {
     Local(SearchConfig),
     Platform(&'static str),
+    Keyless,
 }
 impl Route {
     fn label(&self) -> &'static str {
         match self {
             Self::Local(config) => config.backend.as_str(),
             Self::Platform(name) => name,
+            Self::Keyless => "anonymous search rotation",
         }
     }
 }
@@ -170,11 +172,15 @@ impl Runtime {
         let local = services.search.as_ref();
         if selected == "auto" {
             let mut routes = Vec::new();
-            if env && (local.is_none() || prefs.fallback) && blora_web::route_available("hosted") {
+            let allow_fallback = prefs.fallback || local.is_none();
+            if env && allow_fallback && blora_web::route_available("hosted") {
                 routes.push(Route::Platform("hosted"));
             }
             if let Some(config) = local {
                 routes.push(Route::Local(config.clone()));
+            }
+            if local.is_none() || prefs.fallback {
+                routes.push(Route::Keyless);
             }
             if routes.is_empty() {
                 return Err(unconfigured());
@@ -193,9 +199,16 @@ impl Runtime {
             }
             return Ok(vec![Route::Platform(route)]);
         }
+        if selected == "duckduckgo" || selected == "ddgs" {
+            return Ok(vec![Route::Keyless]);
+        }
         let backend = SearchBackend::parse(selected).ok_or_else(unconfigured)?;
         if let Some(config) = local.filter(|c| c.backend == backend) {
-            return Ok(vec![Route::Local(config.clone())]);
+            let mut routes = vec![Route::Local(config.clone())];
+            if prefs.fallback {
+                routes.push(Route::Keyless);
+            }
+            return Ok(routes);
         }
         // An endpoint override belongs to the startup backend, not to another vendor's key.
         if std::env::var_os("BLORA_SEARCH_ENDPOINT").is_some() {
@@ -211,7 +224,11 @@ impl Runtime {
                     .filter(|s| !s.is_empty())
             }
         })?;
-        Ok(vec![Route::Local(config)])
+        let mut routes = vec![Route::Local(config)];
+        if prefs.fallback {
+            routes.push(Route::Keyless);
+        }
+        Ok(routes)
     }
 
     pub fn web_access_status(&self, session: &SessionId) -> Result<Value> {
@@ -270,7 +287,16 @@ impl Runtime {
             serde_json::from_value(update.clone()).map_err(|_| denied("联网设置无效"))?;
         if !matches!(
             prefs.backend.as_str(),
-            "auto" | "hosted" | "anthropic" | "responses" | "tavily" | "brave" | "searxng" | "exa"
+            "auto"
+                | "hosted"
+                | "anthropic"
+                | "responses"
+                | "duckduckgo"
+                | "ddgs"
+                | "tavily"
+                | "brave"
+                | "searxng"
+                | "exa"
         ) {
             return Err(denied("搜索服务无效"));
         }
@@ -341,17 +367,29 @@ impl Runtime {
         if self.multi_user_web && self.web_ceiling() != Some(true) {
             return Err(denied("多用户网关未启用网络"));
         }
-        let decision = backend
-            .policy()
-            .web_decision(self.web_ceiling(), access.decision());
-        if decision == Decision::Deny {
-            return Err(denied("当前模式、宿主网络策略或工作区已禁止联网"));
-        }
         let target = args[if search { "query" } else { "url" }]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| BloraError::Other("缺少查询或网址".into()))?;
+        let domain = if search {
+            None
+        } else {
+            url::Url::parse(target)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+        };
+        let preference = domain
+            .as_deref()
+            .and_then(|host| backend.policy().domain_decision(host))
+            .or_else(|| access.decision());
+        let ceiling = self
+            .web_ceiling()
+            .or_else(|| (mode == PermissionMode::Ask).then_some(false));
+        let decision = backend.policy().web_decision(ceiling, preference);
+        if decision == Decision::Deny {
+            return Err(denied("当前模式、宿主网络策略或工作区已禁止联网"));
+        }
         if target.len() > 8192 || (search && target.chars().count() > 2048) {
             return Err(BloraError::Other("查询或网址过长".into()));
         }
@@ -454,6 +492,7 @@ fn search_once(
             Route::Platform(name) => {
                 blora_web::search_route_checked(name, query, limit, timeout, check)
             }
+            Route::Keyless => blora_web::search_keyless_checked(query, limit, timeout, &check),
         };
         match result {
             Ok(hits) => return Ok(blora_web::format_route_hits(route.label(), query, &hits)),

@@ -10,8 +10,9 @@ function element(tag) {
     tag, style: {}, dataset: {}, children: [],
     set innerHTML(_) { this.children = []; },
     append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
     addEventListener(event, fn) { this[event] = fn; },
-    querySelectorAll() { return []; }, setAttribute() {},
+    querySelectorAll(selector) { return selector === 'button' ? this.children.flatMap(node => [node, ...(node.querySelectorAll?.('button') || [])]).filter(node => node.tag === 'button') : []; }, setAttribute() {},
   };
 }
 
@@ -36,6 +37,8 @@ test('workspace revision, session-scoped output and canonical side messages', as
       if (path === '/api/sessions') return { id: 'ses_side' };
       if (path.endsWith('/runs')) return { status: 'accepted' };
       if (path.endsWith('/runs/request')) return { status: 'succeeded' };
+      if (path.endsWith('/agents')) return { agents: [{ id: 'agt_worker', role: 'worker', status: 'running' }] };
+      if (path.includes('/messages?limit=20')) return { messages: [{ id: 4, status: 'delivered', message_kind: 'task', text: '<script>private task</script>' }] };
       if (path.includes('/events/history')) return { events: ['user.input', 'assistant.delta', 'assistant.message.completed'].map((type, i) => ({ type, sequence: i + 1, payload: { text: ['hi', 'he', 'hello'][i] } })) };
       throw new Error(path);
     },
@@ -67,4 +70,41 @@ test('workspace revision, session-scoped output and canonical side messages', as
   main = 'ses_other';
   panel.refresh();
   assert.equal(chat.children[1].children.length, 1);
+});
+
+test('agent inbox is owner-scoped, marks delivered messages read and renders bodies as text', async () => {
+  const nodes = new Map();
+  const get = id => {
+    if (!nodes.has(id)) nodes.set(id, element(id));
+    return nodes.get(id);
+  };
+  const calls = [];
+  const window = { addEventListener() {}, BloraWeb: {
+    currentSessionId: () => 'ses_owner',
+    getState: () => ({ session: { id: 'ses_owner', workspace_path: '/project' } }),
+    async api(path, options = {}) {
+      calls.push([path, options.body && JSON.parse(options.body)]);
+      if (path.endsWith('/agents')) return { agents: [{ id: 'agt_worker', role: 'worker', status: 'running' }] };
+      if (path.includes('/messages?limit=20')) return { messages: [{ id: 4, status: 'delivered', message_kind: 'task', text: '<script>private task</script>' }] };
+      return {};
+    },
+  } };
+  vm.runInNewContext(fs.readFileSync(`${__dirname}/right-panel.js`, 'utf8'), {
+    window, document: { readyState: 'complete', getElementById: get, createElement: element },
+    URLSearchParams, crypto: { randomUUID: () => 'request' },
+  });
+  window.BloraRightPanel.open('agents');
+  await tick();
+  assert.ok(calls.some(([path]) => path === '/api/sessions/ses_owner/agents'));
+  const agentPane = get('rp-pane-agents');
+  const buttons = agentPane.querySelectorAll('button');
+  const messageButton = buttons.find(button => button.textContent === '消息');
+  assert.ok(messageButton);
+  await messageButton.click();
+  assert.ok(calls.some(([path]) => path === '/api/agents/agt_worker/messages?limit=20'));
+  const serialized = JSON.stringify(agentPane.children);
+  assert.ok(serialized.includes('<script>private task</script>'));
+  const source = fs.readFileSync(`${__dirname}/right-panel.js`, 'utf8');
+  assert.match(source, /body.textContent = message.text/);
+  assert.doesNotMatch(source, /body.innerHTML = message.text/);
 });

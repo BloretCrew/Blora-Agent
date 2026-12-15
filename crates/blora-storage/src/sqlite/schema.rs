@@ -157,8 +157,107 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
     )
     .map_err(BloraError::storage)?;
     record_migration(&tx, 27, &now)?;
+
+    // Migration 28: team ownership and retry metadata used by the task board.
+    ensure_column(&tx, "teams", "owner_session_id", "TEXT")?;
+    ensure_column(&tx, "team_tasks", "dispatch_agent_id", "TEXT")?;
+    ensure_column(&tx, "team_tasks", "attempt", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(
+        &tx,
+        "team_tasks",
+        "max_attempts",
+        "INTEGER NOT NULL DEFAULT 3",
+    )?;
+    record_migration(&tx, 28, &now)?;
+
+    // Migration 29: complete the Agent message columns on legacy inbox rows.
+    for (column, definition) in [
+        ("mode", "TEXT NOT NULL DEFAULT 'steer'"),
+        ("attachments", "TEXT NOT NULL DEFAULT '[]'"),
+        ("client_message_id", "TEXT NOT NULL DEFAULT ''"),
+        ("owner_pid", "INTEGER"),
+        ("submission_hash", "TEXT"),
+        ("status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("agent_id", "TEXT"),
+        ("sender_session_id", "TEXT"),
+        ("sender_agent_id", "TEXT"),
+        ("target_agent_id", "TEXT"),
+        ("message_team_id", "TEXT"),
+        ("agent_message_key", "TEXT"),
+        ("wake_requested", "INTEGER NOT NULL DEFAULT 0"),
+        ("message_kind", "TEXT"),
+        ("correlation_id", "TEXT"),
+        ("rejection_reason", "TEXT"),
+    ] {
+        ensure_column(&tx, "steers", column, definition)?;
+    }
+    tx.execute(
+        "UPDATE steers SET status='delivered'
+         WHERE consumed_at IS NOT NULL AND status='pending'",
+        [],
+    )
+    .map_err(BloraError::storage)?;
+    record_migration(&tx, 29, &now)?;
+
+    // Migration 30: indexes for Agent message delivery, pagination and dedupe.
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_steers_agent_target_status
+         ON steers(target_agent_id, status, id) WHERE mode='agent_message';
+         CREATE INDEX IF NOT EXISTS idx_steers_agent_session_status
+         ON steers(session_id, mode, status, id);
+         CREATE INDEX IF NOT EXISTS idx_steers_agent_sender_key
+         ON steers(sender_session_id, target_agent_id, agent_message_key)
+         WHERE mode='agent_message';
+         CREATE INDEX IF NOT EXISTS idx_steers_agent_team
+         ON steers(message_team_id) WHERE mode='agent_message';
+         CREATE INDEX IF NOT EXISTS idx_steers_agent_pending_wake
+         ON steers(status, wake_requested) WHERE mode='agent_message';
+         CREATE INDEX IF NOT EXISTS idx_steers_agent_id ON steers(agent_id);",
+    )
+    .map_err(BloraError::storage)?;
+    record_migration(&tx, 30, &now)?;
+
+    // Migration 31: durable follow-up admission/terminal ledger.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_follow_up_tasks (
+            id TEXT PRIMARY KEY,
+            owner_session_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            child_session_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            request_key TEXT NOT NULL,
+            input_hash TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(owner_session_id, request_key)
+         );
+         CREATE INDEX IF NOT EXISTS idx_agent_follow_up_tasks_agent_run
+         ON agent_follow_up_tasks(agent_id, run_id, status);",
+    )
+    .map_err(BloraError::storage)?;
+    record_migration(&tx, 31, &now)?;
     inbox::recover_abandoned(&tx)?;
     tx.commit().map_err(BloraError::storage)
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let exists = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            params![table, column],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(BloraError::storage)?;
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )
+        .map_err(BloraError::storage)?;
+    }
+    Ok(())
 }
 
 fn record_migration(conn: &Connection, version: u32, now: &str) -> Result<()> {

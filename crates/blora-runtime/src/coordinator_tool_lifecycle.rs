@@ -23,11 +23,22 @@ impl RunToolCatalog {
         let mut base = declared_tools(mode, options.read_only, plan_mode);
         base.retain(|tool| runtime.tool_enabled_for_run(&tool.name, options));
         base.extend(runtime.host_tool_declarations(options, options.read_only, plan_mode));
-        let mcp = if imagine || plan_mode || !runtime.config.features.mcp {
+        let mcp = if imagine || !runtime.config.features.mcp {
             Vec::new()
         } else {
-            mcp.map(crate::mcp::McpManager::tool_declarations)
-                .unwrap_or_default()
+            mcp.map(|manager| {
+                manager
+                    .catalog_tools()
+                    .into_iter()
+                    .filter(|tool| {
+                        manager.tool_policy(&tool.declaration.name)
+                            != crate::mcp::McpToolPolicy::Deny
+                            && (!(options.read_only || plan_mode) || tool.read_only)
+                    })
+                    .map(|tool| tool.declaration)
+                    .collect()
+            })
+            .unwrap_or_default()
         };
         let plugins =
             if options.read_only || imagine || plan_mode || !runtime.config.features.plugins {
@@ -66,7 +77,7 @@ impl RunToolCatalog {
         plan_mode: bool,
     ) -> Vec<ToolDeclaration> {
         let mut tools = self.base.clone();
-        if !plan_mode {
+        if !plan_mode || self.mcp.iter().all(|tool| !tool.name.starts_with("mcp__")) {
             if self.defer_external {
                 tools.extend(
                     self.mcp
@@ -84,6 +95,13 @@ impl RunToolCatalog {
                 tools.extend(self.mcp.clone());
                 tools.extend(self.plugins.clone());
             }
+        } else {
+            tools.extend(
+                self.mcp
+                    .iter()
+                    .filter(|tool| tool.name.starts_with("mcp__"))
+                    .cloned(),
+            );
         }
         tools
     }

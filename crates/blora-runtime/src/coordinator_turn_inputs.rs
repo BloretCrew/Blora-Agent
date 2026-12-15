@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use super::*;
+use crate::agents::format_agent_message_text;
 
 pub(super) struct TurnInputs {
     pub(super) tools: Vec<ToolDeclaration>,
@@ -45,6 +46,43 @@ impl Runtime {
         run_id: &RunId,
         turn_id: &TurnId,
     ) -> Result<()> {
+        for pending in self.store.pending_agent_messages(session_id)? {
+            let references = self.session_reference_context(session_id, &pending.text)?;
+            let mut text = pending.text.clone();
+            self.apply_user_prompt_submit_hook(session_id, &mut text)?;
+            let sender_session = pending
+                .sender_session_id
+                .clone()
+                .ok_or_else(|| BloraError::storage("agent message missing sender session"))?;
+            let text = format_agent_message_text(&sender_session, text);
+            let mut event = NewEvent::new(
+                session_id.clone(),
+                KnownPayload::UserInput(blora_events::UserInput {
+                    text,
+                    attachments: Vec::new(),
+                }),
+            )
+            .with_run(run_id.clone())
+            .with_turn(turn_id.clone());
+            if let Some(references) = references {
+                event
+                    .metadata
+                    .insert("session_reference_context".to_owned(), references);
+            }
+            event.metadata.insert(
+                "agent_message_source".to_owned(),
+                serde_json::json!({
+                    "message_id": pending.id,
+                    "sender_session_id": pending.sender_session_id,
+                    "sender_agent_id": pending.sender_agent_id,
+                }),
+            );
+            if let Some(events) = self.store.deliver_agent_message(pending.id, event)? {
+                for event in &events {
+                    self.notify(event);
+                }
+            }
+        }
         for pending in self.pending_inputs(session_id)? {
             if pending.mode != "steer" || pending.status != "pending" {
                 continue;

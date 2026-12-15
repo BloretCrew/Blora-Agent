@@ -16,7 +16,7 @@
 - 编排：后台子代理、`goal`、`team`/`team_task` Kanban、`workflow`、`artifact`、`structured_output`、`schedule`
 - 自动化：Python/JavaScript `execute_code`、原生 CDP `browser`、`computer`（默认关闭）、图片编辑/视频/TTS/vision
 - 项目规则从仓库根逐级向下发现 `AGENTS.md` / `CLAUDE.md`，外加全局 `~/.blora/rules.md`
-- 工作区路径沙箱；权限模式 `plan` / `ask` / `auto-edit` / `yolo`（`--permission`，`--yes` = yolo），shell 命令按只读 / 改动 / 危险分级，危险命令永远要确认
+- 工作区路径边界；权限模式 `auto`（默认，自动模式）/ `acceptEdits`（允许编辑）/ `default`（默认确认）/ `plan` / `bypassPermissions`（全自动），旧别名 `ask` / `auto-edit` / `yolo` 继续兼容；`--yes` 显式选择全自动
 - 模型用 `update_plan` 维护清单，`plan.updated` 事件进投影，CLI 与 Web API 可见
 - 真实 Provider 的 OpenAI Chat / Responses / Anthropic 流式接口
 - CLI、TUI、本地 Web UI（Blora Design；会话 / 任务 / 审批 / 工作区 / 设置）
@@ -105,8 +105,8 @@ cargo run -p blora-cli -- run --session ses_… --yes "fix the failing test"
 ```
 
 - `search` 是关键词搜索，`fetch` 是读取已知公开网址，后者无需搜索 Key。`ask` 为一次性审批，`allow` 为当前用户、当前工作区的持久授权，`deny` 禁用；`inherit` 在未设置 `BLORA_NETWORK` 时需要审批，显式开启时沿用原权限模式。Plan 或宿主显式禁网（`BLORA_NETWORK=0`）优先。设置不授予 Shell 联网权限。非交互任务不会自动批准 `ask`；定时任务、后台子代理和后台工作流必须另外开启 `background=on` 且对应操作为 `allow`。
-- `auto` 保留已配置的 SearXNG（`SEARXNG_URL`，需启用 JSON）、Brave（`BRAVE_SEARCH_API_KEY`）、Tavily（`TAVILY_API_KEY`）、Exa（`EXA_API_KEY`）顺序。无自配服务时尝试已绑定的 `hosted`；账号必须实际开通平台搜索，登录本身不保证可用。`auto` 下明确指定 `fallback=on` 后，如两者均已配置，先尝试已绑定的托管服务，仅在暂时性故障时将查询再发往自配服务一次；拒绝、限流、无结果不会换源。
-- 可固定 `backend=searxng|brave|tavily|exa|hosted|anthropic|responses`。后两个仅使用官方端点和专用 `ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，可能产生额外费用，不使用模型中转凭据。执行端 `BLORA_SEARCH_BACKEND` 优先于工作区；`BLORA_SEARCH_ENDPOINT` 仅用于自配 HTTP 后端。密钥不要填入会话或设置表单。
+- `auto` 优先已配置的 SearXNG（`SEARXNG_URL`，需启用 JSON）、Brave（`BRAVE_SEARCH_API_KEY`）、Tavily（`TAVILY_API_KEY`）、Exa（`EXA_API_KEY`），再尝试当前已绑定账号的 `hosted`，最后轮换匿名 DuckDuckGo、Exa MCP 和 Parallel MCP 搜索。匿名服务可能限流或拒绝请求，查询会发送给相应服务。指定 provider 的凭据有效但请求失败时，临时错误、限流或 401/403 会继续到下一条已启用路径；无结果、查询错误和额度不足不会换源。`fallback=off` 时不尝试备用服务，默认关闭。
+- 可固定 `backend=duckduckgo|searxng|brave|tavily|exa|hosted|anthropic|responses`。匿名搜索无需 key，仅提供搜索。`anthropic` 和 `responses` 仅使用官方端点和专用 `ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，可能产生额外费用，不使用模型中转凭据。执行端 `BLORA_SEARCH_BACKEND` 优先于工作区；`BLORA_SEARCH_ENDPOINT` 仅用于自配 HTTP 后端。密钥不要填入会话或设置表单。
 - 设置由实际执行进程读取，保存后下一轮刷新工具，撤权后丢弃在途响应，无法追回已发送数据。修改启动环境或升级程序需要在空闲时重启实际 daemon；只重开 TUI 不会更新进程环境。多用户网关不共享个人搜索凭据或开放本地设置。SDK 仍受宿主权限与显式服务配置限制。
 
 离线验收：`cargo build -p blora-cli && python3 -I scripts/web-access-smoke.py`（使用临时 home、本地模拟服务和独立进程）。

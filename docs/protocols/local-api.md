@@ -15,7 +15,7 @@
 | 偏好、引导 | UI preferences → `/api/tui/preferences`；终端主题及显示是客户端设施 | 引导版本单调递增；其他持久偏好没有 CAS，跨端同步未验收 |
 | 文件 | 主 TUI `/files`、`/edit`、编辑器保存；viewer 文件面板 → session workspace directory / file API | 内容摘要 `expected_revision`，僵旧保存拒绝并保留草稿；没有跨端失效通知或完整草稿恢复 |
 | Git | 主 TUI `/git`、viewer Git 面板、Web workbench → session `git/{action}` | 写操作有确认和 workspace 边界；服务端尚未要求选中文件、HEAD 和索引版本 |
-| 任务 | 旧 TUI Runtime、Web tasks → `/api/tasks`、`pause`、`resume`、`cancel` | task lifecycle canonical events；主 daemon TUI 未完成任务管理迁移 |
+| 任务 | 旧 TUI Runtime、Web tasks → `/api/tasks`、`pause`、`resume`、`cancel`；Team task board → `/api/teams/:id/board`、`move`、`cancel`、`retry` | Team task mutation 与 canonical event 在 SQLite transaction 内提交；主 daemon TUI 未完成任务管理迁移 |
 | 插件、记忆 | 旧 TUI Runtime、Web workbench → `extensions`、`actions`、`memory`、`marketplace` | 受 workspace 与现有角色规则约束；主 daemon TUI 未迁移完整编辑，非 canonical 状态需显式重读 |
 | 账户、Provider | 旧 TUI 设置/引导、Web 设置 → `/api/auth/*`、`/api/providers` 等 | 现有账号与 provider 接口不返回密钥；不代表已存在有范围限制的浏览器管理授权 |
 | 工具、PTY、剪贴板 | 工具详情来自 `context` / `tool-details`；剪贴板和呈现本地处理 | daemon workspace 的交互终端不能退回到客户端执行；未授权的服务端 PTY 不开放 |
@@ -61,11 +61,20 @@ GET    /api/sessions/:id/goals       goals for the session
 GET    /api/sessions/:id/workflows   workflows for the session
 GET    /api/sessions/:id/teams       teams for the session workspace
 GET    /api/teams/:id/board          columns + tasks
+POST   /api/teams/:id/tasks/:task/move   {"column_id":"..."}; requires team owner session
+POST   /api/teams/:id/tasks/:task/cancel
+POST   /api/teams/:id/tasks/:task/retry
 GET    /api/processes                legacy global local UI; not for connector use
 GET    /api/sessions/:id/processes   {processes:[{id,command,status}]} for this exact session
 GET    /api/sessions/:id/processes/:processId/output  {output,truncated,status}, first 64 KiB
 POST   /api/sessions/:id/processes/:processId/kill    {message}, running jobs only; no PID aliases
 GET    /api/mcp/servers?session=     configured MCP servers and tool count
+POST   /api/teams/:id/messages       bounded broadcast to active team dispatches
+POST   /api/agents/:id/messages      durable message, optional kind/correlation_id
+GET    /api/agents/:id/messages     visible durable mailbox, supports after/limit/status
+GET    /api/sessions/:id/agent-activity?after_session_id=&after_sequence=&after_timestamp=&limit=  owner-scoped Agent/team lifecycle feed; supply all three cursor fields together
+POST   /api/agents/:id/messages/:message_id/read
+POST   /api/agents/:id/messages/:message_id/respond  correlated response with response_key and message or reason
 GET    /api/sessions/:id/events
 POST   /api/sessions/:id/attachments {"kind":"image|file","mime","name","data":"base64"} → AttachmentRef
 GET    /api/sessions/:id/attachments/:name   stored attachment bytes (path-checked)
@@ -170,10 +179,18 @@ Loopback 地址不构成本机 API 普通 `/api` 的客户端授权边界；daem
 - `GET /api/harnesses` → `{harnesses:[{id,name,installed,native,provider_selection,imagine,permissions,authentication}]}`。`permissions` 是可请求的 canonical identifier 数组；外部认证为 `external-cli`，模型/配置/认证属于外部 CLI。
 - `GET /api/sessions` 默认仅返回 root sessions；显式 `?include_children=true` 时才含 child。列表项的 `parent_session_id` 仅存在于 child。
 - `GET /api/sessions/:id/agents` 返回直接 child 的安全元数据；支持 `status=queued|running|completed|failed|cancelled|interrupted` 与 `include_descendants=true`。控制端点 `/api/agents/:id/steer|cancel|resume` 都经 parent-session ownership 校验。cancel 的 `requested` 与 `already_requested` 只表示请求登记，等待 canonical 终态确认。
+- `GET /api/sessions/:id/agent-activity` 提供 session 与 Agent descendants 的 user-visible 生命周期摘要。分页 cursor 由 `next_after` 返回的 `session_id`、`sequence`、`timestamp` 组成，下一页须同时提交 `after_session_id`、`after_sequence`、`after_timestamp`。
+
+`GET /api/mcp/servers?session=...` 会按 `BLORA_MCP_CONFIG`、workspace、user 配置优先级返回 server 状态和工具数。读取 status 会惰性连接已启用服务并可能启动 stdio 子进程。解析失败、文件不可读或不安全 symlink 路径以不包含原始配置片段、凭据和本机路径的错误类别返回。
+`GET /api/mcp/metrics?session=...` 返回当前 workspace manager 的内存聚合指标。`mcp` 包含 calls、failures、tool_result_failures、rpc_failures、transport_failures、duration_total_ms、sse_reconnects（GET SSE 请求次数）、sse_messages（收到的 JSON-RPC 消息数）、sse_dropped_messages（客户端有界缓冲区满或关闭时丢弃数）、sse_session_expirations、sse_transport_failures、sse_invalid_messages 和 sse_oversized_messages。`agent_messages` 包含 queued、delivered、pending、failed、delivery_latency_total_ms 与 delivery_latency_samples，耗时从消息 created_at 到 consumed_at 计算。指标不包含正文或凭据。需要认证的 daemon 要求传入当前用户拥有的 session。
 - `POST /api/agents/:id/steer` 返回 `queued: true` 和字符串 `message_id`。已请求取消或已结束的子代理返回 HTTP 409。执行结束前未被读取的插话不会进入下一次恢复的执行。
 - `POST /api/agents/:id/cancel` 返回 `agent_id`、`outcome` 和 `owner_online`。后者表示登记请求时记录的执行进程通过了存活检测，终态子代理返回 `false`。执行进程离线时，请求仍可写入持久存储。
 - `POST /api/agents/:id/resume` 返回 `agent_id`、`resumed: true` 和子会话的 `run_id`。父会话的 `subagent.resumed` 事件以 `child_run_id` 记录相同标识。历史事件可省略该字段。子代理控制接口用 404 表示 ID 不存在、403 表示无权限、409 表示状态或工作区冲突、429 表示并发额度耗尽、503 表示 daemon 正在停机、500 表示持久化故障。
-- `POST /api/agents/:id/messages` 接受 `message`、`message_id` 和可选 `delivery=queue|wake`。可选 `sender_session_id` 必须是目标 Agent 的 parent session，缺省时使用 parent session。`GET /api/agents/:id/messages` 支持 `status=pending|delivered|rejected|failed`、非负 `after` 和 `limit=1..100`，默认 50。Agent 消息另有独立幂等键，长度最多 20,000 字符，并在接收 Agent 的 turn 边界写入会话历史。
+- `POST /api/agents/:id/follow-up` 接受与 resume 相同的 prompt/provider/model 请求，以及可选的稳定 `request_key`。请求键按 owner session 唯一，首个请求原子创建 durable task、设置 Agent running 并写入 `agent.follow_up_task_created` 与 `subagent.resumed` canonical events。task 完成、失败、取消或恢复为 interrupted 时，以 `agent.follow_up_task_completed` 记录独立终态，并与 task ledger 更新、Agent/team terminal projection 同事务提交。响应包含 `task_id`、`run_id`、`follow_up: true` 和 ledger 查询得到的 `task_status`（`running|completed|failed|cancelled|interrupted`）。相同键与相同 prompt 重放返回既有引用及当前 task 状态，不同 prompt 或不同 Agent 复用该键返回 409。未传请求键时服务端生成键，客户端重试应显式复用同一个键。该操作仅对终态 Agent 建立新 run，复用 child session、原角色权限和默认预算，并执行 owner、run admission 和 bypass 确认校验。`task_status` 是响应时的快照，可通过 owner-scoped agent activity endpoint 跟踪后续终态事件。
+- `POST /api/agents/:id/messages` 接受 `{message, message_id, sender_session_id?, kind?, correlation_id?, delivery?}`。`kind` 支持 `text|task|task_result|approval_request|approval_response|shutdown_request|shutdown_response|status`，缺省为 `text`。`correlation_id` 用于关联请求和响应。`delivery` 为 `queue|wake`，缺省为 `queue`。`message_id` 为 1–256 字节的发送方幂等键，`message` 为 1–20,000 个字符。发送会话必须是目标 Agent 的 parent session、同 parent 的运行中 sibling Agent，或与目标共享已派发 team 的运行中 Agent。HTTP 调用者必须有权访问目标 parent session，指定的 `sender_session_id` 也必须可访问并满足 Runtime 的关系校验。响应包含 `{agent_id, message}`，同一发送方、目标和 key 的重试返回同一消息；相同 key 携带不同内容会冲突。`queue` 仅接受运行中的目标，`wake` 可请求唤醒空闲或失败目标。
+- `GET /api/agents/:id/messages` 支持 `status=pending|delivered|read|rejected|failed`、非负 `after` 和 `limit=1..100`，默认 50，响应为 `{agent_id, messages, next_after, has_more}`。结果会按调用者可访问的关联会话收窄，包括 parent/child、同 parent 的 Agent 会话，以及双方共享 team 的消息。使用 `next_after` 作为下一页的 `after`。消息在接收 Agent 的 turn 边界成为 canonical `user.input` 并标记 delivered。
+- `POST /api/agents/:id/messages/:message_id/read` 为已投递消息写入 `agent.message.read` 回执，同一消息重复提交不会重复产生事件。
+- `POST /api/teams/:id/messages` 接受 `{sender_session_id, message, message_id, kind?, correlation_id?, delivery?}`，要求发送会话属于 team workspace 的 leader session。响应 `recipients` 按 Agent 返回每个接收人的接受状态、消息 ID 或拒绝原因。
 - `POST /api/sessions/:id/harness`，请求 `{harness:"blora|claude-code|codex|grok-build|hermes-agent|openclaw|opencode|qwen-code|deepseek-harness"}` → 完整 SessionJson。运行中或 CLI 未安装拒绝。
 - `POST /api/sessions/:id/routing`，请求 `{provider:"供应商ID",model:"模型ID"}` → SessionJson。model 可省略默认空字符串；运行中及外部内核会话拒绝。
 - SessionJson 提供 `run_status`（string/null）、`harness`、`provider`（string/null）、`model`（string/null）、`external_model`（string/null）、`external_sessions`（`[{harness,external_session_id}]`）。daemon mode 另在当前 session 有 interrupted request 时提供可选 `interrupted_request_id` 与 `recovery_replacement_request_id`，供只读核对和 viewer 重启恢复已审计的 replacement ID；不存在时省略。外部内核实际模型以 `external_model` 为准，不能把原生 model 显示为实际模型。普通 Web 的 `run_status` 来自 `projection.runs.last().status`；daemon mode 对应 ledger RunRecord 的 interrupted 状态覆盖为 `interrupted`，在 request 登记与 `run.created` 间崩溃、无 RunId 时也会按最新 ledger 状态显示 interrupted。值为 `queued|running|waiting_approval|waiting_input|waiting_task|compacting|paused|completed|failed|cancelled|interrupted`；completed/failed/cancelled 是 canonical terminal run states，interrupted 表示结果未知且不代表仍有活动 run。

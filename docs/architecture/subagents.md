@@ -15,6 +15,10 @@ Blora 支持同步 `delegate` 和显式的 `subagent` 工具。子代理是独�
 
 `delegate` 保留为同步兼容入口。
 
+### Agent 间持久消息
+
+`agent_message { target_agent_id, message, message_id, delivery? }` 用于向已关联的同 workspace Agent 单播消息。`queue` 仅接受运行中的目标，`wake` 会恢复空闲目标或提醒运行中的目标在 turn 边界消费消息。消息作为 canonical `user.input` 进入接收会话，并记录 queued/delivered/rejected 状态事件。HTTP API 与权限边界见 [Agent 消息](agent-messages.md)。
+
 ## 角色与限制
 
 | 角色 | turn 预算 | 只读 |
@@ -39,6 +43,8 @@ Blora 支持同步 `delegate` 和显式的 `subagent` 工具。子代理是独�
 - `Runtime` 可克隆，所有共享状态在 `Arc` 内。
 - 后台子代理在独立线程运行，取消令牌存入 `subagent_cancels`；`close` 会触发取消。
 - 父代理可以继续工作，随后用 `subagent wait` 取结果，或 `subagent list` 查看进度。
+- CLI 可用 `blora agent message <agent-id> <text> --from <session-id> [--delivery queue|wake]` 发送持久消息；幂等键可通过 `--message-id` 指定。`blora agent messages <agent-id> --from <session-id>` 按可见关系列出 inbox，缺省隐藏正文，显式 `--show-body` 才打印。`blora agent follow-up <agent-id> <prompt> --request-key <key>` 创建幂等 follow-up，重试同一输入时复用 key。
+- daemon TUI 可用 `/agent-inbox <agent-id> [list [status] | read <message-id> | respond <message-id> <text>]` 操作 durable inbox。Agent ID 必须属于当前 session roster。
 - 事件：`subagent.spawned`、`subagent.resumed`、`subagent.message`、`subagent.completed`、`subagent.failed`。`subagent.resumed` 与占用并发槽位在同一个事务内提交，重放时以原子会话开启新的执行轮次。`subagent.failed` 的原因区分 `cancelled` 与 `interrupted`。
 - owner 进程退出后，stale reconciliation 会先检查本轮 child run 是否已有终态，未写终态的执行收敛为 `interrupted`。daemon shutdown 取消其执行的 child。父 run 正常完成后，后台 child 可继续执行。
 - `daemon stop` 遇到正在运行的子代理会返回冲突。`daemon stop --stop-running` 关闭子代理准入并请求取消，最多等待 30 秒。超时会返回冲突，daemon 继续运行并保留工作线程和状态。阻塞操作退出后可重试停机。子代理准入在本次 daemon 进程退出前保持关闭。
@@ -63,3 +69,8 @@ Blora 支持同步 `delegate` 和显式的 `subagent` 工具。子代理是独�
 - Session JSON 控制面包含 `parent_session_id`、`role_context` 和直接 `subagents` 的安全元数据，包括进度、深度、时长、token 与 turn。不返回完整 prompt、secret 或 child transcript。
 - 会话列表默认只返回 root sessions。需要诊断或从 session picker 直达 child 时显式传 `include_children=true`。
 - SSE 接受 `after` cursor。snapshot 报告 `latest_sequence`、`replaying` 与 `cursor_reset`，断线重连从最后确认序号继续。
+# Durable agent messaging
+
+Agents can exchange durable point-to-point messages through the `agent_message` tool. Messages are persisted in the child session inbox and enter the transcript at the next turn boundary with their sender identity. The tool supports `queue` for a running target and `wake` to resume an idle target. See [agent messages](agent-messages.md) for authorization, idempotency, event, and API semantics.
+
+An authorized parent can create a follow-up run for a terminal Agent with `POST /api/agents/{id}/follow-up`. The run reuses its child transcript and the original role restrictions and budget defaults. A running Agent cannot be resumed or followed up.

@@ -31,6 +31,8 @@ enum Backend {
     Hosted,
     Anthropic,
     Responses,
+    Duckduckgo,
+    Ddgs,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -45,6 +45,7 @@ pub(super) fn specs() -> Vec<ToolSpec> {
         super::process_schemas::process(),
         super::process_schemas::apply_patch(),
         super::agent_schemas::subagent(),
+        super::agent_schemas::agent_message(),
         super::agent_schemas::delegate(),
         super::agent_schemas::remember(),
         super::agent_schemas::recall(),

@@ -23,6 +23,29 @@ pub enum AgentCancelRequest {
     NotFound,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentFollowUpTask {
+    pub id: TaskId,
+    pub owner_session_id: SessionId,
+    pub agent_id: AgentId,
+    pub child_session_id: SessionId,
+    pub run_id: RunId,
+    pub request_key: String,
+    pub input_hash: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FollowUpReservation {
+    Created(AgentFollowUpTask),
+    Existing(AgentFollowUpTask),
+    InputConflict,
+    AgentNotTerminal,
+}
+
 impl AgentAdmission {
     #[must_use]
     pub fn is_admitted(self) -> bool {

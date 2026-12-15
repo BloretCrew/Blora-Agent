@@ -22,6 +22,22 @@ pub(super) fn protocol() -> BloraError {
     BloraError::Other("web_search 搜索服务响应格式无效".into())
 }
 
+pub(super) fn retryable_backend_error(backend: &str, code: u16) -> BloraError {
+    if matches!(code, 401 | 403 | 408 | 429 | 500 | 502..=504) {
+        BloraError::Other(format!(
+            "{TEMPORARY}{} search failed with HTTP {code}：{}",
+            backend,
+            match code {
+                401 | 403 => "搜索服务拒绝访问，请检查凭据和账号权限",
+                429 => "搜索请求被限流",
+                _ => "搜索服务暂时不可用",
+            }
+        ))
+    } else {
+        status_error(backend, code)
+    }
+}
+
 pub(super) fn timed_out() -> BloraError {
     BloraError::Other(format!("{TEMPORARY}请求超时"))
 }
@@ -59,7 +75,7 @@ fn status_error(backend: &str, code: u16) -> BloraError {
         404 | 501 => "搜索服务不支持此接口",
         _ => "搜索服务请求失败",
     };
-    let prefix = if matches!(code, 408 | 500 | 502..=504) {
+    let prefix = if matches!(code, 408 | 429 | 500 | 502..=504) {
         TEMPORARY
     } else {
         ""
@@ -107,9 +123,11 @@ pub(super) fn read_json(
 ) -> Result<Value> {
     let response = match result {
         Err(ureq::Error::Transport(error)) => return Err(transport_error(error)),
-        Err(ureq::Error::Status(code, _)) => return Err(status_error(backend, code)),
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(retryable_backend_error(backend, code));
+        }
         Ok(response) if !(200..300).contains(&response.status()) => {
-            return Err(status_error(backend, response.status()));
+            return Err(retryable_backend_error(backend, response.status()));
         }
         Ok(response) => response,
     };
@@ -126,8 +144,75 @@ pub(super) fn read_json(
         return Err(protocol());
     }
     let value: Value = serde_json::from_slice(&body).map_err(|_| protocol())?;
-    if !value.is_object() || !value["error"].is_null() {
+    if !value.is_object() && !value.is_string() {
+        return Err(protocol());
+    }
+    if value.is_object() && !value["error"].is_null() {
         return Err(protocol());
     }
     Ok(value)
+}
+
+pub(super) fn read_text(
+    backend: &str,
+    result: std::result::Result<ureq::Response, ureq::Error>,
+) -> Result<Value> {
+    let response = match result {
+        Err(ureq::Error::Transport(error)) => return Err(transport_error(error)),
+        Err(ureq::Error::Status(code, _)) => return Err(retryable_backend_error(backend, code)),
+        Ok(response) if !(200..300).contains(&response.status()) => {
+            return Err(retryable_backend_error(backend, response.status()));
+        }
+        Ok(response) => response,
+    };
+    let mut body = String::new();
+    response
+        .into_reader()
+        .take(MAX_BODY + 1)
+        .read_to_string(&mut body)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => timed_out(),
+            _ => protocol(),
+        })?;
+    if body.len() as u64 > MAX_BODY {
+        return Err(protocol());
+    }
+    Ok(Value::String(body))
+}
+
+pub(super) fn read_mcp(
+    backend: &str,
+    result: std::result::Result<ureq::Response, ureq::Error>,
+) -> Result<Value> {
+    let response = match result {
+        Err(ureq::Error::Transport(error)) => return Err(transport_error(error)),
+        Err(ureq::Error::Status(code, _)) => return Err(retryable_backend_error(backend, code)),
+        Ok(response) if !(200..300).contains(&response.status()) => {
+            return Err(retryable_backend_error(backend, response.status()));
+        }
+        Ok(response) => response,
+    };
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_BODY + 1)
+        .read_to_end(&mut body)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => timed_out(),
+            _ => protocol(),
+        })?;
+    if body.len() as u64 > MAX_BODY {
+        return Err(protocol());
+    }
+    let body = String::from_utf8(body).map_err(|_| protocol())?;
+    if let Ok(value) = serde_json::from_str(&body) {
+        return Ok(value);
+    }
+    let data = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .last()
+        .ok_or_else(protocol)?;
+    Ok(data)
 }

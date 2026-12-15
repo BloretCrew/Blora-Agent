@@ -393,6 +393,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         "View or change pending messages (Alt+Enter queues a follow-up)",
         "run",
     ),
+    cmd(
+        "team-board",
+        &["teams"],
+        "[list | <team-id> move <task-id> <column-id> | cancel <task-id> | retry <task-id>]",
+        "查看或操作当前会话的团队任务",
+        "session",
+    ),
     cmd("cancel", &["stop"], "", "Cancel the in-flight run", "run"),
     cmd(
         "steer",
@@ -1070,6 +1077,13 @@ mod tests {
         assert_eq!(resolve("theme").map(|cmd| cmd.name), Some("theme"));
         assert_eq!(resolve("appearance").map(|cmd| cmd.name), Some("theme"));
         assert!(matches("/th").iter().any(|cmd| cmd.name == "theme"));
+    }
+
+    #[test]
+    fn team_board_command_is_discoverable() {
+        assert_eq!(resolve("teams").map(|cmd| cmd.name), Some("team-board"));
+        assert!(matches("/team").iter().any(|cmd| cmd.name == "team-board"));
+        assert!(help_text("team-board").contains("查看或操作当前会话的团队任务"));
     }
 
     #[test]

@@ -33,13 +33,47 @@ pub(super) async fn mcp_servers(
     } else {
         state.workspace.display().to_string()
     };
-    let manager = blora_runtime::McpManager::load(FsPath::new(&workspace));
-    let (servers, tools) = manager.map_or((Vec::new(), 0), |manager| {
-        let servers = manager.server_names();
-        let tools = manager.tool_declarations().len();
-        (servers, tools)
-    });
+    let servers = state.runtime.mcp_server_statuses(FsPath::new(&workspace));
+    let tools = servers
+        .iter()
+        .map(|server| server.tool_count)
+        .sum::<usize>();
     Ok(Json(json!({"servers": servers, "tools": tools})))
+}
+
+pub(super) async fn mcp_metrics(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    if state.require_auth && query.get("session").is_none() {
+        return Err(ApiError("session query is required".to_owned()));
+    }
+    let workspace = if let Some(session) = query.get("session") {
+        let session_id = SessionId::parse(session).map_err(ApiError::from)?;
+        ensure_session(&state, &headers, &session_id)?;
+        state
+            .runtime
+            .show_session(&session_id)
+            .map_err(ApiError::from)?
+            .session
+            .ok_or_else(|| ApiError("session missing".to_owned()))?
+            .workspace_path
+    } else {
+        state.workspace.display().to_string()
+    };
+    let mcp = state.runtime.mcp_metrics(FsPath::new(&workspace));
+    let agent_messages = state
+        .runtime
+        .agent_message_metrics(&workspace)
+        .map_err(ApiError::from)?;
+    let agent_runs = state
+        .runtime
+        .agent_run_duration_metrics(&workspace)
+        .map_err(ApiError::from)?;
+    Ok(Json(
+        json!({"mcp": mcp, "agent_messages": agent_messages, "agent_runs": agent_runs}),
+    ))
 }
 
 pub(super) async fn plugins(State(state): State<AppState>) -> Json<serde_json::Value> {

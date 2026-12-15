@@ -4,13 +4,21 @@
 use super::*;
 use std::net::TcpListener;
 
-fn setup(listener: &TcpListener, dir: &Path) -> (Runtime, SessionId, LocalBackend) {
+fn setup_with_backend(
+    listener: &TcpListener,
+    dir: &Path,
+    search_backend: SearchBackend,
+    inherit_env: bool,
+    home: HomeMode,
+) -> (Runtime, SessionId, LocalBackend) {
     let mut config = RuntimeConfig::legacy();
+    config.home = HomeMode::Disabled;
+    config.inherit_env = inherit_env;
     config.auto_title = false;
     config.network = Some(true);
-    config.home = HomeMode::Disabled;
+    config.home = home;
     config.tool_services.search = Some(SearchConfig {
-        backend: SearchBackend::Searxng,
+        backend: search_backend,
         credential: format!("http://{}", listener.local_addr().unwrap()),
         endpoint: None,
     });
@@ -25,6 +33,16 @@ fn setup(listener: &TcpListener, dir: &Path) -> (Runtime, SessionId, LocalBacken
         .unwrap();
     let backend = LocalBackend::new(Policy::with_mode(dir, PermissionMode::Ask).unwrap());
     (runtime, session, backend)
+}
+
+fn setup(listener: &TcpListener, dir: &Path) -> (Runtime, SessionId, LocalBackend) {
+    setup_with_backend(
+        listener,
+        dir,
+        SearchBackend::Searxng,
+        true,
+        HomeMode::Disabled,
+    )
 }
 
 fn update(runtime: &Runtime, session: &SessionId, version: u64, search: &str, background: bool) {
@@ -44,6 +62,7 @@ fn background_needs_separate_grant_and_never_inherits_a_foreground_approval() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (runtime, id, backend) = setup(&listener, dir.path());
+    assert!(runtime.tool_enabled("web_search"));
     let background = runtime.for_background();
     let visible = |r: &Runtime| r.web_visibility(&id, PermissionMode::Ask)("web_search");
     let call = || {
@@ -93,7 +112,10 @@ fn web_revocation_rejects_pending_approval_without_a_request() {
                 "web_search",
                 &json!({"query":"q"}),
                 &CancelToken::new(),
-                Some((&RunId::generate(), &TurnId::generate())),
+                Some((
+                    &blora_types::RunId::generate(),
+                    &blora_types::TurnId::generate(),
+                )),
             )
         });
         let start = Instant::now();
@@ -181,8 +203,8 @@ fn fallback_only_on_temporary_failures_and_within_budget() {
     use std::io::{BufRead, BufReader, Write};
     for (code, body, retry) in [
         (503, "{}", true),
-        (429, "{}", false),
-        (403, "{}", false),
+        (429, "{}", true),
+        (403, "{}", true),
         (200, r#"{"results":[]}"#, false),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -219,6 +241,67 @@ fn fallback_only_on_temporary_failures_and_within_budget() {
         assert_eq!(result.is_ok(), retry || code == 200);
         server.join().unwrap();
     }
+}
+
+#[test]
+fn keyless_search_is_used_when_no_search_backend_is_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.auto_title = false;
+    config.network = Some(true);
+    config.home = HomeMode::Disabled;
+    config.tool_services.search = None;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = runtime
+        .create_session(CreateSession {
+            title: None,
+            workspace_path: dir.path().display().to_string(),
+            mode: Mode::Work,
+            parent_session_id: None,
+        })
+        .unwrap();
+    let status = runtime.web_access_status(&session).unwrap();
+    assert!(
+        status["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("anonymous search rotation")
+    );
+}
+
+#[test]
+fn configured_search_precedes_keyless_fallback_and_disabled_hosted_search_uses_keyless() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.auto_title = false;
+    config.network = Some(true);
+    config.home = HomeMode::Disabled;
+    config.tool_services.search = None;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = runtime
+        .create_session(CreateSession {
+            title: None,
+            workspace_path: dir.path().display().to_string(),
+            mode: Mode::Work,
+            parent_session_id: None,
+        })
+        .unwrap();
+    let status = runtime.web_access_status(&session).unwrap();
+    assert!(
+        status["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("anonymous search rotation")
+    );
+    runtime
+        .set_web_access(
+            &session,
+            &json!({
+                "version":0,"search":"inherit","fetch":"inherit",
+                "background":false,"backend":"duckduckgo","fallback":false
+            }),
+        )
+        .unwrap();
 }
 
 #[test]

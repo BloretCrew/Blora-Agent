@@ -26,10 +26,11 @@ pub use connector_api::ConnectorStatus;
 pub(crate) use dto::DirectoryListing;
 pub(crate) use dto::PermissionShadowEvaluation;
 pub use dto::{
+    AgentActivityCursor, AgentActivityEntry, AgentActivityPage, AgentInboxMessage, AgentInboxPage,
     AgentListEntry, AgentListResponse, ClientLease, DaemonActiveSession, DaemonInterruptedRequest,
     DaemonRuntimeStatus, DaemonSessionSummary, DaemonTask, DaemonUsage, DaemonUsageActivity,
     Health, RecordedToolEvidence, RecoveryGuidance, RunReceipt, RunRequestStatus, SessionPreview,
-    SessionSearchPage, TuiPreferences,
+    SessionSearchPage, TeamBoard, TeamBoardColumn, TeamBoardTask, TuiPreferences,
 };
 #[cfg(test)]
 use events_api::{EventDelivery, deliver_event};

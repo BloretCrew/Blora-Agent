@@ -55,7 +55,7 @@ fn real_write_file_execution_records_output_and_completion() {
     runtime
         .reserve_run_request(&session_id, "real-tool-complete", "prompt-hash")
         .unwrap();
-    Recorder::install(
+    let recorder = Recorder::install(
         &runtime,
         vec![
             tool_reply(
@@ -100,6 +100,160 @@ fn real_write_file_execution_records_output_and_completion() {
         .unwrap();
     assert_eq!(record.status, "succeeded");
     assert_eq!(record.run_id.as_deref(), Some(run_id.as_str()));
+}
+
+#[test]
+fn model_agent_message_call_persists_a_durable_message_and_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let parent = session(&runtime, Mode::Agent, workspace.to_str().unwrap());
+    let child = session(&runtime, Mode::Agent, workspace.to_str().unwrap());
+    let agent = blora_storage::AgentRecord {
+        id: AgentId::generate(),
+        parent_session_id: parent.clone(),
+        child_session_id: child.clone(),
+        role: "worker".to_owned(),
+        depth: 1,
+        status: "running".to_owned(),
+        budget_turns: 4,
+        workspace_read_only: true,
+        summary: None,
+        summary_delivered: false,
+        owner_pid: Some(std::process::id()),
+        cancel_requested: false,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    runtime.store.insert_agent(&agent).unwrap();
+    let message_key = "model-call-message-1";
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "send-message",
+                "agent_message",
+                &json!({
+                    "action": "send",
+                    "target_agent_id": agent.id,
+                    "message_id": message_key,
+                    "message": "check the failing test",
+                    "kind": "task",
+                    "correlation_id": "task-42",
+                    "delivery": "queue"
+                })
+                .to_string(),
+            ),
+            tool_reply(
+                "send-message-retry",
+                "agent_message",
+                &json!({
+                    "action": "send",
+                    "target_agent_id": agent.id,
+                    "message_id": message_key,
+                    "message": "check the failing test",
+                    "kind": "task",
+                    "correlation_id": "task-42",
+                    "delivery": "queue"
+                })
+                .to_string(),
+            ),
+            text_reply("Message queued.", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(
+            &parent,
+            "ask child to check tests",
+            &CancelToken::new(),
+            &yolo(),
+        )
+        .unwrap();
+
+    let messages = runtime
+        .store
+        .list_agent_messages(&agent.id, None, 0, 10)
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].client_message_id.ends_with(message_key));
+    assert_eq!(messages[0].status, "pending");
+    assert_eq!(messages[0].message_kind.as_deref(), Some("task"));
+    assert_eq!(messages[0].correlation_id.as_deref(), Some("task-42"));
+    assert!(runtime.events(&child).unwrap().iter().any(|event| {
+        event.event_type == "agent.message.queued"
+            && event.payload["message_id"] == messages[0].id
+            && event.payload["correlation_id"] == "task-42"
+    }));
+    let queued_events_before_retry = runtime
+        .events(&child)
+        .unwrap()
+        .iter()
+        .filter(|event| event.event_type == "agent.message.queued")
+        .count();
+    let retry = runtime
+        .send_structured_agent_message(
+            &parent,
+            &agent.id,
+            message_key,
+            "task",
+            Some("task-42"),
+            "check the failing test",
+            "queue",
+            &RunOptions::default(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(retry.id, messages[0].id);
+    assert_eq!(
+        runtime
+            .events(&child)
+            .unwrap()
+            .iter()
+            .filter(|event| event.event_type == "agent.message.queued")
+            .count(),
+        queued_events_before_retry
+    );
+    assert!(
+        runtime
+            .send_structured_agent_message(
+                &parent,
+                &agent.id,
+                message_key,
+                "task",
+                Some("task-42"),
+                "different message body",
+                "queue",
+                &RunOptions::default(),
+                &CancelToken::new(),
+            )
+            .is_err()
+    );
+    assert!(
+        recorder.requests.lock().unwrap()[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "agent_message")
+    );
+    let repeated_calls = runtime
+        .show_session(&parent)
+        .unwrap()
+        .transcript
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                TranscriptItem::Tool {
+                    name,
+                    call_id: Some(call_id),
+                    ..
+                } if name == "agent_message"
+                    && matches!(call_id.as_str(), "send-message" | "send-message-retry")
+            )
+        })
+        .count();
+    assert_eq!(repeated_calls, 2, "the model repeats the same message key");
 }
 
 #[test]
@@ -1076,17 +1230,21 @@ fn auto_mode_allows_ordinary_file_edits_without_creating_an_approval() {
 
 /// Scripted provider that records every request it receives.
 struct Recorder {
+    runtime: Mutex<Option<Runtime>>,
     script: Mutex<std::collections::VecDeque<Completion>>,
     reasoning: Option<String>,
     requests: Mutex<Vec<CompletionRequest>>,
+    limit_review: Mutex<Option<Completion>>,
 }
 
 impl Recorder {
     fn new(script: Vec<Completion>) -> Self {
         Self {
+            runtime: Mutex::new(None),
             script: Mutex::new(script.into()),
             reasoning: None,
             requests: Mutex::new(Vec::new()),
+            limit_review: Mutex::new(None),
         }
     }
 
@@ -1096,9 +1254,11 @@ impl Recorder {
         reasoning: Option<&str>,
     ) -> std::sync::Arc<Self> {
         let recorder = std::sync::Arc::new(Self {
+            runtime: Mutex::new(Some(runtime.clone())),
             script: Mutex::new(script.into()),
             reasoning: reasoning.map(str::to_owned),
             requests: Mutex::new(Vec::new()),
+            limit_review: Mutex::new(None),
         });
         *runtime.test_provider.lock().unwrap() = Some(recorder.clone());
         recorder
@@ -1121,11 +1281,44 @@ impl Provider for Recorder {
             on_event(StreamEvent::ReasoningDelta(text.clone()))?;
             on_event(StreamEvent::ReasoningComplete)?;
         }
-        let completion = self
-            .script
+        let is_limit_review = self
+            .runtime
             .lock()
             .unwrap()
-            .pop_front()
+            .as_ref()
+            .is_some_and(|runtime| {
+                runtime.list_sessions().is_ok_and(|sessions| {
+                    sessions.iter().any(|parent| {
+                        runtime.list_subagents(&parent.id).is_ok_and(|agents| {
+                            agents.iter().any(|agent| {
+                                agent.role == "limit_review"
+                                    && request.cache_key.as_deref()
+                                        == Some(agent.child_session_id.as_str())
+                            })
+                        })
+                    })
+                })
+            });
+        let limit_review = self
+            .limit_review
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|_| is_limit_review);
+        let completion = limit_review
+            .or_else(|| {
+                is_limit_review.then(|| {
+                    text_reply(
+                        r#"{"status":"normal","diagnosis":"making progress","suggested_turns":2}"#,
+                        "stop",
+                    )
+                })
+            })
+            .or_else(|| {
+                (!is_limit_review)
+                    .then(|| self.script.lock().unwrap().pop_front())
+                    .flatten()
+            })
             .unwrap_or(Completion {
                 text: "done".to_owned(),
                 finish_reason: "stop".to_owned(),
@@ -1733,7 +1926,7 @@ fn length_stop_is_continued_without_logging_the_nudge() {
 }
 
 #[test]
-fn turn_limit_asks_for_a_tool_free_summary() {
+fn turn_limit_review_can_extend_the_same_run() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
@@ -1742,26 +1935,649 @@ fn turn_limit_asks_for_a_tool_free_summary() {
         vec![
             tool_reply("c1", "list_dir", "{}"),
             tool_reply("c2", "glob", r#"{"pattern":"*.rs"}"#),
-            text_reply("Progress: listed files. Next: edit.", "stop"),
+            text_reply(
+                r#"{"action":"continue","additional_turns":2,"summary":"Continuing valid progress."}"#,
+                "stop",
+            ),
+            text_reply("Progress continues.", "stop"),
         ],
         None,
     );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"{"status":"normal","diagnosis":"making progress","suggested_turns":2}"#,
+        "stop",
+    ));
     let options = RunOptions {
         max_turns: 2,
         ..yolo()
     };
-    let err = runtime
+    let run_id = runtime
         .run(&session, "do a big job", &CancelToken::new(), &options)
-        .unwrap_err();
-    assert!(err.to_string().contains("maximum model turns"));
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    let run = runtime
+        .show_session(&session)
+        .unwrap()
+        .runs
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    assert_eq!(run.status.as_str(), "completed", "events: {events:?}");
+    let parent_run_turns = events
+        .iter()
+        .filter(|event| event.run_id.as_ref() == Some(&run_id))
+        .filter(|event| event.event_type == "model.response.completed")
+        .count();
+    assert_eq!(parent_run_turns, 3, "events: {events:?}");
+    assert!(events.iter().any(|event| {
+        event.event_type == "subagent.spawned"
+            && event
+                .payload
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                == Some("limit_review")
+    }));
     let requests = recorder.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert!(requests[2].tools.is_empty(), "summary request has no tools");
+    assert_eq!(requests.len(), 4);
+}
+
+#[test]
+fn cancellation_during_last_completion_cancels_run_without_limit_review() {
+    struct BlockingCancelProvider {
+        started: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Provider for BlockingCancelProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn complete(
+            &self,
+            _request: &CompletionRequest,
+            cancel: &CancelToken,
+            _on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+        ) -> Result<Completion> {
+            self.started.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            assert!(cancel.is_cancelled());
+            Err(BloraError::Cancelled)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let cancel = CancelToken::new();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *runtime.test_provider.lock().unwrap() = Some(std::sync::Arc::new(BlockingCancelProvider {
+        started: started_tx,
+        release: Mutex::new(release_rx),
+    }));
+
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            runtime.run(
+                &session,
+                "cancel at the turn boundary",
+                &cancel,
+                &RunOptions {
+                    max_turns: 1,
+                    ..yolo()
+                },
+            )
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        cancel.cancel();
+        release_tx.send(()).unwrap();
+        assert!(matches!(worker.join().unwrap(), Err(BloraError::Cancelled)));
+    });
+
     let projection = runtime.show_session(&session).unwrap();
-    assert!(projection.transcript.iter().any(|item| matches!(
-        item,
-        TranscriptItem::Assistant { text, .. } if text.contains("Progress: listed files")
-    )));
+    assert_eq!(projection.runs.last().unwrap().status.as_str(), "cancelled");
+    assert!(!runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "subagent.spawned"
+            && event
+                .payload
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                == Some("limit_review")
+    }));
+}
+
+#[test]
+fn nested_run_turn_limit_does_not_spawn_limit_reviewer() {
+    struct NestedTurnProvider {
+        runtime: Runtime,
+        calls: AtomicU32,
+        parent_calls: AtomicU32,
+    }
+
+    impl Provider for NestedTurnProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn complete(
+            &self,
+            request: &CompletionRequest,
+            _cancel: &CancelToken,
+            _on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+        ) -> Result<Completion> {
+            let session_id = SessionId::parse(request.cache_key.as_deref().unwrap()).unwrap();
+            let is_child = self.runtime.session_depth(&session_id).unwrap() > 0;
+            if !is_child && self.parent_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(Completion {
+                    tool_calls: vec![ToolCall {
+                        id: "spawn-child".to_owned(),
+                        name: "subagent".to_owned(),
+                        arguments: json!({
+                            "action": "spawn",
+                            "role": "research",
+                            "prompt": "inspect the task",
+                            "background": false
+                        })
+                        .to_string(),
+                    }],
+                    finish_reason: "tool_calls".to_owned(),
+                    ..Completion::default()
+                });
+            }
+            if !is_child {
+                return Ok(text_reply("Parent completed.", "stop"));
+            }
+            let turn = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Completion {
+                tool_calls: vec![ToolCall {
+                    id: format!("child-work-{turn}"),
+                    name: "list_dir".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+                finish_reason: "tool_calls".to_owned(),
+                ..Completion::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let parent = session(&runtime, Mode::Agent, dir.path().to_str().unwrap());
+    *runtime.test_provider.lock().unwrap() = Some(std::sync::Arc::new(NestedTurnProvider {
+        runtime: runtime.clone(),
+        calls: AtomicU32::new(0),
+        parent_calls: AtomicU32::new(0),
+    }));
+    runtime
+        .run(
+            &parent,
+            "delegate a limited child task",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 2,
+                ..yolo()
+            },
+        )
+        .unwrap();
+
+    let children = runtime.list_subagents(&parent).unwrap();
+    assert_eq!(children.len(), 1);
+    let child_events = runtime.events(&children[0].child_session_id).unwrap();
+    assert!(
+        child_events
+            .iter()
+            .any(|event| event.event_type == "run.paused")
+    );
+    assert!(!child_events.iter().any(|event| {
+        event.event_type == "subagent.spawned"
+            && event
+                .payload
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                == Some("limit_review")
+    }));
+}
+
+#[test]
+fn turn_limit_is_reviewed_again_after_each_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("first-work", "list_dir", "{}"),
+            tool_reply("second-work", "list_dir", "{}"),
+            text_reply(
+                r#"{"action":"continue","additional_turns":1,"summary":"The work is still making progress."}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"{"status":"normal","diagnosis":"making progress","suggested_turns":1}"#,
+        "stop",
+    ));
+    let run_id = runtime
+        .run(
+            &session,
+            "keep working",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    let reviewers = events
+        .iter()
+        .filter(|event| event.event_type == "subagent.spawned")
+        .filter(|event| {
+            event
+                .payload
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                == Some("limit_review")
+        })
+        .count();
+    assert_eq!(reviewers, 2, "events: {events:?}");
+    let parent_turns = events
+        .iter()
+        .filter(|event| event.run_id.as_ref() == Some(&run_id))
+        .filter(|event| event.event_type == "model.response.completed")
+        .count();
+    assert_eq!(parent_turns, 3, "events: {events:?}");
+    let run = runtime
+        .show_session(&session)
+        .unwrap()
+        .runs
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    assert_eq!(run.status.as_str(), "completed");
+}
+
+#[test]
+fn abnormal_limit_review_lets_main_model_continue_from_existing_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("initial-work", "list_dir", "{}"),
+            text_reply(
+                r#"{"action":"continue","additional_turns":2,"summary":"Continue from the existing work."}"#,
+                "stop",
+            ),
+            text_reply("Finished from the existing context.", "stop"),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"<subagent role="limit_review" status="completed">
+{"status":"abnormal","diagnosis":"review could not establish progress","suggested_turns":0}
+</subagent>"#,
+        "stop",
+    ));
+    let run_id = runtime
+        .run(
+            &session,
+            "continue the task",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+    let projection = runtime.show_session(&session).unwrap();
+    let run = projection.runs.iter().find(|run| run.id == run_id).unwrap();
+    assert_eq!(
+        run.status.as_str(),
+        "completed",
+        "transcript: {:?}",
+        projection.transcript
+    );
+    assert!(recorder.requests.lock().unwrap().iter().any(|request| {
+        request.tools.is_empty()
+            && request.messages.iter().any(|message| {
+                message.content.as_deref().is_some_and(|text| {
+                    text.contains("Subagent report:") && text.contains("status\":\"abnormal")
+                })
+            })
+    }));
+}
+
+#[test]
+fn invalid_limit_review_pauses_without_calling_main_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![tool_reply("initial-work", "list_dir", "{}")],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        "the reviewer did not return a wrapped report",
+        "stop",
+    ));
+
+    let run_id = runtime
+        .run(
+            &session,
+            "continue the task",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+
+    let projection = runtime.show_session(&session).unwrap();
+    let run = projection.runs.iter().find(|run| run.id == run_id).unwrap();
+    assert_eq!(run.status.as_str(), "paused");
+    assert_eq!(
+        runtime
+            .events(&session)
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event.run_id.as_ref() == Some(&run_id) && event.event_type == "model.requested"
+            })
+            .count(),
+        1,
+        "only the original parent model turn should be requested"
+    );
+    assert!(!recorder.requests.lock().unwrap().iter().any(|request| {
+        request.messages.iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("Subagent report:"))
+        })
+    }));
+}
+
+#[test]
+fn turn_limit_review_parses_subagent_wrapper_and_rejects_unhealthy_reports() {
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent role=\"limit_review\" status=\"completed\">\n{\"status\":\"normal\",\"diagnosis\":\"progress\",\"suggested_turns\":7}\n</subagent>"
+        ),
+        Some(7)
+    );
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent role=\"limit_review\" status=\"completed\">\n{\"status\":\"normal\",\"diagnosis\":\"progress\",\"suggested_turns\":3}\n\n[full transcript: child session ses_test]"
+        ),
+        Some(3)
+    );
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent role=\"limit_review\" status=\"completed\" workspace=\"shared\" turns=\"1\" tokens=\"0\">\n{\"status\":\"normal\",\"diagnosis\":\"progress\",\"suggested_turns\":3}\n\n[full transcript: child session ses_test]\n</subagent>"
+        ),
+        Some(3)
+    );
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent role=\"limit_review\" status=\"failed\">\n{\"status\":\"normal\",\"suggested_turns\":7}\n</subagent>"
+        ),
+        None
+    );
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent>\n{\"status\":\"abnormal\",\"suggested_turns\":5}\n</subagent>"
+        ),
+        None
+    );
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent role=\"limit_review\" status=\"completed\">\n{\"status\":\"normal\",\"diagnosis\":\"progress\",\"suggested_turns\":0}\n</subagent>"
+        ),
+        None
+    );
+}
+
+#[test]
+fn turn_limit_review_pauses_with_main_model_summary_when_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("initial-work", "list_dir", r#"{"path":"."}"#),
+            text_reply(
+                r#"{"action":"stop","additional_turns":0,"summary":"Blocked on missing input."}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"<subagent role="limit_review" status="completed">
+{"status":"abnormal","diagnosis":"blocked","suggested_turns":0}
+</subagent>"#,
+        "stop",
+    ));
+    let run_id = runtime
+        .run(
+            &session,
+            "do a big job",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+    let run = runtime
+        .show_session(&session)
+        .unwrap()
+        .runs
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    assert_eq!(run.status.as_str(), "paused");
+    assert!(recorder.requests.lock().unwrap().iter().any(|request| {
+        request.tools.is_empty()
+            && request.messages.iter().any(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Subagent report:"))
+            })
+    }));
+    let transcript = runtime.show_session(&session).unwrap().transcript;
+    assert!(transcript.iter().any(|item| {
+        matches!(
+            item,
+            TranscriptItem::Assistant { text, .. }
+                if text == "Blocked on missing input."
+        )
+    }));
+}
+
+#[test]
+fn invalid_turn_limit_decision_pauses_without_an_extra_model_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("initial-work", "list_dir", "{}"),
+            text_reply("not valid decision json", "stop"),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"<subagent role="limit_review" status="completed">
+{"status":"abnormal","diagnosis":"uncertain","suggested_turns":0}
+</subagent>"#,
+        "stop",
+    ));
+    let run_id = runtime
+        .run(
+            &session,
+            "continue this task",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+    let projection = runtime.show_session(&session).unwrap();
+    assert_eq!(
+        projection
+            .runs
+            .iter()
+            .find(|run| run.id == run_id)
+            .unwrap()
+            .status
+            .as_str(),
+        "paused"
+    );
+    let requests = recorder.requests.lock().unwrap();
+    assert!(requests.iter().any(|request| {
+        request.tools.is_empty()
+            && request.messages.iter().any(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Subagent report:"))
+            })
+    }));
+    let events = runtime.events(&session).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.run_id.as_ref() == Some(&run_id) && event.event_type == "model.requested"
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn continuation_decision_without_summary_pauses_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("initial-work", "list_dir", "{}"),
+            text_reply(r#"{"action":"continue","additional_turns":2}"#, "stop"),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"<subagent role="limit_review" status="completed">
+{"status":"abnormal","diagnosis":"uncertain","suggested_turns":0}
+</subagent>"#,
+        "stop",
+    ));
+
+    let run_id = runtime
+        .run(
+            &session,
+            "continue the task",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+
+    let projection = runtime.show_session(&session).unwrap();
+    assert_eq!(
+        projection
+            .runs
+            .iter()
+            .find(|run| run.id == run_id)
+            .unwrap()
+            .status
+            .as_str(),
+        "paused"
+    );
+    assert!(!projection.transcript.iter().any(|item| {
+        matches!(item, TranscriptItem::Assistant { text, .. } if text.contains("summary"))
+    }));
+}
+
+#[test]
+fn zero_turn_review_suggestion_is_delegated_to_main_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("zero-budget-work", "list_dir", r#"{"path":"."}"#),
+            text_reply(
+                r#"{"action":"stop","additional_turns":0,"summary":"The work is complete."}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"{"status":"normal","diagnosis":"work is done","suggested_turns":0}"#,
+        "stop",
+    ));
+    runtime
+        .run(
+            &session,
+            "do a big job",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+    assert!(
+        runtime
+            .show_session(&session)
+            .unwrap()
+            .runs
+            .iter()
+            .any(|run| run.status.as_str() == "paused"),
+        "events: {:?}",
+        runtime
+            .events(&session)
+            .unwrap()
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>()
+    );
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| {
+        event.event_type == "subagent.spawned"
+            && event
+                .payload
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                == Some("limit_review")
+    }));
+    assert!(
+        events.iter().any(|event| {
+            event.event_type == "run.paused" && event.payload["reason"] == "The work is complete."
+        }),
+        "events: {events:?}"
+    );
 }
 
 #[test]
@@ -3196,7 +4012,13 @@ fn auto_uses_separate_tool_free_review_and_fails_closed() {
             .unwrap();
         assert_eq!(reviewed.payload["decision"], expected);
         assert_eq!(reviewed.payload["capability"], "shell");
+        assert_eq!(reviewed.payload["permission_mode"], "auto");
         assert_eq!(reviewed.payload["target"], "cargo test --help");
+        assert!(
+            reviewed.payload["request_digest"]
+                .as_str()
+                .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 23)
+        );
         assert_eq!(reviewed.payload["rule_source"], "mode");
         assert_eq!(reviewed.payload["rule_decision"], serde_json::Value::Null);
         assert_eq!(reviewed.payload["execution_backend"], "local");
@@ -3392,6 +4214,658 @@ fn tool_search_enables_deferred_plugin_tools() {
             .iter()
             .any(|event| event.event_type == "tool.discovered")
     );
+}
+
+#[test]
+fn custom_mcp_read_only_tools_are_available_in_plan_mode_and_writes_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".blora")).unwrap();
+    let fake_server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+    let mcp_config = dir.path().join("mcp.json");
+    std::fs::write(
+        &mcp_config,
+        serde_json::to_string(&json!({
+            "servers": {
+                "query": {"command": "python3", "args": [fake_server.display().to_string()], "read_only": true},
+                "writer": {"command": "python3", "args": [fake_server.display().to_string()]},
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".blora/mcp.json"),
+        std::fs::read(&mcp_config).unwrap(),
+    )
+    .unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.web_profile_lock = false;
+    config.mcp_config = None;
+    config.include_workspace_mcp = true;
+    config.include_workspace_plugins = false;
+    config.tool_search_eager = true;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(&runtime, vec![text_reply("done", "stop")], None);
+    runtime
+        .run(
+            &session,
+            "inspect",
+            &CancelToken::new(),
+            &RunOptions {
+                permission: Some(PermissionMode::Plan),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    let requests = recorder.requests.lock().unwrap();
+    let tools = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>();
+    assert!(tools.contains(&"mcp__query__echo"));
+    assert!(tools.contains(&"mcp__query__add"));
+    assert!(!tools.iter().any(|name| name.starts_with("mcp__writer__")));
+    drop(requests);
+    let manager = crate::McpManager::load_with(dir.path(), None, true, false).unwrap();
+    assert!(manager.server_tool_is_read_only("mcp__query__echo"));
+    assert!(!manager.server_tool_is_read_only("mcp__writer__echo"));
+}
+
+#[test]
+fn mcp_config_changes_take_effect_on_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".blora")).unwrap();
+    let fake_server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+    let config_path = dir.path().join(".blora/mcp.json");
+    let write_config = |server_name: &str| {
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "servers": {
+                    server_name: {
+                        "command": "python3",
+                        "args": [fake_server.display().to_string()]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_config("first");
+    let mut config = RuntimeConfig::legacy();
+    config.web_profile_lock = false;
+    config.mcp_config = None;
+    config.include_workspace_mcp = true;
+    config.include_workspace_plugins = false;
+    config.tool_search_eager = true;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![text_reply("first", "stop"), text_reply("second", "stop")],
+        None,
+    );
+    runtime
+        .run(&session, "first run", &CancelToken::new(), &yolo())
+        .unwrap();
+    write_config("second");
+    runtime
+        .run(&session, "second run", &CancelToken::new(), &yolo())
+        .unwrap();
+    let requests = recorder.requests.lock().unwrap();
+    assert!(
+        requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "mcp__first__echo")
+    );
+    assert!(
+        !requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "mcp__second__echo")
+    );
+    assert!(
+        requests[1]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "mcp__second__echo")
+    );
+    assert!(
+        !requests[1]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "mcp__first__echo")
+    );
+}
+
+#[test]
+fn mcp_server_deny_rule_blocks_tool_dispatch_before_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("ask".to_owned()),
+            }),
+        )
+        .unwrap();
+    let policy = Policy::with_mode(dir.path(), PermissionMode::Ask)
+        .unwrap()
+        .with_rules(blora_policy::RuleSet {
+            version: 1,
+            rules: vec![blora_policy::PermissionRule {
+                effect: blora_policy::RuleEffect::Deny,
+                target: blora_policy::RuleTarget::Tool("mcp__blocked__*".to_owned()),
+            }],
+        });
+    let manager = crate::McpManager::load_with(dir.path(), None, false, false);
+    let call = ToolCall {
+        id: "call_blocked_mcp".to_owned(),
+        name: "mcp__blocked__echo".to_owned(),
+        arguments: json!({"text":"must not run"}).to_string(),
+    };
+    runtime
+        .dispatch_tool_with_policy(
+            &session,
+            &run_id,
+            &turn_id,
+            &LocalBackend::new(policy),
+            &call,
+            &RunOptions {
+                permission: Some(PermissionMode::Ask),
+                interactive: false,
+                ..RunOptions::default()
+            },
+            &CancelToken::new(),
+            Mode::Code,
+            manager.as_ref(),
+            &[],
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.output"
+            && event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("denied"))
+    }));
+}
+
+#[test]
+fn mcp_config_deny_blocks_tool_dispatch_before_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "blocked": {
+                    "command": "missing-mcp-command",
+                    "policy": "deny"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    assert_eq!(
+        manager
+            .as_ref()
+            .unwrap()
+            .tool_policy("mcp__blocked__dangerous"),
+        crate::mcp::McpToolPolicy::Deny
+    );
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("bypassPermissions".to_owned()),
+            }),
+        )
+        .unwrap();
+    let call = ToolCall {
+        id: "call_config_denied_mcp".to_owned(),
+        name: "mcp__blocked__dangerous".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    runtime
+        .dispatch_tool_with_policy(
+            &session,
+            &run_id,
+            &turn_id,
+            &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+            &call,
+            &RunOptions {
+                permission: Some(PermissionMode::Yolo),
+                ..RunOptions::default()
+            },
+            &CancelToken::new(),
+            Mode::Code,
+            manager.as_ref(),
+            &[],
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.output"
+            && event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("denied by server policy"))
+    }));
+}
+
+#[test]
+fn mcp_config_tool_allow_skips_auto_confirmation_but_permission_deny_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "allowed": {
+                    "command": "python3",
+                    "args": [fake_server.display().to_string()],
+                    "tools": {"echo": "allow"}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let policy = Policy::with_mode(dir.path(), PermissionMode::Auto).unwrap();
+    let call = ToolCall {
+        id: "call_allowed_mcp".to_owned(),
+        name: "mcp__allowed__echo".to_owned(),
+        arguments: json!({"text":"ok"}).to_string(),
+    };
+    runtime
+        .dispatch_tool_with_policy(
+            &session,
+            &run_id,
+            &turn_id,
+            &LocalBackend::new(policy),
+            &call,
+            &RunOptions {
+                permission: Some(PermissionMode::Auto),
+                interactive: false,
+                ..RunOptions::default()
+            },
+            &CancelToken::new(),
+            Mode::Code,
+            manager.as_ref(),
+            &[],
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.output"
+            && event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("ok"))
+    }));
+}
+
+#[test]
+fn mcp_server_policy_controls_resource_tools_before_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "blocked": {"command": "missing-mcp-command", "policy": "deny"},
+                "allowed": {
+                    "command": "python3",
+                    "args": [fake_server.display().to_string()],
+                    "policy": "allow"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let options = RunOptions {
+        permission: Some(PermissionMode::Auto),
+        interactive: false,
+        ..RunOptions::default()
+    };
+    for (name, arguments) in [
+        ("mcp_list_resources", json!({"server":"blocked"})),
+        ("mcp_list_resources", json!({"server":"allowed"})),
+    ] {
+        let call = ToolCall {
+            id: format!("call_{name}_{}", arguments["server"].as_str().unwrap()),
+            name: name.to_owned(),
+            arguments: arguments.to_string(),
+        };
+        runtime
+            .dispatch_tool_with_policy(
+                &session,
+                &run_id,
+                &turn_id,
+                &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Auto).unwrap()),
+                &call,
+                &options,
+                &CancelToken::new(),
+                Mode::Code,
+                manager.as_ref(),
+                &[],
+                dir.path().to_str().unwrap(),
+                None,
+                false,
+            )
+            .unwrap();
+    }
+    let outputs: Vec<_> = runtime
+        .events(&session)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_type == "tool.output")
+        .filter_map(|event| event.payload["text"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        outputs
+            .iter()
+            .any(|text| text.contains("denied by server policy"))
+    );
+    assert!(outputs.iter().any(|text| text.contains("fake://readme")));
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+}
+
+#[test]
+fn mcp_server_ask_requires_approval_before_resource_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "approval": {
+                    "command": "python3",
+                    "args": [fake_server.display().to_string()],
+                    "policy": "ask"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("bypassPermissions".to_owned()),
+            }),
+        )
+        .unwrap();
+    let call = ToolCall {
+        id: "call_ask_resource".to_owned(),
+        name: "mcp_list_resources".to_owned(),
+        arguments: json!({"server":"approval"}).to_string(),
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..100 {
+                if let Some(approval) = runtime.pending_approvals(&session).unwrap().first() {
+                    assert!(approval.summary.contains("approval"));
+                    runtime.resolve_approval(&approval.id, true).unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("MCP resource approval was not requested");
+        });
+        runtime
+            .dispatch_tool_with_policy(
+                &session,
+                &run_id,
+                &turn_id,
+                &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+                &call,
+                &RunOptions {
+                    permission: Some(PermissionMode::Yolo),
+                    interactive: true,
+                    ..RunOptions::default()
+                },
+                &CancelToken::new(),
+                Mode::Code,
+                manager.as_ref(),
+                &[],
+                dir.path().to_str().unwrap(),
+                None,
+                false,
+            )
+            .unwrap();
+    });
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.output"
+            && event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("fake://readme"))
+    }));
+}
+
+#[test]
+fn mcp_config_ask_requires_approval_in_noninteractive_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "approval": {
+                    "command": "missing-mcp-command",
+                    "policy": "ask"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("bypassPermissions".to_owned()),
+            }),
+        )
+        .unwrap();
+    let call = ToolCall {
+        id: "call_ask_mcp".to_owned(),
+        name: "mcp__approval__dangerous".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    let result = runtime.dispatch_tool_with_policy(
+        &session,
+        &run_id,
+        &turn_id,
+        &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+        &call,
+        &RunOptions {
+            permission: Some(PermissionMode::Yolo),
+            interactive: false,
+            ..RunOptions::default()
+        },
+        &CancelToken::new(),
+        Mode::Code,
+        manager.as_ref(),
+        &[],
+        dir.path().to_str().unwrap(),
+        None,
+        false,
+    );
+    assert!(
+        matches!(result, Err(BloraError::ApprovalRequired(message)) if message.contains("approval requires approval"))
+    );
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+}
+
+#[test]
+fn mcp_config_ask_waits_for_human_approval_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "approval": {
+                    "command": "missing-mcp-command",
+                    "policy": "ask"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("bypassPermissions".to_owned()),
+            }),
+        )
+        .unwrap();
+    let call = ToolCall {
+        id: "call_ask_interactive_mcp".to_owned(),
+        name: "mcp__approval__dangerous".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..100 {
+                if let Some(approval) = runtime.pending_approvals(&session).unwrap().first() {
+                    assert!(approval.summary.contains("approval"));
+                    runtime.resolve_approval(&approval.id, true).unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("MCP approval was not requested");
+        });
+        let result = runtime.dispatch_tool_with_policy(
+            &session,
+            &run_id,
+            &turn_id,
+            &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+            &call,
+            &RunOptions {
+                permission: Some(PermissionMode::Yolo),
+                interactive: true,
+                ..RunOptions::default()
+            },
+            &CancelToken::new(),
+            Mode::Code,
+            manager.as_ref(),
+            &[],
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        );
+        assert!(
+            result.is_ok(),
+            "approval should proceed to connection: {result:?}"
+        );
+    });
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
 }
 
 #[test]

@@ -813,6 +813,62 @@ mod tests {
     }
 
     #[test]
+    fn agent_message_command_parses_sender_and_delivery() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "agent",
+            "message",
+            "agt_x",
+            "hello",
+            "--from",
+            "ses_parent",
+            "--delivery",
+            "wake",
+            "--message-id",
+            "msg-1",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Commands::Agent {
+            command: AgentCommands::Message { delivery, message_id, .. }
+        }) if delivery == "wake" && message_id.as_deref() == Some("msg-1")));
+    }
+
+    #[test]
+    fn agent_follow_up_command_accepts_stable_request_key() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "agent",
+            "follow-up",
+            "agt_x",
+            "continue",
+            "--request-key",
+            "retry-1",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Commands::Agent {
+            command: AgentCommands::FollowUp { request_key, .. }
+        }) if request_key.as_deref() == Some("retry-1")));
+    }
+
+    #[test]
+    fn agent_team_board_command_parses_session_and_action() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "agent",
+            "team-board",
+            "ses_owner",
+            "team_a retry task_1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Agent {
+                command: AgentCommands::TeamBoard { session, command }
+            }) if session == "ses_owner" && command == "team_a retry task_1"
+        ));
+    }
+
+    #[test]
     fn task_create_command_parses_owned_options() {
         let cli = Cli::try_parse_from([
             "blora",

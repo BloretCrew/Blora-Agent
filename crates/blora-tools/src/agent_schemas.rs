@@ -27,6 +27,15 @@ pub(super) fn subagent() -> ToolSpec {
     }
 }
 
+pub(super) fn agent_message() -> ToolSpec {
+    ToolSpec {
+        name: "agent_message",
+        description: "Send a durable message to a linked teammate, mark a delivered message read, or complete a correlated request with a response or failure.",
+        parameters: json!({"type":"object","properties":{"action":{"type":"string","enum":["send","read","respond","fail"]},"target_agent_id":{"type":"string"},"message":{"type":"string"},"kind":{"type":"string","minLength":1,"maxLength":64,"description":"Structured message kind such as text, task, task_result, approval_request, approval_response, shutdown_request, shutdown_response, or status. Unknown kinds are persisted as ignorable data."},"correlation_id":{"type":"string"},"message_id":{"oneOf":[{"type":"string"},{"type":"integer"}]},"response_key":{"type":"string"},"reason":{"type":"string"},"delivery":{"type":"string","enum":["queue","wake"]}},"required":[]}),
+        read_only: false,
+    }
+}
+
 pub(super) fn delegate() -> ToolSpec {
     ToolSpec {
         name: "delegate",

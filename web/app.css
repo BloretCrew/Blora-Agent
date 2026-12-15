@@ -1426,6 +1426,13 @@ blora-sidebar-layout[hidden],
 .ba-kanban-card small {
   color: var(--blora-text-muted, inherit);
 }
+
+.ba-kanban-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.25rem;
+}
 .ba-session-filter {
   display: flex;
   align-items: center;

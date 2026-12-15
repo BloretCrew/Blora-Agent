@@ -743,6 +743,7 @@ mod tests {
             agent_id: agent.id.to_string(),
             parent_session_id: "ses_parent".to_owned(),
             child_session_id: agent.child_session_id.as_ref().unwrap().to_string(),
+            workspace_path: String::new(),
             role: agent.role.clone(),
             status: agent.status.clone(),
             summary: Some("server summary".to_owned()),
@@ -754,6 +755,8 @@ mod tests {
             progress: Some("server progress".to_owned()),
             cancel_requested: false,
             owner_online: true,
+            team_dispatches: Vec::new(),
+            available_operations: Vec::new(),
         }
     }
 

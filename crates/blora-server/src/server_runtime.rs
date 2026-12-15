@@ -68,6 +68,16 @@ where
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
+    let task_recovery_runtime = runtime.clone();
+    tokio::task::spawn_blocking(move || task_recovery_runtime.recover_agent_follow_up_tasks())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    let wakeup_runtime = runtime.clone();
+    tokio::task::spawn_blocking(move || wakeup_runtime.recover_agent_message_wakeups())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let tick_runtime = runtime.clone();
     let pump = tokio::spawn(async move {
@@ -157,5 +167,6 @@ where
             Err(_) => return Err("subagents did not stop within 30 seconds".to_owned()),
         }
     }
+    runtime_for_shutdown.shutdown_mcp_managers();
     result
 }

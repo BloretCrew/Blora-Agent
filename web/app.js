@@ -925,7 +925,39 @@ async function teamBoardPanel(team) {
       name.textContent = task.title;
       const meta = document.createElement("small");
       meta.textContent = [task.status, task.assignee].filter(Boolean).join(" · ");
-      card.append(name, meta);
+      const actions = document.createElement("div");
+      actions.className = "ba-kanban-card__actions";
+      const addTaskAction = (label, action, confirmText) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "blora-button";
+        button.dataset.variant = "ghost";
+        button.dataset.size = "sm";
+        button.textContent = label;
+        button.addEventListener("click", async event => {
+          event.stopPropagation();
+          if (confirmText && !window.confirm(confirmText)) return;
+          button.disabled = true;
+          try {
+            await api(`/api/teams/${encodeURIComponent(team.id)}/tasks/${encodeURIComponent(task.id)}/${action}`, {
+              method: "POST",
+              body: "{}",
+            });
+          } catch (_) {
+            // Refresh below to show the authoritative task state.
+          }
+          await refreshWorkPanels();
+        });
+        actions.append(button);
+      };
+      if (["backlog", "ready", "in_progress", "review", "blocked", "interrupted"].includes(task.status)) {
+        addTaskAction("取消", "cancel", `确认取消任务“${task.title}”？`);
+      }
+      if (["failed", "interrupted", "cancelled"].includes(task.status)
+          && Number(task.attempt || 0) < Number(task.max_attempts ?? 3)) {
+        addTaskAction("重试", "retry");
+      }
+      card.append(name, meta, actions);
       card.addEventListener("dragstart", (event) => {
         event.dataTransfer.setData("text/plain", task.id);
         event.dataTransfer.effectAllowed = "move";
@@ -963,6 +995,26 @@ async function teamBoardPanel(team) {
   return section;
 }
 
+function agentActivityPanel(activity) {
+  const section = document.createElement("section");
+  section.className = "ba-work-panel";
+  const heading = document.createElement("h3");
+  heading.textContent = "Agent 活动";
+  const list = document.createElement("ul");
+  for (const item of activity.items || []) {
+    const row = document.createElement("li");
+    row.textContent = `${item.summary} · ${item.actor}`;
+    list.append(row);
+  }
+  if (!(activity.items || []).length) {
+    const empty = document.createElement("li");
+    empty.textContent = "暂无近期活动";
+    list.append(empty);
+  }
+  section.append(heading, list);
+  return section;
+}
+
 async function refreshWorkPanels() {
   const host = document.querySelector("#work-panels");
   if (!host) return;
@@ -980,6 +1032,9 @@ async function refreshWorkPanels() {
       api(`/api/mcp/servers?session=${encodeURIComponent(sessionId)}`),
     ]);
     if (state.sessionId !== sessionId) return;
+    const agentActivity = await api(
+      `/api/sessions/${encodeURIComponent(sessionId)}/agent-activity?limit=20`,
+    ).catch(() => ({ items: [] }));
     const sections = [];
     if (goals.goals && goals.goals.length) {
       sections.push(goalPanel(goals.goals));
@@ -993,6 +1048,9 @@ async function refreshWorkPanels() {
       } catch (_) {
         sections.push(workPanel("团队", teams.teams.map((team) => team.name)));
       }
+    }
+    if (agentActivity.items && agentActivity.items.length) {
+      sections.push(agentActivityPanel(agentActivity));
     }
     if (processes.processes && processes.processes.length) {
       sections.push(processPanel(processes.processes));

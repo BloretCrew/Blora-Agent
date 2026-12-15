@@ -15,7 +15,7 @@ use blora_types::{
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
-
+mod agent_messages;
 mod agents;
 mod artifacts;
 mod attachments;
@@ -37,9 +37,10 @@ mod value;
 
 pub use inbox::InboxItem;
 pub use records::{
-    ArtifactRecord, CreateSession, GoalRecord, MemoryRecord, RunRequestRecord, SessionSpan,
-    SessionSummary, TeamAttachmentRecord, TeamColumnRecord, TeamLinkRecord, TeamRecord,
-    TeamTaskRecord, UsageActivity, UsageSample, UsageTotals, WorkflowRecord, WorkflowRunRecord,
+    AgentMessageMetrics, AgentRunDurationMetrics, ArtifactRecord, CreateSession, GoalRecord,
+    MemoryRecord, RunRequestRecord, SessionSpan, SessionSummary, TeamAttachmentRecord,
+    TeamColumnRecord, TeamLinkRecord, TeamRecord, TeamTaskRecord, UsageActivity, UsageSample,
+    UsageTotals, WorkflowRecord, WorkflowRunRecord,
 };
 
 pub struct SqliteStore {
@@ -62,7 +63,7 @@ impl SqliteStore {
     }
 
     /// Current storage schema version written by this build.
-    pub const STORE_VERSION: u32 = 27;
+    pub const STORE_VERSION: u32 = 31;
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn
@@ -76,7 +77,7 @@ pub(super) use value::parse_time;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AgentAdmission;
+    use crate::{AgentAdmission, FollowUpReservation};
     use blora_events::UserInput;
     use blora_session::TranscriptItem;
     use std::sync::Arc;
@@ -109,6 +110,119 @@ mod tests {
             )
             .unwrap();
         assert!(!has_mock);
+    }
+
+    #[test]
+    fn follow_up_task_reservation_is_idempotent_and_recovery_marks_unknown_work_interrupted() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let parent = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: ".".to_owned(),
+                mode: Mode::Agent,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let child = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: ".".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: Some(parent.clone()),
+            })
+            .unwrap();
+        let now = Utc::now();
+        let agent = AgentRecord {
+            id: AgentId::generate(),
+            parent_session_id: parent.clone(),
+            child_session_id: child,
+            role: "worker".to_owned(),
+            depth: 1,
+            status: "completed".to_owned(),
+            budget_turns: 6,
+            workspace_read_only: true,
+            summary: None,
+            summary_delivered: false,
+            owner_pid: None,
+            cancel_requested: false,
+            created_at: now,
+            updated_at: now,
+        };
+        store.insert_agent(&agent).unwrap();
+        let task = TaskId::generate();
+        let run = RunId::generate();
+        assert!(matches!(
+            store
+                .reserve_agent_follow_up(
+                    &parent,
+                    &agent.id,
+                    &task,
+                    &run,
+                    "stable-key",
+                    "input-hash",
+                    now,
+                    3,
+                    8,
+                    std::process::id(),
+                    true,
+                )
+                .unwrap(),
+            FollowUpReservation::Created(_)
+        ));
+        let event_count = store.load_events(&parent).unwrap().len();
+        assert!(matches!(
+            store
+                .reserve_agent_follow_up(
+                    &parent,
+                    &agent.id,
+                    &TaskId::generate(),
+                    &RunId::generate(),
+                    "stable-key",
+                    "input-hash",
+                    now,
+                    3,
+                    8,
+                    std::process::id(),
+                    true,
+                )
+                .unwrap(),
+            FollowUpReservation::Existing(_)
+        ));
+        assert_eq!(store.load_events(&parent).unwrap().len(), event_count);
+        assert!(matches!(
+            store
+                .reserve_agent_follow_up(
+                    &parent,
+                    &agent.id,
+                    &TaskId::generate(),
+                    &RunId::generate(),
+                    "stable-key",
+                    "different-hash",
+                    now,
+                    3,
+                    8,
+                    std::process::id(),
+                    true,
+                )
+                .unwrap(),
+            FollowUpReservation::InputConflict
+        ));
+        assert_eq!(store.recover_agent_follow_up_tasks(Utc::now()).unwrap(), 1);
+        let events = store.load_events(&parent).unwrap();
+        assert_eq!(events.len(), event_count + 1);
+        assert_eq!(
+            events.last().unwrap().event_type,
+            "agent.follow_up_task_completed"
+        );
+        assert_eq!(events.last().unwrap().payload["status"], "interrupted");
+        assert_eq!(
+            store
+                .get_agent_follow_up(&parent, "stable-key")
+                .unwrap()
+                .unwrap()
+                .status,
+            "interrupted"
+        );
     }
 
     #[test]

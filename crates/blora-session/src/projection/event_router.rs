@@ -83,7 +83,11 @@ pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) ->
         | KnownPayload::TaskWakeup(_)
         | KnownPayload::SubagentSpawned(_)
         | KnownPayload::SubagentResumed(_)
+        | KnownPayload::SubagentResumeFailed(_)
         | KnownPayload::SubagentMessage(_)
+        | KnownPayload::AgentMessageQueued(_)
+        | KnownPayload::AgentMessageDelivered(_)
+        | KnownPayload::AgentMessageRejected(_)
         | KnownPayload::SubagentCompleted(_)
         | KnownPayload::SubagentFailed(_) => {
             apply_work_event(projection, event, &payload);

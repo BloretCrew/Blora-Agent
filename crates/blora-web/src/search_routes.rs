@@ -231,9 +231,7 @@ impl Search<'_> {
             enabled
         };
         if !enabled {
-            return Err(BloraError::Other(
-                "CrewRouter 当前账号未开通托管搜索".into(),
-            ));
+            return Err(crate::search_http::retryable_backend_error("hosted", 403));
         }
         check_binding()?;
         let response = agent(self.check()?)?

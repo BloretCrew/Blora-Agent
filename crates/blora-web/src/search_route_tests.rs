@@ -176,7 +176,7 @@ fn hosted_checks_capability_and_rechecks_authorization_before_query() {
     );
     let other = Connection::new(&base, "account-b").unwrap();
     let denied = request.hosted(&other, &|| Ok(())).unwrap_err();
-    assert!(!retryable_search_error(&denied));
+    assert!(retryable_search_error(&denied));
     assert_eq!(cached_capability(&other), Some(false));
     assert_eq!(cached_capability(&connection), None);
     server.join().unwrap();
@@ -190,9 +190,9 @@ fn status_and_protocol_errors_redact_secrets_and_limit_fallback() {
         endpoint: Some(endpoint),
     };
     for (status, retry) in [
-        (403, false),
+        (403, true),
         (402, false),
-        (429, false),
+        (429, true),
         (500, true),
         (503, true),
         (504, true),
@@ -206,7 +206,11 @@ fn status_and_protocol_errors_redact_secrets_and_limit_fallback() {
             )
         });
         let err = crate::search(&config(base), "private-query", 2).unwrap_err();
-        assert_eq!(retryable_search_error(&err), retry);
+        assert_eq!(
+            retryable_search_error(&err),
+            retry,
+            "status={status}: {err}"
+        );
         assert!(!err.to_string().contains("test-secret"));
     }
     for body in [

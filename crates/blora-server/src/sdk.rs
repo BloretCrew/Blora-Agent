@@ -56,6 +56,9 @@ where
     runtime
         .recover_interrupted_run_requests()
         .map_err(|err| err.to_string())?;
+    runtime
+        .recover_agent_follow_up_tasks()
+        .map_err(|err| err.to_string())?;
     let (stop, _) = watch::channel(false);
     let state = sdk_state(runtime, workspace, stop.clone());
     let shutdown_state = state.clone();

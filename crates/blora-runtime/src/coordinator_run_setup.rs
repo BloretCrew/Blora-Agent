@@ -36,12 +36,7 @@ impl Runtime {
         let imagine = mode == Mode::Imagine;
         let plan_mode = permission_mode == PermissionMode::Plan;
         let mcp = if self.config.features.mcp && !options.internal {
-            crate::mcp::McpManager::load_with(
-                std::path::Path::new(exec_root),
-                self.config.mcp_config_path().as_deref(),
-                self.config.mcp_workspace_enabled(),
-                self.config.inherit_env,
-            )
+            self.mcp_manager(std::path::Path::new(exec_root))
         } else {
             None
         };

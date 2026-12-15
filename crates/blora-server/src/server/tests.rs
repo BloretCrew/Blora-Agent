@@ -90,12 +90,31 @@ async fn mock_user(headers: HttpHeaderMap) -> Json<serde_json::Value> {
     Json(serde_json::json!({"username":"alice","nickname":"Alice","email":"alice@example.test"}))
 }
 
-fn test_runtime(store: blora_storage::SqliteStore) -> Runtime {
+pub(crate) fn test_runtime(store: blora_storage::SqliteStore) -> Runtime {
     let mut config = blora_runtime::RuntimeConfig::legacy();
     config.provider = blora_runtime::ProviderSource::Explicit(std::sync::Arc::new(
         blora_model_test::ScriptedProvider::new(),
     ));
     Runtime::with_config(store, config)
+}
+
+pub(crate) fn message_test_state(runtime: Arc<Runtime>, workspace: PathBuf) -> AppState {
+    AppState {
+        runtime,
+        workspace,
+        cancels: Arc::new(Mutex::new(HashMap::new())),
+        require_auth: false,
+        passport: None,
+        device_attempts: Arc::new(Mutex::new(HashMap::new())),
+        passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+        clients: Arc::new(Mutex::new(HashMap::new())),
+        run_admission: Arc::new(Mutex::new(())),
+        shutdown: None,
+        control_token: None,
+        daemon_mode: false,
+        stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
+    }
 }
 
 struct OAuthHarness {
@@ -795,6 +814,20 @@ async fn agent_resume_route_returns_run_id_and_maps_transition_errors() {
         updated_at: chrono::Utc::now(),
     };
     store.insert_agent(&completed).unwrap();
+
+    let (status, _, body) = h
+        .request(
+            &format!("/api/agents/{}/resume", completed.id),
+            "",
+            Some(serde_json::json!({
+                "prompt": "continue",
+                "auto_approve": true
+            })),
+            "",
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("confirmed: true"));
 
     let resume_body = serde_json::json!({"prompt":"continue"});
     let (status, _, body) = h

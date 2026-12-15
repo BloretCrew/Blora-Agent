@@ -38,7 +38,7 @@ impl TurnPolicy {
     }
 
     pub(super) fn record_length_continuation(&mut self, turn: u32, max_turns: u32) -> bool {
-        if self.continuations >= MAX_LENGTH_CONTINUATIONS || turn + 1 >= max_turns {
+        if self.continuations >= MAX_LENGTH_CONTINUATIONS || turn >= max_turns {
             return false;
         }
         self.continuations += 1;
@@ -138,7 +138,7 @@ mod tests {
             assert!(policy.record_length_continuation(turn, 10));
         }
         assert!(!policy.record_length_continuation(MAX_LENGTH_CONTINUATIONS, 10));
-        assert!(!policy.record_length_continuation(0, 1));
+        assert!(!policy.record_length_continuation(1, 1));
         assert!(matches!(
             policy.observe_tool_batch(&batch()),
             ToolBatchPolicy::Dispatch { .. }
@@ -151,7 +151,7 @@ mod tests {
         let mut policy = TurnPolicy::default();
         assert!(policy.should_continue_after_length_limit("MAX_TOKENS", 0, 3));
         assert!(!policy.should_continue_after_length_limit("stop", 1, 3));
-        assert!(!policy.should_continue_after_length_limit("length", 2, 3));
+        assert!(!policy.should_continue_after_length_limit("length", 3, 3));
         assert!(is_output_limit("max_output_tokens"));
         assert!(!is_output_limit("tool_calls"));
     }

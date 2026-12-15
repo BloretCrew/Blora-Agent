@@ -13,19 +13,110 @@ pub struct InboxItem {
     pub attachments: Value,
     pub client_message_id: String,
     pub status: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub sender_session_id: Option<SessionId>,
+    #[serde(default)]
+    pub sender_agent_id: Option<AgentId>,
+    #[serde(default)]
+    pub target_agent_id: Option<AgentId>,
+    #[serde(default)]
+    pub message_team_id: Option<blora_types::TeamId>,
+    #[serde(default)]
+    pub wake_requested: bool,
+    #[serde(default)]
+    pub message_kind: Option<String>,
+    #[serde(default)]
+    pub correlation_id: Option<String>,
+    #[serde(default)]
+    pub rejection_reason: Option<String>,
+    #[serde(default)]
+    pub response_deadline_at: Option<String>,
+    #[serde(default)]
+    pub response_overdue: bool,
 }
 
-fn read_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxItem> {
+const RESPONSE_TIMEOUT_MINUTES: i64 = 5;
+
+pub(super) fn response_deadline(
+    created_at: Option<&str>,
+    status: &str,
+    message_kind: Option<&str>,
+    correlation_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> (Option<String>, bool) {
+    if !matches!(
+        message_kind,
+        Some("task" | "approval_request" | "shutdown_request")
+    ) || correlation_id.is_none_or(|value| value.trim().is_empty())
+    {
+        return (None, false);
+    }
+    let Some(deadline) = created_at
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|created| {
+            created.with_timezone(&Utc) + chrono::Duration::minutes(RESPONSE_TIMEOUT_MINUTES)
+        })
+    else {
+        return (None, false);
+    };
+    let overdue = matches!(status, "pending" | "delivered" | "read") && now > deadline;
+    (Some(deadline.to_rfc3339()), overdue)
+}
+
+pub(super) fn read_item(
+    row: &rusqlite::Row<'_>,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<InboxItem> {
     let attachments = serde_json::from_str(&row.get::<_, String>(3)?).map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(err))
     })?;
+    let status: String = row.get(5)?;
+    let created_at: Option<String> = row.get(11)?;
+    let message_kind: Option<String> = row.get(12)?;
+    let correlation_id: Option<String> = row.get(13)?;
+    let (response_deadline_at, response_overdue) = response_deadline(
+        created_at.as_deref(),
+        &status,
+        message_kind.as_deref(),
+        correlation_id.as_deref(),
+        now,
+    );
     Ok(InboxItem {
         id: row.get(0)?,
         mode: row.get(1)?,
         text: row.get(2)?,
         attachments,
         client_message_id: row.get(4)?,
-        status: row.get(5)?,
+        status,
+        created_at,
+        sender_session_id: row
+            .get::<_, Option<String>>(6)?
+            .map(|value| SessionId::parse(&value))
+            .transpose()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        sender_agent_id: row
+            .get::<_, Option<String>>(7)?
+            .map(|value| AgentId::parse(&value))
+            .transpose()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        target_agent_id: row
+            .get::<_, Option<String>>(8)?
+            .map(|value| AgentId::parse(&value))
+            .transpose()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        message_team_id: row
+            .get::<_, Option<String>>(9)?
+            .map(|value| blora_types::TeamId::parse(&value))
+            .transpose()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        wake_requested: row.get::<_, bool>(10)?,
+        message_kind,
+        correlation_id,
+        rejection_reason: row.get(14)?,
+        response_deadline_at,
+        response_overdue,
     })
 }
 
@@ -55,11 +146,13 @@ impl SqliteStore {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(BloraError::storage)?;
         event_store::session_exists(&tx, session)?;
+        let now = self.clock.now();
+        let now_text = now.to_rfc3339();
         let inserted = tx.execute(
             "INSERT INTO steers (session_id, mode, message, attachments, client_message_id, created_at, submission_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(session_id, client_message_id) WHERE client_message_id <> '' DO NOTHING",
-            params![session.as_str(), mode, text, attachments.to_string(), key, self.clock.now().to_rfc3339(), hash],
+            params![session.as_str(), mode, text, attachments.to_string(), key, now_text.clone(), hash],
         ).map_err(BloraError::storage)?;
         let item = if inserted == 1 {
             InboxItem {
@@ -69,12 +162,23 @@ impl SqliteStore {
                 attachments: attachments.clone(),
                 client_message_id: key.into(),
                 status: "pending".into(),
+                created_at: Some(now_text),
+                sender_session_id: None,
+                sender_agent_id: None,
+                target_agent_id: None,
+                message_team_id: None,
+                wake_requested: false,
+                message_kind: None,
+                correlation_id: None,
+                rejection_reason: None,
+                response_deadline_at: None,
+                response_overdue: false,
             }
         } else {
             let (item, original) = tx.query_row(
-                "SELECT id, mode, message, attachments, client_message_id, status, submission_hash FROM steers
+                "SELECT id, mode, message, attachments, client_message_id, status, sender_session_id, sender_agent_id, target_agent_id, message_team_id, wake_requested, created_at, NULL, NULL, NULL, submission_hash FROM steers
                  WHERE session_id=?1 AND client_message_id=?2 AND client_message_id <> ''",
-                params![session.as_str(), key], |row| Ok((read_item(row)?,row.get::<_,Option<String>>(6)?)),
+                params![session.as_str(), key], move |row| Ok((read_item(row, now)?,row.get::<_,Option<String>>(15)?)),
             ).map_err(BloraError::storage)?;
             if hash != original {
                 return Err(BloraError::storage("inbox client_message_id conflict"));
@@ -87,11 +191,12 @@ impl SqliteStore {
 
     pub fn inbox_list(&self, session: &SessionId) -> Result<Vec<InboxItem>> {
         let conn = self.lock();
+        let now = self.clock.now();
         let mut stmt = conn.prepare_cached(
-            "SELECT id, mode, message, attachments, client_message_id, status FROM steers
-             WHERE session_id=?1 AND consumed_at IS NULL AND status IN ('pending','claimed') ORDER BY id",
+            "SELECT id, mode, message, attachments, client_message_id, status, sender_session_id, sender_agent_id, target_agent_id, message_team_id, wake_requested, created_at, NULL, NULL, NULL FROM steers
+             WHERE session_id=?1 AND mode<>'agent_message' AND consumed_at IS NULL AND status IN ('pending','claimed') ORDER BY id",
         ).map_err(BloraError::storage)?;
-        stmt.query_map([session.as_str()], read_item)
+        stmt.query_map([session.as_str()], move |row| read_item(row, now))
             .map_err(BloraError::storage)?
             .collect::<rusqlite::Result<_>>()
             .map_err(BloraError::storage)
@@ -123,33 +228,33 @@ impl SqliteStore {
         let sid = session.as_str();
         let changed = match action {
             "edit" => conn.execute(
-                "UPDATE steers SET message=?3 WHERE session_id=?1 AND id=?2 AND status='pending'",
+                "UPDATE steers SET message=?3 WHERE session_id=?1 AND id=?2 AND mode<>'agent_message' AND status='pending'",
                 params![sid, id, text.ok_or_else(|| BloraError::storage("missing inbox text"))?],
             ),
             "cancel" => conn.execute(
-                "UPDATE steers SET status='cancelled', consumed_at=?3 WHERE session_id=?1 AND id=?2 AND status='pending'",
+                "UPDATE steers SET status='cancelled', consumed_at=?3 WHERE session_id=?1 AND id=?2 AND mode<>'agent_message' AND status='pending'",
                 params![sid, id, self.clock.now().to_rfc3339()],
             ),
             "clear" if id == 0 => conn.execute(
-                "UPDATE steers SET status='cancelled', consumed_at=?2 WHERE session_id=?1 AND status='pending'",
+                "UPDATE steers SET status='cancelled', consumed_at=?2 WHERE session_id=?1 AND mode<>'agent_message' AND status='pending'",
                 params![sid, self.clock.now().to_rfc3339()],
             ),
             "promote" => conn.execute(
-                "UPDATE steers SET mode='steer' WHERE session_id=?1 AND id=?2 AND status='pending' AND mode='follow_up'",
+                "UPDATE steers SET mode='steer' WHERE session_id=?1 AND id=?2 AND mode<>'agent_message' AND status='pending' AND mode='follow_up'",
                 params![sid, id],
             ),
             "claim" => conn.execute(
-                "UPDATE steers SET status='claimed', owner_pid=?3 WHERE session_id=?1 AND id=?2 AND status='pending' AND consumed_at IS NULL
+                "UPDATE steers SET status='claimed', owner_pid=?3 WHERE session_id=?1 AND id=?2 AND mode<>'agent_message' AND status='pending' AND consumed_at IS NULL
                  AND NOT EXISTS (SELECT 1 FROM session_settings WHERE session_id=?1 AND key='inbox.paused' AND value='true')",
                 params![sid, id, std::process::id()],
             ),
             "release" => conn.execute(
-                "UPDATE steers SET status='pending', owner_pid=NULL WHERE session_id=?1 AND id=?2 AND status='claimed' AND owner_pid=?3",
+                "UPDATE steers SET status='pending', owner_pid=NULL WHERE session_id=?1 AND id=?2 AND mode<>'agent_message' AND status='claimed' AND owner_pid=?3",
                 params![sid, id, std::process::id()],
             ),
             "deliver" => return deliver(&conn, session, id),
             "fail" => conn.execute(
-                "UPDATE steers SET status='failed', consumed_at=?3 WHERE session_id=?1 AND id=?2 AND status='claimed' AND owner_pid=?4",
+                "UPDATE steers SET status='failed', consumed_at=?3 WHERE session_id=?1 AND id=?2 AND mode<>'agent_message' AND status='claimed' AND owner_pid=?4",
                 params![sid, id, self.clock.now().to_rfc3339(), std::process::id()],
             ),
             _ => return Err(BloraError::storage("invalid inbox action or id")),
@@ -160,7 +265,7 @@ impl SqliteStore {
 
 fn deliver(conn: &Connection, session: &SessionId, id: i64) -> Result<bool> {
     conn.execute(
-        "UPDATE steers SET status='delivered', consumed_at=?3 WHERE session_id=?1 AND id=?2 AND status='claimed' AND owner_pid=?4",
+        "UPDATE steers SET status='delivered', consumed_at=?3 WHERE session_id=?1 AND id=?2 AND mode<>'agent_message' AND status='claimed' AND owner_pid=?4",
         params![session.as_str(), id, Utc::now().to_rfc3339(), std::process::id()],
     ).map(|changed| changed == 1).map_err(BloraError::storage)
 }

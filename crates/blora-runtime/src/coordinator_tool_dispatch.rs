@@ -77,10 +77,75 @@ impl Runtime {
             domain: domain.as_deref(),
         };
         let rule = backend.policy().action_decision(&action);
+        let mcp_tool = call.name.starts_with("mcp__");
+        let mcp_read_effect =
+            mcp_tool && mcp.is_some_and(|manager| manager.server_tool_is_read_only(&call.name));
+        let mcp_server = mcp_tool
+            .then(|| mcp.and_then(|manager| manager.server_name_for_tool(&call.name)))
+            .flatten();
+        let mcp_config_policy = mcp.and_then(|manager| {
+            if mcp_tool {
+                Some(manager.tool_policy(&call.name))
+            } else if call.name.starts_with("mcp_") {
+                let server = arguments.get("server").and_then(Value::as_str);
+                let policies = server
+                    .map(|server| vec![manager.server_policy(server, None)])
+                    .unwrap_or_else(|| {
+                        manager
+                            .server_names()
+                            .iter()
+                            .map(|server| manager.server_policy(server, None))
+                            .collect()
+                    });
+                if policies.contains(&crate::mcp::McpToolPolicy::Deny) {
+                    Some(crate::mcp::McpToolPolicy::Deny)
+                } else if policies.contains(&crate::mcp::McpToolPolicy::Ask) {
+                    Some(crate::mcp::McpToolPolicy::Ask)
+                } else if !policies.is_empty()
+                    && policies
+                        .iter()
+                        .all(|policy| *policy == crate::mcp::McpToolPolicy::Allow)
+                {
+                    Some(crate::mcp::McpToolPolicy::Allow)
+                } else {
+                    Some(crate::mcp::McpToolPolicy::Inherit)
+                }
+            } else {
+                None
+            }
+        });
+        let mcp_config_policy = mcp_config_policy.unwrap_or(crate::mcp::McpToolPolicy::Inherit);
+        let mcp_config_allow = mcp_config_policy == crate::mcp::McpToolPolicy::Allow
+            && (mcp_tool || call.name.starts_with("mcp_"));
+        let mcp_rule = mcp_server.as_deref().and_then(|server| {
+            let action = blora_policy::Action {
+                tool: Some(server),
+                ..blora_policy::Action::default()
+            };
+            backend.policy().action_decision(&action)
+        });
+        let builtin_mcp_rule = (!mcp_tool && call.name.starts_with("mcp_"))
+            .then(|| {
+                let action = blora_policy::Action {
+                    tool: arguments.get("server").and_then(Value::as_str),
+                    ..blora_policy::Action::default()
+                };
+                backend.policy().action_decision(&action)
+            })
+            .flatten();
         let project_rule_ask =
             backend.policy().project_rules().effect(&action) == Some(blora_policy::RuleEffect::Ask);
-        let effective_rule = rule;
         let plan_mode = backend.policy().mode() == PermissionMode::Plan;
+        if plan_mode && mcp_tool && !mcp_read_effect {
+            self.record_tool_failure_output(
+                session_id,
+                run_id,
+                turn_id,
+                call,
+                format!("MCP tool {} denied in plan mode", call.name),
+            )?;
+            return Ok(());
+        }
         let baseline = match call.name.as_str() {
             "write_file" | "apply_patch" => arguments["path"]
                 .as_str()
@@ -99,7 +164,9 @@ impl Runtime {
             ),
             _ => None,
         };
-        let high_impact = blora_policy::requires_human_confirmation_tool(&call.name, &arguments)
+        let high_impact = (blora_policy::requires_human_confirmation_tool(&call.name, &arguments)
+            && !mcp_read_effect
+            && !mcp_config_allow)
             || (call.name == "web_fetch" && domain.as_deref().is_some_and(blora_policy::sensitive));
         let review_eligible = backend.policy().mode() == PermissionMode::Auto
             && call.name == "shell"
@@ -112,18 +179,26 @@ impl Runtime {
             && high_impact)
             || (plan_mode && matches!(call.name.as_str(), "write_file" | "apply_patch"))
             || (project_rule_ask && rule == Some(blora_policy::Decision::Ask))
-            || (baseline == Some(blora_policy::Decision::Ask)
-                && !review_eligible
-                && backend.policy().mode() != PermissionMode::Auto);
+            || (baseline == Some(blora_policy::Decision::Ask) && !review_eligible)
+            || mcp_rule == Some(blora_policy::Decision::Ask)
+            || mcp_config_policy == crate::mcp::McpToolPolicy::Ask
+            || builtin_mcp_rule == Some(blora_policy::Decision::Ask);
         let policy_ask = (rule == Some(blora_policy::Decision::Ask) && project_rule_ask)
             || (baseline == Some(blora_policy::Decision::Ask) && !review_eligible)
-            || (rule == Some(blora_policy::Decision::Ask) && !review_eligible);
+            || (rule == Some(blora_policy::Decision::Ask) && !review_eligible)
+            || mcp_rule == Some(blora_policy::Decision::Ask)
+            || mcp_config_policy == crate::mcp::McpToolPolicy::Ask
+            || builtin_mcp_rule == Some(blora_policy::Decision::Ask);
         if backend.policy().mode() == PermissionMode::Auto && policy_ask {
             self.shadow_evaluate(
                 session_id, options, &call.name, &call.id, &arguments, cancel,
             );
         }
-        if effective_rule == Some(blora_policy::Decision::Deny) {
+        let policy_allow = rule == Some(blora_policy::Decision::Allow)
+            || mcp_rule == Some(blora_policy::Decision::Allow)
+            || mcp_config_allow
+            || builtin_mcp_rule == Some(blora_policy::Decision::Allow);
+        if rule == Some(blora_policy::Decision::Deny) {
             self.record_tool_failure_output(
                 session_id,
                 run_id,
@@ -133,42 +208,81 @@ impl Runtime {
             )?;
             return Ok(());
         }
+        if mcp_rule == Some(blora_policy::Decision::Deny) {
+            self.record_tool_failure_output(
+                session_id,
+                run_id,
+                turn_id,
+                call,
+                format!(
+                    "MCP server {} denied by permission rule",
+                    mcp_server.as_deref().unwrap_or_default()
+                ),
+            )?;
+            return Ok(());
+        }
+        if mcp_config_policy == crate::mcp::McpToolPolicy::Deny {
+            self.record_tool_failure_output(
+                session_id,
+                run_id,
+                turn_id,
+                call,
+                format!("MCP tool {} denied by server policy", call.name),
+            )?;
+            return Ok(());
+        }
+        if builtin_mcp_rule == Some(blora_policy::Decision::Deny) {
+            self.record_tool_failure_output(
+                session_id,
+                run_id,
+                turn_id,
+                call,
+                "MCP server denied by permission rule".to_owned(),
+            )?;
+            return Ok(());
+        }
         let rule_ask_summary = format!("permission rule requires approval for {}", call.name);
         let mut auto_preapproved = false;
-        if backend.policy().mode() == PermissionMode::Auto
-            && high_impact
-            && !review_eligible
-            && rule != Some(blora_policy::Decision::Ask)
+        let mcp_ask_summary = format!(
+            "MCP server {} requires approval",
+            mcp_server
+                .as_deref()
+                .or_else(|| arguments.get("server").and_then(Value::as_str))
+                .unwrap_or("all configured servers")
+        );
+        if mcp_rule == Some(blora_policy::Decision::Ask)
+            || mcp_config_policy == crate::mcp::McpToolPolicy::Ask
+            || builtin_mcp_rule == Some(blora_policy::Decision::Ask)
         {
-            let summary = format!(
-                "High-impact action requires your confirmation: {}",
-                call.name
-            );
-            let allowed = self.authorize_action(
-                session_id, run_id, turn_id, call, &arguments, &summary, options, &backend, cancel,
-            );
-            let allowed = match allowed? {
-                AuthorizationResult::Allowed => true,
-                AuthorizationResult::Denied(reason) => {
-                    record_review_denial(self, session_id, run_id, turn_id, call, reason)?;
-                    return Ok(());
-                }
-                AuthorizationResult::AwaitingApproval => false,
-            };
-            if !allowed {
+            let approved = options.interactive
+                && self.await_human(
+                    session_id,
+                    run_id,
+                    turn_id,
+                    &call.name,
+                    &mcp_ask_summary,
+                    cancel,
+                )?;
+            if !approved {
                 self.record_tool_failure_output(
                     session_id,
                     run_id,
                     turn_id,
                     call,
-                    format!("approval required: {summary}"),
+                    mcp_ask_summary.clone(),
                 )?;
-                return Err(BloraError::ApprovalRequired(summary));
+                return if options.interactive {
+                    Ok(())
+                } else {
+                    Err(BloraError::ApprovalRequired(mcp_ask_summary))
+                };
             }
             auto_preapproved = true;
         }
         if backend.policy().mode() == PermissionMode::Auto
-            && (call.name.starts_with("plugin__") || call.name.starts_with("mcp__"))
+            && high_impact
+            && !review_eligible
+            && rule != Some(blora_policy::Decision::Ask)
             && !auto_preapproved
         {
             let summary = format!(
@@ -193,10 +307,42 @@ impl Runtime {
                     call,
                     format!("approval required: {summary}"),
                 )?;
-                if !options.interactive {
-                    return Err(BloraError::ApprovalRequired(summary));
+                return Err(BloraError::ApprovalRequired(summary));
+            }
+        }
+        if backend.policy().mode() == PermissionMode::Auto
+            && (call.name.starts_with("plugin__")
+                || (mcp_tool && !mcp_read_effect && !mcp_config_allow)
+                || (call.name.starts_with("mcp_") && !policy_allow))
+            && !auto_preapproved
+        {
+            let summary = format!(
+                "High-impact action requires your confirmation: {}",
+                call.name
+            );
+            auto_preapproved = match self.authorize_action(
+                session_id, run_id, turn_id, call, &arguments, &summary, options, &backend, cancel,
+            )? {
+                AuthorizationResult::Allowed => true,
+                AuthorizationResult::Denied(reason) => {
+                    record_review_denial(self, session_id, run_id, turn_id, call, reason)?;
+                    return Ok(());
                 }
-                return Ok(());
+                AuthorizationResult::AwaitingApproval => false,
+            };
+            if !auto_preapproved {
+                self.record_tool_failure_output(
+                    session_id,
+                    run_id,
+                    turn_id,
+                    call,
+                    format!("approval required: {summary}"),
+                )?;
+                return if options.interactive {
+                    Ok(())
+                } else {
+                    Err(BloraError::ApprovalRequired(summary))
+                };
             }
         }
         if let Some(rule) = rule.filter(|_| !auto_preapproved) {
@@ -373,6 +519,7 @@ impl Runtime {
                 }
                 "subagent" => self
                     .manage_subagent_tool(session_id, run_id, turn_id, &arguments, options, cancel),
+                "agent_message" => self.agent_message_tool(session_id, &arguments, options, cancel),
                 "schedule" => self.schedule_tool(session_id, run_id, turn_id, &arguments, options),
                 "schedule_task" => self.schedule_task_tool(session_id, &arguments, options),
                 "artifact" => self.artifact_tool(session_id, run_id, turn_id, &arguments, backend),
@@ -383,14 +530,12 @@ impl Runtime {
                     session_id, run_id, turn_id, &arguments, backend, options, cancel,
                 ),
                 "mcp_list_resources" | "mcp_read_resource" | "mcp_list_prompts"
-                | "mcp_get_prompt" => self.mcp_tools(&call.name, &arguments, mcp),
-                name if name.starts_with("mcp__") => {
-                    backend
-                        .policy()
-                        .require(backend.policy().mcp_server(name), name)?;
-                    mcp.ok_or_else(|| BloraError::Other("MCP client is not connected".to_owned()))
-                        .and_then(|client| client.call(name, &arguments))
+                | "mcp_get_prompt" => {
+                    self.mcp_tools(session_id, run_id, turn_id, &call.name, &arguments, mcp)
                 }
+                name if name.starts_with("mcp__") => mcp
+                    .ok_or_else(|| BloraError::Other("MCP client is not connected".to_owned()))
+                    .and_then(|client| client.call(name, &arguments)),
                 name if name.starts_with("plugin__") => {
                     crate::plugins::execute(backend, plugins, name, &arguments)
                 }

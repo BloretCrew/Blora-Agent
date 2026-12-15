@@ -934,6 +934,14 @@ impl Worker {
                     self.active(&id)?;
                     let result = match query.as_str() {
                         "queue" => self.client.inbox_command(id.as_str(), &args)?,
+                        "agent-inbox" => self
+                            .client
+                            .agent_inbox_command(id.as_str(), &args)
+                            .map_err(text)?,
+                        "team-board" => self
+                            .client
+                            .team_board_command(id.as_str(), &args)
+                            .map_err(text)?,
                         "steer" | "interject" => {
                             self.client
                                 .submit_input(id.as_str(), &args, "steer", false)

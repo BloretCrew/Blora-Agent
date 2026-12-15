@@ -36,8 +36,8 @@ mod workflow;
 mod test_support;
 
 pub use agents::{
-    MAX_RUNNING_CHILDREN, MAX_SUBAGENT_DEPTH, SUBAGENT_TURNS, SubagentCancel, SubagentDetails,
-    SubagentMetricsSnapshot,
+    AgentActivityItem, MAX_RUNNING_CHILDREN, MAX_SUBAGENT_DEPTH, SUBAGENT_TURNS, SubagentCancel,
+    SubagentDetails, SubagentMetricsSnapshot,
 };
 pub use blora_exec::{GitIndicator, command, open_url};
 pub use blora_policy::PermissionMode;

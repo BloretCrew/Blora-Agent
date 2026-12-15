@@ -323,6 +323,8 @@ impl Runtime {
     /// which `recover_stale_tasks` turns into a retry on the next pump.
     pub fn pump(&self) -> Result<Vec<TaskId>> {
         self.reconcile_stale_agents()?;
+        self.reconcile_stale_team_dispatches(Duration::seconds(300))?;
+        self.recover_agent_message_wakeups()?;
         self.drain_cancel_requests()?;
         self.recover_stale_tasks()?;
         let claimed = self.store.claim_due_tasks(Utc::now())?;
