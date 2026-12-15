@@ -97,7 +97,7 @@ impl Runtime {
         }
     }
 
-    fn web_ceiling(&self) -> Option<bool> {
+    pub(crate) fn web_ceiling(&self) -> Option<bool> {
         self.config.network.or_else(|| {
             if !self.config.inherit_env {
                 Some(false)

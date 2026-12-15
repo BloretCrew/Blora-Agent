@@ -467,6 +467,24 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                     context.values.main_permission_owner,
                     context.values.display_preferences,
                 );
+                if let Some(dialog) = context.modal_presence.settings_dialog.as_mut()
+                    && dialog.page == settings::SETTINGS_DAEMON_PAGE
+                {
+                    if let Ok(enabled) = context
+                        .values
+                        .display_preferences
+                        .permission_shadow_evaluation()
+                    {
+                        dialog.daemon.permission_shadow_evaluation = enabled;
+                    }
+                    if let Ok(records) = context
+                        .values
+                        .display_preferences
+                        .permission_shadow_evaluations()
+                    {
+                        dialog.daemon.shadow_evaluations = records;
+                    }
+                }
                 let now_focus = settings::focus_mode();
                 if now_focus != was_focus {
                     context.sidebar.collapsed = now_focus;

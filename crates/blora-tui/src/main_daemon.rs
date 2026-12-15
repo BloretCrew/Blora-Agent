@@ -70,6 +70,9 @@ pub(crate) enum Command {
     StopDaemon {
         stop_running: bool,
     },
+    ShadowPreferences,
+    SetShadowEvaluation(bool),
+    LabelShadowEvaluation(String, String),
 }
 
 pub(crate) enum Reply {
@@ -93,6 +96,7 @@ pub(crate) enum Reply {
     GitPanel(SessionId, Box<Result<git::Response, String>>),
     GitIndicator(SessionId, Option<crate::view::GitStatusInfo>),
     DaemonStatus(Box<Result<crate::daemon_client::DaemonRuntimeStatus, String>>),
+    ShadowPreferences(Box<Result<crate::daemon_client::TuiPreferences, String>>),
     DaemonRestarted(Result<(), String>),
     DaemonStopped(Result<(), String>),
 }
@@ -867,6 +871,35 @@ impl Worker {
                     let status = self.client.runtime_status().map_err(text);
                     self.send(Reply::DaemonStatus(Box::new(status)));
                 }
+                Command::ShadowPreferences => {
+                    let preferences = self.client.tui_preferences().map_err(text);
+                    self.send(Reply::ShadowPreferences(Box::new(preferences)));
+                }
+                Command::SetShadowEvaluation(enabled) => {
+                    let result = self
+                        .client
+                        .set_permission_shadow_evaluation(enabled)
+                        .map(|_| ())
+                        .map_err(text);
+                    self.send(Reply::Panel(match result {
+                        Ok(()) => format!("影子评估已{}", if enabled { "开启" } else { "关闭" }),
+                        Err(error) => format!("保存设置失败：{error}"),
+                    }));
+                    let preferences = self.client.tui_preferences().map_err(text);
+                    self.send(Reply::ShadowPreferences(Box::new(preferences)));
+                }
+                Command::LabelShadowEvaluation(candidate, verdict) => {
+                    let result = self
+                        .client
+                        .label_permission_shadow_evaluation(&candidate, &verdict)
+                        .map_err(text);
+                    self.send(Reply::Panel(result.map_or_else(
+                        |error| format!("标注失败：{error}"),
+                        |_| "已保存人工标注".to_owned(),
+                    )));
+                    let preferences = self.client.tui_preferences().map_err(text);
+                    self.send(Reply::ShadowPreferences(Box::new(preferences)));
+                }
                 Command::StopDaemon { stop_running } => {
                     match self.client.stop_daemon(stop_running) {
                         Ok(_) => {
@@ -1493,6 +1526,7 @@ impl Ui {
         dialog.daemon.loading = true;
         *dialogs.settings_dialog = Some(dialog);
         let _ = self.dispatch(daemon, Command::DaemonStatus);
+        let _ = self.dispatch(daemon, Command::ShadowPreferences);
         if !self.settings_loaded {
             let _ = self.dispatch(daemon, Command::LoadSettings);
         }
@@ -1512,6 +1546,13 @@ impl Ui {
         dialog.daemon.loading = true;
         let command = match action {
             crate::settings::DaemonAction::Refresh => Command::DaemonStatus,
+            crate::settings::DaemonAction::SetShadowEvaluation(enabled) => {
+                Command::SetShadowEvaluation(enabled)
+            }
+            crate::settings::DaemonAction::LabelShadowEvaluation {
+                candidate_id,
+                verdict,
+            } => Command::LabelShadowEvaluation(candidate_id, verdict),
             crate::settings::DaemonAction::Restart => {
                 Command::RestartDaemon(workspace.to_path_buf())
             }
@@ -1680,6 +1721,20 @@ impl Ui {
                                     status.interrupted_requests.len();
                             }
                             Err(error) => dialog.daemon.error = Some(error),
+                        }
+                    }
+                }
+                Ok(Reply::ShadowPreferences(result)) => {
+                    changed = true;
+                    if let Some(dialog) = settings_dialog.as_mut() {
+                        match result.as_ref() {
+                            Ok(preferences) => {
+                                dialog.daemon.permission_shadow_evaluation =
+                                    preferences.permission_shadow_evaluation;
+                                dialog.daemon.shadow_evaluations =
+                                    preferences.permission_shadow_evaluations.clone();
+                            }
+                            Err(error) => dialog.daemon.error = Some(error.clone()),
                         }
                     }
                 }

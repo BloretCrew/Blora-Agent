@@ -379,7 +379,6 @@ fn side_bypass_applies_from_the_shared_permission_picker() {
     ));
     panel.control_owner = ControlOwner::Side(panel.chat.as_ref().unwrap().id.clone());
     let mut side_mode = Auto;
-    let mut confirmed = main_mode;
     let mut picker = Some(crate::view::PermissionDialog::new(Auto));
     let selected = blora_policy::PermissionMode::ALL
         .iter()
@@ -392,13 +391,11 @@ fn side_bypass_applies_from_the_shared_permission_picker() {
             &mut picker,
             &mut panel,
             &mut side_mode,
-            &mut confirmed,
         )
         .is_some()
     );
     assert_eq!(side_mode, Auto);
     assert_eq!(panel.control_chat().unwrap().permission(main_mode), Yolo);
-    assert_eq!(confirmed, main_mode);
 }
 #[test]
 fn tabs_deduplicate_and_chat_keeps_original_project_and_history() {

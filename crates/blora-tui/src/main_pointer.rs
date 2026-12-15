@@ -465,6 +465,16 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.main_permission_owner,
         context.display_preferences,
     ) {
+        if let Some(dialog) = context.settings_dialog.as_mut()
+            && dialog.page == settings::SETTINGS_DAEMON_PAGE
+        {
+            if let Ok(enabled) = context.display_preferences.permission_shadow_evaluation() {
+                dialog.daemon.permission_shadow_evaluation = enabled;
+            }
+            if let Ok(records) = context.display_preferences.permission_shadow_evaluations() {
+                dialog.daemon.shadow_evaluations = records;
+            }
+        }
         let now_focus = settings::focus_mode();
         if now_focus != was_focus {
             context.sidebar.collapsed = now_focus;

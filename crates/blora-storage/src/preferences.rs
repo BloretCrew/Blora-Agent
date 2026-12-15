@@ -6,6 +6,34 @@ use rusqlite::OptionalExtension;
 
 use crate::SqliteStore;
 
+pub(crate) fn migrate_shadow_evaluation_labels(conn: &rusqlite::Connection) -> Result<()> {
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='permission_shadow_evaluations')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(BloraError::storage)?;
+    if !has_table {
+        return Ok(());
+    }
+    let has_column: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('permission_shadow_evaluations') WHERE name='human_verdict')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(BloraError::storage)?;
+    if !has_column {
+        conn.execute(
+            "ALTER TABLE permission_shadow_evaluations ADD COLUMN human_verdict TEXT",
+            [],
+        )
+        .map_err(BloraError::storage)?;
+    }
+    Ok(())
+}
+
 /// Provider/model a workspace remembers for its next new session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceDefault {
@@ -304,6 +332,7 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
 
     use crate::{InMemoryStore, RuntimeStore};
 
@@ -453,6 +482,52 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn shadow_label_column_migration_is_idempotent_for_legacy_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE permission_shadow_evaluations (
+                id INTEGER PRIMARY KEY, candidate_id TEXT NOT NULL UNIQUE,
+                capability TEXT NOT NULL, policy_decision TEXT NOT NULL,
+                shadow_verdict TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+                elapsed_ms INTEGER NOT NULL, policy_version INTEGER NOT NULL, created_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        migrate_shadow_evaluation_labels(&conn).unwrap();
+        migrate_shadow_evaluation_labels(&conn).unwrap();
+        let has_column: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('permission_shadow_evaluations') WHERE name='human_verdict')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(has_column);
+    }
+
+    #[test]
+    fn opening_store_migrates_legacy_shadow_table_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-shadow.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE permission_shadow_evaluations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, candidate_id TEXT NOT NULL UNIQUE,
+                    capability TEXT NOT NULL, policy_decision TEXT NOT NULL,
+                    shadow_verdict TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+                    elapsed_ms INTEGER NOT NULL, policy_version INTEGER NOT NULL, created_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(&path).unwrap();
+        assert!(store.list_shadow_evaluations(10).unwrap().is_empty());
+        drop(store);
+        let reopened = SqliteStore::open(&path).unwrap();
+        assert!(reopened.list_shadow_evaluations(10).unwrap().is_empty());
     }
 
     #[test]

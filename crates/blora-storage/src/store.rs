@@ -312,6 +312,34 @@ pub trait RuntimeStore: Send + Sync {
     fn tui_permission_mode(&self) -> Result<Option<String>> {
         Ok(None)
     }
+    fn tui_shadow_evaluation(&self) -> Result<bool> {
+        Ok(false)
+    }
+    fn set_tui_shadow_evaluation(&self, _enabled: bool) -> Result<()> {
+        Err(BloraError::storage(
+            "shadow evaluation preference not supported",
+        ))
+    }
+    fn record_shadow_evaluation(&self, _record: &ShadowEvaluationRecord) -> Result<()> {
+        Err(BloraError::storage(
+            "shadow evaluation storage not supported",
+        ))
+    }
+    fn clear_shadow_evaluations_before(&self, _before: &str) -> Result<usize> {
+        Err(BloraError::storage(
+            "shadow evaluation storage not supported",
+        ))
+    }
+    fn list_shadow_evaluations(&self, _limit: usize) -> Result<Vec<ShadowEvaluationSummary>> {
+        Err(BloraError::storage(
+            "shadow evaluation storage not supported",
+        ))
+    }
+    fn label_shadow_evaluation(&self, _candidate_id: &str, _verdict: &str) -> Result<()> {
+        Err(BloraError::storage(
+            "shadow evaluation storage not supported",
+        ))
+    }
     fn set_tui_permission_mode(&self, mode: &str) -> Result<()> {
         let _ = mode;
         Ok(())
@@ -425,6 +453,24 @@ pub trait RuntimeStore: Send + Sync {
 }
 
 impl RuntimeStore for SqliteStore {
+    fn tui_shadow_evaluation(&self) -> Result<bool> {
+        SqliteStore::tui_shadow_evaluation(self)
+    }
+    fn set_tui_shadow_evaluation(&self, enabled: bool) -> Result<()> {
+        SqliteStore::set_tui_shadow_evaluation(self, enabled)
+    }
+    fn record_shadow_evaluation(&self, record: &ShadowEvaluationRecord) -> Result<()> {
+        SqliteStore::record_shadow_evaluation(self, record)
+    }
+    fn clear_shadow_evaluations_before(&self, before: &str) -> Result<usize> {
+        SqliteStore::clear_shadow_evaluations_before(self, before)
+    }
+    fn list_shadow_evaluations(&self, limit: usize) -> Result<Vec<ShadowEvaluationSummary>> {
+        SqliteStore::list_shadow_evaluations(self, limit)
+    }
+    fn label_shadow_evaluation(&self, candidate_id: &str, verdict: &str) -> Result<()> {
+        SqliteStore::label_shadow_evaluation(self, candidate_id, verdict)
+    }
     fn web_access(&self, owner: &str, workspace: &str) -> Result<Option<(u64, String)>> {
         SqliteStore::web_access(self, owner, workspace)
     }

@@ -213,6 +213,63 @@ mod tests {
     }
 
     #[test]
+    fn shadow_preference_field_decodes_both_values_and_omission() {
+        let enabled: TuiPreferencesBody =
+            serde_json::from_str(r#"{"permission_shadow_evaluation":true}"#).unwrap();
+        let disabled: TuiPreferencesBody =
+            serde_json::from_str(r#"{"permission_shadow_evaluation":false}"#).unwrap();
+        let legacy: TuiPreferencesBody = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(enabled.permission_shadow_evaluation, Some(true));
+        assert_eq!(disabled.permission_shadow_evaluation, Some(false));
+        assert_eq!(legacy.permission_shadow_evaluation, None);
+    }
+
+    #[tokio::test]
+    async fn shadow_preference_update_is_persisted_and_returned() {
+        let runtime = Arc::new(blora_runtime::Runtime::from_store(
+            Arc::new(blora_storage::SqliteStore::open_in_memory().unwrap()),
+            blora_runtime::RuntimeConfig::legacy(),
+        ));
+        let state = AppState {
+            runtime,
+            workspace: std::env::current_dir().unwrap(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: None,
+            daemon_mode: false,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            connector: crate::connector::ConnectorManager::from_env(false),
+        };
+        let response = update_tui_preferences(
+            State(state.clone()),
+            Json(TuiPreferencesBody {
+                reduce_motion: None,
+                message_roles: None,
+                onboarding_version: None,
+                permission_mode: None,
+                permission_shadow_evaluation: Some(true),
+                workspace: None,
+                provider: None,
+                model: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.0["permission_shadow_evaluation"], true);
+        assert_eq!(state.runtime.tui_shadow_evaluation().unwrap(), true);
+        assert_eq!(
+            preferences_json(&state, None).unwrap()["permission_shadow_evaluation"],
+            true
+        );
+    }
+
+    #[test]
     fn workspace_keys_reject_empty_control_and_oversized_values() {
         assert_eq!(
             validate_workspace_key("  /work/project  ").ok().as_deref(),

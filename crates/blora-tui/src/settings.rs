@@ -700,12 +700,12 @@ mod input_tests {
     #[test]
     fn daemon_stop_requires_a_second_enter_and_escape_cancels_it() {
         let mut dialog = view::SettingsDialog::with_daemon(3, "127.0.0.1:8787".to_owned());
-        dialog.selected = 7;
+        dialog.selected = 8;
         assert!(matches!(
             InputAction::Confirm.apply(&mut dialog),
             InputOutcome::Stay
         ));
-        assert_eq!(dialog.daemon_confirm, Some(7));
+        assert_eq!(dialog.daemon_confirm, Some(8));
         assert!(matches!(
             InputAction::Cancel.apply(&mut dialog),
             InputOutcome::Stay

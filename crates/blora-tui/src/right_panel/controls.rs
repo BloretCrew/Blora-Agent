@@ -232,7 +232,6 @@ mod tests {
         let mut permission = None;
         let mut main = PermissionMode::Ask;
         let mut side = PermissionMode::Auto;
-        let mut confirmed = main;
         let event = Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert!(
             SideControlDialogs {
@@ -265,7 +264,6 @@ mod tests {
                 &mut permission,
                 &mut panel,
                 &mut side,
-                &mut confirmed
             )
             .is_some()
         );
@@ -274,7 +272,6 @@ mod tests {
             PermissionMode::Plan
         );
         assert_eq!(main, PermissionMode::Ask);
-        assert_eq!(confirmed, PermissionMode::Ask);
         assert_eq!(main, PermissionMode::Ask);
     }
 }

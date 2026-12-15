@@ -137,6 +137,8 @@ pub struct Runtime {
     pub(crate) multi_user_web: bool,
     pub(crate) store: std::sync::Arc<dyn RuntimeStore>,
     pub(crate) config: std::sync::Arc<RuntimeConfig>,
+    pub(crate) permission_rules: std::sync::Arc<blora_policy::RuleSet>,
+    pub(crate) permission_shadow_env_enabled: bool,
     review_counts:
         std::sync::Arc<Mutex<std::collections::HashMap<SessionId, auto_review::ReviewCounts>>>,
     pub(crate) sampling: std::sync::Arc<Mutex<std::collections::HashMap<SessionId, CancelToken>>>,
@@ -193,11 +195,20 @@ impl Runtime {
                     "1" | "on" | "true" | "yes"
                 )
             });
+        let permission_shadow_env_enabled = config.inherit_env
+            && std::env::var("BLORA_PERMISSION_SHADOW_EVALUATION").is_ok_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "on" | "true" | "yes"
+                )
+            });
         Self {
             store,
             background_web: false,
             multi_user_web: false,
             config: std::sync::Arc::new(config),
+            permission_rules: std::sync::Arc::new(blora_policy::RuleSet::default()),
+            permission_shadow_env_enabled,
             review_counts: Default::default(),
             sampling: Default::default(),
             instant_steer,

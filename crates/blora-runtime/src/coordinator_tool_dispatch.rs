@@ -118,6 +118,11 @@ impl Runtime {
         let policy_ask = (rule == Some(blora_policy::Decision::Ask) && project_rule_ask)
             || (baseline == Some(blora_policy::Decision::Ask) && !review_eligible)
             || (rule == Some(blora_policy::Decision::Ask) && !review_eligible);
+        if backend.policy().mode() == PermissionMode::Auto && policy_ask {
+            self.shadow_evaluate(
+                session_id, options, &call.name, &call.id, &arguments, cancel,
+            );
+        }
         if effective_rule == Some(blora_policy::Decision::Deny) {
             self.record_tool_failure_output(
                 session_id,

@@ -120,20 +120,48 @@ fn changing_settings_releases_a_slow_request_before_response() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let (runtime, id, backend) = setup(&listener, dir.path());
+    let mut config = RuntimeConfig::legacy();
+    config.auto_title = false;
+    config.network = Some(true);
+    config.tool_services.search = Some(SearchConfig {
+        backend: SearchBackend::Searxng,
+        credential: format!("http://{}", listener.local_addr().unwrap()),
+        endpoint: None,
+    });
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let id = runtime
+        .create_session(CreateSession {
+            title: None,
+            workspace_path: dir.path().display().to_string(),
+            mode: Mode::Work,
+            parent_session_id: None,
+        })
+        .unwrap();
+    let backend = LocalBackend::new(
+        Policy::with_mode(dir.path(), PermissionMode::Yolo)
+            .unwrap()
+            .with_network(Some(true)),
+    );
     update(&runtime, &id, 0, "allow", true);
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            runtime.for_background().execute_web(
+            runtime.execute_web(
                 &id,
                 &backend,
-                &RunOptions::default(),
+                &RunOptions {
+                    interactive: true,
+                    ..RunOptions::default()
+                },
                 "web_search",
                 &json!({"query":"q"}),
                 &CancelToken::new(),
                 None,
             )
         });
+        std::thread::sleep(Duration::from_millis(50));
+        if worker.is_finished() {
+            panic!("worker ended before listener accept: {:?}", worker.join());
+        }
         let start = Instant::now();
         let (_socket, _) = loop {
             if let Ok(pair) = listener.accept() {
@@ -142,7 +170,7 @@ fn changing_settings_releases_a_slow_request_before_response() {
             assert!(!worker.is_finished() && start.elapsed() < Duration::from_secs(3));
             std::thread::sleep(Duration::from_millis(10));
         };
-        update(&runtime, &id, 1, "deny", true);
+        update(&runtime, &id, 1, "deny", false);
         assert!(matches!(worker.join().unwrap(), Err(BloraError::Policy(_))));
         assert!(start.elapsed() < Duration::from_secs(4));
     });

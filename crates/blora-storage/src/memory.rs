@@ -29,6 +29,24 @@ impl InMemoryStore {
 }
 
 impl RuntimeStore for InMemoryStore {
+    fn tui_shadow_evaluation(&self) -> Result<bool> {
+        self.inner.tui_shadow_evaluation()
+    }
+    fn set_tui_shadow_evaluation(&self, enabled: bool) -> Result<()> {
+        self.inner.set_tui_shadow_evaluation(enabled)
+    }
+    fn record_shadow_evaluation(&self, record: &ShadowEvaluationRecord) -> Result<()> {
+        self.inner.record_shadow_evaluation(record)
+    }
+    fn clear_shadow_evaluations_before(&self, before: &str) -> Result<usize> {
+        self.inner.clear_shadow_evaluations_before(before)
+    }
+    fn list_shadow_evaluations(&self, limit: usize) -> Result<Vec<ShadowEvaluationSummary>> {
+        self.inner.list_shadow_evaluations(limit)
+    }
+    fn label_shadow_evaluation(&self, candidate_id: &str, verdict: &str) -> Result<()> {
+        self.inner.label_shadow_evaluation(candidate_id, verdict)
+    }
     fn web_access(&self, owner: &str, workspace: &str) -> Result<Option<(u64, String)>> {
         self.inner.web_access(owner, workspace)
     }

@@ -24,6 +24,7 @@ pub use agent_api::{AgentCancelOutcome, AgentCancelResponse, AgentMutationRespon
 use connection::API_VERSION;
 pub use connector_api::ConnectorStatus;
 pub(crate) use dto::DirectoryListing;
+pub(crate) use dto::PermissionShadowEvaluation;
 pub use dto::{
     AgentListEntry, AgentListResponse, ClientLease, DaemonActiveSession, DaemonInterruptedRequest,
     DaemonRuntimeStatus, DaemonSessionSummary, DaemonTask, DaemonUsage, DaemonUsageActivity,

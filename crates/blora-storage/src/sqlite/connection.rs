@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use super::{SqliteStore, schema};
+use crate::preferences::migrate_shadow_evaluation_labels;
 use blora_types::{BloraError, Result, SystemClock};
 use rusqlite::Connection;
 use std::path::Path;
@@ -71,6 +72,7 @@ fn from_connection(connection: Connection) -> Result<SqliteStore> {
         )
         .map_err(BloraError::storage)?;
     schema::initialize(&connection)?;
+    migrate_shadow_evaluation_labels(&connection)?;
     Ok(SqliteStore {
         conn: Mutex::new(connection),
         clock: SystemClock,

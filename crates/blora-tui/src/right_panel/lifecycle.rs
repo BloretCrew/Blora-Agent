@@ -212,7 +212,7 @@ impl RightPanel {
         }
     }
 
-    pub(super) fn open(&mut self, tab: Tab, runtime: &Runtime, workspace: &Path) {
+    pub(crate) fn open(&mut self, tab: Tab, runtime: &Runtime, workspace: &Path) {
         self.collapsed = false;
         if !self.tabs.contains(&tab) {
             self.tabs.push(tab);
