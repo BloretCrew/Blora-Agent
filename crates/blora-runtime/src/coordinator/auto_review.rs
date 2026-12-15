@@ -135,7 +135,183 @@ fn verdict(reply: Completion) -> ApprovalDecision {
     }
 }
 
+fn shadow_text(value: &str, limit: usize) -> String {
+    let mut output = String::new();
+    for character in value.chars() {
+        if output.chars().count() >= limit {
+            break;
+        }
+        if character.is_control() {
+            output.push(' ');
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+fn shadow_arguments(arguments: &Value) -> Value {
+    let Some(object) = arguments.as_object() else {
+        return json!({"shape": "non_object"});
+    };
+    let mut summary = serde_json::Map::new();
+    for key in ["command", "path", "url", "server", "tool"] {
+        if let Some(value) = object.get(key).and_then(Value::as_str) {
+            let lowered = value.to_ascii_lowercase();
+            if [
+                "token",
+                "password",
+                "secret",
+                "api_key",
+                "authorization",
+                ".env",
+            ]
+            .iter()
+            .any(|sensitive| lowered.contains(sensitive))
+            {
+                summary.insert(key.to_owned(), Value::String("[redacted]".to_owned()));
+            } else {
+                summary.insert(key.to_owned(), Value::String(shadow_text(value, 400)));
+            }
+        }
+    }
+    Value::Object(summary)
+}
+
 impl Runtime {
+    pub(super) fn shadow_evaluate(
+        &self,
+        session: &SessionId,
+        options: &RunOptions,
+        capability: &str,
+        call_id: &str,
+        arguments: &Value,
+        cancel: &CancelToken,
+    ) {
+        if !self.permission_shadow_env_enabled
+            || self.store.tui_shadow_evaluation().ok() != Some(true)
+            || cancel.is_cancelled()
+        {
+            return;
+        }
+        let Some(capability) = (match capability {
+            "shell" => Some("shell"),
+            "web_search" | "web_fetch" => Some("web"),
+            name if name.starts_with("mcp_") => Some("mcp"),
+            _ => None,
+        }) else {
+            return;
+        };
+        let Ok(projection) = self.show_session(session) else {
+            return;
+        };
+        let user_request = projection
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                blora_session::TranscriptItem::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let safe_request = shadow_text(user_request, 600);
+        let safe_arguments = shadow_arguments(arguments);
+        let requested = if options.provider.is_empty() {
+            projection.provider.as_deref().unwrap_or_default()
+        } else {
+            &options.provider
+        };
+        let Ok(providers) = self.provider_chain(options, requested) else {
+            return;
+        };
+        let Some(provider) = providers.into_iter().next() else {
+            return;
+        };
+        let model = config::resolve_run_model(
+            options,
+            &projection,
+            provider.as_ref(),
+            self.config.default_model(),
+        );
+        let request = CompletionRequest {
+            capabilities: provider.capabilities(&model),
+            model: model.clone(),
+            messages: vec![
+                ChatMessage::text(
+                    "system",
+                    "You are a shadow permission evaluator. This result is observational and cannot approve or block execution. Reply only ALLOW, DENY, or ASK.",
+                ),
+                ChatMessage::text(
+                    "user",
+                    json!({
+                        "user_request_summary": safe_request,
+                        "candidate_capability": capability,
+                        "candidate_action": safe_arguments,
+                        "policy_version": blora_policy::POLICY_VERSION,
+                    })
+                    .to_string(),
+                ),
+            ],
+            tools: vec![],
+            max_output_tokens: Some(32),
+            cache_key: None,
+            response_format: None,
+            tool_choice: None,
+        };
+        let _ = (session, call_id);
+        let candidate_id = blora_types::EventId::generate()
+            .as_str()
+            .chars()
+            .filter(|character| character.is_ascii_hexdigit())
+            .take(16)
+            .collect::<String>();
+        let provider_name = provider.name().chars().take(80).collect::<String>();
+        let model_name = model.chars().take(120).collect::<String>();
+        let store = self.store.clone();
+        let cancel = cancel.child();
+        let _ = std::thread::Builder::new()
+            .name("blora-shadow-review".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let provider_cancel = cancel.child();
+                let worker_cancel = provider_cancel.clone();
+                let (sender, receiver) = sync_channel(1);
+                let spawned = std::thread::Builder::new()
+                    .name("blora-shadow-provider".into())
+                    .spawn(move || {
+                        let result = provider
+                            .complete(&request, &worker_cancel, &mut |_| Ok(()))
+                            .ok()
+                            .map(verdict);
+                        let _ = sender.send(result);
+                    });
+                let shadow_verdict = if spawned.is_err() {
+                    "error"
+                } else {
+                    match receiver.recv_timeout(Duration::from_secs(10)) {
+                        Ok(Some(ApprovalDecision::Allow)) => "allow",
+                        Ok(Some(ApprovalDecision::Deny)) => "deny",
+                        Ok(Some(ApprovalDecision::AskUser)) => "ask",
+                        Ok(None) | Err(_) => {
+                            provider_cancel.cancel();
+                            "error"
+                        }
+                    }
+                };
+                let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                let _ = store.record_shadow_evaluation(&blora_storage::ShadowEvaluationRecord {
+                    candidate_id,
+                    capability: capability.to_owned(),
+                    policy_decision: "ask".to_owned(),
+                    shadow_verdict: shadow_verdict.to_owned(),
+                    provider: provider_name,
+                    model: model_name,
+                    elapsed_ms,
+                    policy_version: blora_policy::POLICY_VERSION,
+                });
+            });
+    }
+
     fn independent_review(
         &self,
         owner: &SessionId,
@@ -375,6 +551,16 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_payload_is_bounded_and_redacts_sensitive_values() {
+        let summary = shadow_arguments(
+            &json!({"command": "cargo test --token abc123", "path": "src/main.rs"}),
+        );
+        assert_eq!(summary["command"], "[redacted]");
+        assert_eq!(summary["path"], "src/main.rs");
+        assert_eq!(shadow_text(&"x".repeat(1000), 20).len(), 20);
+    }
 
     #[test]
     fn audit_target_is_bounded_and_redacts_sensitive_values() {

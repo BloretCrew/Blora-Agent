@@ -391,7 +391,12 @@ fn render_settings_body(
                     "Enter 执行".to_owned()
                 }
             };
-            vec![
+            let shadow = if daemon.permission_shadow_evaluation {
+                "开启"
+            } else {
+                "关闭"
+            };
+            let rows = vec![
                 ("Daemon 状态".to_owned(), status),
                 ("监听地址".to_owned(), endpoint),
                 ("活动运行".to_owned(), daemon.active_runs.to_string()),
@@ -400,14 +405,34 @@ fn render_settings_body(
                     "中断请求".to_owned(),
                     daemon.interrupted_requests.to_string(),
                 ),
-                ("刷新状态".to_owned(), action(5)),
-                ("重启 Daemon".to_owned(), action(6)),
-                ("停止 Daemon".to_owned(), action(7)),
-                ("强制停止（取消运行）".to_owned(), action(8)),
-            ]
+                (
+                    "影子评估（只记录）".to_owned(),
+                    format!("{} · ←/→ 标注最近记录", shadow),
+                ),
+                ("刷新状态".to_owned(), action(6)),
+                ("重启 Daemon".to_owned(), action(7)),
+                ("停止 Daemon".to_owned(), action(8)),
+                ("强制停止（取消运行）".to_owned(), action(9)),
+            ];
+            rows
         }
     };
-    debug_assert_eq!(rows.len(), crate::settings::settings_page_len(dialog.page));
+    let mut rows = rows;
+    if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
+        for record in dialog.daemon.shadow_evaluations.iter().take(3) {
+            let label = record.human_verdict.as_deref().unwrap_or("未标注");
+            rows.push((
+                format!(
+                    "影子 {} {} · 人工 {}",
+                    record.capability, record.shadow_verdict, label
+                ),
+                format!(
+                    "←/→ · {} · {}ms · v{} · {}",
+                    record.model, record.elapsed_ms, record.policy_version, record.created_at
+                ),
+            ));
+        }
+    }
     let rows_area = split_n_rows(body, rows.len() as u16);
     for (index, (label, value)) in rows.iter().enumerate() {
         let rect = rows_area[index];
@@ -447,7 +472,9 @@ fn render_settings_body(
                 }
                 (0, 4) => Some("  Enter ↗"),
                 (2, 0..=1) if value != "默认" => Some("  ← 重置"),
-                (3, 5..=8) if dialog.daemon.available => Some("  Enter"),
+                (3, 5) if dialog.daemon.available => Some("  Enter"),
+                (3, 6..=9) if dialog.daemon.available => Some("  Enter"),
+                (3, 10..=12) if dialog.daemon.available => Some("  ←→ 标注"),
                 _ => None,
             };
             if let Some(suffix) = suffix {
@@ -469,7 +496,7 @@ fn render_settings_body(
         if dialog.daemon_confirm.is_some() {
             "再次 Enter 确认操作 · Esc 取消"
         } else if dialog.daemon.available {
-            "↑↓ 选择 · Enter 执行 · Tab 切换分类 · Esc 返回对话"
+            "↑↓ 选择 · ←→ 切换评估标签 · Enter 执行/开关 · Tab 切换分类 · Esc 返回"
         } else {
             "Daemon 管理仅在附着 daemon 时可用 · Tab 切换分类 · Esc 返回对话"
         }

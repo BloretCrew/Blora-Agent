@@ -15,6 +15,27 @@ pub trait DisplayPreferencesBackend {
         let _ = mode;
         Ok(())
     }
+    fn permission_shadow_evaluation(&self) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn set_permission_shadow_evaluation(&self, enabled: bool) -> Result<(), String> {
+        let _ = enabled;
+        Ok(())
+    }
+
+    fn label_permission_shadow_evaluation(
+        &self,
+        candidate_id: &str,
+        verdict: &str,
+    ) -> Result<(), String> {
+        let _ = (candidate_id, verdict);
+        Err("shadow labels are unavailable".to_owned())
+    }
+    fn permission_shadow_evaluations(
+        &self,
+    ) -> Result<Vec<crate::daemon_client::PermissionShadowEvaluation>, String> {
+        Ok(Vec::new())
+    }
     /// Provider/model new sessions in `workspace` should inherit. Backends
     /// without persistence return `None`.
     fn workspace_default(&self, workspace: &str) -> Result<Option<(String, String)>, String> {
@@ -67,6 +88,29 @@ impl DisplayPreferencesBackend for blora_runtime::Runtime {
             .map_err(|error| error.to_string())
     }
 
+    fn permission_shadow_evaluation(&self) -> Result<bool, String> {
+        blora_runtime::Runtime::tui_shadow_evaluation(self).map_err(|error| error.to_string())
+    }
+
+    fn set_permission_shadow_evaluation(&self, enabled: bool) -> Result<(), String> {
+        blora_runtime::Runtime::set_tui_shadow_evaluation(self, enabled)
+            .map_err(|error| error.to_string())
+    }
+    fn label_permission_shadow_evaluation(
+        &self,
+        candidate_id: &str,
+        verdict: &str,
+    ) -> Result<(), String> {
+        blora_runtime::Runtime::label_shadow_evaluation(self, candidate_id, verdict)
+            .map_err(|error| error.to_string())
+    }
+    fn permission_shadow_evaluations(
+        &self,
+    ) -> Result<Vec<crate::daemon_client::PermissionShadowEvaluation>, String> {
+        blora_runtime::Runtime::list_shadow_evaluations(self, 3)
+            .map(|records| records.into_iter().map(Into::into).collect())
+            .map_err(|error| error.to_string())
+    }
     fn workspace_default(&self, workspace: &str) -> Result<Option<(String, String)>, String> {
         blora_runtime::Runtime::tui_workspace_default(self, workspace)
             .map(|default| default.map(|item| (item.provider, item.model)))
@@ -130,6 +174,44 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
             Some(saved) if blora_policy::PermissionMode::parse(saved) == Some(mode) => Ok(()),
             _ => Err("daemon did not confirm the saved permission mode".to_owned()),
         }
+    }
+
+    fn permission_shadow_evaluation(&self) -> Result<bool, String> {
+        self.tui_preferences()
+            .map(|preferences| preferences.permission_shadow_evaluation)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_permission_shadow_evaluation(&self, enabled: bool) -> Result<(), String> {
+        let preferences =
+            crate::daemon_client::DaemonClient::set_permission_shadow_evaluation(self, enabled)
+                .map_err(|error| error.to_string())?;
+        if preferences.permission_shadow_evaluation == enabled {
+            Ok(())
+        } else {
+            Err("daemon did not confirm shadow preference".to_owned())
+        }
+    }
+
+    fn label_permission_shadow_evaluation(
+        &self,
+        candidate_id: &str,
+        verdict: &str,
+    ) -> Result<(), String> {
+        crate::daemon_client::DaemonClient::label_permission_shadow_evaluation(
+            self,
+            candidate_id,
+            verdict,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn permission_shadow_evaluations(
+        &self,
+    ) -> Result<Vec<crate::daemon_client::PermissionShadowEvaluation>, String> {
+        self.tui_preferences()
+            .map(|preferences| preferences.permission_shadow_evaluations)
+            .map_err(|error| error.to_string())
     }
 
     fn workspace_default(&self, workspace: &str) -> Result<Option<(String, String)>, String> {
@@ -316,6 +398,9 @@ mod tests {
         DisplayPreferencesBackend::set_message_roles(&runtime, false).unwrap();
         assert!(DisplayPreferencesBackend::reduce_motion(&runtime).unwrap());
         assert!(!DisplayPreferencesBackend::message_roles(&runtime).unwrap());
+        assert!(!DisplayPreferencesBackend::permission_shadow_evaluation(&runtime).unwrap());
+        DisplayPreferencesBackend::set_permission_shadow_evaluation(&runtime, true).unwrap();
+        assert!(DisplayPreferencesBackend::permission_shadow_evaluation(&runtime).unwrap());
     }
 
     #[test]

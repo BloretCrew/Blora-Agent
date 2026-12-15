@@ -15,9 +15,15 @@ pub(super) struct TuiPreferencesBody {
     onboarding_version: Option<u32>,
     #[serde(default)]
     permission_mode: Option<String>,
+    permission_shadow_evaluation: Option<bool>,
     workspace: Option<String>,
     provider: Option<String>,
     model: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ShadowLabelBody {
+    verdict: String,
 }
 
 pub(super) fn validate_workspace_key(value: &str) -> Result<String, ApiError> {
@@ -52,6 +58,8 @@ fn preferences_json(
         "message_roles": state.runtime.tui_message_roles().map_err(ApiError::from)?,
         "onboarding_version": state.runtime.tui_onboarding_version().map_err(ApiError::from)?,
         "permission_mode": state.runtime.tui_permission_mode().map_err(ApiError::from)?,
+        "permission_shadow_evaluation": state.runtime.tui_shadow_evaluation().map_err(ApiError::from)?,
+        "permission_shadow_evaluations": state.runtime.list_shadow_evaluations(50).map_err(ApiError::from)?,
         "workspace_provider": workspace_default.as_ref().map(|default| default.provider.clone()),
         "workspace_model": workspace_default.as_ref().map(|default| default.model.clone()),
     }))
@@ -98,6 +106,12 @@ pub(super) async fn update_tui_preferences(
             .set_tui_permission_mode(parsed.as_str())
             .map_err(ApiError::from)?;
     }
+    if let Some(enabled) = body.permission_shadow_evaluation {
+        state
+            .runtime
+            .set_tui_shadow_evaluation(enabled)
+            .map_err(ApiError::from)?;
+    }
     let has_route_fields = body.provider.is_some() || body.model.is_some();
     let workspace = body
         .workspace
@@ -130,6 +144,21 @@ pub(super) async fn update_tui_preferences(
         }
     }
     preferences_json(&state, Some(&workspace)).map(Json)
+}
+
+pub(super) async fn label_shadow_evaluation(
+    State(state): State<AppState>,
+    Path(candidate_id): Path<String>,
+    Json(body): Json<ShadowLabelBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !matches!(body.verdict.as_str(), "allow" | "deny" | "ask") {
+        return Err(ApiError("invalid shadow verdict".to_owned()));
+    }
+    state
+        .runtime
+        .label_shadow_evaluation(&candidate_id, &body.verdict)
+        .map_err(ApiError::from)?;
+    Ok(Json(serde_json::json!({"saved": true})))
 }
 
 pub(super) async fn session_editor_workspace(
@@ -178,6 +207,7 @@ mod tests {
         )
         .unwrap();
         assert!(body.permission_mode.is_none());
+        assert!(body.permission_shadow_evaluation.is_none());
         assert_eq!(body.reduce_motion, Some(true));
         assert_eq!(body.message_roles, Some(false));
     }

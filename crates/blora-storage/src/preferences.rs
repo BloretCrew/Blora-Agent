@@ -13,7 +13,142 @@ pub struct WorkspaceDefault {
     pub model: String,
 }
 
+/// Sanitized, non-authoritative record from an opt-in permission shadow review.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowEvaluationRecord {
+    pub candidate_id: String,
+    pub capability: String,
+    pub policy_decision: String,
+    pub shadow_verdict: String,
+    pub provider: String,
+    pub model: String,
+    pub elapsed_ms: u64,
+    pub policy_version: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ShadowEvaluationSummary {
+    pub candidate_id: String,
+    pub capability: String,
+    pub shadow_verdict: String,
+    pub human_verdict: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub elapsed_ms: u64,
+    pub policy_version: u32,
+    pub created_at: String,
+}
+
 impl SqliteStore {
+    pub fn tui_shadow_evaluation(&self) -> Result<bool> {
+        self.lock()
+            .query_row(
+                "SELECT value FROM tui_preferences WHERE key = 'permission-shadow-evaluation'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|value| value.unwrap_or(false))
+            .map_err(BloraError::storage)
+    }
+
+    pub fn set_tui_shadow_evaluation(&self, enabled: bool) -> Result<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO tui_preferences (key, value) VALUES ('permission-shadow-evaluation', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [enabled],
+            )
+            .map_err(BloraError::storage)?;
+        Ok(())
+    }
+
+    pub fn record_shadow_evaluation(&self, record: &ShadowEvaluationRecord) -> Result<()> {
+        if record.candidate_id.len() != 16
+            || !record
+                .candidate_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || !matches!(record.capability.as_str(), "shell" | "web" | "mcp")
+            || !matches!(record.policy_decision.as_str(), "ask")
+            || !matches!(
+                record.shadow_verdict.as_str(),
+                "allow" | "deny" | "ask" | "error"
+            )
+            || record.provider.len() > 80
+            || record.model.len() > 120
+        {
+            return Err(BloraError::storage("invalid shadow evaluation record"));
+        }
+        self.lock()
+            .execute(
+                "INSERT INTO permission_shadow_evaluations
+                 (candidate_id, capability, policy_decision, shadow_verdict, provider, model, elapsed_ms, policy_version, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![
+                    record.candidate_id,
+                    record.capability,
+                    record.policy_decision,
+                    record.shadow_verdict,
+                    record.provider,
+                    record.model,
+                    record.elapsed_ms.min(i64::MAX as u64) as i64,
+                    record.policy_version,
+                    chrono::Utc::now().to_rfc3339(),
+                ],
+            )
+            .map_err(BloraError::storage)?;
+        Ok(())
+    }
+
+    pub fn clear_shadow_evaluations_before(&self, before: &str) -> Result<usize> {
+        self.lock()
+            .execute(
+                "DELETE FROM permission_shadow_evaluations WHERE created_at < ?1",
+                [before],
+            )
+            .map_err(BloraError::storage)
+    }
+
+    pub fn list_shadow_evaluations(&self, limit: usize) -> Result<Vec<ShadowEvaluationSummary>> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT candidate_id, capability, shadow_verdict, human_verdict, provider, model, elapsed_ms, policy_version, created_at
+             FROM permission_shadow_evaluations ORDER BY id DESC LIMIT ?1",
+        ).map_err(BloraError::storage)?;
+        let rows = statement
+            .query_map([limit.clamp(1, 500) as i64], |row| {
+                Ok(ShadowEvaluationSummary {
+                    candidate_id: row.get(0)?,
+                    capability: row.get(1)?,
+                    shadow_verdict: row.get(2)?,
+                    human_verdict: row.get(3)?,
+                    provider: row.get(4)?,
+                    model: row.get(5)?,
+                    elapsed_ms: row.get::<_, i64>(6)?.max(0) as u64,
+                    policy_version: row.get::<_, i64>(7)?.max(0) as u32,
+                    created_at: row.get(8)?,
+                })
+            })
+            .map_err(BloraError::storage)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BloraError::storage)
+    }
+
+    pub fn label_shadow_evaluation(&self, candidate_id: &str, verdict: &str) -> Result<()> {
+        if !matches!(verdict, "allow" | "deny" | "ask") || candidate_id.len() != 16 {
+            return Err(BloraError::storage("invalid shadow evaluation label"));
+        }
+        let changed = self.lock().execute(
+            "UPDATE permission_shadow_evaluations SET human_verdict = ?2 WHERE candidate_id = ?1",
+            rusqlite::params![candidate_id, verdict],
+        ).map_err(BloraError::storage)?;
+        if changed == 0 {
+            return Err(BloraError::storage("shadow evaluation not found"));
+        }
+        Ok(())
+    }
+
     pub fn web_access(&self, owner: &str, workspace: &str) -> Result<Option<(u64, String)>> {
         self.lock()
             .query_row(
@@ -268,6 +403,55 @@ mod tests {
         assert_eq!(
             store.tui_permission_mode().unwrap().as_deref(),
             Some("acceptEdits")
+        );
+    }
+
+    #[test]
+    fn shadow_evaluation_is_opt_in_validated_and_clearable() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        assert!(!store.tui_shadow_evaluation().unwrap());
+        store.set_tui_shadow_evaluation(true).unwrap();
+        assert!(store.tui_shadow_evaluation().unwrap());
+        let record = ShadowEvaluationRecord {
+            candidate_id: "0123456789abcdef".to_owned(),
+            capability: "shell".to_owned(),
+            policy_decision: "ask".to_owned(),
+            shadow_verdict: "allow".to_owned(),
+            provider: "test-provider".to_owned(),
+            model: "test-model".to_owned(),
+            elapsed_ms: 12,
+            policy_version: 1,
+        };
+        store.record_shadow_evaluation(&record).unwrap();
+        assert!(store.record_shadow_evaluation(&record).is_err());
+        let bad = ShadowEvaluationRecord {
+            candidate_id: "not-a-digest".to_owned(),
+            ..record
+        };
+        assert!(store.record_shadow_evaluation(&bad).is_err());
+        assert_eq!(
+            store.list_shadow_evaluations(10).unwrap()[0].human_verdict,
+            None
+        );
+        store
+            .label_shadow_evaluation(&record.candidate_id, "deny")
+            .unwrap();
+        assert_eq!(
+            store.list_shadow_evaluations(10).unwrap()[0]
+                .human_verdict
+                .as_deref(),
+            Some("deny")
+        );
+        assert!(
+            store
+                .label_shadow_evaluation(&record.candidate_id, "invalid")
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .clear_shadow_evaluations_before("9999-01-01T00:00:00Z")
+                .unwrap(),
+            1
         );
     }
 

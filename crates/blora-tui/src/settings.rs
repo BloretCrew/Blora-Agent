@@ -16,11 +16,18 @@ static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
 pub(crate) const SETTINGS_PAGE_COUNT: usize = 5;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DaemonAction {
     Refresh,
+    SetShadowEvaluation(bool),
+    LabelShadowEvaluation {
+        candidate_id: String,
+        verdict: String,
+    },
     Restart,
-    Stop { stop_running: bool },
+    Stop {
+        stop_running: bool,
+    },
 }
 
 pub(crate) fn focus_mode() -> bool {
@@ -177,25 +184,58 @@ impl InputAction {
                 let armed = dialog.daemon_confirm == Some(row);
                 dialog.daemon_confirm = None;
                 dialog.select_row(row, count);
+                if row >= 10 {
+                    let offset = row - 10;
+                    if let Some(record) = dialog.daemon.shadow_evaluations.get(offset) {
+                        return InputOutcome::Daemon(DaemonAction::LabelShadowEvaluation {
+                            candidate_id: record.candidate_id.clone(),
+                            verdict: cycle_shadow_verdict(record.human_verdict.as_deref(), true),
+                        });
+                    }
+                    return InputOutcome::Stay;
+                }
                 if !dialog.daemon.available || dialog.daemon.loading {
                     return InputOutcome::Stay;
                 }
+                if row == 5 {
+                    let enabled = !dialog.daemon.permission_shadow_evaluation;
+                    return InputOutcome::Daemon(DaemonAction::SetShadowEvaluation(enabled));
+                }
                 match row {
-                    5 => InputOutcome::Daemon(DaemonAction::Refresh),
-                    6..=8 if armed => InputOutcome::Daemon(daemon_action_for_row(row)),
-                    6..=8 => {
+                    6 => InputOutcome::Daemon(DaemonAction::Refresh),
+                    7..=9 if armed => InputOutcome::Daemon(daemon_action_for_row(row)),
+                    7..=9 => {
                         dialog.daemon_confirm = Some(row);
                         InputOutcome::Stay
                     }
                     _ => InputOutcome::Stay,
                 }
             }
+            Self::Adjust(forward) if dialog.selected >= 10 => {
+                let offset = dialog.selected - 10;
+                dialog
+                    .daemon
+                    .shadow_evaluations
+                    .get(offset)
+                    .map_or(InputOutcome::Stay, |record| {
+                        InputOutcome::Daemon(DaemonAction::LabelShadowEvaluation {
+                            candidate_id: record.candidate_id.clone(),
+                            verdict: cycle_shadow_verdict(record.human_verdict.as_deref(), forward),
+                        })
+                    })
+            }
             Self::Adjust(_) => InputOutcome::Stay,
+            Self::Confirm if dialog.selected == 5 => InputOutcome::Daemon(
+                DaemonAction::SetShadowEvaluation(!dialog.daemon.permission_shadow_evaluation),
+            ),
             Self::Confirm if dialog.daemon.available && !dialog.daemon.loading => {
                 let row = dialog.selected;
                 match row {
-                    5 => InputOutcome::Daemon(DaemonAction::Refresh),
-                    6..=8 => confirm_daemon_action(dialog, row, daemon_action_for_row(row)),
+                    5 => InputOutcome::Daemon(DaemonAction::SetShadowEvaluation(
+                        !dialog.daemon.permission_shadow_evaluation,
+                    )),
+                    6 => InputOutcome::Daemon(DaemonAction::Refresh),
+                    7..=9 => confirm_daemon_action(dialog, row, daemon_action_for_row(row)),
                     _ => InputOutcome::Stay,
                 }
             }
@@ -211,10 +251,22 @@ impl InputAction {
     }
 }
 
+fn cycle_shadow_verdict(current: Option<&str>, forward: bool) -> String {
+    let verdicts = ["allow", "deny", "ask"];
+    let index = current.and_then(|value| verdicts.iter().position(|item| *item == value));
+    let next = match (index, forward) {
+        (Some(index), true) => (index + 1) % verdicts.len(),
+        (Some(index), false) => (index + verdicts.len() - 1) % verdicts.len(),
+        (None, true) => 0,
+        (None, false) => verdicts.len() - 1,
+    };
+    verdicts[next].to_owned()
+}
+
 fn daemon_action_for_row(row: usize) -> DaemonAction {
     match row {
-        6 => DaemonAction::Restart,
-        8 => DaemonAction::Stop { stop_running: true },
+        7 => DaemonAction::Restart,
+        9 => DaemonAction::Stop { stop_running: true },
         _ => DaemonAction::Stop {
             stop_running: false,
         },
@@ -263,6 +315,30 @@ pub(super) fn handle_input(
             *status = "设置已保存".to_owned();
         }
         InputOutcome::OpenOnboarding => return true,
+        InputOutcome::Daemon(DaemonAction::SetShadowEvaluation(enabled)) => {
+            match preferences.set_permission_shadow_evaluation(enabled) {
+                Ok(()) => {
+                    dialog.daemon.permission_shadow_evaluation = enabled;
+                    *status = format!(
+                        "影子评估已{}，仅记录，不影响权限决定",
+                        if enabled { "开启" } else { "关闭" }
+                    );
+                }
+                Err(error) => *status = format!("保存设置失败：{error}"),
+            }
+        }
+        InputOutcome::Daemon(DaemonAction::LabelShadowEvaluation {
+            candidate_id,
+            verdict,
+        }) => match preferences.label_permission_shadow_evaluation(&candidate_id, &verdict) {
+            Ok(()) => {
+                if let Ok(records) = preferences.permission_shadow_evaluations() {
+                    dialog.daemon.shadow_evaluations = records;
+                }
+                *status = format!("人工影子标签已记为 {verdict}");
+            }
+            Err(error) => *status = format!("标注失败：{error}"),
+        },
         InputOutcome::Daemon(action) => *daemon_action = Some(action),
         InputOutcome::Adjust { increase } => {
             if let Err(error) = apply_settings_row(
@@ -333,6 +409,15 @@ pub(super) fn dispatch_input_with(
 ) -> bool {
     if top != Some(crate::dialogs::DialogId::Settings) || slot.is_none() {
         return false;
+    }
+    if let Some(dialog) = slot.as_mut()
+        && dialog.page == SETTINGS_DAEMON_PAGE
+        && let Ok(enabled) = preferences.permission_shadow_evaluation()
+    {
+        dialog.daemon.permission_shadow_evaluation = enabled;
+        if let Ok(records) = preferences.permission_shadow_evaluations() {
+            dialog.daemon.shadow_evaluations = records;
+        }
     }
     if handle_input(
         action,
@@ -436,7 +521,7 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
         0 => 5,
         1 => 10,
         crate::web_settings::PAGE => crate::web_settings::ROWS,
-        SETTINGS_DAEMON_PAGE => 9,
+        SETTINGS_DAEMON_PAGE => 13,
         _ => 4,
     }
 }
@@ -654,18 +739,46 @@ mod input_tests {
     #[test]
     fn daemon_page_refresh_and_restart_dispatch_actions() {
         let mut dialog = view::SettingsDialog::with_daemon(SETTINGS_DAEMON_PAGE, "x".to_owned());
-        dialog.selected = 5;
+        dialog.selected = 6;
         assert!(matches!(
             InputAction::Confirm.apply(&mut dialog),
             InputOutcome::Daemon(DaemonAction::Refresh)
         ));
-        dialog.selected = 6;
+        dialog.selected = 7;
         InputAction::Confirm.apply(&mut dialog);
         assert!(matches!(
             InputAction::Confirm.apply(&mut dialog),
             InputOutcome::Daemon(DaemonAction::Restart)
         ));
-        assert_eq!(settings_page_len(SETTINGS_DAEMON_PAGE), 9);
+        assert_eq!(settings_page_len(SETTINGS_DAEMON_PAGE), 13);
+    }
+
+    #[test]
+    fn shadow_settings_toggle_and_label_rows_dispatch_without_approval() {
+        let mut dialog = view::SettingsDialog::with_daemon(SETTINGS_DAEMON_PAGE, "x".to_owned());
+        dialog.selected = 5;
+        assert!(matches!(
+            InputAction::Confirm.apply(&mut dialog),
+            InputOutcome::Daemon(DaemonAction::SetShadowEvaluation(true))
+        ));
+        dialog
+            .daemon
+            .shadow_evaluations
+            .push(crate::daemon_client::PermissionShadowEvaluation {
+                candidate_id: "0123456789abcdef".to_owned(),
+                capability: "shell".to_owned(),
+                shadow_verdict: "ask".to_owned(),
+                human_verdict: None,
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                elapsed_ms: 1,
+                policy_version: 1,
+                created_at: "now".to_owned(),
+            });
+        dialog.selected = 10;
+        assert!(
+            matches!(InputAction::Adjust(true).apply(&mut dialog), InputOutcome::Daemon(DaemonAction::LabelShadowEvaluation { verdict, .. }) if verdict == "allow")
+        );
     }
 
     #[test]

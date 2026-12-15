@@ -63,6 +63,93 @@ pub struct AgentListEntry {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct AgentActivityPage {
+    #[serde(default)]
+    pub items: Vec<AgentActivityEntry>,
+    #[serde(default)]
+    pub next_after: Option<AgentActivityCursor>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentActivityEntry {
+    pub session_id: String,
+    pub sequence: u64,
+    pub timestamp: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub summary: String,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentActivityCursor {
+    pub session_id: String,
+    pub sequence: u64,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamBoard {
+    #[serde(default)]
+    pub columns: Vec<TeamBoardColumn>,
+    #[serde(default)]
+    pub tasks: Vec<TeamBoardTask>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamBoardColumn {
+    pub id: String,
+    pub name: String,
+    pub position: i64,
+    pub wip_limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamBoardTask {
+    pub id: String,
+    pub column_id: Option<String>,
+    pub title: String,
+    pub status: String,
+    pub priority: i64,
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default = "default_team_task_max_attempts")]
+    pub max_attempts: u32,
+}
+
+fn default_team_task_max_attempts() -> u32 {
+    3
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentInboxPage {
+    #[serde(default)]
+    pub messages: Vec<AgentInboxMessage>,
+    pub next_after: Option<i64>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentInboxMessage {
+    pub id: i64,
+    pub status: String,
+    #[serde(default)]
+    pub message_kind: Option<String>,
+    #[serde(default)]
+    pub correlation_id: Option<String>,
+    #[serde(default)]
+    pub sender_session_id: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct SessionPreview {
     pub id: String,
     pub last_sequence: u64,
@@ -124,6 +211,39 @@ pub struct TuiPreferences {
     pub workspace_model: Option<String>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub permission_shadow_evaluation: bool,
+    #[serde(default)]
+    pub(crate) permission_shadow_evaluations: Vec<PermissionShadowEvaluation>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PermissionShadowEvaluation {
+    pub candidate_id: String,
+    pub capability: String,
+    pub shadow_verdict: String,
+    pub human_verdict: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub elapsed_ms: u64,
+    pub policy_version: u32,
+    pub created_at: String,
+}
+
+impl From<blora_storage::ShadowEvaluationSummary> for PermissionShadowEvaluation {
+    fn from(record: blora_storage::ShadowEvaluationSummary) -> Self {
+        Self {
+            candidate_id: record.candidate_id,
+            capability: record.capability,
+            shadow_verdict: record.shadow_verdict,
+            human_verdict: record.human_verdict,
+            provider: record.provider,
+            model: record.model,
+            elapsed_ms: record.elapsed_ms,
+            policy_version: record.policy_version,
+            created_at: record.created_at,
+        }
+    }
 }
 
 impl TuiPreferences {

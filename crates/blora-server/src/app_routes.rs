@@ -60,6 +60,7 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         .merge(teams_api::routes())
         .merge(process_api::routes())
         .route("/api/mcp/servers", get(system_api::mcp_servers))
+        .route("/api/mcp/metrics", get(system_api::mcp_metrics))
         .merge(attachments::routes())
         .merge(session_runs::routes())
         .merge(session_clients::routes())
@@ -83,6 +84,10 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         .route(
             "/api/tui/preferences",
             get(client_state_api::tui_preferences).post(client_state_api::update_tui_preferences),
+        )
+        .route(
+            "/api/tui/permission-shadow/{candidate_id}",
+            post(client_state_api::label_shadow_evaluation),
         )
         .route(
             "/api/sessions/{id}/tui/editor-workspace",

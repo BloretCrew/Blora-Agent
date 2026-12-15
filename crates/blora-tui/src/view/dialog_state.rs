@@ -541,6 +541,8 @@ pub struct DaemonSettings {
     pub interrupted_requests: usize,
     pub loading: bool,
     pub error: Option<String>,
+    pub permission_shadow_evaluation: bool,
+    pub shadow_evaluations: Vec<crate::daemon_client::PermissionShadowEvaluation>,
 }
 
 #[derive(Clone, Debug)]

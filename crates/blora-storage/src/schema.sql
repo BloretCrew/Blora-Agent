@@ -263,6 +263,23 @@ CREATE TABLE IF NOT EXISTS tui_workspace_defaults (
     model TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS permission_shadow_evaluations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    candidate_id TEXT NOT NULL UNIQUE CHECK (length(candidate_id) = 16),
+    capability TEXT NOT NULL CHECK (capability IN ('shell', 'web', 'mcp')),
+    policy_decision TEXT NOT NULL CHECK (policy_decision = 'ask'),
+    shadow_verdict TEXT NOT NULL CHECK (shadow_verdict IN ('allow', 'deny', 'ask', 'error')),
+    human_verdict TEXT CHECK (human_verdict IS NULL OR human_verdict IN ('allow', 'deny', 'ask')),
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    elapsed_ms INTEGER NOT NULL CHECK (elapsed_ms >= 0),
+    policy_version INTEGER NOT NULL CHECK (policy_version > 0),
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_permission_shadow_evaluations_created_at
+    ON permission_shadow_evaluations(created_at);
+
 CREATE TABLE IF NOT EXISTS web_access_settings (
     owner TEXT NOT NULL,
     workspace TEXT NOT NULL,
@@ -288,6 +305,7 @@ CREATE TABLE IF NOT EXISTS goals (
 
 CREATE TABLE IF NOT EXISTS teams (
     id TEXT PRIMARY KEY,
+    owner_session_id TEXT,
     workspace_path TEXT NOT NULL,
     name TEXT NOT NULL,
     description TEXT,
@@ -312,6 +330,9 @@ CREATE TABLE IF NOT EXISTS team_tasks (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     completed_at TEXT,
+    dispatch_agent_id TEXT,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
     FOREIGN KEY (team_id) REFERENCES teams(id)
 );
 
