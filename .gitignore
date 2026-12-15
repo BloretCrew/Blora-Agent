@@ -1,29 +1,57 @@
-/target
+node_modules/
+.env
+*.log
 __pycache__/
 *.py[cod]
-**/*.rs.bk
-.blora/
-*.sqlite
-*.sqlite-journal
-*.sqlite-wal
-*.sqlite-shm
-.idea/
-.vscode/
-*.swp
+.pytest_cache/
 .DS_Store
-web/node_modules/
-sdks/*/node_modules/
+dist/
+/build/
+coverage/
+.cache/
+suppliers/ds2api/
+suppliers/ds2api_windows.zip
+suppliers/ds2api_linux.tar.gz
+start-ds2api.sh
+start-ds2api.bat
+deploy-ds2api-linux.sh
+frontend/
+temp/
+log/
+config.json.save
+*.save
+.claude/scheduled_tasks.json
+config.json
+release/
+# 更新包二进制（保留 updates/ 目录与说明文件）
+updates/*.zip
 
-# Reference harness checkouts: design comparison only, never part of the product tree.
-/CrewRouter-Desktop/
-/blora-design/
+# 本地 harness 源码（仅供学习请求指纹，勿提交）
 /claude-code-source-code/
 /codex/
-/deepseek-harness/
 /grok-build/
-/hermes-agent/
-/openclaw/
 /opencode/
 /qwen-code/
-/docs/researches/
-/materials/
+/hermes-agent/
+/openclaw/
+/cc-switch-upstream/
+/kimi-cli/
+/pi-mono/
+/zcode-ai-connect/
+
+# 本地独立子仓库（各自有独立 Git 远端，不在主仓库跟踪）
+/BloraRouter/
+/CLIProxyAPI/
+/blora-design/
+/BloraDesign3-ARCHIVE/
+/.claude/worktrees/
+
+# 本地运行时产物（许可租约含密钥凭据，勿提交）
+/.hermes/
+/server/license/
+# 运行时数据（实例设备码等）
+data/
+# ModelTrace 随发布分发的公开统计指纹库
+!public/vendor/modeltrace/data/
+!public/vendor/modeltrace/data/unified_bank.json
+!public/vendor/modeltrace/data/shared_detector.bin

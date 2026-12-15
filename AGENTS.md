@@ -1,9 +1,5 @@
-# Blora Agent contributor notes
+每次完成对话后都进行 Git 提交
 
-- This is a from-scratch GPL-3.0-or-later project.
-- Do not fork or copy other harness implementations.
-- Canonical events are the source of truth for sessions.
-- `blora-types` must stay free of IO and provider types.
-- Unknown event types must not break replay.
-- Prefer adding a crate over growing `blora-runtime` into a monolith.
-- Web UI, when added, must use published `@bloret-crew/blora-design` packages only.
+对话回复始终使用简体中文
+
+Codex will review your output once you are done.

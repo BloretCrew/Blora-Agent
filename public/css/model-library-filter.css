@@ -1,0 +1,421 @@
+/* public/css/model-library-filter.css — 模型库统一筛选器样式（控制台 & 管理后台共用） */
+
+#modelLibraryFilters,
+#adminModelLibraryFilters,
+#apiKeysFilterHost,
+#statsFilterHost,
+#projectWorkFilterHost,
+#leaderboardFilterHost,
+#sessionsFilterHost,
+#auditLogsFilterHost,
+#myUpstreamProvidersFilterHost,
+#myUpstreamModelsFilterHost,
+#baModelLibraryFilterHost {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.ml-filter-host--sticky {
+  position: sticky;
+  top: var(--ml-sticky-top, 12px);
+  z-index: 45;
+}
+
+.ml-filter-host--sticky:has(:focus-within, blora-select[data-open], .blora-dropdown[data-open]) {
+  z-index: var(--blora-z-dropdown, 1000);
+}
+
+.ml-filter-sticky-sentinel {
+  display: block;
+  height: 1px;
+  margin-top: -1px;
+  margin-bottom: 0;
+  padding: 0;
+  border: 0;
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.ml-filter-anchor {
+  position: relative;
+  z-index: 30;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  margin-block-end: 12px;
+}
+
+.ml-filter-shell {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 22px;
+  background-color: var(--g-tint-bar, rgba(255, 255, 255, 0.72));
+  -webkit-backdrop-filter: var(--g-fallback, blur(16px) saturate(1.4));
+  backdrop-filter: var(--lens, var(--g-fallback, blur(16px) saturate(1.4)));
+  box-shadow: var(--g-depth, 0 1px 0 rgba(255, 255, 255, 0.4) inset), var(--shadow-float, 0 8px 24px rgba(0, 0, 0, 0.08));
+  transition: background-color 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+              border-radius 0.2s ease,
+              box-shadow 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ml-filter-shell.is-sticky {
+  box-shadow: var(--g-depth, 0 1px 0 rgba(255, 255, 255, 0.4) inset), 0 12px 32px rgba(0, 0, 0, 0.14);
+}
+
+.ml-filter-shell:has(:focus-within, blora-select[data-open], .blora-dropdown[data-open]) {
+  z-index: var(--blora-z-dropdown, 1000);
+}
+
+.ml-filter-primary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ml-filter-search,
+blora-search.ml-filter-search {
+  display: block;
+  flex: 1 1 220px;
+  min-width: 160px;
+  max-width: 100%;
+  width: auto;
+}
+
+blora-search.ml-filter-search .blora-search,
+blora-search.ml-filter-search input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.ml-filter-sort-wrap {
+  flex: 0 1 172px;
+  min-width: 140px;
+  max-width: 220px;
+}
+
+.ml-filter-sort-wrap blora-select,
+.ml-filter-field blora-select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.ml-filter-sort-wrap blora-select::part(trigger),
+.ml-filter-field blora-select::part(trigger) {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.ml-filter-left,
+.ml-filter-extra,
+.ml-filter-sticky-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.ml-filter-more-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  height: var(--lg-control-h, 34px);
+  white-space: nowrap;
+}
+
+.ml-filter-more-btn[aria-pressed="true"] {
+  --blora-button-bg: var(--lg-accent-tint, rgba(59, 130, 246, 0.14));
+  --blora-button-fg: var(--lg-accent-ink, var(--primary, #2563eb));
+  color: var(--lg-accent-ink, var(--primary, #2563eb));
+}
+
+.ml-filter-more-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--primary, #2563eb);
+  color: #fff;
+}
+
+.ml-filter-view-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--lg-chip-bg, rgba(128, 128, 128, 0.12));
+  gap: 2px;
+}
+
+.ml-filter-view-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted-foreground, #64748b);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.ml-filter-view-btn.is-active {
+  background: var(--card, #fff);
+  color: var(--foreground, #0f172a);
+  font-weight: 500;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.ml-filter-quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.ml-filter-quick-row:not(:has(> :not([hidden]))) {
+  display: none;
+}
+
+.ml-filter-quick-row--inline {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.ml-filter-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 11px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+  border-radius: 999px;
+  background: var(--lg-chip-bg, rgba(128, 128, 128, 0.08));
+  color: var(--foreground, inherit);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ml-filter-chip-btn:hover {
+  border-color: var(--primary, #3b82f6);
+}
+
+.ml-filter-chip-btn.is-active {
+  background: var(--lg-accent-tint, rgba(59, 130, 246, 0.16));
+  border-color: var(--primary, #3b82f6);
+  color: var(--lg-accent-ink, var(--primary, #2563eb));
+  font-weight: 500;
+}
+
+.ml-filter-advanced[hidden] {
+  display: none;
+}
+
+.ml-filter-advanced-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border, rgba(128, 128, 128, 0.15));
+}
+
+.ml-filter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ml-filter-field[hidden] {
+  display: none;
+}
+
+.ml-filter-field-label {
+  font-size: 11.5px;
+  color: var(--muted-foreground, #64748b);
+  padding-inline-start: 2px;
+}
+
+/* Count + Reset sit on the same row as the quick chips, pushed to the end. */
+.ml-filter-result-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  padding-inline-start: 6px;
+  white-space: nowrap;
+}
+
+.ml-filter-result-bar > .ml-filter-clear-btn {
+  height: 26px;
+  min-height: 26px;
+  padding-block: 0;
+  font-size: 12.5px;
+  line-height: 1;
+}
+
+.ml-filter-result-bar[hidden],
+.ml-filter-result-bar > [hidden] {
+  display: none !important;
+}
+
+.ml-filter-active-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ml-filter-result-count {
+  font-size: 12.5px;
+  color: var(--muted-foreground, #64748b);
+}
+
+.ml-filter-sticky-right[hidden] {
+  display: none;
+}
+
+.ml-filter-sticky-right:not([hidden]) {
+  animation: ml-sticky-right-in 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ml-sticky-right-in {
+  from { opacity: 0; transform: translateX(6px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@media (max-width: 768px) {
+  .ml-filter-host--sticky {
+    --ml-sticky-top: calc(var(--mobile-topbar-h, 52px) + env(safe-area-inset-top, 0px) + 6px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ml-filter-shell {
+    transition: none;
+  }
+  .ml-filter-sticky-right:not([hidden]) {
+    animation: none;
+  }
+}
+
+.ml-filter-field--daterange {
+  grid-column: span 2;
+}
+
+.ml-filter-daterange-inputs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ml-filter-date {
+  flex: 1 1 120px;
+  min-width: 0;
+  height: 34px;
+  padding: 4px 8px;
+}
+
+.ml-filter-date-sep {
+  font-size: 12px;
+  color: var(--muted-foreground, #64748b);
+  flex: 0 0 auto;
+}
+
+.ml-filter-anchor.is-compact .ml-filter-shell {
+  padding: 6px 8px;
+  border-radius: 16px;
+}
+
+/* 我的上游：去除外层 .up-toolbar-slot 重复胶囊背景，避免双层套壳与错位 */
+#myUpstreamPage .up-toolbar-slot {
+  display: block;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+  margin-block-end: 16px;
+}
+#myUpstreamPage .up-toolbar-slot > [data-up-off] {
+  display: none;
+}
+#myUpstreamPage .up-toolbar {
+  display: block;
+  width: 100%;
+}
+#myUpstreamPage .up-toolbar .ml-filter-anchor {
+  margin-block-end: 0;
+}
+
+/* Blora Agent：历史搜索框与弹窗筛选器全宽与层级保障 */
+#bloraAgentPage .ba-history__filter blora-search,
+#bloraAgentPage .ba-history__filter blora-search .blora-search,
+#bloraAgentPage .ba-history__filter blora-search input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.ba-model-library #baModelLibraryFilterHost {
+  width: 100%;
+  margin-bottom: 10px;
+}
+
+/* 统计页：同步兼容 Bento 桌面端与移动端折叠开关 */
+@media (min-width: 769px) {
+  #statsPage.cr-bento-enabled .stats-filter-host {
+    display: none;
+    margin-block-end: 14px;
+  }
+  #statsPage.cr-bento-enabled.cr-filters-open .stats-filter-host {
+    display: block;
+  }
+}
+@media (max-width: 768px) {
+  .blora-page #statsPage .stats-filter-host {
+    display: none;
+    margin-block-end: 14px;
+  }
+  .blora-page #statsPage.m-filters-open .stats-filter-host {
+    display: block;
+  }
+}
+
+@media (max-width: 720px) {
+  .ml-filter-field--daterange {
+    grid-column: span 1;
+  }
+  .ml-filter-search {
+    flex: 1 1 100%;
+  }
+  .ml-filter-sort-wrap {
+    flex: 1 1 140px;
+  }
+  .ml-filter-advanced-grid {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  }
+}

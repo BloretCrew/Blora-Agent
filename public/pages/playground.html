@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script>
+    (function () {
+      var mode = localStorage.getItem('theme') || 'system';
+      var dark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.classList.toggle('dark', dark);
+      document.documentElement.classList.toggle('light', !dark);
+      document.documentElement.setAttribute('data-blora-color-scheme', dark ? 'dark' : 'light');
+    }());
+  </script>
+
+  <title>Playground - CrewRouter</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <script type="module" src="/vendor/blora-2.0.8/auto.js?v=restore-0930-20261003"></script>
+  <script src="/js/blora-foundation.js?v=restore-0930-20261003"></script>
+  <script src="/js/blora-dialog.js?v=lg-4"></script>
+  <link rel="stylesheet" href="/css/themes.css?v=restore-0930-20261003">
+  <link rel="stylesheet" href="/css/main.css?v=restore-0930-20261003">
+  <link rel="stylesheet" href="/css/playground.css?v=lg-4">
+  <link rel="stylesheet" href="/css/edition-badge.css?v=restore-0930-20261003">
+  <script>
+    (function() {
+      var theme = localStorage.getItem('theme') || 'system';
+      var resolved = theme;
+      if (theme === 'system') {
+        resolved = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      document.documentElement.classList.add(resolved);
+    })();
+  </script>
+  <link rel="stylesheet" href="/vendor/blora-2.0.8/blora.css?v=restore-0930-20261003">
+  <link rel="stylesheet" href="/vendor/blora-2.0.8/tokens.dark.css?v=restore-0930-20261003">
+  <link rel="stylesheet" data-crewrouter-skin="liquid" href="/css/liquid-glass.css?v=cr-liquid-45">
+  <script src="/js/theme-runtime.js?v=cr-liquid-10" defer></script>
+  <script src="/js/liquid-optics.js?v=cr-liquid-39" defer></script>
+  <script src="/js/liquid-switch.js?v=cr-liquid-28" defer></script>
+  <script src="/js/liquid-glass.js?v=cr-liquid-41" defer></script>
+  <link rel="stylesheet" href="/css/fluent-icons.css">
+  <script src="/js/vendor/fluent-icons.js"></script>
+  <link rel="stylesheet" data-crewrouter-skin="liquid" href="/css/liquid-material.css?v=cr-liquid-45">
+</head>
+<body class="blora-page lg-scope">
+<div class="pg-language-toggle" style="position:absolute;top:10px;z-index:99;"><select id="langToggle" class="btn btn-icon" title="Language" style="width:auto;height:28px;padding:0 6px;font-size:12px;cursor:pointer;">
+      <option value="zh">中文</option>
+      <option value="en">EN</option>
+    </select></div>
+  <div class="pg-container" data-blora-state="ready">
+    <!-- 移动端顶栏 -->
+    <div class="pg-mobile-bar">
+      <a href="/console" class="pg-mobile-back">
+        <span data-fluent-icon="chevron-left-16-regular" data-fluent-size="16" aria-hidden="true"></span>
+      </a>
+      <span class="pg-mobile-title">CrewRouter <span class="brand-edition-badge" data-edition-badge hidden></span></span>
+      <button id="pgToggleSidebar" class="pg-mobile-menu">
+        <span data-fluent-icon="line-horizontal-3-20-regular" data-fluent-size="20" aria-hidden="true"></span>
+      </button>
+    </div>
+
+    <!-- 遮罩 -->
+    <div id="pgOverlay" class="pg-overlay"></div>
+
+    <!-- 左侧：对话历史 -->
+    <aside class="pg-history-panel" id="pgHistoryPanel">
+      <div class="pg-history-header">
+        <div class="pg-history-header-top">
+          <a href="/console" class="pg-back-link">
+            <span data-fluent-icon="chevron-left-16-regular" data-fluent-size="16" aria-hidden="true"></span><span data-i18n="返回控制台">
+            返回控制台
+          </span></a>
+        </div>
+        <div class="pg-history-header-row">
+          <span class="pg-history-title"><span data-i18n="对话历史">对话历史</span></span>
+          <button id="pgNewChatBtn" class="pg-history-new-btn" title="新对话" data-i18n-title="新对话">
+          <span data-fluent-icon="add-16-regular" data-fluent-size="16" aria-hidden="true"></span><span data-i18n="新对话">
+          新对话
+        </span></button>
+        </div>
+      </div>
+      <div class="pg-history-list" id="pgHistoryList">
+        <div class="pg-history-empty">
+          <span data-fluent-icon="chat-32-regular" data-fluent-size="32" style="opacity:0.3;margin-bottom:8px;" aria-hidden="true"></span>
+          <span><span data-i18n="暂无对话记录">暂无对话记录</span></span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 中间：聊天区 -->
+    <main class="pg-main">
+      <div class="pg-messages" id="pgMessages">
+        <div class="pg-welcome">
+          <span data-fluent-icon="chat-32-regular" data-fluent-size="32" style="margin-bottom:16px;opacity:0.6;" aria-hidden="true"></span>
+          <h2>Crant AI Playground</h2>
+          <p><span data-i18n="选择模型，开始对话。按 Enter 发送，Shift+Enter 换行。">选择模型，开始对话。按 Enter 发送，Shift+Enter 换行。</span></p>
+        </div>
+      </div>
+
+      <div class="pg-reply-bar" id="pgReplyBar" style="display:none;">
+        <span data-fluent-icon="chevron-left-16-regular" data-fluent-size="16" aria-hidden="true"></span>
+        <span class="pg-reply-preview" id="pgReplyPreview"></span>
+        <button id="pgCancelReply" class="pg-reply-cancel">
+          <span data-fluent-icon="dismiss-16-regular" data-fluent-size="16" aria-hidden="true"></span>
+        </button>
+      </div>
+      <div class="pg-input-area">
+        <div class="pg-input-wrapper">
+          <textarea id="pgInput" rows="1" class="blora-input" aria-label="输入消息" placeholder="输入消息..." data-i18n-placeholder="输入消息..." data-i18n-aria-label="输入消息"></textarea>
+          <button id="pgSendBtn" type="button" class="pg-send-btn blora-button" data-variant="primary" data-size="icon" title="发送" data-i18n-title="发送">
+            <span data-fluent-icon="send-20-regular" data-fluent-size="20" aria-hidden="true"></span>
+          </button>
+          <button id="pgStopBtn" type="button" class="pg-send-btn pg-stop-btn blora-button" data-variant="danger" data-size="icon" title="停止" data-i18n-title="停止" style="display:none;">
+            <span data-fluent-icon="record-stop-20-regular" data-fluent-size="20" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div class="pg-input-footer">
+          <button id="pgClearBtn" class="pg-clear-btn"><span data-i18n="清空对话">清空对话</span></button>
+          <span class="pg-balance-badge" id="pgBalanceBadge"><span data-i18n="0 积分">0 积分</span></span>
+        </div>
+      </div>
+    </main>
+
+    <!-- 右侧：模型参数 -->
+    <aside class="pg-settings-panel" id="pgSettingsPanel">
+      <div class="pg-settings-scroll">
+        <div class="pg-setting-group">
+          <label><span data-i18n="模型">模型</span></label>
+          <blora-select id="pgModel" name="model" aria-label="模型" data-blora-state="loading" data-i18n-aria-label="模型"></blora-select>
+        </div>
+
+        <div class="pg-setting-group">
+          <label><span data-i18n="系统提示词">系统提示词</span></label>
+          <textarea id="pgSystemPrompt" class="textarea" rows="4" placeholder="你是一个有用的助手..." data-i18n-placeholder="你是一个有用的助手..."></textarea>
+        </div>
+
+        <div class="pg-setting-group">
+          <label>Temperature: <span id="pgTempVal">1.0</span></label>
+          <input type="range" id="pgTemperature" class="range-input" min="0" max="2" step="0.1" value="1.0">
+        </div>
+
+        <div class="pg-setting-group">
+          <label>Max Tokens</label>
+          <input type="number" id="pgMaxTokens" class="input" min="1" max="128000" value="4096">
+        </div>
+
+        <div class="pg-setting-group">
+          <label><span data-i18n="思考模式">思考模式</span></label>
+          <div class="pg-thinking-controls">
+            <blora-switch id="pgThinkingToggle" checked aria-label="思考模式" data-i18n-aria-label="思考模式"></blora-switch>
+            <span class="pg-thinking-label" id="pgThinkingLabel"><span data-i18n="已启用">已启用</span></span>
+          </div>
+        </div>
+
+        <div class="pg-setting-group" id="pgThinkingBudgetGroup" style="display:none;">
+          <label><span data-i18n="思考强度:">思考强度: </span><span id="pgThinkingBudgetVal">4096</span></label>
+          <input type="range" id="pgThinkingBudget" class="range-input" min="1024" max="32768" step="1024" value="4096">
+        </div>
+
+        <div class="pg-setting-group" id="pgReasoningEffortGroup" style="display:none;">
+          <label><span data-i18n="推理强度">推理强度</span></label>
+          <blora-select id="pgReasoningEffort" name="reasoning_effort" aria-label="推理强度" data-i18n-aria-label="推理强度">
+            <blora-option value="low"><span data-i18n="低">低</span></blora-option>
+            <blora-option value="medium" selected><span data-i18n="中">中</span></blora-option>
+            <blora-option value="high"><span data-i18n="高">高</span></blora-option>
+          </blora-select>
+        </div>
+      </div>
+
+      <div class="pg-settings-footer">
+        <div class="pg-stat">
+          <span><span data-i18n="余额">余额</span></span>
+          <span id="pgBalance">¥0.00</span>
+        </div>
+        <div class="pg-stat">
+          <span><span data-i18n="本次消耗">本次消耗</span></span>
+          <span id="pgCost">¥0.00</span>
+        </div>
+        <div class="pg-stat">
+          <span>Tokens</span>
+          <span id="pgTokens">0</span>
+        </div>
+        <button id="pgHistoryToggleBtn" class="pg-history-toggle-btn" title="查看历史记录" data-i18n-title="查看历史记录">
+          <span data-fluent-icon="clock-16-regular" data-fluent-size="16" aria-hidden="true"></span><span data-i18n="历史记录">
+          历史记录
+        </span></button>
+      </div>
+    </aside>
+
+    <!-- 右侧：历史记录面板 -->
+    <aside class="pg-history-detail-panel" id="pgHistoryDetailPanel" style="display:none;">
+      <div class="pg-history-detail-header">
+        <button id="pgHistoryBackBtn" class="pg-history-back-btn">
+          <span data-fluent-icon="chevron-left-16-regular" data-fluent-size="16" aria-hidden="true"></span><span data-i18n="返回设置">
+          返回设置
+        </span></button>
+        <span class="pg-history-detail-title"><span data-i18n="历史记录">历史记录</span></span>
+      </div>
+      <div class="pg-history-detail-list" id="pgHistoryDetailList">
+        <div class="pg-history-detail-empty">
+          <span data-fluent-icon="clock-32-regular" data-fluent-size="32" style="opacity:0.3;margin-bottom:8px;" aria-hidden="true"></span>
+          <span><span data-i18n="暂无历史记录">暂无历史记录</span></span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 历史记录详情弹窗：Blora dialog contract -->
+    <blora-dialog id="pgHistoryModal" class="pg-history-modal lg-scope" size="lg" close-on-outside-click aria-labelledby="pgHistoryModalTitle">
+      <div slot="header" class="pg-history-modal-header">
+        <h3 id="pgHistoryModalTitle"><span data-i18n="对话详情">对话详情</span></h3>
+        <button id="pgHistoryModalClose" type="button" class="blora-button pg-modal-close" data-variant="ghost" data-size="icon" aria-label="关闭" data-i18n-aria-label="关闭">
+          <span data-fluent-icon="dismiss-20-regular" data-fluent-size="20" aria-hidden="true"></span>
+        </button>
+      </div>
+      <div class="pg-history-modal-body" id="pgHistoryModalBody"></div>
+    </blora-dialog>
+  </div>
+
+  <script src="/js/i18n.js?v=cr-liquid-41"></script>
+  <script src="/js/shared/model-multiplier.js?v=expected-multiplier-20261211"></script>
+  <script src="/js/theme.js?v=restore-0930-20261003"></script>
+  <script src="/js/dom.js?v=restore-0930-20261003"></script>
+  <script src="/js/edition-badge.js?v=restore-0930-20261003"></script>
+  <script src="/js/playground-state.js?v=restore-0930-20261003"></script>
+  <script src="/js/time-format.js?v=policy-20261113"></script>
+  <script src="/js/playground-01-session-models.js?v=cache-standard-20261212"></script>
+  <script src="/js/playground-02-conversations.js?v=refactor-20261129"></script>
+  <script src="/js/playground-03-chat-render.js?v=cache-standard-20261212"></script>
+  <script src="/js/playground-04-markdown-context.js?v=refactor-20261129"></script>
+  <script src="/js/playground-05-events-history.js?v=refactor-20261129"></script>
+  <script src="/js/playground.js?v=refactor-20261129"></script>
+<script>
+  // Page-level i18n: apply catalog to static DOM once ready.
+  (function () {
+    function apply() { if (window.I18N) I18N.applyDom(); }
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', apply);
+    } else { apply(); }
+    document.addEventListener('i18n:ready', apply);
+    var el = document.getElementById('langToggle');
+    if (el && window.I18N) {
+      el.value = I18N.current();
+      el.addEventListener('change', function () { I18N.load(el.value); });
+    }
+  })();
+</script>
+</body>
+</html>

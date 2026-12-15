@@ -1,0 +1,447 @@
+/* Shared public shell: layout only; component visuals come from Blora 2.0.8. */
+.blora-page {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+  color: var(--blora-color-text-primary);
+  background: var(--blora-color-surface-canvas);
+  font-family: var(--blora-font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.login-container {
+  min-height: 100vh;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--blora-space-6);
+  box-sizing: border-box;
+}
+
+.login-bg { display: none; }
+.login-card,
+.setup-card,
+.oc-card {
+  background: var(--blora-color-surface-default);
+  border: var(--blora-border-subtle);
+  border-radius: var(--blora-radius-lg);
+  box-shadow: var(--blora-shadow-2);
+}
+
+/* ---------- Auth card (login / set-password / oauth-consent) ---------- */
+.auth-card.login-card {
+  width: min(100%, 24rem);
+  max-width: 24rem;
+  padding: var(--blora-space-8);
+  box-sizing: border-box;
+  animation: none;
+}
+
+.auth-card__header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--blora-space-2);
+  margin-bottom: var(--blora-space-6);
+  text-align: center;
+}
+.auth-card__logo {
+  display: grid;
+  width: 3rem;
+  height: 3rem;
+  margin-bottom: var(--blora-space-1);
+  place-items: center;
+  overflow: hidden;
+  border-radius: var(--blora-radius-md);
+  background: var(--blora-color-surface-default);
+  box-shadow: var(--blora-shadow-primary);
+}
+.auth-card__logo img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.auth-card__header h1 {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--blora-space-2);
+  margin: 0;
+  color: var(--blora-color-text-primary);
+  font-size: var(--blora-text-2xl);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+.auth-card__header p {
+  margin: 0;
+  color: var(--blora-color-text-muted);
+  font-size: var(--blora-text-sm);
+}
+
+.auth-card .blora-field { margin-bottom: var(--blora-space-4); }
+.auth-card .blora-button .sf-icon,
+.auth-card .blora-button > [data-fluent-icon] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+}
+.auth-card .blora-button > [data-fluent-icon] > svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+.auth-card svg.fluent-icon path {
+  stroke: currentColor;
+  stroke-width: 0.45px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  paint-order: stroke fill;
+}
+.auth-inline-loading { display: inline-flex; align-items: center; gap: var(--blora-space-2); }
+
+.auth-actions { display: flex; flex-direction: column; gap: var(--blora-space-3); margin-top: var(--blora-space-5); }
+.auth-actions .blora-button { width: 100%; box-sizing: border-box; }
+.login-alt-actions { width: 100%; }
+
+.auth-card .blora-divider[data-variant="text"] { margin-block: var(--blora-space-6) var(--blora-space-4); }
+.auth-oauth { display: grid; grid-template-columns: 1fr; gap: var(--blora-space-3); }
+.auth-oauth > * { min-width: 0; }
+.auth-oauth .login-oauth-item { min-width: 0; }
+.auth-oauth .blora-button { width: 100%; box-sizing: border-box; }
+
+.auth-simple-link { margin: var(--blora-space-4) 0 0; text-align: center; font-size: var(--blora-text-xs); }
+.auth-simple-link a {
+  color: var(--blora-color-text-muted);
+  text-decoration: underline;
+  text-decoration-color: var(--blora-color-border-subtle);
+  text-underline-offset: 0.2em;
+  transition: color var(--blora-duration-fast) var(--blora-easing-standard);
+}
+.auth-simple-link a:hover { color: var(--blora-color-text-primary); text-decoration-color: currentColor; }
+
+.auth-error { display: none; width: 100%; box-sizing: border-box; margin-block-end: var(--blora-space-4); }
+.auth-error.show { display: flex; }
+
+.auth-card__footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--blora-space-1);
+  margin-top: var(--blora-space-6);
+  padding-top: var(--blora-space-4);
+  border-top: var(--blora-border-subtle);
+}
+.auth-card__footer .blora-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  color: var(--blora-color-text-muted);
+}
+.auth-card__footer .blora-button .sf-icon,
+.auth-card__footer .blora-button > [data-fluent-icon] {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+}
+.auth-card__footer .blora-button > [data-fluent-icon] > svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+.auth-card__footer .blora-button > [data-fluent-icon][style*="display:none"],
+.auth-card__footer .blora-button > [data-fluent-icon][style*="display: none"] {
+  display: none !important;
+}
+.auth-lang { display: inline-block; }
+.auth-lang-select { width: auto; min-width: 5rem; }
+
+/* Intro block (set-password) */
+.auth-intro { display: flex; flex-direction: column; align-items: center; gap: var(--blora-space-2); margin-bottom: var(--blora-space-5); text-align: center; }
+.auth-intro__icon {
+  display: grid;
+  width: 3.5rem;
+  height: 3.5rem;
+  margin-bottom: var(--blora-space-1);
+  place-items: center;
+  border: var(--blora-border-subtle);
+  border-radius: var(--blora-radius-full);
+  background: var(--blora-color-surface-sunken);
+}
+.auth-intro__icon img { width: 1.5rem; height: 1.5rem; display: block; }
+.auth-intro__title { margin: 0; color: var(--blora-color-text-primary); font-size: var(--blora-text-sm); }
+.auth-intro__desc { margin: 0; color: var(--blora-color-text-muted); font-size: var(--blora-text-xs); line-height: 1.6; }
+
+.login-footer { display: none; }
+
+@media (max-width: 480px) {
+  .auth-card.login-card { padding: var(--blora-space-6); }
+}
+
+/* ---------- Setup (setup.html / feishu-bind.html) ---------- */
+.setup-container { width: min(100% - (2 * var(--blora-space-4)), 32rem); margin: auto; padding: var(--blora-space-9) 0; }
+.setup-header { margin-block-end: var(--blora-space-6); }
+.setup-header p, .setup-card .step-desc, .setup-loading, .setup-success p { color: var(--blora-color-text-muted); }
+.setup-card { padding: var(--blora-space-6); margin-block-end: var(--blora-space-4); }
+.setup-form { gap: var(--blora-space-4); }
+.setup-form input { width: 100%; }
+.setup-actions { gap: var(--blora-space-3); }
+.setup-error { color: var(--blora-color-status-danger); }
+@media (max-width: 480px) { .setup-container { padding-block: var(--blora-space-6); } .setup-card { padding: var(--blora-space-4); } }
+.setup-choice-list { display: grid; gap: var(--blora-space-3); }
+.step-warning { color: var(--blora-color-status-danger); font-weight: 600; }
+.setup-success h2 { color: var(--blora-color-status-success); }
+
+/* ---------- OAuth consent ---------- */
+.oc-card { box-shadow: var(--blora-shadow-2); }
+.oc-loading { display: flex; align-items: center; justify-content: center; gap: var(--blora-space-2); padding: var(--blora-space-8) 0; color: var(--blora-color-text-muted); font-size: var(--blora-text-sm); }
+.oc-loading[hidden], #ocForm[hidden] { display: none; }
+.oc-sub { margin: 0 0 var(--blora-space-5); color: var(--blora-color-text-muted); font-size: var(--blora-text-sm); text-align: center; line-height: 1.6; }
+.oc-sub strong { color: var(--blora-color-text-primary); }
+.oc-section-label { margin: var(--blora-space-4) 0 var(--blora-space-2); color: var(--blora-color-text-emphasis); font-size: var(--blora-text-sm); font-weight: 500; }
+.oc-scopes { margin: 0; padding: 0; list-style: none; overflow: hidden; border: var(--blora-border-subtle); border-radius: var(--blora-radius-lg); }
+.oc-scopes .blora-list__item { align-items: flex-start; font-size: var(--blora-text-sm); line-height: 1.55; }
+.oc-scopes .blora-list__meta { color: var(--blora-color-text-primary); }
+.oc-scopes code { padding: 0 var(--blora-space-1); border-radius: var(--blora-radius-sm); background: var(--blora-color-surface-raised); color: var(--blora-color-text-secondary); font-family: var(--blora-font-mono); font-size: var(--blora-text-xs); white-space: nowrap; }
+.oc-scope-check { display: inline-flex; flex: none; margin-top: 0.15em; }
+.oc-scope-check img { width: 0.875rem; height: 0.875rem; display: block; }
+.oc-card blora-select { display: block; width: 100%; }
+.oc-hint { margin-top: var(--blora-space-2); color: var(--blora-color-text-muted); font-size: var(--blora-text-xs); line-height: 1.5; }
+.oc-actions { display: flex; gap: var(--blora-space-3); margin-top: var(--blora-space-6); }
+.oc-actions .blora-button { flex: 1; }
+
+/* =========================================================================
+   公共认证壳层 · Liquid Glass
+   登录 / 设置密码 / OAuth 授权 / 初始化 / 飞书绑定共用。
+   这些页面没有 .lg-page，在 <body> 上加 lg-scope 取得令牌与组件皮肤；
+   本文件只负责卡片与容器的材质层级。
+   ========================================================================= */
+
+/* 登录页：晶液壁纸 + 居中玻璃卡片 */
+body.blora-page.lg-scope { background: var(--wp-bg); }
+body.blora-page.lg-scope::before { content: none; }
+
+.login-container { padding: 32px 20px; }
+
+.auth-card.login-card,
+.setup-card,
+.oc-card {
+  isolation: isolate;
+  border: 0;
+  border-radius: 32px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-win);
+}
+.auth-card.login-card {
+  width: min(100%, 26rem);
+  max-width: 26rem;
+  padding: 32px 28px 22px;
+}
+
+.auth-card__header {
+  gap: 6px;
+  margin-bottom: 22px;
+}
+.auth-card__logo {
+  width: 52px;
+  height: 52px;
+  margin-bottom: 4px;
+  border: 0;
+  border-radius: 15px;
+  background: var(--sheet);
+  box-shadow: var(--lg-shadow-control);
+}
+.auth-card__header h1 {
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 23px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+.auth-card__header p { color: var(--lg-fg-secondary); font-size: 13px; }
+
+.auth-card.login-card .blora-field { margin-bottom: 14px; }
+.auth-card.login-card .blora-divider[data-variant="text"] { margin-block: 18px 14px; color: var(--lg-fg-tertiary); font-size: 12px; }
+
+.auth-actions { gap: 10px; margin-top: 18px; }
+.auth-actions .blora-button { --blora-button-height: 42px; min-height: 42px; gap: 8px; }
+.auth-oauth .blora-button { --blora-button-height: 40px; min-height: 40px; gap: 8px; }
+.auth-card__footer {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 0;
+  gap: 6px;
+}
+.auth-card__footer .blora-button { color: var(--lg-fg-secondary); border-radius: var(--lg-radius-pill); }
+.auth-card__footer .blora-button:hover { background: var(--lg-chip-bg); color: var(--lg-fg); }
+.auth-simple-link { margin-top: 14px; color: var(--lg-fg-tertiary); }
+.auth-simple-link a { color: var(--lg-fg-secondary); text-decoration-color: var(--lg-divider); }
+.auth-simple-link a:hover { color: var(--lg-accent-ink); }
+.auth-2fa-form .auth-actions { flex-direction: row; }
+
+/* 设置密码 / OAuth 授权页的圆底图标 */
+.auth-intro__icon {
+  border: 1px solid var(--lg-divider);
+  background: var(--lg-group-bg);
+}
+.auth-intro__title { color: var(--lg-fg); font-size: 14px; font-weight: 600; }
+.auth-intro__desc { color: var(--lg-fg-secondary); }
+
+/* OAuth 权限列表 */
+.oc-sub { color: var(--lg-fg-secondary); }
+.oc-sub strong { color: var(--lg-fg); }
+.oc-section-label { color: var(--lg-fg); }
+.oc-scopes {
+  border: 1px solid var(--lg-divider);
+  border-radius: var(--lg-radius-group);
+  background: var(--lg-group-bg);
+}
+.oc-scopes .blora-list__meta { color: var(--lg-fg); }
+.oc-scopes code { background: var(--lg-chip-bg); color: var(--lg-fg-secondary); font-family: var(--lg-font-mono); }
+.oc-hint { color: var(--lg-fg-tertiary); }
+.oc-actions .blora-button { min-height: 42px; }
+.oc-loading { color: var(--lg-fg-secondary); }
+
+/* 初始化 / 飞书绑定 */
+.setup-header h1 { color: var(--lg-fg); font-family: var(--lg-font-display); font-size: 26px; font-weight: 700; letter-spacing: -0.025em; }
+.setup-header p, .setup-card .step-desc, .setup-loading, .setup-success p { color: var(--lg-fg-secondary); }
+.setup-card { padding: 24px 26px; }
+.setup-success h2 { color: var(--lg-green-ink); }
+.setup-error, .step-warning { color: var(--lg-red-ink); }
+.setup-choice-list .blora-button, .setup-actions .blora-button { min-height: 40px; }
+
+body.lg-scope .blora-fieldset { background: var(--lg-group-bg); }
+body.lg-scope .auth-lang-select::part(trigger) {
+  box-sizing: border-box;
+  min-height: 32px;
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-chip-bg);
+  line-height: 32px;
+}
+
+@media (max-width: 640px) {
+  .login-container,
+  .setup-container {
+    width: min(100% - 28px, 32rem);
+    padding-block: 24px;
+    padding-bottom: max(24px, env(safe-area-inset-bottom, 0px));
+  }
+  .auth-card.login-card,
+  .setup-card,
+  .oc-card { border-radius: 22px; }
+  body.blora-page.lg-scope .purchase-container {
+    width: min(100% - 28px, 480px);
+    margin-block-start: 24px;
+  }
+  body.blora-page.lg-scope .purchase-card { border-radius: 22px; }
+}
+@media (max-width: 480px) {
+  .login-container { padding: 20px 14px; }
+  .auth-card.login-card { padding: 26px 20px 18px; border-radius: 26px; }
+  .setup-container { padding-block: 24px; }
+  .setup-card { padding: 20px; }
+  .auth-card__header h1 { font-size: 21px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .auth-simple-link a,
+  body.blora-page.lg-scope .purchase-btn { transition: none; scale: none; }
+}
+
+/* ---------- 插件安装确认页（plugin-install.html，内联布局 + 本文件材质） ---------- */
+body.blora-page.lg-scope .pi-wrap { max-inline-size: 640px; padding: 64px 20px 40px; }
+body.blora-page.lg-scope .pi-brand {
+  margin-block-end: 14px;
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+body.blora-page.lg-scope .pi-card {
+  isolation: isolate;
+  padding: 26px 28px;
+  border: 0;
+  border-radius: 32px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  color: var(--lg-fg);
+}
+body.blora-page.lg-scope .pi-loading { color: var(--lg-fg-secondary); }
+body.blora-page.lg-scope .pi-card h1,
+body.blora-page.lg-scope .pi-card h2,
+body.blora-page.lg-scope .pi-card h3 {
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  letter-spacing: -0.02em;
+}
+body.blora-page.lg-scope .pi-card :is(p, li, small, .pi-desc) { color: var(--lg-fg-secondary); }
+body.blora-page.lg-scope .pi-card code {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+  font-family: var(--lg-font-mono);
+  font-size: 12px;
+}
+body.blora-page.lg-scope .pi-card :is(ul, ol) { padding-inline-start: 20px; }
+body.blora-page.lg-scope .pi-card .blora-button { min-height: 38px; }
+body.blora-page.lg-scope .pi-card hr,
+body.blora-page.lg-scope .pi-card [style*="border-top"] { border-color: var(--lg-divider) !important; }
+
+/* ---------- 购买商品页（purchase.html，复用控制台壳层 + 内联卡片） ---------- */
+body.blora-page.lg-scope .purchase-container { max-inline-size: 480px; padding: 0 20px; }
+body.blora-page.lg-scope .purchase-card {
+  isolation: isolate;
+  border: 0;
+  border-radius: 32px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  overflow: hidden;
+}
+body.blora-page.lg-scope .purchase-image,
+body.blora-page.lg-scope .purchase-image-placeholder {
+  background: var(--lg-group-bg);
+  color: var(--lg-fg-tertiary);
+}
+body.blora-page.lg-scope .purchase-name { color: var(--lg-fg); font-family: var(--lg-font-display); letter-spacing: -0.02em; }
+body.blora-page.lg-scope .purchase-desc { color: var(--lg-fg-secondary); }
+body.blora-page.lg-scope .purchase-btn {
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-accent);
+  color: var(--lg-on-accent);
+  font-family: var(--lg-font);
+  box-shadow: 0 4px 14px var(--lg-accent-glow);
+  transition: background .15s, scale .32s var(--spring), filter .15s;
+}
+body.blora-page.lg-scope .purchase-btn:hover { background: var(--lg-accent-strong); opacity: 1; }
+body.blora-page.lg-scope .purchase-btn:active:not(:disabled) { scale: .955; transform: none; }
+body.blora-page.lg-scope .purchase-btn:disabled { opacity: 0.45; }
+body.blora-page.lg-scope .back-link { color: var(--lg-accent-ink); }
+body.blora-page.lg-scope .error-text { color: var(--lg-red-ink); }
+/* 语言选择（页面顶部的绝对定位 <select> 控件）仅约束非液态皮肤，液态皮肤交由 liquid-material.css 统一胶囊样式 */
+:root:not([data-skin="liquid"]) body.blora-page.lg-scope select#langToggle {
+  height: 32px !important;
+  padding: 0 10px !important;
+  border: 1px solid var(--lg-glass-border) !important;
+  border-radius: var(--lg-radius-pill) !important;
+  background: var(--lg-surface) !important;
+  color: var(--lg-fg) !important;
+  font-family: var(--lg-font);
+  font-size: 12px !important;
+}
+
+/* 使用控制台壳层的独立页（purchase）：补背景光斑。
+   themes.css 给 body 画了点阵 + 渐变 background-image，会盖住 ::before，必须显式清掉 */
+body.blora-page.lg-scope:has(.app-container) {
+  background-color: var(--wp-bg) !important;
+  background-image: none !important;
+}
+body.blora-page.lg-scope:has(.app-container)::before { content: none; }
+body.blora-page.lg-scope:has(.app-container) .main-content { padding-block-start: 24px; }

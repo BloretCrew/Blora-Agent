@@ -1,0 +1,320 @@
+/* =========================================================================
+   统计信息 · Liquid Glass（第四个迁移页）
+   面板 / 分段 / 表格等通用皮肤见 liquid-glass.css；本文件负责本页布局：
+   筛选条、统计瓷片、实时活动、缓存命中、今日昨日、分段页签、洞察卡、图表卡与数据表。
+   图表配色由 app.js 以页面为作用域读取玻璃令牌（Apple 系统色）。
+   ========================================================================= */
+
+/* 筛选条（.stats-filters）的通用玻璃皮肤在 liquid-glass.css，本页只保留调用记录工具栏的布局 */
+/* ---------- 统计瓷片：白色玻璃卡 + 着色图标（替换原渐变色块），图标在上、数值在下（小组件式） ---------- */
+#statsPage .stats-overview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(176px, 1fr)); gap: 12px; margin-block-end: 20px; }
+#statsPage .stats-overview-card {
+  --st-tint: var(--lg-accent);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  min-height: 0;
+  min-width: 0;
+  padding: 16px 18px;
+  border: 1px solid var(--lg-glass-border);
+  border-radius: 20px;
+  background: var(--lg-card-bg) !important; /* 覆盖行内渐变色 */
+  background-image: var(--lg-sheen) !important;
+  color: var(--lg-fg) !important;
+  box-shadow: var(--lg-rim), var(--lg-shadow-card);
+}
+#statsPage .stats-overview-card:nth-child(5n + 2) { --st-tint: var(--lg-purple); }
+#statsPage .stats-overview-card:nth-child(5n + 3) { --st-tint: var(--lg-green); }
+#statsPage .stats-overview-card:nth-child(5n + 4) { --st-tint: var(--lg-orange); }
+#statsPage .stats-overview-card:nth-child(5n + 5) { --st-tint: var(--lg-teal); }
+#statsPage .stats-overview-icon {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--st-tint) 14%, transparent);
+  color: var(--st-tint);
+}
+#statsPage .stats-overview-icon svg { width: 18px; height: 18px; }
+#statsPage .stats-overview-content { display: flex; flex-direction: column; min-width: 0; max-width: 100%; }
+#statsPage .stats-overview-label { margin-block-end: 2px; color: var(--lg-fg-secondary); font-size: 12.5px; font-weight: 500; opacity: 1; }
+#statsPage .stats-overview-value {
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+#statsPage .stats-overview-sub { margin-block-start: 4px; color: var(--lg-fg-tertiary); font-size: 12px; opacity: 1; }
+
+/* ---------- 实时活动、缓存命中、今日 / 昨日：同一级玻璃卡 ---------- */
+#statsPage :is(.live-activity-section, .cache-hit-section, .today-yesterday-card, .stats-insight-card, .chart-card) {
+  border: 1px solid var(--lg-glass-border);
+  border-radius: 20px;
+  background-color: var(--lg-card-bg);
+  background-image: var(--lg-sheen);
+  box-shadow: var(--lg-rim), var(--lg-shadow-card);
+}
+#statsPage .live-activity-section { margin-block: 0 20px; padding: 14px 18px 10px; }
+#statsPage .live-activity-header { display: flex; align-items: center; gap: 8px; margin-block-end: 6px; color: var(--lg-fg); font-size: 15px; font-weight: 600; }
+#statsPage .live-activity-dot { background: var(--lg-green); }
+#statsPage .live-activity-sub { color: var(--lg-fg-secondary); font-size: 12px; font-weight: 400; }
+#statsPage :is(.live-activity-row, .live-activity-sess) { gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--lg-divider); color: var(--lg-fg); font-size: 13px; }
+#statsPage .live-activity-sessions > .live-activity-sess:last-child { border-bottom: 0; }
+#statsPage .live-activity-harness { font-weight: 500; }
+#statsPage .live-activity-num { color: var(--lg-fg-secondary); }
+#statsPage .live-activity-last { color: var(--lg-fg-tertiary); font-variant-numeric: tabular-nums; }
+#statsPage .live-activity-tool { padding: 1px 8px; border-radius: var(--lg-radius-pill); background: var(--lg-accent-tint); color: var(--lg-accent-ink); font-size: 11px; font-weight: 500; }
+#statsPage .live-activity-empty { color: var(--lg-fg-secondary); }
+
+#statsPage .cache-hit-section { margin-block-end: 20px; padding: 16px 18px; }
+#statsPage .cache-hit-header { align-items: center; margin-block-end: 12px; }
+#statsPage .cache-hit-title { gap: 8px; color: var(--lg-fg); font-size: 15px; font-weight: 600; }
+#statsPage .cache-hit-title svg { stroke: var(--lg-green); }
+#statsPage .cache-hit-percent { color: var(--lg-green-ink); font-family: var(--lg-font-display); font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
+#statsPage .cache-hit-bar-container { height: 8px; overflow: hidden; border: 0; border-radius: var(--lg-radius-pill); background: var(--lg-chip-bg); }
+#statsPage .cache-hit-bar { border-radius: var(--lg-radius-pill); background: var(--lg-green); }
+#statsPage .cache-hit-stats { gap: 28px; margin-block-start: 12px; }
+#statsPage .cache-hit-stat-label { color: var(--lg-fg-secondary); font-size: 12px; }
+#statsPage .cache-hit-stat-value { color: var(--lg-fg); font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+#statsPage .cache-hit-stat-value.cache-saved { color: var(--lg-green-ink); }
+
+#statsPage .today-yesterday-grid { gap: 12px; margin-block-end: 20px; }
+#statsPage .today-yesterday-card { padding: 16px 18px; }
+#statsPage .today-yesterday-header { gap: 8px; margin-block-end: 12px; color: var(--lg-fg); font-size: 15px; font-weight: 600; }
+/* 图标的 stroke 写在 SVG 属性里（旧色板），CSS 属性优先级更高，直接换成 Apple 系统色 */
+#statsPage .today-yesterday-card:first-child .today-yesterday-header svg { stroke: var(--lg-orange); }
+#statsPage .today-yesterday-card:last-child .today-yesterday-header svg { stroke: var(--lg-indigo); }
+#statsPage .today-yesterday-metric-label { color: var(--lg-fg-secondary); font-size: 12px; }
+#statsPage .today-yesterday-metric-value { color: var(--lg-fg); font-family: var(--lg-font-display); font-size: 20px; font-weight: 700; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+#statsPage .today-yesterday-trend { font-size: 12px; font-weight: 600; }
+#statsPage :is(.trend-up, .trend-up-text) { color: var(--lg-green-ink); }
+#statsPage :is(.trend-down, .trend-down-text) { color: var(--lg-red-ink); }
+#statsPage .trend-neutral { color: var(--lg-fg-secondary); }
+
+/* ---------- 分段页签（iOS 分段控件，横向可滚动） ---------- */
+#statsPage .stats-tab-bar {
+  display: flex;
+  gap: 2px;
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  margin-block-end: 20px;
+  padding: 3px;
+  overflow-x: auto;
+  border: 0;
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-chip-bg);
+  scrollbar-width: none;
+}
+#statsPage .stats-tab-bar::-webkit-scrollbar { display: none; }
+#statsPage .stats-tab-bar button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: var(--lg-radius-pill);
+  background: transparent;
+  color: var(--lg-fg-secondary);
+  font-family: var(--lg-font);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--lg-dur-fast) var(--lg-ease), color var(--lg-dur-fast) var(--lg-ease), box-shadow var(--lg-dur-fast) var(--lg-ease);
+}
+#statsPage .stats-tab-bar button svg { width: 14px; height: 14px; }
+#statsPage .stats-tab-bar button:hover { color: var(--lg-fg); }
+#statsPage .stats-tab-bar button:focus-visible { outline: 2px solid var(--lg-accent); outline-offset: -2px; }
+#statsPage .stats-tab-bar button.active {
+  border: 0;
+  background: var(--lg-selection-bg);
+  color: var(--lg-fg);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12), var(--lg-rim);
+}
+#statsPage .stats-tab-content { animation: st-tab-in 0.3s var(--lg-ease-out) backwards; }
+@keyframes st-tab-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* ---------- 洞察卡（概览页签） ---------- */
+#statsPage .stats-overview-insights { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); align-items: start; gap: 12px; }
+#statsPage #statsTabOverview { margin-block-end: 20px; }
+#statsPage .stats-insight-card { padding: 16px; }
+#statsPage .stats-insight-header { gap: 8px; margin-block-end: 12px; color: var(--lg-fg); font-size: 15px; font-weight: 600; }
+#statsPage .stats-insight-card:nth-child(6n + 1) .stats-insight-header svg { stroke: var(--lg-accent); }
+#statsPage .stats-insight-card:nth-child(6n + 2) .stats-insight-header svg { stroke: var(--lg-orange); }
+#statsPage .stats-insight-card:nth-child(6n + 3) .stats-insight-header svg { stroke: var(--lg-green); }
+#statsPage .stats-insight-card:nth-child(6n + 4) .stats-insight-header svg { stroke: var(--lg-purple); }
+#statsPage .stats-insight-card:nth-child(6n + 5) .stats-insight-header svg { stroke: var(--lg-indigo); }
+#statsPage .stats-insight-card:nth-child(6n + 6) .stats-insight-header svg { stroke: var(--lg-teal); }
+#statsPage .stats-insight-list { display: flex; flex-direction: column; gap: 4px; }
+#statsPage .stats-insight-item { gap: 10px; padding: 8px 10px; border: 0; border-radius: 12px; background: var(--lg-group-bg); color: var(--lg-fg); font-size: 13px; }
+#statsPage .stats-insight-name { color: var(--lg-fg); }
+#statsPage .stats-insight-value { color: var(--lg-fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+#statsPage .stats-insight-empty { color: var(--lg-fg-secondary); font-size: 13px; }
+
+/* ---------- 图表卡与数据表 ---------- */
+#statsPage .responsive-grid-2 { gap: 12px; }
+#statsPage .chart-card { padding: 16px 18px; }
+#statsPage .chart-card h4 { margin: 0 0 12px; color: var(--lg-fg); font-family: var(--lg-font); font-size: 15px; font-weight: 600; }
+#statsPage .chart-container { height: 280px; }
+#statsPage .stats-table-card { margin-block-start: 20px; }
+#statsPage .stats-table-card > div { overflow-x: auto; overflow-y: hidden; }
+#statsPage :is(.stats-table, .stats-table-card table) {
+  width: 100%;
+  border: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--lg-fg);
+  font-size: 13px;
+}
+#statsPage .stats-table th {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--lg-divider);
+  background: transparent;
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+#statsPage .stats-table td { padding: 10px 12px; border-bottom: 1px solid var(--lg-divider); color: var(--lg-fg); font-variant-numeric: tabular-nums; }
+/* app.js 渲染的数据行带行内 padding:8px / 虚线色边框：统一成表头同款内边距与发丝分隔线（空状态行保留自己的留白） */
+#statsPage .stats-table td:not([colspan]) { padding: 10px 12px !important; }
+#statsPage .stats-table td { border-bottom-color: var(--lg-divider) !important; }
+#statsPage .stats-table tbody tr:last-child td { border-bottom-color: transparent !important; }
+#statsPage .stats-table tbody tr { transition: background-color var(--lg-dur-fast) var(--lg-ease); }
+#statsPage .stats-table tbody tr:hover { background: var(--lg-group-bg); }
+#statsPage .stats-table th.sortable { cursor: pointer; }
+#statsPage .stats-table th.sortable:hover { color: var(--lg-fg); }
+#statsPage .latency-stats-notice { margin: 0 0 16px; color: var(--lg-fg-secondary); font-size: 13px; line-height: 1.55; }
+
+/* ---------- 调用记录：筛选条与分页 ---------- */
+#statsPage .admin-filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px; border-radius: 20px; background: var(--lg-group-bg); }
+#statsPage .admin-filter-bar > input { inline-size: auto; min-height: 40px; padding-block: 0; border-radius: var(--lg-radius-pill); background: var(--lg-surface); box-shadow: 0 0 0 1px var(--lg-glass-edge); }
+#statsPage .admin-filter-bar > .blora-button { --blora-button-height: 40px; min-height: 40px; }
+#statsPage .filter-info { margin-inline-start: auto; color: var(--lg-fg-secondary); font-size: 12.5px; }
+
+@media (max-width: 640px) {
+  #statsPage .stats-overview-grid,
+  #statsPage .today-yesterday-grid { grid-template-columns: minmax(0, 1fr); }
+  #statsPage .stats-overview-value { font-size: 24px; }
+  #statsPage .chart-container { height: 240px; }
+  #statsPage .stats-overview-card { padding: 14px 16px; }
+  #statsPage .admin-filter-bar { flex-direction: column; align-items: stretch; }
+  #statsPage .admin-filter-bar > input,
+  #statsPage .admin-filter-bar blora-select,
+  #statsPage .admin-filter-bar > .blora-button { inline-size: 100%; }
+  #statsPage .admin-filter-bar > .filter-info { margin-inline-start: 0; padding-block-start: 2px; text-align: end; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #statsPage .stats-tab-content { animation: none; }
+}
+
+/* ---------- 多维分析：面板与内嵌表格 ---------- */
+#statsPage .multi-dimension-panel {
+  margin: 0;
+  padding: 18px;
+  border: 1px solid var(--lg-glass-border);
+  border-radius: 20px;
+  background-color: var(--lg-card-bg);
+  background-image: var(--lg-sheen);
+  box-shadow: var(--lg-rim), var(--lg-shadow-card);
+}
+#statsPage .multi-dimension-panel h4 { margin: 0 0 12px; color: var(--lg-fg); font-family: var(--lg-font); font-size: 15px; font-weight: 600; }
+#statsPage .multi-dimension-choices[role="group"] { margin: 0; padding: 12px 0; border-top: 1px solid var(--lg-divider); }
+#statsPage .multi-dimension-choices { gap: 10px 18px; }
+#statsPage .multi-dimension-actions { align-items: flex-end; gap: 12px; margin-block-end: 16px; }
+#statsPage .multi-dimension-actions label { color: var(--lg-fg-secondary); font-size: 12.5px; font-weight: 600; }
+#statsPage .multi-dimension-actions blora-select { min-inline-size: 8rem; }
+#statsPage .multi-dimension-status { color: var(--lg-fg-secondary); font-size: 12.5px; font-weight: 400; }
+#statsPage .multi-dimension-table-wrap { max-height: 350px; border: 1px solid var(--lg-divider); border-radius: 14px; }
+#statsPage :is(.multi-dimension-table-wrap, .quota-member-estimate-wrap) table { inline-size: 100%; border-collapse: separate; border-spacing: 0; }
+#statsPage :is(.multi-dimension-table-wrap, .quota-member-estimate-wrap) :is(th, td) { padding: 9px 12px; border-bottom: 1px solid var(--lg-divider); color: var(--lg-fg); font-size: 13px; text-align: start; }
+#statsPage :is(.multi-dimension-table-wrap, .quota-member-estimate-wrap) th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--lg-group-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+#statsPage :is(.multi-dimension-table-wrap, .quota-member-estimate-wrap) tbody tr:last-child td { border-bottom: 0; }
+#statsPage .quota-member-estimate-wrap { overflow: hidden; border-color: var(--lg-divider); border-radius: 14px; }
+#statsPage .quota-member-estimate-heading { background: var(--lg-group-bg); border-bottom-color: var(--lg-divider); color: var(--lg-fg); font-size: 13px; font-weight: 600; }
+#statsPage .quota-member-estimate-heading span { color: var(--lg-fg-secondary); }
+#statsPage .quota-member-estimate-wrap td small { color: var(--lg-fg-secondary); }
+#statsPage .multi-dimension-chart-container { margin: 16px 0 4px; }
+
+/* ---------- 供应商额度（概览页签） ---------- */
+#statsPage .quota-analysis {
+  margin-block: 16px 0;
+  padding: 18px;
+  border: 1px solid var(--lg-glass-border);
+  border-radius: 20px;
+  background-color: var(--lg-card-bg);
+  background-image: var(--lg-sheen);
+  color: var(--lg-fg);
+  box-shadow: var(--lg-rim), var(--lg-shadow-card);
+}
+#statsPage .quota-analysis h4 { color: var(--lg-fg); font-size: 15px; font-weight: 600; }
+#statsPage .quota-analysis label { color: var(--lg-fg-secondary); font-size: 12px; font-weight: 600; }
+#statsPage .quota-summary { border-bottom-color: var(--lg-divider); }
+#statsPage .quota-summary span { color: var(--lg-fg-secondary); }
+#statsPage .quota-summary strong { color: var(--lg-fg); font-family: var(--lg-font-display); font-weight: 700; }
+#statsPage .quota-account-item + .quota-account-item { border-top-color: var(--lg-divider); }
+#statsPage .quota-analysis summary { color: var(--lg-fg-secondary); }
+
+/* ---------- 延迟汇总瓷片：无图标时也用同一外观；第 8 张文字较长，用正文尺寸 ---------- */
+#statsPage #latencySummaryCards .stats-overview-value { font-size: 24px; }
+#statsPage #latencySummaryCards .stats-overview-card:nth-child(8) .stats-overview-value { font-family: var(--lg-font); font-size: 14.5px; font-weight: 600; line-height: 1.6; letter-spacing: 0; }
+
+/* ---------- 调用记录：models-table 玻璃化 ---------- */
+#statsPage #usageLogsList {
+  border: 1px solid var(--lg-glass-border);
+  border-radius: 20px;
+  background-color: var(--lg-card-bg);
+  background-image: var(--lg-sheen);
+  box-shadow: var(--lg-rim), var(--lg-shadow-card);
+  overflow: auto;
+}
+#statsPage #usageLogsList table { border-collapse: separate; border-spacing: 0; background: transparent; }
+#statsPage #usageLogsList th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--lg-divider);
+  background: var(--lg-group-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  backdrop-filter: none;
+}
+#statsPage #usageLogsList td { border-bottom: 1px solid var(--lg-divider); color: var(--lg-fg); }
+#statsPage #usageLogsList tbody tr:last-child td { border-bottom: 0; }
+#statsPage #usageLogsList tbody tr { transition: background-color var(--lg-dur-fast) var(--lg-ease); }
+#statsPage #usageLogsList tbody tr:hover { background: var(--lg-group-bg); }
+#statsPage #usageLogsList code { background: transparent; color: var(--lg-fg-secondary); }
+#statsPage .usage-log-pager { display: flex; justify-content: center; align-items: center; gap: 8px; margin-block-start: 16px; }
+#statsPage .usage-log-pager > span { color: var(--lg-fg-secondary); }
+

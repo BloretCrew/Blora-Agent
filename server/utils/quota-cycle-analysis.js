@@ -1,0 +1,259 @@
+'use strict';
+
+const crypto = require('node:crypto');
+const stats = require('./provider-quota-stats');
+const { summarize, captureCoverage } = require('./quota-cycle-report');
+const { withTransaction } = require('./postgres-transaction');
+const { reportBatches, readPublicationBatch, preparePublication, publishReports } = require('./quota-cycle-publication');
+const { createPreservedAttemptReader } = require('./quota-cycle-preserved');
+const { createRequestAttribution } = require('./quota-cycle-attribution');
+const { saveObservationSample, readLatestSeriesSamples } = require('./quota-cycle-samples');
+const { readBackfillHistory } = require('./quota-cycle-backfill-read');
+const { lockObservationSeries, listReconciliationSeries, lockReconciliationSeries,
+  readReconciliationWork, finishReconciliationWork } = require('./quota-cycle-work');
+const { ensureQuotaCycleSchema } = require('./quota-cycle-schema');
+const quotaCycleQueries = require('./quota-cycle-queries');
+const { quotaNumber, percent, classify, isCycleBoundary } = require('./quota-cycle-rules');
+const { DEFAULTS } = require('./request-quota-config');
+
+const uuid = value => {
+  const hex = crypto.createHash('sha256').update(value).digest('hex').slice(0, 32);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+};
+const iso = value => value == null ? null : new Date(value).toISOString();
+const json = value => typeof value === 'string' ? JSON.parse(value) : value || {};
+
+async function saveChangeInterval(db, cycle, sequence, baseline, item, event, kind, { rewrite = false, progress } = {}) {
+  const id = uuid(`${cycle.id}:${sequence}`);
+  const writeInterval = `INSERT INTO quota_change_intervals AS current
+    (id,cycle_id,sequence,started_at,ended_at,event,before_snapshot,after_snapshot,version,observed_consumption,percent_change)
+    VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,
+      CASE WHEN $6='consumption' AND $10='balance' THEN COALESCE(($8::jsonb->>'used')::numeric-($7::jsonb->>'used')::numeric,($7::jsonb->>'remaining')::numeric-($8::jsonb->>'remaining')::numeric) END,
+      CASE WHEN $6='consumption' AND $10='window' THEN ($8::jsonb->>'used_percent')::numeric-($7::jsonb->>'used_percent')::numeric END)
+    ON CONFLICT(id) DO UPDATE SET ended_at=EXCLUDED.ended_at,event=EXCLUDED.event,after_snapshot=EXCLUDED.after_snapshot,
+      observed_consumption=EXCLUDED.observed_consumption,percent_change=EXCLUDED.percent_change,
+      started_at=CASE WHEN $11 THEN EXCLUDED.started_at ELSE current.started_at END,
+      before_snapshot=CASE WHEN $11 THEN EXCLUDED.before_snapshot ELSE current.before_snapshot END,
+      version=CASE WHEN $11 THEN EXCLUDED.version ELSE current.version END,
+      needs_link=NOT $11 OR current.needs_link`;
+  const params = [id, cycle.id, sequence, baseline.observed_at, item.observed_at, event,
+    JSON.stringify(baseline), JSON.stringify(item), cycle.version, kind, rewrite];
+  if (progress) {
+    await db.query(`WITH saved_interval AS (${writeInterval})
+      UPDATE quota_cycles SET final_snapshot=$8::jsonb,end_percent=$12,resets_at=COALESCE($13,resets_at),quality=$14::jsonb,
+        exhausted_at=CASE WHEN confirmed_at IS NULL THEN COALESCE(exhausted_at,$15) ELSE exhausted_at END,
+        reconciliation_due_at=CASE WHEN confirmed_at IS NULL THEN COALESCE(reconciliation_due_at,$16) ELSE reconciliation_due_at END,
+        state=CASE WHEN confirmed_at IS NULL AND $15::timestamptz IS NOT NULL THEN 'exhausted_pending_reconciliation' ELSE state END WHERE id=$2`,
+    [...params, progress.usedPercent, item.resets_at, JSON.stringify(progress.quality), progress.exhaustedAt, progress.due]);
+  } else {
+    await db.query(writeInterval, params);
+  }
+  return { id, started_at: baseline.observed_at, ended_at: item.observed_at, event };
+}
+
+async function rebuild(db, series, linkRequests, options) {
+  const [accountId, kind, unit, windowKey] = series;
+  const samples = await readLatestSeriesSamples(db, series);
+  const { prior, preserved } = await readBackfillHistory(db, series);
+  const preservedForInterval = createPreservedAttemptReader(preserved);
+  let cycle, previous, previousPercent, baseline, sequence = 0;
+  const activeIds = new Set();
+  const pendingAttemptIds = new Set();
+  const now = options.now ? new Date(options.now) : new Date();
+  const wait = options.reconciliationSeconds ?? DEFAULTS.reconciliation_seconds;
+  if (!Number.isFinite(wait) || wait < 0) throw stats.invalid('无效的对账等待期');
+  async function saveCycle() {
+    if (!cycle) return;
+    cycle.final_snapshot = previous;
+    cycle.end_percent = previousPercent;
+    cycle.quality.pending_requests = pendingAttemptIds.size;
+    if (cycle.exhausted_at && ['active', 'partial', 'exhausted_pending_reconciliation', 'complete'].includes(cycle.state)) {
+      cycle.reconciliation_due_at = new Date(new Date(cycle.exhausted_at).getTime() + wait * 1000).toISOString();
+      const ready = now >= new Date(cycle.reconciliation_due_at);
+      cycle.state = ready ? cycle.start_percent === 0 && !cycle.quality.gap && !cycle.quality.correction && !cycle.quality.pending_requests ? 'complete' : 'partial' : 'exhausted_pending_reconciliation';
+      if (ready) cycle.confirmed_at = prior.get(cycle.id)?.confirmed_at || now.toISOString();
+    }
+    await db.query(`WITH removed AS (
+      DELETE FROM quota_change_intervals WHERE cycle_id=$1 AND sequence>$10
+    ) UPDATE quota_cycles SET ended_at=$2,end_percent=$3,state=$4,exhausted_at=$5,confirmed_at=$6,
+      reconciliation_due_at=$7,final_snapshot=$8::jsonb,quality=$9::jsonb WHERE id=$1`,
+    [cycle.id, cycle.ended_at, cycle.end_percent, cycle.state, cycle.exhausted_at, cycle.confirmed_at,
+      cycle.reconciliation_due_at, JSON.stringify(previous), JSON.stringify(cycle.quality), sequence]);
+    pendingAttemptIds.clear();
+  }
+  async function interval(item, event) {
+    sequence++;
+    const saved = await saveChangeInterval(db, cycle, sequence, baseline, item, event, kind, { rewrite: true });
+    await linkRequests(saved, cycle, { preserved: preservedForInterval(saved), pendingAttemptIds });
+    baseline = item;
+  }
+  for (const sample of samples) {
+    // 旧样本（quota_cycle_samples.snapshot 加列前写入）为 NULL，按空快照处理
+    const item = { ...(sample.snapshot ?? {}), sample_id: sample.id, observation_id: sample.observation_id, observed_at: iso(sample.observed_at), quality: json(sample.snapshot?.quality) };
+    const event = classify(previous, item);
+    const usedPercent = percent(item);
+    if (cycle && isCycleBoundary(event)) {
+      await interval(item, event);
+      cycle.ended_at = item.observed_at;
+      cycle.state = event === 'reset' ? cycle.exhausted_at ? cycle.state : 'reset_before_exhaustion' : 'adjusted';
+      await saveCycle(); cycle = null;
+    }
+    if (!cycle) {
+      const id = uuid(`${accountId}:${kind}:${unit}:${windowKey}:${sample.id}`), oldCycle = prior.get(id);
+      cycle = { id, account_id: accountId, provider_id: sample.provider_id, kind, unit, window_key: windowKey,
+        started_at: item.observed_at, ended_at: null, resets_at: item.resets_at, start_percent: usedPercent, end_percent: usedPercent,
+        state: usedPercent === 0 ? 'active' : 'partial', inferred: !item.resets_at, exhausted_at: null, confirmed_at: null, reconciliation_due_at: null,
+        version: (oldCycle?.version || 0) + 1, quality: { initial_gap: usedPercent !== 0 }, initial_snapshot: item, final_snapshot: item };
+      sequence = 0; baseline = item; activeIds.add(id);
+      await db.query(`INSERT INTO quota_cycles(id,account_id,provider_id,kind,unit,window_key,started_at,resets_at,start_percent,end_percent,state,inferred,version,initial_snapshot,final_snapshot)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,$12,$13::jsonb,$13::jsonb)
+        ON CONFLICT(id) DO UPDATE SET version=EXCLUDED.version,initial_snapshot=EXCLUDED.initial_snapshot,start_percent=EXCLUDED.start_percent`,
+      [id, accountId, sample.provider_id, kind, unit, windowKey, item.observed_at, item.resets_at, cycle.start_percent, cycle.state, cycle.inferred, cycle.version, JSON.stringify(item)]);
+    } else if (event !== 'unchanged') await interval(item, event);
+    if (previous && new Date(item.observed_at) - new Date(previous.observed_at) > (options.gapSeconds ?? 86400) * 1000) cycle.quality.gap = true;
+    if (item.quality?.correction) cycle.quality.correction = true;
+    cycle.quality.samples = (cycle.quality.samples || 0) + 1;
+    if (item.quality?.cached) cycle.quality.cached_samples = (cycle.quality.cached_samples || 0) + 1;
+    if (usedPercent !== null && usedPercent >= 100 && !cycle.exhausted_at) cycle.exhausted_at = item.observed_at;
+    previous = item;
+    previousPercent = usedPercent;
+  }
+  if (cycle) {
+    if (baseline.observed_at !== previous.observed_at) await interval(previous, 'unchanged');
+    await saveCycle();
+  }
+  const staleIds = [...prior.keys()].filter(id => !activeIds.has(id));
+  for (const batch of reportBatches(staleIds)) {
+    const { rows: staleCycles } = await db.query('SELECT * FROM quota_cycles WHERE id=ANY($1::uuid[])', [batch]);
+    const reports = await readPublicationBatch(db, staleCycles);
+    const publications = reports.map(({ cycle: stale, facts, inputs }) => {
+      stale.state = 'invalidated';
+      stale.version++;
+      return preparePublication(stale, 'reconciliation_invalidated', facts, undefined, inputs);
+    });
+    await publishReports(db, publications);
+  }
+  return [...activeIds];
+}
+async function markSeriesDirty(db, accountId) {
+  if (!accountId) return;
+  const installed = await db.query("SELECT to_regclass('quota_cycle_series') AS name");
+  if (!installed.rows[0]?.name) return;
+  await db.query('UPDATE quota_cycle_series SET dirty=TRUE,request_dirty=TRUE WHERE account_id=$1', [accountId]);
+}
+async function incremental(db, series, sample, cycle, options, partialObservation) {
+  const item = { ...sample.snapshot, sample_id: sample.id, observation_id: sample.observation_id, observed_at: iso(sample.observed_at) };
+  const previous = cycle?.final_snapshot;
+  const usedPercent = percent(item);
+  const exhaustedAt = usedPercent !== null && usedPercent >= 100 ? item.observed_at : null;
+  const due = exhaustedAt && new Date(new Date(exhaustedAt).getTime() + (options.reconciliationSeconds ?? DEFAULTS.reconciliation_seconds) * 1000);
+  const partialQuality = partialObservation ? { gap: true, partial_observation: true } : {};
+  const event = classify(previous, item);
+  if (!cycle || isCycleBoundary(event)) {
+    const id = uuid(`${series.join(':')}:${sample.id}`);
+    const state = exhaustedAt ? 'exhausted_pending_reconciliation' : usedPercent === 0 ? 'active' : 'partial';
+    const sequence = (cycle?.last_sequence ?? 0) + 1;
+    await db.query(`WITH closed AS (
+      UPDATE quota_cycles SET ended_at=$7,state=CASE WHEN exhausted_at IS NOT NULL AND $16='reset' THEN state
+        WHEN $16='reset' THEN 'reset_before_exhaustion' ELSE 'adjusted' END WHERE id=$17 RETURNING id,version
+    ), boundary_interval AS (
+      INSERT INTO quota_change_intervals(id,cycle_id,sequence,started_at,ended_at,event,before_snapshot,after_snapshot,version)
+      SELECT $18,id,$19,$20,$7,$16,$21::jsonb,$12::jsonb,version FROM closed
+    ) INSERT INTO quota_cycles(id,account_id,provider_id,kind,unit,window_key,started_at,resets_at,start_percent,end_percent,state,inferred,initial_snapshot,final_snapshot,quality,version,exhausted_at,reconciliation_due_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,$12::jsonb,$12::jsonb,$13::jsonb,0,$14,$15)`,
+    [id,series[0],sample.provider_id,series[1],series[2],series[3],item.observed_at,item.resets_at,usedPercent,state,!item.resets_at,
+      JSON.stringify(item),JSON.stringify({samples:1,initial_gap:usedPercent!==0,...partialQuality}),exhaustedAt,due,
+      event,cycle?.id ?? null,cycle ? uuid(`${cycle.id}:${sequence}`) : null,sequence,previous?.observed_at ?? null,previous ? JSON.stringify(previous) : null]);
+    return id;
+  }
+  const extend = cycle.last_event === 'unchanged';
+  const sequence = extend ? cycle.last_sequence : (cycle.last_sequence ?? 0) + 1;
+  const baseline = extend ? cycle.last_baseline : previous;
+  const quality = { ...cycle.quality,samples:(cycle.quality.samples||0)+1,...partialQuality };
+  if (item.resets_at && new Date(item.observed_at)>=new Date(item.resets_at)) { quality.stale_window_boundary=true; quality.gap=true; }
+  if (item.quality?.cached) { quality.cached_samples=(quality.cached_samples||0)+1; quality.gap=true; }
+  if (new Date(item.observed_at)-new Date(previous.observed_at)>(options.gapSeconds??86400)*1000) quality.gap=true;
+  const intervalEvent = extend ? classify(baseline, item) : event;
+  await saveChangeInterval(db, cycle, sequence, baseline, item, intervalEvent, series[1], {
+    progress: { usedPercent, quality, exhaustedAt, due },
+  });
+  return cycle.id;
+}
+async function processObservation(db, observation, items = observation.items || [], options = {}) {
+  const accountId = observation.account_id || observation.accountId;
+  const providerId = observation.provider_id || observation.providerId;
+  const observedAt = iso(observation.observed_at || observation.observedAt);
+  const observationId = observation.id || observation.observationId || observation.observation_id || uuid(JSON.stringify([accountId,providerId,observedAt,items]));
+  if (!accountId || !providerId) throw stats.invalid('样本缺少账户或供应商身份');
+  if (observation.status==='failed') {
+    await db.query(`UPDATE quota_cycles SET quality=quality||'{"gap":true,"failed_observation":true}'::jsonb WHERE account_id=$1 AND ended_at IS NULL`,[accountId]);
+    await markSeriesDirty(db,accountId); return {cycles:[],skipped:true};
+  }
+  return withTransaction(db, async client => {
+    const cycles=[];
+    const samples = items.filter(item => ['balance', 'window'].includes(item.kind)).map(item => {
+      const series = [accountId, item.kind, item.unit, item.window_key || ''];
+      return { item, series, seriesKey: JSON.stringify(series), sortKey: JSON.stringify([item.kind, item.unit, item.window_key]) };
+    });
+    samples.sort((left, right) => left.sortKey.localeCompare(right.sortKey));
+    await lockObservationSeries(client, [...new Set(samples.map(({ seriesKey }) => seriesKey))]);
+    for (const { item, series, seriesKey } of samples) {
+      const progress = await saveObservationSample(client, series, {
+        sampleId: uuid(`${observationId}:${seriesKey}`), observationId, providerId, observedAt,
+      }, item);
+      if (progress) {
+        cycles.push(await incremental(client, series, progress.sample, progress.cycle, options, observation.status === 'partial'));
+      }
+    }
+    return {cycles:[...new Set(cycles)],reports_pending:true};
+  }, { allowExistingClient: true });
+}
+async function reconcileCycles(db, options = {}) {
+  return withTransaction(db, async client => {
+    const now=options.now?new Date(options.now):new Date();
+    const work = await listReconciliationSeries(client, now);
+    const createAccountAttribution = createRequestAttribution(client);
+    let attributionAccountId;
+    let linkRequests;
+    const finished = [];
+    for (const item of work) {
+      const series = [item.account_id, item.kind, item.unit, item.window_key];
+      const state = await lockReconciliationSeries(client, series, now);
+      if (!state) continue;
+      if (item.account_id !== attributionAccountId) {
+        attributionAccountId = item.account_id;
+        linkRequests = createAccountAttribution();
+      }
+      const rebuiltIds = state.rebuild_required ? await rebuild(client, series, linkRequests, options) : [];
+      const cycleWork = await readReconciliationWork(client, series, state, rebuiltIds);
+      for (const batch of reportBatches(cycleWork)) {
+        for (const { cycle, intervals } of batch) {
+          for (const interval of intervals) {
+            await linkRequests(interval, cycle);
+          }
+        }
+        const reports = await readPublicationBatch(client, batch.map(({ cycle }) => cycle));
+        const publications = [];
+        for (const { cycle, facts, inputs } of reports) {
+          const coverage = captureCoverage(facts);
+          cycle.quality={...cycle.quality,capture:coverage};
+          if (cycle.exhausted_at && cycle.reconciliation_due_at && now>=new Date(cycle.reconciliation_due_at) && !['adjusted','reset_before_exhaustion'].includes(cycle.state)) {
+            cycle.quality.pending_requests=facts.filter(fact=>fact.relation==='pending').length;
+            cycle.state=quotaNumber(cycle.start_percent)===0 && cycle.end_percent>=100 && !cycle.quality.gap && !cycle.quality.correction && !coverage.gap && !cycle.quality.pending_requests?'complete':'partial';
+            cycle.confirmed_at=cycle.confirmed_at||now.toISOString();
+          }
+          cycle.version++;
+          publications.push(preparePublication(cycle, state.rebuild_required ? 'backfill' : 'reconciliation', facts, coverage, inputs));
+        }
+        await publishReports(client, publications);
+      }
+      finished.push(item);
+    }
+    const accountIds = [...new Set(work.map(row => row.account_id))];
+    await finishReconciliationWork(client, finished, now, accountIds);
+    return {reconciled:finished.length};
+  }, { allowExistingClient: true });
+}
+
+module.exports = { ensureQuotaCycleSchema, processObservation, reconcileCycles, markSeriesDirty, markAccountDirty: markSeriesDirty,
+  percent, classify, summarize, ...quotaCycleQueries };

@@ -1,0 +1,27 @@
+{
+  "name": "@bloret-crew/crewrouter-helper",
+  "version": "1.0.5",
+  "description": "CrewRouter 客户端事件统一上报器（Node.js 零依赖 CLI，含交互式 TUI）：hook / emit / watch / login / logout / test / --print",
+  "license": "GPL-3.0-only",
+  "bin": {
+    "crewrouter-helper": "bin/cli.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "crewrouter",
+    "claude-code",
+    "codex",
+    "grok",
+    "hooks",
+    "oauth",
+    "cli"
+  ]
+}

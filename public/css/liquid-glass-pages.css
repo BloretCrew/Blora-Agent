@@ -1,0 +1,273 @@
+/* =========================================================================
+   独立页面补充层（不属于 console / admin / store 的页面）
+   这些页面大多复用 themes.css + main.css，并在 body 上带 lg-scope。
+   themes.css 会给 body 画点阵 + 渐变 background-image，会盖住
+   liquid-glass.css 的 body::before 光斑，因此这里统一清掉并补光斑。
+   ========================================================================= */
+
+/* ---------- 通用：独立页背景（壁纸 SVG 由 liquid-glass.js 插入） ---------- */
+body.blora-page.lg-scope:not(:has(.pg-container)):not(:has(.store-shell)) {
+  background-color: var(--wp-bg) !important;
+  background-image: none !important;
+  color: var(--lg-fg);
+}
+body.blora-page.lg-scope:not(:has(.pg-container)):not(:has(.store-shell))::before { content: none; }
+
+/* ---------- 插件安装确认页（plugin-install.html） ---------- */
+body.blora-page.lg-scope .pi-wrap { max-inline-size: 640px; padding: 64px 20px 40px; }
+body.blora-page.lg-scope .pi-brand {
+  margin-block-end: 14px;
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+body.blora-page.lg-scope .pi-card {
+  isolation: isolate;
+  padding: 26px 28px;
+  border: 0;
+  border-radius: 32px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  color: var(--lg-fg);
+}
+body.blora-page.lg-scope .pi-loading { color: var(--lg-fg-secondary); }
+body.blora-page.lg-scope .pi-card h1,
+body.blora-page.lg-scope .pi-card h2,
+body.blora-page.lg-scope .pi-card h3 {
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  letter-spacing: -0.02em;
+}
+body.blora-page.lg-scope .pi-card :is(p, li, small, .pi-desc) { color: var(--lg-fg-secondary); }
+body.blora-page.lg-scope .pi-card code {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+  font-family: var(--lg-font-mono);
+  font-size: 12px;
+}
+body.blora-page.lg-scope .pi-card :is(ul, ol) { padding-inline-start: 20px; }
+body.blora-page.lg-scope .pi-card .blora-button { min-height: 38px; }
+
+@media (max-width: 640px) {
+  body.blora-page.lg-scope .pi-wrap { padding: 32px 16px 24px; }
+  body.blora-page.lg-scope .pi-card { padding: 20px; border-radius: 22px; }
+}
+
+/* ---------- OAuth 授权页的提示条 ---------- */
+body.blora-page.lg-scope .oc-card .blora-message {
+  border: 1px solid color-mix(in srgb, var(--lg-red) 32%, transparent);
+  border-radius: var(--lg-radius-card);
+  background: color-mix(in srgb, var(--lg-red) 10%, transparent);
+  color: var(--lg-red-ink);
+  box-shadow: none;
+}
+body.blora-page.lg-scope .oc-card .blora-message[data-variant="warning"] {
+  border-color: color-mix(in srgb, var(--lg-orange) 32%, transparent);
+  background: color-mix(in srgb, var(--lg-orange) 12%, transparent);
+  color: var(--lg-orange-ink);
+}
+body.blora-page.lg-scope .oc-card .blora-message[data-variant="success"] {
+  border-color: color-mix(in srgb, var(--lg-green) 32%, transparent);
+  background: color-mix(in srgb, var(--lg-green) 12%, transparent);
+  color: var(--lg-green-ink);
+}
+
+/* =========================================================================
+   demo 营销首页（showcase.html）与统计页（data.html）
+   两页都是大段内联样式、只用旧变量（--background / --card / --border 等）。
+   这里不重写它们的布局，只在页面作用域内把这些变量桥接到玻璃令牌，
+   再把少数写死的色值块换成玻璃面板。
+   ========================================================================= */
+
+/* ---------- 变量桥接：内联样式里的旧变量直接用玻璃令牌 ---------- */
+body.blora-page.lg-scope {
+  --background: var(--lg-bg);
+  --foreground: var(--lg-fg);
+  --card: var(--lg-card-bg);
+  --card-foreground: var(--lg-fg);
+  --popover: var(--lg-menu-bg);
+  --secondary: var(--lg-chip-bg);
+  --secondary-foreground: var(--lg-fg);
+  --muted: var(--lg-chip-bg);
+  --muted-foreground: var(--lg-fg-secondary);
+  --accent-foreground: var(--lg-fg);
+  --border: var(--lg-divider);
+  --input: var(--lg-divider);
+  --ring: var(--lg-accent);
+  --primary: var(--lg-accent);
+  --primary-foreground: var(--lg-on-accent);
+  --brand-blue: var(--lg-accent);
+  --shadow-card: var(--lg-shadow-card);
+  --shadow-dialog: var(--lg-shadow-float);
+}
+
+/* showcase：顶部导航为悬浮玻璃条 */
+body.blora-page.lg-scope .showcase-nav {
+  isolation: isolate;
+  border-bottom: 0;
+  background: var(--g-tint-bar);
+  -webkit-backdrop-filter: var(--g-fallback);
+  backdrop-filter: var(--lens, var(--g-fallback));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+body.blora-page.lg-scope .showcase-nav.scrolled { box-shadow: var(--g-depth), var(--shadow-float); }
+body.blora-page.lg-scope .nav-brand { color: var(--lg-fg); font-family: var(--lg-font-display); letter-spacing: -0.01em; }
+body.blora-page.lg-scope .nav-links a { color: var(--lg-fg-secondary); }
+body.blora-page.lg-scope .nav-links a:hover { color: var(--lg-fg); }
+
+/* 主视觉：标题字号与字距对齐 Apple 排版，按钮改胶囊 */
+body.blora-page.lg-scope .hero h1 {
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+}
+body.blora-page.lg-scope .hero p { color: var(--lg-fg-secondary); }
+body.blora-page.lg-scope .hero-badge {
+  border: 1px solid color-mix(in srgb, var(--lg-accent) 30%, transparent);
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-accent-tint);
+  color: var(--lg-accent-ink);
+}
+body.blora-page.lg-scope .nav-cta,
+body.blora-page.lg-scope .hero-buttons .btn-primary,
+body.blora-page.lg-scope .hero-buttons .btn-secondary {
+  border-radius: var(--lg-radius-pill);
+}
+body.blora-page.lg-scope .nav-cta {
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: none;
+}
+
+/* 特性 / 亮点卡片：玻璃卡 */
+body.blora-page.lg-scope :is(.feature-card, .highlight-card, .arch-card, .mock-window) {
+  border: 0;
+  border-radius: var(--lg-radius-group);
+  background: var(--sheet-2);
+  box-shadow: var(--lg-shadow-card);
+}
+body.blora-page.lg-scope :is(.feature-card, .highlight-card, .arch-card):hover {
+  border-color: var(--lg-glass-border-strong);
+  background-color: var(--lg-card-bg-hover);
+  box-shadow: var(--lg-rim), var(--lg-shadow-card-hover);
+}
+body.blora-page.lg-scope .feature-icon {
+  border-radius: 12px;
+  background: var(--lg-accent-tint);
+  color: var(--lg-accent-ink);
+}
+body.blora-page.lg-scope :is(.feature-card, .highlight-card, .arch-card) :is(h3, h4, strong) { color: var(--lg-fg); }
+body.blora-page.lg-scope :is(.feature-card, .highlight-card, .arch-card) :is(p, span, small) { color: var(--lg-fg-secondary); }
+body.blora-page.lg-scope .arch-pill {
+  border: 1px solid var(--lg-divider);
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+}
+
+/* 主题切换按钮：圆形玻璃按钮 */
+body.blora-page.lg-scope .theme-toggle button {
+  border-radius: 50%;
+  border: 1px solid var(--lg-glass-border);
+  background: var(--lg-glass-bg-strong);
+  color: var(--lg-fg);
+  box-shadow: var(--lg-rim), var(--lg-shadow-control);
+}
+body.blora-page.lg-scope .theme-toggle button:hover { background: var(--lg-card-bg-hover); }
+
+/* data 页：指标卡与表格 */
+body.blora-page.lg-scope .metric-card {
+  border: 1px solid var(--lg-glass-border);
+  border-radius: var(--lg-radius-card);
+  background-color: var(--lg-card-bg);
+  background-image: var(--lg-sheen);
+  box-shadow: var(--lg-rim), var(--lg-shadow-card);
+}
+body.blora-page.lg-scope .metric-value { color: var(--lg-fg); font-family: var(--lg-font-display); font-variant-numeric: tabular-nums; }
+body.blora-page.lg-scope .metric-label { color: var(--lg-fg-secondary); }
+body.blora-page.lg-scope .table-wrap {
+  border: 1px solid var(--lg-glass-border);
+  border-radius: var(--lg-radius-group);
+  background: var(--lg-card-bg);
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+body.blora-page.lg-scope .table-wrap th {
+  border-bottom: 1px solid var(--lg-divider);
+  background: var(--lg-group-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+body.blora-page.lg-scope .table-wrap td { border-bottom: 1px solid var(--lg-divider); color: var(--lg-fg); }
+body.blora-page.lg-scope .table-wrap tr:last-child td { border-bottom: 0; }
+body.blora-page.lg-scope .section-title { color: var(--lg-fg); font-family: var(--lg-font-display); letter-spacing: -0.02em; }
+body.blora-page.lg-scope .muted, body.blora-page.lg-scope .empty { color: var(--lg-fg-secondary); }
+
+body.blora-page.lg-scope :is(.feature-card, .highlight-card, .arch-card, .metric-card, .pi-card, .oc-card) {
+  transition: background-color .15s, box-shadow .35s var(--ease-out), scale .32s var(--spring);
+}
+body.blora-page.lg-scope :is(.feature-card, .highlight-card, .arch-card):active { scale: .985; }
+body.blora-page.lg-scope .nav-cta,
+body.blora-page.lg-scope .hero-buttons .btn-primary,
+body.blora-page.lg-scope .hero-buttons .btn-secondary {
+  transition: background .15s, scale .32s var(--spring), filter .15s;
+}
+body.blora-page.lg-scope .nav-cta:active,
+body.blora-page.lg-scope .hero-buttons .btn-primary:active,
+body.blora-page.lg-scope .hero-buttons .btn-secondary:active { scale: .955; }
+
+@media (max-width: 640px) {
+  body.blora-page.lg-scope .pi-wrap { padding: 28px 14px calc(24px + env(safe-area-inset-bottom, 0px)); }
+  body.blora-page.lg-scope .pi-card { padding: 20px; border-radius: 22px; }
+  body.blora-page.lg-scope .showcase-nav,
+  body.blora-page.lg-scope .data-nav {
+    height: auto;
+    min-height: calc(56px + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+  body.blora-page.lg-scope .data-nav {
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+  }
+  body.blora-page.lg-scope .data-nav__link { white-space: nowrap; }
+  body.blora-page.lg-scope .metric-card { min-width: 0; }
+  body.blora-page.lg-scope .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  body.blora-page.lg-scope .table-wrap { max-width: 100%; }
+  body.blora-page.lg-scope .hero { padding-top: calc(96px + env(safe-area-inset-top, 0px)); }
+  body.blora-page.lg-scope .showcase-nav .nav-cta { display: none; }
+  body.blora-page.lg-scope .hero-buttons {
+    width: 100%;
+  }
+  body.blora-page.lg-scope .hero-buttons .btn-primary,
+  body.blora-page.lg-scope .hero-buttons .btn-secondary {
+    width: min(100%, 320px);
+    justify-content: center;
+  }
+  body.blora-page.lg-scope .purchase-container {
+    width: min(100% - 28px, 480px);
+    margin-block-start: 24px;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  body.blora-page.lg-scope .purchase-card { border-radius: 22px; }
+}
+@media (max-width: 390px) {
+  body.blora-page.lg-scope .metric-grid { grid-template-columns: 1fr; }
+  body.blora-page.lg-scope .pi-card,
+  body.blora-page.lg-scope .purchase-card { border-radius: 22px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.blora-page.lg-scope :is(.feature-card, .highlight-card, .arch-card, .metric-card, .pi-card, .oc-card, .nav-cta, .btn-primary, .btn-secondary) {
+    transition: none;
+    animation: none;
+  }
+}

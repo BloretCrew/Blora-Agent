@@ -1,0 +1,553 @@
+/* Liquid Glass styling for API Key client configuration & CC Switch dialogs. */
+
+#configToolSelectModal [hidden],
+#ccSwitchSubmenuModal [hidden],
+#ccSwitchResultModal [hidden],
+#configOutputModal [hidden] {
+  display: none !important;
+}
+
+/* High-legibility Liquid Glass surface & backdrop scrim */
+:is(#configToolSelectModal, #ccSwitchSubmenuModal, #ccSwitchResultModal, #configOutputModal)::part(backdrop) {
+  background: oklch(0.14 0.02 var(--hue, 200) / 0.32);
+}
+
+:is(#configToolSelectModal, #ccSwitchSubmenuModal, #ccSwitchResultModal, #configOutputModal)::part(panel) {
+  background: color-mix(in oklab, var(--sheet, #f7f9fa) 86%, transparent);
+  -webkit-backdrop-filter: var(--g-fallback-menu, blur(22px) saturate(1.8));
+  backdrop-filter: var(--g-fallback-menu, blur(22px) saturate(1.8));
+}
+
+:root.dark :is(#configToolSelectModal, #ccSwitchSubmenuModal, #ccSwitchResultModal, #configOutputModal)::part(panel),
+[data-blora-color-scheme="dark"] :is(#configToolSelectModal, #ccSwitchSubmenuModal, #ccSwitchResultModal, #configOutputModal)::part(panel) {
+  background: color-mix(in oklab, var(--sheet, #16191e) 88%, transparent);
+}
+
+.cfg-stack {
+  display: grid;
+  gap: 16px;
+}
+
+.cfg-lead,
+.config-output-desc {
+  margin: 0;
+  color: var(--lg-fg-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+/* Search bar & count pill */
+.cfg-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cfg-search-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cfg-search-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding-inline-end: 34px;
+}
+
+.cfg-search-clear {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-end: 8px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color var(--lg-dur-fast) var(--lg-ease), color var(--lg-dur-fast) var(--lg-ease);
+}
+
+.cfg-search-clear:hover {
+  background: var(--lg-chip-hover);
+  color: var(--lg-fg);
+}
+
+.cfg-count-pill,
+.cfg-protocol-pill,
+.cfg-meta-format,
+.cfg-app-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.cfg-protocol-pill {
+  font-family: var(--lg-font-mono);
+  color: var(--lg-accent);
+  background: var(--lg-accent-tint);
+}
+
+/* Tool groups & grid */
+.cfg-tool-group {
+  display: grid;
+  gap: 8px;
+}
+
+.cfg-group-title {
+  margin: 0;
+  color: var(--lg-fg-tertiary);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.config-tool-list {
+  display: grid;
+  gap: 8px;
+}
+
+.config-tool-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.config-tool-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  min-height: 58px;
+  padding: 10px 14px;
+  border: 1px solid oklch(0.5 0 0 / 0.08);
+  border-radius: var(--lg-radius-card);
+  background: var(--lg-group-bg);
+  color: var(--lg-fg);
+  text-align: start;
+  font: inherit;
+  cursor: pointer;
+  transition:
+    background-color var(--lg-dur-fast) var(--lg-ease),
+    border-color var(--lg-dur-fast) var(--lg-ease),
+    transform var(--lg-dur-fast) var(--lg-ease);
+}
+
+.config-tool-option:hover {
+  background: var(--lg-chip-hover);
+  border-color: color-mix(in oklab, var(--lg-accent) 45%, transparent);
+  transform: translateY(-1px);
+}
+
+.config-tool-option:active {
+  transform: translateY(0);
+}
+
+.config-tool-option:focus-visible {
+  outline: 2px solid var(--lg-accent);
+  outline-offset: 2px;
+}
+
+.config-tool-option-icon,
+.config-tool-option-badge {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  border-radius: var(--lg-radius-item);
+}
+
+.config-tool-option-icon {
+  object-fit: contain;
+  background: var(--lg-chip-bg);
+  padding: 4px;
+  box-sizing: border-box;
+}
+
+.config-tool-option-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--lg-accent-tint);
+  color: var(--lg-accent);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  border: 1px solid oklch(0.5 0 0 / 0.08);
+}
+
+.config-tool-option-badge--amber {
+  background: oklch(0.75 0.14 55 / 0.18);
+  color: oklch(0.55 0.16 45);
+}
+:root.dark .config-tool-option-badge--amber,
+[data-blora-color-scheme="dark"] .config-tool-option-badge--amber {
+  color: oklch(0.78 0.14 55);
+}
+
+.config-tool-option-badge--emerald {
+  background: oklch(0.72 0.14 155 / 0.18);
+  color: oklch(0.48 0.14 155);
+}
+:root.dark .config-tool-option-badge--emerald,
+[data-blora-color-scheme="dark"] .config-tool-option-badge--emerald {
+  color: oklch(0.76 0.14 155);
+}
+
+.config-tool-option-badge--blue {
+  background: oklch(0.68 0.14 250 / 0.18);
+  color: oklch(0.48 0.16 250);
+}
+:root.dark .config-tool-option-badge--blue,
+[data-blora-color-scheme="dark"] .config-tool-option-badge--blue {
+  color: oklch(0.76 0.14 250);
+}
+
+.config-tool-option-badge--indigo {
+  background: oklch(0.65 0.14 285 / 0.18);
+  color: oklch(0.48 0.16 285);
+}
+:root.dark .config-tool-option-badge--indigo,
+[data-blora-color-scheme="dark"] .config-tool-option-badge--indigo {
+  color: oklch(0.76 0.14 285);
+}
+
+.config-tool-option-badge--slate {
+  background: oklch(0.60 0.02 240 / 0.18);
+  color: var(--lg-fg);
+}
+
+.config-tool-option-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.config-tool-option-label {
+  color: var(--lg-fg);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.config-tool-option-path {
+  color: var(--lg-fg-secondary);
+  font-family: var(--lg-font-mono);
+  font-size: 11px;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.config-tool-option--featured {
+  background: color-mix(in oklab, var(--lg-accent-tint) 55%, var(--lg-group-bg));
+  border-color: color-mix(in oklab, var(--lg-accent) 24%, transparent);
+}
+
+.config-tool-option--featured .config-tool-option-path {
+  font-family: var(--lg-font);
+  font-size: 12px;
+}
+
+.config-tool-option-arrow {
+  flex: 0 0 auto;
+  color: var(--lg-fg-tertiary);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.cfg-empty-state {
+  margin: 0;
+  padding: 28px 16px;
+  border-radius: var(--lg-radius-card);
+  background: var(--lg-group-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 13px;
+  text-align: center;
+}
+
+/* CC Switch result header */
+.cfg-result-head {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+
+.cfg-app-chip {
+  color: var(--lg-fg);
+  background: var(--lg-accent-tint);
+}
+
+/* Desktop write card & status */
+.cfg-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--lg-radius-card);
+  background: var(--lg-group-bg);
+  border: 1px solid oklch(0.5 0 0 / 0.08);
+}
+
+.cfg-card-title {
+  margin: 0;
+  color: var(--lg-fg);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.desktop-config-path {
+  display: block;
+  padding: 10px 12px;
+  border-radius: var(--lg-radius-field);
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg);
+  font-family: var(--lg-font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.desktop-config-notice {
+  margin: 0;
+  color: var(--lg-fg-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.cfg-checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--lg-fg);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.desktop-config-status {
+  display: block;
+  padding: 10px 14px;
+  border-radius: var(--lg-radius-field);
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.desktop-config-status:empty {
+  display: none;
+}
+
+/* Manual details & output */
+#configManualDetails {
+  display: grid;
+  gap: 10px;
+}
+
+#configManualDetails > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  color: var(--lg-fg);
+  font-size: 13.5px;
+  font-weight: 600;
+  padding: 10px 14px;
+  border-radius: var(--lg-radius-field);
+  background: var(--lg-group-bg);
+  border: 1px solid oklch(0.5 0 0 / 0.08);
+  list-style: none;
+  user-select: none;
+  transition: background-color var(--lg-dur-fast) var(--lg-ease);
+}
+
+#configManualDetails > summary::-webkit-details-marker,
+#configManualDetails > summary::marker {
+  display: none;
+  content: "";
+}
+
+#configManualDetails > summary::after {
+  content: "›";
+  color: var(--lg-fg-tertiary);
+  font-size: 18px;
+  line-height: 1;
+  transition: transform var(--lg-dur-fast) var(--lg-ease);
+}
+
+#configManualDetails[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+#configManualDetails > summary:hover {
+  background: var(--lg-chip-hover);
+}
+
+.cfg-manual-body {
+  display: grid;
+  gap: 12px;
+}
+
+.config-output-mode {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.config-output-mode blora-segmented {
+  width: min(100%, 20rem);
+}
+
+.cfg-warning-banner {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: var(--lg-radius-field);
+  background: color-mix(in oklab, var(--lg-accent-tint) 55%, var(--lg-group-bg));
+  color: var(--lg-fg-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.cfg-code-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cfg-meta-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 4px 10px;
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+  font-family: var(--lg-font-mono);
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.config-output-content,
+#configOutputContent,
+#configShellContent,
+.cfg-link-textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 14px 16px;
+  border: 1px solid oklch(0.5 0 0 / 0.08);
+  border-radius: var(--lg-radius-card);
+  background: var(--lg-group-bg);
+  color: var(--lg-fg);
+  font-family: var(--lg-font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.config-output-content,
+#configOutputContent,
+#configShellContent {
+  min-height: 18rem;
+  max-height: 44dvh;
+  resize: vertical;
+  overflow: auto;
+  white-space: pre;
+}
+
+.cfg-link-textarea {
+  min-height: 6.5rem;
+  resize: none;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+
+.cfg-manual-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.cfg-manual-actions:has(> [hidden]:only-child) {
+  display: none;
+}
+
+/* Dialog footer actions */
+.cfg-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+}
+
+.cfg-dialog-actions--split {
+  justify-content: space-between;
+}
+
+.cfg-dialog-actions-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
+@media (max-width: 640px) {
+  .config-tool-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .config-output-content,
+  #configOutputContent,
+  #configShellContent {
+    min-height: 14rem;
+    max-height: 40dvh;
+  }
+
+  .config-output-mode blora-segmented {
+    width: 100%;
+  }
+
+  .cfg-dialog-actions--split {
+    flex-direction: column-reverse;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .cfg-dialog-actions-end {
+    margin-inline-start: 0;
+    justify-content: flex-end;
+    width: 100%;
+  }
+
+  .cfg-dialog-actions--split > .blora-button[data-variant="ghost"] {
+    justify-content: center;
+    background: var(--lg-chip-bg);
+  }
+}

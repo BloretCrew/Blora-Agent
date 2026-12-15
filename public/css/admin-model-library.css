@@ -1,0 +1,323 @@
+/* 管理后台模型库：只保留用户端没有的 TEAM / 批量 / 勾选。
+ * 顶栏、绑定卡、筛选胶囊、供应商分组、模型卡视觉来自
+ * admin-model-library-console.css（用户端复制件）。 */
+
+.admin-model-library { min-width: 0; padding-bottom: 24px; }
+.admin-model-library [hidden] { display: none !important; }
+#adminModelLibraryPage .model-library-item { cursor: default; pointer-events: auto; }
+#adminModelLibraryPage .model-library-item.selected::after { pointer-events: none; }
+#adminModelLibraryPage .model-library-item:active:not(:has(button:active, .blora-dropdown[data-open], blora-switch:active)) { transform: none; }
+
+/* TEAM 范围：坐在抄来的绑定玻璃卡里 */
+.admin-model-library .aml-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.admin-model-library .aml-scope-tabs,
+.admin-model-library .aml-team-tabs,
+.admin-model-library .aml-team-results {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.admin-model-library .aml-scope-label {
+  color: var(--lg-fg-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.admin-model-library .aml-team-tabs small,
+.admin-model-library .aml-team-results small { display: none; }
+.admin-model-library .aml-team-tabs .blora-button,
+.admin-model-library .aml-team-results .blora-button {
+  --blora-button-height: 30px;
+  min-height: 30px;
+  border-radius: var(--lg-radius-pill);
+}
+.admin-model-library .aml-team-tabs [aria-pressed="true"],
+.admin-model-library .aml-team-results [aria-pressed="true"] {
+  --blora-button-bg: var(--lg-accent);
+  --blora-button-fg: var(--lg-on-accent);
+  --blora-button-bd: transparent;
+}
+.admin-model-library .aml-toolbar-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--lg-fg-secondary);
+  font-size: 12.5px;
+}
+.admin-model-library .aml-toolbar-context strong { color: var(--lg-fg); font-size: 13px; }
+.admin-model-library .aml-team-error { color: var(--lg-red-ink); font-size: 12px; }
+.admin-model-library .aml-team-more,
+.admin-model-library .aml-more-filters { position: relative; }
+.admin-model-library summary { cursor: pointer; list-style: none; }
+.admin-model-library summary::-webkit-details-marker { display: none; }
+.admin-model-library .aml-team-panel {
+  position: absolute;
+  z-index: 25;
+  left: 0;
+  top: calc(100% + 6px);
+  width: min(320px, calc(100vw - 32px));
+  padding: 12px;
+  isolation: isolate;
+  border: 0;
+  border-radius: var(--lg-radius-group);
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+.admin-model-library .aml-team-panel input { width: 100%; }
+.admin-model-library .aml-team-results {
+  display: grid;
+  gap: 8px;
+  max-height: 300px;
+  overflow-y: auto;
+  margin-top: 10px;
+}
+
+/* 更多筛选：details 当作用户端那颗胶囊按钮；展开后占满筛选行，避免和下拉重叠 */
+.admin-model-library .aml-more-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+#adminModelLibraryPage .aml-more-filters[open] {
+  flex: 1 1 100%;
+  width: 100%;
+}
+.admin-model-library .aml-more-filters > summary {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+.admin-model-library .aml-more-filters > [data-action="reset"] {
+  position: relative;
+  z-index: 2;
+  flex: none;
+}
+.admin-model-library .aml-filter-panel {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1 1 100%;
+  width: 100%;
+}
+.admin-model-library .aml-team-filter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+}
+.admin-model-library .aml-filter-count {
+  margin-inline-start: auto;
+  color: var(--lg-fg-tertiary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.admin-model-library .aml-batch-entry { flex: none; }
+.admin-model-library .aml-active-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block-end: 12px;
+}
+.admin-model-library .aml-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px 2px 10px;
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+}
+.admin-model-library .aml-filter-chip-remove {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--lg-fg-tertiary);
+  cursor: pointer;
+}
+.admin-model-library .aml-filter-chip-remove:hover { background: var(--lg-chip-hover); color: var(--lg-fg); }
+
+/* 批量条：抄用户端排序工具条的玻璃槽，勾选后才出现 */
+.admin-model-library .aml-selection.ml-library-reorder-toolbar { display: flex; }
+.admin-model-library .aml-selection[hidden] { display: none !important; }
+
+.admin-model-library .aml-check {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  z-index: 1;
+  inline-size: 22px;
+  block-size: 22px;
+  pointer-events: auto;
+}
+.admin-model-library .aml-check input {
+  position: relative;
+  z-index: 2;
+  inline-size: 18px;
+  block-size: 18px;
+  margin: 0;
+  pointer-events: auto;
+}
+
+/* 供应商头上的后台摘要 / 开关 */
+.admin-model-library .aml-provider-toggle {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.admin-model-library .aml-provider-name {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.admin-model-library .aml-provider-name small,
+.admin-model-library .aml-provider-auth,
+.admin-model-library .aml-provider-quota,
+.admin-model-library .aml-provider-tag-more {
+  color: var(--lg-fg-tertiary);
+  font-size: 12.5px;
+}
+.admin-model-library .aml-provider-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.admin-model-library .aml-model-title small {
+  display: block;
+  color: var(--lg-fg-tertiary);
+  font-size: 12px;
+  font-weight: 400;
+}
+.admin-model-library .model-library-item-actions blora-switch,
+.admin-model-library .model-library-provider-actions blora-switch {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  z-index: 2;
+  min-inline-size: 46px;
+  min-block-size: 28px;
+  pointer-events: auto;
+  background: transparent;
+}
+.admin-model-library blora-switch .blora-switch {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  pointer-events: auto;
+}
+
+/* 提示 / 空态 / 骨架 / 分页：不盖卡片材质 */
+.admin-model-library .aml-notice {
+  padding: 10px 14px;
+  margin-block-end: 12px;
+  border-radius: var(--lg-radius-group);
+  background: var(--lg-group-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 13px;
+}
+.admin-model-library .aml-notice.is-error { color: var(--lg-red-ink); }
+.admin-model-library .aml-empty {
+  grid-column: 1 / -1;
+  padding: 32px 24px;
+  color: var(--lg-fg-secondary);
+  text-align: center;
+}
+.admin-model-library .aml-empty strong { display: block; margin-bottom: 4px; color: var(--lg-fg); }
+.admin-model-library .aml-skeleton-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+  width: 100%;
+}
+.admin-model-library .aml-skeleton {
+  min-height: 9rem;
+  border-radius: var(--lg-radius-card);
+  background: linear-gradient(90deg, var(--lg-group-bg) 25%, var(--lg-card-bg-hover) 50%, var(--lg-group-bg) 75%);
+  background-size: 200% 100%;
+  animation: aml-skeleton 1.4s ease-in-out infinite;
+}
+@keyframes aml-skeleton {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+.admin-model-library .aml-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  padding-top: 12px;
+  color: var(--lg-fg-secondary);
+  font-size: 12.5px;
+}
+
+@media (max-width: 760px) {
+  .admin-model-library .aml-filter-count { margin-inline-start: 0; flex-basis: 100%; }
+  .admin-model-library .aml-batch-entry { flex: 1 1 100%; }
+  .admin-model-library .aml-team-panel { position: static; width: 100%; }
+  .admin-model-library .aml-scope-tabs,
+  .admin-model-library .aml-team-tabs,
+  .admin-model-library .aml-header-actions { width: 100%; }
+  .admin-model-library .model-library-item-actions { flex-wrap: wrap; justify-content: flex-start; }
+  /* 纵向 flex 时 320px basis 会变成高度，标题卡被撑成一块空纸 */
+  #adminModelLibraryPage .model-library-header,
+  .admin-model-library .aml-header.model-library-header {
+    flex-direction: column;
+    justify-content: flex-start;
+    align-items: stretch;
+    gap: 10px;
+    height: auto;
+    min-height: 0;
+    padding: 12px 14px;
+  }
+  #adminModelLibraryPage .model-library-header-left,
+  .admin-model-library .model-library-header-left {
+    display: block;
+    flex: 0 0 auto;
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+    height: auto;
+  }
+  #adminModelLibraryPage .model-library-header-actions,
+  .admin-model-library .aml-header-actions.model-library-header-actions {
+    flex: 0 0 auto;
+    flex-wrap: wrap;
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 390px) {
+  #adminModelLibraryPage .ml-model-filter-bar { border-radius: 22px; }
+}

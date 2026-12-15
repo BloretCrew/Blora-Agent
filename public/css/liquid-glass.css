@@ -1,0 +1,2385 @@
+/* =========================================================================
+   CrewRouter · 晶液 Liquid Glass
+
+   以 BloraPanel @ acc9688 的生产晶液为基准；CrewRouter DOM / Blora 2 组件适配。规则：
+   1. 玻璃只给控制层；文字和数据坐在 --sheet 纸面上。
+   2. 透镜，不是磨砂。边缘 SVG 位移折射（Chromium url() filter），
+      模糊只是非 Chromium 回退。
+   3. 没有描边、没有 rim glow。轮廓来自材质对比和软阴影。
+   4. 同心圆角：外 28 → 内 20 → 12。
+   5. 选中态只由一颗水滴来画。
+
+   用法：页面容器加 .lg-page（局部弹层可用 .lg-scope）。
+   壳层（侧栏、标题、移动顶栏）对整个控制台生效。
+   ========================================================================= */
+
+/* Prevent a parent glass surface's --lens custom property from inheriting into
+ * nested indicators, popovers, or child controls that have no lens of their own. */
+@property --lens {
+  syntax: "*";
+  inherits: false;
+}
+
+/* BloraPanel palettes.css: colour and wallpaper are independent settings. */
+:root, :root[data-palette="ice"] { --hue: 258; --chroma: .066; }
+:root[data-palette="crimson"] { --hue: 18; --chroma: .064; }
+:root[data-palette="mineral"] { --hue: 200; --chroma: .06; }
+:root[data-palette="sand"] { --hue: 68; --chroma: .056; }
+:root[data-palette="sage"] { --hue: 140; --chroma: .056; }
+:root[data-palette="iris"] { --hue: 292; --chroma: .062; }
+:root[data-palette="rose"] { --hue: 350; --chroma: .058; }
+
+/* ---------- 1. 令牌：浅色（晶液 liquid.css :root 原值） ---------- */
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Helvetica Neue", sans-serif;
+  --spring: cubic-bezier(.3, 1.45, .55, 1);
+  --spring-soft: cubic-bezier(.25, 1.2, .5, 1);
+  --ease-out: cubic-bezier(.2, .8, .2, 1);
+  /* droplet travel: Apple's "snappy" spring (response .35s, bounce .15 — the preset iOS 26 glass
+   * indicators use), sampled into linear(): ~150ms across, settles by .45s, barely overshoots */
+  --glide: linear(0, .035, .12, .229, .347, .461, .567, .659, .738, .804, .857, .899, .931, .955, .973, .986, .994, 1, 1.003, 1.005, 1.006, 1.006, 1.006, 1.005, 1.005, 1.004, 1.003, 1.003, 1);
+
+  --accent: var(--lg-palette-accent, oklch(.58 calc(var(--chroma) * 1.3) var(--hue)));
+  --accent-hi: var(--lg-palette-accent-hi, oklch(.68 calc(var(--chroma) * 1.25) calc(var(--hue) - 12)));
+  --accent-ink: var(--lg-palette-accent-ink, oklch(.5 calc(var(--chroma) * 1.25) var(--hue)));
+  --on-accent: #fff;
+  --accent-soft: var(--lg-palette-accent-soft, oklch(.6 calc(var(--chroma) * 1.2) var(--hue) / .13));
+  --on-accent-soft: var(--lg-palette-on-accent-soft, oklch(.42 calc(var(--chroma) * 1.2) var(--hue)));
+
+  --text: oklch(.2 .02 var(--hue));
+  --text-2: oklch(.2 .02 var(--hue) / .64);
+  --text-3: oklch(.2 .02 var(--hue) / .44);
+  --line: oklch(.2 .03 var(--hue) / .075);
+  --line-strong: oklch(.2 .03 var(--hue) / .13);
+  --hover: oklch(.2 .03 var(--hue) / .05);
+  --pressed: oklch(.2 .03 var(--hue) / .09);
+  --focus: oklch(.6 .17 var(--hue));
+  --success: oklch(.56 .14 152); --success-soft: oklch(.62 .14 152 / .14);
+  --warning: oklch(.6 .13 65); --warning-soft: oklch(.72 .14 75 / .18);
+  --danger: oklch(.56 .19 25); --danger-soft: oklch(.6 .19 25 / .12);
+
+  /* Glass recipe — aligned with BloraDesign3-ARCHIVE/demos/01-liquid/liquid.css */
+  --g-tint: oklch(.99 .006 var(--hue) / .30);
+  --g-tint-unfocused: oklch(.985 .006 var(--hue) / .55);
+  --g-tint-bar: oklch(.99 .006 var(--hue) / .3);
+  --g-tint-menu: oklch(.99 .005 var(--hue) / .52);
+  --g-tint-menu-clear: oklch(.99 .006 var(--hue) / .34);
+  --g-tint-menu-dense: oklch(.99 .005 var(--hue) / .86);
+  --g-tint-clear: oklch(1 0 0 / .06);
+  --g-depth: inset 0 1px 1px oklch(1 0 0 / .55), inset 0 0 0 .5px oklch(1 0 0 / .3);
+  --g-fallback: blur(16px);
+  --g-fallback-clear: blur(5px);
+  --g-fallback-menu: blur(18px);
+  --g-field-glass: oklch(.94 .008 var(--hue) / .55);
+  --g-field-glass-hover: oklch(.92 .01 var(--hue) / .65);
+  --g-field-glass-focus: oklch(.996 .002 var(--hue) / .82);
+  --selection-glass: linear-gradient(180deg, oklch(1 0 0 / .71), oklch(.99 .004 var(--hue) / .53));
+  --selection-glass-shadow: inset 0 1px 1.5px -.5px oklch(1 0 0), 0 1px 2px oklch(.3 .06 var(--hue) / .08), 0 4px 12px -5px oklch(.3 .06 var(--hue) / .2);
+
+  --sheet: oklch(.996 .002 var(--hue));
+  --sheet-2: oklch(.965 .006 var(--hue) / .75);
+  --field: oklch(.94 .008 var(--hue) / .7);
+  --field-hover: oklch(.92 .01 var(--hue) / .8);
+  --shadow-win: 0 28px 56px -22px oklch(.28 .07 var(--hue) / .38), 0 10px 22px -12px oklch(.28 .06 var(--hue) / .24);
+  --shadow-win-focus: 0 46px 90px -26px oklch(.26 .08 var(--hue) / .5), 0 18px 34px -16px oklch(.26 .07 var(--hue) / .3);
+  --shadow-float: 0 22px 44px -16px oklch(.28 .08 var(--hue) / .38), 0 6px 14px -6px oklch(.28 .06 var(--hue) / .18);
+  --term-bg: oklch(.21 .025 var(--hue) / .94);
+
+  --wp-bg: oklch(.918 calc(var(--chroma) * .18) calc(var(--hue) + 4));
+  --wp-1: oklch(.861 calc(var(--chroma) * .31) calc(var(--hue) + 5));
+  --wp-2: oklch(.781 calc(var(--chroma) * .53) calc(var(--hue) + 4));
+  --wp-3: oklch(.646 calc(var(--chroma) * .72) calc(var(--hue) + 6));
+  --wp-4: oklch(.509 calc(var(--chroma) * .85) calc(var(--hue) + 10));
+  --wp-5: oklch(.836 calc(var(--chroma) * .29) calc(var(--hue) - 3));
+  --wp-6: oklch(.876 calc(var(--chroma) * .14) calc(var(--hue) - 43));
+  color-scheme: light;
+
+  /* lg-* aliases so page CSS keeps working without a rewrite */
+  --lg-font: var(--font-sans);
+  --lg-font-display: var(--font-display);
+  --lg-font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+  --lg-ease: var(--ease-out);
+  --lg-ease-out: var(--ease-out);
+  --lg-dur-fast: 0.15s;
+  --lg-dur: 0.3s;
+  --lg-blur: 16px;
+  --lg-blur-thick: 10px;
+  --lg-saturate: 190%;
+  --lg-radius-sheet: 32px;
+  --lg-radius-panel: 28px;
+  --lg-radius-group: 20px;
+  --lg-radius-card: 16px;
+  --lg-radius-field: 12px;
+  --lg-radius-item: 10px;
+  --lg-radius-pill: 999px;
+  --lg-control-h: 34px;
+  --lg-control-h-sm: 28px;
+  --lg-shell-gap: 10px;
+  --lg-accent: var(--accent);
+  --lg-accent-strong: var(--accent-hi);
+  --lg-accent-ink: var(--accent-ink);
+  --lg-accent-glow: transparent;
+  --lg-accent-tint: var(--accent-soft);
+  --lg-on-accent: var(--on-accent);
+  --lg-bg: var(--wp-bg);
+  --lg-fg: var(--text);
+  --lg-fg-secondary: var(--text-2);
+  --lg-fg-tertiary: var(--text-3);
+  --lg-fg-quaternary: var(--text-3);
+  --lg-glass-bg: var(--g-tint);
+  --lg-glass-bg-strong: var(--g-tint-bar);
+  --lg-glass-border: transparent;
+  --lg-glass-border-strong: transparent;
+  --lg-glass-highlight: oklch(1 0 0 / .55);
+  --lg-glass-lowlight: oklch(.3 .04 var(--hue) / .08);
+  --lg-glass-edge: transparent;
+  --lg-glass-shadow: oklch(.28 .07 var(--hue) / .38);
+  --lg-panel-bg: var(--g-tint);
+  --lg-divider: var(--line);
+  --lg-chip-bg: var(--hover);
+  --lg-chip-hover: var(--pressed);
+  --lg-chip-active: var(--pressed);
+  --lg-surface: var(--sheet);
+  --lg-card-bg: var(--sheet-2);
+  --lg-card-bg-hover: var(--field-hover);
+  --lg-group-bg: var(--hover);
+  --lg-menu-bg: var(--g-tint-menu);
+  --lg-sheet-bg: var(--g-tint-menu);
+  --lg-sheet-shadow: oklch(.28 .08 var(--hue) / .38);
+  --lg-sidebar-bg: var(--g-tint-bar);
+  --lg-selection-bg: transparent;
+  --lg-tooltip-bg: var(--g-tint-menu);
+  --lg-tooltip-fg: var(--text);
+  --lg-scrim: oklch(.25 .04 var(--hue) / .18);
+  --lg-sheen: none;
+  --lg-rim: var(--g-depth);
+  --lg-rim-gradient: none;
+  --lg-shadow-glass: var(--g-depth), var(--shadow-float);
+  --lg-shadow-panel: var(--g-depth), var(--shadow-win);
+  --lg-shadow-card: 0 0 0 .5px var(--line-strong), 0 1px 2px oklch(.3 .04 var(--hue) / .06), 0 8px 24px -14px oklch(.3 .05 var(--hue) / .25);
+  --lg-shadow-card-hover: 0 0 0 .5px var(--line-strong), 0 6px 18px -12px oklch(.3 .05 var(--hue) / .35);
+  --lg-shadow-float: var(--g-depth), var(--shadow-float);
+  --lg-shadow-control: inset 0 0 0 .5px var(--line-strong), inset 0 1px 0 oklch(1 0 0 / .5);
+  --lg-green: var(--success);  --lg-green-ink: var(--success);
+  --lg-orange: var(--warning); --lg-orange-ink: var(--warning);
+  --lg-red: var(--danger);     --lg-red-ink: var(--danger);
+  --lg-yellow: oklch(.72 .14 75); --lg-yellow-ink: oklch(.6 .13 65);
+  --lg-teal: oklch(.56 .1 200); --lg-teal-ink: oklch(.5 .1 200);
+  --lg-indigo: oklch(.5 .14 280); --lg-indigo-ink: oklch(.42 .14 280);
+  --lg-purple: oklch(.52 .16 320); --lg-purple-ink: oklch(.44 .16 320);
+  --lg-pink: oklch(.58 .18 350); --lg-pink-ink: oklch(.5 .18 350);
+  --lg-cyan: oklch(.58 .1 210); --lg-cyan-ink: oklch(.48 .1 210);
+  --lg-mint: oklch(.62 .12 170); --lg-mint-ink: oklch(.5 .12 170);
+  --lg-gray: oklch(.55 0 0); --lg-gray-ink: oklch(.42 0 0);
+  --lg-wallpaper: var(--wp-bg);
+  --focus-ring: 2.5px solid color-mix(in oklch, var(--focus) 70%, transparent);
+  --focus-offset: 2px;
+}
+
+/* ---------- 1b. 令牌：深色（晶液 :root[data-theme="dark"] 原值） ---------- */
+:root.dark,
+:root[data-theme="dark"],
+:root[data-blora-color-scheme="dark"] {
+  --accent: var(--lg-palette-accent, oklch(.62 calc(var(--chroma) * 1.35) var(--hue)));
+  --accent-hi: var(--lg-palette-accent-hi, oklch(.72 calc(var(--chroma) * 1.3) calc(var(--hue) - 12)));
+  --accent-ink: var(--lg-palette-accent-ink, oklch(.82 calc(var(--chroma) * 1.1) var(--hue)));
+  --accent-soft: var(--lg-palette-accent-soft, oklch(.72 calc(var(--chroma) * 1.2) var(--hue) / .18));
+  --on-accent-soft: var(--lg-palette-on-accent-soft, oklch(.88 calc(var(--chroma) * .9) var(--hue)));
+  --text: oklch(.97 .004 var(--hue));
+  --text-2: oklch(.97 .004 var(--hue) / .66);
+  --text-3: oklch(.97 .004 var(--hue) / .44);
+  --line: oklch(1 0 0 / .08);
+  --line-strong: oklch(1 0 0 / .13);
+  --hover: oklch(1 0 0 / .06);
+  --pressed: oklch(1 0 0 / .1);
+  --focus: oklch(.8 .13 var(--hue));
+  --success: oklch(.8 .15 152); --success-soft: oklch(.75 .15 152 / .16);
+  --warning: oklch(.84 .13 78); --warning-soft: oklch(.8 .13 78 / .16);
+  --danger: oklch(.74 .16 25); --danger-soft: oklch(.7 .16 25 / .18);
+
+  --selection-glass: oklch(1 0 0 / .065);
+  --selection-glass-shadow: 0 1px 2px oklch(0 0 0 / .32), 0 4px 12px -4px oklch(0 0 0 / .45);
+  --g-tint: oklch(.2 .015 var(--hue) / .42);
+  --g-tint-unfocused: oklch(.2 .015 var(--hue) / .62);
+  --g-tint-bar: oklch(.22 .015 var(--hue) / .5);
+  --g-tint-menu: oklch(.22 .015 var(--hue) / .58);
+  --g-tint-menu-clear: oklch(.205 .015 var(--hue) / .46);
+  --g-tint-menu-dense: oklch(.22 .015 var(--hue) / .86);
+  --g-tint-clear: oklch(.25 .01 var(--hue) / .16);
+  --g-depth: inset 0 1px 1px oklch(1 0 0 / .12), 0 0 0 .5px oklch(0 0 0 / .3);
+  --g-fallback: blur(18px);
+  --g-fallback-clear: blur(5px);
+  --g-fallback-menu: blur(20px);
+  --g-field-glass: oklch(.3 .014 var(--hue) / .5);
+  --g-field-glass-hover: oklch(.34 .016 var(--hue) / .58);
+  --g-field-glass-focus: oklch(.185 .012 var(--hue) / .82);
+
+  --sheet: oklch(.185 .012 var(--hue));
+  --sheet-2: oklch(.25 .014 var(--hue) / .7);
+  --field: oklch(.3 .014 var(--hue) / .62);
+  --field-hover: oklch(.34 .016 var(--hue) / .7);
+  --shadow-win: 0 28px 60px -20px oklch(0 0 0 / .6), 0 10px 24px -12px oklch(0 0 0 / .45);
+  --shadow-win-focus: 0 46px 96px -24px oklch(0 0 0 / .72), 0 18px 36px -14px oklch(0 0 0 / .5);
+  --shadow-float: 0 22px 48px -14px oklch(0 0 0 / .62), 0 6px 16px -6px oklch(0 0 0 / .4);
+  --term-bg: oklch(.15 .015 var(--hue) / .92);
+
+  --wp-bg: oklch(.273 calc(var(--chroma) * .19) calc(var(--hue) + 10));
+  --wp-1: oklch(.34 calc(var(--chroma) * .24) calc(var(--hue) + 18));
+  --wp-2: oklch(.397 calc(var(--chroma) * .33) calc(var(--hue) + 11));
+  --wp-3: oklch(.446 calc(var(--chroma) * .38) calc(var(--hue) + 9));
+  --wp-4: oklch(.485 calc(var(--chroma) * .4) calc(var(--hue) + 12));
+  --wp-5: oklch(.405 calc(var(--chroma) * .33) calc(var(--hue) + 11));
+  --wp-6: oklch(.343 calc(var(--chroma) * .25) calc(var(--hue) + 10));
+  color-scheme: dark;
+
+  --lg-scrim: oklch(0 0 0 / .35);
+  --lg-shadow-card: 0 0 0 .5px oklch(1 0 0 / .07), inset 0 1px 0 oklch(1 0 0 / .04), 0 10px 30px -16px oklch(0 0 0 / .6);
+  --lg-shadow-card-hover: 0 0 0 .5px oklch(1 0 0 / .07), 0 10px 30px -16px oklch(0 0 0 / .6);
+  --lg-shadow-control: inset 0 0 0 .5px var(--line-strong), inset 0 1px 0 oklch(1 0 0 / .07);
+  --lg-green: var(--success);  --lg-green-ink: var(--success);
+  --lg-orange: var(--warning); --lg-orange-ink: var(--warning);
+  --lg-red: var(--danger);     --lg-red-ink: var(--danger);
+}
+
+/* Crimson (绯红) — restrained porcelain-crimson glass & graphite-mist wallpaper */
+:root[data-palette="crimson"] {
+  --lg-palette-accent: oklch(.57 .122 18);
+  --accent: var(--lg-palette-accent);
+  --lg-palette-accent-hi: oklch(.66 .114 14);
+  --accent-hi: var(--lg-palette-accent-hi);
+  --lg-palette-accent-ink: oklch(.51 .118 18);
+  --accent-ink: var(--lg-palette-accent-ink);
+  --lg-palette-accent-soft: oklch(.6 .112 18 / .11);
+  --accent-soft: var(--lg-palette-accent-soft);
+  --lg-palette-on-accent-soft: oklch(.43 .105 18);
+  --on-accent-soft: var(--lg-palette-on-accent-soft);
+
+  --text: oklch(.2 .012 268);
+  --text-2: oklch(.2 .012 268 / .64);
+  --text-3: oklch(.2 .012 268 / .44);
+  --line: oklch(.2 .014 268 / .075);
+  --line-strong: oklch(.2 .014 268 / .13);
+  --hover: oklch(.2 .014 268 / .05);
+  --pressed: oklch(.2 .014 268 / .09);
+  --focus: oklch(.6 .145 18);
+  --g-tint: oklch(.994 .002 18 / .32);
+  --g-tint-unfocused: oklch(.988 .003 18 / .56);
+  --g-tint-stacked: oklch(.962 .004 18 / .88);
+  --g-tint-bar: oklch(.994 .002 18 / .32);
+  --g-tint-menu: oklch(.994 .002 18 / .54);
+  --sheet: oklch(.997 .001 260);
+  --sheet-2: oklch(.97 .004 260 / .76);
+  --field: oklch(.945 .005 260 / .72);
+  --field-hover: oklch(.925 .007 260 / .82);
+  --shadow-win: 0 28px 56px -22px oklch(.26 .018 268 / .30), 0 10px 22px -12px oklch(.26 .015 268 / .20);
+  --shadow-win-stacked: 0 12px 26px -12px oklch(.26 .015 268 / .20);
+  --shadow-win-focus: 0 46px 90px -26px oklch(.24 .022 268 / .40), 0 18px 34px -16px oklch(.24 .018 268 / .24);
+  --shadow-float: 0 22px 44px -16px oklch(.26 .018 268 / .30), 0 6px 14px -6px oklch(.26 .015 268 / .15);
+  --term-bg: oklch(.205 .01 268 / .94);
+
+  --wp-bg: oklch(.946 .003 18);
+  --wp-1: oklch(.902 .006 18);
+  --wp-2: oklch(.842 .016 17);
+  --wp-3: oklch(.735 .022 15);
+  --wp-4: oklch(.56 .016 12);
+  --wp-5: oklch(.885 .018 20);
+  --wp-6: oklch(.912 .004 260);
+}
+
+:root:is(.dark, [data-theme="dark"], [data-blora-color-scheme="dark"])[data-palette="crimson"] {
+  --lg-palette-accent: oklch(.67 .112 18);
+  --accent: var(--lg-palette-accent);
+  --lg-palette-accent-hi: oklch(.76 .102 14);
+  --accent-hi: var(--lg-palette-accent-hi);
+  --lg-palette-accent-ink: oklch(.82 .088 18);
+  --accent-ink: var(--lg-palette-accent-ink);
+  --lg-palette-accent-soft: oklch(.72 .105 18 / .17);
+  --accent-soft: var(--lg-palette-accent-soft);
+  --lg-palette-on-accent-soft: oklch(.91 .056 18);
+  --on-accent-soft: var(--lg-palette-on-accent-soft);
+
+  --text: oklch(.97 .003 268);
+  --text-2: oklch(.97 .003 268 / .66);
+  --text-3: oklch(.97 .003 268 / .44);
+  --focus: oklch(.78 .12 18);
+
+  --g-tint: oklch(.195 .006 268 / .44);
+  --g-tint-unfocused: oklch(.195 .006 268 / .64);
+  --g-tint-stacked: oklch(.205 .006 268 / .88);
+  --g-tint-bar: oklch(.215 .006 268 / .52);
+  --g-tint-menu: oklch(.215 .006 268 / .60);
+  --g-tint-clear: oklch(.245 .005 268 / .16);
+
+  --sheet: oklch(.182 .006 268);
+  --sheet-2: oklch(.245 .008 268 / .72);
+  --field: oklch(.295 .008 268 / .64);
+  --field-hover: oklch(.335 .01 268 / .72);
+  --term-bg: oklch(.15 .008 268 / .93);
+
+  --wp-bg: oklch(.235 .004 270);
+  --wp-1: oklch(.29 .006 275);
+  --wp-2: oklch(.345 .008 285);
+  --wp-3: oklch(.398 .013 10);
+  --wp-4: oklch(.448 .018 16);
+  --wp-5: oklch(.358 .01 355);
+  --wp-6: oklch(.298 .005 270);
+}
+
+/* ---------- 2. 壁纸：晶液青灰构图 SVG（liquid.js 插入 #lg-wallpaper） ---------- */
+.lg-wallpaper {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--wp-bg);
+  opacity: 0;
+  contain: strict;
+  will-change: transform;
+  transform: translateZ(0);
+  transition: opacity .45s var(--ease-out);
+}
+.lg-wallpaper :is(svg, .lg-wallpaper-raster) { position: absolute; inset: 0; width: 100%; height: 100%; }
+.lg-wallpaper:has(> .lg-wallpaper-raster) > svg { display: none; }
+:root[data-wallpaper="product"] .lg-wallpaper,
+:root[data-wallpaper="custom"] .lg-wallpaper,
+.lg-wallpaper[data-mode="product"],
+.lg-wallpaper[data-mode="custom"] {
+  background: var(--wp-bg) var(--lg-wall-image, var(--product-wallpaper, none)) center / cover no-repeat;
+}
+:root[data-wallpaper="product"] .lg-wallpaper svg,
+:root[data-wallpaper="custom"] .lg-wallpaper svg,
+.lg-wallpaper[data-mode="product"] svg,
+.lg-wallpaper[data-mode="custom"] svg { display: none; }
+body.blora-page:has(.page.active.lg-page),
+body.blora-page.lg-scope { background: var(--wp-bg); }
+body.blora-page:has(.page.active.lg-page) > .lg-wallpaper,
+body.blora-page.lg-scope > .lg-wallpaper { opacity: 1; }
+body.blora-page::before { content: none; }
+
+/* 壁纸选择器：晶液 segmented + 原壁纸缩略图 + 自定义 */
+.lg-wall-picker { display: grid; gap: 14px; }
+.lg-wall-seg {
+  display: flex; gap: 2px; padding: 3px; width: max-content; max-width: 100%;
+  border-radius: 999px; background: oklch(.3 .04 var(--hue) / .07);
+  box-shadow: inset 0 1px 2px oklch(.3 .04 var(--hue) / .08);
+}
+:root.dark .lg-wall-seg, :root[data-theme="dark"] .lg-wall-seg, :root[data-blora-color-scheme="dark"] .lg-wall-seg {
+  background: oklch(0 0 0 / .22); box-shadow: inset 0 1px 2px oklch(0 0 0 / .3);
+}
+.lg-wall-seg > button {
+  position: relative; z-index: 1; height: 32px; padding: 0 14px; border: 0; border-radius: 999px;
+  background: none; color: var(--text-2); font: 500 13px var(--font-sans); cursor: pointer;
+}
+.lg-wall-seg > button[aria-pressed="true"] { color: var(--text); font-weight: 600; }
+.lg-wall-products, .lg-wall-palettes { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; }
+.lg-wall-picker :is(.lg-wall-products, .lg-wall-palettes, .lg-wall-custom, .lg-wall-error, input[type="file"])[hidden] { display: none !important; }
+.lg-wall-thumb {
+  position: relative; aspect-ratio: 16 / 10; overflow: hidden; border: 0; border-radius: 18px;
+  background: var(--sheet-2) center / cover no-repeat; box-shadow: inset 0 0 0 .5px var(--line);
+  cursor: pointer; color: var(--text);
+}
+.lg-wall-thumb span {
+  position: absolute; left: 8px; bottom: 8px; padding: 2px 8px; border-radius: 999px;
+  background: oklch(1 0 0 / .72); font: 600 11.5px var(--font-sans);
+}
+:root.dark .lg-wall-thumb span, :root[data-theme="dark"] .lg-wall-thumb span, :root[data-blora-color-scheme="dark"] .lg-wall-thumb span {
+  background: oklch(0 0 0 / .55); color: var(--text);
+}
+.lg-wall-thumb[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); }
+.lg-wall-custom { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.lg-wall-custom .lg-wall-url { flex: 1 1 16rem; min-width: 12rem; }
+.lg-wall-file { cursor: pointer; }
+.lg-wall-hint { flex: 1 0 100%; margin: 0; color: var(--text-2); font-size: 12.5px; }
+.lg-wall-error { flex: 1 0 100%; margin: 0; color: var(--danger); font-size: 12.5px; }
+
+/* ---------- 3. 可复用材质：透镜优先，模糊只是回退 ---------- */
+.lg-glass {
+  isolation: isolate;
+  background: var(--g-tint);
+  border: 0;
+  border-radius: var(--lg-radius-panel);
+  box-shadow: var(--g-depth), var(--shadow-win);
+  -webkit-backdrop-filter: var(--g-fallback);
+  backdrop-filter: var(--lens, var(--g-fallback));
+}
+.lg-glass-pill {
+  isolation: isolate;
+  background: var(--g-tint-bar);
+  border: 0;
+  border-radius: var(--lg-radius-pill);
+  box-shadow: var(--g-depth), var(--shadow-float);
+  -webkit-backdrop-filter: var(--g-fallback);
+  backdrop-filter: var(--lens, var(--g-fallback));
+}
+.lg-card {
+  background: var(--sheet-2);
+  border: 0;
+  border-radius: var(--lg-radius-card);
+  box-shadow: var(--lg-shadow-card);
+}
+
+/* Fill behind labels; the neutral rim above them refracts the same geometry. */
+[data-indicator] { position: relative; -webkit-user-select: none; user-select: none; }
+[data-indicator] > :not(.indicator, .ind-rim) { position: relative; z-index: 2; }
+[data-indicator] > :is(.indicator, .ind-rim),
+.blora-segmented[data-indicator] > .blora-segmented__indicator,
+.blora-tabs [data-indicator] > .blora-tabs__indicator {
+  position: absolute; inset: 0 auto auto 0; z-index: 1; pointer-events: none;
+  width: var(--ind-w, 0); height: var(--ind-h, 0);
+  translate: var(--ind-x, 0) var(--ind-y, 0);
+  opacity: var(--ind-o, 0);
+  border-radius: 999px; transform-origin: center; transform: none;
+}
+[data-indicator] > .indicator { background: var(--selection-glass); box-shadow: var(--selection-glass-shadow); }
+[data-indicator] > .ind-rim {
+  z-index: 3;
+  background: transparent;
+  -webkit-backdrop-filter: var(--lens, none);
+  backdrop-filter: var(--lens, none);
+}
+[data-indicator].ind-drag > :not(.indicator, .ind-rim):is(:hover, :active, *) { background: none; scale: none; }
+.ind-drag, .ind-drag * { cursor: grabbing; }
+.blora-segmented[data-indicator], .blora-tabs__nav[data-indicator], .lg-wall-seg { touch-action: pan-y; }
+.sidebar-list[data-indicator] { touch-action: pan-y; }
+[data-indicator].ind-drag > :is(.indicator, .ind-rim) {
+  transition: width .14s var(--ease-out), height .14s var(--ease-out), scale .18s var(--ease-out), opacity .2s;
+  scale: var(--ind-along, 1) var(--ind-across, 1);
+}
+.sidebar-list[data-indicator].ind-drag > :is(.indicator, .ind-rim) { scale: var(--ind-across, 1) var(--ind-along, 1); }
+[data-ind-ready] > :is(.indicator, .ind-rim, .blora-segmented__indicator, .blora-tabs__indicator) {
+  transition: translate .45s var(--glide), width .45s var(--glide), height .45s var(--glide), opacity .2s, scale .26s var(--ease-out);
+}
+.blora-tabs__nav[data-ind-ready] > :is(.indicator, .ind-rim) { transition-duration: .45s, .18s, .18s, .2s, .26s; }
+.ind-moving-x > :is(.indicator, .ind-rim) { scale: 1.1 .86; }
+.ind-moving-y > :is(.indicator, .ind-rim) { scale: .95 1.14; }
+@media (prefers-reduced-motion: reduce) {
+  [data-ind-ready] > :is(.indicator, .ind-rim) { transition: none; }
+}
+
+.lg-glass, .lg-glass-pill { position: relative; }
+
+/* ---------- 4. Blora 令牌桥接：作用域及壳层内的 Blora 组件改用玻璃令牌 ---------- */
+:is(.lg-page, .lg-scope, .blora-page, .blora-admin-page) {
+  /* .blora-page 把 --accent 映射成 shadcn 的 soft 底；玻璃作用域抢回晶液品牌色 */
+  --accent: var(--lg-palette-accent, oklch(.58 calc(var(--chroma) * 1.3) var(--hue)));
+  --accent-hi: var(--lg-palette-accent-hi, oklch(.68 calc(var(--chroma) * 1.25) calc(var(--hue) - 12)));
+  --accent-ink: var(--lg-palette-accent-ink, oklch(.5 calc(var(--chroma) * 1.25) var(--hue)));
+  --on-accent: #fff;
+  --accent-soft: var(--lg-palette-accent-soft, oklch(.6 calc(var(--chroma) * 1.2) var(--hue) / .13));
+  --on-accent-soft: var(--lg-palette-on-accent-soft, oklch(.42 calc(var(--chroma) * 1.2) var(--hue)));
+
+  --blora-font-sans: var(--lg-font);
+  --blora-font-heading: var(--lg-font-display);
+  --blora-font-mono: var(--lg-font-mono);
+
+  --blora-color-surface-canvas: var(--lg-bg);
+  --blora-color-surface-default: var(--lg-surface);
+  --blora-color-surface-raised: var(--lg-chip-bg);
+  --blora-color-surface-sunken: var(--lg-chip-bg);
+  --blora-color-text-primary: var(--lg-fg);
+  --blora-color-text-secondary: var(--lg-fg);
+  --blora-color-text-emphasis: var(--lg-fg);
+  --blora-color-text-muted: var(--lg-fg-secondary);
+  --blora-color-text-subtle: var(--lg-fg-tertiary);
+  --blora-color-text-disabled: var(--lg-fg-quaternary);
+  --blora-color-text-on-accent: var(--lg-on-accent);
+  --blora-color-border-subtle: var(--lg-divider);
+  --blora-color-action-primary-default: var(--lg-accent);
+  --blora-color-action-primary-hover: var(--lg-accent-strong);
+  --blora-color-action-primary-soft: var(--lg-accent-tint);
+  --blora-color-action-primary-tint: transparent;
+  --blora-color-action-selection-bg: var(--lg-accent-tint);
+  --blora-color-status-danger: var(--lg-red);
+  --blora-color-status-success: var(--lg-green);
+  --blora-color-status-warning: var(--lg-orange);
+  --blora-color-status-info: var(--lg-indigo);
+  --blora-color-status-info-soft: var(--lg-indigo);
+  --blora-color-status-neutral: var(--lg-gray);
+  --blora-color-status-neutral-soft: var(--lg-chip-hover);
+  --blora-color-status-support: var(--lg-teal);
+  --blora-color-status-secondary: var(--lg-purple);
+  --blora-color-tooltip-background: var(--lg-tooltip-bg);
+  --blora-color-tooltip-foreground: var(--lg-tooltip-fg);
+  --blora-color-overlay-modal: var(--lg-scrim);
+
+  --blora-radius-xs: 6px;
+  --blora-radius-sm: var(--lg-radius-item);
+  --blora-radius-md: 14px;
+  --blora-radius-lg: var(--lg-radius-card);
+  --blora-radius-xl: var(--lg-radius-panel);
+  --blora-radius-2xl: var(--lg-radius-sheet);
+  --blora-control-radius: var(--lg-radius-pill);
+
+  --blora-shadow-1: var(--lg-shadow-card);
+  --blora-shadow-2: var(--lg-shadow-control);
+  --blora-shadow-3: var(--lg-shadow-float);
+  --blora-shadow-4: var(--lg-shadow-float);
+  --blora-shadow-inset: var(--lg-rim);
+  --blora-shadow-primary: none;
+  --blora-border-subtle: 1px solid var(--lg-divider);
+  --blora-border-strong: 1px solid var(--lg-fg-tertiary);
+  --blora-border-primary: 1px solid var(--lg-accent);
+  --blora-focus-ring-default: 0 0 0 4px color-mix(in oklch, var(--focus) 22%, transparent);
+  --blora-focus-ring-strong: 0 0 0 4px color-mix(in oklch, var(--focus) 22%, transparent);
+  --blora-easing-standard: var(--lg-ease);
+  --blora-ease: var(--lg-ease);
+
+  /* app.js 行内样式仍在用的旧变量（shadcn 风格），作用域内同样换成玻璃令牌 */
+  --foreground: var(--lg-fg);
+  --muted-foreground: var(--lg-fg-secondary);
+  --muted: var(--lg-chip-bg);
+  --border: var(--lg-divider);
+  --primary: var(--lg-accent);
+  --background: var(--lg-surface);
+  --card: var(--lg-card-bg);
+  --destructive: var(--lg-red-ink);
+  --danger: var(--lg-red-ink);
+  --success: var(--lg-green-ink);
+  --warning: var(--lg-orange-ink);
+  --info: var(--lg-accent-ink);
+  --purple: var(--lg-purple-ink);
+  --pink: var(--lg-pink-ink);
+  --cyan: var(--lg-teal-ink);
+  /* 客户端标识 / 图表色（行内徽标当文字色用，故取 ink；Chart.js 图形由 app.js 换成标准系统色） */
+  --chart-1: var(--lg-cyan-ink);
+  --chart-2: var(--lg-purple-ink);
+  --chart-3: var(--lg-green-ink);
+  --chart-4: var(--lg-orange-ink);
+  --chart-5: var(--lg-red-ink);
+  --chart-6: var(--lg-teal-ink);
+  --chart-7: var(--lg-pink-ink);
+  --chart-8: var(--lg-mint-ink);
+  --brand-blue: var(--lg-indigo-ink);
+
+  font-family: var(--lg-font);
+  color: var(--lg-fg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+:root.dark :is(.lg-page, .lg-scope, .blora-page, .blora-admin-page),
+:root[data-theme="dark"] :is(.lg-page, .lg-scope, .blora-page, .blora-admin-page),
+:root[data-blora-color-scheme="dark"] :is(.lg-page, .lg-scope, .blora-page, .blora-admin-page) {
+  --accent: var(--lg-palette-accent, oklch(.62 calc(var(--chroma) * 1.35) var(--hue)));
+  --accent-hi: var(--lg-palette-accent-hi, oklch(.72 calc(var(--chroma) * 1.3) calc(var(--hue) - 12)));
+  --accent-ink: var(--lg-palette-accent-ink, oklch(.82 calc(var(--chroma) * 1.1) var(--hue)));
+  --accent-soft: var(--lg-palette-accent-soft, oklch(.72 calc(var(--chroma) * 1.2) var(--hue) / .18));
+  --on-accent-soft: var(--lg-palette-on-accent-soft, oklch(.88 calc(var(--chroma) * .9) var(--hue)));
+}
+
+/* ---------- 5. 组件皮肤（作用域内） ---------- */
+
+/* 按钮：胶囊。primary = 实心强调色 + 光晕（HTML-Clock .chip.active），
+   secondary = 灰色填充胶囊（.chip），outline = 玻璃胶囊（.meta-inner），ghost = 透明。
+   console-blora.css 直接写了 background / border-radius，这里同样写实际属性，
+   第二个选择器带 [data-variant] 以达到同等特异性并靠加载顺序胜出。 */
+:is(.lg-page, .lg-scope) .blora-button,
+:is(.lg-page, .lg-scope) .blora-button[data-variant] {
+  --blora-button-radius: var(--lg-radius-pill);
+  --blora-button-corner: round;
+  --blora-button-bg: var(--lg-chip-bg);
+  --blora-button-fg: var(--lg-fg);
+  --blora-button-bd: transparent;
+  border-color: var(--blora-button-bd);
+  border-radius: var(--blora-button-radius);
+  background: var(--blora-button-bg);
+  color: var(--blora-button-fg);
+  font-family: var(--lg-font);
+  font-weight: 500;
+  letter-spacing: 0;
+  transition:
+    background-color .15s,
+    border-color .15s,
+    box-shadow .2s,
+    color .15s,
+    filter .15s,
+    scale .32s var(--spring);
+}
+:is(.lg-page, .lg-scope) .blora-button:hover,
+:is(.lg-page, .lg-scope) .blora-button[data-variant]:hover {
+  border-color: var(--blora-button-bd);
+  background: var(--blora-button-bg);
+  color: var(--blora-button-fg);
+  transform: none;
+  box-shadow: none;
+}
+:is(.lg-page, .lg-scope) .blora-button:active:not(:disabled) { scale: .955; transform: none; }
+:is(.lg-page, .lg-scope) .blora-button:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+:is(.lg-page, .lg-scope) .blora-button:disabled,
+:is(.lg-page, .lg-scope) .blora-button[aria-disabled="true"] { opacity: 0.42; transform: none; box-shadow: none; filter: none; }
+
+:is(.lg-page, .lg-scope) .blora-button[data-variant="primary"] {
+  --blora-button-bg: var(--accent);
+  --blora-button-fg: var(--on-accent);
+  font-weight: 550;
+  box-shadow: none;
+}
+:is(.lg-page, .lg-scope) .blora-button[data-variant="primary"]:hover {
+  filter: brightness(1.06) saturate(1.05);
+  box-shadow: none;
+}
+:is(.lg-page, .lg-scope) .blora-button[data-variant="secondary"]:hover { --blora-button-bg: var(--lg-chip-hover); }
+:is(.lg-page, .lg-scope) .blora-button[data-variant="secondary"],
+:is(.lg-page, .lg-scope) .blora-button:not([data-variant]) {
+  --blora-button-bg: var(--field);
+  --blora-button-bd: transparent;
+  box-shadow: var(--lg-shadow-control);
+}
+:is(.lg-page, .lg-scope) .blora-button[data-variant="outline"] {
+  --blora-button-bg: var(--field);
+  --blora-button-bd: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: var(--lg-shadow-control);
+}
+:is(.lg-page, .lg-scope) .blora-button[data-variant="outline"]:hover {
+  --blora-button-bg: var(--field-hover);
+  --blora-button-bd: transparent;
+  box-shadow: var(--lg-shadow-control);
+}
+:is(.lg-page, .lg-scope) .blora-button[data-variant="ghost"] {
+  --blora-button-bg: transparent;
+  --blora-button-fg: var(--lg-fg-secondary);
+}
+:is(.lg-page, .lg-scope) .blora-button[data-variant="ghost"]:hover {
+  --blora-button-bg: var(--lg-chip-bg);
+  --blora-button-fg: var(--lg-fg);
+}
+:is(.lg-page, .lg-scope) .blora-button[data-variant="danger"] {
+  --blora-button-bg: var(--danger-soft);
+  --blora-button-fg: var(--danger);
+  box-shadow: inset 0 0 0 .5px oklch(.6 .19 25 / .2);
+}
+:is(.lg-page, .lg-scope) .blora-button[data-variant="danger"]:hover { filter: brightness(1.08); }
+:is(.lg-page, .lg-scope) .blora-button[data-variant="text"] {
+  --blora-button-bg: transparent;
+  --blora-button-fg: var(--lg-accent-ink);
+}
+:is(.lg-page, .lg-scope) .blora-button[data-size="icon"] { --blora-button-radius: 50%; }
+
+/* 标签 / 徽章：无边框的着色胶囊（Apple tinted capsule） */
+:is(.lg-page, .lg-scope) .blora-tag {
+  gap: 0.35em;
+  padding: 0.24em 0.72em;
+  border: 0;
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0;
+}
+:is(.lg-page, .lg-scope) .blora-tag[data-variant="neutral"] { background: var(--lg-chip-bg); color: var(--lg-fg-secondary); }
+:is(.lg-page, .lg-scope) .blora-tag[data-variant="primary"] { background: var(--lg-accent-tint); color: var(--lg-accent-ink); }
+:is(.lg-page, .lg-scope) .blora-tag[data-variant="success"] { background: color-mix(in srgb, var(--lg-green) 16%, transparent); color: var(--lg-green-ink); }
+:is(.lg-page, .lg-scope) .blora-tag[data-variant="warning"] { background: color-mix(in srgb, var(--lg-orange) 16%, transparent); color: var(--lg-orange-ink); }
+:is(.lg-page, .lg-scope) .blora-tag[data-variant="danger"] { background: color-mix(in srgb, var(--lg-red) 14%, transparent); color: var(--lg-red-ink); }
+:is(.lg-page, .lg-scope) .blora-tag[data-variant="info"] { background: color-mix(in srgb, var(--lg-indigo) 14%, transparent); color: var(--lg-indigo-ink); }
+
+:is(.lg-page, .lg-scope) .blora-badge { box-shadow: none; font-weight: 600; }
+:is(.lg-page, .lg-scope) .blora-badge:not([data-variant]) { background: var(--lg-accent); color: var(--lg-on-accent); }
+:is(.lg-page, .lg-scope) .blora-badge[data-variant="neutral"] { background: var(--lg-chip-bg); color: var(--lg-fg-secondary); }
+:is(.lg-page, .lg-scope) .blora-badge[data-variant="success"] { background: color-mix(in srgb, var(--lg-green) 16%, transparent); color: var(--lg-green-ink); }
+:is(.lg-page, .lg-scope) .blora-badge[data-variant="warning"] { background: color-mix(in srgb, var(--lg-orange) 16%, transparent); color: var(--lg-orange-ink); }
+:is(.lg-page, .lg-scope) .blora-badge[data-variant="danger"] { background: color-mix(in srgb, var(--lg-red) 14%, transparent); color: var(--lg-red-ink); }
+:is(.lg-page, .lg-scope) .blora-badge[data-variant="info"] { background: color-mix(in srgb, var(--lg-indigo) 14%, transparent); color: var(--lg-indigo-ink); }
+
+/* 下拉选择：胶囊触发器 + 上下双箭头；弹层为厚玻璃（不依赖模糊也可读） */
+:is(.lg-page, .lg-scope) blora-select::part(trigger) {
+  box-sizing: border-box;
+  min-height: var(--lg-control-h);
+  padding: 0 2.3em 0 1em;
+  border: 0;
+  border-radius: 12px;
+  background: var(--field);
+  color: var(--lg-fg);
+  font-family: var(--lg-font);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: var(--lg-control-h);
+  text-align: start;
+  box-shadow: var(--lg-shadow-control);
+  transition: background-color var(--lg-dur-fast) var(--lg-ease), box-shadow var(--lg-dur-fast) var(--lg-ease);
+}
+:is(.lg-page, .lg-scope) blora-select::part(trigger):hover { background: var(--field-hover); }
+:is(.lg-page, .lg-scope) blora-select[disabled]::part(trigger) { opacity: 0.45; }
+:is(.lg-page, .lg-scope) blora-select::part(trigger):focus-visible { outline: 2px solid var(--lg-accent); outline-offset: 2px; }
+:is(.lg-page, .lg-scope) blora-select::part(trigger)::after {
+  inset-inline-end: 0.95em;
+  width: 12px;
+  height: 12px;
+  border: 0;
+  background: currentColor;
+  opacity: 0.5;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath fill='%23000' d='M3.15 5.65c.2-.2.5-.2.7 0L8 9.79l4.15-4.14a.5.5 0 0 1 .7.7l-4.5 4.5a.5.5 0 0 1-.7 0l-4.5-4.5a.5.5 0 0 1 0-.7'/%3E%3C/svg%3E") center / 12px no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath fill='%23000' d='M3.15 5.65c.2-.2.5-.2.7 0L8 9.79l4.15-4.14a.5.5 0 0 1 .7.7l-4.5 4.5a.5.5 0 0 1-.7 0l-4.5-4.5a.5.5 0 0 1 0-.7'/%3E%3C/svg%3E") center / 12px no-repeat;
+  transform: translateY(-50%);
+}
+:is(.lg-page, .lg-scope) blora-select::part(popup) {
+  isolation: isolate;
+  inset-block-start: calc(100% + 6px);
+  min-inline-size: max(100%, 11rem);
+  padding: 6px;
+  border: 0;
+  border-radius: 18px;
+  background: var(--g-tint-menu-clear);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+:is(.lg-page, .lg-scope) blora-select::part(option) {
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-family: var(--lg-font);
+  font-size: 13.5px;
+}
+:is(.lg-page, .lg-scope) blora-select::part(option):hover {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+/* 搜索 / 输入：iOS 填充式胶囊，聚焦时强调色光环（HTML-Clock .input-row）。
+   console-blora.css 用 `.blora-page input:not(...)×3` 统一给输入框上边框和底色，
+   这里沿用同样的 :not() 组合以取得更高特异性。 */
+:is(.lg-page, .lg-scope) :is(input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']), textarea, select.blora-input) {
+  border: 0;
+  border-radius: var(--lg-radius-field);
+  background: var(--field);
+  color: var(--lg-fg);
+  font-family: var(--lg-font);
+  box-shadow: var(--lg-shadow-control), inset 0 1px 2px oklch(.3 .04 var(--hue) / .05);
+  transition: background-color var(--lg-dur-fast) var(--lg-ease), box-shadow var(--lg-dur-fast) var(--lg-ease);
+}
+:is(.lg-page, .lg-scope) :is(input, textarea)::placeholder { color: var(--lg-fg-tertiary); }
+:is(.lg-page, .lg-scope) :is(input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']), textarea, select.blora-input):hover { background: var(--field-hover); }
+:is(.lg-page, .lg-scope) :is(input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']), textarea, select.blora-input):focus {
+  outline: 0;
+  background: var(--sheet);
+  box-shadow: inset 0 0 0 1px var(--focus), 0 0 0 4px color-mix(in oklch, var(--focus) 22%, transparent);
+}
+:is(.lg-page, .lg-scope) .blora-search input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']) {
+  box-sizing: border-box;
+  height: var(--lg-control-h);
+  padding-block: 0;
+  padding-inline: 2.4em 2.2em;
+  border-radius: var(--lg-radius-pill);
+  font-size: 13.5px;
+}
+:is(.lg-page, .lg-scope) .blora-search__icon { color: var(--lg-fg-secondary); }
+:is(.lg-page, .lg-scope) .blora-search:focus-within .blora-search__icon { color: var(--lg-accent); }
+:is(.lg-page, .lg-scope) .blora-search__icon:hover { background: transparent; }
+:is(.lg-page, .lg-scope) .blora-search__clear:hover { background: var(--lg-chip-bg); }
+
+/* 菜单：厚玻璃面板，条目圆角，悬停为中性填充 */
+:is(.lg-page, .lg-scope) .blora-dropdown__menu {
+  isolation: isolate;
+  min-width: 190px;
+  padding: 6px;
+  border: 0;
+  border-radius: 18px;
+  background: var(--g-tint-menu-clear);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  transition: opacity .18s var(--ease-out), scale .38s var(--spring-soft), display .18s allow-discrete;
+}
+@starting-style { :is(.lg-page, .lg-scope) .blora-dropdown__menu { opacity: 0; scale: .9; } }
+:is(.lg-page, .lg-scope) .blora-dropdown__item {
+  min-height: 32px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  color: var(--lg-fg);
+  font-family: var(--lg-font);
+  font-size: 13.5px;
+}
+:is(.lg-page, .lg-scope) .blora-dropdown__item:hover { background: var(--accent); color: var(--on-accent); }
+:is(.lg-page, .lg-scope) .blora-dropdown__item:focus-visible { background: var(--accent); color: var(--on-accent); outline: 2px solid transparent; }
+:is(.lg-page, .lg-scope) .blora-dropdown__item.danger,
+:is(.lg-page, .lg-scope) .blora-dropdown__item[data-variant="danger"] { color: var(--lg-red-ink); }
+:is(.lg-page, .lg-scope) .blora-dropdown__item[aria-disabled="true"],
+:is(.lg-page, .lg-scope) .blora-dropdown__item:disabled { color: var(--lg-fg-tertiary); background: transparent; cursor: default; }
+:is(.lg-page, .lg-scope) .blora-dropdown__sep { height: 1px; margin: 5px 8px; background: var(--lg-divider); }
+
+/* 分段控件：轨道是浅凹槽，选中由水滴来画 */
+:is(.lg-page, .lg-scope) .blora-segmented {
+  padding: 3px;
+  border-radius: 999px;
+  background: oklch(.3 .04 var(--hue) / .07);
+  box-shadow: inset 0 1px 2px oklch(.3 .04 var(--hue) / .08);
+}
+:root.dark :is(.lg-page, .lg-scope) .blora-segmented,
+:root[data-theme="dark"] :is(.lg-page, .lg-scope) .blora-segmented,
+:root[data-blora-color-scheme="dark"] :is(.lg-page, .lg-scope) .blora-segmented {
+  background: oklch(0 0 0 / .25);
+}
+:is(.lg-page, .lg-scope) .blora-segmented__item { color: var(--text-2); font-weight: 500; background: none; }
+:is(.lg-page, .lg-scope) .blora-segmented__item[data-active] { color: var(--text); font-weight: 600; }
+
+/* 提示气泡：深色小玻璃 */
+:is(.lg-page, .lg-scope) .blora-tooltip__bubble {
+  padding: 5px 10px;
+  border: 1px solid var(--lg-tooltip-bg);
+  border-radius: var(--lg-radius-item);
+  background: var(--lg-tooltip-bg);
+  color: var(--lg-tooltip-fg);
+  font-family: var(--lg-font);
+  font-size: 12px;
+  isolation: isolate;
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+:is(.lg-page, .lg-scope) .blora-tooltip__bubble::before { border-block-start-color: var(--lg-tooltip-bg); }
+
+:is(.lg-page, .lg-scope) .blora-empty__title { color: var(--lg-fg); font-weight: 600; }
+:is(.lg-page, .lg-scope) .blora-empty__desc { color: var(--lg-fg-secondary); }
+
+/* 页签：iOS 分段控件（灰色胶囊轨道 + 滑动的白色选中块），沿用 Blora 写入的
+   --blora-tab-x / --blora-tab-w / --blora-tab-h 定位滑块 */
+:is(.lg-page, .lg-scope) .blora-tabs:not([data-orientation="vertical"]) > .blora-tabs__nav {
+  align-self: flex-start;
+  gap: 2px;
+  padding: 3px;
+  border: 0;
+  border-radius: 999px;
+  background: oklch(.3 .04 var(--hue) / .07);
+  box-shadow: inset 0 1px 2px oklch(.3 .04 var(--hue) / .08);
+}
+:root.dark :is(.lg-page, .lg-scope) .blora-tabs:not([data-orientation="vertical"]) > .blora-tabs__nav,
+:root[data-theme="dark"] :is(.lg-page, .lg-scope) .blora-tabs:not([data-orientation="vertical"]) > .blora-tabs__nav,
+:root[data-blora-color-scheme="dark"] :is(.lg-page, .lg-scope) .blora-tabs:not([data-orientation="vertical"]) > .blora-tabs__nav {
+  background: oklch(0 0 0 / .22);
+  box-shadow: inset 0 1px 2px oklch(0 0 0 / .3);
+}
+:is(.lg-page, .lg-scope) .blora-tabs:not([data-orientation="vertical"]) > .blora-tabs__nav > .blora-tabs__tab {
+  margin: 0;
+  padding: 7px 18px;
+  border: 0;
+  border-radius: var(--lg-radius-pill);
+  color: var(--lg-fg-secondary);
+  font-family: var(--lg-font);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+:is(.lg-page, .lg-scope) .blora-tabs:not([data-orientation="vertical"]) > .blora-tabs__nav > .blora-tabs__tab:hover { color: var(--lg-fg); }
+:is(.lg-page, .lg-scope) .blora-tabs:not([data-orientation="vertical"]) > .blora-tabs__nav > .blora-tabs__tab[aria-selected="true"] { color: var(--lg-fg); font-weight: 600; }
+:is(.lg-page, .lg-scope) .blora-tabs:not([data-orientation="vertical"]) > .blora-tabs__nav > .blora-tabs__tab:focus-visible { outline: 2px solid var(--lg-accent); outline-offset: -2px; }
+:is(.lg-page, .lg-scope) .blora-tabs:not([data-orientation="vertical"]) > .blora-tabs__nav > .blora-tabs__tab[aria-selected="true"] { background: none; }
+:is(.lg-page, .lg-scope) .blora-tabs__panel { padding-top: 20px; }
+
+/* 表格：玻璃面板里的分组列表——表头为次级小字，行间细分隔线，悬停/选中轻着色；
+   右侧固定列改为透明 + 背景模糊，横向滚动时内容从玻璃下方滑过 */
+:is(.lg-page, .lg-scope) .blora-table-wrap {
+  border: 0;
+  border-radius: var(--lg-radius-panel);
+  background: var(--sheet);
+  box-shadow: var(--lg-shadow-card);
+}
+/* separate 边框：每个单元格自己画分隔线，固定列的模糊层不会盖住分隔线 */
+:is(.lg-page, .lg-scope) .blora-table { border-collapse: separate; border-spacing: 0; font-family: var(--lg-font); font-size: 13.5px; }
+:is(.lg-page, .lg-scope) .blora-table thead th {
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid var(--lg-divider);
+  background: transparent;
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+:is(.lg-page, .lg-scope) .blora-table tbody td {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--lg-divider);
+  color: var(--lg-fg);
+}
+:is(.lg-page, .lg-scope) .blora-table tbody tr:last-child > td { border-bottom: 0; }
+:is(.lg-page, .lg-scope) .blora-table tbody tr { transition: background-color var(--lg-dur-fast) var(--lg-ease); }
+:is(.lg-page, .lg-scope) .blora-table tbody tr:hover { background: var(--lg-group-bg); }
+:is(.lg-page, .lg-scope) .blora-table tbody tr:has(> .blora-table-select-col input:checked) { background: var(--lg-accent-tint); }
+:is(.lg-page, .lg-scope) .blora-table :is([data-blora-fixed], .blora-table-col--fixed-left, .blora-table-col--fixed-right),
+:is(.lg-page, .lg-scope) .blora-table tbody tr:hover :is([data-blora-fixed], .blora-table-col--fixed-left, .blora-table-col--fixed-right),
+:is(.lg-page, .lg-scope) .blora-table thead :is([data-blora-fixed], .blora-table-col--fixed-left, .blora-table-col--fixed-right) {
+  background: var(--sheet);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+/* 固定列不画竖向分隔线：横向滚动时，内容在模糊层下滑过即可看出边界 */
+:is(.lg-page, .lg-scope) .blora-table :is([data-blora-fixed], .blora-table-col--fixed-left, .blora-table-col--fixed-right) { box-shadow: none; }
+:is(.lg-page, .lg-scope) .blora-table-loading { background: transparent; color: var(--lg-fg-secondary); }
+/* 批量操作条：强调色着色胶囊 */
+:is(.lg-page, .lg-scope) .blora-table-bulk {
+  gap: 8px;
+  padding: 5px 6px 5px 16px;
+  border: 0;
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-accent-tint);
+  color: var(--lg-fg);
+  font-size: 13.5px;
+}
+:is(.lg-page, .lg-scope) .blora-table-bulk__count { margin-inline-end: auto; color: var(--lg-accent-ink); font-weight: 600; }
+:is(.lg-page, .lg-scope) .blora-table-bulk .blora-button { --blora-button-height: 32px; min-height: 32px; padding-inline: 14px; font-size: 13px; }
+:is(.lg-page, .lg-scope) .blora-table-bulk .blora-button[data-variant="secondary"] { --blora-button-bg: var(--lg-surface); }
+
+/* 复选框：圆角方框，选中为强调色实心 + 白色对勾。排除各类开关里的隐藏 input；
+   :not() 链同时用来压过 toggles-blora.css 的全局复选框规则 */
+:is(.lg-page, .lg-scope) input[type="checkbox"]:not(.pg-toggle input):not(.toggle-switch input):not(.blora-checkbox > input):not(.blora-switch input):not([role="switch"]) {
+  display: inline-grid;
+  flex: none;
+  place-content: center;
+  inline-size: 18px;
+  block-size: 18px;
+  margin: 0;
+  padding: 0;
+  border: 1.5px solid var(--lg-fg-tertiary);
+  border-radius: 6px;
+  background: var(--lg-surface);
+  vertical-align: middle;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  transition: background-color var(--lg-dur-fast) var(--lg-ease), border-color var(--lg-dur-fast) var(--lg-ease), box-shadow var(--lg-dur-fast) var(--lg-ease);
+}
+:is(.lg-page, .lg-scope) input[type="checkbox"]:not(.pg-toggle input):not(.toggle-switch input):not(.blora-checkbox > input):not(.blora-switch input):not([role="switch"]):hover { border-color: var(--lg-fg-secondary); }
+:is(.lg-page, .lg-scope) input[type="checkbox"]:not(.pg-toggle input):not(.toggle-switch input):not(.blora-checkbox > input):not(.blora-switch input):not([role="switch"]):is(:checked, :indeterminate) {
+  border-color: transparent;
+  background: var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23fff' d='M9.85 3.15c.2.2.2.5 0 .7l-4.5 4.5a.5.5 0 0 1-.7 0l-2-2a.5.5 0 1 1 .7-.7L5 7.29l4.15-4.14c.2-.2.5-.2.7 0'/%3E%3C/svg%3E") center / 12px no-repeat;
+  box-shadow: none;
+}
+:is(.lg-page, .lg-scope) input[type="checkbox"]:not(.pg-toggle input):not(.toggle-switch input):not(.blora-checkbox > input):not(.blora-switch input):not([role="switch"]):indeterminate {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23fff' d='M2 6c0-.28.22-.5.5-.5h7a.5.5 0 0 1 0 1h-7A.5.5 0 0 1 2 6'/%3E%3C/svg%3E");
+}
+:is(.lg-page, .lg-scope) input[type="checkbox"]:not(.pg-toggle input):not(.toggle-switch input):not(.blora-checkbox > input):not(.blora-switch input):not([role="switch"]):focus-visible { outline: 2px solid var(--lg-accent); outline-offset: 2px; }
+:is(.lg-page, .lg-scope) input[type="checkbox"]:not(.pg-toggle input):not(.toggle-switch input):not(.blora-checkbox > input):not(.blora-switch input):not([role="switch"]):disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* blora-checkbox：隐藏 native input，视觉在 .blora-checkbox__box。沿用上面圆角方框配方。 */
+:is(.lg-page, .lg-scope) .blora-checkbox { color: var(--lg-fg); font-size: 14px; }
+:is(.lg-page, .lg-scope) .blora-checkbox__box {
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  border: 1.5px solid var(--lg-fg-tertiary);
+  border-radius: 6px;
+  background: var(--lg-surface);
+  box-shadow: none;
+  transition: background-color var(--lg-dur-fast) var(--lg-ease), border-color var(--lg-dur-fast) var(--lg-ease), scale .3s var(--spring);
+}
+:is(.lg-page, .lg-scope) .blora-checkbox:active > input:not(:disabled) + .blora-checkbox__box { scale: .85; }
+:is(.lg-page, .lg-scope) .blora-checkbox:hover > input:not(:disabled) + .blora-checkbox__box { border-color: var(--lg-fg-secondary); }
+:is(.lg-page, .lg-scope) .blora-checkbox > input:checked + .blora-checkbox__box,
+:is(.lg-page, .lg-scope) .blora-checkbox[data-indeterminate] > input + .blora-checkbox__box {
+  border-color: transparent;
+  background: var(--accent);
+}
+:is(.lg-page, .lg-scope) .blora-checkbox > input:checked + .blora-checkbox__box::after { border-color: #fff; }
+:is(.lg-page, .lg-scope) .blora-checkbox[data-indeterminate] > input + .blora-checkbox__box::after { background: #fff; }
+:is(.lg-page, .lg-scope) .blora-checkbox > input:focus-visible + .blora-checkbox__box {
+  outline: 2px solid var(--lg-accent);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+/* blora-radio：隐藏 native input，视觉在 .blora-radio__dot */
+:is(.lg-page, .lg-scope) .blora-radio { color: var(--lg-fg); font-size: 14px; }
+:is(.lg-page, .lg-scope) .blora-radio__dot {
+  width: 18px;
+  height: 18px;
+  border: 1.5px solid var(--lg-fg-tertiary);
+  background: var(--lg-surface);
+  box-shadow: none;
+}
+:is(.lg-page, .lg-scope) .blora-radio:hover > input:not(:disabled) + .blora-radio__dot { border-color: var(--lg-fg-secondary); }
+:is(.lg-page, .lg-scope) .blora-radio > input:checked + .blora-radio__dot { border-color: var(--accent); }
+:is(.lg-page, .lg-scope) .blora-radio__dot::after { background: var(--accent); }
+:is(.lg-page, .lg-scope) .blora-radio > input:focus-visible + .blora-radio__dot {
+  outline: 2px solid var(--lg-accent);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+/* 表单：字段标签为次级小字；分组（fieldset）为 iOS 分组底；步骤条强调色 */
+:is(.lg-page, .lg-scope) .blora-field__label { color: var(--lg-fg-secondary); font-size: 12.5px; font-weight: 500; }
+:is(.lg-page, .lg-scope) .blora-field__help { color: var(--lg-fg-tertiary); font-size: 11.5px; }
+:is(.lg-page, .lg-scope) .blora-field__error { color: var(--lg-red-ink); }
+:is(.lg-page, .lg-scope) .blora-fieldset {
+  padding: 16px;
+  border: 0;
+  border-radius: 18px;
+  background: var(--lg-group-bg);
+}
+:is(.lg-page, .lg-scope) .blora-fieldset__legend {
+  float: left;
+  inline-size: 100%;
+  margin: 0;
+  padding: 0;
+  color: var(--lg-fg-secondary);
+  font-family: var(--lg-font);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+:is(.lg-page, .lg-scope) .blora-fieldset__description { color: var(--lg-fg-secondary); font-size: 12.5px; }
+:is(.lg-page, .lg-scope) .blora-step__icon { border: 0; background: var(--lg-chip-bg); color: var(--lg-fg-secondary); }
+:is(.lg-page, .lg-scope) .blora-step[data-state="active"] .blora-step__icon { background: var(--accent); color: var(--on-accent); box-shadow: none; }
+:is(.lg-page, .lg-scope) .blora-step[data-state="done"] .blora-step__icon { background: var(--lg-green); color: #fff; }
+:is(.lg-page, .lg-scope) .blora-step__line { background: var(--lg-divider); }
+:is(.lg-page, .lg-scope) .blora-step__title { color: var(--lg-fg); font-weight: 500; }
+:is(.lg-page, .lg-scope) .blora-spinner { border-color: var(--lg-chip-hover); border-top-color: var(--lg-accent); }
+
+/* 筛选条（.stats-filters：统计信息、项目工作、排行榜共用）：
+   分组底 + 顶部小标签 + 白色胶囊下拉；最后一项（重置 / 返回按钮）跟在行末 */
+:is(.lg-page, .lg-scope) .stats-filters {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 12px;
+  margin-block-end: 20px;
+  padding: 12px 14px 14px;
+  border: 0;
+  border-radius: 20px;
+  background: var(--lg-group-bg);
+}
+:is(.lg-page, .lg-scope) .stats-filter-group { display: flex; flex: 1 1 160px; flex-direction: column; gap: 6px; min-width: 0; }
+:is(.lg-page, .lg-scope) .stats-filter-group:last-child { flex: none; }
+:is(.lg-page, .lg-scope) .stats-filter-label { color: var(--lg-fg-secondary); font-size: 12px; font-weight: 600; }
+:is(.lg-page, .lg-scope) .stats-filters blora-select { display: block; width: 100%; }
+:is(.lg-page, .lg-scope) .stats-filters blora-select::part(trigger),
+:is(.lg-page, .lg-scope) .admin-filter-bar blora-select::part(trigger) {
+  box-sizing: border-box;
+  min-height: 40px;
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-surface);
+  line-height: 40px;
+  box-shadow: 0 0 0 1px var(--lg-glass-edge), 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+:is(.lg-page, .lg-scope) .stats-filters blora-select::part(trigger):hover,
+:is(.lg-page, .lg-scope) .admin-filter-bar blora-select::part(trigger):hover { background: var(--lg-card-bg-hover); }
+:is(.lg-page, .lg-scope) .stats-filters .blora-button { --blora-button-height: 40px; min-height: 40px; justify-self: start; }
+:is(.lg-page, .lg-scope) .stats-custom-range {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block-end: 16px;
+  padding: 10px 14px;
+  border-radius: 18px;
+  background: var(--lg-group-bg);
+}
+:is(.lg-page, .lg-scope) .stats-custom-range input[type="date"] { inline-size: auto; }
+@media (max-width: 640px) {
+  :is(.lg-page, .lg-scope) .stats-filters { flex-direction: column; align-items: stretch; }
+  :is(.lg-page, .lg-scope) .stats-filter-group,
+  :is(.lg-page, .lg-scope) .stats-filter-group:last-child { flex: 0 0 auto; inline-size: 100%; }
+}
+
+/* 旧版内容区：纸面，不是玻璃 */
+.lg-page .content-section {
+  position: relative;
+  padding: 20px 22px;
+  border: 0;
+  border-radius: 20px;
+  background: var(--sheet);
+  background-image: none;
+  box-shadow: var(--lg-shadow-card);
+  overflow-x: clip;
+  overflow-y: visible;
+}
+.lg-page .content-section:hover {
+  border-color: transparent;
+}
+.lg-page .content-section::before { content: none; }
+.lg-page .content-section + .content-section { margin-block-start: 20px; }
+.lg-page .section-header { margin-block-end: 18px; }
+.lg-page .section-header h2 {
+  margin: 0;
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+.lg-page .section-header p { color: var(--lg-fg-secondary); }
+
+/* Blora 卡片：纸面 */
+:is(.lg-page, .lg-scope) .blora-card {
+  border: 0;
+  border-radius: 18px;
+  background: var(--sheet-2);
+  background-image: none;
+  box-shadow: inset 0 0 0 .5px var(--line-strong);
+}
+:is(.lg-page, .lg-scope) .blora-card[data-variant="hover"]:hover { box-shadow: inset 0 0 0 .5px var(--line-strong); }
+
+/* 统计数字：Display 字形的大号数字，标签为次级小字 */
+:is(.lg-page, .lg-scope) .blora-stat { gap: 6px; }
+:is(.lg-page, .lg-scope) .blora-stat__label { color: var(--lg-fg-secondary); font-size: 12.5px; letter-spacing: 0; }
+:is(.lg-page, .lg-scope) .blora-stat__value {
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+:is(.lg-page, .lg-scope) .blora-stat__suffix { margin-inline-start: 4px; color: var(--lg-fg-secondary); font-size: 14px; font-weight: 500; letter-spacing: 0; }
+
+/* Keep the native checkbox (and Blora events); draw the optical thumb on its track. */
+:is(.lg-page, .lg-scope) .blora-switch__track {
+  --switch-track: oklch(.28 .02 var(--hue) / .20);
+  --switch-track-shadow: inset 0 1px 2px oklch(0 0 0 / .09);
+  --switch-thumb: #fff;
+  --switch-thumb-shadow: 0 2px 6px oklch(0 0 0 / .18), 0 0 0 .8px oklch(0 0 0 / .06);
+  --switch-glass-shadow: 0 6px 14px -2px oklch(0 0 0 / .13), 0 2px 5px -1px oklch(0 0 0 / .07);
+  width: 50px; height: 28px; border: 0; background: none;
+  touch-action: pan-y;
+}
+:root:is(.dark, [data-theme="dark"], [data-blora-color-scheme="dark"]) :is(.lg-page, .lg-scope) .blora-switch__track {
+  --switch-track: oklch(1 0 0 / .20);
+  --switch-track-shadow: inset 0 1px 2px oklch(0 0 0 / .28);
+  --switch-thumb: oklch(.97 .003 var(--hue));
+  --switch-thumb-shadow: 0 2px 7px oklch(0 0 0 / .40), 0 0 0 .8px oklch(0 0 0 / .16);
+  --switch-glass-shadow: 0 8px 18px -2px oklch(0 0 0 / .54), 0 2px 6px -1px oklch(0 0 0 / .36);
+}
+:is(.lg-page, .lg-scope) .blora-switch__track::before {
+  content: ""; position: absolute; inset: 3px 0; border-radius: 999px;
+  background: var(--switch-track); box-shadow: var(--switch-track-shadow);
+  transition: background-color .22s var(--ease-out); pointer-events: none;
+}
+:is(.lg-page, .lg-scope) .blora-switch > input:checked + .blora-switch__track { background: none; }
+:is(.lg-page, .lg-scope) .blora-switch > input:checked + .blora-switch__track:not([data-switch-preview="off"])::before,
+:is(.lg-page, .lg-scope) .blora-switch__track[data-switch-preview="on"]::before { background: var(--lg-accent); }
+:is(.lg-page, .lg-scope) .blora-switch > input + .blora-switch__track::after {
+  inset: -1px auto auto 0; width: 48px; height: 30px; border-radius: 999px;
+  transform: none; translate: -7.6px 0; scale: .6;
+  background: var(--switch-thumb); box-shadow: var(--switch-thumb-shadow);
+  pointer-events: none;
+  transition: translate .36s var(--glide), scale .28s var(--spring-soft), background-color .16s var(--ease-out), box-shadow .2s var(--ease-out);
+}
+:is(.lg-page, .lg-scope) .blora-switch > input:checked + .blora-switch__track::after { translate: 9.6px 0; }
+:is(.lg-page, .lg-scope) .blora-switch__track[data-switch-held] { z-index: 2; }
+:is(.lg-page, .lg-scope) .blora-switch > input + .blora-switch__track[data-switch-held]::after {
+  translate: var(--switch-drag-x, -7px) 0; scale: 1;
+  background: oklch(1 0 0 / .08);
+  box-shadow: inset 0 1px 1px oklch(1 0 0 / .58), inset 0 0 0 .5px oklch(1 0 0 / .32), var(--switch-glass-shadow);
+  -webkit-backdrop-filter: var(--switch-lens, saturate(1.12));
+  backdrop-filter: var(--switch-lens, saturate(1.12));
+}
+:is(.lg-page, .lg-scope) .blora-switch > input:checked + .blora-switch__track[data-switch-held]::after { translate: var(--switch-drag-x, 9px) 0; }
+:is(.lg-page, .lg-scope) .blora-switch > input + .blora-switch__track[data-switch-dragging]::after { transition-property: scale, background-color, box-shadow; }
+:is(.lg-page, .lg-scope) .blora-switch > input:focus-visible + .blora-switch__track { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+:is(.lg-page, .lg-scope) blora-switch[label] .blora-switch { color: var(--lg-fg); font-size: 14px; }
+
+/* 分页：当前页是强调色方块，其它项悬停用芯片底，没有描边光晕 */
+:is(.lg-page, .lg-scope) .blora-pagination__item {
+  border: 0;
+  border-radius: 10px;
+  color: var(--lg-fg);
+  background: transparent;
+  box-shadow: none;
+}
+:is(.lg-page, .lg-scope) .blora-pagination__item:hover:not([disabled]):not([aria-current="page"]) {
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg);
+  transform: none;
+}
+:is(.lg-page, .lg-scope) .blora-pagination__item[aria-current="page"],
+:is(.lg-page, .lg-scope) .blora-pagination__item[aria-current="page"]:hover:not([disabled]) {
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+  box-shadow: none;
+  transform: none;
+}
+:is(.lg-page, .lg-scope) .blora-pagination__item[disabled] { color: var(--lg-fg-tertiary); }
+:is(.lg-page, .lg-scope) .blora-pagination__ellipsis { color: var(--lg-fg-tertiary); }
+
+/* 滑块：轨道填充与拇指用强调色，沿用原生 range 配方 */
+:is(.lg-page, .lg-scope) .blora-slider__input {
+  height: 6px;
+  border: 0;
+  border-radius: var(--lg-radius-pill);
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--blora-slider-fill, 42%),
+    var(--lg-chip-hover) var(--blora-slider-fill, 42%),
+    var(--lg-chip-hover) 100%
+  );
+  accent-color: var(--accent);
+}
+:is(.lg-page, .lg-scope) .blora-slider__input::-webkit-slider-thumb {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--sheet);
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 1px 3px oklch(.28 .07 var(--hue) / .28);
+}
+:is(.lg-page, .lg-scope) .blora-slider__input::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--sheet);
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 1px 3px oklch(.28 .07 var(--hue) / .28);
+}
+:is(.lg-page, .lg-scope) .blora-slider__value { color: var(--lg-fg); }
+:is(.lg-page, .lg-scope) .blora-slider__tip {
+  background: var(--lg-tooltip-bg);
+  color: var(--lg-tooltip-fg);
+}
+
+/* 进度条：轨道芯片底，填充强调色 */
+:is(.lg-page, .lg-scope) .blora-progress__bar { background: var(--lg-chip-bg); }
+:is(.lg-page, .lg-scope) .blora-progress__fill { background: var(--accent); }
+:is(.lg-page, .lg-scope) .blora-progress__label { color: var(--lg-fg-secondary); }
+
+/* 组合控件：玻璃控件各自成形，改为留间距而不是焊接 */
+:is(.lg-page, .lg-scope) .blora-join { gap: 8px; }
+:is(.lg-page, .lg-scope) .blora-join > * { margin-inline-start: 0; }
+
+/* 时间选择面板：厚玻璃 */
+:is(.lg-page, .lg-scope) .blora-timepicker__panel {
+  isolation: isolate;
+  border: 0;
+  border-radius: 18px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+:is(.lg-page, .lg-scope) :is(.blora-datepicker__btn, .blora-timepicker__btn) {
+  color: var(--lg-fg-tertiary);
+  background: transparent;
+  border-radius: 8px;
+}
+:is(.lg-page, .lg-scope) :is(.blora-datepicker__btn, .blora-timepicker__btn):hover {
+  color: var(--lg-accent);
+  background: var(--lg-chip-bg);
+}
+:is(.lg-page, .lg-scope) .blora-datepicker__cell:hover { background: var(--lg-chip-bg); }
+:is(.lg-page, .lg-scope) .blora-datepicker__cell[data-today] { color: var(--accent); }
+:is(.lg-page, .lg-scope) .blora-datepicker__cell[data-today]::after { background: var(--accent); }
+:is(.lg-page, .lg-scope) .blora-datepicker__cell[data-selected] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+/* 旧版弹窗（.modal-content 由 blora-dialog.js 适配器托管，组件面板透明）：
+   内容层本身改成玻璃面板；同时关闭 ::part(panel) 的模糊与透镜，避免内外双层嵌套 */
+blora-dialog.lg-scope[data-legacy-prepared="true"]::part(panel),
+blora-dialog.lg-scope:has(> .modal-content)::part(panel) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 0;
+}
+blora-dialog.lg-scope > .modal-content {
+  isolation: isolate;
+  border: 0;
+  border-radius: 32px;
+  background: var(--g-tint-menu);
+  background-image: none;
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  color: var(--lg-fg);
+  transition: opacity .2s var(--ease-out), scale .5s var(--spring-soft);
+}
+@starting-style { blora-dialog.lg-scope[open] > .modal-content { opacity: 0; scale: .9; } }
+blora-dialog.lg-scope > .modal-content .modal-header h3 {
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+blora-dialog.lg-scope > .modal-content .modal-close {
+  --blora-button-height: 30px;
+  inline-size: 30px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+  transition: background-color var(--lg-dur-fast) var(--lg-ease), transform var(--lg-dur) var(--lg-ease);
+}
+blora-dialog.lg-scope > .modal-content .modal-close:hover { background: var(--lg-chip-hover); color: var(--lg-fg); transform: rotate(90deg); }
+
+/* 对话框：晶液玻璃面板。遮罩只有淡色，没有 blur（blur 会变成 backdrop root）。 */
+blora-dialog.lg-scope::part(backdrop) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+blora-dialog.lg-scope::part(panel) {
+  isolation: isolate;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 32px;
+  background: var(--g-tint-menu);
+  background-image: none;
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  transition: opacity .2s var(--ease-out), scale .5s var(--spring-soft);
+}
+@starting-style { blora-dialog.lg-scope[open]::part(panel) { opacity: 0; scale: .9; } }
+blora-dialog.lg-scope::part(header) { padding: 22px 24px 16px 26px; }
+blora-dialog.lg-scope::part(title) {
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+blora-dialog.lg-scope::part(close-button) {
+  inline-size: 30px;
+  block-size: 30px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+  transition: background-color var(--lg-dur-fast) var(--lg-ease), color var(--lg-dur-fast) var(--lg-ease), transform var(--lg-dur) var(--lg-ease);
+}
+blora-dialog.lg-scope::part(close-button):hover { background: var(--lg-chip-hover); color: var(--lg-fg); transform: rotate(90deg); }
+blora-dialog.lg-scope::part(close-button):focus-visible { outline: 2px solid var(--lg-accent); outline-offset: 2px; }
+blora-dialog.lg-scope::part(body) { padding: 20px 26px; color: var(--lg-fg); font-size: 13.5px; }
+blora-dialog.lg-scope::part(footer) { padding: 14px 24px 22px; }
+/* 旧版弹窗里的表单字段 / Blora 下拉与输入框同宽 */
+blora-dialog.lg-scope .form-group > blora-select,
+blora-dialog.lg-scope .form-group > .input,
+blora-dialog.lg-scope .form-group > .blora-input { box-sizing: border-box; inline-size: 100%; }
+blora-dialog.lg-scope .form-group > blora-select { display: block; }
+blora-dialog.lg-scope > [slot="footer"] { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+blora-dialog.lg-scope > [slot="footer"] .blora-button { --blora-button-height: 36px; min-height: 36px; min-inline-size: 76px; padding-inline: 18px; }
+/* Dialog.confirm / alert 生成的提示框：标题加粗一行，说明为次级色 */
+blora-dialog.lg-scope[id^="blora-dialog-"] > div:not([slot]) { color: var(--lg-fg-secondary); line-height: 1.6; }
+blora-dialog.lg-scope[id^="blora-dialog-"] > div:not([slot]) > strong:first-child { display: inline-block; margin-block-end: 2px; color: var(--lg-fg); font-size: 15px; font-weight: 600; }
+
+/* ---------- 6. 壳层：侧栏为悬浮玻璃面板（macOS 26 侧栏），选中态中性 ---------- */
+.blora-page .app-container,
+.blora-page .main-content {
+  overflow-x: clip;
+  overflow-y: visible;
+}
+
+/* 表格只横向滑。overflow-x:auto 且 overflow-y 为 visible 时，Y 会算成 auto，
+   每个表/区块都会变成一条竖向滚动条，把整页手势吃掉。 */
+:is(.lg-page, .lg-scope) :is(
+  .table-scroll,
+  .table-wrap,
+  .table-wrapper,
+  .blora-table-wrap,
+  .users-table,
+  .models-table,
+  .usage-table-wrap,
+  .usage-detail-table,
+  .multi-stats-combination-table-wrap,
+  .stats-table-card > div
+),
+.blora-page #usageLogsList {
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
+}
+:is(.lg-page, .lg-scope) [style*="overflow-x:auto"],
+:is(.lg-page, .lg-scope) [style*="overflow-x: auto"] {
+  overflow-y: hidden;
+}
+.blora-page .content-header {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.blora-page .content-header h1 {
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 34px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.012em;
+}
+.blora-page .mobile-topbar {
+  isolation: isolate;
+  background: var(--g-tint-bar);
+  border: 0;
+  box-shadow: var(--g-depth), var(--shadow-float);
+  -webkit-backdrop-filter: var(--g-fallback);
+  backdrop-filter: var(--lens, var(--g-fallback));
+}
+.blora-page .content-header .theme-toggle .blora-button,
+.blora-page .mobile-topbar #themeToggleMobile {
+  --blora-button-radius: 50%;
+  --blora-button-bg: transparent;
+  --blora-button-fg: var(--text);
+  --blora-button-bd: transparent;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--text);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+  transition: background .15s, scale .3s var(--spring);
+}
+.blora-page .content-header .theme-toggle .blora-button:hover,
+.blora-page .mobile-topbar #themeToggleMobile:hover {
+  --blora-button-bg: var(--hover);
+  background: var(--hover);
+  color: var(--text);
+  transform: none;
+  scale: 1.08;
+  box-shadow: none;
+}
+.blora-page .content-header .theme-toggle .blora-button:active,
+.blora-page .mobile-topbar #themeToggleMobile:active { transform: none; scale: .94; }
+.blora-page .mobile-hamburger {
+  transition: background .15s, scale .3s var(--spring);
+}
+.blora-page .mobile-hamburger:active { scale: .9; }
+
+@media (min-width: 641px) {
+  .blora-page .app-container > .sidebar {
+    isolation: isolate;
+    top: var(--lg-shell-gap);
+    bottom: var(--lg-shell-gap);
+    left: var(--lg-shell-gap);
+    z-index: 30;
+    width: calc(15.5rem - 2 * var(--lg-shell-gap));
+    height: auto;
+    overflow: hidden;
+    border: 0;
+    border-radius: 28px;
+    background: var(--g-tint-bar);
+    background-image: none;
+    -webkit-backdrop-filter: var(--g-fallback);
+    backdrop-filter: var(--lens, var(--g-fallback));
+    box-shadow: var(--g-depth), var(--shadow-float);
+  }
+}
+@media (min-width: 641px) and (max-width: 834px) {
+  .blora-page .app-container > .sidebar { width: calc(4.375rem - 2 * var(--lg-shell-gap)); }
+  /* 窄侧栏只留图标；文字视觉隐藏但保留为链接的可访问名称 */
+  .blora-page .sidebar .business-nav-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .blora-page .sidebar .blora-sidebar-nav__group-label { display: none; }
+  .blora-page .sidebar .business-sidebar-navigation { padding-inline: 6px; }
+  .blora-page .sidebar .business-sidebar-navigation .blora-sidebar-nav__link { justify-content: center; padding-inline: 0; }
+}
+.blora-page .sidebar-header,
+.blora-page .sidebar-footer { border-color: var(--lg-divider); }
+.blora-page .sidebar-header { border-bottom-color: transparent; }
+.blora-page .sidebar-header h2 { color: var(--lg-fg); font-family: var(--lg-font-display); font-weight: 650; letter-spacing: -0.01em; }
+.blora-page .business-sidebar-navigation .blora-sidebar-nav__group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.blora-page .business-sidebar-navigation .blora-sidebar-nav__link {
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  color: var(--text);
+  font-family: var(--lg-font);
+  font-size: 13px;
+  font-weight: 450;
+  transition: background .15s, scale .3s var(--spring), color .2s;
+}
+.blora-page .business-sidebar-navigation .blora-sidebar-nav__link:not([aria-current="page"]):hover { background: var(--hover); color: var(--text); }
+.blora-page .business-sidebar-navigation .blora-sidebar-nav__link:active { scale: .97; }
+.blora-page .business-sidebar-navigation .blora-sidebar-nav__link[aria-current="page"] {
+  background: none;
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: none;
+}
+.blora-page .business-sidebar-navigation .blora-sidebar-nav__link:focus-visible { outline: 2px solid var(--lg-accent); outline-offset: -2px; }
+.blora-page .business-sidebar-navigation .blora-sidebar-nav__group-label {
+  color: var(--lg-fg-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+.blora-page .sidebar-footer .user-info span { color: var(--lg-fg); }
+
+@media (max-width: 640px) {
+  .blora-page .mobile-topbar {
+    border-bottom: 0;
+    background: var(--g-tint-bar);
+    -webkit-backdrop-filter: var(--g-fallback);
+    backdrop-filter: var(--lens, var(--g-fallback));
+    box-shadow: var(--g-depth), var(--shadow-float);
+  }
+  /* 移动端顶栏已有标题和主题按钮，不再重复一排大标题 */
+  body.blora-page .content-header { display: none; }
+  .blora-page .sidebar {
+    transition: transform .45s var(--spring-soft);
+  }
+}
+
+/* ---------- 6b. 管理后台通用组件：统计瓷片、筛选条、表格、分页 ---------- */
+:is(.lg-page, .lg-scope) .admin-stat-cards { gap: 12px; margin-block-end: 18px; }
+:is(.lg-page, .lg-scope) .admin-stat-card {
+  padding: 16px 18px;
+  border: 1px solid var(--lg-glass-border);
+  border-radius: var(--lg-radius-card);
+  background-color: var(--lg-card-bg);
+  background-image: var(--lg-sheen);
+  box-shadow: var(--lg-rim), var(--lg-shadow-card);
+  transition: background-color var(--lg-dur-fast) var(--lg-ease), border-color var(--lg-dur-fast) var(--lg-ease), box-shadow var(--lg-dur-fast) var(--lg-ease);
+}
+:is(.lg-page, .lg-scope) .admin-stat-card:hover {
+  border-color: var(--lg-glass-border-strong);
+  background-color: var(--lg-card-bg-hover);
+  box-shadow: var(--lg-rim), var(--lg-shadow-card-hover);
+}
+:is(.lg-page, .lg-scope) .admin-stat-card-clickable.active {
+  border-color: var(--lg-accent);
+  background-color: var(--lg-accent-tint);
+  box-shadow: var(--lg-rim), 0 0 0 1px var(--lg-accent);
+}
+:is(.lg-page, .lg-scope) .admin-stat-card-icon {
+  border: 0;
+  border-radius: 12px;
+  background: var(--lg-chip-bg);
+  color: var(--lg-fg-secondary);
+}
+:is(.lg-page, .lg-scope) .admin-stat-card-icon.blue { background: var(--lg-accent-tint); color: var(--lg-accent-ink); }
+:is(.lg-page, .lg-scope) .admin-stat-card-icon.green { background: color-mix(in srgb, var(--lg-green) 16%, transparent); color: var(--lg-green-ink); }
+:is(.lg-page, .lg-scope) .admin-stat-card-icon.amber { background: color-mix(in srgb, var(--lg-orange) 16%, transparent); color: var(--lg-orange-ink); }
+:is(.lg-page, .lg-scope) .admin-stat-card-icon.purple { background: color-mix(in srgb, var(--lg-purple) 16%, transparent); color: var(--lg-purple-ink); }
+:is(.lg-page, .lg-scope) .admin-stat-card-icon.rose { background: color-mix(in srgb, var(--lg-pink) 16%, transparent); color: var(--lg-pink-ink); }
+:is(.lg-page, .lg-scope) .admin-stat-card-icon svg { stroke: currentColor; }
+:is(.lg-page, .lg-scope) .admin-stat-card-value {
+  color: var(--lg-fg);
+  font-family: var(--lg-font-display);
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+:is(.lg-page, .lg-scope) .admin-stat-card-label { color: var(--lg-fg-secondary); font-size: 12px; }
+
+:is(.lg-page, .lg-scope) .admin-filter-bar {
+  gap: 10px;
+  margin-block-end: 16px;
+  padding: 8px;
+  border-radius: 20px;
+  background: var(--lg-group-bg);
+}
+:is(.lg-page, .lg-scope) .admin-filter-bar > .input,
+:is(.lg-page, .lg-scope) .admin-filter-bar > input {
+  min-height: 40px;
+  padding-block: 0;
+  border-radius: var(--lg-radius-pill);
+  background: var(--lg-surface);
+  box-shadow: 0 0 0 1px var(--lg-glass-edge);
+}
+:is(.lg-page, .lg-scope) .admin-filter-bar > .blora-button { --blora-button-height: 40px; min-height: 40px; }
+:is(.lg-page, .lg-scope) .admin-filter-bar .filter-info { color: var(--lg-fg-secondary); font-size: 12.5px; }
+
+:is(.lg-page, .lg-scope) .users-table,
+:is(.lg-page, .lg-scope) .models-table,
+:is(.lg-page, .lg-scope) .table-scroll {
+  border: 0;
+  border-radius: 20px;
+  background: var(--sheet);
+  box-shadow: var(--lg-shadow-card);
+}
+:is(.lg-page, .lg-scope) :is(.users-table, .models-table) table { border-collapse: separate; border-spacing: 0; }
+:is(.lg-page, .lg-scope) :is(.users-table, .models-table) th {
+  border-bottom: 1px solid var(--lg-divider);
+  background: var(--lg-group-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+:is(.lg-page, .lg-scope) :is(.users-table, .models-table) td {
+  border-bottom: 1px solid var(--lg-divider);
+  color: var(--lg-fg);
+}
+:is(.lg-page, .lg-scope) :is(.users-table, .models-table) tbody tr:last-child td { border-bottom: 0; }
+:is(.lg-page, .lg-scope) :is(.users-table, .models-table) tbody tr:hover { background: var(--lg-group-bg); }
+:is(.lg-page, .lg-scope) :is(.users-table, .models-table) :is(.cell-actions, .cell-actions-cell) .blora-button { --blora-button-height: 30px; min-height: 30px; }
+
+:is(.lg-page, .lg-scope) .admin-pagination { display: flex; align-items: center; gap: 10px; justify-content: flex-end; }
+:is(.lg-page, .lg-scope) .admin-pagination-summary { color: var(--lg-fg-secondary); font-size: 12.5px; }
+
+/* ---------- 7. 无障碍与降级（含用户性能开关） ---------- */
+:root[data-translucency="off"] {
+  --g-tint: oklch(.975 .006 var(--hue));
+  --g-tint-unfocused: oklch(.96 .008 var(--hue));
+  --g-tint-bar: oklch(.985 .004 var(--hue));
+  --g-tint-menu: oklch(.992 .003 var(--hue));
+  --g-tint-clear: oklch(.975 .005 var(--hue));
+  --g-fallback: none;
+  --g-fallback-menu: none;
+  --g-fallback-clear: none;
+}
+:root[data-translucency="off"]:is(.dark, [data-theme="dark"], [data-blora-color-scheme="dark"]) {
+  --g-tint: oklch(.22 .012 var(--hue));
+  --g-tint-unfocused: oklch(.24 .012 var(--hue));
+  --g-tint-bar: oklch(.24 .012 var(--hue));
+  --g-tint-menu: oklch(.25 .012 var(--hue));
+  --g-tint-clear: oklch(.24 .012 var(--hue));
+}
+:root[data-translucency="off"] :is(.lg-glass, .lg-glass-pill, .blora-page .app-container > .sidebar, .blora-page .mobile-topbar, .blora-dropdown__menu, .blora-select__popup, .blora-tooltip__bubble, .blora-popover__panel, .blora-datepicker__panel, .blora-timepicker__panel, .app-toast, blora-dialog.lg-scope > .modal-content, blora-dialog.lg-scope::part(panel), blora-drawer.lg-scope::part(panel), blora-drawer.mobile-sidebar-drawer::part(panel), .trace-report-dialog, #scriptAiModelPickerOverlay > [role="dialog"], .script-ai-model-picker, .store-header, .store-modal, .usage-card, .admin-library-manager-panel, .cr-pn-card.is-active, .cr-pn-bubble, .auth-card, .login-card, .pi-card, .oc-card, .setup-card, .purchase-card, .plain-card, .showcase-nav, .data-nav) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+:root[data-reduce-motion="true"] .lg-wallpaper,
+:root[data-reduce-motion="true"] [data-ind-ready] > :is(.indicator, .blora-segmented__indicator, .blora-tabs__indicator),
+:root[data-reduce-motion="true"] :is(.blora-button, .blora-tag, .blora-segmented__item, .blora-tabs__tab, .toast-close, .app-toast, .blora-dropdown__menu, .blora-popover__panel, .blora-datepicker__panel, blora-dialog.lg-scope::part(panel), blora-dialog.lg-scope > .modal-content, .trace-report-dialog, #scriptAiModelPickerOverlay > [role="dialog"], .script-ai-model-picker, .settings-category-card) {
+  transition: none !important;
+  animation: none !important;
+}
+:root[data-reduce-motion="true"] .lg-page.page.active,
+:root[data-reduce-motion="true"] :is(.aml-skeleton, .blora-skeleton, [aria-busy="true"] .skeleton),
+:root[data-reduce-motion="true"] :is(.status-chip[data-status="pending"] i, .blora-badge[data-pulse], .blora-progress__bar::after, .progress i::after, .cr-pn-hero-gradient, .cr-pn-hero-blob) {
+  animation: none !important;
+}
+:root[data-reduce-motion="true"] :is(.blora-button, .blora-tag, .blora-tabs__tab, .settings-category-card):active:not(:disabled) {
+  transform: none !important;
+  scale: none !important;
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --g-tint: var(--sheet); --g-tint-bar: var(--sheet); --g-tint-menu: var(--sheet);
+    --g-fallback: none; --g-fallback-menu: none; --g-fallback-clear: none;
+  }
+  .lg-glass, .lg-glass-pill, .lg-wallpaper { -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root { --g-tint: oklch(.99 .006 var(--hue) / .92); --g-tint-bar: oklch(.99 .006 var(--hue) / .94); --g-tint-menu: oklch(.99 .005 var(--hue) / .97); }
+  :root.dark, :root[data-theme="dark"], :root[data-blora-color-scheme="dark"] {
+    --g-tint: oklch(.2 .015 var(--hue) / .94); --g-tint-bar: oklch(.22 .015 var(--hue) / .96); --g-tint-menu: oklch(.23 .015 var(--hue) / .97);
+  }
+}
+@media (prefers-contrast: more) {
+  :root { --line: oklch(.2 .03 var(--hue) / .2); --line-strong: oklch(.2 .03 var(--hue) / .32); --text-2: oklch(.2 .02 var(--hue) / .78); }
+  :root.dark, :root[data-theme="dark"], :root[data-blora-color-scheme="dark"] {
+    --line: oklch(1 0 0 / .24); --line-strong: oklch(1 0 0 / .36); --text-2: oklch(.97 .004 var(--hue) / .78);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lg-wallpaper { transition: none; }
+  :is(.lg-page, .lg-scope) .blora-button:active:not(:disabled) { transform: none; scale: none; }
+  .lg-page.page.active,
+  .lg-scope .auth-card,
+  .lg-scope .setup-card,
+  .lg-scope .pi-card,
+  .lg-scope .oc-card,
+  .lg-scope .purchase-card { animation: none; }
+}
+
+/* 日期选择面板、移动端抽屉：晶液菜单/面板 */
+:is(.lg-page, .lg-scope) .blora-datepicker__panel,
+.blora-datepicker__panel {
+  isolation: isolate;
+  border: 0;
+  border-radius: 18px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+blora-drawer.lg-scope::part(panel),
+blora-drawer.mobile-sidebar-drawer::part(panel) {
+  isolation: isolate;
+  border: 0;
+  border-radius: 0 28px 28px 0;
+  background: var(--g-tint);
+  -webkit-backdrop-filter: var(--g-fallback);
+  backdrop-filter: var(--lens, var(--g-fallback));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+blora-drawer.lg-scope::part(backdrop),
+blora-drawer.mobile-sidebar-drawer::part(backdrop) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--lg-scrim);
+}
+
+/* 弹出层、命令面板、旧 modal：玻璃给面板，遮罩不磨砂 */
+:is(.lg-page, .lg-scope) .blora-popover__panel,
+.blora-popover__panel {
+  isolation: isolate;
+  border: 0;
+  border-radius: 18px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+blora-command[data-overlay],
+blora-command[open] {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--lg-scrim);
+}
+:is(.lg-page, .lg-scope) :is(.blora-command, .blora-cmdk),
+.blora-command, .blora-cmdk {
+  isolation: isolate;
+  border: 0;
+  border-radius: 28px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+:is(.lg-page, .lg-scope) .blora-table [data-frozen],
+:is(.lg-page, .lg-scope) .blora-table th[data-sticky],
+:is(.lg-page, .lg-scope) .blora-table td[data-sticky] {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--sheet);
+}
+.blora-page .sidebar-overlay.active,
+:is(.lg-page, .lg-scope) :is(.modal, .sidebar-overlay, .store-modal-mask, .pg-overlay) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+:is(.lg-page, .lg-scope) .topnav,
+.lg-scope .topnav {
+  isolation: isolate;
+  border: 0;
+  background: var(--g-tint-bar);
+  -webkit-backdrop-filter: var(--g-fallback);
+  backdrop-filter: var(--lens, var(--g-fallback));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+.lg-scope .data-nav,
+.lg-scope .showcase-nav {
+  isolation: isolate;
+  border: 0;
+  border-bottom: 0;
+  background: var(--g-tint-bar);
+  -webkit-backdrop-filter: var(--g-fallback);
+  backdrop-filter: var(--lens, var(--g-fallback));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+.lg-scope .plain-card {
+  isolation: isolate;
+  border: 0;
+  border-radius: 32px;
+  background: var(--g-tint-menu);
+  background-image: none;
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+.lg-scope .feature-card,
+.lg-scope .highlight-visual,
+.lg-scope .metric-card,
+.lg-scope .table-wrap {
+  background: var(--sheet);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: var(--lg-shadow-card);
+}
+.lg-scope .theme-toggle button {
+  background: var(--field);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border: 0;
+  box-shadow: var(--lg-shadow-control);
+}
+
+/* ---------- 8. 挂在 body 下的浮层（不在 .lg-page 内，按类名直接换皮） ---------- */
+/* 模型库 Key 气泡菜单：厚玻璃浮层，条目圆角悬停 */
+.library-key-bubble-menu {
+  isolation: isolate;
+  border: 0;
+  border-radius: 18px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  color: var(--lg-fg);
+}
+.library-key-bubble-menu .expand-dropdown-divider { background: var(--lg-divider); opacity: 1; }
+.library-key-bubble-menu .library-key-bubble-item { border-radius: var(--lg-radius-item); color: var(--lg-fg); }
+.library-key-bubble-menu .library-key-bubble-item:hover,
+.library-key-bubble-menu .library-key-bubble-item.active { background: var(--lg-chip-bg); }
+.library-key-bubble-menu .library-key-bubble-dot { box-shadow: 0 0 0 1px var(--lg-glass-edge); }
+
+/* 供应商页标签分配下拉：厚玻璃浮层 */
+.provider-tag-assign-dropdown {
+  isolation: isolate;
+  border: 0;
+  border-radius: 18px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  color: var(--lg-fg);
+}
+.provider-tag-assign-dropdown :is(.provider-tag-assign-item, .provider-tag-assign-empty) { color: var(--lg-fg-secondary); border-radius: var(--lg-radius-item); }
+.provider-tag-assign-dropdown .provider-tag-assign-item:hover { background: var(--lg-chip-bg); color: var(--lg-fg); }
+
+/* 跟踪报告全屏浮层（模型库「未查看的跟踪报告」） */
+.trace-report-modal { background: var(--lg-scrim); }
+.trace-report-dialog {
+  isolation: isolate;
+  border: 0;
+  border-radius: 32px;
+  background: var(--g-tint-menu);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  color: var(--lg-fg);
+  transition: opacity .2s var(--ease-out), scale .5s var(--spring-soft);
+}
+@starting-style { .trace-report-dialog { opacity: 0; scale: .9; } }
+.trace-report-dialog-head h3 { color: var(--lg-fg); font-family: var(--lg-font-display); font-size: 18px; font-weight: 650; letter-spacing: -0.02em; }
+.trace-report-dialog > p { color: var(--lg-fg-secondary); }
+.trace-report-table-wrap table { border-collapse: separate; border-spacing: 0; }
+.trace-report-table-wrap th {
+  border-bottom: 1px solid var(--lg-divider);
+  background: var(--lg-group-bg);
+  color: var(--lg-fg-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.trace-report-table-wrap td { border-bottom: 1px solid var(--lg-divider); color: var(--lg-fg); }
+.trace-report-table-wrap tr:last-child td { border-bottom: 0; }
+
+/* 管理后台脚本「AI 辅助模型」选择浮层 */
+#scriptAiModelPickerOverlay,
+.script-ai-model-picker-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10050;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--lg-scrim);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+#scriptAiModelPickerOverlay > [role="dialog"],
+.script-ai-model-picker {
+  isolation: isolate;
+  width: min(560px, 100%);
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  border: 0;
+  border-radius: 32px;
+  background: var(--g-tint-menu);
+  color: var(--lg-fg);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  transition: opacity .2s var(--ease-out), scale .5s var(--spring-soft);
+}
+@starting-style {
+  #scriptAiModelPickerOverlay > [role="dialog"],
+  .script-ai-model-picker { opacity: 0; scale: .9; }
+}
+.script-ai-model-picker-head,
+.script-ai-model-picker-search,
+.script-ai-model-picker-foot {
+  padding: 16px 18px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--lg-divider);
+  color: var(--lg-fg);
+}
+.script-ai-model-picker-search { padding: 12px 18px; }
+.script-ai-model-picker-foot {
+  border-bottom: 0;
+  border-top: 1px solid var(--lg-divider);
+  padding: 12px 18px;
+  flex-wrap: wrap;
+}
+.script-ai-model-picker-title { font-weight: 600; font-size: 15px; }
+.script-ai-model-picker-desc,
+.script-ai-model-picker-current { font-size: 12px; color: var(--lg-fg-secondary); }
+.script-ai-model-picker-list { padding: 0 10px 12px; overflow-y: auto; flex: 1; min-height: 200px; max-height: 50vh; }
+
+/* ---------- 晶液 toast（抄 liquid.css .toast-stack / .app-toast） ---------- */
+.toast-stack {
+  position: fixed;
+  top: max(62px, env(safe-area-inset-top, 0px));
+  right: max(14px, env(safe-area-inset-right, 0px));
+  z-index: 10050;
+  width: min(352px, calc(100vw - 28px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+}
+.app-toast {
+  pointer-events: auto;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  isolation: isolate;
+  position: relative;
+  padding: 12px 12px 12px 14px;
+  gap: 12px;
+  border-radius: 22px;
+  border: 0;
+  background: var(--g-tint-menu);
+  color: var(--text);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+  transition: opacity .2s, translate .5s var(--spring-soft), scale .5s var(--spring-soft);
+}
+@starting-style { .app-toast { opacity: 0; translate: 40px 0; scale: .96; } }
+.app-toast.leaving { opacity: 0; translate: 30px 0; scale: .96; }
+.toast-symbol {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  color: #fff;
+  background: linear-gradient(180deg, oklch(.72 .16 152), oklch(.6 .15 152));
+  box-shadow: inset 0 1px 1px oklch(1 0 0 / .45), 0 3px 8px -2px oklch(.6 .15 152 / .6);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.app-toast[data-kind="error"] .toast-symbol {
+  background: linear-gradient(180deg, oklch(.7 .19 25), oklch(.58 .2 25));
+  box-shadow: inset 0 1px 1px oklch(1 0 0 / .45), 0 3px 8px -2px oklch(.58 .2 25 / .6);
+}
+.app-toast[data-kind="info"] .toast-symbol {
+  background: linear-gradient(180deg, var(--accent-hi), var(--accent));
+  box-shadow: inset 0 1px 1px oklch(1 0 0 / .45), 0 3px 8px -2px color-mix(in oklch, var(--accent) 60%, transparent);
+}
+.app-toast[data-kind="warning"] .toast-symbol {
+  background: linear-gradient(180deg, oklch(.82 .15 80), oklch(.7 .15 70));
+  box-shadow: inset 0 1px 1px oklch(1 0 0 / .45), 0 3px 8px -2px oklch(.7 .15 70 / .6);
+}
+.toast-symbol .ico { width: 16px; height: 16px; stroke-width: 2.2; }
+.toast-body { min-width: 0; }
+.toast-body strong { display: block; font: 650 13.5px var(--font-display); color: var(--text); letter-spacing: -.2px; }
+.toast-body p { margin: 2px 0 0; font-size: 12.5px; color: var(--text-2); line-height: 1.45; }
+.toast-close {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  color: var(--text-3);
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+.toast-close:hover { background: var(--hover); color: var(--text); }
+.toast-close .ico { width: 14px; height: 14px; }
+
+/* 公开页悬浮导航：掀掉 vendor ::before 的 blur(20px)，胶囊透镜 */
+.lg-scope blora-navbar.public-navbar,
+blora-navbar.public-navbar { background: transparent; }
+.lg-scope blora-navbar.public-navbar > .blora-navbar,
+blora-navbar.public-navbar > .blora-navbar,
+.lg-scope .public-navbar .blora-navbar[data-variant="floating"] {
+  isolation: isolate;
+  border: 0;
+  background: var(--g-tint-bar);
+  -webkit-backdrop-filter: var(--g-fallback);
+  backdrop-filter: var(--lens, var(--g-fallback));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+.lg-scope .blora-navbar::before,
+blora-navbar.public-navbar .blora-navbar::before {
+  display: none !important;
+  content: none !important;
+  background: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* Playground 右键菜单：菜单玻璃 */
+.lg-scope .pg-context-menu,
+.pg-context-menu {
+  isolation: isolate;
+  border: 0;
+  border-radius: 18px;
+  padding: 6px;
+  background: var(--g-tint-menu);
+  color: var(--text);
+  -webkit-backdrop-filter: var(--g-fallback-menu);
+  backdrop-filter: var(--lens, var(--g-fallback-menu));
+  box-shadow: var(--g-depth), var(--shadow-float);
+}
+.lg-scope .pg-context-menu-item { border-radius: 12px; color: var(--text); }
+.lg-scope .pg-context-menu-item:hover { background: var(--hover); }
+.lg-scope .pg-context-menu-item svg { color: var(--text-2); }
+.lg-scope .pg-context-menu-separator { background: var(--line-strong); }
+.lg-scope .pg-thinking-controls blora-switch { flex: none; }
+.lg-scope .pg-context-menu,
+.pg-context-menu {
+  transition: opacity .16s var(--ease-out), scale .38s var(--spring-soft);
+}
+@starting-style { .lg-scope .pg-context-menu, .pg-context-menu { opacity: 0; scale: .9; } }
+
+/* ---------- 8. 晶液动效补全（liquid.css .btn / .menu / .window-dialog / .app-window） ---------- */
+@keyframes liquid-pulse { 50% { opacity: .3; scale: .7; } }
+@keyframes liquid-sheen { from { background-position: 150% 0; } to { background-position: -50% 0; } }
+@keyframes liquid-blink { 50% { opacity: 0; } }
+@keyframes lg-sheet-in {
+  from { opacity: 0; translate: 0 8px; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+/* Avoid opacity/translate animation on .lg-page.page.active: opacity < 1
+ * creates a CSS Backdrop Root that blocks glass panels from sampling the
+ * wallpaper until the animation finishes. */
+.lg-page.page.active {
+  animation: none;
+}
+:is(.lg-page, .lg-scope) blora-select::part(popup) {
+  transition: opacity .16s var(--ease-out), scale .38s var(--spring-soft), box-shadow .2s var(--ease-out);
+}
+:is(.lg-page, .lg-scope) .blora-popover__panel,
+.blora-popover__panel,
+:is(.lg-page, .lg-scope) .blora-datepicker__panel,
+.blora-datepicker__panel {
+  transition: opacity .16s var(--ease-out), scale .38s var(--spring-soft);
+}
+@starting-style {
+  :is(.lg-page, .lg-scope) .blora-popover__panel,
+  .blora-popover__panel,
+  :is(.lg-page, .lg-scope) .blora-datepicker__panel,
+  .blora-datepicker__panel { opacity: 0; scale: .9; }
+}
+:is(.lg-page, .lg-scope) :is(.blora-command, .blora-cmdk),
+.blora-command, .blora-cmdk {
+  transition: opacity .2s var(--ease-out), scale .5s var(--spring-soft);
+}
+@starting-style {
+  :is(.lg-page, .lg-scope) :is(.blora-command, .blora-cmdk),
+  .blora-command, .blora-cmdk { opacity: 0; scale: .9; }
+}
+blora-drawer.lg-scope::part(panel),
+blora-drawer.mobile-sidebar-drawer::part(panel) {
+  transition: translate .45s var(--spring-soft), opacity .2s var(--ease-out);
+}
+:is(.lg-page, .lg-scope) input[type="checkbox"]:not(.blora-switch > input),
+:is(.lg-page, .lg-scope) .aml-check input {
+  transition: background .15s, box-shadow .15s, scale .3s var(--spring);
+}
+:is(.lg-page, .lg-scope) input[type="checkbox"]:not(.blora-switch > input):active,
+:is(.lg-page, .lg-scope) .aml-check input:active { scale: .85; }
+:is(.lg-page, .lg-scope) :is(.aml-skeleton, .blora-skeleton, [aria-busy="true"] .skeleton) {
+  background-size: 200% 100%;
+  animation: liquid-sheen 1.5s linear infinite;
+}
+.lg-scope :is(.auth-card, .login-card, .setup-card, .pi-card, .oc-card, .purchase-card) {
+  transition: opacity .22s var(--ease-out), scale .45s var(--spring-soft);
+}
+@starting-style {
+  .lg-scope :is(.auth-card, .login-card, .setup-card, .pi-card, .oc-card, .purchase-card) {
+    opacity: 0;
+    scale: .965;
+  }
+}
+
+/* 图标钮 / 关闭 / 标签：抄 liquid.css .topbar-icon / .wc / .launcher-item */
+:is(.lg-page, .lg-scope) .blora-button[data-icon]:active:not(:disabled),
+:is(.lg-page, .lg-scope) .blora-button[data-size="icon"]:active:not(:disabled),
+:is(.lg-page, .lg-scope) .blora-button.btn-icon:active:not(:disabled),
+:is(.lg-page, .lg-scope) .blora-icon-button:active:not(:disabled) { scale: .9; }
+:is(.lg-page, .lg-scope) .blora-tag {
+  transition: background .15s, color .15s, scale .3s var(--spring);
+}
+:is(.lg-page, .lg-scope) .blora-tag:active { scale: .94; }
+:is(.lg-page, .lg-scope) .blora-segmented__item {
+  transition: color .2s, scale .3s var(--spring);
+}
+:is(.lg-page, .lg-scope) .blora-tabs__tab {
+  transition: color .2s, background .15s, scale .3s var(--spring);
+}
+:is(.lg-page, .lg-scope) .blora-tabs__tab:active { scale: .97; }
+blora-dialog.lg-scope::part(close),
+:is(.lg-page, .lg-scope) :is(.dialog-close, .modal-close, .store-modal__close) {
+  transition: background .15s, color .15s, scale .3s var(--spring);
+}
+blora-dialog.lg-scope::part(close):active,
+:is(.lg-page, .lg-scope) :is(.dialog-close, .modal-close, .store-modal__close):active { scale: .86; }
+:is(.lg-page, .lg-scope) .status-chip[data-status="pending"] i,
+:is(.lg-page, .lg-scope) .blora-badge[data-pulse] {
+  animation: liquid-pulse 1.6s ease-in-out infinite;
+}
+:is(.lg-page, .lg-scope) :is(.blora-progress__bar, .progress i)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 30%, oklch(1 0 0 / .5) 50%, transparent 70%);
+  background-size: 200% 100%;
+  animation: liquid-sheen 1.8s linear infinite;
+}
+.toast-close { transition: background .15s, scale .3s var(--spring); }
+.toast-close:active { scale: .86; }
+
+/* ---------- 9. 全页移动端（晶液是桌面窗，这里用同一套令牌收 390 布局） ---------- */
+@media (max-width: 640px) {
+  /* 只让视口滚。overflow-x 非 visible 会把 overflow-y 算成 auto/clip，
+     html+body+主栏+每个区块叠在一起就会出现「整页滚不动、每块一条滚动条」。 */
+  html:has(.blora-page):not(:has(.pg-container)) {
+    overflow-x: clip;
+    overflow-y: auto;
+  }
+  body.blora-page:not(:has(.pg-container)) {
+    overflow: visible;
+    height: auto;
+  }
+  .blora-page .app-container {
+    overflow: visible;
+    height: auto;
+    min-height: 100dvh;
+    align-items: flex-start;
+  }
+  .blora-page .main-content {
+    overflow: visible;
+    height: auto;
+    flex: 1 1 auto;
+    width: 100%;
+    padding-inline: 16px;
+    padding-top: calc(68px + env(safe-area-inset-top, 0px));
+    padding-bottom: max(24px, env(safe-area-inset-bottom, 0px));
+  }
+  .blora-page .page,
+  .lg-page {
+    overflow: visible;
+  }
+  .blora-page .main-content,
+  .blora-page .content,
+  .lg-page {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .lg-page .content-section,
+  .lg-page .blora-card,
+  .lg-page .chart-card,
+  .lg-page .stats-table-card,
+  .lg-page .stat-card {
+    overflow-x: clip;
+    overflow-y: visible;
+  }
+  .blora-page .mobile-topbar {
+    height: calc(56px + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+  .lg-page :is(.model-library-header, .aml-header, .section-header, .content-header, .store-header, .usage-header, .page-header, .data-title) {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .lg-page :is(.model-library-header-actions, .aml-header-actions, .section-actions, .content-header .theme-toggle, .page-toolbar) {
+    flex: 0 0 auto;
+    flex-wrap: wrap;
+    width: 100%;
+    min-width: 0;
+  }
+  .lg-page :is(.ml-model-filter-bar, .admin-filter-bar, .stats-filters, .model-filter-bar, .filter-bar, .toolbar, .store-toolbar) {
+    width: 100%;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .lg-page :is(.ml-model-filter-bar, .admin-filter-bar, .stats-filters, .filter-bar, .toolbar) > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+  :is(.lg-page, .lg-scope) blora-select,
+  :is(.lg-page, .lg-scope) blora-search,
+  :is(.lg-page, .lg-scope) .blora-input,
+  :is(.lg-page, .lg-scope) input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  :is(.lg-page, .lg-scope) textarea,
+  :is(.lg-page, .lg-scope) select {
+    max-width: 100%;
+    min-width: 0;
+  }
+  :is(.lg-page, .lg-scope) :is(
+    .table-scroll,
+    .table-wrap,
+    .table-wrapper,
+    .blora-table-wrap,
+    .users-table,
+    .models-table,
+    .usage-table-wrap,
+    .usage-detail-table,
+    .multi-stats-combination-table-wrap,
+    .stats-table-card > div
+  ),
+  .blora-page #usageLogsList {
+    overflow-x: auto;
+    overflow-y: hidden;
+    max-width: 100%;
+    overscroll-behavior-x: contain;
+    overscroll-behavior-y: auto;
+  }
+  :is(.lg-page, .lg-scope) :is(td, code, .mono, .model-id, pre) { overflow-wrap: anywhere; }
+  :is(.lg-page, .lg-scope) .admin-pagination,
+  :is(.lg-page, .lg-scope) .pagination {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  :is(.lg-page, .lg-scope) .admin-stat-cards {
+    grid-template-columns: 1fr 1fr;
+  }
+  blora-dialog.lg-scope::part(panel),
+  blora-dialog.lg-scope > .modal-content {
+    width: min(100vw - 16px, 100%);
+    max-width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    border-radius: 22px;
+  }
+  blora-drawer.lg-scope::part(panel),
+  blora-drawer.mobile-sidebar-drawer::part(panel) {
+    width: min(320px, calc(100vw - 24px));
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .toast-stack {
+    top: max(12px, env(safe-area-inset-top, 0px));
+    right: max(12px, env(safe-area-inset-right, 0px));
+    left: max(12px, env(safe-area-inset-left, 0px));
+    width: auto;
+  }
+  @starting-style { .app-toast { translate: 0 -16px; scale: .96; } }
+  .lg-page .content-section { padding: 16px; border-radius: 18px; }
+  .lg-page .section-header h2 { font-size: 20px; }
+  .lg-page :is(.chip-row, .tag-list, .model-library-item-actions, .aml-header-actions) {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 390px) {
+  :is(.lg-page, .lg-scope) .admin-stat-cards,
+  :is(.lg-page, .lg-scope) :is(.stats-overview-grid, .ak-overview, .limits-grid, .metric-grid) {
+    grid-template-columns: 1fr;
+  }
+  body.blora-page .content-header { display: none; }
+  .lg-page :is(.blora-button, .aml-button) { max-width: 100%; }
+  .lg-page .content-section { padding: 14px; border-radius: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lg-page.page.active { animation: none; }
+  :is(.lg-page, .lg-scope) .blora-switch__track::after { transition: none; }
+  :is(.lg-page, .lg-scope) :is(.aml-skeleton, .blora-skeleton, [aria-busy="true"] .skeleton) { animation: none; }
+  :is(.lg-page, .lg-scope) :is(.blora-button, .blora-tag, .blora-tabs__tab, .blora-checkbox__box) {
+    transition: none;
+    animation: none;
+    scale: none;
+  }
+  :is(.lg-page, .lg-scope) :is(.blora-progress__bar, .progress i)::after,
+  :is(.lg-page, .lg-scope) .status-chip[data-status="pending"] i { animation: none; }
+  .blora-page .sidebar { transition: none; }
+}
+
+/* ============================================
+   全局下拉框层级统一与层叠上下文提升
+   ============================================ */
+blora-select,
+blora-dropdown {
+  position: relative;
+}
+
+blora-select[data-open],
+blora-dropdown[open],
+blora-dropdown[data-open],
+blora-dropdown:has(.blora-dropdown[data-open]),
+.blora-dropdown[data-open],
+.admin-action-dropdown.open,
+.expand-dropdown.open,
+.dropdown:has(.dropdown-menu.active),
+.model-test-batch-btn:has(.dropdown-menu.show) {
+  position: relative;
+  z-index: var(--blora-z-dropdown, 1000);
+}
+
+[data-blora-dropdown-pos="relative"] {
+  position: relative;
+}
+
+[data-blora-dropdown-layer="open"] {
+  z-index: var(--blora-z-dropdown, 1000) !important;
+}
+
+:is(
+  .content-header,
+  .theme-toggle,
+  .section-header,
+  .section-actions,
+  .admin-page-header,
+  .page-toolbar,
+  .admin-filter-bar,
+  .filter-bar,
+  .session-filter-bar,
+  .stats-filters,
+  .ml-model-filter-bar,
+  .ml-model-filter-advanced,
+  .model-library-binding-bar,
+  .model-library-header,
+  .aml-header,
+  .ml-model-quota-section,
+  .cycle-filters,
+  .cycle-contribution-controls,
+  .quota-controls,
+  .quota-trend-controls,
+  .multi-dimension-actions,
+  .multi-dimension-panel,
+  .blora-card,
+  .admin-card,
+  .admin-stat-card,
+  .stats-card,
+  .usage-card,
+  .api-key-card,
+  .api-key-group,
+  .settings-section,
+  .admin-settings-section,
+  .content-section,
+  .model-library-team,
+  .model-library-provider,
+  .model-library-item,
+  .form-group,
+  .blora-field,
+  .blora-form-row,
+  label
+):has(
+  blora-select[data-open],
+  .blora-dropdown[data-open],
+  blora-dropdown[open],
+  blora-dropdown[data-open],
+  .admin-action-dropdown.open,
+  .expand-dropdown.open,
+  .dropdown-menu.active,
+  .model-test-batch-btn .dropdown-menu.show
+) {
+  position: relative;
+  z-index: var(--blora-z-dropdown, 1000);
+}
+
+:is(.model-library-sticky-bar, .api-keys-sticky-bar, .modal-header):has(
+  blora-select[data-open],
+  .blora-dropdown[data-open],
+  blora-dropdown[open],
+  blora-dropdown[data-open],
+  .admin-action-dropdown.open,
+  .expand-dropdown.open
+) {
+  z-index: var(--blora-z-dropdown, 1000);
+}
+
+/* 卡片视图下外层表格容器不裁剪卡片行内下拉菜单 */
+:is(.users-table, .models-table, .table-scroll):has(.admin-card),
+:is(.users-table, .models-table, .table-scroll):has(.has-open-provider-menu) {
+  overflow: visible;
+}

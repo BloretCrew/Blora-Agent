@@ -1,0 +1,106 @@
+/* Page composition only. Component chrome and tokens come from the vendored Blora package. */
+@layer legacy, blora;
+@layer legacy {
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+button, a { -webkit-tap-highlight-color: transparent; }
+body { margin: 0; min-width: 320px; min-height: 100vh; }
+}
+.launcher { display: flex; flex-direction: column; width: min(calc(100% - (2 * var(--blora-space-6))), 860px); min-height: 100vh; margin: 0 auto; padding: var(--blora-space-5) 0 var(--blora-space-4); }
+.launcher__header, .launcher__panel-head, .launcher__block-head { display: flex; align-items: center; justify-content: space-between; gap: var(--blora-space-4); }
+.launcher__header { min-height: 2.75rem; }
+.launcher__header-tools { display: inline-flex; align-items: center; gap: var(--blora-space-3); }
+.desktop-brand { display: inline-flex; align-items: center; gap: var(--blora-space-3); text-decoration: none; }
+.desktop-brand__icon { border-radius: var(--blora-radius-sm); }
+.desktop-brand__icon img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.desktop-brand strong { display: block; white-space: nowrap; }
+.launcher [data-fluent-icon] { display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.launcher [data-fluent-icon] svg { display: block; }
+.button-icon { display: inline-flex; align-items: center; }
+.desktop-eyebrow { margin: 0 0 var(--blora-space-2); }
+.launcher__inline-alert { display: block; margin-top: var(--blora-space-4); }
+.launcher__view { display: flex; flex-direction: column; gap: var(--blora-space-6); margin-top: var(--blora-space-6); }
+.launcher__hero h1 { max-width: 36rem; margin: 0; overflow-wrap: anywhere; }
+.launcher__lead { max-width: 44rem; margin: var(--blora-space-3) 0 0; }
+.launcher__block { display: grid; gap: var(--blora-space-3); }
+.launcher__block-head h2, .launcher__panel-head h2 { margin: 0; }
+.launcher__profiles { overflow: visible; position: relative; }
+/* 卡片的尺寸容器形成独立层叠上下文，展开菜单时提升整个连接列表。 */
+.launcher__profiles:has(.blora-dropdown[data-open]) { z-index: var(--blora-z-dropdown); }
+.launcher__profile .blora-list__meta { min-width: 0; flex: 1; }
+.launcher__profile .blora-list__title { overflow-wrap: anywhere; }
+.launcher__profile { gap: var(--blora-space-4); }
+.launcher__profile-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.launcher__profile-icon svg { display: block; flex: none; }
+.launcher__profile .blora-list__title { display: flex; align-items: center; gap: var(--blora-space-2); flex-wrap: wrap; }
+.launcher__profile .blora-list__desc { overflow-wrap: anywhere; }
+.launcher__profile-actions { display: inline-flex; align-items: center; gap: var(--blora-space-2); flex: none; }
+.launcher__choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--blora-space-4); }
+.launcher__choice-list { display: grid; gap: var(--blora-space-3); }
+.launcher__choice { display: flex; align-items: center; width: 100%; min-height: 104px; height: auto; max-height: none; text-align: left; white-space: normal; }
+.launcher__choice-icon { display: inline-flex; flex: none; margin-right: var(--blora-space-4); }
+.launcher .launcher__choice-icon svg { width: 20px; height: 20px; }
+.launcher__choice-copy { display: grid; gap: var(--blora-space-1); min-width: 0; }
+.launcher__choice-arrow { margin-left: auto; padding-left: var(--blora-space-3); }
+.launcher__panel { width: 100%; }
+.launcher__panel h3 { margin: 0 0 var(--blora-space-4); }
+.launcher__panel-head { align-items: flex-start; }
+.launcher__panel-head--bare { margin-bottom: calc(-1 * var(--blora-space-2)); }
+.launcher__panel--center { align-items: center; text-align: center; display: grid; justify-items: center; gap: var(--blora-space-4); }
+.launcher__panel--center h2 { margin: 0; }
+.launcher__panel--center blora-progress, .launcher__panel--center #progress-bar-wrap { display: block; width: min(100%, 28rem); }
+.launcher__panel--center blora-alert { display: block; width: min(100%, 32rem); text-align: left; }
+.launcher__panel--center blora-result { display: block; }
+.launcher__muted { max-width: 40rem; margin: var(--blora-space-3) 0 var(--blora-space-5); }
+.launcher__panel--center .launcher__muted { margin: 0; }
+.launcher__form { display: grid; gap: var(--blora-space-3); }
+.launcher__form blora-field { display: block; }
+.launcher__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--blora-space-3); margin-top: var(--blora-space-3); }
+.launcher__actions--center { justify-content: center; }
+.launcher__form .launcher__actions .blora-button { min-width: 13rem; }
+.launcher__prefs { display: grid; gap: var(--blora-space-3); }
+.launcher__prefs blora-switch { display: block; }
+.launcher__pref-row { display: flex; align-items: center; justify-content: space-between; gap: var(--blora-space-4); padding-top: var(--blora-space-3); }
+.launcher__pref-row blora-select { width: min(100%, 12rem); }
+.launcher__descriptions-wrap { container-type: inline-size; }
+.launcher__descriptions { table-layout: fixed; }
+.launcher__descriptions td { overflow-wrap: anywhere; }
+.launcher__output { display: block; min-height: 1.4rem; }
+.launcher__dialog-actions { display: flex; justify-content: flex-end; gap: var(--blora-space-3); }
+/* 关闭期间组件仍驻留顶层，按 open 属性淡出并等待过渡完成。 */
+:is(#confirm-dialog, #rename-dialog) {
+  opacity: 0;
+  transition: opacity 200ms ease, display 200ms allow-discrete, overlay 200ms allow-discrete;
+}
+:is(#confirm-dialog, #rename-dialog)[open],
+:is(#confirm-dialog, #rename-dialog):popover-open { display: block; }
+:is(#confirm-dialog, #rename-dialog)[open] { opacity: 1; }
+:is(#confirm-dialog, #rename-dialog):not([open]) { opacity: 0; }
+@starting-style {
+  :is(#confirm-dialog, #rename-dialog)[open] { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(#confirm-dialog, #rename-dialog) { transition-duration: .01ms; }
+}
+#confirm-dialog #confirm-text { margin: 0; }
+#rename-dialog blora-field { display: block; }
+.desktop-fallback-message { margin: var(--blora-space-6) auto; width: min(680px, calc(100% - (2 * var(--blora-space-6)))); padding: var(--blora-space-5); }
+@media (max-width: 700px) {
+  .launcher { width: min(calc(100% - (2 * var(--blora-space-4))), 560px); padding-top: var(--blora-space-3); }
+  .launcher__view { margin-top: var(--blora-space-5); gap: var(--blora-space-5); }
+  .launcher__choices { grid-template-columns: 1fr; }
+  .launcher__choice { min-height: 92px; }
+  .launcher__profile { flex-wrap: wrap; }
+  .launcher__header { flex-wrap: wrap; }
+  .launcher__header-tools { flex-wrap: wrap; }
+  .launcher__pref-row { flex-wrap: wrap; }
+  .launcher__profile-actions { width: 100%; justify-content: flex-end; }
+  .launcher__actions { justify-content: stretch; }
+  .launcher__form .launcher__actions .blora-button { width: 100%; min-width: 0; }
+}
+@media (min-width: 701px) and (max-height: 720px) {
+  .launcher { padding-top: var(--blora-space-4); }
+  .launcher__view { margin-top: var(--blora-space-4); gap: var(--blora-space-4); }
+  .launcher__choice { min-height: 88px; }
+}
+@media (prefers-reduced-motion: reduce) { .launcher, .launcher *, .launcher *::before, .launcher *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; } }
