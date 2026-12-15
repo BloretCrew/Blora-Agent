@@ -138,7 +138,8 @@ pub fn render_composer(
     let perm_style = match model.permission_mode {
         PermissionMode::Ask => theme.fg(theme.amber),
         PermissionMode::Plan => theme.dim(),
-        _ => theme.fg(theme.sage),
+        PermissionMode::Yolo => theme.fg(theme.rust),
+        PermissionMode::AutoEdit | PermissionMode::Auto => theme.fg(theme.sage),
     };
     let model_label = if provider.is_empty()
         || provider == "—"
@@ -245,13 +246,7 @@ pub fn render_status(frame: &mut Frame<'_>, area: Rect, model: &FrameModel<'_>, 
     let inner = inset(area);
     let compact = compact_status_text(model.status);
     let left = workspace_status(model.workspace, &compact, inner.width as usize);
-    let status_lower = model.status.to_ascii_lowercase();
-    let style = if model.status.contains("失败")
-        || model.status.contains("错误")
-        || model.status.contains("拒绝")
-        || status_lower.contains("error")
-        || status_lower.contains("failed")
-    {
+    let style = if crate::view::is_error_summary(model.status) {
         theme.fg(theme.rust)
     } else if model.running {
         theme.fg(theme.sage)
@@ -301,9 +296,9 @@ pub(crate) fn hint_entries(model: &FrameModel<'_>, compact: bool) -> Vec<(String
     for (key, label, action) in items {
         let text = if matches!(action, HintAction::Send) && model.running {
             if compact {
-                i18n::tr("hint.queue.compact", "⏎ 排队")
+                i18n::tr("hint.queue.compact", "⏎ 引导")
             } else {
-                i18n::tr("hint.queue", "⏎ 排队")
+                i18n::tr("hint.queue", "⏎ 引导 · Alt+⏎ 排队 · Esc 停止")
             }
         } else if compact {
             match action {

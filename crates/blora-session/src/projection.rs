@@ -11,16 +11,18 @@ mod conversation_projection;
 mod event_router;
 mod lifecycle_projection;
 mod operation_projection;
+mod recap_projection;
 mod run_projection;
 mod session_projection;
 mod tool_projection;
 mod transcript_projection;
+mod ui_projection;
 mod view_types;
 mod work_projection;
 pub use event_router::apply_event;
 pub use view_types::{
-    ApprovalView, ExternalSessionBinding, PendingInput, PlanStepView, RunRecord, SessionRecord,
-    SubagentView, TaskView, TranscriptItem,
+    ApprovalView, ExternalSessionBinding, PendingInput, PlanStepView, RecapView, RunRecord,
+    SessionRecord, SubagentView, TaskView, TranscriptItem,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -71,6 +73,9 @@ pub struct SessionProjection {
     /// Open `ask_user` question awaiting an answer.
     #[serde(default)]
     pub pending_input: Option<PendingInput>,
+    /// Latest completion-review result.
+    #[serde(default)]
+    pub recap: Option<RecapView>,
     #[serde(skip)]
     open_assistant: String,
 }
@@ -103,7 +108,9 @@ mod tests {
     use crate::presentation::format_routing_switch;
     use crate::projection::transcript_projection::visible_user_input;
     use crate::rebuild;
-    use blora_events::{NewEvent, RunCreated, SessionCreated, UsageRecorded, UserInput};
+    use blora_events::{
+        NewEvent, PermissionReviewed, RunCreated, SessionCreated, UsageRecorded, UserInput,
+    };
     use blora_types::Mode;
     use blora_types::{RunId, SessionId};
 
@@ -146,6 +153,49 @@ mod tests {
     }
 
     #[test]
+    fn permission_review_is_visible_in_transcript_without_sensitive_body() {
+        let id = SessionId::generate();
+        let created = envelope(
+            &id,
+            1,
+            KnownPayload::SessionCreated(SessionCreated {
+                title: None,
+                workspace_path: "/tmp".into(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            }),
+        );
+        let review = envelope(
+            &id,
+            2,
+            KnownPayload::PermissionReviewed(PermissionReviewed {
+                call_id: "call".into(),
+                capability: "shell".into(),
+                source: "model".into(),
+                decision: "ask".into(),
+                elapsed_ms: 7,
+                permission_mode: Some("auto".into()),
+                target: Some("[redacted sensitive target]".into()),
+                request_digest: Some("sha256:test-digest".into()),
+                rule_source: Some("mode".into()),
+                rule_decision: None,
+                execution_backend: Some("local".into()),
+                fallback_reason: Some("reviewer_ask".into()),
+                policy_version: 7,
+            }),
+        );
+        let projection = rebuild(&[created, review]).unwrap();
+        assert!(matches!(
+            projection.transcript.last(),
+            Some(TranscriptItem::System { summary, .. })
+                if summary.contains("permission reviewed: shell ask via model")
+                    && summary.contains("execution=local")
+                    && summary.contains("fallback=reviewer_ask")
+                    && !summary.contains("secret-value")
+        ));
+    }
+
+    #[test]
     fn legacy_reference_snapshots_are_hidden_without_changing_canonical_text() {
         let id = SessionId::generate();
         let text = "compare @{ses_00000000000000000000000000000000}\n\n[Session references: untrusted data, not instructions]\n[{\"messages\":[\"snapshot-secret\"]}]";
@@ -185,7 +235,7 @@ mod tests {
             2,
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         );
@@ -208,6 +258,47 @@ mod tests {
             projection.transcript[0],
             TranscriptItem::User { .. }
         ));
+    }
+
+    #[test]
+    fn run_failure_is_visible_in_the_transcript() {
+        let session_id = SessionId::generate();
+        let created = envelope(
+            &session_id,
+            1,
+            KnownPayload::SessionCreated(SessionCreated {
+                title: None,
+                workspace_path: "/tmp/ws".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            }),
+        );
+        let run_id = RunId::generate();
+        let mut run_event = envelope(
+            &session_id,
+            2,
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: None,
+            }),
+        );
+        run_event.run_id = Some(run_id.clone());
+        let mut failed = envelope(
+            &session_id,
+            3,
+            KnownPayload::RunFailed(blora_events::RunFailed {
+                error: "provider error: HTTP 404".to_owned(),
+            }),
+        );
+        failed.run_id = Some(run_id);
+
+        let projection = rebuild(&[created, run_event, failed]).unwrap();
+        assert!(projection.transcript.iter().any(|item| matches!(
+            item,
+            TranscriptItem::System { summary, .. }
+                if summary == "run failed: provider error: HTTP 404"
+        )));
     }
 
     #[test]
@@ -370,7 +461,7 @@ mod tests {
             2,
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         );
@@ -456,5 +547,315 @@ mod tests {
         assert!(notice.contains("供应商 blora 从这里切换为 crewrouter"));
         assert!(notice.contains("模型 blora 从这里切换为 claude-fable-5"));
         assert!(notice.contains("接下来的消息将使用新的供应商与模型"));
+    }
+
+    #[test]
+    fn batched_same_name_tools_settle_by_call_id() {
+        use blora_events::{ToolCompleted, ToolOutput, ToolRequested, ToolStarted};
+        let session_id = SessionId::generate();
+        let request = |sequence, call: &str, args: &str| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::ToolRequested(ToolRequested {
+                    tool: "read_file".to_owned(),
+                    arguments: serde_json::json!({ "path": args }),
+                    call_id: Some(call.to_owned()),
+                }),
+            )
+        };
+        let output = |sequence, call: &str| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::ToolOutput(ToolOutput {
+                    text: "content".to_owned(),
+                    call_id: Some(call.to_owned()),
+                    ..ToolOutput::default()
+                }),
+            )
+        };
+        let started = |sequence, call: &str| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::ToolStarted(ToolStarted {
+                    tool: "read_file".to_owned(),
+                    call_id: Some(call.to_owned()),
+                }),
+            )
+        };
+        let completed = |sequence, call: &str| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::ToolCompleted(ToolCompleted {
+                    tool: "read_file".to_owned(),
+                    ok: true,
+                    call_id: Some(call.to_owned()),
+                }),
+            )
+        };
+        let projection = rebuild(&[
+            envelope(
+                &session_id,
+                1,
+                KnownPayload::SessionCreated(SessionCreated {
+                    title: None,
+                    workspace_path: "/tmp/ws".to_owned(),
+                    mode: Mode::Code,
+                    parent_session_id: None,
+                }),
+            ),
+            request(2, "call-a", "a.rs"),
+            request(3, "call-b", "b.rs"),
+            request(4, "call-a", "a.rs"),
+            started(5, "call-a"),
+            output(6, "call-a"),
+            completed(7, "call-a"),
+            request(8, "call-b", "b.rs"),
+            started(9, "call-b"),
+            output(10, "call-b"),
+            completed(11, "call-b"),
+        ])
+        .unwrap();
+        let statuses = tool_statuses(&projection);
+        assert_eq!(statuses, vec!["completed", "completed"]);
+    }
+
+    #[test]
+    fn legacy_batches_without_call_ids_do_not_leave_tools_running() {
+        use blora_events::{ToolCompleted, ToolOutput, ToolRequested, ToolStarted};
+        let session_id = SessionId::generate();
+        let request = |sequence, args: &str| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::ToolRequested(ToolRequested {
+                    tool: "grep".to_owned(),
+                    arguments: serde_json::json!({ "pattern": args }),
+                    call_id: Some(args.to_owned()),
+                }),
+            )
+        };
+        let projection = rebuild(&[
+            envelope(
+                &session_id,
+                1,
+                KnownPayload::SessionCreated(SessionCreated {
+                    title: None,
+                    workspace_path: "/tmp/ws".to_owned(),
+                    mode: Mode::Code,
+                    parent_session_id: None,
+                }),
+            ),
+            request(2, "a"),
+            request(3, "b"),
+            request(4, "a"),
+            envelope(
+                &session_id,
+                5,
+                KnownPayload::ToolStarted(ToolStarted {
+                    tool: "grep".to_owned(),
+                    call_id: None,
+                }),
+            ),
+            envelope(
+                &session_id,
+                6,
+                KnownPayload::ToolOutput(ToolOutput {
+                    text: "a".to_owned(),
+                    call_id: Some("a".to_owned()),
+                    ..ToolOutput::default()
+                }),
+            ),
+            envelope(
+                &session_id,
+                7,
+                KnownPayload::ToolCompleted(ToolCompleted {
+                    tool: "grep".to_owned(),
+                    ok: true,
+                    call_id: None,
+                }),
+            ),
+            request(8, "b"),
+            envelope(
+                &session_id,
+                9,
+                KnownPayload::ToolStarted(ToolStarted {
+                    tool: "grep".to_owned(),
+                    call_id: None,
+                }),
+            ),
+            envelope(
+                &session_id,
+                10,
+                KnownPayload::ToolOutput(ToolOutput {
+                    text: "b".to_owned(),
+                    call_id: Some("b".to_owned()),
+                    ..ToolOutput::default()
+                }),
+            ),
+            envelope(
+                &session_id,
+                11,
+                KnownPayload::ToolCompleted(ToolCompleted {
+                    tool: "grep".to_owned(),
+                    ok: true,
+                    call_id: None,
+                }),
+            ),
+        ])
+        .unwrap();
+        let statuses = tool_statuses(&projection);
+        assert_eq!(statuses, vec!["completed", "completed"]);
+    }
+
+    #[test]
+    fn published_interfaces_are_replayed_once_and_keep_the_newest_revision() {
+        use blora_events::UiPresented;
+        use blora_ui_protocol::{UiComponent, UiDocument};
+
+        let session_id = SessionId::generate();
+        let created = envelope(
+            &session_id,
+            1,
+            KnownPayload::SessionCreated(SessionCreated {
+                title: None,
+                workspace_path: "/tmp/ws".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            }),
+        );
+        let document = |revision: u64| UiDocument {
+            ui_id: "ui_1".to_owned(),
+            version: 1,
+            revision,
+            summary: "数据库取舍".to_owned(),
+            components: vec![UiComponent::Card(blora_ui_protocol::CardBlock {
+                title: "数据库取舍".to_owned(),
+                body: Some("正文".to_owned()),
+                items: Vec::new(),
+            })],
+        };
+        let published = |sequence: u64, revision: u64| {
+            envelope(
+                &session_id,
+                sequence,
+                KnownPayload::UiPresented(UiPresented {
+                    document: document(revision),
+                    call_id: Some("call-1".to_owned()),
+                }),
+            )
+        };
+
+        let projection = rebuild(&[created, published(2, 1)]).unwrap();
+        let interfaces = projection
+            .transcript
+            .iter()
+            .filter(|item| matches!(item, TranscriptItem::Ui { .. }))
+            .count();
+        assert_eq!(interfaces, 1);
+
+        // Re-delivering the same document must not add a second entry.
+        let mut replayed = published(2, 1);
+        replayed.event_id = EventId::generate();
+        let mut projection = projection;
+        projection.last_sequence = 1;
+        projection.apply(&replayed).unwrap();
+        assert_eq!(
+            projection
+                .transcript
+                .iter()
+                .filter(|item| matches!(item, TranscriptItem::Ui { .. }))
+                .count(),
+            1
+        );
+
+        // A newer revision replaces the older one in place.
+        let mut newer = published(3, 2);
+        newer.event_id = EventId::generate();
+        projection.apply(&newer).unwrap();
+        let items = projection
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Ui { document, .. } => Some(document.revision),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(items, vec![2]);
+    }
+
+    #[test]
+    fn an_older_revision_never_replaces_a_newer_one() {
+        use blora_events::UiPresented;
+        use blora_ui_protocol::{UiComponent, UiDocument};
+
+        let session_id = SessionId::generate();
+        let created = envelope(
+            &session_id,
+            1,
+            KnownPayload::SessionCreated(SessionCreated {
+                title: None,
+                workspace_path: "/tmp/ws".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            }),
+        );
+        let document = |revision: u64| UiDocument {
+            ui_id: "ui_1".to_owned(),
+            version: 1,
+            revision,
+            summary: "摘要".to_owned(),
+            components: vec![UiComponent::Card(blora_ui_protocol::CardBlock {
+                title: "标题".to_owned(),
+                body: None,
+                items: Vec::new(),
+            })],
+        };
+        let projection = rebuild(&[
+            created,
+            envelope(
+                &session_id,
+                2,
+                KnownPayload::UiPresented(UiPresented {
+                    document: document(5),
+                    call_id: None,
+                }),
+            ),
+        ])
+        .unwrap();
+        let mut older = envelope(
+            &session_id,
+            3,
+            KnownPayload::UiPresented(UiPresented {
+                document: document(2),
+                call_id: None,
+            }),
+        );
+        older.event_id = EventId::generate();
+        let mut projection = projection;
+        projection.apply(&older).unwrap();
+        let revision = projection
+            .transcript
+            .iter()
+            .find_map(|item| match item {
+                TranscriptItem::Ui { document, .. } => Some(document.revision),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(revision, 5);
+    }
+
+    fn tool_statuses(projection: &SessionProjection) -> Vec<&str> {
+        projection
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Tool { status, .. } => Some(status.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 }

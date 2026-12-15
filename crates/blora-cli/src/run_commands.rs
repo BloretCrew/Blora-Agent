@@ -90,7 +90,6 @@ pub(super) fn headless(
         &CancelToken::new(),
         &RunOptions {
             model: cli.model.clone().unwrap_or_default(),
-            mock: cli.mock,
             auto_approve,
             interactive: false,
             can_ask: false,
@@ -105,6 +104,8 @@ pub(super) fn headless(
             tool_allowlist: None,
             tool_denylist: std::collections::BTreeSet::new(),
             model_token_limits: Default::default(),
+            recap: cli.recap_option(),
+            internal: false,
         },
     );
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -169,12 +170,12 @@ pub(super) fn dispatch(
     runtime: &Runtime,
     session: String,
     prompt: String,
-    mock: bool,
     yes: bool,
     permission: Option<PermissionMode>,
     model: Option<String>,
     provider: Option<String>,
     worktree: bool,
+    recap: Option<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let session_id = SessionId::parse(&session)?;
     let auto_approve = permission.map_or(yes, PermissionMode::auto_approve);
@@ -184,7 +185,6 @@ pub(super) fn dispatch(
         &CancelToken::new(),
         &RunOptions {
             model: model.unwrap_or_default(),
-            mock,
             auto_approve,
             interactive: false,
             can_ask: false,
@@ -199,6 +199,8 @@ pub(super) fn dispatch(
             tool_allowlist: None,
             tool_denylist: std::collections::BTreeSet::new(),
             model_token_limits: Default::default(),
+            recap,
+            internal: false,
         },
     )?;
     println!("run {run_id}");

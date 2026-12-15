@@ -47,7 +47,7 @@ impl Profile {
     pub fn default_permission(self) -> blora_runtime::PermissionMode {
         match self {
             Self::ReadOnlyWorkspace => blora_runtime::PermissionMode::Plan,
-            Self::Full | Self::Web => blora_runtime::PermissionMode::Ask,
+            Self::Full | Self::Web => blora_runtime::PermissionMode::Auto,
         }
     }
 
@@ -80,6 +80,8 @@ impl Profile {
                     external_harness: false,
                     auto_title: false,
                     auto_compact: true,
+                    recap: blora_runtime::RecapMode::Off,
+                    intelligent_ui: false,
                 };
                 config.context.include_rules = false;
                 config.context.include_skills = false;
@@ -116,6 +118,8 @@ impl Profile {
                     external_harness: false,
                     auto_title: false,
                     auto_compact: true,
+                    recap: blora_runtime::RecapMode::Off,
+                    intelligent_ui: false,
                 };
                 config.context.include_rules = true;
                 config.context.include_skills = false;

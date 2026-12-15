@@ -243,3 +243,112 @@ pub(super) async fn set_key_models(
         json!({"updated": true, "model_queue": response_models}),
     ))
 }
+
+#[derive(Deserialize)]
+pub(super) struct OAuthDeviceBody {
+    base_url: String,
+}
+
+/// Start the CrewRouter device-code login from the Web connection center.
+pub(super) async fn oauth_device(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Json(body): Json<OAuthDeviceBody>,
+) -> Result<Json<Value>, ApiError> {
+    current_user(&state, &headers)?;
+    if state.require_auth {
+        return Err(ApiError::forbidden());
+    }
+    blocking(move || {
+        let device = blora_crewrouter::request_device_code_with_scope(
+            &body.base_url,
+            blora_crewrouter::scope_for(true),
+        )
+        .map_err(|error| ApiError(format!("申请 CrewRouter 设备码失败：{error}")))?;
+        let value = serde_json::to_value(device).map_err(|error| ApiError(error.to_string()))?;
+        Ok(Json(value))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub(super) struct OAuthPollBody {
+    base_url: String,
+    device: blora_crewrouter::DeviceCode,
+}
+
+/// Poll the device code once. On approval this also saves the model
+/// connection, enrolls a connector, and hands it to the daemon.
+pub(super) async fn oauth_poll(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Json(body): Json<OAuthPollBody>,
+) -> Result<Json<Value>, ApiError> {
+    current_user(&state, &headers)?;
+    if state.require_auth {
+        return Err(ApiError::forbidden());
+    }
+    let connector = state.connector.clone();
+    blocking(move || {
+        match blora_crewrouter::poll_device_code(&body.base_url, &body.device)
+            .map_err(|error| ApiError(format!("轮询 CrewRouter 设备码失败：{error}")))?
+        {
+            blora_crewrouter::DevicePoll::Pending => Ok(Json(json!({"status": "pending"}))),
+            blora_crewrouter::DevicePoll::SlowDown => Ok(Json(json!({"status": "slow_down"}))),
+            blora_crewrouter::DevicePoll::Authorized(credential) => {
+                let connection = blora_crewrouter::Connection {
+                    base_url: body.base_url.clone(),
+                    api_key: String::new(),
+                    key_id: None,
+                    oauth: Some(credential.clone()),
+                };
+                blora_crewrouter::save_connection(&connection)
+                    .map_err(|error| ApiError(format!("保存 CrewRouter 登录失败：{error}")))?;
+                let mut connector_state = None;
+                let mut connector_error = None;
+                if credential
+                    .scope
+                    .split_whitespace()
+                    .any(|scope| scope == "connector:manage")
+                {
+                    let hostname = std::env::var("HOSTNAME")
+                        .or_else(|_| std::env::var("COMPUTERNAME"))
+                        .unwrap_or_else(|_| "blora-workstation".to_owned());
+                    let previous = connector.snapshot().connector_id;
+                    match blora_crewrouter::enroll_connector(
+                        &body.base_url,
+                        &credential.access_token,
+                        &hostname,
+                        std::env::consts::OS,
+                        env!("CARGO_PKG_VERSION"),
+                        previous.as_deref(),
+                    ) {
+                        Ok(enrollment) => {
+                            match connector.import_credentials(
+                                &body.base_url,
+                                &enrollment.connector_id,
+                                &enrollment.token,
+                                Some(&enrollment.ws_url),
+                                Some(&hostname),
+                            ) {
+                                Ok(()) => {
+                                    connector_state = Some(connector.snapshot().state.to_owned())
+                                }
+                                Err(error) => connector_error = Some(error),
+                            }
+                        }
+                        Err(error) => connector_error = Some(error.to_string()),
+                    }
+                }
+                Ok(Json(json!({
+                    "status": "authorized",
+                    "base_url": connection.base_url,
+                    "key_id": credential.api_key_id,
+                    "connector": connector_state,
+                    "connector_error": connector_error,
+                })))
+            }
+        }
+    })
+    .await
+}

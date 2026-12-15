@@ -167,7 +167,6 @@ impl RunMonitor {
         &mut self,
         recovery: &mut RecoveryState,
         receipt: RunReceipt,
-        mock_run: bool,
         input_mode: &mut super::state::InputMode,
         prompt: &mut String,
         now: Instant,
@@ -175,10 +174,7 @@ impl RunMonitor {
         let request_id = receipt.request_id.clone();
         self.accept_submission(recovery, receipt, now);
         super::state::complete_session_input(input_mode, prompt);
-        format!(
-            "{} 已受理：{request_id}",
-            if mock_run { "Mock run" } else { "Run" }
-        )
+        format!("Run 已受理：{request_id}")
     }
 
     pub(super) fn accept_submission(
@@ -346,12 +342,11 @@ mod tests {
                     status: "accepted".to_owned(),
                     run_id: Some("run_one".to_owned()),
                 },
-                true,
                 &mut input_mode,
                 &mut prompt,
                 now,
             ),
-            "Mock run 已受理：req_new"
+            "Run 已受理：req_new"
         );
         assert!(monitor.is_pending());
         assert!(!recovery.is_required());

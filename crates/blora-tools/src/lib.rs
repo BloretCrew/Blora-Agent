@@ -39,7 +39,9 @@ mod services;
 mod shell_tools;
 mod text_dispatch;
 mod text_output;
+mod ui_schemas;
 mod web_tools;
+pub use web_tools::format_page;
 mod workspace_schemas;
 pub use services::ToolServices;
 
@@ -217,6 +219,7 @@ mod tests {
                 "enter_plan_mode",
                 "exit_plan_mode",
                 "ask_user",
+                "present_ui",
                 "web_search",
                 "web_fetch",
                 "read_document",

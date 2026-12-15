@@ -15,7 +15,6 @@ use crate::daemon_client::DaemonClient;
 
 pub(super) struct Composer {
     mode: InputMode,
-    mock_run: bool,
     prompt: String,
     pending_answer: Option<String>,
 }
@@ -30,7 +29,6 @@ impl Default for Composer {
     fn default() -> Self {
         Self {
             mode: InputMode::Inactive,
-            mock_run: true,
             prompt: String::new(),
             pending_answer: None,
         }
@@ -40,9 +38,6 @@ impl Default for Composer {
 impl Composer {
     pub(super) fn mode(&self) -> InputMode {
         self.mode
-    }
-    pub(super) fn mock_run(&self) -> bool {
-        self.mock_run
     }
     pub(super) fn prompt(&self) -> &str {
         &self.prompt
@@ -64,7 +59,6 @@ impl Composer {
         apply_session_input_mode_action(
             action,
             &mut self.mode,
-            &mut self.mock_run,
             &mut self.pending_answer,
             &mut self.prompt,
         );
@@ -139,7 +133,6 @@ impl Composer {
                         pending_answer: self.pending_answer.as_deref(),
                         input_mode: self.mode,
                         prompt: &self.prompt,
-                        mock_run: self.mock_run,
                         can_submit_run: recovery.can_submit_run(),
                         request_id: &request_id,
                     },
@@ -151,7 +144,6 @@ impl Composer {
                     &mut self.prompt,
                     recovery,
                     run_monitor,
-                    self.mock_run,
                     Instant::now(),
                 )
             }
@@ -182,6 +174,5 @@ mod tests {
         assert!(!composer.has_pending_answer());
         assert!(composer.prompt().is_empty());
         assert_eq!(composer.mode(), InputMode::Plain);
-        assert!(!composer.mock_run());
     }
 }

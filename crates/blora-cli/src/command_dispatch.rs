@@ -6,9 +6,11 @@ use crate::{
 pub(crate) fn dispatch(
     runtime: Runtime,
     command: Commands,
+    recap: Option<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Commands::License
+        | Commands::Permissions { .. }
         | Commands::Web { .. }
         | Commands::Serve { .. }
         | Commands::Acp
@@ -24,7 +26,8 @@ pub(crate) fn dispatch(
         | Commands::User { .. }
         | Commands::Plugin { .. }
         | Commands::Memory { .. }
-        | Commands::Github { .. } => unreachable!(),
+        | Commands::Github { .. }
+        | Commands::Connect { .. } => unreachable!(),
         Commands::Task { command } => task_commands::dispatch(&runtime, command)?,
         Commands::Agent { command } => agent_commands::dispatch(&runtime, command)?,
         Commands::Tui { .. } => {
@@ -34,14 +37,13 @@ pub(crate) fn dispatch(
         Commands::Run {
             session,
             prompt,
-            mock,
             yes,
             permission,
             model,
             provider,
             worktree,
         } => run_commands::dispatch(
-            &runtime, session, prompt, mock, yes, permission, model, provider, worktree,
+            &runtime, session, prompt, yes, permission, model, provider, worktree, recap,
         )?,
     }
     Ok(())

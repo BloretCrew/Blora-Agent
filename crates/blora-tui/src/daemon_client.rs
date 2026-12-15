@@ -24,11 +24,13 @@ pub use agent_api::{AgentCancelOutcome, AgentCancelResponse, AgentMutationRespon
 use connection::API_VERSION;
 pub use connector_api::ConnectorStatus;
 pub(crate) use dto::DirectoryListing;
+pub(crate) use dto::PermissionShadowEvaluation;
 pub use dto::{
+    AgentActivityCursor, AgentActivityEntry, AgentActivityPage, AgentInboxMessage, AgentInboxPage,
     AgentListEntry, AgentListResponse, ClientLease, DaemonActiveSession, DaemonInterruptedRequest,
     DaemonRuntimeStatus, DaemonSessionSummary, DaemonTask, DaemonUsage, DaemonUsageActivity,
     Health, RecordedToolEvidence, RecoveryGuidance, RunReceipt, RunRequestStatus, SessionPreview,
-    SessionSearchPage, TuiPreferences,
+    SessionSearchPage, TeamBoard, TeamBoardColumn, TeamBoardTask, TuiPreferences,
 };
 #[cfg(test)]
 use events_api::{EventDelivery, deliver_event};
@@ -40,12 +42,22 @@ pub use types::{
 
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
-    base_url: String,
+    connection: std::sync::Arc<std::sync::RwLock<Connection>>,
     agent: ureq::Agent,
-    instance_id: Option<String>,
-    bearer_token: Option<String>,
-    control_token: Option<String>,
     home: Option<std::path::PathBuf>,
+}
+
+/// Endpoint and credentials of the daemon instance this client currently talks
+/// to. Every daemon start publishes a new discovery record with a possibly new
+/// random port and a rotated control token, so this must stay refreshable while
+/// requests keep flowing.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Connection {
+    pub(super) base_url: String,
+    pub(super) instance_id: Option<String>,
+    pub(super) capabilities: Vec<String>,
+    pub(super) bearer_token: Option<String>,
+    pub(super) control_token: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -56,10 +68,24 @@ pub enum DaemonClientError {
     VersionMismatch { expected: u64, actual: u64 },
     #[error("daemon returned HTTP {status}: {message}")]
     Http { status: u16, message: String },
+    #[error("daemon lacks the {capability} capability")]
+    UnsupportedCapability { capability: &'static str },
     #[error("daemon request failed: {0}")]
     Transport(String),
     #[error("daemon returned invalid data: {0}")]
     Decode(String),
+}
+
+impl DaemonClientError {
+    /// The daemon cannot take new connector credentials because it predates the
+    /// `connector.import` endpoint or is unreachable. The one-time enrollment
+    /// token must then be persisted locally so a restarted daemon can use it.
+    pub fn connector_import_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedCapability { .. } | Self::Transport(_)
+        )
+    }
 }
 
 impl DaemonClient {
@@ -79,15 +105,83 @@ impl DaemonClient {
     }
 
     /// Loopback `host:port` of the daemon this client talks to.
-    pub fn endpoint(&self) -> &str {
-        self.base_url
+    pub fn endpoint(&self) -> String {
+        let connection = self.connection();
+        connection
+            .base_url
             .strip_prefix("http://")
-            .unwrap_or(&self.base_url)
+            .map(str::to_owned)
+            .unwrap_or_else(|| connection.base_url.clone())
     }
 
     /// Discovery home used to attach, when the client was built from `daemon.json`.
     pub fn home(&self) -> Option<&std::path::Path> {
         self.home.as_deref()
+    }
+
+    /// Whether the daemon advertised support for a capability in `/health`.
+    pub fn supports(&self, capability: &str) -> bool {
+        self.connection()
+            .capabilities
+            .iter()
+            .any(|item| item == capability)
+    }
+
+    pub(super) fn connection(&self) -> std::sync::RwLockReadGuard<'_, Connection> {
+        self.connection
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn connection_snapshot(&self) -> Connection {
+        self.connection().clone()
+    }
+
+    /// Adopt the endpoint, instance and tokens currently advertised by
+    /// `daemon.json` and `daemon.control`. Daemons started with an ephemeral
+    /// port come back on a different port after a restart, so long-lived
+    /// clients must follow discovery instead of pinning the first endpoint.
+    pub fn refresh_connection(&self) -> Result<(), DaemonClientError> {
+        let Some(home) = self.home.as_deref() else {
+            return Err(DaemonClientError::Decode(
+                "daemon discovery home is unavailable; cannot reconnect".to_owned(),
+            ));
+        };
+        let fresh = connection::connect_discovered(home)?;
+        let next = fresh.connection_snapshot();
+        *self
+            .connection
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        Ok(())
+    }
+
+    /// Best-effort reconnect for retry paths; failures leave the cached
+    /// connection untouched so the caller can retry on its next poll.
+    pub(super) fn try_refresh_connection(&self) {
+        if self.home.is_some() {
+            let _ = self.refresh_connection();
+        }
+    }
+
+    /// Whether a failed request should be retried after re-reading discovery.
+    /// Status 401 means the daemon rejected the rotated control token before
+    /// executing anything, so retrying is safe for any method. Transport errors
+    /// are retried when the request provably never reached the server
+    /// (`ConnectionFailed`/`Dns`), or for idempotent reads.
+    pub(super) fn should_reconnect(&self, error: &ureq::Error, idempotent: bool) -> bool {
+        if self.home.is_none() {
+            return false;
+        }
+        match error {
+            ureq::Error::Status(401, _) => true,
+            ureq::Error::Transport(transport) => match transport.kind() {
+                ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns => true,
+                ureq::ErrorKind::Io => idempotent,
+                _ => false,
+            },
+            ureq::Error::Status(_, _) => false,
+        }
     }
 }
 
@@ -96,6 +190,23 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn connector_import_unavailable_covers_old_and_unreachable_daemons() {
+        let old = DaemonClientError::UnsupportedCapability {
+            capability: "connector.import",
+        };
+        let unreachable = DaemonClientError::Transport("connection refused".to_owned());
+        let rejected = DaemonClientError::Http {
+            status: 400,
+            message: "连接器令牌无效".to_owned(),
+        };
+        let malformed = DaemonClientError::Decode("bad json".to_owned());
+        assert!(old.connector_import_unavailable());
+        assert!(unreachable.connector_import_unavailable());
+        assert!(!rejected.connector_import_unavailable());
+        assert!(!malformed.connector_import_unavailable());
+    }
 
     #[test]
     fn session_editor_workspace_client_uses_session_scoped_authenticated_routes() {
@@ -254,15 +365,16 @@ mod tests {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
         let client = DaemonClient {
-            base_url: format!("http://{endpoint}"),
+            connection: std::sync::Arc::new(std::sync::RwLock::new(Connection {
+                base_url: format!("http://{endpoint}"),
+                control_token: Some("control-token".to_owned()),
+                ..Connection::default()
+            })),
             agent: ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout_connect(Duration::from_secs(2))
                 .timeout_read(Duration::from_secs(5))
                 .build(),
-            instance_id: None,
-            bearer_token: None,
-            control_token: Some("control-token".to_owned()),
             home: None,
         };
         let status = client.runtime_status().unwrap();
@@ -786,7 +898,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_runtime_panels_use_daemon_usage_plugins_and_settings() {
+    fn runtime_panels_use_authenticated_daemon_usage_plugins_and_settings() {
         use std::io::Write;
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -811,16 +923,24 @@ mod tests {
                 ),
                 ("GET /api/plugins", r#"{"plugins":["lint"]}"#),
                 (
+                    "GET /api/web-access?session=ses_usage",
+                    r#"{"version":4,"search":"deny","fetch":"ask","backend":"auto","background":false,"fallback":false,"diagnostic":"test"}"#,
+                ),
+                (
+                    "PUT /api/web-access?session=ses_usage",
+                    r#"{"version":5,"search":"ask"}"#,
+                ),
+                (
                     "GET /api/settings",
                     r#"{"provider":"openai","model":"gpt-test","has_api_key":true,"plugins":["lint"]}"#,
                 ),
                 (
                     "GET /api/tui/preferences",
-                    r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":0}"#,
+                    r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":0,"permission_mode":null}"#,
                 ),
                 (
                     "POST /api/tui/preferences",
-                    r#"{"reduce_motion":true,"message_roles":false,"onboarding_version":2}"#,
+                    r#"{"reduce_motion":true,"message_roles":false,"onboarding_version":2,"permission_mode":"auto"}"#,
                 ),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -836,12 +956,21 @@ mod tests {
                             .contains("authorization: bearer panel-token")
                     );
                 }
+                if path.starts_with("PUT /api/web-access") {
+                    let body: Value =
+                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    assert_eq!(
+                        body,
+                        serde_json::json!({"version":4,"search":"ask","fetch":"ask","backend":"auto","background":false,"fallback":false})
+                    );
+                }
                 if path == "POST /api/tui/preferences" {
                     let body: Value =
                         serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
                     assert_eq!(body["reduce_motion"], true);
                     assert_eq!(body["message_roles"], false);
                     assert_eq!(body["onboarding_version"], 2);
+                    assert_eq!(body["permission_mode"], "auto");
                 }
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
@@ -859,6 +988,14 @@ mod tests {
         assert_eq!(activity.sessions[0].id, "ses_usage");
         assert!(client.usage_activity(1).is_err());
         assert_eq!(client.plugins().unwrap()["plugins"][0], "lint");
+        let status = client.web_access_status("ses_usage").unwrap();
+        let view = crate::web_access::run("daemon", "search=ask", status, |body| {
+            client
+                .set_web_access("ses_usage", body)
+                .map_err(crate::web_access::daemon_error)
+        })
+        .unwrap();
+        assert!(view.contains("v5"));
         let settings = client.settings().unwrap();
         assert_eq!(settings["provider"], "openai");
         assert_eq!(settings["has_api_key"], true);
@@ -868,12 +1005,21 @@ mod tests {
         assert!(preferences.message_roles);
         assert_eq!(preferences.onboarding_version, 0);
         let preferences = client
-            .update_tui_preferences(Some(true), Some(false), Some(2))
+            .update_tui_preferences(Some(true), Some(false), Some(2), Some("auto"))
             .unwrap();
         assert!(preferences.reduce_motion);
         assert!(!preferences.message_roles);
         assert_eq!(preferences.onboarding_version, 2);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn tui_preferences_accept_older_responses_without_permission_mode() {
+        let preferences: super::dto::TuiPreferences = serde_json::from_str(
+            r#"{"reduce_motion":false,"message_roles":true,"onboarding_version":0}"#,
+        )
+        .unwrap();
+        assert_eq!(preferences.permission_mode, None);
     }
 
     #[test]
@@ -959,6 +1105,30 @@ mod tests {
             )
             .is_err()
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connector_routes_require_advertised_capability() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let client = DaemonClient::connect_with_token(endpoint, None).unwrap();
+        let error = client.connector_status().unwrap_err();
+        assert!(matches!(
+            error,
+            DaemonClientError::UnsupportedCapability {
+                capability: "connector.status"
+            }
+        ));
         server.join().unwrap();
     }
 
@@ -1312,5 +1482,207 @@ mod tests {
             0
         );
         server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    const HEALTH_BODY: &str = r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#;
+
+    #[cfg(unix)]
+    fn write_discovery(home: &std::path::Path, endpoint: std::net::SocketAddr, token: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            home.join("daemon.json"),
+            serde_json::json!({
+                "pid": 1,
+                "endpoint": endpoint.to_string(),
+                "protocol_version": API_VERSION,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let token_path = home.join("daemon.control");
+        std::fs::write(&token_path, token).unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(unix)]
+    struct StubExpectation {
+        path_prefix: &'static str,
+        bearer: Option<&'static str>,
+        status: u16,
+        content_type: &'static str,
+        body: &'static str,
+    }
+
+    #[cfg(unix)]
+    fn health(bearer: Option<&'static str>) -> StubExpectation {
+        StubExpectation {
+            path_prefix: "/health",
+            bearer,
+            status: 200,
+            content_type: "application/json",
+            body: HEALTH_BODY,
+        }
+    }
+
+    #[cfg(unix)]
+    fn json(bearer: Option<&'static str>, status: u16, body: &'static str) -> StubExpectation {
+        StubExpectation {
+            path_prefix: "/api/sessions",
+            bearer,
+            status,
+            content_type: "application/json",
+            body,
+        }
+    }
+
+    #[cfg(unix)]
+    fn stub_daemon(
+        listener: std::net::TcpListener,
+        expectations: Vec<StubExpectation>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for expectation in expectations {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request(&mut stream);
+                assert!(
+                    request.starts_with(&format!("GET {} HTTP/1.1", expectation.path_prefix)),
+                    "{request}"
+                );
+                let lower = request.to_ascii_lowercase();
+                match expectation.bearer {
+                    Some(token) => assert!(
+                        lower.contains(&format!("authorization: bearer {token}")),
+                        "{request}"
+                    ),
+                    None => assert!(!lower.contains("authorization:"), "{request}"),
+                }
+                let status = match expectation.status {
+                    200 => "200 OK",
+                    401 => "401 Unauthorized",
+                    other => panic!("unsupported stub status {other}"),
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    expectation.content_type,
+                    expectation.body.len(),
+                    expectation.body
+                )
+                .unwrap();
+            }
+        })
+    }
+
+    /// A daemon restarted on an ephemeral port publishes a new discovery
+    /// record; the next request must follow it instead of failing forever.
+    #[cfg(unix)]
+    #[test]
+    fn client_follows_discovery_to_a_new_daemon_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint_a = listener_a.local_addr().unwrap();
+        let server_a = stub_daemon(
+            listener_a,
+            vec![
+                health(None),
+                health(Some("token-a")),
+                json(Some("token-a"), 200, "[]"),
+            ],
+        );
+        write_discovery(dir.path(), endpoint_a, "token-a");
+        let client = DaemonClient::connect_discovered(dir.path()).unwrap();
+        assert!(client.list_sessions().unwrap().is_empty());
+        server_a.join().unwrap();
+
+        let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint_b = listener_b.local_addr().unwrap();
+        let server_b = stub_daemon(
+            listener_b,
+            vec![
+                health(None),
+                health(Some("token-b")),
+                json(Some("token-b"), 200, "[]"),
+            ],
+        );
+        write_discovery(dir.path(), endpoint_b, "token-b");
+
+        assert!(client.list_sessions().unwrap().is_empty());
+        assert_eq!(client.endpoint(), endpoint_b.to_string());
+        server_b.join().unwrap();
+    }
+
+    /// Every daemon start rotates the control token. A 401 must trigger a
+    /// discovery refresh and a retry even though the endpoint is unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn client_retries_with_the_rotated_control_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let unauthorized = r#"{"error":"unauthorized"}"#;
+        let server = stub_daemon(
+            listener,
+            vec![
+                health(None),
+                health(Some("old-token")),
+                json(Some("old-token"), 401, unauthorized),
+                health(None),
+                health(Some("new-token")),
+                json(Some("new-token"), 200, "[]"),
+            ],
+        );
+        write_discovery(dir.path(), endpoint, "old-token");
+        let client = DaemonClient::connect_discovered(dir.path()).unwrap();
+        write_discovery(dir.path(), endpoint, "new-token");
+
+        assert!(client.list_sessions().unwrap().is_empty());
+        assert_eq!(client.endpoint(), endpoint.to_string());
+        server.join().unwrap();
+    }
+
+    /// The SSE stream must also follow discovery across a daemon restart;
+    /// reconnecting to the old port forever would freeze the transcript.
+    #[cfg(unix)]
+    #[test]
+    fn sse_subscription_follows_discovery_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint_a = listener_a.local_addr().unwrap();
+        let server_a = stub_daemon(listener_a, vec![health(None), health(Some("token-a"))]);
+        write_discovery(dir.path(), endpoint_a, "token-a");
+        let client = DaemonClient::connect_discovered(dir.path()).unwrap();
+        server_a.join().unwrap();
+
+        let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint_b = listener_b.local_addr().unwrap();
+        let server_b = stub_daemon(
+            listener_b,
+            vec![
+                health(None),
+                health(Some("token-b")),
+                StubExpectation {
+                    path_prefix: "/api/sessions/ses_stream/events?after=3",
+                    bearer: Some("token-b"),
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: "data: {\"sequence\":4,\"type\":\"user.message\",\"payload\":{}}\n\n",
+                },
+            ],
+        );
+        write_discovery(dir.path(), endpoint_b, "token-b");
+
+        let receiver = client.subscribe_events("ses_stream".to_owned(), 3);
+        let mut sequence = None;
+        while sequence.is_none() {
+            match receiver.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EventStreamMessage::Event(value) => sequence = value["sequence"].as_u64(),
+                EventStreamMessage::Disconnected(_) => {}
+            }
+        }
+        assert_eq!(sequence, Some(4));
+        assert_eq!(client.endpoint(), endpoint_b.to_string());
+        server_b.join().unwrap();
     }
 }

@@ -65,7 +65,7 @@ const agent = await DaemonAgent.connect({ mode: "local", home: process.env.BLORA
 try {
   const session = await agent.createSession({ title: "Host integration" });
   const requestId = randomUUID();
-  const run = await session.run("Say hello", { requestId, mock: true });
+  const run = await session.run("Say hello", { requestId });
   console.log(await run.wait());
 } finally {
   agent.close();

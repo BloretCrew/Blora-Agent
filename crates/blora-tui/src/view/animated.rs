@@ -37,21 +37,31 @@ pub fn draw_animated(
         );
         HitMap::default()
     };
+    let base_hits = hits.clone();
+    let top_is_settings = model
+        .as_ref()
+        .is_some_and(|model| model.dialog_stack.last().copied() == Some(DialogId::Settings));
     let count = visuals.layers.len();
     if model.as_ref().is_some_and(|model| model.suppress_cursor) && count == 0 {
         frame.set_cursor_position((area.x, area.y));
     }
-    let depth: f64 = visuals
-        .layers
+    // Settings lives in the main conversation area, so it has no visual layer.
+    let render_indices: Vec<usize> = (0..count)
+        .filter(|&index| visuals.layers[index].id != DialogId::Settings)
+        .collect();
+    let depth: f64 = render_indices
         .iter()
-        .map(|layer| ease_backdrop_weight(layer.weight(now)))
+        .map(|&index| ease_backdrop_weight(visuals.layers[index].weight(now)))
         .sum();
     dim_region(frame.buffer_mut(), area, depth, &theme);
-    for index in 0..count {
-        let above: f64 = visuals.layers[index + 1..]
+    for (rank, &index) in render_indices.iter().enumerate() {
+        let above: f64 = render_indices[rank + 1..]
             .iter()
-            .map(|layer| layer.weight(now))
+            .map(|&next| visuals.layers[next].weight(now))
             .sum();
+        let settings_above = visuals.layers[index + 1..]
+            .iter()
+            .any(|layer| layer.id == DialogId::Settings);
         let visual = &mut visuals.layers[index];
         let mut layer_hits = HitMap {
             modal: true,
@@ -69,7 +79,7 @@ pub fn draw_animated(
                 })
             } else if let Some(model) = model {
                 let mut layer_model = model.clone();
-                if index + 1 != count {
+                if index + 1 != count || settings_above {
                     layer_model.pointer = None;
                 }
                 layer_hits = render_layer(frame, area, &layer_model, visual.id, &theme);
@@ -98,6 +108,9 @@ pub fn draw_animated(
             composite_fade(&layer, frame.buffer_mut(), weight, &theme);
         }
         hits = layer_hits;
+    }
+    if top_is_settings {
+        hits = base_hits;
     }
     hits
 }

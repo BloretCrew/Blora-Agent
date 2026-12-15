@@ -5,15 +5,14 @@
 
 use super::*;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RunBody {
     prompt: String,
     #[serde(default)]
     request_id: Option<String>,
     #[serde(default)]
     confirmed: bool,
-    #[serde(default)]
-    mock: bool,
     #[serde(default)]
     auto_approve: bool,
     #[serde(default)]
@@ -30,8 +29,32 @@ pub(crate) struct RunBody {
     output_schema: Option<Value>,
 }
 
+#[derive(Clone)]
+pub(super) struct ActiveRun {
+    pub(super) cancel: CancelToken,
+    pub(super) subject: Option<String>,
+    pub(super) permission: PermissionMode,
+}
+
+impl ActiveRun {
+    pub(super) fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+impl From<CancelToken> for ActiveRun {
+    fn from(cancel: CancelToken) -> Self {
+        Self {
+            cancel,
+            subject: Some("local".into()),
+            permission: PermissionMode::Auto,
+        }
+    }
+}
+
 pub(super) struct CancelMapCleanup {
-    pub(super) map: Arc<Mutex<HashMap<String, CancelToken>>>,
+    pub(super) map: Arc<Mutex<HashMap<String, ActiveRun>>>,
     pub(super) id: String,
 }
 
@@ -316,18 +339,59 @@ pub(super) async fn acknowledge_interrupted_run(
         external_systems_reviewed: body.external_systems_reviewed,
     }))
 }
-pub(super) async fn start_session_run(
-    State(state): State<AppState>,
-    headers: HttpHeaderMap,
-    Path(id): Path<String>,
-    Json(body): Json<RunBody>,
-) -> Result<(StatusCode, Json<RunAccepted>), ApiError> {
-    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
-    ensure_session(&state, &headers, &session_id)?;
-    if body.prompt.trim().is_empty() {
-        return Err(ApiError("prompt is empty".to_owned()));
+
+// Resolve once for admission and execution. A saved bypass setting is not consent
+// to bypass approvals for a new HTTP request.
+fn run_permission(
+    state: &AppState,
+    session_id: &SessionId,
+    body: &RunBody,
+) -> Result<PermissionMode, ApiError> {
+    let mode = match body.permission_mode.as_deref() {
+        None | Some("") => state
+            .runtime
+            .session_permission_setting(session_id)
+            .map_err(ApiError::from)?
+            .unwrap_or(if body.auto_approve {
+                PermissionMode::Yolo
+            } else {
+                PermissionMode::Auto
+            }),
+        Some(text) => PermissionMode::parse(text)
+            .ok_or_else(|| ApiError(format!("unknown permission_mode: {text}")))?,
+    };
+    if (body.auto_approve || mode == PermissionMode::Yolo) && !body.confirmed {
+        return Err(ApiError(
+            "confirmed: true is required for bypassPermissions".to_owned(),
+        ));
     }
-    let user = current_user(&state, &headers)?;
+    Ok(mode)
+}
+
+pub(super) fn input_options(
+    state: &AppState,
+    headers: &HttpHeaderMap,
+    session_id: &SessionId,
+    confirmed: bool,
+) -> Result<(String, RunOptions), ApiError> {
+    http_options(
+        state,
+        headers,
+        session_id,
+        &RunBody {
+            confirmed,
+            ..Default::default()
+        },
+    )
+}
+
+fn http_options(
+    state: &AppState,
+    headers: &HttpHeaderMap,
+    session_id: &SessionId,
+    body: &RunBody,
+) -> Result<(String, RunOptions), ApiError> {
+    let user = current_user(state, headers)?;
     let subject = user
         .as_ref()
         .map_or("local", |user| user.id.as_str())
@@ -344,37 +408,37 @@ pub(super) async fn start_session_run(
         }
         Some(token)
     });
-    let permission = match body.permission_mode.as_deref() {
-        None | Some("") => None,
-        Some(text) => Some(
-            PermissionMode::parse(text)
-                .ok_or_else(|| ApiError(format!("unknown permission_mode: {text}")))?,
-        ),
-    };
-    let auto_approve = permission.map_or(body.auto_approve, PermissionMode::auto_approve);
-    if (body.auto_approve || permission == Some(PermissionMode::Yolo)) && !body.confirmed {
-        return Err(ApiError(
-            "confirmed: true is required for bypassPermissions".to_owned(),
-        ));
-    }
+    let permission = run_permission(state, session_id, body)?;
+    let auto_approve = permission.auto_approve();
     let options = RunOptions {
-        mock: body.mock
-            || blora_model::should_auto_mock(
-                body.provider.as_deref().unwrap_or(""),
-                passport_user_token.as_deref(),
-            ),
         auto_approve,
         interactive: !auto_approve,
         can_ask: true,
-        provider: body.provider.unwrap_or_default(),
-        model: body.model.unwrap_or_default(),
+        provider: body.provider.clone().unwrap_or_default(),
+        model: body.model.clone().unwrap_or_default(),
         worktree: body.worktree,
         passport_user_token,
-        permission,
-        attachments: body.attachments,
-        output_schema: body.output_schema,
+        permission: Some(permission),
+        attachments: body.attachments.clone(),
+        output_schema: body.output_schema.clone(),
         ..RunOptions::default()
     };
+    Ok((subject, options))
+}
+
+pub(super) async fn start_session_run(
+    State(state): State<AppState>,
+    headers: HttpHeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<RunBody>,
+) -> Result<(StatusCode, Json<RunAccepted>), ApiError> {
+    let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
+    ensure_session(&state, &headers, &session_id)?;
+    if body.prompt.trim().is_empty() {
+        return Err(ApiError("prompt is empty".to_owned()));
+    }
+    attachments::validate(&state, &session_id, &body.attachments).await?;
+    let (subject, options) = http_options(&state, &headers, &session_id, &body)?;
     submit_run(
         state,
         session_id,
@@ -416,7 +480,6 @@ pub(crate) fn submit_run(
                 "operation": "local.run.submit",
                 "subject": subject,
                 "prompt": prompt,
-                "mock": options.mock,
                 "interactive": options.interactive,
                 "provider": options.provider,
                 "model": options.model,
@@ -428,7 +491,8 @@ pub(crate) fn submit_run(
             .map_err(|error| ApiError(error.to_string()))?,
         );
     } else {
-        hasher.update([u8::from(options.mock)]);
+        hasher.update(options.provider.as_bytes());
+        hasher.update(options.model.as_bytes());
         hasher.update(prompt.as_bytes());
     }
     let prompt_hash = format!("{:x}", hasher.finalize());
@@ -458,53 +522,33 @@ pub(crate) fn submit_run(
             }),
         ));
     }
-    let cancel = CancelToken::new();
-    {
-        let mut active = state
-            .cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.contains_key(&id) {
-            return Err(ApiError::conflict("session is running"));
-        }
-        active.insert(id.clone(), cancel.clone());
-    }
-    let inserted = match state
+    let paused_run = state.runtime.last_paused_run(&session_id)?;
+    let (cancel, cleanup) = admit_run(&state, &session_id, subject, &options)?;
+    if !state
         .runtime
-        .reserve_run_request(&session_id, &request_id, &prompt_hash)
+        .reserve_run_request(&session_id, &request_id, &prompt_hash)?
     {
-        Ok(inserted) => inserted,
-        Err(error) => {
-            state
-                .cancels
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
-            return Err(ApiError::from(error));
-        }
-    };
-    if !inserted {
-        state
-            .cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
         return Err(ApiError::conflict("request_id was accepted concurrently"));
     }
+    // Pin the run id before spawning so the relay can correlate the first event.
+    let resuming = paused_run.is_some();
+    let execution_id = paused_run.unwrap_or_else(RunId::generate);
+    state.runtime.finish_run_request(
+        &session_id,
+        &request_id,
+        Some(execution_id.as_str()),
+        "running",
+    )?;
     let runtime = state.runtime.clone();
-    let cancels = state.cancels.clone();
+    let worker = state.clone();
     let request_id_for_task = request_id.clone();
-    let id_for_task = id.clone();
+    let execution_id_for_task = execution_id.clone();
     tokio::task::spawn_blocking(move || {
-        let _cleanup = CancelMapCleanup {
-            map: cancels,
-            id: id_for_task,
-        };
         let receiver = runtime.subscribe();
         let monitor_runtime = runtime.clone();
         let monitor_session = session_id.clone();
         let monitor_request_id = request_id_for_task.clone();
-        let execution_id = RunId::generate();
+        let execution_id = execution_id_for_task;
         let monitor_run = execution_id.clone();
         let (monitor_stop, monitor_stop_rx) = std::sync::mpsc::channel::<()>();
         let monitor = std::thread::spawn(move || {
@@ -517,7 +561,7 @@ pub(crate) fn submit_run(
                         if event.session_id == monitor_session
                             && event.run_id.as_ref() == Some(&monitor_run) =>
                     {
-                        if event.event_type == "run.created" {
+                        if event.event_type == "run.started" {
                             let _ = monitor_runtime.finish_run_request(
                                 &monitor_session,
                                 &monitor_request_id,
@@ -541,7 +585,25 @@ pub(crate) fn submit_run(
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if sdk_native_only {
                 // Never dispatch SDK traffic through an external harness.
-                runtime.run_with_id(
+                if resuming {
+                    runtime.resume_paused_run_with_id(
+                        &session_id,
+                        execution_id.clone(),
+                        &prompt,
+                        &cancel,
+                        &options,
+                    )
+                } else {
+                    runtime.run_with_id(
+                        &session_id,
+                        execution_id.clone(),
+                        &prompt,
+                        &cancel,
+                        &options,
+                    )
+                }
+            } else if resuming {
+                runtime.resume_foreground_run_with_id(
                     &session_id,
                     execution_id.clone(),
                     &prompt,
@@ -560,6 +622,7 @@ pub(crate) fn submit_run(
         }));
         let _ = monitor_stop.send(());
         let _ = monitor.join();
+        let succeeded = matches!(&outcome, Ok(Ok(_)));
         let terminal_status = match outcome {
             Ok(Ok(_)) if cancel.is_cancelled() => "cancelled",
             Ok(Err(blora_types::BloraError::Cancelled)) => "cancelled",
@@ -586,6 +649,10 @@ pub(crate) fn submit_run(
             Some(blora_types::RunStatus::Completed) => "succeeded",
             Some(blora_types::RunStatus::Failed) => "failed",
             Some(blora_types::RunStatus::Cancelled) => "cancelled",
+            // A paused run is non-terminal in the runtime and resumes under the
+            // same id. Close this request so it cannot block the resume; the
+            // recap notification already told the user why it stopped.
+            Some(blora_types::RunStatus::Paused) => "cancelled",
             Some(_) => "interrupted",
             None => terminal_status,
         };
@@ -597,6 +664,18 @@ pub(crate) fn submit_run(
         ) {
             tracing::error!(session_id = %session_id, error = %error, "failed to persist terminal run request state");
         }
+        if !sdk_native_only {
+            session_inputs::finish_worker(
+                &worker,
+                &session_id,
+                &cancel,
+                &options,
+                cleanup,
+                succeeded && terminal_status == "succeeded",
+            );
+        } else {
+            drop(cleanup);
+        }
     });
     Ok((
         StatusCode::ACCEPTED,
@@ -604,7 +683,7 @@ pub(crate) fn submit_run(
             session_id: id,
             request_id,
             status: "accepted".to_owned(),
-            run_id: None,
+            run_id: Some(execution_id.to_string()),
         }),
     ))
 }
@@ -622,52 +701,9 @@ pub(super) async fn run_session(
     }
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
     ensure_session(&state, &headers, &session_id)?;
-    // Logged-in PassPort users run on the PassPort provider by default, so
-    // they never fall back to the mock provider for lack of an API key.
-    let passport_user_token = current_user(&state, &headers)?.and_then(|user| {
-        let token = user
-            .passport_app_token
-            .filter(|token| !token.trim().is_empty())?;
-        if user
-            .passport_token_expires_at
-            .is_some_and(|expires| expires <= chrono::Utc::now())
-        {
-            return None;
-        }
-        Some(token)
-    });
-    let runtime = state.runtime.clone();
-    let prompt = body.prompt;
-    let cancel = CancelToken::new();
-    let provider = body.provider.unwrap_or_default();
-    let permission = match body.permission_mode.as_deref() {
-        None | Some("") => None,
-        Some(text) => Some(
-            PermissionMode::parse(text)
-                .ok_or_else(|| ApiError(format!("unknown permission_mode: {text}")))?,
-        ),
-    };
-    let auto_approve = permission.map_or(body.auto_approve, PermissionMode::auto_approve);
-    if (body.auto_approve || permission == Some(PermissionMode::Yolo)) && !body.confirmed {
-        return Err(ApiError(
-            "confirmed: true is required for bypassPermissions".to_owned(),
-        ));
-    }
-    let options = RunOptions {
-        mock: body.mock || blora_model::should_auto_mock(&provider, passport_user_token.as_deref()),
-        auto_approve,
-        interactive: !auto_approve,
-        can_ask: true,
-        provider,
-        model: body.model.unwrap_or_default(),
-        worktree: body.worktree,
-        passport_user_token,
-        permission,
-        attachments: body.attachments,
-        output_schema: body.output_schema,
-        ..RunOptions::default()
-    };
-    {
+    attachments::validate(&state, &session_id, &body.attachments).await?;
+    let (subject, options) = http_options(&state, &headers, &session_id, &body)?;
+    let (cancel, cleanup) = {
         let _admission = state
             .run_admission
             .lock()
@@ -675,27 +711,75 @@ pub(super) async fn run_session(
         if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(ApiError::conflict("daemon is stopping"));
         }
-        let mut active = state
-            .cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.contains_key(&id) {
-            return Err(ApiError::conflict("session is running"));
-        }
-        active.insert(id.clone(), cancel.clone());
-    }
+        admit_run(&state, &session_id, Some(&subject), &options)?
+    };
+    let worker = state.clone();
     let result = tokio::task::spawn_blocking(move || {
-        runtime.run_foreground(&session_id, &prompt, &cancel, &options)
+        let result = worker
+            .runtime
+            .run_foreground(&session_id, &body.prompt, &cancel, &options);
+        session_inputs::finish_worker(
+            &worker,
+            &session_id,
+            &cancel,
+            &options,
+            cleanup,
+            result.is_ok(),
+        );
+        result
     })
     .await;
-    state
-        .cancels
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&id);
     result
         .map_err(|err| ApiError(err.to_string()))?
         .map_err(ApiError::from)?;
     let session_id = SessionId::parse(&id).map_err(ApiError::from)?;
     to_json(&state, &session_id).map(Json)
+}
+
+// Caller holds run_admission. Never let another run take a live inbox, particularly
+// an SDK or connector request with a different execution policy.
+fn admit_run(
+    state: &AppState,
+    session: &SessionId,
+    subject: Option<&str>,
+    options: &RunOptions,
+) -> Result<(CancelToken, CancelMapCleanup), ApiError> {
+    if !state.runtime.inbox_paused(session)? && !state.runtime.pending_inputs(session)?.is_empty() {
+        return Err(ApiError::conflict(
+            "session has pending inputs; resume or clear them first",
+        ));
+    }
+    reserve_active(state, session, subject, options)
+}
+
+pub(super) fn reserve_active(
+    state: &AppState,
+    session: &SessionId,
+    subject: Option<&str>,
+    options: &RunOptions,
+) -> Result<(CancelToken, CancelMapCleanup), ApiError> {
+    let mut active = state
+        .cancels
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if active.contains_key(session.as_str()) {
+        return Err(ApiError::conflict("session is running"));
+    }
+    let cancel = CancelToken::new();
+    let id = session.to_string();
+    active.insert(
+        id.clone(),
+        ActiveRun {
+            cancel: cancel.clone(),
+            subject: subject.map(str::to_owned),
+            permission: options.permission_mode(),
+        },
+    );
+    Ok((
+        cancel,
+        CancelMapCleanup {
+            map: state.cancels.clone(),
+            id,
+        },
+    ))
 }

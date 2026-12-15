@@ -44,6 +44,7 @@ fn projection() -> SessionProjection {
         KnownPayload::ToolCompleted(ToolCompleted {
             tool: "read_file".to_owned(),
             ok: true,
+            call_id: Some("c1".to_owned()),
         }),
         KnownPayload::AssistantMessageCompleted(AssistantMessageCompleted {
             text: "主题在 `theme.rs` 中定义：\n\n- `Palette` 列出六套预设\n- `Scheme` 控制明暗\n- `Theme::current()` 读取偏好并返回语义色\n\n需要我换成晶液风格吗？".to_owned(),

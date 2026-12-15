@@ -5,7 +5,6 @@ mod context;
 mod event_stream;
 mod events;
 mod foreground;
-mod queue;
 mod runner;
 
 use blora_events::{HarnessChanged, KnownPayload};
@@ -49,7 +48,6 @@ impl Runtime {
 mod tests {
     use super::context::context_prompt;
     use super::events::collect_warning;
-    use super::queue;
     use super::{HarnessChanged, HarnessKind, KnownPayload, Runtime};
     use crate::RunOptions;
     use blora_events::{
@@ -191,7 +189,7 @@ mod tests {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
         let id = session(&runtime, "/tmp");
         runtime
-            .set_session_routing(&id, "mock", "native-model")
+            .set_session_routing(&id, "scripted", "native-model")
             .unwrap();
         runtime
             .emit(
@@ -206,7 +204,7 @@ mod tests {
             .unwrap();
         let projection = runtime.show_session(&id).unwrap();
         assert_eq!(projection.model.as_deref(), Some("native-model"));
-        assert_eq!(projection.provider.as_deref(), Some("mock"));
+        assert_eq!(projection.provider.as_deref(), Some("scripted"));
         assert_eq!(projection.external_model.as_deref(), Some("external-model"));
     }
 
@@ -214,14 +212,7 @@ mod tests {
     fn context_cursor_only_sends_missing_history() {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
         let id = session(&runtime, "/tmp");
-        runtime
-            .run_mock(
-                &id,
-                "old-user",
-                &CancelToken::new(),
-                &crate::MockRunOptions::default(),
-            )
-            .unwrap();
+        crate::test_support::run_text(&runtime, &id, "old-user", &["old reply"]).unwrap();
         let cursor = runtime.show_session(&id).unwrap().last_sequence;
         let all = context_prompt(&runtime.events(&id).unwrap(), 0, "new-user");
         assert!(all.contains("old-user"));
@@ -236,6 +227,10 @@ mod tests {
     fn foreground_native_and_external_imagine_boundary() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        crate::test_support::install(
+            &runtime,
+            std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+        );
         let id = session(&runtime, dir.path().to_str().unwrap());
         runtime
             .run_foreground(
@@ -243,7 +238,6 @@ mod tests {
                 "hello",
                 &CancelToken::new(),
                 &RunOptions {
-                    mock: true,
                     ..Default::default()
                 },
             )
@@ -281,6 +275,7 @@ mod tests {
             let options = RunOptions {
                 provider: "invalid-native-provider".into(),
                 model: "do-not-send".into(),
+                permission: Some(crate::PermissionMode::Ask),
                 ..Default::default()
             };
             runtime.queue_steer(&id, "queued-message").unwrap();
@@ -342,14 +337,7 @@ mod tests {
             runtime
                 .set_session_harness(&id, HarnessKind::Blora)
                 .unwrap();
-            runtime
-                .run_mock(
-                    &id,
-                    "native-extra",
-                    &CancelToken::new(),
-                    &crate::MockRunOptions::default(),
-                )
-                .unwrap();
+            crate::test_support::run_text(&runtime, &id, "native-extra", &["extra reply"]).unwrap();
             runtime
                 .set_session_harness(&id, HarnessKind::Codex)
                 .unwrap();
@@ -529,6 +517,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
                     call,
                     KnownPayload::ToolStarted(ToolStarted {
                         tool: "shell".into(),
+                        call_id: None,
                     }),
                 )
                 .unwrap();
@@ -542,6 +531,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
                 KnownPayload::ToolCompleted(ToolCompleted {
                     tool: "shell".into(),
                     ok: true,
+                    call_id: None,
                 }),
             )
             .unwrap();
@@ -565,26 +555,36 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
             runtime.queue_steer(&id, message).unwrap();
         }
         let cancel = CancelToken::new();
-        let mut calls = 0;
-        let result = queue::drain(&runtime, &id, &cancel, |message| {
-            calls += 1;
+        let pending = runtime.pending_inputs(&id).unwrap();
+        let first = runtime.claim_input(&id, pending[0].id).unwrap().unwrap();
+        runtime
+            .emit_referenced_input(
+                &id,
+                &RunId::generate(),
+                &TurnId::generate(),
+                first.item().text.clone(),
+                None,
+                vec![],
+                Some(first.item().id),
+            )
+            .unwrap();
+        drop(first);
+        cancel.cancel();
+        assert!(
             runtime
-                .emit(
-                    &id,
-                    None,
-                    None,
-                    KnownPayload::UserInput(UserInput {
-                        text: message.into(),
-                        ..Default::default()
-                    }),
-                )
-                .unwrap();
-            cancel.cancel();
-            Ok(RunId::generate())
-        });
-        assert!(matches!(result, Err(BloraError::Cancelled)));
-        assert_eq!(calls, 1);
-        assert_eq!(runtime.store.take_steers(&id).unwrap(), ["second", "third"]);
+                .drain_inputs(&id, &cancel, &RunOptions::default(), HarnessKind::Codex)
+                .is_err()
+        );
+        assert!(runtime.inbox_paused(&id).unwrap());
+        assert_eq!(
+            runtime
+                .pending_inputs(&id)
+                .unwrap()
+                .into_iter()
+                .map(|item| item.text)
+                .collect::<Vec<_>>(),
+            ["second", "third"]
+        );
     }
 
     #[test]
@@ -593,14 +593,9 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"item.
         let id = session(&runtime, "/tmp");
         runtime.queue_steer(&id, "first").unwrap();
         runtime.queue_steer(&id, "second").unwrap();
-        let cancel = CancelToken::new();
-        assert!(
-            queue::drain(&runtime, &id, &cancel, |_| {
-                cancel.cancel();
-                Err(BloraError::Cancelled)
-            })
-            .is_err()
-        );
+        let pending = runtime.pending_inputs(&id).unwrap();
+        let first = runtime.claim_input(&id, pending[0].id).unwrap().unwrap();
+        drop(first);
         assert_eq!(runtime.store.take_steers(&id).unwrap(), ["first", "second"]);
     }
 

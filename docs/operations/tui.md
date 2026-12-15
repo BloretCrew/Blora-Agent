@@ -2,9 +2,15 @@
 
 ## Daemon 附着 viewer
 
+### daemon 重启与自动重连
+
+daemon 每次启动都会发布新的 `daemon.json`（默认使用新的临时端口）并轮换 `daemon.control` 中的控制令牌。TUI 的 daemon client 不再固定首次连接的端点：请求遇到连接失败或 401 时会重新读取 discovery 后重试一次；只有确定未送达服务端（连接失败 / DNS）或幂等读取才会自动重试，可能已送达的写请求不会被自动重放。SSE 订阅同样从最后交付的 sequence 跟随新端点重连，并按 canonical history 补齐。
+
+因此 settings 中的「重启 daemon」不再要求重新打开界面：TUI 会重新连接并自动重新附着到原会话。lease 丢失（daemon 重启、系统休眠）也会在后台自动重新建立；仍不可达时状态栏只保留一条错误提示，恢复后显示「daemon 连接已恢复」。首次启动会等待 daemon 就绪最多 30 秒，避免大型 home 的数据库迁移被误判为启动失败。
+
 当本机 daemon 已运行时，默认 `blora` 启动轻量 session viewer。CLI 另提供明确只读 `blora session daemon-list` 与 `blora session daemon-show <id>`：仅请求 daemon API，daemon 未运行时 fail closed、不创建本地 Runtime/SQLite；daemon 运行期间，旧的本地 `blora session list/show/replay` fail closed，daemon 停止后仍保留其本地语义。没有 daemon 时默认入口仍启动旧的本地 Runtime 主 TUI。daemon-only session 子命令是独立 CLI 查询切片，不代表主 TUI `run(&Runtime)` 已接入 daemon backend。显式 `blora tui --backend local` 启动完整本地 Runtime TUI；`blora tui --backend daemon` 要求 daemon 已运行，仅进入精简 daemon viewer，未连接时 fail closed 且不启动本地 Runtime；该 daemon viewer 不是完整主 TUI，尚不支持主界面的 provider/settings/tasks/memory 等 Runtime-only 操作。显式 daemon backend 的 CLI resolver 已由无 daemon PTY/unit tests 覆盖其 fail-closed/no-store 边界；viewer 的 `daemon attach` PTY 覆盖其自身生命周期，但不等同于 `tui --backend daemon` 的独立 PTY 输入路径验收。显式 `blora tui` 默认 `--backend local`，只在 daemon 未占用该 home 时启动旧本地完整 TUI；daemon 运行时会在打开本地 SQLite/Runtime 前 fail closed 并提示使用 `blora daemon attach`，避免同一 home 的本地/daemon session 混用。显式执行 `blora daemon attach` 时，若 daemon 尚未运行，CLI 会在 Unix 后台启动 loopback daemon 并附着；viewer 退出后 daemon 继续运行，须用 `blora daemon stop` 停止。viewer 只操作所选 session 的 daemon 状态，不会同时打开第二个本地 Runtime。会话列表可用 `↑` / `↓` 选择、`Enter` 附着、`/` 搜索、`n` 读取下一页、`U` 打开 daemon 用量统计（总览/模型页与全量/30/7 天范围）、`c` 在 daemon 中创建会话、`f` fork 当前会话、选中归档会话时 `u` 恢复该会话、`R` 刷新、`q` 退出。用量统计来自按当前认证用户隔离、有行数上限的 daemon activity API；超限会明确报错，不显示部分统计。
 
-附着后，`M` 打开当前 session mode 选择器（Code/Work/Agent/Imagine），`↑`/`↓` 浏览、`Enter` 应用到同一 daemon session、Esc 取消；切换成功后重新读取当前 daemon snapshot。`r` 启动真实 run，`p` 启动 mock run，`g` 查看 session workspace 的 Git branch/status、变更文件、diff 和 log（最多显示 40 行）；在该视图按 `c` 输入提交说明，再按 `y` 二次确认，只提交列表中实际显示的变更文件（超过 40 个的额外文件不会包含在提交中）；按 `n` 或 Esc 取消会保留未提交变更，不执行 push/pull。`a` 批准、`i` 回答用户问题、`s` steer、`h` 从 canonical history 回放、`u` 按 request ID 查询状态；interrupted recovery 必须先完整回放无缺口的 canonical history，再按 `!` 打开核对清单，逐项检查 history、工具事件、workspace 与相关 external systems 后按 `y` 明确声明已检查；`n`/Esc 取消。声明会写入 canonical audit event，但固定 `side_effects_verified=false`，不证明副作用安全。按 `f` 可浏览该 session 绑定 workspace 的目录、按 Enter 打开目录或预览 UTF-8 文本文件；预览限前 200 行，`r` 刷新目录，`Esc` 返回上级/关闭浏览。预览文件按 `e` 进入轻量远端编辑器，支持 UTF-8 输入/粘贴、方向键、Home/End、Backspace/Delete、Enter 换行、Tab 插入制表符；`Ctrl+S` 通过 session-scoped `PUT /api/workspace/file` 保存，revision 冲突时拒绝覆盖并保留草稿，`Ctrl+Q` 明确放弃未保存草稿。只允许小于等于 2 MiB、无 NUL 的 UTF-8 文件编辑；二进制和超限文件只读。目录与文件读写走 daemon 的 session-scoped bounded workspace API，拒绝越出 workspace 的路径。该轻量 editor 不具备主 TUI 完整多文档/撤销/差异合并能力。viewer 支持对列出的最多 40 个变更文件输入说明并二次确认后本地 commit；在 Git 视图按 `s` 选择 `p` pull 或 `u` push，并再次按 `y` 明确确认才发送同步请求，`n` / Esc 取消。pull 要求工作区 clean 且分支有 upstream，并使用 `--ff-only`；push 只推当前 HEAD 到 upstream。此 viewer 不含设置或主 TUI 的其他面板。
+附着后，`M` 打开当前 session mode 选择器（Code/Work/Agent/Imagine），`↑`/`↓` 浏览、`Enter` 应用到同一 daemon session、Esc 取消；切换成功后重新读取当前 daemon snapshot。`r` 启动真实 run，`g` 查看 session workspace 的 Git branch/status、变更文件、diff 和 log（最多显示 40 行）；在该视图按 `c` 输入提交说明，再按 `y` 二次确认，只提交列表中实际显示的变更文件（超过 40 个的额外文件不会包含在提交中）；按 `n` 或 Esc 取消会保留未提交变更，不执行 push/pull。`a` 批准、`i` 回答用户问题、`s` steer、`h` 从 canonical history 回放、`u` 按 request ID 查询状态；interrupted recovery 必须先完整回放无缺口的 canonical history，再按 `!` 打开核对清单，逐项检查 history、工具事件、workspace 与相关 external systems 后按 `y` 明确声明已检查；`n`/Esc 取消。声明会写入 canonical audit event，但固定 `side_effects_verified=false`，不证明副作用安全。按 `f` 可浏览该 session 绑定 workspace 的目录、按 Enter 打开目录或预览 UTF-8 文本文件；预览限前 200 行，`r` 刷新目录，`Esc` 返回上级/关闭浏览。预览文件按 `e` 进入轻量远端编辑器，支持 UTF-8 输入/粘贴、方向键、Home/End、Backspace/Delete、Enter 换行、Tab 插入制表符；`Ctrl+S` 通过 session-scoped `PUT /api/workspace/file` 保存，revision 冲突时拒绝覆盖并保留草稿，`Ctrl+Q` 明确放弃未保存草稿。只允许小于等于 2 MiB、无 NUL 的 UTF-8 文件编辑；二进制和超限文件只读。目录与文件读写走 daemon 的 session-scoped bounded workspace API，拒绝越出 workspace 的路径。该轻量 editor 不具备主 TUI 完整多文档/撤销/差异合并能力。viewer 支持对列出的最多 40 个变更文件输入说明并二次确认后本地 commit；在 Git 视图按 `s` 选择 `p` pull 或 `u` push，并再次按 `y` 明确确认才发送同步请求，`n` / Esc 取消。pull 要求工作区 clean 且分支有 upstream，并使用 `--ff-only`；push 只推当前 HEAD 到 upstream。此 viewer 不含设置或主 TUI 的其他面板。
 
 界面是一块留白的对话画布：顶栏只写 `blora · mode · 会话`，消息用左侧色条区分你 / 助手，底栏是 `❯` 输入、一行状态、一行快捷键。没有围满全屏的边框。
 
@@ -38,13 +44,13 @@
 | 滚轮 | 滚动 transcript；在斜杠列表上则移动选中项 |
 | 单击 | 执行斜杠命令、审批、切换会话、底栏动作 |
 
-鼠标（终端需支持 SGR 鼠标）：滚轮滚动对话；斜杠列表悬停高亮、单击执行（需要参数则补全）；点 `y allow` / `n deny` 审批；顶栏 `‹ ›` 切换会话；点 `running` 取消当前 run；点当前权限名称（如 `default` / `bypassPermissions`）打开独立权限模式选择器；底栏快捷键可点。点斜杠菜单或结果面板以外的区域会关闭它们。
+鼠标（终端需支持 SGR 鼠标）：滚轮滚动对话；斜杠列表悬停高亮、单击执行（需要参数则补全）；点 `y allow` / `n deny` 审批；顶栏 `‹ ›` 切换会话；点 `running` 取消当前 run；点当前权限名称（如“默认确认”或“全自动”）打开独立权限模式选择器；底栏快捷键可点。点斜杠菜单或结果面板以外的区域会关闭它们。
 
 `/help`、`/git`、`/files` 等较长输出显示在 prompt 上方的结果面板，`Esc` 或点击关闭。
 
 ## CrewRouter 模型连接
 
-在 `/provider` 供应商列表选择“连接 CrewRouter…”，输入实例 HTTPS 地址和 API Key；仅验证并保存在用户配置目录的 `blora/crewrouter.json`（Unix `0600`），不写入 session 事件。已连接后列表显示 CrewRouter 的搜索模型库。选择模型会先显示目标 Key 与完整有序回退队列，Enter 明确确认后才调用 CrewRouter 队列更新；`Esc` 取消时不改远端 Key 或会话路由。只更新本人 Key 且需 `models.read`、`keys.read`、`keys.secret`、`keys.write`；不可安全识别本人 Key 时拒绝切换。修改队列会影响共享该 Key 的其他客户端。
+在 `/provider` 供应商列表选择“连接 CrewRouter…”，输入实例 HTTPS 地址和 API Key；仅验证并保存在用户配置目录的 `blora/crewrouter.json`（Unix `0600`），不写入 session 事件。已连接后选择 CrewRouter 会进入全宽单步选择器：先在 Team 列表选择工作区，再进入供应商列表，最后进入模型列表，顶部面包屑显示当前层级。模型页可输入文本筛选（匹配模型 ID、名称、别名或系列），Backspace 修改；`Esc` 先清空筛选，再逐级返回，Team 页按 `Esc` 关闭。模型行显示名称、模型 ID、价格、测试延迟/吞吐以及隐藏或停用状态。选中模型后先显示目标 Key 与完整有序回退队列（或 DeepSeek Harness 绑定），再次按 `Enter` 或点击“确认更新”明确确认后才调用 CrewRouter 队列更新；`Esc` 或点击“取消”取消时不改远端 Key 或会话路由。只更新本人 Key 且需 `models.read`、`keys.read`、`keys.secret`、`keys.write`；不可安全识别本人 Key 时拒绝切换。修改队列会影响共享该 Key 的其他客户端。
 
 ## 执行内核（Harness）
 
@@ -71,13 +77,13 @@
 
 权限选择仅映射到 CLI 支持的能力，不支持的组合由运行层拒绝；Blora 原生网络、路径及沙盒约束不覆盖外部 CLI。跳过确认仍需显式风险确认。仅前台会话请求走外部内核；后台任务、Git 辅助生成和 Imagine 保持 Blora 原生边界，外部内核与 Imagine 的不支持组合会被拒绝。本次不改变 Web 路由。
 
-| 内核 | 默认确认 | 自动接受编辑 | 计划 | 跳过权限确认 |
+| 内核 | 默认确认 | 允许编辑 | 计划 | 全自动 |
 |---|---|---|---|---|
 | Claude Code | `dontAsk`，拒绝未预批准操作 | `acceptEdits`，需要额外确认的操作由 CLI 拒绝 | 暂不支持可靠只读约束 | 显式 `bypassPermissions` |
 | Codex | 只读沙盒，审批策略 `never` | 暂无安全等价映射 | 只读沙盒，审批策略 `never` | 显式绕过审批及沙盒 |
 | Grok Build | `default`，无头接口拒绝无法审批的操作 | `acceptEdits` | 暂不支持已验证的只读沙盒映射 | 显式 `bypassPermissions` |
 
-新增内核的权限能力取决于对应 CLI 的已验证无头协议；不保证与 Blora 四种权限模式逐项等价，不支持或无法保证的组合会被拒绝。
+新增内核的权限能力取决于对应 CLI 的已验证无头协议；不保证与 Blora 五种权限模式逐项等价，不支持或无法保证的组合会被拒绝。
 
 | Hermes Agent | 暂不支持 | 暂不支持 | 暂不支持 | oneshot 模式，仅最终文本 |
 | OpenClaw | 暂不支持 | 暂不支持 | 暂不支持 | 本地请求，核对已配置工作区后执行 |
@@ -91,31 +97,32 @@ Hermes 和当前安装版本的 DeepSeek 每次发起独立请求，由 Blora �
 
 ## 权限模式选择器
 
-点击底栏当前权限名称打开「权限模式」窗口，使用 `↑` / `↓` 选择，`Enter` 确认，`Esc` 取消；鼠标单击可见普通选项立即确认，悬停或窗口内滚轮只移动选择。选项旁标记「当前」，未确认前不会改变权限。
+点击底栏当前权限名称打开「权限模式」窗口，使用 `↑` / `↓` 选择，`Enter` 确认，`Esc` 取消；鼠标单击可见普通选项立即生效，悬停或窗口内滚轮只移动选择。选项旁标记「当前」；选择全自动后立即生效并显示一次非阻塞警示。
 
 | 模式 | 说明 |
 |---|---|
-| `plan` | 只读探索；仅允许写入 `.blora/plan.md`，禁止修改性 shell 命令 |
-| `default` | 文件写入和修改性 shell 命令需要确认 |
-| `acceptEdits` | 工作区文件编辑免确认；修改性 shell 命令仍需确认 |
-| `bypassPermissions` | 跳过普通及危险操作审批；硬性网络禁用、工作区边界与沙盒限制仍有效 |
+| `auto`（默认） | 自动模式：普通工作区编辑按策略放行；密钥、受保护路径和高影响操作需要人工确认。前台联网按网络宿主开关及域规则判定。限定范围的本地测试/构建 Shell 命令交由无工具权限的独立审查模型判断，其他不确定操作需要人工审批 |
+| `acceptEdits` | 允许编辑：工作区文件编辑免确认；修改性 shell 命令仍需确认 |
+| `default` | 默认确认：文件写入和修改性 shell 命令需要确认 |
+| `plan` | 计划（只读）：仅允许写入 `.blora/plan.md`，禁止修改性 shell 命令 |
+| `bypassPermissions` | 全自动：跳过工具审批；硬性拒绝、网络开关与沙盒限制仍生效 |
 
-主界面 `Shift+Tab` 按 `default → acceptEdits → plan → default` 循环，不进入 `bypassPermissions`；从绕过模式切换则回到 `default`。选择 `bypassPermissions` 或使用 `/yes on`、`/settings auto-approve=on`、`/settings permission=bypassPermissions` 时，必须先阅读风险提示并按 `y` 明确确认；`Enter` 和重复鼠标点击不会确认，`n` / `Esc` 取消且保留原模式。
+主界面 `Shift+Tab` 按 `自动模式 → 允许编辑 → 默认确认 → 计划（只读） → 全自动 → 自动模式` 循环，设置面板的正向切换采用相同顺序，反向切换为其逆序。选择全自动后立即生效，不再弹二次确认；进入时及启动恢复到全自动时显示一次非阻塞警示。未知或损坏的偏好回退到自动模式并提示原因；保存失败时当前切换仍生效，状态栏提示保存失败。CLI 的 `--yes` / `--permission` 可显式指定权限模式。API bypass 请求仍必须带 `confirmed: true`。
 
 此窗口复用共享窗口栈、亮度动画和红/黄/绿标题栏控件，支持关闭、最小化、展开；最小化后 `Enter` 只恢复，不确认。窄屏使用紧凑单行选项，说明显示在下方，选择会自动保持可见。弹窗输入不会穿透后台。
 
+Daemon 设置页可开启「影子评估（只记录）」，并查看最近三条匿名结果。开启需要 daemon 配置 `BLORA_PERMISSION_SHADOW_EVALUATION=1`，且用户在设置页显式开启偏好，两项默认均关闭。评估请求会将最近一条用户请求（最多 600 字符）和候选动作的有限字段摘要发送给当前配置的模型提供方，疑似凭据字段会整体脱敏。记录只保存能力、匿名 ID、影子 verdict、provider/model、耗时、策略版本和时间，不保存请求或动作正文。使用 `←` / `→` 在记录行标注人工 `allow` / `deny` / `ask`，此标注仅用于离线评估，不产生授权事件或改变执行结果。旧 daemon 会忽略新字段，TUI 将显示默认关闭。
+
 当前权限以完整模式传给后续前台运行（包括键盘/鼠标发送及插话后续运行），Git 提交说明生成的 RunOptions 也携带当前模式。切换不会改变已经启动的运行；此权限不是会话工作模式，`/plan` 仍用于切换工作模式。Git 手动提交/同步等显式 UI 操作不是模型工具审批。
 
-兼容入口 `/yes` 保留自动批准开关的切换语义（`/yes on` 为 `bypassPermissions`，`/yes off` 为 `default`），`/no` 设置 `default`；设置中的「权限模式」在三个普通模式间循环； `/settings auto-approve=on/off` 兼容开关映射为 `bypassPermissions` / `default`，不会留下另一份独立布尔状态。`/permissions` 显示完整当前模式。权限选择仅对当前 TUI 进程有效，重启默认为 `default`。
-
-后台 `/task`、`/cron`、`/loop` 保留已有任务语义：只保存自动批准布尔开关，`bypassPermissions` 对应开启，其他模式对应关闭，不保存或继承 `plan` / `acceptEdits`。排队成功状态会明确显示这一差异；`/pump` 仍按任务中已保存的设置运行，不使用之后切换的前台权限。
+兼容入口 `/yes` 显式启用 `bypassPermissions`，`/yes off` 与 `/no` 恢复自动模式，`/auto` 显式恢复自动模式；`/settings permission=...` 可选择具体模式。旧 `auto-approve=on/off` 仍兼容为全自动/自动模式。用户选择的主界面权限模式保存在 TUI 偏好中，重启后恢复；没有保存过偏好时默认为自动模式。侧聊单独选择的模式只作用于该侧聊，不写入全局偏好。会话中显式保存的权限模式仍优先于运行默认。后台 `/task`、`/cron`、`/loop` 的既有自动批准语义保持不变。GitHub Action 未指定权限模式时默认使用自动模式，需要无人值守全自动时显式配置 `bypassPermissions`。CLI 与 TUI 的无参默认均为自动模式。
 
 ## 手机与窄屏终端
 
 通过手机终端或 SSH 使用时，界面会根据终端列数和行数自动调整，无需开启额外选项：
 
 - 小于 60 列时减少左右留白，底栏使用紧凑中文操作按钮；支持 SGR 鼠标的终端可以直接点按。
-- 模型信息优先显示 当前权限模式名称（`plan` / `default` / `acceptEdits` / `bypassPermissions`），长模型名按可用宽度省略，点击可见模型名称打开选择器。
+- 模型信息优先显示 当前权限模式名称（自动模式 / 允许编辑 / 默认确认 / 计划（只读）/ 全自动），长模型名按可用宽度省略，点击可见模型名称打开选择器。
 - 供应商与模型窗口在内容宽度不足 60 列时改为上下排列，方向键和点按保留原有行为，选中项自动保持可见。
 - 少于 14 行时省去顶栏分隔行；软键盘打开或终端缩小时，命令菜单缩短，并保留输入区与对话空间。
 - 长中文输入显示完整字符的末尾，并为输入光标保留一列。
@@ -156,7 +163,7 @@ Git 窗口默认打开“操作”页。单击文件行选中并查看差异，�
 
 运行：`/compact` `/checkpoint` `/cancel` `/steer` `/yes` `/no` `/permissions` `/approvals` `/model` `/provider` `/exec` `/worktree`
 
-**CrewRouter TUI 操作：**输入 `/provider` 并回车打开供应商/模型选择框；未连接时选中“连接 CrewRouter…”并回车，先看到专属说明，再输入实例根 URL，最后单独输入 API Key，之后才进入连接确认页。这个流程不会询问供应商 ID、消息格式或 models.dev。已连接时，向导还可用于重验（实例地址与 Key 均留空即可）或更新连接信息。连接成功后重开 `/provider`、选 CrewRouter，右侧模型库在后台加载；可在模型栏输入文本筛选，Backspace 修改，回车重新查询。加载失败会显示权限/错误提示。选中模型后 Enter 先显示队列或 Harness scope，第二次 Enter 才确认远端修改，Esc 取消。
+**CrewRouter TUI 操作：**输入 `/provider` 并回车打开供应商/模型选择框；未连接时选中“连接 CrewRouter…”并回车，先看到专属说明，再输入实例根 URL，最后单独输入 API Key，之后才进入连接确认页。这个流程不会询问供应商 ID、消息格式或 models.dev。已连接时，向导还可用于重验（实例地址与 Key 均留空即可）或更新连接信息。连接成功后重开 `/provider`、选 CrewRouter，模型库在后台加载，加载完成自动刷新。选择器一次只显示一个层级：Team → 供应商 → 模型；`Enter` 进入下一层或选择模型，`←` 返回上一层，`Esc` 按“清空筛选 → 返回上一层 → 关闭”的顺序退出。鼠标可点击 Team、供应商和模型行完成同样的下钻与选择，面包屑左侧的“← 返回”可逐级回到上一层；确认页的“确认更新”和“取消”也可直接点击。模型页的文本输入直接筛选当前列表，`Backspace` 修改。加载失败会显示权限/错误提示。选中模型后 `Enter` 先显示队列或 Harness scope，第二次 `Enter` 才确认远端修改，`Esc` 取消。
 
 模型开关在选择器中明确显示：直接拥有的本人 Key 可更新全局有序回退队列；如果 API Key 不公开自身 secret，但该连接已在 CrewRouter 侧绑定为本人 Key，则只更新 `deepseek_harness` 专属模型，不碰默认队列。两种更新都要求 `keys.read`、`keys.write`、`keys.secret` 并会影响共享该 Key 的客户端（专属绑定只影响 DeepSeek Harness 流量）。没有安全匹配到 Key/权限不足时拒绝切换并显示错误。`/model`（别名 `/m`）和 `/provider` 均打开这个 TUI 选择器；`/model <name>` 仍可设置会话模型覆盖。
 
@@ -178,13 +185,15 @@ Git 窗口默认打开“操作”页。单击文件行选中并查看差异，�
 
 也可以执行 `/settings message-roles=off` 关闭，或 `/settings message-roles=on` 恢复。
 
-`/settings permission=default|acceptEdits|plan|bypassPermissions` 设置完整模式。CLI/API 支持旧别名 `ask`、`auto-edit`、`yolo`；CLI 显式 `--permission bypassPermissions` 或 `--yes` 视为非交互式风险授权，不另弹 TUI 确认。
+`/settings permission=auto|acceptEdits|default|plan|bypassPermissions` 设置完整模式。没有显式设置时默认为 `auto`。CLI/API 支持旧别名 `ask`、`auto-edit`、`yolo`。CLI 显式 `--permission bypassPermissions` 或 `--yes` 仍视为非交互式风险授权。API bypass 请求必须带 `confirmed: true`。
+
+确定性权限规则可用 `blora permissions list` 查看、`blora permissions add allow|ask|deny tool|command|path|domain PATTERN` 添加，并用 `blora permissions remove INDEX` 删除。用户规则保存在 Blora home 的 `permissions.json`；项目规则位于 `.blora/permissions.json`，只可收紧策略，允许 `ask` 或 `deny`。规则匹配优先级为 `deny > ask > allow`，路径越界、宿主禁网、Plan 限制和 Auto 下的高影响操作确认优先于规则 Allow。审批卡片仍只有单次允许或拒绝。
 
 ### 权限名称与语言
 
-权限选择器、底栏、设置项、模式切换反馈和风险提示使用同一套翻译资源。默认中文显示「默认确认」「自动接受编辑」「计划」「跳过权限确认」；设置 `BLORA_LOCALE=en` 后使用英文界面名称。内置中文与英文资源支持离线显示，远程翻译按键覆盖，缺失或空白译文保留内置回退。
+权限选择器、底栏、设置项、模式切换反馈和风险提示使用同一套翻译资源。默认中文显示「自动模式」「允许编辑」「默认确认」「计划（只读）」「全自动」；设置 `BLORA_LOCALE=en` 后使用英文界面名称。内置中文与英文资源支持离线显示，远程翻译按键覆盖，缺失或空白译文保留内置回退。
 
-命令、配置和事件仍使用 `default`、`acceptEdits`、`plan`、`bypassPermissions` 标识，旧别名继续兼容。
+命令、配置和事件使用 `auto`、`acceptEdits`、`default`、`plan`、`bypassPermissions` 标识，旧别名继续兼容。
 
 ## 主界面提示
 
@@ -214,7 +223,7 @@ Git 窗口默认打开“操作”页。单击文件行选中并查看差异，�
 - **终端**首次打开在当时的项目启动真实交互 shell；内容顶部标明所属目录，切换主项目不会重绑已有 shell。标签隐藏或切换不结束进程，关闭标签及退出程序会清理。支持终端键盘、粘贴、ANSI 屏幕与缩放；`Ctrl+C` 发送中断，不退出 Blora。
 - **侧边对话**创建独立且持久化的原生 Blora 会话，由 runtime 自动生成标题，标签和内容标题显示实际主题，保留独立 ID、创建项目与运行状态。创建时继承原生供应商/模型与权限配置，之后主侧独立维护，登录受阻保留待发送消息；Enter 发送，运行中消息进入自己的队列，`Ctrl+C` 取消侧聊并清空队列，不影响主会话。主/侧会话可并发、独立流式显示；审批条与提问窗口标记侧聊的真实标题。切换主项目不重绑侧会话；关闭时取消任务但不删除已保存历史，重新打开创建新会话。
 
-点击右栏内容获得输入焦点；焦点行显示 `●`，`Ctrl+Tab` 切换右栏标签（非终端标签也支持 `Tab`；终端中的 `Tab` 用于 shell 补全），`Ctrl+G` 返回主输入，`Ctrl+Q` 始终退出。右栏因缩放隐藏时安全返回主输入。弹窗、最小化窗口和关闭动画隔离右栏键盘、粘贴、点击与滚轮。
+点击右栏内容获得输入焦点；焦点行显示 `●`，`Ctrl+Tab` 切换右栏标签（非终端标签也支持 `Tab`；终端中的 `Tab` 用于 shell 补全），`Ctrl+G` 返回主输入，`Ctrl+Q` 始终退出。右栏因缩放隐藏时安全返回主输入。弹窗、最小化窗口和关闭动画隔离右栏键盘、粘贴、点击与滚轮。信息、子代理和侧聊等只读区域支持鼠标拖选文字，松开左键后按现有剪贴板逻辑复制；文件编辑器与终端保留各自的选区与输入行为。
 
 ### 右栏阅读与编辑
 
@@ -224,7 +233,7 @@ Git 窗口默认打开“操作”页。单击文件行选中并查看差异，�
 
 终端滚轮向上以及 Shift+PageUp 查看历史，Shift+PageDown 向实时输出移动；历史位置显示于顶部，此时隐藏 shell 光标。End 或继续键入、粘贴返回实时输出；处于实时输出且 shell 启用鼠标协议时，滚轮交给 shell，按住 Shift 使用本地历史。退出或错误后点击顶部「重新启动」创建新 shell；运行中的 shell 不会被误重启。
 
-侧聊直接复用主对话的转录缓存、消息布局和输入绘制代码：角色标记、Markdown、折叠工具摘要、思考内容和流式输出使用同一实现；`message_roles`、`hide_tools` 与 `/reasoning` 同时作用于主侧。工具摘要双击仅打开所属会话的工具详情，相同索引不会跨主侧命中。系统事件沿用主对话的展示规则。向上滚动查看旧内容，向下回到新内容；新输出到来时保留离底部的阅读锚点，已在底部则自动跟随。「到底部」显示新增渲染行数并恢复跟随。PageUp/PageDown 同样翻阅侧聊。主侧共享 UTF-8 编辑与输入历史组件，保留主窗口现有快捷键；侧聊草稿支持 UTF-8 安全的左右、Home/End、Delete/Backspace，↑/↓ 浏览最近 100 条已发送草稿并可返回未发送草稿；粘贴保留多行，Alt+Enter 或 Shift+Enter 换行，Enter 或「发送」排队。「取消」与 Ctrl+C 取消该侧聊并清空其队列。输入区自适应至五行并始终显示编辑光标，登录受阻保留队列供主窗口登录后重试。
+侧聊直接复用主对话的转录缓存、消息布局和输入绘制代码：角色标记、Markdown、折叠工具摘要、思考内容和流式输出使用同一实现；`message_roles`、`hide_tools` 与 `/reasoning` 同时作用于主侧。单击工具摘要仅打开所属会话的工具详情，相同索引不会跨主侧命中。系统事件沿用主对话的展示规则。向上滚动查看旧内容，向下回到新内容；新输出到来时保留离底部的阅读锚点，已在底部则自动跟随。「到底部」显示新增渲染行数并恢复跟随。PageUp/PageDown 同样翻阅侧聊。主侧共享 UTF-8 编辑与输入历史组件，保留主窗口现有快捷键；侧聊草稿支持 UTF-8 安全的左右、Home/End、Delete/Backspace，↑/↓ 浏览最近 100 条已发送草稿并可返回未发送草稿；粘贴保留多行，Alt+Enter 或 Shift+Enter 换行，Enter 或「发送」排队。「取消」与 Ctrl+C 取消该侧聊并清空其队列。输入区自适应至五行并始终显示编辑光标，登录受阻保留队列供主窗口登录后重试。
 
 ### 文件编辑与语法高亮
 
@@ -325,4 +334,4 @@ Git 工作区中的快速打开与全文搜索通过本机 Git 读取忽略规�
 
 侧聊输入底部新增一行权限、上下文用量、供应商/模型入口，直接复用主对话现有的 PermissionDialog、ContextDialog 和 ProviderDialog，支持相同键盘、鼠标和最小化行为。弹窗边框标明「主对话」或「侧聊 · 实际标题」；打开时锁定目标会话 ID，不因输入焦点或主会话切换而误写其他会话。侧聊聚焦时 Shift+Tab 打开自己的权限选择器，Ctrl+G 返回后主控件仍保持主对话配置。
 
-侧聊供应商/模型写入该侧会话的 session routing，权限只更新侧聊下一次运行的选项。运行中切换不会改写已经启动的 RunOptions；队列中的下一条使用新配置。旁路权限与主对话相同，必须先阅读风险提示并按 `y` 明确确认，Enter 不会启用。新侧聊创建时不写固定标题，由运行层自动命名；TUI 不覆盖已有用户自定义标题，旧默认标题的识别与修复由运行层处理。
+侧聊供应商/模型写入该侧会话的 session routing，权限只更新侧聊下一次运行的选项。运行中切换不会改写已经启动的 RunOptions；队列中的下一条使用新配置。显式选择全自动后立即生效并显示非阻塞警示。新侧聊创建时不写固定标题，由运行层自动命名；TUI 不覆盖已有用户自定义标题，旧默认标题的识别与修复由运行层处理。

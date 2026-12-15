@@ -14,14 +14,13 @@ pub(super) fn routes() -> Router<AppState> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct TaskBody {
     session_id: String,
     title: String,
     prompt: String,
     #[serde(default)]
     delay_seconds: u64,
-    #[serde(default)]
-    mock: bool,
     #[serde(default)]
     auto_approve: bool,
     #[serde(default)]
@@ -85,8 +84,6 @@ pub(super) async fn create_task(
                 .ok_or_else(|| ApiError("invalid delay_seconds".to_owned()))?,
         )
     };
-    let mock = body.mock
-        || (std::env::var("BLORA_API_KEY").is_err() && std::env::var("OPENAI_API_KEY").is_err());
     let id = state
         .runtime
         .create_task(CreateTask {
@@ -96,7 +93,6 @@ pub(super) async fn create_task(
             delay_until,
             max_attempts: 3,
             auto_approve: body.auto_approve,
-            mock,
             cron: body.cron,
         })
         .map_err(ApiError::from)?;

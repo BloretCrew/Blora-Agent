@@ -42,6 +42,7 @@ additive and carry `#[serde(default)]` semantics.
 ## Server notifications
 
 - `event`: a full canonical `EventEnvelope` in `params.event`.
+- Generated interfaces arrive through that generic `event` notification as `ui.presented` envelopes; the SDK adds no dedicated method for them, and hosts that cannot render components can still show `document.summary`.
 - `approval.requested`: `approvalId`, `sessionId`, `runId`, `capability`,
   `summary`, `policyVersion`, `timeoutMs`.
 - `input.requested`: `sessionId`, `requestId`, `question`, `options`,

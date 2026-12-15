@@ -64,6 +64,19 @@ pub(super) fn apply_work_event(
                 event_id: event.event_id.clone(),
             });
         }
+        KnownPayload::TaskPaused(task) => {
+            if let Some(view) = projection
+                .tasks
+                .iter_mut()
+                .find(|item| item.id == task.task_id)
+            {
+                view.status = TaskStatus::Paused;
+            }
+            projection.transcript.push(TranscriptItem::System {
+                summary: "task paused for user input".to_owned(),
+                event_id: event.event_id.clone(),
+            });
+        }
         KnownPayload::TaskWakeup(task) => {
             projection.transcript.push(TranscriptItem::System {
                 summary: format!("task wakeup {}", task.task_id),
@@ -119,6 +132,22 @@ pub(super) fn apply_work_event(
                 view.progress = None;
             }
         }
+        KnownPayload::SubagentResumeFailed(failed) => {
+            if let Some(view) = projection
+                .subagents
+                .iter_mut()
+                .find(|item| item.id == failed.agent_id)
+            {
+                view.status.clone_from(&failed.restored_status);
+                view.summary = Some(failed.error.clone());
+                view.duration_ms = duration_ms(view.spawned_at, event.timestamp);
+                view.progress = None;
+            }
+            projection.transcript.push(TranscriptItem::System {
+                summary: format!("subagent resume failed: {}", failed.error),
+                event_id: event.event_id.clone(),
+            });
+        }
         KnownPayload::SubagentMessage(message) => {
             if let Some(view) = projection
                 .subagents
@@ -129,6 +158,34 @@ pub(super) fn apply_work_event(
                     view.progress = Some(message.text.chars().take(400).collect());
                 }
             }
+        }
+        KnownPayload::AgentMessageQueued(message) => {
+            projection.transcript.push(TranscriptItem::System {
+                summary: format!(
+                    "agent message {} queued to {}: {}",
+                    message.message_id, message.target_agent_id, message.summary
+                ),
+                event_id: event.event_id.clone(),
+            });
+        }
+        KnownPayload::AgentMessageDelivered(message) => {
+            projection.transcript.push(TranscriptItem::System {
+                summary: format!(
+                    "agent message {} delivered to {}",
+                    message.message_id, message.target_agent_id
+                ),
+                event_id: event.event_id.clone(),
+            });
+        }
+        KnownPayload::AgentMessageRejected(message) => {
+            projection.transcript.push(TranscriptItem::System {
+                summary: format!(
+                    "agent message {} rejected: {}",
+                    message.message_id,
+                    message.reason.as_deref().unwrap_or("delivery failed")
+                ),
+                event_id: event.event_id.clone(),
+            });
         }
         KnownPayload::SubagentCompleted(done) => {
             if let Some(view) = projection

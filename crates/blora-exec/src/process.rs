@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blora_types::{BloraError, Result};
+use blora_types::{BloraError, Result, SessionId};
 
 use crate::LocalBackend;
 use crate::host::terminate_pid;
@@ -40,6 +40,7 @@ pub struct ProcessInfo {
 
 #[derive(Debug)]
 struct ProcessRecord {
+    session: Option<SessionId>,
     id: String,
     pid: u32,
     command: String,
@@ -80,28 +81,61 @@ fn record_for(key: &str) -> Option<SharedRecord> {
         .cloned()
 }
 
-fn process_key(pid: u32) -> String {
-    format!("proc_{pid}")
+pub fn process_infos() -> Vec<ProcessInfo> {
+    filtered_infos(None)
 }
 
-pub fn process_infos() -> Vec<ProcessInfo> {
+pub fn session_process_infos(session: &SessionId) -> Vec<ProcessInfo> {
+    filtered_infos(Some(session))
+}
+
+fn filtered_infos(owner: Option<&SessionId>) -> Vec<ProcessInfo> {
     let registry = lock_registry();
     registry
         .values()
-        .filter_map(|record| record.lock().ok().map(|record| format_info(&record)))
+        .filter_map(|record| {
+            let record = record.lock().ok()?;
+            owner
+                .is_none_or(|id| record.session.as_ref() == Some(id))
+                .then(|| format_info(&record))
+        })
         .collect()
+}
+
+// Scoped callers must use the exact opaque key, never a PID alias. Keep the
+// checked Arc through the operation instead of repeating a global lookup.
+fn session_record(session: &SessionId, key: &str) -> Option<SharedRecord> {
+    let record = lock_registry().get(key)?.clone();
+    let owned = record.lock().ok()?.session.as_ref() == Some(session);
+    owned.then_some(record)
+}
+
+pub fn session_process_info(session: &SessionId, key: &str) -> Option<ProcessInfo> {
+    let record = session_record(session, key)?;
+    Some(format_info(&*record.lock().ok()?))
+}
+
+pub fn kill_session_process(session: &SessionId, key: &str) -> Option<Result<String>> {
+    Some(kill_record(key, session_record(session, key)?))
 }
 
 pub fn kill_process(key: &str) -> Result<String> {
     let record =
         record_for(key).ok_or_else(|| BloraError::Policy(format!("unknown process: {key}")))?;
-    let record_guard = record
+    kill_record(key, record)
+}
+
+fn kill_record(key: &str, record: SharedRecord) -> Result<String> {
+    let mut record_guard = record
         .lock()
         .map_err(|_| BloraError::Exec("process record is poisoned".to_owned()))?;
+    if record_guard.status != "running" {
+        return Err(BloraError::Exec("process is not running".into()));
+    }
     let pid = record_guard.pid;
     #[cfg(windows)]
     let process_handle = record_guard.handle.clone();
-    drop(record_guard);
+
     #[cfg(windows)]
     if let Some(handle) = process_handle {
         handle
@@ -114,14 +148,13 @@ pub fn kill_process(key: &str) -> Result<String> {
     }
     #[cfg(not(windows))]
     let status = terminate_pid(pid).map_err(BloraError::exec)?;
-    if let Ok(mut record) = record.lock() {
-        record.status = "killed".to_owned();
-    }
+
     #[cfg(windows)]
     let killed = true;
     #[cfg(not(windows))]
     let killed = status.success();
     if killed {
+        record_guard.status = "killed".to_owned();
         Ok(format!("killed {key} (pid {pid})"))
     } else {
         Err(BloraError::Exec(format!("kill {key} failed")))
@@ -141,12 +174,21 @@ impl LocalBackend {
         if command.trim().is_empty() {
             return Err(BloraError::Exec("empty command".to_owned()));
         }
-        let log_dir = self.policy().workspace().join(".blora/processes");
-        std::fs::create_dir_all(&log_dir).map_err(BloraError::exec)?;
         let command_builder = self
             .isolation()
             .shell_command(self.policy().workspace(), command)?;
-        #[cfg(unix)]
+        let log_dir = self.policy().workspace().join(".blora/processes");
+        std::fs::create_dir_all(&log_dir).map_err(BloraError::exec)?;
+        // PID reuse must not alias earlier jobs or append to another session's log.
+        let id = blora_types::ProcessId::generate().to_string();
+        let log_path = log_dir.join(format!("{id}.log"));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(BloraError::exec)?;
+        let log = Arc::new(Mutex::new(file));
+        #[cfg(not(windows))]
         let mut command_builder = command_builder;
         #[cfg(unix)]
         {
@@ -166,19 +208,12 @@ impl LocalBackend {
                 .wrap(JobObject);
             let mut child = wrapped.spawn().map_err(BloraError::exec)?;
             let pid = child.id();
-            let id = process_key(pid);
-            let log_path = log_dir.join(format!("{id}.log"));
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .map_err(BloraError::exec)?;
-            let log = Arc::new(Mutex::new(file));
             let stdin = child.stdin().take();
             let stdout = child.stdout().take();
             let stderr = child.stderr().take();
             let handle = Arc::new(Mutex::new(child));
             let record = Arc::new(Mutex::new(ProcessRecord {
+                session: self.process_session.clone(),
                 id: id.clone(),
                 pid,
                 command: command.to_owned(),
@@ -211,6 +246,9 @@ impl LocalBackend {
                     }
                 };
                 if let Ok(mut record) = waiter.lock() {
+                    if record.status == "killed" {
+                        return;
+                    }
                     match status {
                         Ok(code) => {
                             record.exit_code = code.code();
@@ -238,18 +276,11 @@ impl LocalBackend {
                 .spawn()
                 .map_err(BloraError::exec)?;
             let pid = child.id();
-            let id = process_key(pid);
-            let log_path = log_dir.join(format!("{id}.log"));
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .map_err(BloraError::exec)?;
-            let log = Arc::new(Mutex::new(file));
             let stdin = child.stdin.take();
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let record = Arc::new(Mutex::new(ProcessRecord {
+                session: self.process_session.clone(),
                 id: id.clone(),
                 pid,
                 command: command.to_owned(),
@@ -269,10 +300,20 @@ impl LocalBackend {
             }
             let waiter = record.clone();
             thread::spawn(move || {
-                let status = child.wait();
-                if let Ok(mut record) = waiter.lock() {
-                    match status {
-                        Ok(code) => {
+                // Reaping releases the PID. Serialize it with the running check
+                // and signal so a stale record cannot kill a reused PID.
+                loop {
+                    let Ok(mut record) = waiter.lock() else {
+                        return;
+                    };
+                    match child.try_wait() {
+                        Ok(None) => {
+                            drop(record);
+                            thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                        Ok(Some(_)) if record.status == "killed" => return,
+                        Ok(Some(code)) => {
                             record.exit_code = code.code();
                             record.status = if code.success() {
                                 "exited".to_owned()
@@ -282,6 +323,7 @@ impl LocalBackend {
                         }
                         Err(err) => record.status = format!("error {err}"),
                     }
+                    break;
                 }
             });
             Ok(format!(
@@ -291,16 +333,24 @@ impl LocalBackend {
         }
     }
 
+    fn tracked_record(&self, key: &str) -> Result<SharedRecord> {
+        let record = record_for(key).filter(|record| {
+            self.process_session
+                .as_ref()
+                .is_none_or(|id| record.lock().is_ok_and(|r| r.session.as_ref() == Some(id)))
+        });
+        record.ok_or_else(|| BloraError::Policy(format!("unknown process: {key}")))
+    }
+
     pub fn process_list(&self) -> Result<String> {
         self.policy()
             .require(self.policy().file_read(), "process_list")?;
-        let registry = lock_registry();
-        if registry.is_empty() {
+        let processes = filtered_infos(self.process_session.as_ref());
+        if processes.is_empty() {
             return Ok("(no tracked processes)".to_owned());
         }
-        Ok(registry
-            .values()
-            .filter_map(|record| record.lock().ok().map(|record| format_info(&record)))
+        Ok(processes
+            .into_iter()
             .map(|info| {
                 format!(
                     "{}  pid {}  {}  {}\n  log: {}",
@@ -321,8 +371,7 @@ impl LocalBackend {
     ) -> Result<(String, usize, String)> {
         self.policy()
             .require(self.policy().file_read(), "process_output")?;
-        let record =
-            record_for(key).ok_or_else(|| BloraError::Policy(format!("unknown process: {key}")))?;
+        let record = self.tracked_record(key)?;
         let (path, status, pid) = {
             let record = record
                 .lock()
@@ -346,8 +395,7 @@ impl LocalBackend {
     pub fn process_wait(&self, key: &str, timeout: Duration) -> Result<String> {
         self.policy()
             .require(self.policy().file_read(), "process_wait")?;
-        let record =
-            record_for(key).ok_or_else(|| BloraError::Policy(format!("unknown process: {key}")))?;
+        let record = self.tracked_record(key)?;
         let deadline = Instant::now() + timeout;
         loop {
             let status = record
@@ -369,8 +417,7 @@ impl LocalBackend {
     pub fn process_stdin(&self, key: &str, data: &str, close: bool) -> Result<String> {
         self.policy()
             .require(self.policy().shell(), &format!("process_stdin {key}"))?;
-        let record =
-            record_for(key).ok_or_else(|| BloraError::Policy(format!("unknown process: {key}")))?;
+        let record = self.tracked_record(key)?;
         let mut record = record
             .lock()
             .map_err(|_| BloraError::Exec("process record is poisoned".to_owned()))?;
@@ -389,7 +436,7 @@ impl LocalBackend {
     pub fn process_kill(&self, key: &str) -> Result<String> {
         self.policy()
             .require(self.policy().shell(), &format!("process_kill {key}"))?;
-        kill_process(key)
+        kill_record(key, self.tracked_record(key)?)
     }
 }
 
@@ -448,6 +495,33 @@ mod tests {
         assert!(output.contains("two"), "{output}");
         let (_, next, _) = backend.process_output(&key, cursor, 64).unwrap();
         assert_eq!(cursor, next);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_jobs_are_private_even_in_the_same_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(Policy::new(dir.path(), true).unwrap());
+        let owner = blora_types::SessionId::generate();
+        let other = blora_types::SessionId::generate();
+        let started = backend
+            .clone()
+            .with_process_session(&owner)
+            .shell_background("sleep 5")
+            .unwrap();
+        let key = started.split_whitespace().nth(2).unwrap();
+        let info = super::session_process_info(&owner, key).unwrap();
+        assert_eq!(super::session_process_infos(&owner).len(), 1);
+        assert!(super::session_process_infos(&other).is_empty());
+        assert!(super::session_process_info(&owner, &info.pid.to_string()).is_none());
+        assert!(super::session_process_info(&other, key).is_none());
+        assert!(super::kill_session_process(&other, key).is_none());
+        let other_backend = backend.with_process_session(&other);
+        assert!(!other_backend.process_list().unwrap().contains(key));
+        assert!(other_backend.process_output(key, 0, 32).is_err());
+        assert!(other_backend.process_kill(key).is_err());
+        assert!(super::kill_session_process(&owner, key).unwrap().is_ok());
+        assert!(super::kill_session_process(&owner, key).unwrap().is_err());
     }
 
     #[test]

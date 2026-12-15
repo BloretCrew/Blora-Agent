@@ -66,6 +66,7 @@ pub struct GoalRecord {
 #[derive(Clone, Debug)]
 pub struct TeamRecord {
     pub id: blora_types::TeamId,
+    pub owner_session_id: Option<SessionId>,
     pub workspace_path: String,
     pub name: String,
     pub description: Option<String>,
@@ -75,6 +76,9 @@ pub struct TeamRecord {
 
 #[derive(Clone, Debug)]
 pub struct TeamTaskRecord {
+    pub dispatch_agent_id: Option<AgentId>,
+    pub attempt: u32,
+    pub max_attempts: u32,
     pub id: blora_types::TeamTaskId,
     pub team_id: blora_types::TeamId,
     pub column_id: Option<String>,
@@ -170,6 +174,23 @@ pub struct SessionSpan {
 pub struct UsageActivity {
     pub samples: Vec<UsageSample>,
     pub sessions: Vec<SessionSpan>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct AgentMessageMetrics {
+    pub queued: u64,
+    pub delivered: u64,
+    pub pending: u64,
+    pub failed: u64,
+    pub delivery_latency_total_ms: u64,
+    pub delivery_latency_samples: u64,
+    pub delivery_retries: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct AgentRunDurationMetrics {
+    pub duration_total_ms: u64,
+    pub duration_samples: u64,
 }
 
 #[derive(Clone, Debug)]

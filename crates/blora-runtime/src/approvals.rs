@@ -44,6 +44,53 @@ impl Runtime {
         summary: &str,
         cancel: &CancelToken,
     ) -> Result<bool> {
+        self.await_with_policy(
+            session_id,
+            run_id,
+            turn_id,
+            capability,
+            summary,
+            cancel,
+            self.config.callbacks.approval.clone(),
+        )
+    }
+
+    pub(crate) fn await_human(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        turn_id: &TurnId,
+        capability: &str,
+        summary: &str,
+        cancel: &CancelToken,
+    ) -> Result<bool> {
+        let timeout = match self.config.callbacks.approval {
+            ApprovalPolicy::DenyAll | ApprovalPolicy::AllowReadOnly => return Ok(false),
+            ApprovalPolicy::Manual { timeout } => timeout,
+            _ => Some(Duration::from_secs(300)),
+        };
+        self.await_with_policy(
+            session_id,
+            run_id,
+            turn_id,
+            capability,
+            summary,
+            cancel,
+            ApprovalPolicy::Manual { timeout },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn await_with_policy(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        turn_id: &TurnId,
+        capability: &str,
+        summary: &str,
+        cancel: &CancelToken,
+        policy: ApprovalPolicy,
+    ) -> Result<bool> {
         let (owner_session, summary) = self.approval_owner(session_id, summary);
         let owned_by_parent = owner_session != *session_id;
         let approval_id = ApprovalId::generate();
@@ -69,7 +116,6 @@ impl Runtime {
                 policy_version: blora_policy::POLICY_VERSION,
             }),
         )?;
-        let policy = self.config.callbacks.approval.clone();
         let immediate = match &policy {
             ApprovalPolicy::DenyAll => Some(false),
             ApprovalPolicy::AllowAll => Some(true),
@@ -190,7 +236,11 @@ impl Runtime {
         }
     }
 
-    fn approval_owner(&self, session_id: &SessionId, summary: &str) -> (SessionId, String) {
+    pub(crate) fn approval_owner(
+        &self,
+        session_id: &SessionId,
+        summary: &str,
+    ) -> (SessionId, String) {
         let owners = self
             .subagent_owners
             .lock()

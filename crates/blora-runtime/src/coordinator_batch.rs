@@ -37,7 +37,14 @@ impl Runtime {
         workspace: &str,
         nudge: bool,
     ) -> Result<()> {
+        let current_backend = self.backend_for_permission(session_id, backend)?;
+        let backend = &current_backend;
+        let mut effective = options.clone();
+        effective.permission = Some(backend.policy().mode());
+        effective.auto_approve = backend.policy().mode().auto_approve();
+        let options = &effective;
         let all_read_only = calls.len() > 1
+            && self.config.context.git_snapshot
             && self.config.hooks_dir().is_none()
             && calls.iter().all(|call| {
                 self.host_tool(&call.name).is_none()
@@ -45,6 +52,7 @@ impl Runtime {
                     && ToolRegistry::is_read_only(&call.name)
             });
         let child_batch = calls.len() > 1
+            && backend.policy().mode() != PermissionMode::Plan
             && !cancel.is_cancelled()
             && !options.read_only
             && mode != Mode::Imagine
@@ -141,6 +149,7 @@ impl Runtime {
         } else {
             calls.iter().map(|_| None).collect()
         };
+        let mut approval_failure = None;
         for (index, call) in calls.iter().enumerate() {
             if cancel.is_cancelled() {
                 return self.cancel_run(session_id, run_id, turn_id).map(|_| ());
@@ -149,7 +158,11 @@ impl Runtime {
                 .as_ref()
                 .filter(|result| !matches!(result, Err(BloraError::ApprovalRequired(_))))
                 .cloned_result();
-            self.dispatch_tool_with_policy(
+            // A single tool's approval failure must not discard the remaining
+            // independent calls in this model response. Keep non-interactive
+            // approval-required errors visible to the caller after the batch
+            // has recorded every call result.
+            if let Err(error) = self.dispatch_tool_with_policy(
                 session_id,
                 run_id,
                 turn_id,
@@ -163,8 +176,21 @@ impl Runtime {
                 workspace,
                 ready,
                 nudge && index == calls.len() - 1,
-            )?;
+            ) {
+                match error {
+                    BloraError::ApprovalRequired(summary) => {
+                        approval_failure.get_or_insert(summary);
+                    }
+                    BloraError::Policy(message)
+                        if message.contains("do not retry the same action") => {}
+                    error => return Err(error),
+                }
+            }
         }
-        Ok(())
+        if let Some(summary) = approval_failure {
+            Err(BloraError::ApprovalRequired(summary))
+        } else {
+            Ok(())
+        }
     }
 }

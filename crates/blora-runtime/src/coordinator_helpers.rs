@@ -67,6 +67,10 @@ impl Provider for SharedProvider {
         self.0.name()
     }
 
+    fn default_model(&self) -> Option<&str> {
+        self.0.default_model()
+    }
+
     fn complete(
         &self,
         request: &CompletionRequest,
@@ -169,7 +173,9 @@ pub(super) fn declared_tools(mode: Mode, read_only: bool, plan_mode: bool) -> Ve
 pub(super) fn runtime_handled_tool(name: &str) -> bool {
     matches!(
         name,
-        "recall"
+        "web_fetch"
+            | "web_search"
+            | "recall"
             | "update_plan"
             | "shell"
             | "ask_user"
@@ -184,9 +190,11 @@ pub(super) fn runtime_handled_tool(name: &str) -> bool {
             | "artifact"
             | "schedule"
             | "subagent"
+            | "agent_message"
             | "handoff"
             | "delegate"
             | "structured_output"
+            | "present_ui"
             | "goal"
             | "team"
             | "team_task"
@@ -194,6 +202,14 @@ pub(super) fn runtime_handled_tool(name: &str) -> bool {
             | "execute_code"
             | "git_worktree"
     )
+}
+
+#[cfg(test)]
+mod runtime_handled_tests {
+    #[test]
+    fn agent_message_is_dispatched_by_runtime() {
+        assert!(super::runtime_handled_tool("agent_message"));
+    }
 }
 
 /// Keep at most this many spilled tool outputs per workspace.
@@ -341,4 +357,5 @@ pub(super) const MAX_LENGTH_CONTINUATIONS: u32 = 2;
 /// Cap on reasoning text recorded per model call.
 pub(super) const MAX_REASONING_CHARS: usize = 32_000;
 pub(super) const CONTINUE_PROMPT: &str = "[auto-continue] Your previous reply hit the output limit. Continue exactly where it stopped, without repeating earlier text.";
-pub(super) const TURN_LIMIT_PROMPT: &str = "[turn-limit] This run has used its model-turn budget. Do not call any more tools. Reply to the user now with: what was completed, what is still unfinished, and the next concrete step.";
+/// Tool output for calls whose arguments JSON was cut off by the output limit.
+pub(super) const TRUNCATED_TOOL_ARGUMENTS_PROMPT: &str = "[truncated] The tool arguments above were cut off before the JSON finished, so the call did not run. Re-issue the call with much shorter arguments: for long file contents, make several small apply_patch edits or write the file in pieces instead of one write_file.";

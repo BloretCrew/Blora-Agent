@@ -4,6 +4,7 @@
 //! Session summary queries and row decoding.
 
 use super::*;
+use crate::WorkspaceRecord;
 use rusqlite::OptionalExtension;
 
 impl SqliteStore {
@@ -25,7 +26,10 @@ impl SqliteStore {
         let pending: Vec<(i64, String)> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT id, message FROM steers WHERE session_id = ?1 AND consumed_at IS NULL ORDER BY id ASC",
+                    "SELECT id, message FROM steers WHERE session_id = ?1 AND consumed_at IS NULL
+                     AND mode = 'steer' AND status = 'pending'
+                     AND NOT EXISTS (SELECT 1 FROM session_settings WHERE session_id = ?1
+                                     AND key = 'inbox.paused' AND value = 'true') ORDER BY id ASC",
                 )
                 .map_err(BloraError::storage)?;
             let rows = stmt
@@ -42,7 +46,7 @@ impl SqliteStore {
         let now = Utc::now().to_rfc3339();
         for (id, _) in &pending {
             tx.execute(
-                "UPDATE steers SET consumed_at = ?1 WHERE id = ?2",
+                "UPDATE steers SET consumed_at = ?1, status = 'delivered' WHERE id = ?2",
                 params![now, id],
             )
             .map_err(BloraError::storage)?;
@@ -300,5 +304,57 @@ impl SqliteStore {
             });
         }
         Ok(out)
+    }
+}
+
+impl SqliteStore {
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
+        let conn = self.lock();
+        let mut statement = conn
+            .prepare(
+                "SELECT path, last_session_id, created_at, updated_at
+                 FROM workspaces ORDER BY updated_at DESC",
+            )
+            .map_err(BloraError::storage)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(BloraError::storage)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (path, last_session_id, created_at, updated_at) =
+                row.map_err(BloraError::storage)?;
+            out.push(WorkspaceRecord {
+                path,
+                last_session_id: last_session_id
+                    .map(|id| SessionId::parse(&id))
+                    .transpose()?,
+                created_at: DateTime::parse_from_rfc3339(&created_at)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+                updated_at: DateTime::parse_from_rfc3339(&updated_at)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn add_workspace(&self, path: &str, now: DateTime<Utc>) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO workspaces (path, last_session_id, created_at, updated_at)
+             VALUES (?1, NULL, ?2, ?2)
+             ON CONFLICT(path) DO UPDATE SET updated_at = excluded.updated_at",
+            params![path, now.to_rfc3339()],
+        )
+        .map_err(BloraError::storage)?;
+        Ok(())
     }
 }

@@ -55,6 +55,7 @@ pub(crate) struct SessionJson {
     pub(crate) structured_output: Option<Value>,
     pub(crate) compaction_count: u32,
     pub(crate) pending_input: Option<blora_session::PendingInput>,
+    pub(crate) recap: Option<blora_session::RecapView>,
     pub(crate) transcript: Vec<TranscriptJson>,
     pub(crate) tasks: Vec<TaskJson>,
     pub(crate) subagents: Vec<SubagentJson>,
@@ -98,6 +99,9 @@ pub(crate) enum TranscriptDetail {
     Question {
         options: Vec<String>,
         status: String,
+    },
+    Ui {
+        document: blora_ui_protocol::UiDocument,
     },
 }
 
@@ -236,15 +240,12 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
     };
     let agent_context = state.runtime.session_id_as_agent(id).ok().flatten();
     let parent_session_id = session.parent_session_id.as_ref().map(ToString::to_string);
-    let duration_ms = agent_context
-        .as_ref()
-        .map(|agent| agent_duration_ms(agent))
-        .or_else(|| {
-            projection
-                .runs
-                .last()
-                .map(|run| (run.updated_at - run.created_at).num_milliseconds().max(0) as u64)
-        });
+    let duration_ms = agent_context.as_ref().map(agent_duration_ms).or_else(|| {
+        projection
+            .runs
+            .last()
+            .map(|run| (run.updated_at - run.created_at).num_milliseconds().max(0) as u64)
+    });
     let turns = u32::try_from(
         projection
             .transcript
@@ -301,6 +302,7 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
         structured_output: projection.structured_output.clone(),
         compaction_count: projection.compaction_count,
         pending_input: projection.pending_input.clone(),
+        recap: projection.recap.clone(),
         transcript: {
             let items = projection.transcript;
             let mut out = Vec::new();
@@ -389,6 +391,14 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
                         details: Some(TranscriptDetail::Question {
                             options: options.clone(),
                             status: status.clone(),
+                        }),
+                    },
+                    TranscriptItem::Ui { document, .. } => TranscriptJson {
+                        kind: "ui".to_owned(),
+                        text: blora_ui_protocol::plain_text(document),
+                        attachments: Vec::new(),
+                        details: Some(TranscriptDetail::Ui {
+                            document: document.clone(),
                         }),
                     },
                     TranscriptItem::Routing {

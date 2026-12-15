@@ -7,47 +7,80 @@ use super::*;
 use crate::slash_outcome::change_harness;
 use blora_policy::PermissionMode;
 
-pub(super) fn guard_bypass_entry(
-    mode: &mut PermissionMode,
-    confirmed: &mut PermissionMode,
-    control_owner: &mut crate::right_panel::ControlOwner,
-    dialog: &mut Option<crate::view::PermissionDialog>,
-    stack: &mut crate::dialogs::DialogStack,
-) -> bool {
-    if !crate::slash_outcome::guard_bypass_transition(mode, *confirmed) {
-        *confirmed = *mode;
-        return false;
-    }
-    *control_owner = crate::right_panel::ControlOwner::Main;
-    *dialog = Some(crate::view::PermissionDialog::bypass_warning());
-    stack.activate(crate::dialogs::DialogId::Permission);
-    true
-}
-
 pub(super) fn prepare_loop_permission_state(
-    mode: &mut PermissionMode,
+    mode: PermissionMode,
     confirmed: &mut PermissionMode,
     panel: &mut crate::right_panel::RightPanel,
     provider_dialog_open: bool,
     add_provider_dialog_open: bool,
-    permission_dialog: &mut Option<crate::view::PermissionDialog>,
+    permission_dialog_open: bool,
     context_dialog_open: bool,
-    stack: &mut crate::dialogs::DialogStack,
+    _stack: &mut crate::dialogs::DialogStack,
 ) -> bool {
     if !provider_dialog_open
         && !add_provider_dialog_open
-        && permission_dialog.is_none()
+        && !permission_dialog_open
         && !context_dialog_open
     {
         panel.control_owner = crate::right_panel::ControlOwner::Main;
     }
-    guard_bypass_entry(
-        mode,
-        confirmed,
-        &mut panel.control_owner,
-        permission_dialog,
-        stack,
-    )
+    let entered_bypass = mode == PermissionMode::Yolo && *confirmed != PermissionMode::Yolo;
+    if mode == PermissionMode::Yolo {
+        *confirmed = mode;
+    } else if *confirmed != PermissionMode::Yolo {
+        *confirmed = mode;
+    }
+    entered_bypass
+}
+
+#[cfg(test)]
+mod permission_warning_tests {
+    use super::*;
+
+    #[test]
+    fn restored_bypass_is_already_confirmed_and_does_not_reenter_warning_state() {
+        let mut panel = crate::right_panel::RightPanel::default();
+        let mut confirmed = PermissionMode::Yolo;
+        let mut stack = crate::dialogs::DialogStack::default();
+        assert!(!prepare_loop_permission_state(
+            PermissionMode::Yolo,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut stack,
+        ));
+    }
+
+    #[test]
+    fn leaving_restored_bypass_does_not_rearm_the_one_shot_warning() {
+        let mut panel = crate::right_panel::RightPanel::default();
+        let mut confirmed = PermissionMode::Yolo;
+        let mut stack = crate::dialogs::DialogStack::default();
+        assert!(!prepare_loop_permission_state(
+            PermissionMode::Auto,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut stack,
+        ));
+        assert_eq!(confirmed, PermissionMode::Yolo);
+        assert!(!prepare_loop_permission_state(
+            PermissionMode::Yolo,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut stack,
+        ));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +180,7 @@ impl SideControlDialogs<'_> {
         runtime: &dyn usage_backend::UsageActivityBackend,
         main_route: (&str, &str),
         main_permission: PermissionMode,
+        side_permission: &mut PermissionMode,
         logged_in: bool,
     ) -> bool {
         let Some(control) = panel.control_event(event) else {
@@ -161,9 +195,8 @@ impl SideControlDialogs<'_> {
                     DialogId::Provider
                 }
                 right_panel::Control::Permission => {
-                    *self.permission = Some(view::PermissionDialog::new(
-                        chat.permission(main_permission),
-                    ));
+                    *side_permission = chat.permission(main_permission);
+                    *self.permission = Some(view::PermissionDialog::new(*side_permission));
                     DialogId::Permission
                 }
                 right_panel::Control::Context => {
@@ -182,7 +215,6 @@ pub(super) fn handle_permission_picker(
     slot: &mut Option<view::PermissionDialog>,
     panel: &mut right_panel::RightPanel,
     permission: &mut PermissionMode,
-    confirmed: &mut PermissionMode,
 ) -> Option<String> {
     let dialog = slot.as_mut()?;
     let action = match input {
@@ -207,8 +239,12 @@ pub(super) fn handle_permission_picker(
     };
     match action {
         view::PermissionAction::Apply(mode) => {
-            panel.apply_permission(mode, permission);
-            *confirmed = *permission;
+            let main_owner = matches!(panel.control_owner, crate::right_panel::ControlOwner::Main);
+            if main_owner {
+                *permission = mode;
+            } else {
+                panel.apply_permission(mode, permission);
+            }
             *slot = None;
             Some(i18n::permission_changed(mode))
         }
@@ -232,8 +268,14 @@ pub(super) fn dispatch_permission_picker(
     if top != Some(DialogId::Permission) || slot.is_none() {
         return false;
     }
-    if let Some(message) = handle_permission_picker(input, slot, panel, permission, confirmed) {
+    let previous_mode = *permission;
+    if let Some(message) = handle_permission_picker(input, slot, panel, permission) {
         *status = message;
+    }
+    if matches!(panel.control_owner, crate::right_panel::ControlOwner::Main)
+        && *permission != previous_mode
+    {
+        *confirmed = previous_mode;
     }
     true
 }
@@ -250,7 +292,8 @@ pub(super) fn dispatch_permission_pointer(
     status: &mut String,
 ) -> bool {
     if top == Some(DialogId::Permission) {
-        return dispatch_permission_picker(
+        let previous_mode = *permission;
+        let handled = dispatch_permission_picker(
             top,
             PickerInput::Click(hit),
             slot,
@@ -259,11 +302,26 @@ pub(super) fn dispatch_permission_pointer(
             confirmed,
             status,
         );
+        if handled
+            && matches!(panel.control_owner, crate::right_panel::ControlOwner::Main)
+            && *permission != previous_mode
+        {
+            *confirmed = previous_mode;
+        }
+        return handled;
     }
     if !allow_open || top.is_some() || !matches!(hit, Some(view::Hit::ToggleApprove)) {
         return false;
     }
-    *slot = Some(view::PermissionDialog::new(*permission));
+    let selected_mode = if matches!(panel.control_owner, right_panel::ControlOwner::Main) {
+        *permission
+    } else {
+        panel
+            .control_chat()
+            .map(|chat| chat.permission(*permission))
+            .unwrap_or(*permission)
+    };
+    *slot = Some(view::PermissionDialog::new(selected_mode));
     stack.activate(DialogId::Permission);
     true
 }
@@ -507,86 +565,164 @@ mod tests {
     }
 
     #[test]
-    fn bypass_entry_restores_mode_and_commits_warning_owner_atomically() {
-        let mut mode = PermissionMode::Yolo;
+    fn bypass_entry_emits_a_one_shot_warning_without_opening_a_dialog() {
+        let mut panel = right_panel::RightPanel::default();
         let mut confirmed = PermissionMode::AutoEdit;
-        let mut control_owner = right_panel::ControlOwner::Side(blora_types::SessionId::generate());
-        let mut dialog = None;
         let mut stack = DialogStack::default();
-        stack.activate(DialogId::Settings);
 
-        assert!(guard_bypass_entry(
-            &mut mode,
+        assert!(prepare_loop_permission_state(
+            PermissionMode::Yolo,
             &mut confirmed,
-            &mut control_owner,
-            &mut dialog,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
             &mut stack,
         ));
-        assert_eq!(mode, PermissionMode::AutoEdit);
-        assert_eq!(confirmed, PermissionMode::AutoEdit);
-        assert_eq!(control_owner, right_panel::ControlOwner::Main);
-        assert!(dialog.as_ref().is_some_and(|dialog| dialog.confirm_bypass));
-        assert_eq!(
-            stack.as_slice(),
-            &[DialogId::Settings, DialogId::Permission]
-        );
+        assert_eq!(confirmed, PermissionMode::Yolo);
+        assert_eq!(stack.top(), None);
+        assert!(!prepare_loop_permission_state(
+            PermissionMode::Yolo,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut stack,
+        ));
     }
 
     #[test]
-    fn bypass_entry_leaves_confirmed_mode_and_dialog_state_untouched() {
-        let mut mode = PermissionMode::AutoEdit;
-        let mut confirmed = PermissionMode::AutoEdit;
-        let original_owner = right_panel::ControlOwner::Side(blora_types::SessionId::generate());
-        let mut control_owner = original_owner.clone();
-        let mut dialog = None;
-        let mut stack = DialogStack::default();
+    fn bypass_picker_applies_selection_and_main_loop_owns_the_warning() {
+        let mut dialog = Some(view::PermissionDialog::new(PermissionMode::Auto));
+        let mut panel = right_panel::RightPanel::default();
+        let mut mode = PermissionMode::Auto;
+        let bypass_index = PermissionMode::ALL
+            .iter()
+            .position(|mode| *mode == PermissionMode::Yolo)
+            .unwrap();
 
-        assert!(!guard_bypass_entry(
+        let status = handle_permission_picker(
+            PickerInput::Click(Some(&view::Hit::PermissionRow(bypass_index))),
+            &mut dialog,
+            &mut panel,
+            &mut mode,
+        )
+        .unwrap();
+
+        assert_eq!(mode, PermissionMode::Yolo);
+        assert!(!status.contains("⚠"));
+        assert!(dialog.is_none());
+    }
+
+    #[test]
+    fn dispatched_main_bypass_picker_commits_mode_and_confirmation_for_loop_warning() {
+        let mut dialog = Some(view::PermissionDialog::new(PermissionMode::Auto));
+        let mut panel = right_panel::RightPanel::default();
+        let mut mode = PermissionMode::Auto;
+        let mut confirmed = PermissionMode::Auto;
+        let mut status = String::new();
+        let bypass_index = PermissionMode::ALL
+            .iter()
+            .position(|mode| *mode == PermissionMode::Yolo)
+            .unwrap();
+
+        assert!(dispatch_permission_picker(
+            Some(DialogId::Permission),
+            PickerInput::Click(Some(&view::Hit::PermissionRow(bypass_index))),
+            &mut dialog,
+            &mut panel,
             &mut mode,
             &mut confirmed,
-            &mut control_owner,
-            &mut dialog,
-            &mut stack,
+            &mut status,
         ));
-        assert_eq!(mode, PermissionMode::AutoEdit);
-        assert_eq!(confirmed, PermissionMode::AutoEdit);
-        assert_eq!(control_owner, original_owner);
+        assert_eq!(mode, PermissionMode::Yolo);
+        assert_eq!(confirmed, PermissionMode::Auto);
+        assert!(!status.contains("⚠"));
+
+        assert!(prepare_loop_permission_state(
+            mode,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut DialogStack::default(),
+        ));
+        assert_eq!(confirmed, PermissionMode::Yolo);
+    }
+
+    #[test]
+    fn side_bypass_picker_keeps_main_permission_and_confirmation_separate() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let main_mode = PermissionMode::AutoEdit;
+        let mut side_mode = main_mode;
+        let mut panel = right_panel::RightPanel::default();
+        panel.open(
+            right_panel::Tab::Chat,
+            &runtime,
+            std::path::Path::new("/tmp"),
+        );
+        panel.inherit_controls(main_mode, "", "");
+        let side_id = panel.chat.as_ref().unwrap().id.clone();
+        panel.control_owner = crate::right_panel::ControlOwner::Side(side_id);
+        let selected = PermissionMode::ALL
+            .iter()
+            .position(|mode| *mode == PermissionMode::Yolo)
+            .unwrap();
+        let mut dialog = Some(view::PermissionDialog::new(side_mode));
+        let message = handle_permission_picker(
+            PickerInput::Click(Some(&view::Hit::PermissionRow(selected))),
+            &mut dialog,
+            &mut panel,
+            &mut side_mode,
+        )
+        .unwrap();
+
+        assert_eq!(side_mode, main_mode);
+        assert_eq!(
+            panel.control_chat().unwrap().permission(main_mode),
+            PermissionMode::Yolo
+        );
+        assert!(!message.contains("⚠"));
         assert!(dialog.is_none());
-        assert_eq!(stack.top(), None);
     }
 
     #[test]
     fn loop_permission_preparation_restores_main_owner_only_without_owner_dialogs() {
         let mut panel = right_panel::RightPanel::default();
         panel.control_owner = right_panel::ControlOwner::Side(blora_types::SessionId::generate());
-        let mut mode = PermissionMode::Ask;
+        let mode = PermissionMode::Ask;
         let mut confirmed = PermissionMode::Ask;
-        let mut permission = None;
         let mut stack = DialogStack::default();
 
-        prepare_loop_permission_state(
-            &mut mode,
+        assert!(!prepare_loop_permission_state(
+            mode,
             &mut confirmed,
             &mut panel,
             false,
             false,
-            &mut permission,
+            false,
             false,
             &mut stack,
-        );
+        ));
         assert_eq!(panel.control_owner, right_panel::ControlOwner::Main);
 
         panel.control_owner = right_panel::ControlOwner::Side(blora_types::SessionId::generate());
-        prepare_loop_permission_state(
-            &mut mode,
+        assert!(!prepare_loop_permission_state(
+            mode,
             &mut confirmed,
             &mut panel,
             true,
             false,
-            &mut permission,
+            false,
             false,
             &mut stack,
-        );
+        ));
         assert!(matches!(
             panel.control_owner,
             right_panel::ControlOwner::Side(_)
@@ -731,32 +867,49 @@ mod tests {
     }
 
     #[test]
-    fn permission_row_requires_explicit_bypass_confirmation_before_committing() {
+    fn permission_row_applies_bypass_without_a_second_confirmation() {
         let mut dialog = Some(view::PermissionDialog::new(PermissionMode::Ask));
         let mut panel = right_panel::RightPanel::default();
         let mut permission = PermissionMode::Ask;
-        let mut confirmed = PermissionMode::Ask;
         let row = view::Hit::PermissionRow(
             PermissionMode::ALL
                 .iter()
                 .position(|mode| *mode == PermissionMode::Yolo)
                 .unwrap(),
         );
-        let mut input = |action| {
-            handle_permission_picker(
-                action,
-                &mut dialog,
-                &mut panel,
-                &mut permission,
-                &mut confirmed,
-            )
-        };
-        assert_eq!(input(PickerInput::Click(Some(&row))), None);
-        assert_eq!(input(PickerInput::Key(KeyCode::Enter)), None);
-        assert!(input(PickerInput::Key(KeyCode::Char('y'))).is_some());
+        let mut input =
+            |action| handle_permission_picker(action, &mut dialog, &mut panel, &mut permission);
+        let message = input(PickerInput::Click(Some(&row))).unwrap();
+        assert!(!message.starts_with("⚠"));
         assert!(dialog.is_none());
         assert_eq!(permission, PermissionMode::Yolo);
+    }
+
+    #[test]
+    fn cycling_into_bypass_warns_once_and_applies_immediately() {
+        let mut panel = right_panel::RightPanel::default();
+        let mut confirmed = PermissionMode::Plan;
+        assert!(prepare_loop_permission_state(
+            PermissionMode::Yolo,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut DialogStack::default(),
+        ));
         assert_eq!(confirmed, PermissionMode::Yolo);
+        assert!(!prepare_loop_permission_state(
+            PermissionMode::Yolo,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut DialogStack::default(),
+        ));
     }
 
     #[test]
@@ -866,12 +1019,23 @@ mod tests {
     fn legacy_commands_and_settings_update_the_canonical_mode() {
         let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
         for (command, expected) in [
+            ("/auto", PermissionMode::Auto),
+            ("/auto off", PermissionMode::AutoEdit),
+            ("/plan", PermissionMode::Plan),
+            ("/full-access", PermissionMode::Yolo),
+            ("/permissions auto", PermissionMode::Auto),
+            ("/permissions plan", PermissionMode::Plan),
+            ("/permissions bypassPermissions", PermissionMode::Yolo),
+            ("/permissions invalid", PermissionMode::AutoEdit),
+            ("/settings auto=on", PermissionMode::AutoEdit),
+            ("/settings auto=off", PermissionMode::Auto),
+            ("/settings permission=auto", PermissionMode::Auto),
             ("/yes on", PermissionMode::Yolo),
-            ("/yes off", PermissionMode::Ask),
+            ("/yes off", PermissionMode::Auto),
             ("/yes", PermissionMode::Yolo),
-            ("/no", PermissionMode::Ask),
+            ("/no", PermissionMode::Auto),
             ("/settings auto-approve=on", PermissionMode::Yolo),
-            ("/settings auto-approve=off", PermissionMode::Ask),
+            ("/settings auto-approve=off", PermissionMode::Auto),
             ("/settings permission=acceptEdits", PermissionMode::AutoEdit),
             ("/settings permission=plan", PermissionMode::Plan),
             (
@@ -880,6 +1044,9 @@ mod tests {
             ),
         ] {
             let mut mode = PermissionMode::AutoEdit;
+            runtime
+                .set_tui_permission_mode(PermissionMode::AutoEdit.as_str())
+                .unwrap();
             let mut reduce_motion = false;
             let mut message_roles = true;
             let outcome = slash(crate::slash_commands::SlashContext {
@@ -887,6 +1054,7 @@ mod tests {
                 approval_backend: &runtime,
                 session_usage_backend: &runtime,
                 display_preferences: &runtime,
+                main_permission_owner: true,
                 reduce_motion: &mut reduce_motion,
                 message_roles: &mut message_roles,
                 command,
@@ -903,68 +1071,105 @@ mod tests {
             });
             assert!(matches!(outcome, SlashOutcome::Status(_)));
             assert_eq!(mode, expected, "{command}");
-            let requires_confirmation =
-                crate::slash_outcome::guard_bypass_transition(&mut mode, PermissionMode::AutoEdit);
-            assert_eq!(
-                requires_confirmation,
-                expected == PermissionMode::Yolo,
-                "{command}"
-            );
-            if requires_confirmation {
-                assert_eq!(mode, PermissionMode::AutoEdit, "{command}");
-            }
         }
-        for initial in PermissionMode::ALL {
+        for (increase, initial, expected) in [
+            (true, PermissionMode::Auto, PermissionMode::AutoEdit),
+            (true, PermissionMode::AutoEdit, PermissionMode::Ask),
+            (true, PermissionMode::Ask, PermissionMode::Plan),
+            (true, PermissionMode::Plan, PermissionMode::Yolo),
+            (true, PermissionMode::Yolo, PermissionMode::Auto),
+            (false, PermissionMode::Auto, PermissionMode::Yolo),
+            (false, PermissionMode::Yolo, PermissionMode::Plan),
+            (false, PermissionMode::Plan, PermissionMode::Ask),
+            (false, PermissionMode::Ask, PermissionMode::AutoEdit),
+            (false, PermissionMode::AutoEdit, PermissionMode::Auto),
+        ] {
             let mut mode = initial;
+            runtime
+                .set_tui_permission_mode(PermissionMode::Auto.as_str())
+                .unwrap();
             apply_settings_row(
                 &runtime,
                 &mut false,
                 &mut true,
                 0,
                 0,
-                false,
+                increase,
                 &mut mode,
                 &mut false,
                 &mut String::new(),
                 &mut String::new(),
             )
             .unwrap();
-            assert_eq!(
-                mode,
-                match initial {
-                    PermissionMode::Ask => PermissionMode::Plan,
-                    PermissionMode::AutoEdit => PermissionMode::Ask,
-                    _ => PermissionMode::AutoEdit,
-                }
-            );
+            assert_eq!(mode, expected, "increase={increase} from {initial:?}");
         }
     }
 
     #[test]
-    fn bypass_requests_restore_previous_mode_until_confirmed() {
-        for initial in [
-            PermissionMode::Ask,
-            PermissionMode::AutoEdit,
-            PermissionMode::Plan,
+    fn permission_status_and_explicit_modes_are_distinct() {
+        use crate::slash_commands::{permission_command, permission_summary};
+        let mut mode = PermissionMode::Auto;
+        let summary = permission_summary(mode);
+        assert!(summary.contains("permission=auto"));
+        assert!(summary.contains("bypassPermissions"));
+        assert!(summary.contains("Shift+Tab"));
+        assert!(permission_command("permissions", "", &mut mode, PermissionMode::Auto).is_none());
+        assert_eq!(mode, PermissionMode::Auto);
+        permission_command("plan", "", &mut mode, PermissionMode::Auto).unwrap();
+        assert_eq!(mode, PermissionMode::Plan);
+        permission_command("plan", "", &mut mode, PermissionMode::Auto).unwrap();
+        assert_eq!(mode, PermissionMode::Auto);
+        permission_command("yes", "invalid", &mut mode, PermissionMode::Auto).unwrap();
+        assert_eq!(mode, PermissionMode::Auto);
+        let message = permission_command("auto", "", &mut mode, PermissionMode::Auto).unwrap();
+        assert!(message.contains("Auto mode") || message.contains("自动模式"));
+        assert_eq!(mode, PermissionMode::Auto);
+    }
+
+    #[test]
+    fn side_permission_commands_restore_the_side_mode_without_persisting_global_preference() {
+        use crate::slash_commands::permission_command;
+
+        for command in [
+            (
+                "yes",
+                "off",
+                PermissionMode::AutoEdit,
+                PermissionMode::AutoEdit,
+            ),
+            ("no", "", PermissionMode::Plan, PermissionMode::Auto),
+            ("auto", "", PermissionMode::Plan, PermissionMode::Auto),
         ] {
-            let mut requested = PermissionMode::Yolo;
-            assert!(crate::slash_outcome::guard_bypass_transition(
-                &mut requested,
-                initial
-            ));
-            assert_eq!(requested, initial);
+            let mut side_mode = command.2;
+            permission_command(command.0, command.1, &mut side_mode, command.3).unwrap();
+            assert_eq!(side_mode, command.3, "/{0} {1}", command.0, command.1);
         }
-        let mut confirmed = PermissionMode::Yolo;
-        assert!(!crate::slash_outcome::guard_bypass_transition(
+    }
+
+    #[test]
+    fn explicitly_selecting_bypass_keeps_it_active_without_second_confirmation() {
+        let requested = PermissionMode::Yolo;
+        let mut confirmed = PermissionMode::Auto;
+        let mut panel = right_panel::RightPanel::default();
+        let mut stack = DialogStack::default();
+        assert!(prepare_loop_permission_state(
+            requested,
             &mut confirmed,
-            PermissionMode::Yolo
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut stack,
         ));
+        assert_eq!(requested, PermissionMode::Yolo);
+        assert_eq!(confirmed, PermissionMode::Yolo);
     }
 
     #[test]
     fn all_foreground_run_options_keep_explicit_permission() {
         for mode in PermissionMode::ALL {
-            let options = tui_run_options(mode, "model", "mock", None);
+            let options = tui_run_options(mode, "model", "scripted", None);
             assert_eq!(options.permission, Some(mode));
             assert_eq!(options.permission_mode(), mode);
             assert_eq!(options.auto_approve, mode == PermissionMode::Yolo);
@@ -974,7 +1179,7 @@ mod tests {
 
     #[test]
     fn legacy_switches_map_only_to_ask_and_yolo() {
-        assert_eq!(legacy_permission(false), PermissionMode::Ask);
+        assert_eq!(legacy_permission(false), PermissionMode::Auto);
         assert_eq!(legacy_permission(true), PermissionMode::Yolo);
         for mode in PermissionMode::ALL {
             assert_eq!(
@@ -982,7 +1187,7 @@ mod tests {
                 if mode == PermissionMode::Yolo {
                     PermissionMode::Yolo
                 } else {
-                    PermissionMode::Ask
+                    PermissionMode::Auto
                 }
             );
         }

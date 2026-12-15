@@ -8,15 +8,26 @@ use serde_json::Value;
 use std::time::Duration;
 
 impl DaemonClient {
+    fn require_control_token(&self) -> Result<(), DaemonClientError> {
+        if self.connection().control_token.is_none() {
+            return Err(DaemonClientError::Decode(
+                "daemon control token is unavailable".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn daemon_status(&self) -> Result<Value, DaemonClientError> {
-        let token = self.control_token.as_deref().ok_or_else(|| {
-            DaemonClientError::Decode("daemon control token is unavailable".to_owned())
-        })?;
-        let request = self
-            .agent
-            .get(&format!("{}/daemon/status", self.base_url))
-            .set("X-Blora-Daemon-Control", token);
-        self.decode(request.call())
+        self.require_control_token()?;
+        self.execute(true, |connection| {
+            self.agent
+                .get(&format!("{}/daemon/status", connection.base_url))
+                .set(
+                    "X-Blora-Daemon-Control",
+                    connection.control_token.as_deref().unwrap_or_default(),
+                )
+                .call()
+        })
     }
 
     /// Typed view of the runtime work reported by `/daemon/status`.
@@ -26,15 +37,17 @@ impl DaemonClient {
     }
 
     pub fn stop_daemon(&self, stop_running: bool) -> Result<Value, DaemonClientError> {
-        let token = self.control_token.as_deref().ok_or_else(|| {
-            DaemonClientError::Decode("daemon control token is unavailable".to_owned())
-        })?;
-        let request = self
-            .agent
-            .post(&format!("{}/daemon/stop", self.base_url))
-            .timeout(Duration::from_secs(35))
-            .set("X-Blora-Daemon-Control", token);
-        self.decode(request.send_json(serde_json::json!({"stop_running":stop_running})))
+        self.require_control_token()?;
+        self.execute(false, |connection| {
+            self.agent
+                .post(&format!("{}/daemon/stop", connection.base_url))
+                .timeout(Duration::from_secs(35))
+                .set(
+                    "X-Blora-Daemon-Control",
+                    connection.control_token.as_deref().unwrap_or_default(),
+                )
+                .send_json(serde_json::json!({"stop_running":stop_running}))
+        })
     }
 
     pub fn usage(&self, session_id: Option<&str>) -> Result<DaemonUsage, DaemonClientError> {
@@ -142,12 +155,43 @@ impl DaemonClient {
         )
     }
 
+    pub fn web_access_status(&self, id: &str) -> Result<Value, DaemonClientError> {
+        self.get_json(&format!(
+            "/api/web-access?session={}",
+            encode_query_component(id)
+        ))
+    }
+
+    pub fn set_web_access(&self, id: &str, body: &Value) -> Result<Value, DaemonClientError> {
+        self.put_json(
+            &format!("/api/web-access?session={}", encode_query_component(id)),
+            body,
+        )
+    }
+
     pub fn settings(&self) -> Result<Value, DaemonClientError> {
         self.get_json("/api/settings")
     }
 
     pub fn tui_preferences(&self) -> Result<TuiPreferences, DaemonClientError> {
         self.get_json("/api/tui/preferences")
+    }
+
+    /// Remembered provider/model for `workspace`. Daemons without the
+    /// `tui.workspace_routing` capability return `None` instead of failing.
+    pub fn tui_workspace_default(
+        &self,
+        workspace: &str,
+    ) -> Result<Option<(String, String)>, DaemonClientError> {
+        if !self.supports("tui.workspace_routing") {
+            return Ok(None);
+        }
+        let path = format!(
+            "/api/tui/preferences?workspace={}",
+            encode_query_component(workspace)
+        );
+        let preferences: TuiPreferences = self.get_json(&path)?;
+        Ok(preferences.workspace_default())
     }
 
     pub fn list_tasks(

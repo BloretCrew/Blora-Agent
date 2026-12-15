@@ -24,6 +24,7 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         .route("/daemon/stop", post(daemon_api::stop))
         .route("/", get(assets::index))
         .route("/app.js", get(assets::app_js))
+        .route("/web-access.js", get(assets::web_access_js))
         .route("/imagine.js", get(assets::imagine_js))
         .route("/app.css", get(assets::app_css))
         .route("/liquid.css", get(assets::liquid_css))
@@ -37,7 +38,7 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
             get(assets::thinking_orbs_engine),
         )
         .route("/vendor/{*path}", get(assets::vendor_asset))
-        .route("/favicon.svg", get(assets::favicon))
+        .route("/brand/avatar.jpg", get(assets::favicon))
         .route("/favicon.ico", get(assets::favicon))
         .route("/auth/start", get(auth_api::passport_start))
         .route("/api/auth/url", get(auth_api::passport_url))
@@ -59,6 +60,7 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         .merge(teams_api::routes())
         .merge(process_api::routes())
         .route("/api/mcp/servers", get(system_api::mcp_servers))
+        .route("/api/mcp/metrics", get(system_api::mcp_metrics))
         .merge(attachments::routes())
         .merge(session_runs::routes())
         .merge(session_clients::routes())
@@ -76,8 +78,16 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         )
         .route("/api/settings", get(system_api::settings))
         .route(
+            "/api/web-access",
+            get(web_access_api::read).put(web_access_api::update),
+        )
+        .route(
             "/api/tui/preferences",
             get(client_state_api::tui_preferences).post(client_state_api::update_tui_preferences),
+        )
+        .route(
+            "/api/tui/permission-shadow/{candidate_id}",
+            post(client_state_api::label_shadow_evaluation),
         )
         .route(
             "/api/sessions/{id}/tui/editor-workspace",

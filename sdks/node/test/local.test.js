@@ -43,7 +43,7 @@ test("local attach, ledger lookup and cursor resumption", async t => {
     if (req.url === "/api/sessions/ses_test/runs") {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      assert.deepEqual(JSON.parse(Buffer.concat(chunks)), { request_id: "req-A", prompt: "hello", mock: true });
+      assert.deepEqual(JSON.parse(Buffer.concat(chunks)), { request_id: "req-A", prompt: "hello" });
       return json(res, { status: "accepted:succeeded" }, 202);
     }
     if (req.url === "/api/sessions/ses_test/runs/req-A") return json(res, { status: "succeeded", run_id: "run-A" });
@@ -55,7 +55,7 @@ test("local attach, ledger lookup and cursor resumption", async t => {
   const agent = await DaemonAgent.connect({ mode: "local", endpoint, token: "local-test" });
   t.after(() => agent.close());
   const session = await agent.openSession("ses_test");
-  const run = await session.run("hello", { requestId: "req-A", mock: true });
+  const run = await session.run("hello", { requestId: "req-A" });
   assert.equal((await run.wait()).run_id, "run-A");
   assert.equal((await session.runByRequestId("req-A").status()).status, "succeeded");
   const seen = [];

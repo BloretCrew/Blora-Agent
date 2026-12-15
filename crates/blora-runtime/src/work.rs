@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use blora_events::{
-    KnownPayload, TaskCompleted, TaskCreated, TaskDeleted, TaskFailed, TaskStarted, TaskUpdated,
-    TaskWakeup,
+    KnownPayload, TaskCompleted, TaskCreated, TaskDeleted, TaskFailed, TaskPaused, TaskStarted,
+    TaskUpdated, TaskWakeup,
 };
 use blora_storage::{CreateTask, TaskRecord};
 use blora_types::{BloraError, CancelToken, Result, RunId, SessionId, TaskId, TaskStatus, TurnId};
@@ -69,7 +69,6 @@ impl Runtime {
             delay_until,
             max_attempts: 3,
             auto_approve: options.auto_approve,
-            mock: options.mock,
             cron: arguments
                 .get("cron")
                 .and_then(Value::as_str)
@@ -155,7 +154,6 @@ impl Runtime {
                         .and_then(Value::as_u64)
                         .map_or(3, |value| u32::try_from(value).unwrap_or(3).clamp(1, 10)),
                     auto_approve: options.auto_approve,
-                    mock: options.mock,
                     cron: arguments
                         .get("cron")
                         .and_then(Value::as_str)
@@ -325,6 +323,8 @@ impl Runtime {
     /// which `recover_stale_tasks` turns into a retry on the next pump.
     pub fn pump(&self) -> Result<Vec<TaskId>> {
         self.reconcile_stale_agents()?;
+        self.reconcile_stale_team_dispatches(Duration::seconds(300))?;
+        self.recover_agent_message_wakeups()?;
         self.drain_cancel_requests()?;
         self.recover_stale_tasks()?;
         let claimed = self.store.claim_due_tasks(Utc::now())?;
@@ -380,7 +380,6 @@ impl Runtime {
             .and_then(|cron| crate::next_cron(cron, Utc::now()).ok());
         let prompt = format!("[background-task] {}\n\n{}", task.title, task.prompt);
         let options = RunOptions {
-            mock: task.mock,
             auto_approve: task.auto_approve,
             max_turns: 8,
             ..RunOptions::default()
@@ -400,11 +399,44 @@ impl Runtime {
             }
             watchdog_cancel.cancel();
         });
-        let outcome = self.run(&task.session_id, &prompt, &cancel, &options);
+        let outcome = self
+            .for_background()
+            .run(&task.session_id, &prompt, &cancel, &options);
         let _ = stop_tx.send(());
         let _ = watchdog.join();
         match outcome {
             Ok(run_id) => {
+                let projection = self.show_session(&task.session_id)?;
+                let run_status = projection
+                    .runs
+                    .iter()
+                    .find(|run| run.id == run_id)
+                    .map(|run| run.status);
+                let recap_status = projection
+                    .recap
+                    .as_ref()
+                    .filter(|recap| recap.run_id.as_ref() == Some(&run_id))
+                    .map(|recap| recap.status.as_str());
+                if recap_status == Some("impossible") {
+                    self.finish_task(
+                        task,
+                        TaskStatus::Cancelled,
+                        Some("completion review: impossible"),
+                        Some(&run_id),
+                    )?;
+                    return Ok(());
+                }
+                if run_status == Some(blora_types::RunStatus::Paused) {
+                    // Keep the task paused. The next user message resumes the
+                    // same run, so recurring work must not fire again first.
+                    self.finish_task(
+                        task,
+                        TaskStatus::Paused,
+                        Some("completion review: paused"),
+                        Some(&run_id),
+                    )?;
+                    return Ok(());
+                }
                 self.finish_task(task, TaskStatus::Completed, None, Some(&run_id))?;
                 if let Some(next) = next_fire {
                     let _ =
@@ -522,6 +554,16 @@ impl Runtime {
                     KnownPayload::TaskFailed(TaskFailed {
                         task_id: task.id.clone(),
                         error: error.unwrap_or("failed").to_owned(),
+                    }),
+                )?;
+            }
+            TaskStatus::Paused => {
+                self.emit(
+                    &task.session_id,
+                    None,
+                    None,
+                    KnownPayload::TaskPaused(TaskPaused {
+                        task_id: task.id.clone(),
                     }),
                 )?;
             }

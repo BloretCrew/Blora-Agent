@@ -43,11 +43,17 @@ pub struct ToolEntry {
     pub declaration: ToolDeclaration,
 }
 
+#[derive(Clone, Debug)]
+pub struct McpCatalogTool {
+    pub declaration: ToolDeclaration,
+    pub read_only: bool,
+}
+
 #[must_use]
 pub fn entries(
     mode: Mode,
     read_only_run: bool,
-    mcp_tools: &[ToolDeclaration],
+    mcp_tools: &[McpCatalogTool],
     plugins: &[PluginSpec],
 ) -> Vec<ToolEntry> {
     let mut out = Vec::new();
@@ -69,15 +75,15 @@ pub fn entries(
     }
     if mode != Mode::Imagine {
         for tool in mcp_tools {
-            if read_only_run {
+            if read_only_run && !tool.read_only {
                 continue;
             }
             out.push(ToolEntry {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
+                name: tool.declaration.name.clone(),
+                description: tool.declaration.description.clone(),
                 source: ToolSource::Mcp,
-                read_only: false,
-                declaration: tool.clone(),
+                read_only: tool.read_only,
+                declaration: tool.declaration.clone(),
             });
         }
         for plugin in plugins {
@@ -193,5 +199,27 @@ mod tests {
         let hits = search(&entries, None, &["read_file".to_owned()], None, 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "read_file");
+    }
+
+    #[test]
+    fn read_only_runs_include_only_operator_classified_mcp_tools() {
+        let declaration = |name: &str| ToolDeclaration {
+            name: name.to_owned(),
+            description: name.to_owned(),
+            parameters: serde_json::json!({"type": "object"}),
+        };
+        let mcp_tools = vec![
+            McpCatalogTool {
+                declaration: declaration("mcp__server__lookup"),
+                read_only: true,
+            },
+            McpCatalogTool {
+                declaration: declaration("mcp__server__publish"),
+                read_only: false,
+            },
+        ];
+        let entries = entries(Mode::Code, true, &mcp_tools, &[]);
+        assert!(entries.iter().any(|entry| entry.name.ends_with("lookup")));
+        assert!(!entries.iter().any(|entry| entry.name.ends_with("publish")));
     }
 }

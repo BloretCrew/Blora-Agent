@@ -21,6 +21,7 @@ blora-runtime.workspace = true
 blora-session.workspace = true
 blora-storage.workspace = true
 blora-types.workspace = true
+blora-ui-protocol.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
@@ -48,6 +49,9 @@ serde.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["fs", "signal", "process"] }
+
+[dev-dependencies]
+blora-model-test.workspace = true
 
 [lints]
 workspace = true

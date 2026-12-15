@@ -11,8 +11,8 @@ impl SqliteStore {
         conn.execute(
             "INSERT INTO tasks (
                 id, session_id, title, prompt, status, run_id, delay_until,
-                attempt, max_attempts, auto_approve, mock, cron, error, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 0, ?7, ?8, ?9, ?10, NULL, ?11, ?12)",
+                attempt, max_attempts, auto_approve, cron, error, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 0, ?7, ?8, ?9, NULL, ?10, ?11)",
             params![
                 id.as_str(),
                 spec.session_id.as_str(),
@@ -22,7 +22,6 @@ impl SqliteStore {
                 spec.delay_until.map(|t| t.to_rfc3339()),
                 spec.max_attempts as i64,
                 i64::from(spec.auto_approve),
-                i64::from(spec.mock),
                 spec.cron,
                 now.to_rfc3339(),
                 now.to_rfc3339(),
@@ -37,7 +36,7 @@ impl SqliteStore {
         let row = conn
             .query_row(
                 "SELECT id, session_id, title, prompt, status, run_id, delay_until,
-                        attempt, max_attempts, auto_approve, mock, error, created_at, updated_at, cron
+                        attempt, max_attempts, auto_approve, error, created_at, updated_at, cron
                  FROM tasks WHERE id = ?1",
                 params![task_id.as_str()],
                 task_row,
@@ -58,7 +57,7 @@ impl SqliteStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, session_id, title, prompt, status, run_id, delay_until,
-                            attempt, max_attempts, auto_approve, mock, error, created_at, updated_at, cron
+                            attempt, max_attempts, auto_approve, error, created_at, updated_at, cron
                      FROM tasks WHERE session_id = ?1 ORDER BY created_at DESC",
                 )
                 .map_err(BloraError::storage)?;
@@ -72,7 +71,7 @@ impl SqliteStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, session_id, title, prompt, status, run_id, delay_until,
-                            attempt, max_attempts, auto_approve, mock, error, created_at, updated_at, cron
+                            attempt, max_attempts, auto_approve, error, created_at, updated_at, cron
                      FROM tasks ORDER BY created_at DESC",
                 )
                 .map_err(BloraError::storage)?;
@@ -110,7 +109,7 @@ impl SqliteStore {
         let mut stmt = conn
             .prepare(
                 "SELECT id, session_id, title, prompt, status, run_id, delay_until,
-                        attempt, max_attempts, auto_approve, mock, error, created_at, updated_at, cron
+                        attempt, max_attempts, auto_approve, error, created_at, updated_at, cron
                  FROM tasks
                  WHERE status IN ('queued', 'scheduled')
                    AND (delay_until IS NULL OR delay_until <= ?1)
@@ -266,7 +265,6 @@ type TaskRow = (
     i64,
     i64,
     i64,
-    i64,
     Option<String>,
     String,
     String,
@@ -289,7 +287,6 @@ pub(super) fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         row.get(11)?,
         row.get(12)?,
         row.get(13)?,
-        row.get(14)?,
     ))
 }
 
@@ -305,7 +302,6 @@ pub(super) fn row_to_task(row: TaskRow) -> Result<TaskRecord> {
         attempt,
         max_attempts,
         auto_approve,
-        mock,
         error,
         created_at,
         updated_at,
@@ -322,7 +318,6 @@ pub(super) fn row_to_task(row: TaskRow) -> Result<TaskRecord> {
         attempt: u32::try_from(attempt).unwrap_or(0),
         max_attempts: u32::try_from(max_attempts).unwrap_or(3),
         auto_approve: auto_approve != 0,
-        mock: mock != 0,
         cron: cron.filter(|value| !value.is_empty()),
         error,
         created_at: parse_time(&created_at)?,

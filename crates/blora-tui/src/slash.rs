@@ -337,7 +337,7 @@ pub const COMMANDS: &[SlashCommand] = &[
         "status",
         &["info", "session-info"],
         "",
-        "Show session id, mode, and run status",
+        "Show session id, mode, permission and run status",
         "session",
     ),
     cmd("id", &[], "", "Show the current session id", "session"),
@@ -386,6 +386,20 @@ pub const COMMANDS: &[SlashCommand] = &[
         "session",
     ),
     cmd("copy", &[], "", "Copy the last assistant reply", "session"),
+    cmd(
+        "queue",
+        &[],
+        "[edit ID text | cancel ID | promote ID | clear | resume]",
+        "View or change pending messages (Alt+Enter queues a follow-up)",
+        "run",
+    ),
+    cmd(
+        "team-board",
+        &["teams"],
+        "[list | <team-id> move <task-id> <column-id> | cancel <task-id> | retry <task-id>]",
+        "查看或操作当前会话的团队任务",
+        "session",
+    ),
     cmd("cancel", &["stop"], "", "Cancel the in-flight run", "run"),
     cmd(
         "steer",
@@ -396,17 +410,31 @@ pub const COMMANDS: &[SlashCommand] = &[
     ),
     cmd(
         "yes",
-        &["yolo", "always-approve", "auto"],
+        &["yolo", "always-approve", "full-access"],
         "[on|off]",
-        "Request bypassPermissions (risk confirmation required), or restore default",
+        "显式启用全自动权限，或恢复自动模式",
         "run",
     ),
-    cmd("no", &[], "", "Restore default permission mode", "run"),
+    cmd("no", &[], "", "Restore automatic permission mode", "run"),
+    cmd(
+        "auto",
+        &[],
+        "[on|off]",
+        "自动模式审查符合条件的操作，不确定时转人工；全自动仍需显式选择",
+        "run",
+    ),
     cmd(
         "permissions",
-        &["policy"],
-        "",
-        "Show permission mode, network, and isolation",
+        &["policy", "permission"],
+        "[mode]",
+        "Show mode, network and isolation, or select auto, acceptEdits, default, plan or bypassPermissions",
+        "run",
+    ),
+    cmd(
+        "web-access",
+        &[],
+        "[search=ask fetch=deny backend=auto background=off fallback=off]",
+        "查看或保存当前工作区的联网权限与搜索后端",
         "run",
     ),
     cmd("approvals", &[], "", "List pending approvals", "run"),
@@ -441,13 +469,7 @@ pub const COMMANDS: &[SlashCommand] = &[
         "Open a new Imagine session for image generation",
         "session",
     ),
-    cmd(
-        "plan",
-        &[],
-        "",
-        "Toggle read-only plan permission mode",
-        "run",
-    ),
+    cmd("plan", &[], "[on|off]", "Toggle read-only Plan mode", "run"),
     cmd("exec", &["sandbox"], "", "Show BLORA_EXEC isolation", "run"),
     cmd("worktree", &[], "", "Show worktree execution flag", "run"),
     cmd("tasks", &[], "", "List background tasks", "work"),
@@ -762,6 +784,7 @@ pub fn keymap_text() -> String {
     [
         "Enter          发送消息，或执行选中的斜杠命令",
         "Tab            补全选中的斜杠命令",
+        "Shift+Tab      自动模式 → 允许编辑 → 默认确认 → 计划（只读） → 全自动 → 自动模式",
         "↑ / ↓          在命令菜单中移动（输入 / 后打开）",
         "Ctrl+P         打开命令菜单",
         "Esc            关闭命令菜单、面板或弹窗",
@@ -1057,6 +1080,13 @@ mod tests {
     }
 
     #[test]
+    fn team_board_command_is_discoverable() {
+        assert_eq!(resolve("teams").map(|cmd| cmd.name), Some("team-board"));
+        assert!(matches("/team").iter().any(|cmd| cmd.name == "team-board"));
+        assert!(help_text("team-board").contains("查看或操作当前会话的团队任务"));
+    }
+
+    #[test]
     fn prefix_filters_and_ranks_exact() {
         let found = matches("/co");
         let names: Vec<_> = found.iter().map(|cmd| cmd.name).collect();
@@ -1077,6 +1107,13 @@ mod tests {
 
     #[test]
     fn aliases_are_discoverable() {
+        assert_eq!(matches("/auto")[0].name, "auto");
+        assert_eq!(matches("/full-access")[0].name, "yes");
+        assert!(help_text("auto").contains("自动模式"));
+        assert!(
+            keymap_text()
+                .contains("自动模式 → 允许编辑 → 默认确认 → 计划（只读） → 全自动 → 自动模式")
+        );
         let found = matches("/yolo");
         assert_eq!(found[0].name, "yes");
         let found = matches("/q");

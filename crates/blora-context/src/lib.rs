@@ -219,6 +219,66 @@ mod tests {
     }
 
     #[test]
+    fn regression_parallel_dispatch_replay() {
+        let call = |id: &str| {
+            KnownPayload::ToolRequested(ToolRequested {
+                tool: "list_dir".into(),
+                arguments: json!({}),
+                call_id: Some(id.into()),
+            })
+        };
+        let output = |id: &str| {
+            KnownPayload::ToolOutput(ToolOutput {
+                text: id.into(),
+                call_id: Some(id.into()),
+                ..Default::default()
+            })
+        };
+        let history = events(vec![
+            call("a"),
+            call("b"),
+            call("c"),
+            call("b"),
+            output("b"),
+            call("a"),
+            output("a"),
+            call("c"),
+            output("c"),
+            KnownPayload::ModelRequested(blora_events::ModelRequested {
+                provider: "mock".into(),
+                model: "test".into(),
+            }),
+            call("a"),
+            output("a"),
+            KnownPayload::UserInput(UserInput {
+                text: "continue".into(),
+                ..Default::default()
+            }),
+        ]);
+        let messages = compile_transcript(&history).unwrap();
+        assert_eq!(
+            messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(),
+            [
+                "assistant",
+                "tool",
+                "tool",
+                "tool",
+                "assistant",
+                "tool",
+                "user"
+            ]
+        );
+        assert_eq!(messages[0].tool_calls.as_ref().unwrap().len(), 3);
+        assert_eq!(
+            messages
+                .iter()
+                .filter_map(|m| m.tool_call_id.as_deref())
+                .collect::<Vec<_>>(),
+            ["b", "a", "c", "a"]
+        );
+    }
+
+    #[test]
     fn tool_attachments_become_image_parts() {
         let list = events(vec![
             KnownPayload::UserInput(UserInput {

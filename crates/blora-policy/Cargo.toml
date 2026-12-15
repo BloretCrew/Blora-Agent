@@ -9,6 +9,9 @@ description = "Workspace permission policy for Blora Agent."
 
 [dependencies]
 blora-types.workspace = true
+globset.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

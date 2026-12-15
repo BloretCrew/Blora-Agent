@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::coordinator_helpers::clean_generated_title;
-use blora_events::NewEvent;
-use blora_model::MockProvider;
+use blora_events::{NewEvent, UserInput};
+use blora_model_test::ScriptedProvider;
 use blora_session::TranscriptItem;
 use blora_storage::{CreateTask, SqliteStore};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,14 +20,14 @@ fn cleans_model_generated_title() {
 
 #[test]
 fn generates_title_with_provider() {
-    let provider = MockProvider::new();
+    let provider = ScriptedProvider::new();
     provider.push(Completion {
         text: "修复登录问题：刷新令牌失败".to_owned(),
         ..Completion::default()
     });
     let title = generate_session_title(
         &provider,
-        "mock",
+        "scripted",
         "登录后刷新令牌失败，请修复",
         &CancelToken::new(),
     )
@@ -55,7 +55,7 @@ fn real_write_file_execution_records_output_and_completion() {
     runtime
         .reserve_run_request(&session_id, "real-tool-complete", "prompt-hash")
         .unwrap();
-    Recorder::install(
+    let recorder = Recorder::install(
         &runtime,
         vec![
             tool_reply(
@@ -100,6 +100,160 @@ fn real_write_file_execution_records_output_and_completion() {
         .unwrap();
     assert_eq!(record.status, "succeeded");
     assert_eq!(record.run_id.as_deref(), Some(run_id.as_str()));
+}
+
+#[test]
+fn model_agent_message_call_persists_a_durable_message_and_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let parent = session(&runtime, Mode::Agent, workspace.to_str().unwrap());
+    let child = session(&runtime, Mode::Agent, workspace.to_str().unwrap());
+    let agent = blora_storage::AgentRecord {
+        id: AgentId::generate(),
+        parent_session_id: parent.clone(),
+        child_session_id: child.clone(),
+        role: "worker".to_owned(),
+        depth: 1,
+        status: "running".to_owned(),
+        budget_turns: 4,
+        workspace_read_only: true,
+        summary: None,
+        summary_delivered: false,
+        owner_pid: Some(std::process::id()),
+        cancel_requested: false,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    runtime.store.insert_agent(&agent).unwrap();
+    let message_key = "model-call-message-1";
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "send-message",
+                "agent_message",
+                &json!({
+                    "action": "send",
+                    "target_agent_id": agent.id,
+                    "message_id": message_key,
+                    "message": "check the failing test",
+                    "kind": "task",
+                    "correlation_id": "task-42",
+                    "delivery": "queue"
+                })
+                .to_string(),
+            ),
+            tool_reply(
+                "send-message-retry",
+                "agent_message",
+                &json!({
+                    "action": "send",
+                    "target_agent_id": agent.id,
+                    "message_id": message_key,
+                    "message": "check the failing test",
+                    "kind": "task",
+                    "correlation_id": "task-42",
+                    "delivery": "queue"
+                })
+                .to_string(),
+            ),
+            text_reply("Message queued.", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(
+            &parent,
+            "ask child to check tests",
+            &CancelToken::new(),
+            &yolo(),
+        )
+        .unwrap();
+
+    let messages = runtime
+        .store
+        .list_agent_messages(&agent.id, None, 0, 10)
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].client_message_id.ends_with(message_key));
+    assert_eq!(messages[0].status, "pending");
+    assert_eq!(messages[0].message_kind.as_deref(), Some("task"));
+    assert_eq!(messages[0].correlation_id.as_deref(), Some("task-42"));
+    assert!(runtime.events(&child).unwrap().iter().any(|event| {
+        event.event_type == "agent.message.queued"
+            && event.payload["message_id"] == messages[0].id
+            && event.payload["correlation_id"] == "task-42"
+    }));
+    let queued_events_before_retry = runtime
+        .events(&child)
+        .unwrap()
+        .iter()
+        .filter(|event| event.event_type == "agent.message.queued")
+        .count();
+    let retry = runtime
+        .send_structured_agent_message(
+            &parent,
+            &agent.id,
+            message_key,
+            "task",
+            Some("task-42"),
+            "check the failing test",
+            "queue",
+            &RunOptions::default(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(retry.id, messages[0].id);
+    assert_eq!(
+        runtime
+            .events(&child)
+            .unwrap()
+            .iter()
+            .filter(|event| event.event_type == "agent.message.queued")
+            .count(),
+        queued_events_before_retry
+    );
+    assert!(
+        runtime
+            .send_structured_agent_message(
+                &parent,
+                &agent.id,
+                message_key,
+                "task",
+                Some("task-42"),
+                "different message body",
+                "queue",
+                &RunOptions::default(),
+                &CancelToken::new(),
+            )
+            .is_err()
+    );
+    assert!(
+        recorder.requests.lock().unwrap()[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "agent_message")
+    );
+    let repeated_calls = runtime
+        .show_session(&parent)
+        .unwrap()
+        .transcript
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                TranscriptItem::Tool {
+                    name,
+                    call_id: Some(call_id),
+                    ..
+                } if name == "agent_message"
+                    && matches!(call_id.as_str(), "send-message" | "send-message-retry")
+            )
+        })
+        .count();
+    assert_eq!(repeated_calls, 2, "the model repeats the same message key");
 }
 
 #[test]
@@ -423,6 +577,7 @@ fn restart_after_tool_output_or_completion_never_replays_the_tool() {
                     KnownPayload::ToolCompleted(ToolCompleted {
                         tool: "write_file".to_owned(),
                         ok: true,
+                        call_id: None,
                     }),
                 )
                 .with_run(run_id.clone());
@@ -460,6 +615,10 @@ fn restart_after_tool_output_or_completion_never_replays_the_tool() {
 #[test]
 fn run_generates_title_for_untitled_root_session() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let id = runtime
         .create_session(CreateSession {
             title: None,
@@ -474,7 +633,6 @@ fn run_generates_title_for_untitled_root_session() {
             "整理 README",
             &CancelToken::new(),
             &RunOptions {
-                mock: true,
                 auto_approve: true,
                 ..RunOptions::default()
             },
@@ -498,6 +656,10 @@ fn run_titles_sessions_with_existing_transcript_and_legacy_names() {
         Some("Side conversation"),
     ] {
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        crate::test_support::install(
+            &runtime,
+            std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+        );
         let id = runtime
             .create_session(CreateSession {
                 title: initial_title.map(str::to_owned),
@@ -538,7 +700,6 @@ fn run_titles_sessions_with_existing_transcript_and_legacy_names() {
                     prompt,
                     &CancelToken::new(),
                     &RunOptions {
-                        mock: true,
                         auto_approve: true,
                         ..RunOptions::default()
                     },
@@ -574,6 +735,10 @@ fn run_titles_sessions_with_existing_transcript_and_legacy_names() {
 #[test]
 fn generated_titles_preserve_explicit_names_and_child_sessions() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let parent = session(&runtime, Mode::Code, ".");
     for (initial_title, explicit_title, child) in [
         (Some("自定义标题"), None, false),
@@ -598,7 +763,6 @@ fn generated_titles_preserve_explicit_names_and_child_sessions() {
                 "整理 README",
                 &CancelToken::new(),
                 &RunOptions {
-                    mock: true,
                     auto_approve: true,
                     ..RunOptions::default()
                 },
@@ -633,14 +797,7 @@ fn session(runtime: &Runtime, mode: Mode, workspace: &str) -> SessionId {
 fn mock_run_persists_transcript() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, "/tmp");
-    runtime
-        .run_mock(
-            &session,
-            "hello",
-            &CancelToken::new(),
-            &MockRunOptions::default(),
-        )
-        .unwrap();
+    crate::test_support::run_text(&runtime, &session, "hello", &["Hello, world."]).unwrap();
     let projection = runtime.show_session(&session).unwrap();
     assert!(
         projection
@@ -696,9 +853,14 @@ fn cancel_before_stream_is_idempotent() {
     let session = session(&runtime, Mode::Code, "/tmp");
     let cancel = CancelToken::new();
     cancel.cancel();
-    let err = runtime
-        .run_mock(&session, "hello", &cancel, &MockRunOptions::default())
-        .unwrap_err();
+    let err = crate::test_support::run_text_cancelled(
+        &runtime,
+        &session,
+        "hello",
+        &["Hello, world."],
+        &cancel,
+    )
+    .unwrap_err();
     assert!(matches!(err, BloraError::Cancelled));
     let projection = runtime.show_session(&session).unwrap();
     assert!(
@@ -715,6 +877,10 @@ fn pumps_due_background_task() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("hello.txt"), "hi").unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Work, dir.path().to_str().unwrap());
     let task_id = runtime
         .create_task(CreateTask {
@@ -724,7 +890,6 @@ fn pumps_due_background_task() {
             delay_until: None,
             max_attempts: 1,
             auto_approve: true,
-            mock: true,
             cron: None,
         })
         .unwrap();
@@ -749,7 +914,6 @@ fn cron_task_advances_and_never_double_fires() {
             delay_until: None,
             max_attempts: 1,
             auto_approve: true,
-            mock: true,
             cron: Some("* * * * *".to_owned()),
         })
         .unwrap();
@@ -769,7 +933,6 @@ fn cron_task_advances_and_never_double_fires() {
                 delay_until: None,
                 max_attempts: 1,
                 auto_approve: true,
-                mock: true,
                 cron: Some("not a cron".to_owned()),
             })
             .is_err()
@@ -794,6 +957,10 @@ fn agent_mode_spawns_code_child_with_usage_rollup() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("hello.txt"), "hi").unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Agent, dir.path().to_str().unwrap());
     runtime
         .run(
@@ -801,7 +968,6 @@ fn agent_mode_spawns_code_child_with_usage_rollup() {
             "delegate a workspace listing",
             &CancelToken::new(),
             &RunOptions {
-                mock: true,
                 auto_approve: true,
                 ..RunOptions::default()
             },
@@ -834,21 +1000,20 @@ fn compact_uses_model_and_keeps_tail() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, "/tmp");
     for i in 0..4 {
-        runtime
-            .run_mock(
-                &session,
-                &format!("question {i} {}", "detail ".repeat(200)),
-                &CancelToken::new(),
-                &MockRunOptions::default(),
-            )
-            .unwrap();
+        crate::test_support::run_text(
+            &runtime,
+            &session,
+            &format!("question {i} {}", "detail ".repeat(200)),
+            &["acknowledged"],
+        )
+        .unwrap();
     }
-    let mock = MockProvider::new();
-    let provider: &dyn Provider = &mock;
+    let scripted = ScriptedProvider::new();
+    let provider: &dyn Provider = &scripted;
     let report = runtime
         .compact_with(
             &session,
-            Some((provider, "mock")),
+            Some((provider, "scripted")),
             &CancelToken::new(),
             "auto",
         )
@@ -875,7 +1040,14 @@ fn compact_uses_model_and_keeps_tail() {
 fn interactive_write_waits_for_approval() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    runtime
+        .set_permission_mode(&session, PermissionMode::Ask, "test")
+        .unwrap();
     std::thread::scope(|scope| {
         let session_for_run = session.clone();
         scope.spawn(|| {
@@ -890,7 +1062,6 @@ fn interactive_write_waits_for_approval() {
                 "WRITE_FILE please",
                 &CancelToken::new(),
                 &RunOptions {
-                    mock: true,
                     interactive: true,
                     auto_approve: false,
                     ..RunOptions::default()
@@ -907,6 +1078,10 @@ fn tool_loop_lists_workspace_and_records_cached_usage() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("hello.txt"), "hi").unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
     runtime
         .run(
@@ -914,7 +1089,6 @@ fn tool_loop_lists_workspace_and_records_cached_usage() {
             "list files",
             &CancelToken::new(),
             &RunOptions {
-                mock: true,
                 auto_approve: true,
                 ..RunOptions::default()
             },
@@ -949,6 +1123,10 @@ fn foreground_runs_record_canonical_permission_names() {
     for mode in PermissionMode::ALL {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        crate::test_support::install(
+            &runtime,
+            std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+        );
         let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
         runtime
             .run(
@@ -956,7 +1134,6 @@ fn foreground_runs_record_canonical_permission_names() {
                 "hello",
                 &CancelToken::new(),
                 &RunOptions {
-                    mock: true,
                     permission: Some(mode),
                     ..RunOptions::default()
                 },
@@ -977,6 +1154,10 @@ fn foreground_runs_record_canonical_permission_names() {
 fn plan_mode_blocks_workspace_writes_but_records_the_mode() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
     runtime
         .run(
@@ -984,7 +1165,6 @@ fn plan_mode_blocks_workspace_writes_but_records_the_mode() {
             "WRITE_FILE please",
             &CancelToken::new(),
             &RunOptions {
-                mock: true,
                 permission: Some(PermissionMode::Plan),
                 ..RunOptions::default()
             },
@@ -1011,23 +1191,74 @@ fn plan_mode_blocks_workspace_writes_but_records_the_mode() {
     assert_eq!(created.payload["permission_mode"], "plan");
 }
 
+#[test]
+fn auto_mode_allows_ordinary_file_edits_without_creating_an_approval() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.web_profile_lock = false;
+    config.callbacks.approval = crate::ApprovalPolicy::DenyAll;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let provider = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "auto-write",
+                "write_file",
+                r#"{"path":"src/created.rs","contents":"ok"}"#,
+            ),
+            text_reply("written", "stop"),
+        ],
+        None,
+    );
+    let session = session(&runtime, Mode::Code, directory.path().to_str().unwrap());
+    runtime
+        .run(
+            &session,
+            "write the requested source file",
+            &CancelToken::new(),
+            &RunOptions::default(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("src/created.rs")).unwrap(),
+        "ok"
+    );
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+}
+
 /// Scripted provider that records every request it receives.
 struct Recorder {
+    runtime: Mutex<Option<Runtime>>,
     script: Mutex<std::collections::VecDeque<Completion>>,
     reasoning: Option<String>,
     requests: Mutex<Vec<CompletionRequest>>,
+    limit_review: Mutex<Option<Completion>>,
 }
 
 impl Recorder {
+    fn new(script: Vec<Completion>) -> Self {
+        Self {
+            runtime: Mutex::new(None),
+            script: Mutex::new(script.into()),
+            reasoning: None,
+            requests: Mutex::new(Vec::new()),
+            limit_review: Mutex::new(None),
+        }
+    }
+
     fn install(
         runtime: &Runtime,
         script: Vec<Completion>,
         reasoning: Option<&str>,
     ) -> std::sync::Arc<Self> {
         let recorder = std::sync::Arc::new(Self {
+            runtime: Mutex::new(Some(runtime.clone())),
             script: Mutex::new(script.into()),
             reasoning: reasoning.map(str::to_owned),
             requests: Mutex::new(Vec::new()),
+            limit_review: Mutex::new(None),
         });
         *runtime.test_provider.lock().unwrap() = Some(recorder.clone());
         recorder
@@ -1036,7 +1267,7 @@ impl Recorder {
 
 impl Provider for Recorder {
     fn name(&self) -> &str {
-        "mock"
+        "scripted"
     }
 
     fn complete(
@@ -1050,11 +1281,44 @@ impl Provider for Recorder {
             on_event(StreamEvent::ReasoningDelta(text.clone()))?;
             on_event(StreamEvent::ReasoningComplete)?;
         }
-        let completion = self
-            .script
+        let is_limit_review = self
+            .runtime
             .lock()
             .unwrap()
-            .pop_front()
+            .as_ref()
+            .is_some_and(|runtime| {
+                runtime.list_sessions().is_ok_and(|sessions| {
+                    sessions.iter().any(|parent| {
+                        runtime.list_subagents(&parent.id).is_ok_and(|agents| {
+                            agents.iter().any(|agent| {
+                                agent.role == "limit_review"
+                                    && request.cache_key.as_deref()
+                                        == Some(agent.child_session_id.as_str())
+                            })
+                        })
+                    })
+                })
+            });
+        let limit_review = self
+            .limit_review
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|_| is_limit_review);
+        let completion = limit_review
+            .or_else(|| {
+                is_limit_review.then(|| {
+                    text_reply(
+                        r#"{"status":"normal","diagnosis":"making progress","suggested_turns":2}"#,
+                        "stop",
+                    )
+                })
+            })
+            .or_else(|| {
+                (!is_limit_review)
+                    .then(|| self.script.lock().unwrap().pop_front())
+                    .flatten()
+            })
             .unwrap_or(Completion {
                 text: "done".to_owned(),
                 finish_reason: "stop".to_owned(),
@@ -1221,6 +1485,223 @@ fn yolo() -> RunOptions {
 }
 
 #[test]
+fn parallel_history_survives_empty_retry_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.sqlite");
+    let runtime = Runtime::new(SqliteStore::open(&db).unwrap());
+    let id = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let batch = Completion {
+        tool_calls: ["a", "b", "c"]
+            .map(|id| ToolCall {
+                id: id.into(),
+                name: "list_dir".into(),
+                arguments: r#"{"path":"."}"#.into(),
+            })
+            .to_vec(),
+        finish_reason: "tool_calls".into(),
+        ..Default::default()
+    };
+    let recorder = Recorder::install(
+        &runtime,
+        vec![batch, text_reply("", "stop"), text_reply("done", "stop")],
+        None,
+    );
+    runtime
+        .run_foreground(&id, "list", &CancelToken::new(), &yolo())
+        .unwrap();
+    let check = |request: &CompletionRequest| {
+        let calls: Vec<_> = request
+            .messages
+            .iter()
+            .filter_map(|m| m.tool_calls.as_ref())
+            .filter(|v| !v.is_empty())
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), 3);
+        assert_eq!(
+            request
+                .messages
+                .iter()
+                .filter_map(|m| m.tool_call_id.as_deref())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+    };
+    {
+        let requests = recorder.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        check(&requests[1]);
+        check(&requests[2]);
+    }
+    let events = runtime.events(&id).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "tool.completed")
+            .count(),
+        3
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "retry.started")
+            .count(),
+        1
+    );
+    drop(runtime);
+    let reopened = Runtime::new(SqliteStore::open(&db).unwrap());
+    let recorder = Recorder::install(&reopened, vec![text_reply("follow-up", "stop")], None);
+    reopened
+        .run_foreground(&id, "continue", &CancelToken::new(), &yolo())
+        .unwrap();
+    check(&recorder.requests.lock().unwrap()[0]);
+}
+
+#[test]
+fn approval_required_call_does_not_discard_other_calls_in_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.web_profile_lock = false;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let backend = LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Auto).unwrap());
+    runtime
+        .set_permission_mode(&session, PermissionMode::Auto, "test")
+        .unwrap();
+    let calls = vec![
+        ToolCall {
+            id: "push-call".to_owned(),
+            name: "shell".to_owned(),
+            arguments: json!({"command":"cargo test --help"}).to_string(),
+        },
+        ToolCall {
+            id: "write-call".to_owned(),
+            name: "write_file".to_owned(),
+            arguments: json!({"path":"result.txt","contents":"local work completed"}).to_string(),
+        },
+    ];
+
+    *runtime.test_provider.lock().unwrap() =
+        Some(std::sync::Arc::new(Recorder::new(vec![text_reply(
+            "ASK", "stop",
+        )])));
+    let result = runtime.dispatch_batch(
+        &session,
+        &run_id,
+        &turn_id,
+        &backend,
+        &calls,
+        &RunOptions {
+            permission: Some(PermissionMode::Auto),
+            interactive: false,
+            ..RunOptions::default()
+        },
+        &CancelToken::new(),
+        Mode::Code,
+        None,
+        &[],
+        dir.path().to_str().unwrap(),
+        false,
+    );
+    assert!(result.is_ok());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("result.txt")).unwrap(),
+        "local work completed"
+    );
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| {
+        event.event_type == "permission.reviewed"
+            && event.payload["capability"] == "shell"
+            && event.payload["decision"] == "ask"
+    }));
+    assert!(events.iter().any(|event| {
+        event.event_type == "tool.failed" && event.payload["call_id"] == "push-call"
+    }));
+    assert!(events.iter().any(|event| {
+        event.event_type == "tool.completed" && event.payload["call_id"] == "write-call"
+    }));
+}
+
+#[test]
+fn cancel_empty_response_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let id = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(&runtime, vec![text_reply("", "stop")], None);
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let rx = runtime.subscribe();
+    let watcher = std::thread::spawn(move || {
+        while let Ok(event) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+            if event.event_type == "retry.started" {
+                token.cancel();
+                return;
+            }
+        }
+        panic!("missing retry");
+    });
+    let _ = runtime.run_foreground(&id, "hello", &cancel, &yolo());
+    watcher.join().unwrap();
+    assert_eq!(recorder.requests.lock().unwrap().len(), 1);
+    assert!(
+        runtime
+            .events(&id)
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "run.cancelled")
+    );
+}
+
+#[test]
+fn empty_response_exhaustion_fails_run() {
+    // Keep the retry budget local to this test without mutating the shared environment.
+    if retry::max_retries() != 1 {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "coordinator::tests::empty_response_exhaustion_fails_run",
+            ])
+            .env("BLORA_MAX_RETRIES", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let id = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let attempts = retry::max_retries() as usize + 1;
+    let recorder = Recorder::install(&runtime, vec![text_reply("", "stop"); attempts], None);
+    assert!(
+        runtime
+            .run_foreground(&id, "hello", &CancelToken::new(), &yolo())
+            .is_err()
+    );
+    assert_eq!(recorder.requests.lock().unwrap().len(), attempts);
+    let events = runtime.events(&id).unwrap();
+    assert!(events.iter().any(|e| e.event_type == "run.failed"));
+    assert!(!events.iter().any(|e| e.event_type == "run.completed"));
+    let replay = runtime.replay_session(&id).unwrap();
+    assert!(replay.transcript.iter().any(|item| matches!(item,
+        TranscriptItem::System { summary, .. } if summary.starts_with("run failed:") && summary.contains("模型未返回正文或工具调用")
+    )));
+}
+
+#[test]
 fn synchronous_subagent_spawns_overlap_and_record_results_in_call_order() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -1232,7 +1713,7 @@ fn synchronous_subagent_spawns_overlap_and_record_results_in_call_order() {
     }
     impl Provider for ConcurrentChildren {
         fn name(&self) -> &str {
-            "mock"
+            "scripted"
         }
 
         fn complete(
@@ -1310,7 +1791,7 @@ fn cancelling_subagent_does_not_cancel_parent_run_token() {
     struct WaitCancel;
     impl Provider for WaitCancel {
         fn name(&self) -> &str {
-            "mock"
+            "scripted"
         }
         fn complete(
             &self,
@@ -1361,7 +1842,7 @@ fn cross_process_agent_cancel_is_polled_by_owner() {
     struct WaitCancel;
     impl Provider for WaitCancel {
         fn name(&self) -> &str {
-            "mock"
+            "scripted"
         }
         fn complete(
             &self,
@@ -1445,7 +1926,7 @@ fn length_stop_is_continued_without_logging_the_nudge() {
 }
 
 #[test]
-fn turn_limit_asks_for_a_tool_free_summary() {
+fn turn_limit_review_can_extend_the_same_run() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
@@ -1454,26 +1935,649 @@ fn turn_limit_asks_for_a_tool_free_summary() {
         vec![
             tool_reply("c1", "list_dir", "{}"),
             tool_reply("c2", "glob", r#"{"pattern":"*.rs"}"#),
-            text_reply("Progress: listed files. Next: edit.", "stop"),
+            text_reply(
+                r#"{"action":"continue","additional_turns":2,"summary":"Continuing valid progress."}"#,
+                "stop",
+            ),
+            text_reply("Progress continues.", "stop"),
         ],
         None,
     );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"{"status":"normal","diagnosis":"making progress","suggested_turns":2}"#,
+        "stop",
+    ));
     let options = RunOptions {
         max_turns: 2,
         ..yolo()
     };
-    let err = runtime
+    let run_id = runtime
         .run(&session, "do a big job", &CancelToken::new(), &options)
-        .unwrap_err();
-    assert!(err.to_string().contains("maximum model turns"));
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    let run = runtime
+        .show_session(&session)
+        .unwrap()
+        .runs
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    assert_eq!(run.status.as_str(), "completed", "events: {events:?}");
+    let parent_run_turns = events
+        .iter()
+        .filter(|event| event.run_id.as_ref() == Some(&run_id))
+        .filter(|event| event.event_type == "model.response.completed")
+        .count();
+    assert_eq!(parent_run_turns, 3, "events: {events:?}");
+    assert!(events.iter().any(|event| {
+        event.event_type == "subagent.spawned"
+            && event
+                .payload
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                == Some("limit_review")
+    }));
     let requests = recorder.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert!(requests[2].tools.is_empty(), "summary request has no tools");
+    assert_eq!(requests.len(), 4);
+}
+
+#[test]
+fn cancellation_during_last_completion_cancels_run_without_limit_review() {
+    struct BlockingCancelProvider {
+        started: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Provider for BlockingCancelProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn complete(
+            &self,
+            _request: &CompletionRequest,
+            cancel: &CancelToken,
+            _on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+        ) -> Result<Completion> {
+            self.started.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            assert!(cancel.is_cancelled());
+            Err(BloraError::Cancelled)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let cancel = CancelToken::new();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *runtime.test_provider.lock().unwrap() = Some(std::sync::Arc::new(BlockingCancelProvider {
+        started: started_tx,
+        release: Mutex::new(release_rx),
+    }));
+
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            runtime.run(
+                &session,
+                "cancel at the turn boundary",
+                &cancel,
+                &RunOptions {
+                    max_turns: 1,
+                    ..yolo()
+                },
+            )
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        cancel.cancel();
+        release_tx.send(()).unwrap();
+        assert!(matches!(worker.join().unwrap(), Err(BloraError::Cancelled)));
+    });
+
     let projection = runtime.show_session(&session).unwrap();
-    assert!(projection.transcript.iter().any(|item| matches!(
-        item,
-        TranscriptItem::Assistant { text, .. } if text.contains("Progress: listed files")
-    )));
+    assert_eq!(projection.runs.last().unwrap().status.as_str(), "cancelled");
+    assert!(!runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "subagent.spawned"
+            && event
+                .payload
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                == Some("limit_review")
+    }));
+}
+
+#[test]
+fn nested_run_turn_limit_does_not_spawn_limit_reviewer() {
+    struct NestedTurnProvider {
+        runtime: Runtime,
+        calls: AtomicU32,
+        parent_calls: AtomicU32,
+    }
+
+    impl Provider for NestedTurnProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn complete(
+            &self,
+            request: &CompletionRequest,
+            _cancel: &CancelToken,
+            _on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+        ) -> Result<Completion> {
+            let session_id = SessionId::parse(request.cache_key.as_deref().unwrap()).unwrap();
+            let is_child = self.runtime.session_depth(&session_id).unwrap() > 0;
+            if !is_child && self.parent_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(Completion {
+                    tool_calls: vec![ToolCall {
+                        id: "spawn-child".to_owned(),
+                        name: "subagent".to_owned(),
+                        arguments: json!({
+                            "action": "spawn",
+                            "role": "research",
+                            "prompt": "inspect the task",
+                            "background": false
+                        })
+                        .to_string(),
+                    }],
+                    finish_reason: "tool_calls".to_owned(),
+                    ..Completion::default()
+                });
+            }
+            if !is_child {
+                return Ok(text_reply("Parent completed.", "stop"));
+            }
+            let turn = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Completion {
+                tool_calls: vec![ToolCall {
+                    id: format!("child-work-{turn}"),
+                    name: "list_dir".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+                finish_reason: "tool_calls".to_owned(),
+                ..Completion::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let parent = session(&runtime, Mode::Agent, dir.path().to_str().unwrap());
+    *runtime.test_provider.lock().unwrap() = Some(std::sync::Arc::new(NestedTurnProvider {
+        runtime: runtime.clone(),
+        calls: AtomicU32::new(0),
+        parent_calls: AtomicU32::new(0),
+    }));
+    runtime
+        .run(
+            &parent,
+            "delegate a limited child task",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 2,
+                ..yolo()
+            },
+        )
+        .unwrap();
+
+    let children = runtime.list_subagents(&parent).unwrap();
+    assert_eq!(children.len(), 1);
+    let child_events = runtime.events(&children[0].child_session_id).unwrap();
+    assert!(
+        child_events
+            .iter()
+            .any(|event| event.event_type == "run.paused")
+    );
+    assert!(!child_events.iter().any(|event| {
+        event.event_type == "subagent.spawned"
+            && event
+                .payload
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                == Some("limit_review")
+    }));
+}
+
+#[test]
+fn turn_limit_is_reviewed_again_after_each_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("first-work", "list_dir", "{}"),
+            tool_reply("second-work", "list_dir", "{}"),
+            text_reply(
+                r#"{"action":"continue","additional_turns":1,"summary":"The work is still making progress."}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"{"status":"normal","diagnosis":"making progress","suggested_turns":1}"#,
+        "stop",
+    ));
+    let run_id = runtime
+        .run(
+            &session,
+            "keep working",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    let reviewers = events
+        .iter()
+        .filter(|event| event.event_type == "subagent.spawned")
+        .filter(|event| {
+            event
+                .payload
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                == Some("limit_review")
+        })
+        .count();
+    assert_eq!(reviewers, 2, "events: {events:?}");
+    let parent_turns = events
+        .iter()
+        .filter(|event| event.run_id.as_ref() == Some(&run_id))
+        .filter(|event| event.event_type == "model.response.completed")
+        .count();
+    assert_eq!(parent_turns, 3, "events: {events:?}");
+    let run = runtime
+        .show_session(&session)
+        .unwrap()
+        .runs
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    assert_eq!(run.status.as_str(), "completed");
+}
+
+#[test]
+fn abnormal_limit_review_lets_main_model_continue_from_existing_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("initial-work", "list_dir", "{}"),
+            text_reply(
+                r#"{"action":"continue","additional_turns":2,"summary":"Continue from the existing work."}"#,
+                "stop",
+            ),
+            text_reply("Finished from the existing context.", "stop"),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"<subagent role="limit_review" status="completed">
+{"status":"abnormal","diagnosis":"review could not establish progress","suggested_turns":0}
+</subagent>"#,
+        "stop",
+    ));
+    let run_id = runtime
+        .run(
+            &session,
+            "continue the task",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+    let projection = runtime.show_session(&session).unwrap();
+    let run = projection.runs.iter().find(|run| run.id == run_id).unwrap();
+    assert_eq!(
+        run.status.as_str(),
+        "completed",
+        "transcript: {:?}",
+        projection.transcript
+    );
+    assert!(recorder.requests.lock().unwrap().iter().any(|request| {
+        request.tools.is_empty()
+            && request.messages.iter().any(|message| {
+                message.content.as_deref().is_some_and(|text| {
+                    text.contains("Subagent report:") && text.contains("status\":\"abnormal")
+                })
+            })
+    }));
+}
+
+#[test]
+fn invalid_limit_review_pauses_without_calling_main_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![tool_reply("initial-work", "list_dir", "{}")],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        "the reviewer did not return a wrapped report",
+        "stop",
+    ));
+
+    let run_id = runtime
+        .run(
+            &session,
+            "continue the task",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+
+    let projection = runtime.show_session(&session).unwrap();
+    let run = projection.runs.iter().find(|run| run.id == run_id).unwrap();
+    assert_eq!(run.status.as_str(), "paused");
+    assert_eq!(
+        runtime
+            .events(&session)
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event.run_id.as_ref() == Some(&run_id) && event.event_type == "model.requested"
+            })
+            .count(),
+        1,
+        "only the original parent model turn should be requested"
+    );
+    assert!(!recorder.requests.lock().unwrap().iter().any(|request| {
+        request.messages.iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("Subagent report:"))
+        })
+    }));
+}
+
+#[test]
+fn turn_limit_review_parses_subagent_wrapper_and_rejects_unhealthy_reports() {
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent role=\"limit_review\" status=\"completed\">\n{\"status\":\"normal\",\"diagnosis\":\"progress\",\"suggested_turns\":7}\n</subagent>"
+        ),
+        Some(7)
+    );
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent role=\"limit_review\" status=\"completed\">\n{\"status\":\"normal\",\"diagnosis\":\"progress\",\"suggested_turns\":3}\n\n[full transcript: child session ses_test]"
+        ),
+        Some(3)
+    );
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent role=\"limit_review\" status=\"completed\" workspace=\"shared\" turns=\"1\" tokens=\"0\">\n{\"status\":\"normal\",\"diagnosis\":\"progress\",\"suggested_turns\":3}\n\n[full transcript: child session ses_test]\n</subagent>"
+        ),
+        Some(3)
+    );
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent role=\"limit_review\" status=\"failed\">\n{\"status\":\"normal\",\"suggested_turns\":7}\n</subagent>"
+        ),
+        None
+    );
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent>\n{\"status\":\"abnormal\",\"suggested_turns\":5}\n</subagent>"
+        ),
+        None
+    );
+    assert_eq!(
+        Runtime::parse_healthy_review_for_test(
+            "<subagent role=\"limit_review\" status=\"completed\">\n{\"status\":\"normal\",\"diagnosis\":\"progress\",\"suggested_turns\":0}\n</subagent>"
+        ),
+        None
+    );
+}
+
+#[test]
+fn turn_limit_review_pauses_with_main_model_summary_when_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("initial-work", "list_dir", r#"{"path":"."}"#),
+            text_reply(
+                r#"{"action":"stop","additional_turns":0,"summary":"Blocked on missing input."}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"<subagent role="limit_review" status="completed">
+{"status":"abnormal","diagnosis":"blocked","suggested_turns":0}
+</subagent>"#,
+        "stop",
+    ));
+    let run_id = runtime
+        .run(
+            &session,
+            "do a big job",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+    let run = runtime
+        .show_session(&session)
+        .unwrap()
+        .runs
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    assert_eq!(run.status.as_str(), "paused");
+    assert!(recorder.requests.lock().unwrap().iter().any(|request| {
+        request.tools.is_empty()
+            && request.messages.iter().any(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Subagent report:"))
+            })
+    }));
+    let transcript = runtime.show_session(&session).unwrap().transcript;
+    assert!(transcript.iter().any(|item| {
+        matches!(
+            item,
+            TranscriptItem::Assistant { text, .. }
+                if text == "Blocked on missing input."
+        )
+    }));
+}
+
+#[test]
+fn invalid_turn_limit_decision_pauses_without_an_extra_model_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("initial-work", "list_dir", "{}"),
+            text_reply("not valid decision json", "stop"),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"<subagent role="limit_review" status="completed">
+{"status":"abnormal","diagnosis":"uncertain","suggested_turns":0}
+</subagent>"#,
+        "stop",
+    ));
+    let run_id = runtime
+        .run(
+            &session,
+            "continue this task",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+    let projection = runtime.show_session(&session).unwrap();
+    assert_eq!(
+        projection
+            .runs
+            .iter()
+            .find(|run| run.id == run_id)
+            .unwrap()
+            .status
+            .as_str(),
+        "paused"
+    );
+    let requests = recorder.requests.lock().unwrap();
+    assert!(requests.iter().any(|request| {
+        request.tools.is_empty()
+            && request.messages.iter().any(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Subagent report:"))
+            })
+    }));
+    let events = runtime.events(&session).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.run_id.as_ref() == Some(&run_id) && event.event_type == "model.requested"
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn continuation_decision_without_summary_pauses_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("initial-work", "list_dir", "{}"),
+            text_reply(r#"{"action":"continue","additional_turns":2}"#, "stop"),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"<subagent role="limit_review" status="completed">
+{"status":"abnormal","diagnosis":"uncertain","suggested_turns":0}
+</subagent>"#,
+        "stop",
+    ));
+
+    let run_id = runtime
+        .run(
+            &session,
+            "continue the task",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+
+    let projection = runtime.show_session(&session).unwrap();
+    assert_eq!(
+        projection
+            .runs
+            .iter()
+            .find(|run| run.id == run_id)
+            .unwrap()
+            .status
+            .as_str(),
+        "paused"
+    );
+    assert!(!projection.transcript.iter().any(|item| {
+        matches!(item, TranscriptItem::Assistant { text, .. } if text.contains("summary"))
+    }));
+}
+
+#[test]
+fn zero_turn_review_suggestion_is_delegated_to_main_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("zero-budget-work", "list_dir", r#"{"path":"."}"#),
+            text_reply(
+                r#"{"action":"stop","additional_turns":0,"summary":"The work is complete."}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    *recorder.limit_review.lock().unwrap() = Some(text_reply(
+        r#"{"status":"normal","diagnosis":"work is done","suggested_turns":0}"#,
+        "stop",
+    ));
+    runtime
+        .run(
+            &session,
+            "do a big job",
+            &CancelToken::new(),
+            &RunOptions {
+                max_turns: 1,
+                ..yolo()
+            },
+        )
+        .unwrap();
+    assert!(
+        runtime
+            .show_session(&session)
+            .unwrap()
+            .runs
+            .iter()
+            .any(|run| run.status.as_str() == "paused"),
+        "events: {:?}",
+        runtime
+            .events(&session)
+            .unwrap()
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>()
+    );
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| {
+        event.event_type == "subagent.spawned"
+            && event
+                .payload
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                == Some("limit_review")
+    }));
+    assert!(
+        events.iter().any(|event| {
+            event.event_type == "run.paused" && event.payload["reason"] == "The work is complete."
+        }),
+        "events: {events:?}"
+    );
 }
 
 #[test]
@@ -1503,6 +2607,95 @@ fn malformed_tool_arguments_return_a_correctable_error() {
     let text = tool.content.as_deref().unwrap();
     assert!(text.contains("invalid tool arguments"), "{text}");
     assert!(text.contains(r#""path": "a.txt""#));
+}
+
+#[test]
+fn length_truncated_tool_arguments_fail_closed_and_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let truncated = Completion {
+        tool_calls: vec![ToolCall {
+            id: "t1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path": "a.txt""#.into(),
+        }],
+        finish_reason: "length".into(),
+        ..Default::default()
+    };
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            truncated.clone(),
+            truncated,
+            tool_reply("ok", "read_file", r#"{"path": "a.txt"}"#),
+            text_reply("done", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "read it", &CancelToken::new(), &yolo())
+        .unwrap();
+    let requests = recorder.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    // The truncated batch was never executed: no read_file output for its id,
+    // only the truncation guidance.
+    let tool = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "tool")
+        .unwrap();
+    let text = tool.content.as_deref().unwrap();
+    assert!(text.contains("[truncated]"), "{text}");
+    assert!(text.contains("apply_patch"), "{text}");
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "tool")
+            .map(|m| m.tool_call_id.as_deref() == Some("t1"))
+            .unwrap_or(false),
+        "failure output references the truncated call id"
+    );
+}
+
+#[test]
+fn malformed_tool_arguments_still_dispatch_when_finish_reason_is_tool_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            Completion {
+                tool_calls: vec![ToolCall {
+                    id: "bad".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path": "a.txt""#.into(),
+                }],
+                finish_reason: "tool_calls".into(),
+                ..Default::default()
+            },
+            text_reply("fixed", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "read it", &CancelToken::new(), &yolo())
+        .unwrap();
+    let requests = recorder.requests.lock().unwrap();
+    let tool = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "tool")
+        .unwrap();
+    let text = tool.content.as_deref().unwrap();
+    assert!(text.contains("invalid tool arguments"), "{text}");
 }
 
 #[test]
@@ -1833,6 +3026,237 @@ fn ask_user_does_not_block_non_interactive_runs() {
 }
 
 #[test]
+fn present_ui_publishes_a_validated_interface_and_keeps_it_in_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.inherit_env = false;
+    config.features.intelligent_ui = true;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "u1",
+                "present_ui",
+                r#"{"component":{"type":"comparison","title":"数据库取舍","columns":["PostgreSQL","SQLite"],"rows":[{"label":"部署","values":["独立服务","单文件"]}]}}"#,
+            ),
+            text_reply("我建议 PostgreSQL。", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "选一个数据库", &CancelToken::new(), &yolo())
+        .unwrap();
+
+    let events = runtime.events(&session).unwrap();
+    let published = events
+        .iter()
+        .find(|event| event.event_type == "ui.presented")
+        .expect("the interface was published");
+    assert_eq!(
+        published.payload["document"]["components"][0]["type"],
+        "comparison"
+    );
+    assert_eq!(
+        published.payload["document"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("数据库取舍"),
+        true
+    );
+
+    // The document survives the run and is readable from the transcript.
+    let projection = runtime.show_session(&session).unwrap();
+    let document = projection
+        .transcript
+        .iter()
+        .find_map(|item| match item {
+            TranscriptItem::Ui { document, .. } => Some(document),
+            _ => None,
+        })
+        .expect("the interface is in the transcript");
+    assert_eq!(document.components.len(), 1);
+    assert!(document.ui_id.starts_with("ui_"));
+
+    // The model is told the interface was shown, and the answer still reads
+    // as text on its own.
+    let requests = recorder.requests.lock().unwrap();
+    let tool = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "tool")
+        .unwrap();
+    assert_eq!(
+        tool.content.as_deref(),
+        Some("interface presented to the user")
+    );
+}
+
+#[test]
+fn a_choice_ui_and_ask_user_stay_one_interaction_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.inherit_env = false;
+    config.features.intelligent_ui = true;
+    let runtime = std::sync::Arc::new(Runtime::with_config(
+        SqliteStore::open_in_memory().unwrap(),
+        config,
+    ));
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "u1",
+                "present_ui",
+                r#"{"component":{"type":"choice","title":"选择数据库","description":"给出推荐","options":[{"id":"pg","label":"PostgreSQL","recommended":true},{"id":"lite","label":"SQLite"}]}}"#,
+            ),
+            tool_reply(
+                "u2",
+                "ask_user",
+                r#"{"questions":[{"type":"single","question":"用哪个数据库？","options":[{"label":"PostgreSQL"},{"label":"SQLite"}]}]}"#,
+            ),
+            text_reply("好。", "stop"),
+        ],
+        None,
+    );
+    let worker = {
+        let runtime = runtime.clone();
+        let session = session.clone();
+        std::thread::spawn(move || {
+            runtime.run(
+                &session,
+                "选数据库",
+                &CancelToken::new(),
+                &RunOptions {
+                    interactive: true,
+                    ..yolo()
+                },
+            )
+        })
+    };
+    let pending = loop {
+        if let Some(pending) = runtime.show_session(&session).unwrap().pending_input {
+            break pending;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let answer =
+        crate::format_question_answers(&pending.questions, &["PostgreSQL".to_owned()]).unwrap();
+    runtime
+        .answer_input(&session, &pending.request_id, Some(answer))
+        .unwrap();
+    worker.join().unwrap().unwrap();
+
+    // The interface is a display of the options; the pending question is the
+    // only interactive control. Both live in the same transcript.
+    let projection = runtime.show_session(&session).unwrap();
+    let question = projection
+        .transcript
+        .iter()
+        .find_map(|item| match item {
+            TranscriptItem::Question { answer, status, .. } => {
+                Some((answer.clone(), status.clone()))
+            }
+            _ => None,
+        })
+        .expect("the question is in the transcript");
+    assert_eq!(
+        question,
+        (
+            Some("1. 用哪个数据库？：PostgreSQL".to_owned()),
+            "answered".to_owned()
+        )
+    );
+    assert!(projection.transcript.iter().any(|item| matches!(
+        item,
+        TranscriptItem::Ui { document, .. } if document.components[0].title() == Some("选择数据库")
+    )));
+    let _ = recorder;
+}
+
+#[test]
+fn present_ui_rejects_an_invalid_interface_without_publishing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.inherit_env = false;
+    config.features.intelligent_ui = true;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "u1",
+                "present_ui",
+                r#"{"component":{"type":"comparison","title":"缺列","columns":["A","B"],"rows":[{"label":"标准","values":["只有一个"]}]}}"#,
+            ),
+            text_reply("好的。", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "选一个数据库", &CancelToken::new(), &yolo())
+        .unwrap();
+
+    let events = runtime.events(&session).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type == "ui.presented")
+    );
+    let failure = events
+        .iter()
+        .find(|event| event.event_type == "tool.failed")
+        .expect("the call failed");
+    let error = failure.payload["error"].as_str().unwrap();
+    assert!(error.contains("2 columns"), "{error}");
+}
+
+#[test]
+fn present_ui_is_unavailable_when_the_feature_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.inherit_env = false;
+    config.features.intelligent_ui = false;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "u1",
+                "present_ui",
+                r#"{"component":{"type":"card","title":"卡片","body":"正文"}}"#,
+            ),
+            text_reply("好的。", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "显示一个卡片", &CancelToken::new(), &yolo())
+        .unwrap();
+
+    // The tool is not even offered to the model.
+    let requests = recorder.requests.lock().unwrap();
+    let names: Vec<&str> = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(!names.contains(&"present_ui"), "{names:?}");
+
+    let events = runtime.events(&session).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type == "ui.presented")
+    );
+}
+
+#[test]
 fn agent_saves_skills_and_searches_past_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().to_str().unwrap();
@@ -1912,7 +3336,15 @@ fn agent_saves_skills_and_searches_past_sessions() {
 #[test]
 fn code_mode_offers_web_but_not_agent_tools() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let mut config = RuntimeConfig::legacy();
+    config.network = Some(true);
+    config.inherit_env = false;
+    config.tool_services.search = Some(blora_web::SearchConfig {
+        backend: blora_web::SearchBackend::Searxng,
+        credential: "http://localhost:1".into(),
+        endpoint: None,
+    });
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
     let recorder = Recorder::install(&runtime, vec![text_reply("hi", "stop")], None);
     runtime
@@ -2385,9 +3817,12 @@ fn structured_output_is_recorded_and_validated() {
 fn background_subagent_runs_and_reports_status() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
-    let mut options = yolo();
-    options.mock = true;
+    let options = yolo();
     let id = runtime
         .spawn_subagent_background(&session, "research", "look around", &options)
         .unwrap();
@@ -2542,7 +3977,150 @@ fn artifact_create_writes_file_and_event() {
 }
 
 #[test]
-fn plan_mode_switches_tools_and_restores_permission() {
+fn auto_uses_separate_tool_free_review_and_fails_closed() {
+    for (reply, expected) in [("ALLOW", "allow"), ("DENY", "deny"), ("maybe", "ask")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = RuntimeConfig::legacy();
+        config.home = HomeMode::Disabled;
+        let reviewer = std::sync::Arc::new(Recorder::new(vec![text_reply(reply, "stop")]));
+        config.provider = ProviderSource::Explicit(reviewer.clone());
+        let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+        let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+        Recorder::install(
+            &runtime,
+            vec![
+                tool_reply("test", "shell", r#"{"command":"cargo test --help"}"#),
+                text_reply(reply, "stop"),
+                text_reply("done", "stop"),
+            ],
+            None,
+        );
+        let result = runtime.run(
+            &session,
+            "show test help",
+            &CancelToken::new(),
+            &RunOptions {
+                permission: Some(PermissionMode::Auto),
+                recap: Some(false),
+                ..RunOptions::default()
+            },
+        );
+        let events = runtime.events(&session).unwrap();
+        let reviewed = events
+            .iter()
+            .find(|e| e.event_type == "permission.reviewed")
+            .unwrap();
+        assert_eq!(reviewed.payload["decision"], expected);
+        assert_eq!(reviewed.payload["capability"], "shell");
+        assert_eq!(reviewed.payload["permission_mode"], "auto");
+        assert_eq!(reviewed.payload["target"], "cargo test --help");
+        assert!(
+            reviewed.payload["request_digest"]
+                .as_str()
+                .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 23)
+        );
+        assert_eq!(reviewed.payload["rule_source"], "mode");
+        assert_eq!(reviewed.payload["rule_decision"], serde_json::Value::Null);
+        assert_eq!(reviewed.payload["execution_backend"], "local");
+        assert_eq!(
+            reviewed.payload["policy_version"],
+            blora_policy::POLICY_VERSION
+        );
+        assert_eq!(reviewed.payload["source"], "model");
+        if expected == "ask" {
+            assert_eq!(reviewed.payload["fallback_reason"], "reviewer_ask");
+        }
+        assert_eq!(
+            events.iter().any(|e| e.event_type == "tool.completed"),
+            expected == "allow"
+        );
+        if expected == "deny" {
+            assert!(result.is_ok());
+            assert!(events.iter().any(|event| {
+                event.event_type == "tool.failed"
+                    && event.payload["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("do not retry the same action"))
+            }));
+            assert!(!events.iter().any(|event| event.event_type == "run.failed"));
+        } else if expected == "ask" {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result.is_ok(), expected == "allow");
+        }
+        let requests = reviewer.requests.lock().unwrap();
+        if expected == "allow" {
+            assert!(requests.len() <= 1);
+            if let Some(request) = requests.first() {
+                assert_eq!(request.messages.len(), 2);
+                assert!(request.tools.is_empty());
+            }
+        }
+        assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn plan_exit_requires_trusted_approval_and_restores_previous_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    runtime
+        .set_permission_mode(&session, PermissionMode::AutoEdit, "user")
+        .unwrap();
+    runtime
+        .set_permission_mode(&session, PermissionMode::Plan, "user")
+        .unwrap();
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "p",
+                "exit_plan_mode",
+                r#"{"plan":"review this","approve":true}"#,
+            ),
+            text_reply("done", "stop"),
+        ],
+        None,
+    );
+    std::thread::scope(|scope| {
+        let cancel = CancelToken::new();
+        let token = cancel.clone();
+        let rt = &runtime;
+        let id = &session;
+        scope.spawn(move || {
+            for _ in 0..300 {
+                if let Some(row) = rt.pending_approvals(id).unwrap().first() {
+                    assert!(row.summary.contains("review this"));
+                    rt.resolve_approval(&row.id, true).unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            token.cancel();
+            panic!("no approval prompt");
+        });
+        runtime
+            .run(
+                &session,
+                "plan",
+                &cancel,
+                &RunOptions {
+                    interactive: true,
+                    recap: Some(false),
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap();
+    });
+    assert_eq!(
+        runtime.session_permission_setting(&session).unwrap(),
+        Some(PermissionMode::AutoEdit)
+    );
+}
+
+#[test]
+fn model_approval_cannot_restore_permissions_in_plan_mode() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
@@ -2581,7 +4159,11 @@ fn plan_mode_switches_tools_and_restores_permission() {
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    assert!(restored.contains(&"write_file"));
+    assert!(!restored.contains(&"write_file"));
+    assert_eq!(
+        runtime.session_permission_setting(&session).unwrap(),
+        Some(PermissionMode::Plan)
+    );
     assert!(!dir.path().join("blocked.txt").exists());
     assert!(dir.path().join(".blora/plan.md").exists());
     let events = runtime.events(&session).unwrap();
@@ -2635,6 +4217,658 @@ fn tool_search_enables_deferred_plugin_tools() {
 }
 
 #[test]
+fn custom_mcp_read_only_tools_are_available_in_plan_mode_and_writes_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".blora")).unwrap();
+    let fake_server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+    let mcp_config = dir.path().join("mcp.json");
+    std::fs::write(
+        &mcp_config,
+        serde_json::to_string(&json!({
+            "servers": {
+                "query": {"command": "python3", "args": [fake_server.display().to_string()], "read_only": true},
+                "writer": {"command": "python3", "args": [fake_server.display().to_string()]},
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".blora/mcp.json"),
+        std::fs::read(&mcp_config).unwrap(),
+    )
+    .unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.web_profile_lock = false;
+    config.mcp_config = None;
+    config.include_workspace_mcp = true;
+    config.include_workspace_plugins = false;
+    config.tool_search_eager = true;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(&runtime, vec![text_reply("done", "stop")], None);
+    runtime
+        .run(
+            &session,
+            "inspect",
+            &CancelToken::new(),
+            &RunOptions {
+                permission: Some(PermissionMode::Plan),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    let requests = recorder.requests.lock().unwrap();
+    let tools = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>();
+    assert!(tools.contains(&"mcp__query__echo"));
+    assert!(tools.contains(&"mcp__query__add"));
+    assert!(!tools.iter().any(|name| name.starts_with("mcp__writer__")));
+    drop(requests);
+    let manager = crate::McpManager::load_with(dir.path(), None, true, false).unwrap();
+    assert!(manager.server_tool_is_read_only("mcp__query__echo"));
+    assert!(!manager.server_tool_is_read_only("mcp__writer__echo"));
+}
+
+#[test]
+fn mcp_config_changes_take_effect_on_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".blora")).unwrap();
+    let fake_server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+    let config_path = dir.path().join(".blora/mcp.json");
+    let write_config = |server_name: &str| {
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "servers": {
+                    server_name: {
+                        "command": "python3",
+                        "args": [fake_server.display().to_string()]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_config("first");
+    let mut config = RuntimeConfig::legacy();
+    config.web_profile_lock = false;
+    config.mcp_config = None;
+    config.include_workspace_mcp = true;
+    config.include_workspace_plugins = false;
+    config.tool_search_eager = true;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![text_reply("first", "stop"), text_reply("second", "stop")],
+        None,
+    );
+    runtime
+        .run(&session, "first run", &CancelToken::new(), &yolo())
+        .unwrap();
+    write_config("second");
+    runtime
+        .run(&session, "second run", &CancelToken::new(), &yolo())
+        .unwrap();
+    let requests = recorder.requests.lock().unwrap();
+    assert!(
+        requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "mcp__first__echo")
+    );
+    assert!(
+        !requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "mcp__second__echo")
+    );
+    assert!(
+        requests[1]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "mcp__second__echo")
+    );
+    assert!(
+        !requests[1]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "mcp__first__echo")
+    );
+}
+
+#[test]
+fn mcp_server_deny_rule_blocks_tool_dispatch_before_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("ask".to_owned()),
+            }),
+        )
+        .unwrap();
+    let policy = Policy::with_mode(dir.path(), PermissionMode::Ask)
+        .unwrap()
+        .with_rules(blora_policy::RuleSet {
+            version: 1,
+            rules: vec![blora_policy::PermissionRule {
+                effect: blora_policy::RuleEffect::Deny,
+                target: blora_policy::RuleTarget::Tool("mcp__blocked__*".to_owned()),
+            }],
+        });
+    let manager = crate::McpManager::load_with(dir.path(), None, false, false);
+    let call = ToolCall {
+        id: "call_blocked_mcp".to_owned(),
+        name: "mcp__blocked__echo".to_owned(),
+        arguments: json!({"text":"must not run"}).to_string(),
+    };
+    runtime
+        .dispatch_tool_with_policy(
+            &session,
+            &run_id,
+            &turn_id,
+            &LocalBackend::new(policy),
+            &call,
+            &RunOptions {
+                permission: Some(PermissionMode::Ask),
+                interactive: false,
+                ..RunOptions::default()
+            },
+            &CancelToken::new(),
+            Mode::Code,
+            manager.as_ref(),
+            &[],
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.output"
+            && event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("denied"))
+    }));
+}
+
+#[test]
+fn mcp_config_deny_blocks_tool_dispatch_before_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "blocked": {
+                    "command": "missing-mcp-command",
+                    "policy": "deny"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    assert_eq!(
+        manager
+            .as_ref()
+            .unwrap()
+            .tool_policy("mcp__blocked__dangerous"),
+        crate::mcp::McpToolPolicy::Deny
+    );
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("bypassPermissions".to_owned()),
+            }),
+        )
+        .unwrap();
+    let call = ToolCall {
+        id: "call_config_denied_mcp".to_owned(),
+        name: "mcp__blocked__dangerous".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    runtime
+        .dispatch_tool_with_policy(
+            &session,
+            &run_id,
+            &turn_id,
+            &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+            &call,
+            &RunOptions {
+                permission: Some(PermissionMode::Yolo),
+                ..RunOptions::default()
+            },
+            &CancelToken::new(),
+            Mode::Code,
+            manager.as_ref(),
+            &[],
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.output"
+            && event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("denied by server policy"))
+    }));
+}
+
+#[test]
+fn mcp_config_tool_allow_skips_auto_confirmation_but_permission_deny_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "allowed": {
+                    "command": "python3",
+                    "args": [fake_server.display().to_string()],
+                    "tools": {"echo": "allow"}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let policy = Policy::with_mode(dir.path(), PermissionMode::Auto).unwrap();
+    let call = ToolCall {
+        id: "call_allowed_mcp".to_owned(),
+        name: "mcp__allowed__echo".to_owned(),
+        arguments: json!({"text":"ok"}).to_string(),
+    };
+    runtime
+        .dispatch_tool_with_policy(
+            &session,
+            &run_id,
+            &turn_id,
+            &LocalBackend::new(policy),
+            &call,
+            &RunOptions {
+                permission: Some(PermissionMode::Auto),
+                interactive: false,
+                ..RunOptions::default()
+            },
+            &CancelToken::new(),
+            Mode::Code,
+            manager.as_ref(),
+            &[],
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.output"
+            && event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("ok"))
+    }));
+}
+
+#[test]
+fn mcp_server_policy_controls_resource_tools_before_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "blocked": {"command": "missing-mcp-command", "policy": "deny"},
+                "allowed": {
+                    "command": "python3",
+                    "args": [fake_server.display().to_string()],
+                    "policy": "allow"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let options = RunOptions {
+        permission: Some(PermissionMode::Auto),
+        interactive: false,
+        ..RunOptions::default()
+    };
+    for (name, arguments) in [
+        ("mcp_list_resources", json!({"server":"blocked"})),
+        ("mcp_list_resources", json!({"server":"allowed"})),
+    ] {
+        let call = ToolCall {
+            id: format!("call_{name}_{}", arguments["server"].as_str().unwrap()),
+            name: name.to_owned(),
+            arguments: arguments.to_string(),
+        };
+        runtime
+            .dispatch_tool_with_policy(
+                &session,
+                &run_id,
+                &turn_id,
+                &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Auto).unwrap()),
+                &call,
+                &options,
+                &CancelToken::new(),
+                Mode::Code,
+                manager.as_ref(),
+                &[],
+                dir.path().to_str().unwrap(),
+                None,
+                false,
+            )
+            .unwrap();
+    }
+    let outputs: Vec<_> = runtime
+        .events(&session)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_type == "tool.output")
+        .filter_map(|event| event.payload["text"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        outputs
+            .iter()
+            .any(|text| text.contains("denied by server policy"))
+    );
+    assert!(outputs.iter().any(|text| text.contains("fake://readme")));
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+}
+
+#[test]
+fn mcp_server_ask_requires_approval_before_resource_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "approval": {
+                    "command": "python3",
+                    "args": [fake_server.display().to_string()],
+                    "policy": "ask"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("bypassPermissions".to_owned()),
+            }),
+        )
+        .unwrap();
+    let call = ToolCall {
+        id: "call_ask_resource".to_owned(),
+        name: "mcp_list_resources".to_owned(),
+        arguments: json!({"server":"approval"}).to_string(),
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..100 {
+                if let Some(approval) = runtime.pending_approvals(&session).unwrap().first() {
+                    assert!(approval.summary.contains("approval"));
+                    runtime.resolve_approval(&approval.id, true).unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("MCP resource approval was not requested");
+        });
+        runtime
+            .dispatch_tool_with_policy(
+                &session,
+                &run_id,
+                &turn_id,
+                &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+                &call,
+                &RunOptions {
+                    permission: Some(PermissionMode::Yolo),
+                    interactive: true,
+                    ..RunOptions::default()
+                },
+                &CancelToken::new(),
+                Mode::Code,
+                manager.as_ref(),
+                &[],
+                dir.path().to_str().unwrap(),
+                None,
+                false,
+            )
+            .unwrap();
+    });
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.output"
+            && event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("fake://readme"))
+    }));
+}
+
+#[test]
+fn mcp_config_ask_requires_approval_in_noninteractive_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "approval": {
+                    "command": "missing-mcp-command",
+                    "policy": "ask"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("bypassPermissions".to_owned()),
+            }),
+        )
+        .unwrap();
+    let call = ToolCall {
+        id: "call_ask_mcp".to_owned(),
+        name: "mcp__approval__dangerous".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    let result = runtime.dispatch_tool_with_policy(
+        &session,
+        &run_id,
+        &turn_id,
+        &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+        &call,
+        &RunOptions {
+            permission: Some(PermissionMode::Yolo),
+            interactive: false,
+            ..RunOptions::default()
+        },
+        &CancelToken::new(),
+        Mode::Code,
+        manager.as_ref(),
+        &[],
+        dir.path().to_str().unwrap(),
+        None,
+        false,
+    );
+    assert!(
+        matches!(result, Err(BloraError::ApprovalRequired(message)) if message.contains("approval requires approval"))
+    );
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+}
+
+#[test]
+fn mcp_config_ask_waits_for_human_approval_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "servers": {
+                "approval": {
+                    "command": "missing-mcp-command",
+                    "policy": "ask"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = crate::McpManager::load_with(dir.path(), Some(&config_path), false, false);
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("bypassPermissions".to_owned()),
+            }),
+        )
+        .unwrap();
+    let call = ToolCall {
+        id: "call_ask_interactive_mcp".to_owned(),
+        name: "mcp__approval__dangerous".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..100 {
+                if let Some(approval) = runtime.pending_approvals(&session).unwrap().first() {
+                    assert!(approval.summary.contains("approval"));
+                    runtime.resolve_approval(&approval.id, true).unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("MCP approval was not requested");
+        });
+        let result = runtime.dispatch_tool_with_policy(
+            &session,
+            &run_id,
+            &turn_id,
+            &LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Yolo).unwrap()),
+            &call,
+            &RunOptions {
+                permission: Some(PermissionMode::Yolo),
+                interactive: true,
+                ..RunOptions::default()
+            },
+            &CancelToken::new(),
+            Mode::Code,
+            manager.as_ref(),
+            &[],
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        );
+        assert!(
+            result.is_ok(),
+            "approval should proceed to connection: {result:?}"
+        );
+    });
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+}
+
+#[test]
 fn remember_updates_memory_file_without_session_summaries() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
@@ -2670,6 +4904,306 @@ fn parses_tool_arguments() {
 }
 
 #[test]
+fn auto_permission_tool_rules_cannot_bypass_external_impact_or_plan_restrictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let policy = Policy::with_mode(dir.path(), PermissionMode::Auto)
+        .unwrap()
+        .with_rules(blora_policy::RuleSet {
+            version: 1,
+            rules: vec![blora_policy::PermissionRule {
+                effect: blora_policy::RuleEffect::Allow,
+                target: blora_policy::RuleTarget::Command("git push **".to_owned()),
+            }],
+        });
+    let backend = LocalBackend::new(policy);
+    let call = ToolCall {
+        id: "call_push".to_owned(),
+        name: "shell".to_owned(),
+        arguments: json!({"command": "git push origin main"}).to_string(),
+    };
+    let _result = runtime.dispatch_tool_with_policy(
+        &session,
+        &run_id,
+        &turn_id,
+        &backend,
+        &call,
+        &RunOptions {
+            permission: Some(PermissionMode::Auto),
+            interactive: false,
+            ..RunOptions::default()
+        },
+        &CancelToken::new(),
+        Mode::Code,
+        None,
+        &[],
+        dir.path().to_str().unwrap(),
+        None,
+        false,
+    );
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "permission.reviewed" && event.payload["decision"] == "ask"
+    }));
+
+    let plan_policy = Policy::with_mode(dir.path(), PermissionMode::Plan)
+        .unwrap()
+        .with_rules(blora_policy::RuleSet {
+            version: 1,
+            rules: vec![blora_policy::PermissionRule {
+                effect: blora_policy::RuleEffect::Allow,
+                target: blora_policy::RuleTarget::Tool("write_file".to_owned()),
+            }],
+        });
+    assert_eq!(
+        plan_policy.file_write_path("src/main.rs"),
+        blora_policy::Decision::Deny
+    );
+
+    let user_allow = Policy::with_mode(dir.path(), PermissionMode::Auto)
+        .unwrap()
+        .with_rules(blora_policy::RuleSet {
+            version: 1,
+            rules: vec![blora_policy::PermissionRule {
+                effect: blora_policy::RuleEffect::Allow,
+                target: blora_policy::RuleTarget::Path("src/**".to_owned()),
+            }],
+        })
+        .with_project_rules(blora_policy::RuleSet {
+            version: 1,
+            rules: vec![blora_policy::PermissionRule {
+                effect: blora_policy::RuleEffect::Deny,
+                target: blora_policy::RuleTarget::Path("src/secret/**".to_owned()),
+            }],
+        });
+    assert_eq!(
+        user_allow.file_write_path("src/secret/key.rs"),
+        blora_policy::Decision::Deny
+    );
+}
+
+#[test]
+fn auto_mode_keeps_project_ask_rules_on_the_human_approval_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.web_profile_lock = false;
+    config.callbacks.approval = crate::ApprovalPolicy::DenyAll;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let backend = LocalBackend::new(
+        Policy::with_mode(dir.path(), PermissionMode::Auto)
+            .unwrap()
+            .with_project_rules(blora_policy::RuleSet {
+                version: 1,
+                rules: vec![blora_policy::PermissionRule {
+                    effect: blora_policy::RuleEffect::Ask,
+                    target: blora_policy::RuleTarget::Path("src/**".to_owned()),
+                }],
+            }),
+    );
+    let call = ToolCall {
+        id: "call_ask_write".to_owned(),
+        name: "write_file".to_owned(),
+        arguments: json!({"path":"src/created.rs","contents":"approved"}).to_string(),
+    };
+    let result = runtime.dispatch_tool_with_policy(
+        &session,
+        &run_id,
+        &turn_id,
+        &backend,
+        &call,
+        &RunOptions {
+            permission: Some(PermissionMode::Auto),
+            interactive: false,
+            ..RunOptions::default()
+        },
+        &CancelToken::new(),
+        Mode::Code,
+        None,
+        &[],
+        dir.path().to_str().unwrap(),
+        None,
+        false,
+    );
+    assert!(matches!(result, Err(BloraError::ApprovalRequired(_))));
+    assert!(runtime.pending_approvals(&session).unwrap().is_empty());
+    assert!(!dir.path().join("src/created.rs").exists());
+}
+
+#[test]
+fn auto_mode_keeps_high_impact_shell_actions_on_the_human_approval_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::with_config(
+        SqliteStore::open_in_memory().unwrap(),
+        RuntimeConfig::legacy(),
+    );
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let run_id = RunId::generate();
+    let turn_id = TurnId::generate();
+    runtime
+        .emit(
+            &session,
+            Some(&run_id),
+            Some(&turn_id),
+            KnownPayload::RunCreated(RunCreated {
+                mode: Mode::Code,
+                model: Some("test-model".to_owned()),
+                permission_mode: Some("auto".to_owned()),
+            }),
+        )
+        .unwrap();
+    let backend = LocalBackend::new(Policy::with_mode(dir.path(), PermissionMode::Auto).unwrap());
+    let call = ToolCall {
+        id: "call_push_human".to_owned(),
+        name: "shell".to_owned(),
+        arguments: json!({"command": "git push origin main"}).to_string(),
+    };
+    let result = runtime.dispatch_tool_with_policy(
+        &session,
+        &run_id,
+        &turn_id,
+        &backend,
+        &call,
+        &RunOptions {
+            permission: Some(PermissionMode::Auto),
+            interactive: false,
+            ..RunOptions::default()
+        },
+        &CancelToken::new(),
+        Mode::Code,
+        None,
+        &[],
+        dir.path().to_str().unwrap(),
+        None,
+        false,
+    );
+    assert!(matches!(result, Err(BloraError::ApprovalRequired(_))));
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| {
+        event.event_type == "permission.reviewed" && event.payload["decision"] == "ask"
+    }));
+}
+
+#[test]
+fn auto_review_runs_with_the_existing_provider_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorded = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("test", "shell", r#"{"command":"cargo test --help"}"#),
+            text_reply("ALLOW", "stop"),
+            text_reply("done", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(
+            &session,
+            "show test help",
+            &CancelToken::new(),
+            &RunOptions {
+                permission: Some(PermissionMode::Auto),
+                recap: Some(false),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    let requests = recorded.requests.lock().unwrap();
+    assert_eq!(requests[1].messages.len(), 2);
+    assert!(requests[1].tools.is_empty());
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "permission.reviewed" && event.payload["decision"] == "allow"
+    }));
+}
+
+#[test]
+fn noninteractive_auto_review_ask_does_not_stop_later_safe_tool_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.home = HomeMode::Disabled;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorded = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply(
+                "reviewed-check",
+                "shell",
+                r#"{"command":"cargo test --help"}"#,
+            ),
+            text_reply("ASK", "stop"),
+            tool_reply(
+                "safe-write",
+                "write_file",
+                r#"{"path":"notes.txt","contents":"continued"}"#,
+            ),
+            text_reply("The check needs approval, and I saved the note.", "stop"),
+        ],
+        None,
+    );
+
+    runtime
+        .run(
+            &session,
+            "check the command and save a note",
+            &CancelToken::new(),
+            &RunOptions {
+                permission: Some(PermissionMode::Auto),
+                interactive: false,
+                recap: Some(false),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+        "continued"
+    );
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "permission.reviewed" && event.payload["decision"] == "ask"
+    }));
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.failed" && event.payload["call_id"] == "reviewed-check"
+    }));
+    assert!(runtime.events(&session).unwrap().iter().any(|event| {
+        event.event_type == "tool.completed" && event.payload["call_id"] == "safe-write"
+    }));
+    assert!(recorded.requests.lock().unwrap().len() >= 3);
+}
+
+#[test]
 fn update_plan_tool_emits_plan_updated() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
@@ -2683,7 +5217,7 @@ fn update_plan_tool_emits_plan_updated() {
             Some(&turn_id),
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: Some("ask".to_owned()),
             }),
         )
@@ -2748,7 +5282,7 @@ fn shell_cwd_persists_across_calls() {
             Some(&turn_id),
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: Some("yolo".to_owned()),
             }),
         )
@@ -2828,7 +5362,7 @@ fn git_worktree_session_cwd_uses_canonical_events_and_rejects_escape() {
             Some(&turn_id),
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: Some("yolo".to_owned()),
             }),
         )
@@ -2901,7 +5435,7 @@ fn oversized_tool_output_is_spilled_to_disk() {
             Some(&turn_id),
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         )
@@ -2946,6 +5480,10 @@ fn oversized_tool_output_is_spilled_to_disk() {
 fn steer_is_delivered_between_turns() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
     let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
     runtime.queue_steer(&session, "also check README").unwrap();
     runtime
@@ -2954,7 +5492,6 @@ fn steer_is_delivered_between_turns() {
             "list files",
             &CancelToken::new(),
             &RunOptions {
-                mock: true,
                 auto_approve: true,
                 ..RunOptions::default()
             },
@@ -2969,7 +5506,7 @@ fn steer_is_delivered_between_turns() {
 
 struct FlakyProvider {
     failures: AtomicU32,
-    inner: MockProvider,
+    inner: ScriptedProvider,
 }
 
 impl Provider for FlakyProvider {
@@ -3003,18 +5540,18 @@ fn retries_transient_provider_errors_then_succeeds() {
             Some(&turn_id),
             KnownPayload::RunCreated(RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         )
         .unwrap();
     let providers: Vec<Box<dyn Provider>> = vec![Box::new(FlakyProvider {
         failures: AtomicU32::new(1),
-        inner: MockProvider::new(),
+        inner: ScriptedProvider::new(),
     })];
     let mut index = 0;
     let request = CompletionRequest {
-        model: "mock".to_owned(),
+        model: "scripted".to_owned(),
         messages: vec![blora_model::ChatMessage::text("user", "hi")],
         ..CompletionRequest::default()
     };
@@ -3025,7 +5562,7 @@ fn retries_transient_provider_errors_then_succeeds() {
             &turn_id,
             &providers,
             &mut index,
-            "mock",
+            "scripted",
             &request,
             &CancelToken::new(),
         )
@@ -3038,9 +5575,9 @@ fn retries_transient_provider_errors_then_succeeds() {
     let fatal: Vec<Box<dyn Provider>> = vec![
         Box::new(FlakyProvider {
             failures: AtomicU32::new(u32::MAX / 2),
-            inner: MockProvider::new(),
+            inner: ScriptedProvider::new(),
         }),
-        Box::new(MockProvider::new()),
+        Box::new(ScriptedProvider::new()),
     ];
     let mut index = 0;
     // Retries are exhausted quickly because retry-after=0.
@@ -3051,7 +5588,7 @@ fn retries_transient_provider_errors_then_succeeds() {
             &turn_id,
             &fatal,
             &mut index,
-            "mock",
+            "scripted",
             &request,
             &CancelToken::new(),
         )
@@ -3093,7 +5630,6 @@ fn pause_and_resume_task() {
             delay_until: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
             max_attempts: 1,
             auto_approve: true,
-            mock: true,
             cron: None,
         })
         .unwrap();
@@ -3131,14 +5667,7 @@ fn remembers_and_recalls() {
 fn searches_session_transcript() {
     let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
     let session = session(&runtime, Mode::Code, "/tmp");
-    runtime
-        .run_mock(
-            &session,
-            "unique-needle-xyz",
-            &CancelToken::new(),
-            &MockRunOptions::default(),
-        )
-        .unwrap();
+    crate::test_support::run_text(&runtime, &session, "unique-needle-xyz", &["found"]).unwrap();
     let hits = runtime.search_sessions("unique-needle-xyz").unwrap();
     assert_eq!(hits.len(), 1);
     assert!(runtime.search_sessions("no-such-text").unwrap().is_empty());
@@ -3197,4 +5726,490 @@ fn search_sessions_for_user_scopes_text_and_metadata() {
         .unwrap();
     assert_eq!(metadata.len(), 1);
     assert_eq!(metadata[0].id, a);
+}
+
+fn recap_options() -> RunOptions {
+    RunOptions {
+        auto_approve: true,
+        recap: Some(true),
+        ..RunOptions::default()
+    }
+}
+
+#[test]
+fn recap_completed_emits_summary_and_completes_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "shell", r#"{"command":"echo recap"}"#),
+            text_reply("done", "stop"),
+            text_reply(
+                r#"{"status":"completed","summary":"已完成修改","evidence":["list_dir"]}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    runtime
+        .run(
+            &session,
+            "do the work",
+            &CancelToken::new(),
+            &recap_options(),
+        )
+        .unwrap();
+    let recap_request = recorder
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| {
+            request
+                .messages
+                .iter()
+                .filter_map(|message| message.content.as_deref())
+                .find(|text| text.contains("## 本轮任务"))
+        })
+        .next()
+        .expect("the reviewer receives the current-run packet")
+        .to_owned();
+    assert!(recap_request.contains("do the work"));
+    assert!(recap_request.contains("本轮最终答复"));
+    assert!(recap_request.contains("### 本轮改动与验证摘要"));
+    assert!(recap_request.contains("命令: echo recap"));
+    let events = runtime.events(&session).unwrap();
+    let recap = events
+        .iter()
+        .find(|event| event.event_type == "recap.completed")
+        .expect("recap.completed");
+    assert_eq!(recap.payload["status"], "completed");
+    assert_eq!(recap.payload["summary"], "已完成修改");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    let recap = projection.recap.expect("projected recap");
+    assert_eq!(recap.status, "completed");
+    assert_eq!(recap.summary, "已完成修改");
+}
+
+#[test]
+fn recap_incomplete_feeds_remaining_work_back_into_the_same_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("first pass", "stop"),
+            text_reply(
+                r#"{"status":"incomplete","summary":"还差测试","remaining":["运行 cargo test"]}"#,
+                "stop",
+            ),
+            text_reply("second pass", "stop"),
+            text_reply(
+                r#"{"status":"completed","summary":"测试已通过","evidence":["cargo test"]}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "finish it", &CancelToken::new(), &recap_options())
+        .unwrap();
+    assert!(
+        recorder
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|request| &request.messages)
+            .any(|message| message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("[recap]") && text.contains("运行 cargo test"))),
+        "the continuation turn must receive the recap feedback"
+    );
+    let events = runtime.events(&session).unwrap();
+    let feedback = events
+        .iter()
+        .find(|event| event.event_type == "recap.feedback")
+        .expect("recap.feedback");
+    assert_eq!(feedback.payload["remaining"][0], "运行 cargo test");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "recap.started")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "recap.completed")
+            .count(),
+        1
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    assert!(projection.transcript.iter().any(
+        |item| matches!(item, TranscriptItem::System { summary, .. } if summary.contains("未完成"))
+    ));
+    assert_eq!(projection.recap.unwrap().status, "completed");
+}
+
+#[test]
+fn recap_paused_stops_the_run_and_resumes_under_the_same_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("done for now", "stop"),
+            text_reply(
+                r#"{"status":"paused","summary":"缺少凭据","needed_from_user":"提供 API key"}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    let run_id = runtime
+        .run(
+            &session,
+            "use the API",
+            &CancelToken::new(),
+            &recap_options(),
+        )
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| event.event_type == "run.paused"));
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    assert_eq!(
+        projection.runs.last().unwrap().status,
+        blora_types::RunStatus::Paused
+    );
+    assert_eq!(projection.recap.as_ref().unwrap().status, "paused");
+
+    let task_id = blora_types::TaskId::generate();
+    runtime
+        .store
+        .insert_task(
+            &task_id,
+            &CreateTask {
+                session_id: session.clone(),
+                title: "paused task".to_owned(),
+                prompt: "use the API".to_owned(),
+                delay_until: None,
+                max_attempts: 1,
+                auto_approve: true,
+                cron: None,
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    runtime
+        .emit(
+            &session,
+            None,
+            None,
+            KnownPayload::TaskCreated(blora_events::TaskCreated {
+                task_id: task_id.clone(),
+                title: "paused task".to_owned(),
+                prompt: Some("use the API".to_owned()),
+                delay_until: None,
+            }),
+        )
+        .unwrap();
+    runtime
+        .store
+        .cas_task_status(
+            &task_id,
+            &[blora_types::TaskStatus::Queued],
+            blora_types::TaskStatus::Running,
+            chrono::Utc::now(),
+            None,
+            Some(&run_id),
+        )
+        .unwrap();
+    runtime
+        .store
+        .cas_task_status(
+            &task_id,
+            &[blora_types::TaskStatus::Running],
+            blora_types::TaskStatus::Paused,
+            chrono::Utc::now(),
+            Some("recap paused"),
+            Some(&run_id),
+        )
+        .unwrap();
+    runtime
+        .emit(
+            &session,
+            None,
+            None,
+            KnownPayload::TaskPaused(blora_events::TaskPaused {
+                task_id: task_id.clone(),
+            }),
+        )
+        .unwrap();
+
+    Recorder::install(
+        &runtime,
+        vec![
+            text_reply("finished after resume", "stop"),
+            text_reply(
+                r#"{"status":"completed","summary":"凭据已可用，任务完成"}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    let resumed = runtime
+        .resume_paused_run(
+            &session,
+            "here is the key",
+            &CancelToken::new(),
+            &recap_options(),
+        )
+        .unwrap();
+    assert_eq!(resumed, run_id);
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| event.event_type == "run.started"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    assert_eq!(
+        projection.runs.last().unwrap().status,
+        blora_types::RunStatus::Completed
+    );
+    assert_eq!(projection.recap.unwrap().status, "completed");
+    assert_eq!(
+        runtime.store.get_task(&task_id).unwrap().status,
+        blora_types::TaskStatus::Completed
+    );
+    let events = runtime.events(&session).unwrap();
+    assert!(events.iter().any(|event| event.event_type == "task.paused"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "task.completed")
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    assert!(
+        projection.tasks.iter().any(|task| {
+            task.id == task_id && task.status == blora_types::TaskStatus::Completed
+        })
+    );
+}
+
+#[test]
+fn recap_impossible_completes_without_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("cannot do that", "stop"),
+            text_reply(
+                r#"{"status":"impossible","summary":"要求与环境矛盾"}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    runtime
+        .run(
+            &session,
+            "impossible task",
+            &CancelToken::new(),
+            &recap_options(),
+        )
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    let recap = events
+        .iter()
+        .find(|event| event.event_type == "recap.completed")
+        .unwrap();
+    assert_eq!(recap.payload["status"], "impossible");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+}
+
+#[test]
+fn recap_is_skipped_for_tool_free_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(&runtime, vec![text_reply("hello", "stop")], None);
+    runtime
+        .run(
+            &session,
+            "just answer",
+            &CancelToken::new(),
+            &recap_options(),
+        )
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type.starts_with("recap."))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+}
+
+#[test]
+fn recap_failure_is_fail_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("done", "stop"),
+            // No fourth response: the recorder falls back to non-JSON "done".
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "do it", &CancelToken::new(), &recap_options())
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "recap.failed")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+    assert!(!events.iter().any(|event| event.event_type == "run.failed"));
+}
+
+#[test]
+fn recap_cycle_cap_pauses_instead_of_looping_forever() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("first pass", "stop"),
+            text_reply(
+                r#"{"status":"incomplete","summary":"还差 A","remaining":["完成 A"]}"#,
+                "stop",
+            ),
+            text_reply("second pass", "stop"),
+            text_reply(
+                r#"{"status":"incomplete","summary":"还差 B","remaining":["完成 B"]}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "finish it", &CancelToken::new(), &recap_options())
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "recap.started")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "recap.feedback")
+            .count(),
+        1
+    );
+    let paused = events
+        .iter()
+        .find(|event| event.event_type == "recap.completed" && event.payload["status"] == "paused")
+        .expect("recap paused");
+    assert_eq!(paused.payload["cycle"], 2);
+    assert!(events.iter().any(|event| event.event_type == "run.paused"));
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
+}
+
+#[test]
+fn recap_retries_once_when_the_first_answer_is_not_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("recap-work", "list_dir", r#"{"path":"."}"#),
+            text_reply("done", "stop"),
+            text_reply("not json at all", "stop"),
+            text_reply(
+                r#"{"status":"completed","summary":"第二次输出合法","evidence":["list_dir"]}"#,
+                "stop",
+            ),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "do it", &CancelToken::new(), &recap_options())
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "recap.started")
+            .count(),
+        1,
+        "the repair attempt is part of the same review cycle"
+    );
+    let recap = events
+        .iter()
+        .find(|event| event.event_type == "recap.completed")
+        .expect("recap.completed");
+    assert_eq!(recap.payload["status"], "completed");
+    assert_eq!(recap.payload["summary"], "第二次输出合法");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run.completed")
+    );
 }

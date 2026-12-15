@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The web profile defaults to a private temporary workspace and in-memory
 SQLite, disables shell/filesystem/process tools and global `~/.blora` discovery,
 and uses `AllowReadOnly` approvals plus dismissed questions. Provider credentials
-must be supplied explicitly; the SDK never silently falls back to a mock provider.
+must be supplied explicitly; the SDK never silently falls back to a synthetic provider.
 File-backed web storage uses a sibling `<database>.workspace` directory so a
 reopened session can continue after process exit. Keep the database and workspace
 together, and restrict access to both.

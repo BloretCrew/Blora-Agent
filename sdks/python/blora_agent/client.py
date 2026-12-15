@@ -247,7 +247,7 @@ class Agent:
                 "protocolVersion": "1.0",
                 "profile": self._options.get("profile", "full"),
                 "persistence": self._options.get("persistence", {"kind": "memory"}),
-                "provider": self._options.get("provider", {"kind": "mock"}),
+                "provider": self._options.get("provider", {"kind": "env"}),
                 "workspace": self._options.get("workspace"),
                 "callbacks": {
                     **({"approval": "manual"} if self._options.get("on_approval") else {}),

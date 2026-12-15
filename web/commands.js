@@ -11,6 +11,7 @@
     {"name": "logout", "aliases": [], "hint": "", "about": "退出当前浏览器的 PassPort 账号", "group": "system"},
     {"name": "keymap", "aliases": ["keys", "shortcuts"], "hint": "", "about": "查看浏览器快捷键适配说明", "group": "system"},
     {"name": "theme", "aliases": ["appearance"], "hint": "[coral|indigo|…|dark|light]", "about": "打开主题选择或预览指定主题", "group": "system"},
+    {"name": "connect", "aliases": [], "hint": "", "about": "打开模型和远程连接设置", "group": "system"},
     {"name": "settings", "aliases": [], "hint": "[key=value]", "about": "打开设置或修改 key=value 设置", "group": "system"},
     {"name": "harness", "aliases": [], "hint": "", "about": "选择前台执行内核", "group": "session"},
     {"name": "new", "aliases": [], "hint": "", "about": "新建代码会话", "group": "session"},
@@ -27,11 +28,14 @@
     {"name": "tools", "aliases": [], "hint": "", "about": "切换工具调用显示", "group": "session"},
     {"name": "reasoning", "aliases": ["thinking"], "hint": "", "about": "展开或折叠模型思考过程", "group": "session"},
     {"name": "copy", "aliases": [], "hint": "", "about": "复制最后一条助手回复", "group": "session"},
+    {"name": "queue", "aliases": [], "hint": "[edit ID text | cancel ID | promote ID | clear | resume]", "about": "查看或管理待发送消息，Alt+Enter 排队", "group": "run"},
     {"name": "cancel", "aliases": ["stop"], "hint": "", "about": "停止当前运行", "group": "run"},
     {"name": "steer", "aliases": ["interject"], "hint": "<message>", "about": "为运行中的回合排队插话", "group": "run"},
-    {"name": "yes", "aliases": ["yolo", "always-approve", "auto"], "hint": "[on|off]", "about": "请求绕过权限（须风险确认）或恢复默认", "group": "run"},
+    {"name": "yes", "aliases": ["yolo", "always-approve", "full-access"], "hint": "[on|off]", "about": "请求绕过权限（须风险确认）或恢复默认", "group": "run"},
     {"name": "no", "aliases": [], "hint": "", "about": "恢复默认权限模式", "group": "run"},
-    {"name": "permissions", "aliases": ["policy"], "hint": "", "about": "查看和选择权限、网络及隔离策略", "group": "run"},
+    {"name": "auto", "aliases": [], "hint": "[on|off]", "about": "按风险自动审核，不再代表完全访问", "group": "run"},
+    {"name": "permissions", "aliases": ["policy", "permission"], "hint": "[mode]", "about": "查看和选择权限、网络及隔离策略", "group": "run"},
+    {"name": "web-access", "aliases": [], "hint": "[search=ask fetch=deny backend=auto background=off fallback=off]", "about": "打开当前工作区的联网权限与搜索服务设置", "group": "run"},
     {"name": "approvals", "aliases": [], "hint": "", "about": "查看待处理审批", "group": "run"},
     {"name": "model", "aliases": ["m"], "hint": "[name]", "about": "选择供应商和模型或设置模型覆盖", "group": "run"},
     {"name": "provider", "aliases": [], "hint": "[name]", "about": "选择供应商或设置供应商覆盖", "group": "run"},
@@ -40,7 +44,7 @@
     {"name": "work", "aliases": [], "hint": "", "about": "新建工作会话", "group": "session"},
     {"name": "agent", "aliases": [], "hint": "", "about": "新建代理会话", "group": "session"},
     {"name": "imagine", "aliases": [], "hint": "", "about": "新建 Imagine 生图会话", "group": "session"},
-    {"name": "plan", "aliases": [], "hint": "", "about": "切换只读计划权限模式", "group": "run"},
+    {"name": "plan", "aliases": [], "hint": "[on|off]", "about": "切换只读计划权限模式", "group": "run"},
     {"name": "exec", "aliases": ["sandbox"], "hint": "", "about": "查看服务端执行隔离", "group": "run"},
     {"name": "worktree", "aliases": [], "hint": "", "about": "查看服务端 worktree 标志", "group": "run"},
     {"name": "tasks", "aliases": [], "hint": "", "about": "查看后台任务", "group": "work"},
@@ -122,10 +126,10 @@
   }
 
   const modes = ["code", "work", "agent", "imagine"];
-  const permissionAliases = { ask: "default", "auto-edit": "acceptEdits", yolo: "bypassPermissions" };
-  const permissions = ["default", "plan", "acceptEdits", "bypassPermissions"];
-  const fallback = new Set(["compact", "fork", "export", "archive", "resume", "cancel", "steer", "usage", "read", "install", "approvals", "timeline", "artifacts"]);
-  const dialogs = { theme: "theme", settings: "settings", harness: "harness", sessions: "session", context: "context", permissions: "permission", model: "model", provider: "provider", mode: "mode", tasks: "tasks", git: "git", files: "folder", find: "session", search: "search", clear: "search", tools: "tools" };
+  const permissionAliases = { ask: "default", "auto-edit": "acceptEdits", yolo: "bypassPermissions", "full-access": "bypassPermissions" };
+  const permissions = ["default", "acceptEdits", "auto", "plan", "bypassPermissions"];
+  const fallback = new Set(["compact", "fork", "export", "archive", "resume", "queue", "cancel", "steer", "usage", "read", "install", "approvals", "timeline", "artifacts"]);
+  const dialogs = { theme: "theme", harness: "harness", sessions: "session", context: "context", permissions: "permission", model: "model", provider: "provider", mode: "mode", tasks: "tasks", git: "git", files: "folder", find: "session", search: "search", clear: "search", tools: "tools" };
 
   async function execute(raw, bridge) {
     const parsed = String(raw || "").trim().match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
@@ -135,6 +139,8 @@
     const name = command.name;
     const args = (parsed[2] || "").trim();
     if (fallback.has(name)) return false;
+    // Settings is a main-area view, never a workbench dialog; let the shell route it.
+    if (name === "settings" && !args) return false;
     const state = bridge.getState() || {};
     const notice = (text, title = "命令") => bridge.showNotice(String(text), "info", title);
     const post = (path, body = {}) => bridge.api(path, { method: "POST", body: JSON.stringify(body) });
@@ -167,7 +173,7 @@
     };
     const requestPermission = async (value) => {
       const next = permissionAliases[value] || value;
-      if (!permissions.includes(next)) throw new Error("权限模式：default、plan、acceptEdits、bypassPermissions");
+      if (!permissions.includes(next)) throw new Error(`权限模式：${permissions.join("、")}`);
       // Stored preferences are not proof of an explicit bypass authorization.
       if (typeof bridge.requestPermission === "function") {
         return await bridge.requestPermission(next);
@@ -237,10 +243,21 @@
         }
       } else if (name === "quit") {
         notice("请关闭此标签页或窗口离开 Web 界面。关闭浏览器不会停止服务端或取消后台任务；停止运行请用 /cancel。", "浏览器适配");
+      } else if (name === "web-access") {
+        window.location.hash = "#/settings";
+        if (args) notice("请在联网设置表单中确认并保存；命令参数未应用。");
+      } else if (name === "connect") {
+        await open("crewrouter-connect");
       } else if (name === "web") {
         notice("当前已在 Web 界面。服务端可由 blora --web 或 blora web --bind 127.0.0.1:8787 启动；浏览器不能启动本地进程。", "浏览器适配");
       } else if (name === "keymap") {
-        notice("浏览器保留自身快捷键，不能直接沿用终端 Ctrl+C/退出语义。输入 / 查看命令，点击建议补全；Tab、方向键、Enter 的命令选择由 app 绑定，窗口 Esc/焦点隔离由 Workbench 管理。", "快捷键适配");
+        notice("Shift+Tab 循环 default → acceptEdits → auto；/plan 切换只读计划。浏览器保留自身快捷键，不能直接沿用终端 Ctrl+C/退出语义。输入 / 查看命令，点击建议补全；Tab、方向键、Enter 的命令选择由 app 绑定，窗口 Esc/焦点隔离由 Workbench 管理。", "快捷键适配");
+      } else if (name === "permissions" && args) {
+        const next = permissionAliases[args] || args;
+        if (await requestPermission(next) === true) bridge.applyPermission(next);
+      } else if (name === "auto") {
+        const next = !args || booleanValue(args) ? "auto" : "default";
+        if (await requestPermission(next) === true) bridge.applyPermission(next);
       } else if (name === "yes" || name === "no") {
         const value = args.toLowerCase();
         if (name === "yes" && value && !["on", "true", "1", "off", "false", "0", "no"].includes(value)) throw new Error("用法：/yes [on|off]");
@@ -256,8 +273,9 @@
         if (["permission", "permission-mode"].includes(key)) {
           const next = permissionAliases[value.trim()] || value.trim();
           if (await requestPermission(next) === true) bridge.applyPermission(next);
-        }
-        else if (["auto-approve", "auto"].includes(key)) {
+        } else if (key === "auto") {
+          notice("旧 auto 开关已停用；请使用 /settings permission=auto 自动审核，或 /yes 显式申请完全访问。");
+        } else if (key === "auto-approve") {
           const next = booleanValue(value) ? "bypassPermissions" : "default";
           if (await requestPermission(next) === true) bridge.applyPermission(next);
         } else if (["model", "provider"].includes(key)) {
@@ -268,8 +286,8 @@
       } else if (["model", "provider"].includes(name) && args) {
         await setRouting(name, args);
       } else if (name === "plan") {
-        if (args) throw new Error("/plan 不接受参数");
-        const next = currentPermission() === "plan" ? "default" : "plan";
+        const enable = args ? booleanValue(args) : currentPermission() !== "plan";
+        const next = enable ? "plan" : "default";
         if (await requestPermission(next) === true) bridge.applyPermission(next);
         notice(next === "plan" ? "已切换到计划权限模式（只读）" : "已恢复默认权限模式", "权限模式");
       } else if (["new", "code", "work", "agent", "imagine"].includes(name) || (name === "mode" && args)) {
@@ -354,13 +372,13 @@
           prompt = match[3].trim();
         }
         if (!prompt) throw new Error(`用法：/${name} ${command.hint}`);
-        // Background tasks persist only a legacy auto-approve flag, not plan/acceptEdits.
+        // Background tasks persist only a legacy auto-approve flag, not plan/acceptEdits/auto.
         const bypass = currentPermission() === "bypassPermissions";
         if (bypass && await requestPermission("bypassPermissions") !== true) {
           notice("未创建任务：后台自动批准需要明确确认；取消不排队。", "后台权限");
         } else {
           const task = await post("/api/tasks", { session_id: state.sessionId, title: Array.from(prompt).slice(0, 40).join(""), prompt, delay_seconds: delaySeconds, cron, auto_approve: bypass, confirmed: bypass });
-          notice(`已排队 ${task.id}；后台自动批准${bypass ? "开启" : "关闭"}，不继承 plan / acceptEdits`, "后台任务");
+          notice(`已排队 ${task.id}；后台自动批准${bypass ? "开启" : "关闭"}，不继承 plan / acceptEdits / auto`, "后台任务");
         }
       } else if (["pause", "unpause", "cancel-task"].includes(name)) {
         if (!args || /\s/.test(args)) throw new Error(`用法：/${name} <task-id>`);

@@ -11,10 +11,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createConnectorHost } from "../connector-host.js";
 import { DaemonAgent } from "../local.js";
+import { modelEnv, startFakeModelServer } from "./fake-model-server.js";
 
 const binary = process.env.BLORA_DAEMON_BIN;
 
-test("ConnectorHost bridges a real mock-provider daemon", {
+test("ConnectorHost bridges a real daemon-backed provider", {
   skip: !binary || process.platform === "win32",
   timeout: 20_000,
 }, async t => {
@@ -23,8 +24,12 @@ test("ConnectorHost bridges a real mock-provider daemon", {
   const workspace = join(root, "workspace");
   await mkdir(workspace);
 
+  const modelBaseUrl = await startFakeModelServer(t);
   const child = spawn(binary, ["--home", home, "--workspace", workspace,
-    "daemon", "start", "--bind", "127.0.0.1:0"], { stdio: ["ignore", "ignore", "inherit"] });
+    "daemon", "start", "--bind", "127.0.0.1:0"], {
+    env: { ...process.env, ...modelEnv(modelBaseUrl) },
+    stdio: ["ignore", "ignore", "inherit"],
+  });
   const done = once(child, "exit");
   t.after(async () => {
     child.kill("SIGKILL");
@@ -77,12 +82,38 @@ test("ConnectorHost bridges a real mock-provider daemon", {
   assert.equal(created.ok, true);
   const sessionId = created.result.sessionId;
 
+  const file = { sessionId, path: "test #你好.txt" };
+  const write = await rpc("write", "files.write", { ...file, contents: "abc", expectedRevision: "absent" });
+  assert.equal(write.ok, true, JSON.stringify(write.error));
+  const listing = await rpc("list", "files.list", { sessionId });
+  assert.ok(listing.result.entries.some(entry => entry.name === file.path));
+  const read = await rpc("read", "files.read", file);
+  assert.equal(read.result.contents, "abc");
+  assert.equal(read.result.revision, write.result.revision);
+  const stale = await rpc("stale", "files.write", { ...file, contents: "", expectedRevision: "absent" });
+  assert.equal(stale.error.code, "revision_conflict");
+  assert.equal((await rpc("escape", "files.read", { sessionId, path: "../outside" })).ok, false);
+  assert.deepEqual((await rpc("processes", "processes.list", { sessionId })).result.processes, []);
+  const main = await rpc("open", "sessions.open", { sessionId });
+  assert.ok(main.result.workspaceId);
+  const side = await rpc("side", "sessions.create", { workspaceId: main.result.workspaceId, mode: "code" });
+  assert.equal(side.result.workspaceId, main.result.workspaceId);
+  assert.notEqual(side.result.sessionId, sessionId);
+  assert.equal((await rpc("history", "events.history", { sessionId })).ok, true);
+
   await rpc("2", "events.subscribe", { sessionId, after: 0 });
-  const started = await rpc("3", "runs.start", {
+  const rejected = await rpc("3", "runs.start", {
+    sessionId,
+    requestId: "req_mock",
+    prompt: "Say hello",
+    options: { mock: true },
+  });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error.message, /Unsupported run option: mock/);
+  const started = await rpc("4", "runs.start", {
     sessionId,
     requestId: "req_real_1",
     prompt: "Say hello",
-    options: { mock: true },
   });
   assert.equal(started.ok, true);
 

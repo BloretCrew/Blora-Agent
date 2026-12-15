@@ -3,7 +3,7 @@
 
 use blora_events::{KnownPayload, SubagentCompleted, SubagentFailed};
 use blora_storage::AgentRecord;
-use blora_types::{AgentId, CancelToken, Result, RunId};
+use blora_types::{AgentId, BloraError, CancelToken, Result, RunId};
 use chrono::Utc;
 
 use crate::agents::PreparedSubagent;
@@ -85,7 +85,7 @@ pub(super) fn run_child_cancellable(
     result
 }
 
-pub(super) fn launch_prepared(runtime: &Runtime, prepared: PreparedSubagent) -> Result<String> {
+pub(super) fn launch_prepared(runtime: &Runtime, prepared: PreparedSubagent) -> Result<RunId> {
     let mut workers = runtime
         .subagent_workers
         .lock()
@@ -94,7 +94,8 @@ pub(super) fn launch_prepared(runtime: &Runtime, prepared: PreparedSubagent) -> 
         return Err(blora_types::BloraError::Cancelled);
     }
     let agent_id = prepared.agent_id.clone();
-    let worker_runtime = runtime.clone();
+    let child_run = prepared.child_run.clone();
+    let worker_runtime = runtime.for_background();
     let registration =
         std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let launch = || {
@@ -170,7 +171,7 @@ pub(super) fn launch_prepared(runtime: &Runtime, prepared: PreparedSubagent) -> 
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         wake.notify_one();
     }
-    Ok(agent_id.to_string())
+    Ok(child_run)
 }
 
 pub(super) fn spawn_background_cancellable(
@@ -182,7 +183,9 @@ pub(super) fn spawn_background_cancellable(
     cancel: &CancelToken,
 ) -> Result<String> {
     let prepared = runtime.prepare_subagent(parent_session, role, prompt, options, cancel)?;
-    runtime.launch_background_subagent(prepared)
+    let agent_id = prepared.agent_id.clone();
+    runtime.launch_background_subagent(prepared)?;
+    Ok(agent_id.to_string())
 }
 
 impl Runtime {
@@ -380,6 +383,48 @@ impl Runtime {
         session_id: &blora_types::SessionId,
     ) -> Result<Option<AgentRecord>> {
         self.store.agent_for_child_session(session_id)
+    }
+
+    pub fn team_agent_ids(&self, workspace: &str) -> Result<Vec<(blora_types::TeamId, AgentId)>> {
+        self.store
+            .team_agent_ids(&super::canonical_workspace(workspace))
+    }
+
+    pub fn agent_is_active_in_team(
+        &self,
+        team: &blora_types::TeamId,
+        agent: &AgentId,
+    ) -> Result<bool> {
+        self.store.agent_is_active_in_team(team, agent)
+    }
+
+    pub fn visible_agent_messages(
+        &self,
+        agent_id: &AgentId,
+        visible_sessions: &[blora_types::SessionId],
+        team_ids: &[blora_types::TeamId],
+        status: Option<&str>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<blora_storage::InboxItem>> {
+        if status.is_some_and(|status| {
+            !matches!(
+                status,
+                "pending" | "delivered" | "read" | "responded" | "rejected" | "failed"
+            )
+        }) {
+            return Err(BloraError::Other(
+                "unsupported agent message status".to_owned(),
+            ));
+        }
+        self.store.list_visible_agent_messages(
+            agent_id,
+            visible_sessions,
+            team_ids,
+            status,
+            after.max(0),
+            limit.clamp(1, 101),
+        )
     }
 }
 

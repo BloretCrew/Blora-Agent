@@ -101,6 +101,12 @@ impl LocalBackend {
                         "PTY is disabled for this backend".to_owned(),
                     ));
                 }
+                if !self.isolation().supports_host_code() {
+                    return Err(BloraError::Policy(format!(
+                        "host PTY cannot preserve {:?} isolation",
+                        self.isolation()
+                    )));
+                }
                 let (text, success) = shell_process::run(
                     &Isolation::Pty,
                     self.policy().workspace(),
@@ -136,6 +142,38 @@ impl LocalBackend {
     }
 
     pub fn shell_pty(&self, command: &str) -> Result<String> {
-        self.clone().with_isolation(Isolation::Pty).shell(command)
+        Ok(self.shell_prepared(command, ".", ShellKind::Pty)?.text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blora_policy::Policy;
+
+    #[test]
+    fn pty_entry_points_require_enablement_and_preserve_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(Policy::new(dir.path(), true).unwrap());
+        assert!(matches!(
+            backend.shell_pty("echo hi"),
+            Err(BloraError::Policy(msg)) if msg.contains("disabled")
+        ));
+        for mode in [
+            Isolation::Sandbox,
+            Isolation::Bwrap,
+            Isolation::Container,
+            Isolation::Remote,
+        ] {
+            let isolated = backend.clone().with_isolation(mode).with_pty_enabled(true);
+            for result in [
+                isolated.shell_pty("echo hi"),
+                isolated
+                    .shell_prepared("echo hi", ".", ShellKind::Pty)
+                    .map(|out| out.text),
+            ] {
+                assert!(matches!(result, Err(BloraError::Policy(msg)) if msg.contains("host PTY")));
+            }
+        }
     }
 }

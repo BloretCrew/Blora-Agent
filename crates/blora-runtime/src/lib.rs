@@ -15,6 +15,7 @@ mod external;
 mod goals;
 pub mod hooks;
 pub mod host_tools;
+mod inbox;
 mod input;
 mod market;
 mod mcp;
@@ -24,15 +25,19 @@ mod memory;
 mod onboarding;
 mod plugins;
 mod preferences;
+mod recap;
 mod session_mentions;
 mod skills;
 mod team;
 mod work;
 mod workflow;
 
+#[cfg(test)]
+mod test_support;
+
 pub use agents::{
-    MAX_RUNNING_CHILDREN, MAX_SUBAGENT_DEPTH, SUBAGENT_TURNS, SubagentCancel, SubagentDetails,
-    SubagentMetricsSnapshot,
+    AgentActivityItem, MAX_RUNNING_CHILDREN, MAX_SUBAGENT_DEPTH, SUBAGENT_TURNS, SubagentCancel,
+    SubagentDetails, SubagentMetricsSnapshot,
 };
 pub use blora_exec::{GitIndicator, command, open_url};
 pub use blora_policy::PermissionMode;
@@ -42,7 +47,7 @@ pub use compact::{COMPACTION_BREAKER, CompactionReport};
 pub use config::{
     ApprovalDecision, ApprovalHandler, ApprovalPolicy, ApprovalRequest, CallbackConfig,
     ContextConfig, Features, HomeMode, Limits, PromptConfig, ProviderSource, QuestionAnswer,
-    QuestionHandler, QuestionPolicy, QuestionRequest, RuntimeConfig, ToolPolicy,
+    QuestionHandler, QuestionPolicy, QuestionRequest, RecapMode, RuntimeConfig, ToolPolicy,
 };
 pub use coordinator::Runtime;
 pub use cron::next_cron;
@@ -52,7 +57,5 @@ pub use market::{
     Marketplace, install as install_plugin, load_index, uninstall as uninstall_plugin,
 };
 pub use plugins::PluginSpec;
-pub use run_options::{
-    DEFAULT_MAX_TURNS, MockRunOptions, ModelTokenLimits, RunOptions, WorkspaceInfo,
-};
+pub use run_options::{DEFAULT_MAX_TURNS, ModelTokenLimits, RunOptions, WorkspaceInfo};
 pub use skills::MAX_SKILL_BYTES;

@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use blora_model::{Completion, MockProvider, ToolCall};
+use blora_model::{Completion, ToolCall};
+use blora_model_test::ScriptedProvider;
 use blora_sdk::{Agent, Profile, ProviderConfig, SessionId};
 use serde_json::json;
 
@@ -30,7 +31,7 @@ fn sdk_default_rejects_environment_provider_without_opt_in() {
 
 #[test]
 fn profile_web_cannot_reenable_filesystem_tools_via_builder_config() {
-    let provider = Arc::new(MockProvider::new());
+    let provider = Arc::new(ScriptedProvider::new());
     provider.push(tool_completion(
         "write_file",
         json!({"path": "secret.txt", "contents": "no"}),
@@ -57,7 +58,7 @@ fn profile_web_cannot_reenable_filesystem_tools_via_builder_config() {
 
 #[test]
 fn sessions_cannot_escape_the_web_profile_workspace() {
-    let provider = Arc::new(MockProvider::new());
+    let provider = Arc::new(ScriptedProvider::new());
     let agent = Agent::builder()
         .profile(Profile::web())
         .provider(ProviderConfig::custom(provider))

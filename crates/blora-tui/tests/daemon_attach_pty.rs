@@ -7,7 +7,8 @@ use blora_types::Mode;
 use portable_pty::{CommandBuilder, PtySize};
 use std::io::{Read, Write};
 use std::process::{Child, Command};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 struct DaemonChild(Child);
@@ -81,6 +82,133 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> std::io::Result<String
         bytes.extend_from_slice(&buffer[..size]);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A minimal OpenAI-compatible SSE endpoint so PTY tests exercise the real
+/// provider path instead of a built-in fake.
+struct ScriptedModelServer {
+    address: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ScriptedModelServer {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let delegated = Arc::new(AtomicBool::new(false));
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let request = read_http_request(&mut stream).unwrap_or_default();
+                        let body = request
+                            .split_once("\r\n\r\n")
+                            .map(|(_, body)| body)
+                            .unwrap_or_default();
+                        let prompt = last_user_prompt(body);
+                        let delegate = prompt.to_ascii_lowercase().contains("delegate")
+                            && !delegated.swap(true, Ordering::SeqCst);
+                        let event = if delegate {
+                            delegate_completion(&prompt)
+                        } else {
+                            text_completion("scripted reply")
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{event}"
+                        );
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            address,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/v1", self.address)
+    }
+
+    fn configure(&self, command: &mut Command) {
+        command
+            .env("BLORA_PROVIDER", "openai")
+            .env("BLORA_API_BASE", self.base_url())
+            .env("BLORA_API_KEY", "pty-test-key")
+            .env("BLORA_MODEL", "pty-test-model");
+    }
+}
+
+impl Drop for ScriptedModelServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.address);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn last_user_prompt(body: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return String::new();
+    };
+    value["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+        })
+        .map(|message| match &message["content"] {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        })
+        .unwrap_or_default()
+}
+
+fn text_completion(text: &str) -> String {
+    let delta = serde_json::json!({"choices":[{"delta":{"content":text}}]});
+    let stop = serde_json::json!({
+        "choices":[{"delta":{},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1}
+    });
+    format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n")
+}
+
+fn delegate_completion(prompt: &str) -> String {
+    let arguments = serde_json::json!({"role":"worker","prompt":prompt}).to_string();
+    let delta = serde_json::json!({
+        "choices":[{"delta":{"tool_calls":[{
+            "index":0,
+            "id":"call_delegate",
+            "type":"function",
+            "function":{"name":"delegate","arguments":arguments}
+        }]}}]
+    });
+    let stop = serde_json::json!({
+        "choices":[{"delta":{},"finish_reason":"tool_calls"}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1}
+    });
+    format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n")
 }
 
 fn forward_http_response(
@@ -564,13 +692,16 @@ fn recovery_pty(main_tui: bool) {
             .unwrap();
         session.to_string()
     };
+    let server = ScriptedModelServer::start();
     let binary = std::env::current_exe()
         .unwrap()
         .parent()
         .and_then(std::path::Path::parent)
         .unwrap()
         .join("blora");
-    let daemon = Command::new(&binary)
+    let mut daemon_command = Command::new(&binary);
+    server.configure(&mut daemon_command);
+    let daemon = daemon_command
         .arg("--home")
         .arg(&home)
         .arg("--workspace")
@@ -628,6 +759,10 @@ fn recovery_pty(main_tui: bool) {
         command.arg("attach");
     }
     command.env("TERM", "xterm-256color");
+    command.env("BLORA_PROVIDER", "openai");
+    command.env("BLORA_API_BASE", server.base_url());
+    command.env("BLORA_API_KEY", "pty-test-key");
+    command.env("BLORA_MODEL", "pty-test-model");
     let mut viewer = pair.slave.spawn_command(command).unwrap();
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().unwrap();
@@ -656,8 +791,6 @@ fn recovery_pty(main_tui: bool) {
     };
     if main_tui {
         wait_for("中断结果未知", &mut parser);
-        send_to_pty(&mut writer, b"/mock\r");
-        wait_for("Mock: true", &mut parser);
         send_to_pty(&mut writer, b"must not run\r");
         wait_for("必须先用 /recovery", &mut parser);
         send_to_pty(&mut writer, &[127; 12]);
@@ -685,7 +818,7 @@ fn recovery_pty(main_tui: bool) {
         writer.write_all(b"y").unwrap();
         writer.flush().unwrap();
         wait_for("已记录你声明检查过", &mut parser);
-        writer.write_all(b"p").unwrap();
+        writer.write_all(b"r").unwrap();
         writer.write_all(b"reviewed replacement run").unwrap();
         writer.write_all(b"\r").unwrap();
         writer.flush().unwrap();
@@ -818,6 +951,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         std::fs::write(workspace.join(".git/info/exclude"), "/.blora/\n").unwrap();
     }
 
+    let server = ScriptedModelServer::start();
     let binary = std::env::current_exe()
         .unwrap()
         .parent()
@@ -826,6 +960,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         .join("blora");
 
     let mut daemon_command = Command::new(&binary);
+    server.configure(&mut daemon_command);
     if agents_only {
         use std::os::unix::fs::PermissionsExt;
         let hooks = root.path().join("hooks");
@@ -911,6 +1046,10 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         command.arg(arg);
     }
     command.env("TERM", "xterm-256color");
+    command.env("BLORA_PROVIDER", "openai");
+    command.env("BLORA_API_BASE", server.base_url());
+    command.env("BLORA_API_KEY", "pty-test-key");
+    command.env("BLORA_MODEL", "pty-test-model");
     let mut viewer = pair.slave.spawn_command(command).unwrap();
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().unwrap();
@@ -947,7 +1086,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
         .unwrap();
         if agents_only {
             client
-                .submit_run(session_id, "req_agents_pty", "delegate a PTY test", true)
+                .submit_run(session_id, "req_agents_pty", "delegate a PTY test")
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
@@ -1069,8 +1208,6 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
             viewer.wait().unwrap();
             return;
         }
-        send_to_pty(&mut writer, b"/mock\r");
-        wait_for("Mock: true", &mut parser);
         send_to_pty(&mut writer, b"main daemon transcript\r");
         wait_for("succeeded", &mut parser);
         let snapshot = client.show_session(session_id).unwrap();
@@ -1081,7 +1218,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
                 .any(|item| item.text.contains("main daemon transcript"))
         );
         client
-            .submit_run(session_id, "req_other_client", "other client event", true)
+            .submit_run(session_id, "req_other_client", "other client event")
             .unwrap();
         wait_for("other client event", &mut parser);
         send_to_pty(&mut writer, b"/edit edit.txt\r");
@@ -1265,7 +1402,7 @@ fn existing_daemon_viewer_uses_session_backend(args: &[&str], main_tui: bool, ag
     wait_for("暂无模型用量", &mut parser);
     send_to_pty(&mut writer, b"\x1b");
     wait_for("Session ·", &mut parser);
-    send_to_pty(&mut writer, b"p");
+    send_to_pty(&mut writer, b"r");
     send_to_pty(&mut writer, b"default viewer run");
     send_to_pty(&mut writer, b"\r");
     wait_for("succeeded", &mut parser);
@@ -1396,7 +1533,7 @@ fn agent_403_pty() {
     )
     .unwrap();
     client
-        .submit_run(&session_id, "req_agent_403", "delegate a PTY test", true)
+        .submit_run(&session_id, "req_agent_403", "delegate a PTY test")
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     let agent = loop {
@@ -1590,6 +1727,181 @@ fn agent_403_pty() {
         assert!(Instant::now() < deadline, "daemon did not stop");
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+#[test]
+#[ignore = "requires cargo build -p blora-cli; clicks the active sidebar row before another session"]
+fn sidebar_click_after_active_row_still_switches_session() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap()
+        .join("blora");
+    let mut daemon = DaemonChild(
+        Command::new(&binary)
+            .arg("--home")
+            .arg(&home)
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(["daemon", "start", "--bind", "127.0.0.1:0"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let discovery = home.join("daemon.json");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !discovery.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not publish discovery"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&discovery).unwrap()).unwrap();
+    let endpoint = record["endpoint"].as_str().unwrap().to_owned();
+    let token = std::fs::read_to_string(home.join("daemon.control")).unwrap();
+    for title in ["alpha-session", "beta-session"] {
+        ureq::post(&format!("http://{endpoint}/api/sessions"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .send_json(serde_json::json!({
+                "title": title,
+                "workspace": workspace.display().to_string()
+            }))
+            .unwrap();
+    }
+
+    let pair = portable_pty::native_pty_system()
+        .openpty(PtySize {
+            rows: 30,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut command = CommandBuilder::new(&binary);
+    command.arg("--home");
+    command.arg(&home);
+    command.arg("--workspace");
+    command.arg(&workspace);
+    command.env("TERM", "xterm-256color");
+    let mut viewer = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(size) = reader.read(&mut buffer) {
+            if size == 0 || tx.send(buffer[..size].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut parser = vt100::Parser::new(30, 100, 0);
+    let drain = |parser: &mut vt100::Parser, duration: Duration| {
+        let until = Instant::now() + duration;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(bytes) => parser.process(&bytes),
+                Err(_) => break,
+            }
+        }
+    };
+    let wait_for = |needle: &str, parser: &mut vt100::Parser| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            drain(parser, Duration::from_millis(100));
+            if parser.screen().contents().contains(needle) {
+                return;
+            }
+        }
+        panic!("missing {needle:?}:\n{}", parser.screen().contents());
+    };
+    let header = |parser: &vt100::Parser| {
+        parser
+            .screen()
+            .contents()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    fn position(parser: &vt100::Parser, text: &str, nth: usize) -> (u16, u16) {
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        let mut seen = 0usize;
+        for row in 0..rows {
+            for col in 0..cols {
+                if screen
+                    .contents_between(row, col, row, cols)
+                    .starts_with(text)
+                {
+                    if seen == nth {
+                        return (col, row);
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        panic!("missing click target {text} #{nth}:\n{}", screen.contents());
+    }
+    let click = |writer: &mut Box<dyn Write + Send>, col: u16, row: u16| {
+        let escape = format!(
+            "\x1b[<0;{};{}M\x1b[<0;{};{}m",
+            col + 1,
+            row + 1,
+            col + 1,
+            row + 1
+        );
+        writer.write_all(escape.as_bytes()).unwrap();
+        writer.flush().unwrap();
+    };
+
+    wait_for("beta-session", &mut parser);
+    let title_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        drain(&mut parser, Duration::from_millis(100));
+        if header(&parser).contains("beta-session") {
+            break;
+        }
+        assert!(
+            Instant::now() < title_deadline,
+            "header never showed beta-session:\n{}",
+            parser.screen().contents()
+        );
+    }
+    let before = header(&parser);
+    // Click the already-active session first. This used to leave the UI in a
+    // permanent switching state because the worker sent no reply at all.
+    let (col, row) = position(&parser, "▸ beta-session", 0);
+    click(&mut writer, col, row);
+    drain(&mut parser, Duration::from_millis(800));
+    // The next click must still switch sessions.
+    let (col, row) = position(&parser, "alpha-session", 0);
+    click(&mut writer, col, row);
+    drain(&mut parser, Duration::from_secs(2));
+    let after = header(&parser);
+    eprintln!(
+        "BEFORE: {before}\nAFTER: {after}\n{}",
+        parser.screen().contents()
+    );
+    assert!(
+        after.contains("alpha-session"),
+        "sidebar click was ignored after selecting the active row: {after}"
+    );
+    viewer.kill().unwrap();
+    ureq::post(&format!("http://{endpoint}/daemon/stop"))
+        .set("X-Blora-Daemon-Control", &token)
+        .send_json(serde_json::json!({"stop_running":false}))
+        .ok();
+    let _ = daemon.0.wait();
 }
 
 fn send_to_pty(writer: &mut Box<dyn Write + Send>, bytes: &[u8]) {

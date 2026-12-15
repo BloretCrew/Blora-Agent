@@ -35,22 +35,21 @@ impl Runtime {
     ) -> RunResources<'a> {
         let imagine = mode == Mode::Imagine;
         let plan_mode = permission_mode == PermissionMode::Plan;
-        let mcp = if self.config.features.mcp {
-            crate::mcp::McpManager::load_with(
-                std::path::Path::new(exec_root),
-                self.config.mcp_config_path().as_deref(),
-                self.config.mcp_workspace_enabled(),
-                self.config.inherit_env,
-            )
+        let mcp = if self.config.features.mcp && !options.internal {
+            self.mcp_manager(std::path::Path::new(exec_root))
         } else {
             None
         };
-        let plugins = crate::plugins::load_with(
-            std::path::Path::new(exec_root),
-            self.config.plugins_workspace_enabled(),
-            self.config.plugins_directory().as_deref(),
-            self.config.inherit_env,
-        );
+        let plugins = if options.internal {
+            Vec::new()
+        } else {
+            crate::plugins::load_with(
+                std::path::Path::new(exec_root),
+                self.config.plugins_workspace_enabled(),
+                self.config.plugins_directory().as_deref(),
+                self.config.inherit_env,
+            )
+        };
         let tool_catalog = super::tool_lifecycle::RunToolCatalog::new(
             self,
             mode,
@@ -104,24 +103,66 @@ impl Runtime {
         {
             return Err(BloraError::Other(format!("token budget exceeded ({used})")));
         }
-        let permission_mode = options
-            .permission
-            .or_else(|| {
-                self.store
-                    .get_session_setting(session_id, "permission_mode")
-                    .ok()
-                    .flatten()
-                    .and_then(|value| PermissionMode::parse(&value))
-            })
-            .unwrap_or_else(|| options.permission_mode());
+        let permission_mode = if let Some(explicit) = options.permission {
+            explicit
+        } else if let Some(saved) = self
+            .store
+            .get_session_setting(session_id, "permission_mode")?
+        {
+            PermissionMode::parse(&saved).unwrap_or(PermissionMode::Auto)
+        } else {
+            options.permission_mode()
+        };
         if let Some(explicit) = options.permission {
-            let _ =
-                self.store
-                    .set_session_setting(session_id, "permission_mode", explicit.as_str());
+            if explicit == PermissionMode::Plan {
+                let previous = self
+                    .session_permission_setting(session_id)?
+                    .unwrap_or_default();
+                if previous != PermissionMode::Plan {
+                    self.store.set_session_setting(
+                        session_id,
+                        "permission.before_plan",
+                        previous.as_str(),
+                    )?;
+                }
+            }
+            self.store
+                .set_session_setting(session_id, "permission_mode", explicit.as_str())?;
         }
+        let mut permission_rules = (*self.permission_rules).clone();
+        let user_rules = if let Some(home) = self.config.home_directory() {
+            blora_policy::RuleSet::load_files(&[home.join("permissions.json")])
+        } else {
+            Ok(blora_policy::RuleSet::default())
+        }
+        .map_err(|error| BloraError::Policy(format!("cannot load permission rules: {error}")))?;
+        let project_path = Path::new(&workspace)
+            .join(".blora")
+            .join("permissions.json");
+        let project_rules =
+            blora_policy::RuleSet::load_files(&[project_path]).map_err(|error| {
+                BloraError::Policy(format!("cannot load permission rules: {error}"))
+            })?;
+        if project_rules.rules.iter().any(|rule| {
+            rule.effect == blora_policy::RuleEffect::Allow
+                || matches!(
+                    rule.target,
+                    blora_policy::RuleTarget::Tool(ref name)
+                        if name == "write_file" || name == "apply_patch"
+                )
+        }) {
+            return Err(BloraError::Policy(
+                "project permission rules may only ask or deny non-write tool targets".to_owned(),
+            ));
+        }
+        permission_rules.rules.extend(user_rules.rules);
+        permission_rules.validate().map_err(BloraError::Policy)?;
         let policy = Policy::with_mode(&exec_root, permission_mode)?
-            .with_network(self.config.network_allowed());
+            .with_network(self.config.network_allowed())
+            .with_rules(permission_rules)
+            .with_project_rules(project_rules);
         let backend = LocalBackend::new(policy)
+            .with_process_session(session_id)
             .with_isolation(self.config.isolation)
             .with_pty_enabled(self.config.tool_services.pty_enabled);
         let requested_provider = if options.provider.trim().is_empty() {
@@ -133,7 +174,7 @@ impl Runtime {
         let model = config::resolve_run_model(
             options,
             &projection,
-            providers[0].name(),
+            providers[0].as_ref(),
             self.config.default_model(),
         );
         Ok(RunSetup {

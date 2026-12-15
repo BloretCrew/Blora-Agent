@@ -73,7 +73,7 @@ impl Config {
             token: Some("token-for-tests".into()),
             mentions: mention::parse_mention_list(DEFAULT_MENTIONS),
             prompt_override: None,
-            permission: "yolo".into(),
+            permission: "auto".into(),
             provider: String::new(),
             model: String::new(),
             max_turns: 24,

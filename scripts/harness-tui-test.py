@@ -46,7 +46,8 @@ print(json.dumps({'type':'result','subtype':'success','session_id':'01a10c01-757
         log.write_text("")
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-        env = dict(os.environ, BLORA_HOME=str(home), BLORA_PROVIDER="mock", PATH=str(cli),
+        env = dict(os.environ, BLORA_HOME=str(home), BLORA_PROVIDER="openai", BLORA_API_KEY="test",
+                   BLORA_API_BASE="http://127.0.0.1:1/v1", BLORA_MODEL="fake-model", PATH=str(cli),
                    TERM="xterm-256color", NO_COLOR="1", BLORA_LOCALE=locale,
                    BLORA_TRANSLATION_BASE_URL="http://127.0.0.1:1", FAKE_CLI_LOG=str(log))
         proc = subprocess.Popen([str(binary)], cwd=root, stdin=slave, stdout=slave,

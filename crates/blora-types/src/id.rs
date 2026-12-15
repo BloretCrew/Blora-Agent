@@ -55,6 +55,7 @@ macro_rules! prefixed_id {
     };
 }
 
+prefixed_id!(ProcessId, "proc");
 prefixed_id!(SessionId, "ses");
 prefixed_id!(RunId, "run");
 prefixed_id!(TurnId, "trn");

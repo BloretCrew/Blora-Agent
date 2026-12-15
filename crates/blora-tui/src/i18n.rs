@@ -136,9 +136,11 @@ mod tests {
             }
         }
         assert_eq!(source["permission.default"], "默认确认");
-        assert_eq!(source["permission.accept_edits"], "自动接受编辑");
-        assert_eq!(source["permission.plan"], "计划");
-        assert_eq!(source["permission.bypass"], "跳过权限确认");
+        assert_eq!(source["permission.accept_edits"], "允许编辑");
+        assert_eq!(source["permission.auto"], "自动模式");
+        assert_eq!(source["permission.plan"], "计划（只读）");
+        assert_eq!(source["permission.bypass"], "全自动");
+        assert_eq!(english["permission.bypass"], "Full auto");
     }
 
     #[test]
@@ -160,13 +162,27 @@ pub fn permission_name(mode: blora_policy::PermissionMode) -> String {
     use blora_policy::PermissionMode;
     let (key, fallback) = match mode {
         PermissionMode::Ask => ("permission.default", "默认确认"),
-        PermissionMode::AutoEdit => ("permission.accept_edits", "自动接受编辑"),
-        PermissionMode::Plan => ("permission.plan", "计划"),
-        PermissionMode::Yolo => ("permission.bypass", "跳过权限确认"),
+        PermissionMode::AutoEdit => ("permission.accept_edits", "允许编辑"),
+        PermissionMode::Auto => ("permission.auto", "自动模式"),
+        PermissionMode::Plan => ("permission.plan", "计划（只读）"),
+        PermissionMode::Yolo => ("permission.bypass", "全自动"),
     };
     tr(key, fallback)
 }
 
 pub fn permission_changed(mode: blora_policy::PermissionMode) -> String {
-    tr("permission.changed", "权限模式：{mode}").replace("{mode}", &permission_name(mode))
+    let status =
+        tr("permission.changed", "权限模式：{mode}").replace("{mode}", &permission_name(mode));
+    if mode == blora_policy::PermissionMode::Auto {
+        format!("{status} · {}", auto_migration_hint())
+    } else {
+        status
+    }
+}
+
+pub(super) fn auto_migration_hint() -> String {
+    tr(
+        "permission.auto.migration",
+        "工作区编辑和前台联网工具按策略放行；其余操作按范围审查或请求人工审批",
+    )
 }

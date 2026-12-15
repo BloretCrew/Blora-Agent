@@ -16,7 +16,8 @@ use crate::RunOptions;
 use crate::Runtime;
 
 impl Runtime {
-    pub(super) fn run_external(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_external(
         &self,
         session_id: &SessionId,
         run_id: RunId,
@@ -24,6 +25,7 @@ impl Runtime {
         cancel: &CancelToken,
         options: &RunOptions,
         harness: HarnessKind,
+        inbox_id: Option<i64>,
     ) -> Result<RunId> {
         if prompt.len() > 32 * 1024 {
             return Err(BloraError::Other(
@@ -123,6 +125,7 @@ impl Runtime {
             prompt.to_owned(),
             references,
             options.attachments.clone(),
+            inbox_id,
         )?;
         let mut stream = EventStream::new(self, session_id, &run_id, &turn_id, harness);
         let mut callback_error = None;
@@ -145,6 +148,7 @@ impl Runtime {
                 KnownPayload::ToolCompleted(ToolCompleted {
                     tool: name,
                     ok: false,
+                    call_id: Some(call_id.clone()),
                 }),
             )?;
         }

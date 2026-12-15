@@ -10,6 +10,7 @@ description = "Canonical event model for Blora Agent."
 [dependencies]
 blora-content.workspace = true
 blora-types.workspace = true
+blora-ui-protocol.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true

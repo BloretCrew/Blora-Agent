@@ -6,6 +6,7 @@ use blora_types::{
     Actor, AgentId, ApprovalId, ArtifactId, BloraError, HarnessKind, Mode, Result, RunId,
     SessionId, TaskId,
 };
+use blora_ui_protocol::UiDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -176,6 +177,8 @@ pub struct ToolRequested {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolStarted {
     pub tool: String,
+    #[serde(default)]
+    pub call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -198,12 +201,16 @@ pub struct ToolOutput {
 pub struct ToolCompleted {
     pub tool: String,
     pub ok: bool,
+    #[serde(default)]
+    pub call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolFailed {
     pub tool: String,
     pub error: String,
+    #[serde(default)]
+    pub call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -223,6 +230,38 @@ fn default_policy_version() -> u32 {
 pub struct ApprovalResolved {
     pub approval_id: ApprovalId,
     pub decision: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PermissionReviewed {
+    pub call_id: String,
+    pub capability: String,
+    pub source: String,
+    pub decision: String,
+    pub elapsed_ms: u64,
+    /// Permission mode active when the decision was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// A bounded, redacted description of the requested target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Stable audit correlation digest over the redacted target, capability, and call ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_digest: Option<String>,
+    /// `user`, `project`, `mode`, or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_source: Option<String>,
+    /// `allow`, `ask`, `deny`, or `none` for the matching explicit rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_decision: Option<String>,
+    /// The configured execution boundary, such as `local` or `bwrap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_backend: Option<String>,
+    /// Why model review was bypassed or fell back to human approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default = "default_policy_version")]
+    pub policy_version: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -276,6 +315,11 @@ pub struct TaskFailed {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskPaused {
+    pub task_id: TaskId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskWakeup {
     pub task_id: TaskId,
 }
@@ -298,6 +342,82 @@ pub struct SubagentResumed {
     pub agent_id: AgentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_run_id: Option<RunId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubagentResumeFailed {
+    pub agent_id: AgentId,
+    pub restored_status: String,
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentFollowUpTaskCreated {
+    pub task_id: TaskId,
+    pub agent_id: AgentId,
+    pub child_session_id: SessionId,
+    pub child_run_id: RunId,
+    pub request_key: String,
+    pub input_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentFollowUpTaskCompleted {
+    pub task_id: TaskId,
+    pub agent_id: AgentId,
+    pub child_session_id: SessionId,
+    pub child_run_id: RunId,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub message_id: i64,
+    #[serde(default = "agent_message_schema_version")]
+    pub schema_version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default = "default_agent_message_kind")]
+    pub kind: String,
+    pub sender_session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_agent_id: Option<AgentId>,
+    pub target_session_id: SessionId,
+    pub target_agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<blora_types::TeamId>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentMessageResponse {
+    pub request_message_id: i64,
+    pub response_message_id: Option<i64>,
+    pub correlation_id: String,
+    pub sender_session_id: SessionId,
+    pub sender_agent_id: Option<AgentId>,
+    pub target_session_id: SessionId,
+    pub target_agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+fn agent_message_schema_version() -> u16 {
+    1
+}
+
+fn default_agent_message_kind() -> String {
+    "text".to_owned()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -428,6 +548,18 @@ pub struct ArtifactPresented {
     pub artifact_id: ArtifactId,
 }
 
+/// A generated interface published to the user.
+///
+/// The document is already validated: it was accepted by the runtime before it
+/// reached this event. Clients that cannot render it show `summary`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiPresented {
+    pub document: UiDocument,
+    /// The tool call that published the document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StructuredOutput {
     pub schema: Value,
@@ -452,6 +584,16 @@ pub struct TeamTaskUpdated {
     pub task_id: blora_types::TeamTaskId,
     pub status: String,
     pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -613,6 +755,57 @@ pub struct SkillChanged {
     pub previous: Option<String>,
 }
 
+/// The runtime started an internal completion review for a run.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecapStarted {
+    /// 1-based review cycle inside the run.
+    #[serde(default)]
+    pub cycle: u32,
+}
+
+/// The completion review finished. `status` is `completed`, `paused`, or
+/// `impossible`; an incomplete review produces a [`RecapFeedback`] instead.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecapCompleted {
+    /// `completed`, `paused`, or `impossible`.
+    pub status: String,
+    /// Short user-facing summary.
+    pub summary: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub needed_from_user: Option<String>,
+    #[serde(default)]
+    pub cycle: u32,
+    /// Reviewer confidence in `[0, 1]`.
+    #[serde(default)]
+    pub confidence: f64,
+}
+
+/// The completion review found remaining work. The next model turn receives
+/// this as a continuation instruction.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecapFeedback {
+    #[serde(default)]
+    pub cycle: u32,
+    pub summary: String,
+    #[serde(default)]
+    pub remaining: Vec<String>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// The completion review could not produce a valid result. The run continues
+/// as if review were disabled.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecapFailed {
+    pub error: String,
+    #[serde(default)]
+    pub cycle: u32,
+}
+
 /// Strongly-typed payloads. Unknown wire types stay as raw JSON on the envelope.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KnownPayload {
@@ -648,6 +841,7 @@ pub enum KnownPayload {
     ToolFailed(ToolFailed),
     ApprovalRequested(ApprovalRequested),
     ApprovalResolved(ApprovalResolved),
+    PermissionReviewed(PermissionReviewed),
     PolicyDenied(PolicyDenied),
     TaskCreated(TaskCreated),
     TaskUpdated(TaskUpdated),
@@ -656,10 +850,20 @@ pub enum KnownPayload {
     TaskProgress(TaskProgress),
     TaskCompleted(TaskCompleted),
     TaskFailed(TaskFailed),
+    TaskPaused(TaskPaused),
     TaskWakeup(TaskWakeup),
     SubagentSpawned(SubagentSpawned),
     SubagentResumed(SubagentResumed),
+    SubagentResumeFailed(SubagentResumeFailed),
+    AgentFollowUpTaskCreated(AgentFollowUpTaskCreated),
+    AgentFollowUpTaskCompleted(AgentFollowUpTaskCompleted),
     SubagentMessage(SubagentMessage),
+    AgentMessageQueued(AgentMessage),
+    AgentMessageDelivered(AgentMessage),
+    AgentMessageRead(AgentMessage),
+    AgentMessageRejected(AgentMessage),
+    AgentMessageResponded(AgentMessageResponse),
+    AgentMessageFailed(AgentMessageResponse),
     SubagentCompleted(SubagentCompleted),
     SubagentFailed(SubagentFailed),
     ContextSnapshotCreated(ContextSnapshotCreated),
@@ -676,6 +880,7 @@ pub enum KnownPayload {
     ArtifactUpdated(ArtifactUpdated),
     ArtifactDeleted(ArtifactDeleted),
     ArtifactPresented(ArtifactPresented),
+    UiPresented(UiPresented),
     StructuredOutput(StructuredOutput),
     GoalUpdated(GoalUpdated),
     TeamCreated(TeamCreated),
@@ -687,6 +892,10 @@ pub enum KnownPayload {
     InputRequested(InputRequested),
     InputProvided(InputProvided),
     SkillChanged(SkillChanged),
+    RecapStarted(RecapStarted),
+    RecapCompleted(RecapCompleted),
+    RecapFeedback(RecapFeedback),
+    RecapFailed(RecapFailed),
 }
 
 impl KnownPayload {
@@ -725,6 +934,7 @@ impl KnownPayload {
             Self::ToolFailed(_) => "tool.failed",
             Self::ApprovalRequested(_) => "approval.requested",
             Self::ApprovalResolved(_) => "approval.resolved",
+            Self::PermissionReviewed(_) => "permission.reviewed",
             Self::PolicyDenied(_) => "policy.denied",
             Self::TaskCreated(_) => "task.created",
             Self::TaskUpdated(_) => "task.updated",
@@ -733,10 +943,20 @@ impl KnownPayload {
             Self::TaskProgress(_) => "task.progress",
             Self::TaskCompleted(_) => "task.completed",
             Self::TaskFailed(_) => "task.failed",
+            Self::TaskPaused(_) => "task.paused",
             Self::TaskWakeup(_) => "task.wakeup",
             Self::SubagentSpawned(_) => "subagent.spawned",
             Self::SubagentResumed(_) => "subagent.resumed",
+            Self::SubagentResumeFailed(_) => "subagent.resume_failed",
+            Self::AgentFollowUpTaskCreated(_) => "agent.follow_up_task_created",
+            Self::AgentFollowUpTaskCompleted(_) => "agent.follow_up_task_completed",
             Self::SubagentMessage(_) => "subagent.message",
+            Self::AgentMessageQueued(_) => "agent.message.queued",
+            Self::AgentMessageDelivered(_) => "agent.message.delivered",
+            Self::AgentMessageRead(_) => "agent.message.read",
+            Self::AgentMessageRejected(_) => "agent.message.rejected",
+            Self::AgentMessageResponded(_) => "agent.message.responded",
+            Self::AgentMessageFailed(_) => "agent.message.failed",
             Self::SubagentCompleted(_) => "subagent.completed",
             Self::SubagentFailed(_) => "subagent.failed",
             Self::ContextSnapshotCreated(_) => "context.snapshot.created",
@@ -753,6 +973,7 @@ impl KnownPayload {
             Self::ArtifactUpdated(_) => "artifact.updated",
             Self::ArtifactDeleted(_) => "artifact.deleted",
             Self::ArtifactPresented(_) => "artifact.presented",
+            Self::UiPresented(_) => "ui.presented",
             Self::StructuredOutput(_) => "structured.output",
             Self::GoalUpdated(_) => "goal.updated",
             Self::TeamCreated(_) => "team.created",
@@ -764,6 +985,10 @@ impl KnownPayload {
             Self::InputRequested(_) => "input.requested",
             Self::InputProvided(_) => "input.provided",
             Self::SkillChanged(_) => "skill.changed",
+            Self::RecapStarted(_) => "recap.started",
+            Self::RecapCompleted(_) => "recap.completed",
+            Self::RecapFeedback(_) => "recap.feedback",
+            Self::RecapFailed(_) => "recap.failed",
         }
     }
 
@@ -781,6 +1006,7 @@ impl KnownPayload {
             | Self::AssistantReasoning(_)
             | Self::PlanUpdated(_)
             | Self::InputRequested(_)
+            | Self::UiPresented(_)
             | Self::SkillChanged(_) => Actor::Assistant,
             Self::ToolRequested(_)
             | Self::ToolStarted(_)
@@ -798,7 +1024,16 @@ impl KnownPayload {
             | Self::TaskWakeup(_) => Actor::Scheduler,
             Self::SubagentSpawned(_)
             | Self::SubagentResumed(_)
+            | Self::SubagentResumeFailed(_)
+            | Self::AgentFollowUpTaskCreated(_)
+            | Self::AgentFollowUpTaskCompleted(_)
             | Self::SubagentMessage(_)
+            | Self::AgentMessageQueued(_)
+            | Self::AgentMessageDelivered(_)
+            | Self::AgentMessageRead(_)
+            | Self::AgentMessageRejected(_)
+            | Self::AgentMessageResponded(_)
+            | Self::AgentMessageFailed(_)
             | Self::SubagentCompleted(_)
             | Self::SubagentFailed(_) => Actor::Subagent,
             _ => Actor::System,
@@ -839,6 +1074,7 @@ impl KnownPayload {
             Self::ToolFailed(v) => serde_json::to_value(v),
             Self::ApprovalRequested(v) => serde_json::to_value(v),
             Self::ApprovalResolved(v) => serde_json::to_value(v),
+            Self::PermissionReviewed(v) => serde_json::to_value(v),
             Self::PolicyDenied(v) => serde_json::to_value(v),
             Self::TaskCreated(v) => serde_json::to_value(v),
             Self::TaskUpdated(v) => serde_json::to_value(v),
@@ -847,10 +1083,19 @@ impl KnownPayload {
             Self::TaskProgress(v) => serde_json::to_value(v),
             Self::TaskCompleted(v) => serde_json::to_value(v),
             Self::TaskFailed(v) => serde_json::to_value(v),
+            Self::TaskPaused(v) => serde_json::to_value(v),
             Self::TaskWakeup(v) => serde_json::to_value(v),
             Self::SubagentSpawned(v) => serde_json::to_value(v),
             Self::SubagentResumed(v) => serde_json::to_value(v),
+            Self::SubagentResumeFailed(v) => serde_json::to_value(v),
+            Self::AgentFollowUpTaskCreated(v) => serde_json::to_value(v),
+            Self::AgentFollowUpTaskCompleted(v) => serde_json::to_value(v),
             Self::SubagentMessage(v) => serde_json::to_value(v),
+            Self::AgentMessageQueued(v)
+            | Self::AgentMessageDelivered(v)
+            | Self::AgentMessageRead(v)
+            | Self::AgentMessageRejected(v) => serde_json::to_value(v),
+            Self::AgentMessageResponded(v) | Self::AgentMessageFailed(v) => serde_json::to_value(v),
             Self::SubagentCompleted(v) => serde_json::to_value(v),
             Self::SubagentFailed(v) => serde_json::to_value(v),
             Self::ContextSnapshotCreated(v) => serde_json::to_value(v),
@@ -867,6 +1112,7 @@ impl KnownPayload {
             Self::ArtifactUpdated(v) => serde_json::to_value(v),
             Self::ArtifactDeleted(v) => serde_json::to_value(v),
             Self::ArtifactPresented(v) => serde_json::to_value(v),
+            Self::UiPresented(v) => serde_json::to_value(v),
             Self::StructuredOutput(v) => serde_json::to_value(v),
             Self::GoalUpdated(v) => serde_json::to_value(v),
             Self::TeamCreated(v) => serde_json::to_value(v),
@@ -878,6 +1124,10 @@ impl KnownPayload {
             Self::InputRequested(v) => serde_json::to_value(v),
             Self::InputProvided(v) => serde_json::to_value(v),
             Self::SkillChanged(v) => serde_json::to_value(v),
+            Self::RecapStarted(v) => serde_json::to_value(v),
+            Self::RecapCompleted(v) => serde_json::to_value(v),
+            Self::RecapFeedback(v) => serde_json::to_value(v),
+            Self::RecapFailed(v) => serde_json::to_value(v),
         };
         value.map_err(|err| BloraError::event(err.to_string()))
     }
@@ -917,6 +1167,7 @@ impl KnownPayload {
             "tool.failed" => Self::ToolFailed(from_value(value)?),
             "approval.requested" => Self::ApprovalRequested(from_value(value)?),
             "approval.resolved" => Self::ApprovalResolved(from_value(value)?),
+            "permission.reviewed" => Self::PermissionReviewed(from_value(value)?),
             "policy.denied" => Self::PolicyDenied(from_value(value)?),
             "task.created" => Self::TaskCreated(from_value(value)?),
             "task.updated" => Self::TaskUpdated(from_value(value)?),
@@ -925,10 +1176,22 @@ impl KnownPayload {
             "task.progress" => Self::TaskProgress(from_value(value)?),
             "task.completed" => Self::TaskCompleted(from_value(value)?),
             "task.failed" => Self::TaskFailed(from_value(value)?),
+            "task.paused" => Self::TaskPaused(from_value(value)?),
             "task.wakeup" => Self::TaskWakeup(from_value(value)?),
             "subagent.spawned" => Self::SubagentSpawned(from_value(value)?),
             "subagent.resumed" => Self::SubagentResumed(from_value(value)?),
+            "subagent.resume_failed" => Self::SubagentResumeFailed(from_value(value)?),
+            "agent.follow_up_task_created" => Self::AgentFollowUpTaskCreated(from_value(value)?),
+            "agent.follow_up_task_completed" => {
+                Self::AgentFollowUpTaskCompleted(from_value(value)?)
+            }
             "subagent.message" => Self::SubagentMessage(from_value(value)?),
+            "agent.message.queued" => Self::AgentMessageQueued(from_value(value)?),
+            "agent.message.delivered" => Self::AgentMessageDelivered(from_value(value)?),
+            "agent.message.read" => Self::AgentMessageRead(from_value(value)?),
+            "agent.message.rejected" => Self::AgentMessageRejected(from_value(value)?),
+            "agent.message.responded" => Self::AgentMessageResponded(from_value(value)?),
+            "agent.message.failed" => Self::AgentMessageFailed(from_value(value)?),
             "subagent.completed" => Self::SubagentCompleted(from_value(value)?),
             "subagent.failed" => Self::SubagentFailed(from_value(value)?),
             "context.snapshot.created" => Self::ContextSnapshotCreated(from_value(value)?),
@@ -945,6 +1208,7 @@ impl KnownPayload {
             "artifact.updated" => Self::ArtifactUpdated(from_value(value)?),
             "artifact.deleted" => Self::ArtifactDeleted(from_value(value)?),
             "artifact.presented" => Self::ArtifactPresented(from_value(value)?),
+            "ui.presented" => Self::UiPresented(from_value(value)?),
             "structured.output" => Self::StructuredOutput(from_value(value)?),
             "goal.updated" => Self::GoalUpdated(from_value(value)?),
             "team.created" => Self::TeamCreated(from_value(value)?),
@@ -956,6 +1220,10 @@ impl KnownPayload {
             "input.requested" => Self::InputRequested(from_value(value)?),
             "input.provided" => Self::InputProvided(from_value(value)?),
             "skill.changed" => Self::SkillChanged(from_value(value)?),
+            "recap.started" => Self::RecapStarted(from_value(value)?),
+            "recap.completed" => Self::RecapCompleted(from_value(value)?),
+            "recap.feedback" => Self::RecapFeedback(from_value(value)?),
+            "recap.failed" => Self::RecapFailed(from_value(value)?),
             _ => return Ok(None),
         };
         Ok(Some(known))
@@ -1012,6 +1280,116 @@ mod harness_tests {
             KnownPayload::from_type("future.harness.event", &serde_json::json!({}))
                 .unwrap()
                 .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod permission_audit_tests {
+    use super::*;
+
+    #[test]
+    fn permission_review_audit_fields_roundtrip_and_legacy_payload_defaults() {
+        let legacy = serde_json::json!({
+            "call_id": "call-1",
+            "capability": "shell",
+            "source": "model",
+            "decision": "allow",
+            "elapsed_ms": 9
+        });
+        let old: PermissionReviewed = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old.target, None);
+        assert_eq!(old.permission_mode, None);
+        assert_eq!(old.request_digest, None);
+        assert_eq!(old.policy_version, default_policy_version());
+
+        let event = KnownPayload::PermissionReviewed(PermissionReviewed {
+            call_id: "call-2".into(),
+            capability: "shell".into(),
+            source: "model".into(),
+            decision: "allow".into(),
+            elapsed_ms: 12,
+            permission_mode: Some("auto".into()),
+            target: Some("cargo test -p blora-policy".into()),
+            request_digest: Some("sha256:0123456789abcdef".into()),
+            rule_source: Some("mode".into()),
+            rule_decision: Some("ask".into()),
+            execution_backend: Some("local".into()),
+            fallback_reason: None,
+            policy_version: 7,
+        });
+        assert_eq!(
+            KnownPayload::from_type(event.event_type(), &event.to_value().unwrap()).unwrap(),
+            Some(event)
+        );
+    }
+}
+
+#[cfg(test)]
+mod team_task_audit_tests {
+    use super::*;
+
+    #[test]
+    fn team_task_dispatch_audit_fields_roundtrip_and_legacy_payload_defaults() {
+        let legacy = serde_json::json!({
+            "task_id": blora_types::TeamTaskId::generate(),
+            "status": "in_progress",
+            "action": "dispatch"
+        });
+        let old: TeamTaskUpdated = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old.agent_id, None);
+        assert_eq!(old.agent_session_id, None);
+        assert_eq!(old.attempt, None);
+        assert_eq!(old.result_summary, None);
+
+        let event = KnownPayload::TeamTaskUpdated(TeamTaskUpdated {
+            task_id: blora_types::TeamTaskId::generate(),
+            status: "in_progress".to_owned(),
+            action: "dispatch".to_owned(),
+            agent_id: Some(AgentId::generate()),
+            agent_session_id: Some(SessionId::generate()),
+            attempt: Some(2),
+            occurred_at: Some("2026-12-14T00:00:00Z".to_owned()),
+            result_summary: None,
+        });
+        assert_eq!(
+            KnownPayload::from_type(event.event_type(), &event.to_value().unwrap()).unwrap(),
+            Some(event)
+        );
+    }
+}
+
+#[cfg(test)]
+mod recap_tests {
+    use super::*;
+
+    #[test]
+    fn recap_events_roundtrip() {
+        let payload = KnownPayload::RecapCompleted(RecapCompleted {
+            status: "paused".to_owned(),
+            summary: "需要你提供 API key".to_owned(),
+            reasons: vec!["缺少凭据".to_owned()],
+            evidence: vec![],
+            needed_from_user: Some("API key".to_owned()),
+            cycle: 2,
+            confidence: 0.8,
+        });
+        assert_eq!(payload.event_type(), "recap.completed");
+        assert_eq!(
+            KnownPayload::from_type(payload.event_type(), &payload.to_value().unwrap()).unwrap(),
+            Some(payload)
+        );
+
+        let feedback = KnownPayload::RecapFeedback(RecapFeedback {
+            cycle: 1,
+            summary: "还差测试".to_owned(),
+            remaining: vec!["运行 cargo test".to_owned()],
+            reasons: vec!["没有测试输出".to_owned()],
+        });
+        assert_eq!(feedback.event_type(), "recap.feedback");
+        assert_eq!(
+            KnownPayload::from_type(feedback.event_type(), &feedback.to_value().unwrap()).unwrap(),
+            Some(feedback)
         );
     }
 }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Blora Agent contributors
+
 use super::{DaemonClient, DaemonClientError, EventPage, EventStreamMessage};
 
 use std::io::{BufRead, BufReader};
@@ -69,27 +72,47 @@ impl DaemonClient {
         self.read_event_page(session_id.as_str(), after, limit)
     }
 
+    /// Subscribe to a session's SSE stream, reconnecting from the last
+    /// delivered cursor. The stream follows discovery: when the daemon
+    /// restarts on a new ephemeral port (or rotates its token) the next
+    /// reconnect attempt adopts the new endpoint instead of hammering the old
+    /// one forever.
     pub fn subscribe_events(&self, session_id: String, after: u64) -> Receiver<EventStreamMessage> {
         let (sender, receiver) = mpsc::sync_channel(128);
-        let base_url = self.base_url.clone();
-        let bearer_token = self.bearer_token.clone();
-        let agent = self.agent.clone();
+        let client = self.clone();
         thread::spawn(move || {
             let mut cursor = after;
             loop {
-                let address = format!("{base_url}/api/sessions/{session_id}/events?after={cursor}");
+                let connection = client.connection_snapshot();
+                let address = format!(
+                    "{}/api/sessions/{session_id}/events?after={cursor}",
+                    connection.base_url
+                );
                 let mut reconnect_from_cursor = false;
                 let result = (|| -> Result<(), String> {
-                    let mut request = agent.get(&address).set("Accept", "text/event-stream");
-                    if let Some(token) = bearer_token.as_deref() {
+                    let mut request = client
+                        .agent
+                        .get(&address)
+                        .set("Accept", "text/event-stream");
+                    if let Some(token) = connection.bearer_token.as_deref() {
                         request = request.set("Authorization", &format!("Bearer {token}"));
                     }
                     let response = match request.call() {
                         Ok(response) => response,
                         Err(ureq::Error::Status(status, _)) => {
+                            // The control token rotates with every daemon
+                            // start; adopt the new one before the next retry.
+                            if status == 401 {
+                                client.try_refresh_connection();
+                            }
                             return Err(format!("SSE returned HTTP {status}"));
                         }
-                        Err(error) => return Err(error.to_string()),
+                        Err(error) => {
+                            if client.should_reconnect(&error, true) {
+                                client.try_refresh_connection();
+                            }
+                            return Err(error.to_string());
+                        }
                     };
                     let mut reader = BufReader::new(response.into_reader());
                     loop {

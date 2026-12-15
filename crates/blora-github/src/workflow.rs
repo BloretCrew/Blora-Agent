@@ -20,7 +20,7 @@ impl Default for WorkflowOptions {
         Self {
             provider: String::new(),
             model: String::new(),
-            permission: "yolo".into(),
+            permission: "auto".into(),
             mentions: mention::parse_mention_list(DEFAULT_MENTIONS),
             action_ref: "main".into(),
         }
@@ -52,7 +52,7 @@ pub fn render_workflow(opts: &WorkflowOptions) -> String {
         .join(" ||\n      ");
     let mention_value = mentions.join(",");
     let permission = if opts.permission.trim().is_empty() {
-        "yolo"
+        "auto"
     } else {
         opts.permission.trim()
     };

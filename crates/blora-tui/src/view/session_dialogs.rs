@@ -121,7 +121,7 @@ pub fn render_permission_dialog(
     theme: &Theme,
 ) -> HitMap {
     let mut hits = HitMap::default();
-    let Some(modal) = dialog_outer(area, 76, 14, dialog.fullscreen, dialog.minimized) else {
+    let Some(modal) = dialog_outer(area, 76, 16, dialog.fullscreen, dialog.minimized) else {
         return hits;
     };
     let inner = paint_dialog_frame(
@@ -141,28 +141,7 @@ pub fn render_permission_dialog(
     if dialog.minimized || inner.height == 0 {
         return hits;
     }
-    if dialog.confirm_bypass {
-        frame.render_widget(
-            Paragraph::new(if model.projection.is_some_and(|p| p.harness != blora_types::HarnessKind::Blora) {
-                i18n::tr("harness.bypass_warning", "将跳过外部 CLI 权限确认，仅在可信工作区启用。\n\ny 确认启用 · n / Esc 取消")
-            } else {
-                i18n::tr("permission.bypass.warning", "将跳过工具权限确认，仅在可信工作区启用。\n\ny 确认启用 · n / Esc 取消")
-            })
-                .wrap(ratatui::widgets::Wrap { trim: false })
-                .style(theme.fg(theme.rust)),
-            Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)),
-        );
-        frame.render_widget(
-            Paragraph::new(i18n::tr(
-                "permission.bypass.confirm_hint",
-                "y 启用 · n/Esc 取消",
-            ))
-            .style(theme.fg(theme.rust)),
-            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-        );
-        return hits;
-    }
-    let compact = inner.height < 10;
+    let compact = inner.height < 12;
     let row_height = if compact { 1 } else { 2 };
     let capacity = (inner.height.saturating_sub(2) / row_height).max(1) as usize;
     let start = dialog.selected.saturating_sub(capacity.saturating_sub(1));
@@ -197,16 +176,32 @@ pub fn render_permission_dialog(
                 current
             )
         };
+        let title = if *mode == blora_policy::PermissionMode::Yolo {
+            format!("{title} ⚠")
+        } else {
+            title
+        };
         let text = if compact {
             title
+        } else if *mode == blora_policy::PermissionMode::Yolo {
+            format!(
+                "{title}\n  {}",
+                i18n::tr(
+                    "permission.bypass.warning",
+                    "全自动会跳过工具审批；硬性拒绝、网络与沙盒限制仍生效。",
+                )
+            )
         } else {
             format!("{title}\n  {}", permission_description(*mode))
         };
-        let style = if index == dialog.selected {
-            theme.base().bg(theme.bg_select)
+        let mut style = if *mode == PermissionMode::Yolo {
+            theme.fg(theme.rust)
         } else {
             theme.base()
         };
+        if index == dialog.selected {
+            style = style.bg(theme.bg_select);
+        }
         frame.render_widget(Paragraph::new(text).style(style), rect);
         hits.permission_rows.push((rect, index));
     }
@@ -253,7 +248,7 @@ fn render_settings_body(
     hits: &mut HitMap,
 ) {
     let native_settings = i18n::tr("harness.native_settings", "Blora 原生设置");
-    let pages = ["常规", "外观", native_settings.as_str(), "Daemon"];
+    let pages = ["常规", "外观", native_settings.as_str(), "Daemon", "联网"];
     debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
     let tab_width = (tabs.width / pages.len() as u16).max(1);
     for (index, label) in pages.iter().enumerate() {
@@ -368,6 +363,7 @@ fn render_settings_body(
             ("上下文窗口".to_owned(), context_label.clone()),
             ("响应方式".to_owned(), "流式".to_owned()),
         ],
+        crate::web_settings::PAGE => dialog.web_rows(model.tick),
         _ => {
             let daemon = &dialog.daemon;
             let status = if let Some(error) = &daemon.error {
@@ -395,7 +391,12 @@ fn render_settings_body(
                     "Enter 执行".to_owned()
                 }
             };
-            vec![
+            let shadow = if daemon.permission_shadow_evaluation {
+                "开启"
+            } else {
+                "关闭"
+            };
+            let rows = vec![
                 ("Daemon 状态".to_owned(), status),
                 ("监听地址".to_owned(), endpoint),
                 ("活动运行".to_owned(), daemon.active_runs.to_string()),
@@ -404,14 +405,34 @@ fn render_settings_body(
                     "中断请求".to_owned(),
                     daemon.interrupted_requests.to_string(),
                 ),
-                ("刷新状态".to_owned(), action(5)),
-                ("重启 Daemon".to_owned(), action(6)),
-                ("停止 Daemon".to_owned(), action(7)),
-                ("强制停止（取消运行）".to_owned(), action(8)),
-            ]
+                (
+                    "影子评估（只记录）".to_owned(),
+                    format!("{} · ←/→ 标注最近记录", shadow),
+                ),
+                ("刷新状态".to_owned(), action(6)),
+                ("重启 Daemon".to_owned(), action(7)),
+                ("停止 Daemon".to_owned(), action(8)),
+                ("强制停止（取消运行）".to_owned(), action(9)),
+            ];
+            rows
         }
     };
-    debug_assert_eq!(rows.len(), crate::settings::settings_page_len(dialog.page));
+    let mut rows = rows;
+    if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
+        for record in dialog.daemon.shadow_evaluations.iter().take(3) {
+            let label = record.human_verdict.as_deref().unwrap_or("未标注");
+            rows.push((
+                format!(
+                    "影子 {} {} · 人工 {}",
+                    record.capability, record.shadow_verdict, label
+                ),
+                format!(
+                    "←/→ · {} · {}ms · v{} · {}",
+                    record.model, record.elapsed_ms, record.policy_version, record.created_at
+                ),
+            ));
+        }
+    }
     let rows_area = split_n_rows(body, rows.len() as u16);
     for (index, (label, value)) in rows.iter().enumerate() {
         let rect = rows_area[index];
@@ -446,9 +467,14 @@ fn render_settings_body(
         if selected {
             let suffix = match (dialog.page, index) {
                 (0, 0..=1) | (1, 0..=2 | 4..=9) => Some("  ‹ ›"),
+                (crate::web_settings::PAGE, 0..=4) if matches!(dialog.web_status, Some(Ok(_))) => {
+                    Some("  ‹ ›")
+                }
                 (0, 4) => Some("  Enter ↗"),
                 (2, 0..=1) if value != "默认" => Some("  ← 重置"),
-                (3, 5..=8) if dialog.daemon.available => Some("  Enter"),
+                (3, 5) if dialog.daemon.available => Some("  Enter"),
+                (3, 6..=9) if dialog.daemon.available => Some("  Enter"),
+                (3, 10..=12) if dialog.daemon.available => Some("  ←→ 标注"),
                 _ => None,
             };
             if let Some(suffix) = suffix {
@@ -458,11 +484,19 @@ fn render_settings_body(
         frame.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
         hits.settings_rows.push((rect, index));
     }
-    let hint_text = if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
+    let hint_text = if dialog.page == crate::web_settings::PAGE {
+        if dialog.web_dirty() {
+            "←→ 修改 · Enter 保存到当前工作区 · Esc 撤销"
+        } else if dialog.selected == 4 {
+            "自动模式允许将查询发给备用服务 · ←→ 修改"
+        } else {
+            "↑↓ 选择 · ←→ 修改 · Enter 保存 · Tab 切换 · Esc 返回"
+        }
+    } else if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
         if dialog.daemon_confirm.is_some() {
             "再次 Enter 确认操作 · Esc 取消"
         } else if dialog.daemon.available {
-            "↑↓ 选择 · Enter 执行 · Tab 切换分类 · Esc 返回对话"
+            "↑↓ 选择 · ←→ 切换评估标签 · Enter 执行/开关 · Tab 切换分类 · Esc 返回"
         } else {
             "Daemon 管理仅在附着 daemon 时可用 · Tab 切换分类 · Esc 返回对话"
         }
@@ -474,6 +508,56 @@ fn render_settings_body(
         Paragraph::new(format!("{}{hint_text}", " ".repeat(hint_pad))).style(theme.mute()),
         hint,
     );
+}
+
+/// Settings rendered as a page in the main conversation area instead of a modal.
+pub fn render_settings_page(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &FrameModel<'_>,
+    dialog: &SettingsDialog,
+    theme: &Theme,
+) -> HitMap {
+    let mut hits = HitMap {
+        modal: true,
+        modal_area: Some(area),
+        ..HitMap::default()
+    };
+    frame.render_widget(Block::default().style(theme.base()), area);
+    if area.width < 12 || area.height < 4 {
+        return hits;
+    }
+    let inner = Rect::new(
+        area.x.saturating_add(2),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(4),
+        area.height.saturating_sub(2),
+    );
+    let [title, gap, tabs, rule, body, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let _ = gap;
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("设置", theme.fg(theme.text).add_modifier(Modifier::BOLD)),
+            Span::styled("  ·  主对话", theme.mute()),
+        ])),
+        title,
+    );
+    frame.render_widget(
+        Paragraph::new("─".repeat(usize::from(rule.width))).style(theme.mute()),
+        rule,
+    );
+    let rows = crate::settings::settings_page_len(dialog.page) as u16;
+    let body = Rect::new(body.x, body.y, body.width, body.height.min(rows).max(1));
+    render_settings_body(frame, tabs, body, hint, model, dialog, theme, &mut hits);
+    hits
 }
 
 pub fn render_settings_dialog(

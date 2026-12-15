@@ -21,7 +21,8 @@ def check(root, locale):
     long_file = project / "long.rs"
     long_file.write_text("\n".join(f"let value_{i} = {i};" for i in range(5000)) + "\n")
     (project / "raw.bin").write_bytes(b"\x00\xff\x01")
-    env = dict(os.environ, BLORA_HOME=str(home), BLORA_PROVIDER="mock", BLORA_LOCALE=locale,
+    env = dict(os.environ, BLORA_HOME=str(home), BLORA_PROVIDER="openai", BLORA_API_KEY="test",
+               BLORA_API_BASE="http://127.0.0.1:1/v1", BLORA_MODEL="fake-model", BLORA_LOCALE=locale,
                BLORA_TRANSLATION_BASE_URL="http://127.0.0.1:1", TERM="xterm-256color")
     socket = str(root / ("editor-" + locale))
     def tmux(*args):

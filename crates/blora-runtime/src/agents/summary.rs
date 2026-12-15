@@ -5,7 +5,7 @@
 
 use blora_types::SessionId;
 
-pub(super) fn redact_credentials(
+pub(crate) fn redact_credentials(
     text: &str,
     credentials: impl IntoIterator<Item = String>,
 ) -> String {

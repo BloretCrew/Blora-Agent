@@ -61,7 +61,7 @@ mod connect_dialog;
 mod theme_dialog;
 pub use session_dialogs::render_exit_confirm_dialog;
 pub(super) use session_dialogs::{
-    render_harness_dialog, render_permission_dialog, render_settings_dialog,
+    render_harness_dialog, render_permission_dialog, render_settings_dialog, render_settings_page,
 };
 mod sidebar;
 pub(super) use session_picker::render_session_picker;
@@ -71,7 +71,9 @@ mod transcript;
 pub(crate) use crate::git_status::git_primary_action;
 pub(crate) use crate::git_status::{GitChangedFile, GitPrimaryAction};
 pub(super) use connect_dialog::render_connect_dialog;
-pub use connect_dialog::{ConnectDialog, ConnectOverviewActionId, ConnectWizardStep};
+pub use connect_dialog::{
+    ConnectDialog, ConnectOutcome, ConnectOverviewActionId, ConnectSection, ConnectWizardStep,
+};
 pub(super) use dialog_render::{
     paint_dialog_frame, render_add_provider_dialog, render_git_dialog, render_passport_dialog,
     render_provider_dialog,
@@ -90,9 +92,9 @@ pub(super) use tool_dialog::{render_tool_detail_dialog, render_tool_dialog};
 #[cfg(test)]
 use transcript::transcript_lines;
 pub(crate) use transcript::{
-    TranscriptCache, composer_placeholder, highlight_selection, render_transcript,
-    role_block_lines, spinner_line, toggle_reasoning, tool_summary_hit_rows, transcript_window,
-    welcome_lines,
+    TranscriptCache, composer_placeholder, highlight_selection, is_error_summary,
+    plain_transcript_lines, render_transcript, role_block_lines, spinner_line, toggle_reasoning,
+    tool_summary_hit_rows, transcript_window, welcome_lines,
 };
 use transcript::{highlight_spans, workspace_status};
 
@@ -346,8 +348,8 @@ mod tests {
             message_roles: true,
             scroll: 0,
             permission_mode: PermissionMode::Ask,
-            model: "mock",
-            provider: "mock",
+            model: "scripted",
+            provider: "scripted",
             mode_menu: None,
             project_picker: None,
             folder_picker: None,
@@ -493,8 +495,8 @@ mod tests {
                 message_roles: true,
                 scroll: 0,
                 permission_mode: PermissionMode::Ask,
-                model: "mock",
-                provider: "mock",
+                model: "scripted",
+                provider: "scripted",
                 mode_menu: None,
                 project_picker: None,
                 folder_picker: None,
@@ -1382,8 +1384,8 @@ mod tests {
             message_roles: true,
             scroll: 0,
             permission_mode: PermissionMode::Ask,
-            model: "mock",
-            provider: "mock",
+            model: "scripted",
+            provider: "scripted",
             mode_menu: None,
             project_picker: None,
             folder_picker: None,
@@ -1781,26 +1783,61 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_modal_uses_full_terminal_and_blocks_background() {
+    fn settings_web_page_shows_controls_and_save_target() {
+        let state = SidebarState::default();
+        let mut model = sidebar_model(&[], &state);
+        let mut dialog = SettingsDialog::new(crate::web_settings::PAGE);
+        dialog.web_session = Some(blora_types::SessionId::generate());
+        dialog.finish_web(Ok(serde_json::json!({
+            "version":1, "search":"ask", "fetch":"deny", "backend":"searxng",
+            "background":false, "fallback":false, "network":"ask", "source":"workspace",
+            "diagnostic":"测试诊断"
+        })));
+        model.settings_dialog = Some(&dialog);
+        model.dialog_stack = &[DialogId::Settings];
+        let (page, hits) = sidebar_frame(120, 30, &model);
+        let text = frame_text(&page);
+        for label in [
+            "联网搜索",
+            "先询问",
+            "网页读取",
+            "SearXNG",
+            "保存到工作区",
+            "测试诊断",
+        ] {
+            assert!(text.contains(label), "{label}: {text}");
+        }
+        let (rect, _) = hits.settings_rows[crate::web_settings::SAVE];
+        assert_eq!(
+            hits.hit(rect.x, rect.y),
+            Some(Hit::SettingsRow(crate::web_settings::SAVE))
+        );
+    }
+
+    #[test]
+    fn settings_page_uses_main_area_and_blocks_background() {
         let state = SidebarState::default();
         let mut model = sidebar_model(&[], &state);
         let dialog = SettingsDialog::new(0);
         model.settings_dialog = Some(&dialog);
         model.dialog_stack = &[DialogId::Settings];
-        let (modal, hits) = sidebar_frame(120, 30, &model);
+        let (page, hits) = sidebar_frame(120, 30, &model);
         assert!(hits.modal);
         assert_eq!(hits.hit(2, 3), None);
         assert!(hits.sidebar.is_none());
         let rect = hits.modal_area.unwrap();
-        assert!((i32::from(rect.x) * 2 + i32::from(rect.width) - 120).abs() <= 2);
+        // The page fills the conversation area instead of a centered 76-column dialog.
+        assert!(rect.width > 76);
+        assert!(rect.height > 18);
         assert!(!hits.settings_tabs.is_empty());
         assert!(!hits.settings_rows.is_empty());
         model.settings_dialog = None;
         model.dialog_stack = &[];
         let (base, base_hits) = sidebar_frame(120, 30, &model);
+        let sample = (rect.x + 2, rect.y + 1);
         assert_ne!(
-            modal.backend().buffer()[(2, 3)].fg,
-            base.backend().buffer()[(2, 3)].fg
+            page.backend().buffer()[sample].symbol(),
+            base.backend().buffer()[sample].symbol()
         );
         let mut state = SidebarState::default();
         assert!(!state.scroll(&hits, 2, 10, false));
@@ -2095,6 +2132,109 @@ mod tests {
     }
 
     #[test]
+    fn run_failure_summary_renders_red_wrapped_and_copiable() {
+        let error = "run failed: provider error: HTTP 401 · 模型请求被拒绝，请检查 API Key 或额度，详情见服务日志";
+        let projection = {
+            let mut p = SessionProjection::new();
+            p.transcript.push(TranscriptItem::User {
+                text: "测试请求".to_owned(),
+                event_id: blora_types::EventId::generate(),
+                attachments: Vec::new(),
+            });
+            p.transcript.push(TranscriptItem::System {
+                summary: error.to_owned(),
+                event_id: blora_types::EventId::generate(),
+            });
+            p.transcript.push(TranscriptItem::System {
+                summary: "task completed: ok".to_owned(),
+                event_id: blora_types::EventId::generate(),
+            });
+            p
+        };
+        let theme = Theme::dark();
+        let rendered = transcript_lines(&projection, None, false, true, 48, "you", &theme);
+        // Wrapped error occupies several rows; the trailing detail must be
+        // visible instead of clipped off the edge. Joining without newlines
+        // merges the wrapped continuation rows.
+        // Drop the 2-space gutter spans before joining continuation rows.
+        let joined: String = rendered
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+                    .trim_start()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(joined.contains("详情见服务日志"), "{joined}");
+        // Every error row is painted with the theme's error color. Rows are
+        // located by the rendered error start index rather than by text
+        // fragments, so wrapped continuation rows are all covered.
+        let plain = crate::view::plain_transcript_lines(&rendered.lines);
+        let error_start = plain
+            .iter()
+            .position(|line| line.trim_start().starts_with("run failed:"))
+            .expect("error start row");
+        let error_end = plain
+            .iter()
+            .position(|line| line.contains("task completed"))
+            .expect("non-error row after the error");
+        assert!(error_end > error_start, "{plain:?}");
+        for line in &rendered.lines[error_start..error_end - 1] {
+            assert!(
+                line.spans
+                    .iter()
+                    .any(|span| span.style.fg == Some(theme.rust)),
+                "error row must be red: {line:?}"
+            );
+        }
+        // The non-error summary following it stays muted.
+        let note = rendered
+            .lines
+            .iter()
+            .find(|line| line.to_string().contains("task completed"))
+            .expect("note row");
+        assert!(
+            note.spans
+                .iter()
+                .all(|span| span.style.fg != Some(theme.rust)),
+            "non-error row must not be red: {note:?}"
+        );
+        // The copy source is the same wrapped rendered rows: joining the
+        // gutter-trimmed error rows without newlines restores the full
+        // error text, and a cell-wise drag over those rows copies it whole.
+        let copied = crate::selection::copied_text(&rendered.lines);
+        let rejoined: String = copied[error_start..error_end - 1]
+            .iter()
+            .map(|line| line.trim_start())
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(rejoined, error, "{copied:?}");
+        let selected = crate::selection::selected_text(
+            &copied,
+            Rect::new(0, 0, 48, 20),
+            crate::selection::Selection {
+                start: (0, error_start as u16),
+                end: (48, (error_end - 2) as u16),
+            },
+            0,
+            0,
+        );
+        // Wrapping splits words across rows, so the copied selection keeps
+        // row breaks. Removing them restores the complete error message.
+        let selected_joined: String = selected
+            .lines()
+            .map(|line| line.trim_start())
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(selected_joined, error, "{selected:?}");
+    }
+
+    #[test]
     fn imagine_transcript_lists_saved_images_and_failures() {
         let mut projection = SessionProjection::new();
         projection.session = Some(blora_session::SessionRecord {
@@ -2254,7 +2394,7 @@ mod tests {
         .unwrap();
         projection.apply(&event).unwrap();
         for width in [20, 80] {
-            let theme = Theme::current();
+            let theme = Theme::dark();
             let mut cache = TranscriptCache::default();
             cache.ensure(
                 &projection,
@@ -2366,6 +2506,39 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_and_tools_fold_into_one_activity_line() {
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::Reasoning {
+            text: "先看看项目结构".to_owned(),
+            event_id: blora_types::EventId::generate(),
+        });
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "search".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: Some("{\"pattern\":\"foo\"}".to_owned()),
+            output: None,
+            call_id: None,
+            attachments: Vec::new(),
+        });
+        let area = Rect::new(0, 0, 78, 8);
+        let rendered =
+            transcript_lines(&projection, None, false, true, 78, "you", &Theme::current());
+        let text = rendered
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(rendered.lines.len(), 1, "{text}");
+        assert!(text.contains("搜索了 1 次"), "{text}");
+        assert!(text.contains("思考过程 7 字"), "{text}");
+        let rows = tool_summary_hit_rows(&rendered.marks, rendered.lines.len(), area, 0);
+        assert_eq!(rows.len(), 1, "{text}");
+        assert_eq!(rows[0].1, vec![1]);
+    }
+
+    #[test]
     fn transcript_cache_keeps_layout_until_content_inputs_change() {
         let mut projection = SessionProjection::new();
         projection.transcript.push(TranscriptItem::User {
@@ -2406,12 +2579,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let backend = TestBackend::new(area.width, area.height);
         let mut terminal = Terminal::new(backend).unwrap();
-        let dialog = ToolDialog {
-            tools: Vec::new(),
-            scroll: 0,
-            fullscreen: false,
-            minimized: false,
-        };
+        let dialog = ToolDialog::new(Vec::new());
         let mut hits = HitMap::default();
         terminal
             .draw(|frame| {
@@ -2430,6 +2598,76 @@ mod tests {
             hits.tool_summary_rows.push((rect, vec![0]));
             assert_eq!(hits.hit(rect.x, rect.y), Some(expected));
         }
+    }
+
+    #[test]
+    fn tool_dialog_renders_selection_status_and_argument_preview() {
+        let area = Rect::new(0, 0, 90, 24);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let dialog = ToolDialog::new(vec![
+            ToolCallDetail {
+                name: "read_file".to_owned(),
+                status: "completed".to_owned(),
+                arguments: Some(r#"{"path":"crates/blora-tui/src/lib.rs"}"#.to_owned()),
+                output: None,
+            },
+            ToolCallDetail {
+                name: "shell".to_owned(),
+                status: "failed".to_owned(),
+                arguments: Some(r#"{"command":"cargo test"}"#.to_owned()),
+                output: None,
+            },
+        ]);
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| {
+                hits = render_tool_dialog(frame, area, &dialog, None, &Theme::current());
+            })
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(text.contains("详细工具调用"), "{text}");
+        assert!(text.contains("▸"), "{text}");
+        assert!(text.contains("✓"), "{text}");
+        assert!(text.contains("读取文件"), "{text}");
+        assert!(text.contains("已完成"), "{text}");
+        assert!(text.contains("crates/blora-tui/src/lib.rs"), "{text}");
+        assert!(text.contains("✕"), "{text}");
+        assert!(text.contains("执行命令"), "{text}");
+        assert!(text.contains("失败"), "{text}");
+        assert!(text.contains("cargo test"), "{text}");
+        assert!(text.contains("Enter 查看详情"), "{text}");
+        assert_eq!(hits.tool_detail_rows.len(), 2);
+        assert!(
+            hits.tool_detail_rows
+                .iter()
+                .all(|(rect, _)| rect.height == 2)
+        );
+    }
+
+    #[test]
+    fn tool_detail_dialog_renders_status_and_missing_output_placeholder() {
+        let area = Rect::new(0, 0, 90, 24);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let dialog = ToolDetailDialog::new(ToolCallDetail {
+            name: "shell".to_owned(),
+            status: "failed".to_owned(),
+            arguments: Some(r#"{"command":"false"}"#.to_owned()),
+            output: None,
+        });
+        terminal
+            .draw(|frame| {
+                render_tool_detail_dialog(frame, area, &dialog, None, &Theme::current());
+            })
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(text.contains("工具调用详情"), "{text}");
+        assert!(text.contains("✕ 失败"), "{text}");
+        assert!(text.contains("命令"), "{text}");
+        assert!(text.contains("false"), "{text}");
+        assert!(text.contains("（暂无输出）"), "{text}");
+        assert!(text.contains("Esc 返回"), "{text}");
     }
 
     #[test]
@@ -2665,6 +2903,129 @@ mod tests {
             assert_eq!(hits.hit(rect.x, rect.y), Some(Hit::ProviderModelRow(29)));
             assert!(lines.iter().any(|line| line.contains('…')));
         }
+    }
+
+    fn sample_crewrouter_dialog() -> ProviderDialog {
+        let mut dialog = sample_provider_dialog();
+        dialog.options = vec![ProviderOption {
+            id: "crewrouter".to_owned(),
+            display: "CrewRouter".to_owned(),
+            hint: "https://router.example".to_owned(),
+            available: true,
+            models: Vec::new(),
+        }];
+        dialog.selected = 0;
+        dialog.crew_library = Some(
+            serde_json::from_value(serde_json::json!({
+                "teams": [
+                    {"id":"alpha","name":"Alpha","description":"","is_personal":true,"is_default":true,"providers":[
+                        {"id":"openai","name":"OpenAI","notes":"","enabled":true,"hidden":false,"model_count":3,"visible_model_count":3,"tags":["fast"],"models":[
+                            {"id":"gpt-one","name":"GPT One","alias":"gpt-one","provider_id":"openai","provider_name":"OpenAI","team_id":"alpha","team_name":"Alpha","series":"balanced","description":"general model","input_price":0.5,"output_price":1.5,"test_ok":true,"test_latency_ms":120,"test_tokens_per_second":42.5,"is_hidden":false,"is_starred":true,"provider_enabled":true},
+                            {"id":"gpt-two","name":"GPT Two","alias":"","provider_id":"openai","provider_name":"OpenAI","team_id":"alpha","team_name":"Alpha","series":"reasoning","description":"","input_price":2.0,"output_price":8.0,"test_ok":null,"is_hidden":false,"is_starred":false,"provider_enabled":true},
+                            {"id":"gpt-deep","name":"GPT Deep","alias":"gpt-deep","provider_id":"openai","provider_name":"OpenAI","team_id":"alpha","team_name":"Alpha","series":"cheap","description":"","input_price":0.1,"output_price":0.2,"test_ok":null,"is_hidden":false,"is_starred":false,"provider_enabled":true}
+                        ],"models_loaded":true}
+                    ]},
+                    {"id":"beta","name":"Beta","description":"","is_personal":false,"is_default":false,"providers":[]}
+                ],
+                "starred_models": [], "total_models": 3
+            }))
+            .unwrap(),
+        );
+        dialog.crew_nav = CrewNav::Teams;
+        dialog
+    }
+
+    #[test]
+    fn crewrouter_picker_renders_one_stage_with_breadcrumb_and_team_hits() {
+        let dialog = sample_crewrouter_dialog();
+        let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+        let text = lines.iter().map(|line| flatten(line)).collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line.contains("CrewRouter·选择Team")));
+        assert!(text.iter().any(|line| line.contains("Alpha")));
+        assert!(text.iter().any(|line| line.contains("Beta")));
+        assert!(text.iter().any(|line| line.contains("个人")));
+        assert!(
+            text.iter().all(|line| !line.contains("BloretPassPort")),
+            "the provider column must not compete with the CrewRouter stage"
+        );
+        assert!(hits.provider_rows.is_empty());
+        assert_eq!(hits.crew_team_rows.len(), 2);
+        for (rect, index) in &hits.crew_team_rows {
+            assert_eq!(hits.hit(rect.x, rect.y), Some(Hit::CrewTeamRow(*index)));
+        }
+    }
+
+    #[test]
+    fn crewrouter_model_stage_shows_filter_details_and_filtered_hits() {
+        let mut dialog = sample_crewrouter_dialog();
+        dialog.crew_nav = CrewNav::Models;
+        let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+        let text = lines.iter().map(|line| flatten(line)).collect::<Vec<_>>();
+        assert!(
+            text.iter()
+                .any(|line| line.contains("CrewRouter›Alpha›OpenAI›选择模型"))
+        );
+        assert!(text.iter().any(|line| line.contains("筛选")));
+        assert!(text.iter().any(|line| line.contains("gpt-one")));
+        assert!(text.iter().any(|line| line.contains("gpt-two")));
+        assert!(text.iter().any(|line| line.contains("gpt-deep")));
+        assert!(
+            text.iter()
+                .all(|line| !line.contains("gpt-deep · gpt-deep"))
+        );
+        assert!(text.iter().any(|line| line.contains("$0.5")));
+        assert!(text.iter().any(|line| line.contains("42.5t/s")));
+        assert_eq!(hits.crew_model_rows.len(), 3);
+        assert_eq!(
+            hits.hit(hits.crew_model_rows[0].0.x, hits.crew_model_rows[0].0.y),
+            Some(Hit::ProviderModelRow(0))
+        );
+
+        dialog.crew_filter = "two".to_owned();
+        let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+        let text = lines.iter().map(|line| flatten(line)).collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line.contains("gpt-two")));
+        assert!(text.iter().all(|line| !line.contains("gpt-one")));
+        assert_eq!(hits.crew_model_rows.len(), 1);
+    }
+
+    #[test]
+    fn crewrouter_picker_exposes_clickable_back_control_after_team_stage() {
+        let mut dialog = sample_crewrouter_dialog();
+        let (_, team_hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+        assert!(team_hits.crew_back.is_none());
+
+        for nav in [CrewNav::Providers, CrewNav::Models] {
+            dialog.crew_nav = nav;
+            let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+            let back = hits.crew_back.expect("back control is clickable");
+            assert_eq!(hits.hit(back.x, back.y), Some(Hit::CrewBack));
+            assert!(
+                lines.iter().any(|line| flatten(line).contains("返回")),
+                "back label is rendered"
+            );
+        }
+    }
+
+    #[test]
+    fn crewrouter_confirmation_exposes_clickable_confirm_and_cancel() {
+        let mut dialog = sample_crewrouter_dialog();
+        dialog.crew_nav = CrewNav::Models;
+        dialog.confirmation = Some(RoutingConfirmation {
+            model_id: "gpt-one".to_owned(),
+            queue: vec!["gpt-one".to_owned(), "gpt-two".to_owned()],
+            key_name: "work".to_owned(),
+            key_id: "key-1".to_owned(),
+            harness: None,
+        });
+        let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
+        let confirm = hits.provider_confirm.expect("confirm button is clickable");
+        let cancel = hits.provider_cancel.expect("cancel button is clickable");
+        assert_eq!(hits.hit(confirm.x, confirm.y), Some(Hit::ProviderConfirm));
+        assert_eq!(hits.hit(cancel.x, cancel.y), Some(Hit::ProviderCancel));
+        let text = lines.iter().map(|line| flatten(line)).collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line.contains("确认更新")));
+        assert!(text.iter().any(|line| line.contains("取消")));
     }
 
     #[test]
@@ -3280,7 +3641,7 @@ mod tests {
             let label: String = (send.x..send.right())
                 .map(|x| terminal.backend().buffer()[(x, send.y)].symbol())
                 .collect();
-            assert!(label.contains("排") || label.contains("queue"), "{label}");
+            assert!(label.contains("引") || label.contains("steer"), "{label}");
             assert!(matches!(
                 hits.hit(send.x, send.y),
                 Some(Hit::Hint(HintAction::Send))

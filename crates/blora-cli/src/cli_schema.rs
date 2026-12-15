@@ -23,6 +23,8 @@ use crate::{
 )]
 pub(crate) struct Cli {
     /// Override Blora home directory (default: $BLORA_HOME or ~/.blora).
+    /// A non-default home does not auto-connect the shared connector unless
+    /// BLORA_CONNECTOR_CONFIG is set explicitly.
     #[arg(long, global = true, env = "BLORA_HOME")]
     pub(crate) home: Option<PathBuf>,
     /// Workspace for TUI or Web (default: current directory).
@@ -48,27 +50,48 @@ pub(crate) struct Cli {
     /// Existing session for `--print` (`ses_…`). Omit to create one.
     #[arg(long)]
     pub(crate) session: Option<String>,
-    /// Permission mode for `--print`: default, acceptEdits, plan, or bypassPermissions.
+    /// Permission mode for `--print`: auto (default), acceptEdits, default, plan, or bypassPermissions. Overrides --yes.
     #[arg(long, value_parser = parse_permission)]
     pub(crate) permission: Option<PermissionMode>,
-    /// Same as `--permission bypassPermissions` for `--print`.
+    /// Explicitly request full-auto permissions (`--permission bypassPermissions`) for `--print`.
     #[arg(long)]
     pub(crate) yes: bool,
-    /// Force the mock provider for `--print`.
-    #[arg(long)]
-    pub(crate) mock: bool,
     /// Model override for `--print`.
     #[arg(long)]
     pub(crate) model: Option<String>,
-    /// Provider for `--print`: openai, responses, anthropic, or mock.
+    /// Provider for `--print`: openai, responses, anthropic, or a saved provider.
     #[arg(long)]
     pub(crate) provider: Option<String>,
+    /// Enable the completion review for this run.
+    #[arg(long, global = true, conflicts_with = "no_recap")]
+    pub(crate) recap: bool,
+    /// Disable the completion review for this run.
+    #[arg(long = "no-recap", global = true, conflicts_with = "recap")]
+    pub(crate) no_recap: bool,
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
 }
 
+impl Cli {
+    /// Per-run completion-review override from `--recap` / `--no-recap`.
+    pub(crate) fn recap_option(&self) -> Option<bool> {
+        if self.recap {
+            Some(true)
+        } else if self.no_recap {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
+    /// Inspect or edit deterministic permission rules in the user config.
+    Permissions {
+        #[command(subcommand)]
+        command: PermissionCommands,
+    },
     /// Print license information.
     License,
     /// Session commands.
@@ -83,19 +106,16 @@ pub(crate) enum Commands {
         session: String,
         /// User prompt.
         prompt: String,
-        /// Force the mock provider.
-        #[arg(long)]
-        mock: bool,
-        /// Auto-approve write_file and shell (same as `--permission bypassPermissions`).
+        /// Explicitly request full-auto permissions (same as `--permission bypassPermissions`).
         #[arg(long)]
         yes: bool,
-        /// Permission mode: default, acceptEdits, plan, or bypassPermissions. Overrides --yes.
+        /// Permission mode: auto (default), acceptEdits, default, plan, or bypassPermissions. Overrides --yes.
         #[arg(long, value_parser = parse_permission)]
         permission: Option<PermissionMode>,
         /// Model name override.
         #[arg(long)]
         model: Option<String>,
-        /// Provider: openai, responses, anthropic, or mock.
+        /// Provider: openai, responses, anthropic, or a saved provider.
         #[arg(long)]
         provider: Option<String>,
         /// Run tools in a detached git worktree.
@@ -192,4 +212,132 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: GithubCommands,
     },
+    /// Connect CrewRouter: one login enables model calls and remote access.
+    Connect {
+        #[command(subcommand)]
+        command: ConnectCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PermissionCommands {
+    /// List configured rules.
+    List,
+    /// Add an allow, ask, or deny rule for a tool, command, path, or domain.
+    Add {
+        effect: String,
+        kind: String,
+        pattern: String,
+    },
+    /// Remove a rule by its zero-based list index.
+    Remove { index: usize },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ConnectCommands {
+    /// Sign in with a device code; configures model calls and the remote connector.
+    Login {
+        /// CrewRouter origin (default: current connection or https://crewrouter.com).
+        #[arg(long)]
+        server: Option<String>,
+        /// Connector display name (default: hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// Only authorize model access, without the remote connector.
+        #[arg(long)]
+        model_only: bool,
+    },
+    /// Show model and remote connection status.
+    Status,
+    /// Reconnect the daemon-managed connector.
+    Start,
+    /// Take the remote connection offline, keeping credentials.
+    Stop,
+    /// Revoke the connector and delete both local configs.
+    Logout,
+    /// Pair with a one-time code (deprecated; prefer `login`).
+    Pair {
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        code: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::{Cli, Commands, ConnectCommands};
+    use clap::Parser;
+
+    #[test]
+    fn parses_connect_login_flags() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "connect",
+            "login",
+            "--server",
+            "https://crew.example.com",
+            "--name",
+            "box",
+            "--model-only",
+        ])
+        .unwrap();
+        let Some(Commands::Connect {
+            command:
+                ConnectCommands::Login {
+                    server,
+                    name,
+                    model_only,
+                },
+        }) = cli.command
+        else {
+            panic!("expected connect login");
+        };
+        assert_eq!(server.as_deref(), Some("https://crew.example.com"));
+        assert_eq!(name.as_deref(), Some("box"));
+        assert!(model_only);
+    }
+
+    #[test]
+    fn parses_connect_lifecycle_commands() {
+        for text in ["status", "start", "stop", "logout"] {
+            let cli = Cli::try_parse_from(["blora", "connect", text]).unwrap();
+            assert!(matches!(cli.command, Some(Commands::Connect { .. })));
+        }
+        let cli = Cli::try_parse_from([
+            "blora",
+            "connect",
+            "pair",
+            "--server",
+            "https://crew.example.com",
+            "--code",
+            "123456",
+        ])
+        .unwrap();
+        let Some(Commands::Connect {
+            command: ConnectCommands::Pair { code, .. },
+        }) = cli.command
+        else {
+            panic!("expected connect pair");
+        };
+        assert_eq!(code, "123456");
+    }
+
+    #[test]
+    fn connect_pair_requires_code() {
+        assert!(Cli::try_parse_from(["blora", "connect", "pair"]).is_err());
+    }
+
+    #[test]
+    fn recap_flags_are_per_run_overrides() {
+        let cli = Cli::try_parse_from(["blora", "--recap"]).unwrap();
+        assert_eq!(cli.recap_option(), Some(true));
+        let cli = Cli::try_parse_from(["blora", "--no-recap"]).unwrap();
+        assert_eq!(cli.recap_option(), Some(false));
+        let cli = Cli::try_parse_from(["blora"]).unwrap();
+        assert_eq!(cli.recap_option(), None);
+        assert!(Cli::try_parse_from(["blora", "--recap", "--no-recap"]).is_err());
+    }
 }

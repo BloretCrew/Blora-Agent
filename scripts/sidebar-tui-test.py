@@ -17,7 +17,8 @@ def check_locale(root, locale):
     other = root / "project-two"
     workspace.mkdir(exist_ok=True)
     other.mkdir(exist_ok=True)
-    env = dict(os.environ, BLORA_HOME=str(home), BLORA_PROVIDER="mock",
+    env = dict(os.environ, BLORA_HOME=str(home), BLORA_PROVIDER="openai", BLORA_API_KEY="test",
+               BLORA_API_BASE="http://127.0.0.1:1/v1", BLORA_MODEL="fake-model",
                BLORA_LOCALE=locale, BLORA_TRANSLATION_BASE_URL="http://127.0.0.1:1")
     for path, title in [(other, "Other project"), (workspace, "First conversation"),
                         (workspace, "Second conversation")]:

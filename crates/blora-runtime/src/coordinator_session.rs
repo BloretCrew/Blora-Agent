@@ -35,6 +35,25 @@ impl Runtime {
         )
     }
 
+    pub fn list_workspaces(&self) -> Result<Vec<blora_storage::WorkspaceRecord>> {
+        self.store.list_workspaces()
+    }
+
+    pub fn add_workspace(&self, path: &str) -> Result<()> {
+        self.store.add_workspace(path, chrono::Utc::now())
+    }
+
+    /// The permission mode the next run will use for this session.
+    pub fn session_permission_setting(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<PermissionMode>> {
+        Ok(self
+            .store
+            .get_session_setting(session_id, "permission_mode")?
+            .and_then(|value| PermissionMode::parse(&value)))
+    }
+
     /// Persist a permission-mode switch for the session.
     pub fn set_permission_mode(
         &self,
@@ -46,9 +65,13 @@ impl Runtime {
             .store
             .get_session_setting(session_id, "permission_mode")?
             .and_then(|value| PermissionMode::parse(&value))
-            .unwrap_or(PermissionMode::Ask);
+            .unwrap_or(PermissionMode::default());
         if from == to {
             return Ok(());
+        }
+        if to == PermissionMode::Plan {
+            self.store
+                .set_session_setting(session_id, "permission.before_plan", from.as_str())?;
         }
         self.store
             .set_session_setting(session_id, "permission_mode", to.as_str())?;

@@ -65,12 +65,11 @@ pub(super) fn enter_plan_mode() -> ToolSpec {
 pub(super) fn exit_plan_mode() -> ToolSpec {
     ToolSpec {
         name: "exit_plan_mode",
-        description: "Write the plan to .blora/plan.md and leave plan mode. In interactive runs this asks for approval; non-interactive runs must pass approve=true.",
+        description: "Submit the plan to .blora/plan.md. Only human approval can restore execution; unattended runs stay in plan mode.",
         parameters: json!({
             "type": "object",
             "properties": {
-                "plan": {"type": "string", "description": "Full Markdown plan"},
-                "approve": {"type": "boolean", "description": "Required for non-interactive runs"}
+                "plan": {"type": "string", "description": "Full Markdown plan"}
             },
             "required": ["plan"]
         }),

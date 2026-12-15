@@ -191,6 +191,48 @@ impl Default for ContextConfig {
     }
 }
 
+/// When the runtime should run the completion-review gate before finishing a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecapMode {
+    /// Disabled.
+    #[default]
+    Off,
+    /// Only runs that performed tool work (the default when enabled).
+    Work,
+    /// Every run, including tool-free answers.
+    Always,
+}
+
+impl RecapMode {
+    #[must_use]
+    pub fn from_env() -> Self {
+        let Ok(value) = std::env::var("BLORA_RECAP") else {
+            return Self::Off;
+        };
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" | "no" | "disabled" => Self::Off,
+            "always" | "all" | "every" => Self::Always,
+            "1" | "on" | "true" | "yes" | "work" | "auto" => Self::Work,
+            _ => Self::Off,
+        }
+    }
+
+    #[must_use]
+    pub fn enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Generated interfaces stay off until a host asks for them.
+fn intelligent_ui_from_env() -> bool {
+    std::env::var("BLORA_INTELLIGENT_UI").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
 /// Feature switches for optional subsystems.
 #[derive(Clone, Debug)]
 pub struct Features {
@@ -208,6 +250,9 @@ pub struct Features {
     pub external_harness: bool,
     pub auto_title: bool,
     pub auto_compact: bool,
+    pub recap: RecapMode,
+    /// Let the model publish generated interfaces with `present_ui`.
+    pub intelligent_ui: bool,
 }
 
 impl Default for Features {
@@ -227,6 +272,8 @@ impl Default for Features {
             external_harness: true,
             auto_title: true,
             auto_compact: true,
+            recap: RecapMode::Off,
+            intelligent_ui: false,
         }
     }
 }
@@ -245,6 +292,14 @@ pub struct Limits {
     pub max_running_subagents: u32,
     /// Maximum parent-facing characters retained per subagent summary.
     pub max_subagent_summary_chars: usize,
+    /// Maximum incomplete-review continuation cycles per run.
+    pub recap_max_cycles: u32,
+    /// Maximum model turns for one internal review.
+    pub recap_max_turns: u32,
+    /// Maximum characters of the recap packet sent to the reviewer.
+    pub recap_max_packet_chars: usize,
+    /// Wall-clock timeout for one internal review.
+    pub recap_timeout_secs: u64,
 }
 
 impl Default for Limits {
@@ -258,6 +313,10 @@ impl Default for Limits {
             max_tool_result_chars: None,
             max_running_subagents: 8,
             max_subagent_summary_chars: 6_000,
+            recap_max_cycles: 2,
+            recap_max_turns: 3,
+            recap_max_packet_chars: 48_000,
+            recap_timeout_secs: 90,
         }
     }
 }
@@ -294,6 +353,32 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// Files that may provide explicit permissions. User rules load before
+    /// project rules, with conflicts resolved by deny > ask > allow.
+    #[must_use]
+    pub fn permission_rule_paths(&self, workspace: &std::path::Path) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(home) = self.home_directory() {
+            paths.push(home.join("permissions.json"));
+        }
+        paths.push(workspace.join(".blora").join("permissions.json"));
+        paths
+    }
+
+    #[must_use]
+    pub fn home_directory(&self) -> Option<PathBuf> {
+        match &self.home {
+            HomeMode::Disabled => None,
+            HomeMode::Explicit(path) => Some(path.clone()),
+            HomeMode::EnvironmentDefault if self.inherit_env => std::env::var_os("BLORA_HOME")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".blora"))
+                }),
+            HomeMode::EnvironmentDefault => None,
+        }
+    }
+
     /// Historical behavior: exactly what the CLI, TUI, and web server do.
     #[must_use]
     pub fn legacy() -> Self {
@@ -320,7 +405,11 @@ impl RuntimeConfig {
             callbacks: CallbackConfig::default(),
             tool_services: ToolServices::legacy(),
             web_profile_lock: false,
-            features: Features::default(),
+            features: Features {
+                recap: RecapMode::from_env(),
+                intelligent_ui: intelligent_ui_from_env(),
+                ..Features::default()
+            },
         }
     }
 
@@ -376,6 +465,8 @@ impl RuntimeConfig {
                 external_harness: false,
                 auto_title: false,
                 auto_compact: true,
+                recap: RecapMode::Off,
+                intelligent_ui: false,
             },
         }
     }

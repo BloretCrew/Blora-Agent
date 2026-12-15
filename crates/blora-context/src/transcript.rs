@@ -67,6 +67,8 @@ pub fn compile_transcript_with_resolver(
     let mut messages = Vec::new();
     let mut assistant_text = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
+    // Dispatch repeats the model's declarations, even after the first result flushes the batch.
+    let mut outstanding = std::collections::HashSet::new();
 
     let flush_assistant = |messages: &mut Vec<ChatMessage>,
                            assistant_text: &mut String,
@@ -90,7 +92,9 @@ pub fn compile_transcript_with_resolver(
             continue;
         };
         match payload {
+            KnownPayload::ModelRequested(_) => outstanding.clear(),
             KnownPayload::UserInput(input) => {
+                outstanding.clear();
                 flush_assistant(&mut messages, &mut assistant_text, &mut tool_calls);
                 let text = user_input_with_context(event, &input.text);
                 messages.push(message_with_attachments(
@@ -107,6 +111,13 @@ pub fn compile_transcript_with_resolver(
                 }
             }
             KnownPayload::ToolRequested(requested) => {
+                if let Some(id) = requested.call_id.as_ref().filter(|id| !id.is_empty()) {
+                    if !outstanding.insert(id.clone())
+                        && !tool_calls.iter().any(|call| &call.id == id)
+                    {
+                        continue;
+                    }
+                }
                 let call = ToolCall {
                     id: requested
                         .call_id
@@ -126,6 +137,7 @@ pub fn compile_transcript_with_resolver(
             KnownPayload::ToolOutput(output) => {
                 flush_assistant(&mut messages, &mut assistant_text, &mut tool_calls);
                 let call_id = output.call_id.unwrap_or_default();
+                outstanding.remove(&call_id);
                 messages.push(message_with_attachments(
                     "tool",
                     output.text,
@@ -136,11 +148,43 @@ pub fn compile_transcript_with_resolver(
                     message.tool_call_id = Some(call_id);
                 }
             }
+            KnownPayload::RecapFeedback(feedback) => {
+                flush_assistant(&mut messages, &mut assistant_text, &mut tool_calls);
+                messages.push(ChatMessage::text("user", recap_feedback_text(&feedback)));
+            }
             _ => {}
         }
     }
     flush_assistant(&mut messages, &mut assistant_text, &mut tool_calls);
     Ok(messages)
+}
+
+fn recap_feedback_text(feedback: &blora_events::RecapFeedback) -> String {
+    let mut text = format!(
+        "[recap] 完成度复核未通过（第 {} 次）。请继续完成以下工作：\n",
+        feedback.cycle.max(1)
+    );
+    if feedback.remaining.is_empty() {
+        text.push_str("- 继续推进尚未完成的工作\n");
+    } else {
+        for item in &feedback.remaining {
+            text.push_str("- ");
+            text.push_str(item.trim());
+            text.push('\n');
+        }
+    }
+    if !feedback.reasons.is_empty() {
+        text.push_str("\n复核意见：");
+        text.push_str(&feedback.reasons.join("；"));
+        text.push('\n');
+    }
+    if !feedback.summary.trim().is_empty() {
+        text.push_str("\n总结：");
+        text.push_str(feedback.summary.trim());
+        text.push('\n');
+    }
+    text.push_str("\n不要重复已经完成的工作。完成上述工作后再次收尾，运行时将重新复核。");
+    text
 }
 
 fn message_with_attachments(

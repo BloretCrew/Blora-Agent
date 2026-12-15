@@ -59,6 +59,13 @@ pub fn incomplete_stream(what: &str) -> BloraError {
     BloraError::provider(format!("stream ended before {what}"))
 }
 
+/// An I/O failure while reading a response stream is a transport problem and
+/// should let the retry layer try the request again.
+#[must_use]
+pub fn stream_read_error(err: std::io::Error) -> BloraError {
+    BloraError::provider(format!("transport: {err}"))
+}
+
 /// Default output budget for a single completion.
 #[must_use]
 pub fn max_output_tokens() -> u32 {

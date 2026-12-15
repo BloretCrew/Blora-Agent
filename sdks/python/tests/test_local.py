@@ -100,7 +100,7 @@ class LocalDaemonTests(unittest.TestCase):
         self.assertIsInstance(agent, DaemonAgent)
         session = agent.open_session("ses_1")
         run = session.run("hello", request_id="req-1")
-        self.assertEqual(self.server.last_run, {"request_id": "req-1", "prompt": "hello", "mock": False})
+        self.assertEqual(self.server.last_run, {"request_id": "req-1", "prompt": "hello"})
         self.assertEqual(run.wait(timeout=1)["run_id"], "run_1")
         self.assertEqual(session.run_by_request_id("req-1").status()["status"], "succeeded")
         events = iter(session.events())
@@ -125,7 +125,7 @@ class LocalDaemonTests(unittest.TestCase):
             self.assertEqual(agent.resolve_approval("approval-1", False), {"allow": False})
             self.assertEqual(session.answer_input("question-1", None), {"request_id": "question-1", "answer": None})
             self.assertEqual(session.cancel_active_run(), {})
-            with self.assertRaisesRegex(BloraError, "mock runs"):
+            with self.assertRaises(TypeError):
                 session.run("hello", mock=True)
 
     def test_redirect_and_sse_http_errors_do_not_retry(self):
@@ -142,6 +142,27 @@ class LocalDaemonTests(unittest.TestCase):
                 agent.open_session("large")
 
 
+class _FakeModelHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        body = (
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"scripted reply\"},"
+            "\"finish_reason\":null}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],"
+            "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n"
+            "data: [DONE]\n\n"
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 @unittest.skipUnless(os.environ.get("BLORA_BIN") and os.name != "nt", "requires a native Blora daemon")
 class NativeDaemonTests(unittest.TestCase):
     def test_python_attaches_and_replays_real_daemon_events(self):
@@ -150,9 +171,19 @@ class NativeDaemonTests(unittest.TestCase):
             home = root / "home"
             workspace = root / "workspace"
             workspace.mkdir()
+            model_server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeModelHandler)
+            model_thread = threading.Thread(target=model_server.serve_forever, daemon=True)
+            model_thread.start()
+            env = os.environ.copy()
+            env.update({
+                "BLORA_PROVIDER": "openai",
+                "BLORA_API_BASE": f"http://127.0.0.1:{model_server.server_port}/v1",
+                "BLORA_API_KEY": "sdk-test-key",
+                "BLORA_MODEL": "sdk-test-model",
+            })
             command = [os.environ["BLORA_BIN"], "--home", str(home), "--workspace", str(workspace),
                        "daemon", "start", "--bind", "127.0.0.1:0"]
-            daemon = subprocess.Popen(command, stdout=subprocess.DEVNULL)
+            daemon = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL)
             try:
                 deadline = time.monotonic() + 8
                 while True:
@@ -167,7 +198,7 @@ class NativeDaemonTests(unittest.TestCase):
                         time.sleep(0.05)
                 with agent:
                     session = agent.create_session(title="Python conformance")
-                    request = session.run("hello", mock=True)
+                    request = session.run("hello")
                     self.assertEqual(request.wait(timeout=5)["status"], "succeeded")
                     stream = session.events()
                     try:
@@ -188,6 +219,9 @@ class NativeDaemonTests(unittest.TestCase):
             finally:
                 daemon.kill()
                 daemon.wait(timeout=5)
+                model_server.shutdown()
+                model_server.server_close()
+                model_thread.join()
 
 
 if __name__ == "__main__":

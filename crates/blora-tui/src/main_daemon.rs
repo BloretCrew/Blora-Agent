@@ -23,18 +23,37 @@ pub(crate) struct ViewUpdate {
     pub recovery_blocked: bool,
     pub running: bool,
     pub agent_error: Option<String>,
+    /// Remembered provider/model for the active session's workspace, keyed by
+    /// workspace; `None` while the daemon has not answered yet.
+    pub workspace_default: Option<(String, Option<(String, String)>)>,
 }
 
 pub(crate) enum Command {
     Select(SessionId),
     Create(Option<SessionId>, Mode),
-    Submit(SessionId, String, blora_policy::PermissionMode, bool),
+    Submit(
+        bool,
+        SessionId,
+        String,
+        blora_policy::PermissionMode,
+        String,
+        String,
+    ),
     Mode(SessionId, Mode),
     Harness(SessionId, blora_types::HarnessKind),
     Approval(SessionId, String, bool),
     Answer(SessionId, String, Option<String>),
     Exit(&'static str),
     Query(SessionId, String, String),
+    CrewRoute(SessionId, String, String),
+    /// Persist an explicit provider/model choice: the active session's routing
+    /// (when one is attached) and the workspace default that new sessions inherit.
+    CommitRouting {
+        session: Option<SessionId>,
+        workspace: String,
+        provider: String,
+        model: String,
+    },
     Review(SessionId),
     Acknowledge(SessionId, String),
     Open(SessionId, String),
@@ -45,16 +64,25 @@ pub(crate) enum Command {
     GitSync(SessionId, &'static str),
     Usage(SessionId),
     LoadSettings,
+    WebStatus(SessionId, Option<serde_json::Value>),
     DaemonStatus,
     RestartDaemon(std::path::PathBuf),
-    StopDaemon { stop_running: bool },
+    StopDaemon {
+        stop_running: bool,
+    },
+    ShadowPreferences,
+    SetShadowEvaluation(bool),
+    LabelShadowEvaluation(String, String),
 }
 
 pub(crate) enum Reply {
     View(Box<ViewUpdate>),
+    RejectedInput(SessionId, String, String),
     Status(String),
+    CrewRouted(String, Result<String, String>),
     Panel(String),
     SettingsSnapshot(serde_json::Value),
+    WebStatus(SessionId, Result<serde_json::Value, String>),
     Exited,
     ExitRejected(String),
     RecoveryReview(SessionId, String, String),
@@ -68,6 +96,7 @@ pub(crate) enum Reply {
     GitPanel(SessionId, Box<Result<git::Response, String>>),
     GitIndicator(SessionId, Option<crate::view::GitStatusInfo>),
     DaemonStatus(Box<Result<crate::daemon_client::DaemonRuntimeStatus, String>>),
+    ShadowPreferences(Box<Result<crate::daemon_client::TuiPreferences, String>>),
     DaemonRestarted(Result<(), String>),
     DaemonStopped(Result<(), String>),
 }
@@ -101,7 +130,10 @@ impl MainDaemon {
                 client,
                 tx: reply_tx,
                 attached: None,
+                pending_attach: None,
                 last_view: None,
+                workspace_default: None,
+                last_error: None,
             };
             let mut checked = Instant::now();
             loop {
@@ -121,10 +153,27 @@ impl MainDaemon {
                 };
                 if worker.events_changed() || checked.elapsed() >= poll_every {
                     checked = Instant::now();
-                    if let Err(error) = worker.update()
-                        && !worker.send(Reply::Status(error))
-                    {
-                        break;
+                    match worker.update() {
+                        Ok(()) => {
+                            if worker.last_error.take().is_some() {
+                                // The daemon is reachable again; surface the
+                                // recovery instead of leaving the last error.
+                                if !worker.send(Reply::Status("daemon 连接已恢复".into())) {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            // A dead daemon fails every poll; report the state
+                            // once instead of overwriting the status line
+                            // with identical errors every second.
+                            if worker.last_error.as_deref() != Some(error.as_str()) {
+                                worker.last_error = Some(error.clone());
+                                if !worker.send(Reply::Status(error)) {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -148,7 +197,22 @@ struct Worker {
     client: DaemonClient,
     tx: SyncSender<Reply>,
     attached: Option<Attached>,
-    last_view: Option<(SessionId, u64, bool, bool, usize, usize, Option<String>)>,
+    /// Session to re-attach after the lease was lost (daemon restart, sleep).
+    pending_attach: Option<SessionId>,
+    last_view: Option<(
+        SessionId,
+        u64,
+        bool,
+        bool,
+        usize,
+        usize,
+        Option<String>,
+        Option<(String, Option<(String, String)>)>,
+    )>,
+    /// Workspace key and the default fetched for it. `None` value means the
+    /// daemon has no default (or could not answer) for this workspace.
+    workspace_default: Option<(String, Option<(String, String)>)>,
+    last_error: Option<String>,
 }
 
 impl Worker {
@@ -176,7 +240,12 @@ impl Worker {
     }
 
     fn select(&mut self, id: SessionId) -> Result<(), String> {
+        self.pending_attach = None;
         if self.attached.as_ref().is_some_and(|active| active.id == id) {
+            // Re-selecting the active session still needs a reply: the UI sets
+            // its switching flag when dispatching and only clears it on a
+            // reply. Without a forced view the whole UI stays blocked.
+            self.last_view = None;
             return self.update();
         }
         let snapshot = self.client.show_session(id.as_str()).map_err(text)?;
@@ -227,22 +296,62 @@ impl Worker {
     }
 
     fn update(&mut self) -> Result<(), String> {
+        if self.attached.is_none() {
+            if let Some(id) = self.pending_attach.take() {
+                if let Err(error) = self.select(id.clone()) {
+                    self.pending_attach = Some(id);
+                    return Err(error);
+                }
+            }
+            return Ok(());
+        }
+        let renewal_due = {
+            let active = self.attached.as_ref().expect("attached");
+            active.renewed.elapsed() >= Duration::from_secs((active.lease.lease_seconds / 2).max(1))
+        };
+        if renewal_due {
+            let (id, client_id) = {
+                let active = self.attached.as_ref().expect("attached");
+                (active.id.clone(), active.lease.client_id.clone())
+            };
+            match self.client.heartbeat(id.as_str(), &client_id) {
+                Ok(lease) => {
+                    if let Some(active) = self.attached.as_mut() {
+                        active.lease = lease;
+                        active.renewed = Instant::now();
+                    }
+                }
+                Err(error) => {
+                    // Client leases live in daemon memory, so a daemon restart
+                    // or a long suspend loses them. Re-attach in the
+                    // background instead of making the user reselect.
+                    self.attached = None;
+                    self.pending_attach = Some(id);
+                    return Err(format!("daemon 连接中断（{error}），正在自动重新附着"));
+                }
+            }
+        }
         let Some(active) = &mut self.attached else {
             return Ok(());
         };
-        if active.renewed.elapsed() >= Duration::from_secs((active.lease.lease_seconds / 2).max(1))
-        {
-            active.lease = self
-                .client
-                .heartbeat(active.id.as_str(), &active.lease.client_id)
-                .map_err(text)?;
-            active.renewed = Instant::now();
-        }
         let sessions = self.client.session_summaries()?;
         let row = sessions
             .iter()
             .find(|row| row.id == active.id)
             .ok_or("会话已不可访问")?;
+        let workspace_key = row.workspace_path.clone();
+        if self.workspace_default.as_ref().map(|(key, _)| key.as_str())
+            != Some(workspace_key.as_str())
+        {
+            // Reading the workspace default is best-effort: a daemon without
+            // the capability (or a transient failure) simply keeps the cached
+            // selection rather than blocking the UI thread.
+            let default = self
+                .client
+                .tui_workspace_default(&workspace_key)
+                .unwrap_or(None);
+            self.workspace_default = Some((workspace_key, default));
+        }
         let interrupted = row.latest_run_status.as_deref() == Some("interrupted");
         active.interrupted = interrupted;
         let mut terminal_notice = None;
@@ -263,7 +372,17 @@ impl Worker {
                     }
                 }
                 Ok(_) => return Err("daemon returned mismatched run status".into()),
-                Err(DaemonClientError::Http { status: 404, .. }) => {}
+                Err(DaemonClientError::Http { status: 404, .. }) => {
+                    // The run ledger has no row for this request, so the
+                    // submission never reached the daemon (for example the
+                    // connection dropped mid-restart). Nothing executed;
+                    // clearing the pending marker lets the user retry.
+                    terminal_notice = Some(format!(
+                        "请求 {request} 未被 daemon 记录（未提交），可重新发送"
+                    ));
+                    active.pending_request = None;
+                    active.replacement = None;
+                }
                 Err(error) => return Err(error.to_string()),
             }
         }
@@ -326,6 +445,7 @@ impl Worker {
             approvals.len(),
             sessions.len(),
             agent_control_error.clone(),
+            self.workspace_default.clone(),
         );
         if self.last_view.as_ref() != Some(&fingerprint)
             || terminal_notice.is_some()
@@ -341,6 +461,7 @@ impl Worker {
                 running,
                 sessions,
                 agent_error: agent_control_error,
+                workspace_default: self.workspace_default.clone(),
             };
             if !self.send(Reply::View(Box::new(update))) {
                 return Err("terminal closed".into());
@@ -363,6 +484,10 @@ impl Worker {
     }
 
     fn command(&mut self, command: Command) -> bool {
+        let mut draft = match &command {
+            Command::Submit(_, id, prompt, ..) => Some((id.clone(), prompt.clone())),
+            _ => None,
+        };
         let action = (|| -> Result<(), String> {
             match command {
                 Command::Exit(decision) => {
@@ -386,6 +511,78 @@ impl Worker {
                     self.send(Reply::Exited);
                 }
                 Command::Select(id) => self.select(id)?,
+                Command::CrewRoute(id, model_id, workspace) => {
+                    let result = (|| -> Result<String, String> {
+                        let sequence = self.active(&id)?.projection.last_sequence;
+                        let status = crate::provider_dialog::apply_crew_route(&model_id)?;
+                        let routed = self.client.set_session_routing_at(
+                            id.as_str(),
+                            "crewrouter",
+                            &model_id,
+                            Some(sequence),
+                        );
+                        if routed.is_ok() {
+                            // Remember the explicit choice for the workspace's
+                            // next new session; routing already succeeded, so a
+                            // preferences failure must not fail the switch.
+                            if self
+                                .client
+                                .update_tui_workspace_default(&workspace, "crewrouter", &model_id)
+                                .is_ok()
+                            {
+                                self.workspace_default = Some((
+                                    workspace,
+                                    Some(("crewrouter".to_owned(), model_id.clone())),
+                                ));
+                            }
+                        }
+                        match routed {
+                            Ok(_) => Ok(status),
+                            Err(error) => {
+                                Ok(format!("{status}，但会话路由更新失败：{}", text(error)))
+                            }
+                        }
+                    })();
+                    self.send(Reply::CrewRouted(model_id, result));
+                }
+                Command::CommitRouting {
+                    session,
+                    workspace,
+                    provider,
+                    model,
+                } => {
+                    let mut failures = Vec::new();
+                    let provider = provider.trim().to_owned();
+                    let model = model.trim().to_owned();
+                    if provider.is_empty() || model.is_empty() {
+                        self.send(Reply::Status(
+                            "未能记住模型选择：供应商与模型必须都已选择".to_owned(),
+                        ));
+                        return Ok(());
+                    }
+                    if let Some(id) = session {
+                        if let Err(error) =
+                            self.client
+                                .set_session_routing(id.as_str(), &provider, &model)
+                        {
+                            failures.push(format!("会话路由更新失败：{}", text(error)));
+                        }
+                    }
+                    match self
+                        .client
+                        .update_tui_workspace_default(&workspace, &provider, &model)
+                    {
+                        Ok(_) => {
+                            self.workspace_default = Some((workspace, Some((provider, model))));
+                        }
+                        Err(error) => {
+                            failures.push(format!("工作区默认模型保存失败：{}", text(error)));
+                        }
+                    }
+                    if !failures.is_empty() {
+                        self.send(Reply::Status(failures.join("；")));
+                    }
+                }
                 Command::Create(id, mode) => {
                     let workspace = if let Some(id) = id {
                         self.active(&id)?;
@@ -410,7 +607,7 @@ impl Worker {
                         .map_err(text)?;
                     self.select(id)?;
                 }
-                Command::Submit(id, prompt, permission, mock) => {
+                Command::Submit(follow, id, prompt, permission, provider, model) => {
                     let active = self.active(&id)?;
                     let snapshot = self.client.show_session(id.as_str()).map_err(text)?;
                     if snapshot.id != id.as_str() {
@@ -433,14 +630,24 @@ impl Worker {
                         return Err("当前提交结果尚未确认，不会发起新请求".into());
                     }
                     if active.running {
-                        self.client.steer(id.as_str(), &prompt).map_err(text)?;
+                        let mode = if follow { "follow_up" } else { "steer" };
+                        let item = self
+                            .client
+                            .submit_input(id.as_str(), &prompt, mode, permission.auto_approve())
+                            .map_err(text)?;
+                        let message = if follow {
+                            format!("已排队 #{} · /queue 查看", item["id"])
+                        } else {
+                            crate::slash_outcome::steer_queued(active.projection.harness)
+                        };
+                        self.send(Reply::Status(message));
                     } else {
                         let request =
                             replacement.unwrap_or_else(|| SessionId::generate().to_string());
                         self.attached.as_mut().unwrap().pending_request = Some(request.clone());
                         match self
                             .client
-                            .submit_main_run(&id, &request, &prompt, permission, mock)
+                            .submit_main_run(&id, &request, &prompt, permission, &provider, &model)
                         {
                             Ok(receipt)
                                 if receipt.session_id == id.as_str()
@@ -461,6 +668,7 @@ impl Worker {
                             _ => return Err(format!("Run {request}: 提交结果未知；不会自动重试")),
                         }
                     }
+                    draft = None;
                 }
                 Command::Mode(id, mode) => {
                     let sequence = self.active(&id)?.projection.last_sequence;
@@ -645,6 +853,16 @@ impl Worker {
                     )?;
                     self.send(Reply::Usage(id, activity));
                 }
+                Command::WebStatus(id, update) => {
+                    let result = self.active(&id).and_then(|_| {
+                        match update {
+                            Some(body) => self.client.set_web_access(id.as_str(), &body),
+                            None => self.client.web_access_status(id.as_str()),
+                        }
+                        .map_err(crate::web_access::daemon_error)
+                    });
+                    self.send(Reply::WebStatus(id, result));
+                }
                 Command::LoadSettings => {
                     let settings = self.client.settings().map_err(text)?;
                     self.send(Reply::SettingsSnapshot(settings));
@@ -652,6 +870,35 @@ impl Worker {
                 Command::DaemonStatus => {
                     let status = self.client.runtime_status().map_err(text);
                     self.send(Reply::DaemonStatus(Box::new(status)));
+                }
+                Command::ShadowPreferences => {
+                    let preferences = self.client.tui_preferences().map_err(text);
+                    self.send(Reply::ShadowPreferences(Box::new(preferences)));
+                }
+                Command::SetShadowEvaluation(enabled) => {
+                    let result = self
+                        .client
+                        .set_permission_shadow_evaluation(enabled)
+                        .map(|_| ())
+                        .map_err(text);
+                    self.send(Reply::Panel(match result {
+                        Ok(()) => format!("影子评估已{}", if enabled { "开启" } else { "关闭" }),
+                        Err(error) => format!("保存设置失败：{error}"),
+                    }));
+                    let preferences = self.client.tui_preferences().map_err(text);
+                    self.send(Reply::ShadowPreferences(Box::new(preferences)));
+                }
+                Command::LabelShadowEvaluation(candidate, verdict) => {
+                    let result = self
+                        .client
+                        .label_permission_shadow_evaluation(&candidate, &verdict)
+                        .map_err(text);
+                    self.send(Reply::Panel(result.map_or_else(
+                        |error| format!("标注失败：{error}"),
+                        |_| "已保存人工标注".to_owned(),
+                    )));
+                    let preferences = self.client.tui_preferences().map_err(text);
+                    self.send(Reply::ShadowPreferences(Box::new(preferences)));
                 }
                 Command::StopDaemon { stop_running } => {
                     match self.client.stop_daemon(stop_running) {
@@ -665,15 +912,42 @@ impl Worker {
                     }
                 }
                 Command::RestartDaemon(workspace) => {
-                    let result = restart_daemon(&self.client, &workspace);
-                    if result.is_ok() {
-                        self.attached = None;
+                    let active = self.attached.as_ref().map(|active| active.id.clone());
+                    match restart_daemon(&self.client, &workspace) {
+                        Ok(()) => {
+                            // The replacement daemon publishes a new discovery
+                            // record (usually on a new ephemeral port). Follow
+                            // it and re-attach instead of exiting the UI.
+                            let _ = self.client.refresh_connection();
+                            self.attached = None;
+                            self.last_view = None;
+                            self.pending_attach = active;
+                            let _ = self.update();
+                            self.send(Reply::DaemonRestarted(Ok(())));
+                        }
+                        Err(error) => {
+                            self.send(Reply::DaemonRestarted(Err(error)));
+                        }
                     }
-                    self.send(Reply::DaemonRestarted(result));
                 }
                 Command::Query(id, query, args) => {
                     self.active(&id)?;
                     let result = match query.as_str() {
+                        "queue" => self.client.inbox_command(id.as_str(), &args)?,
+                        "agent-inbox" => self
+                            .client
+                            .agent_inbox_command(id.as_str(), &args)
+                            .map_err(text)?,
+                        "team-board" => self
+                            .client
+                            .team_board_command(id.as_str(), &args)
+                            .map_err(text)?,
+                        "steer" | "interject" => {
+                            self.client
+                                .submit_input(id.as_str(), &args, "steer", false)
+                                .map_err(text)?;
+                            "已提交引导消息".into()
+                        }
                         "usage" => {
                             let usage = self.client.usage(Some(id.as_str())).map_err(text)?;
                             format!(
@@ -769,6 +1043,31 @@ impl Worker {
                                 "未找到该记忆".into()
                             }
                         }
+                        "permissions" | "web-access" => {
+                            let permissions = query == "permissions";
+                            let web = self
+                                .client
+                                .web_access_status(id.as_str())
+                                .map_err(crate::web_access::daemon_error)
+                                .and_then(|status| {
+                                    crate::web_access::run(
+                                        "daemon",
+                                        if permissions { "" } else { &args },
+                                        status,
+                                        |body| {
+                                            self.client
+                                                .set_web_access(id.as_str(), body)
+                                                .map_err(crate::web_access::daemon_error)
+                                        },
+                                    )
+                                })
+                                .unwrap_or_else(|error| error);
+                            if permissions {
+                                format!("{args}\n{web}")
+                            } else {
+                                web
+                            }
+                        }
                         "settings" => format!("{}", self.client.settings().map_err(text)?),
                         "open" if !args.is_empty() => {
                             let file = self
@@ -783,6 +1082,10 @@ impl Worker {
                         "resume" => {
                             self.client.resume_session(id.as_str()).map_err(text)?;
                             "会话已恢复".into()
+                        }
+                        "cancel" | "stop" => {
+                            self.client.cancel_session(id.as_str()).map_err(text)?;
+                            "已请求取消当前运行".into()
                         }
                         "archive" => {
                             self.client.archive_session(id.as_str()).map_err(text)?;
@@ -866,7 +1169,11 @@ impl Worker {
                             let provider = settings["provider"].as_str().unwrap_or("-");
                             let model = settings["model"].as_str().unwrap_or("-");
                             let exec = settings["exec"].as_str().unwrap_or("local");
-                            let network = settings["network"].as_bool().unwrap_or(false);
+                            let web = self.client.web_access_status(id.as_str()).ok();
+                            let network = web
+                                .as_ref()
+                                .and_then(|value| value["network"].as_str())
+                                .unwrap_or("未知");
                             let pty = settings["pty"].as_bool().unwrap_or(false);
                             let worktree = settings["worktree"].as_bool().unwrap_or(false);
                             format!(
@@ -883,9 +1190,255 @@ impl Worker {
             self.update()
         })();
         if let Err(error) = action {
+            if let Some((id, prompt)) = draft {
+                return self.send(Reply::RejectedInput(id, prompt, error));
+            }
             return self.send(Reply::Status(error));
         }
         true
+    }
+}
+
+pub(super) struct ToolDialogTargets<'a> {
+    pub stack: &'a mut crate::dialogs::DialogStack,
+    pub dialog: &'a mut Option<crate::view::ToolDialog>,
+    pub detail: &'a mut Option<crate::view::ToolDetailDialog>,
+}
+
+/// Route tool-summary clicks and tool-dialog keys/clicks in the daemon-backed
+/// main TUI. Returns true when the event was handled here.
+pub(super) fn route_tool_event(
+    event: &crossterm::event::Event,
+    hits: &crate::view::HitMap,
+    projection: Option<&SessionProjection>,
+    side_chat: Option<(&SessionId, &SessionProjection)>,
+    targets: ToolDialogTargets<'_>,
+) -> bool {
+    use crossterm::event::{KeyEventKind, MouseButton, MouseEventKind};
+
+    let top = targets.stack.top();
+    let tool_modal = matches!(
+        top,
+        Some(crate::dialogs::DialogId::Tool | crate::dialogs::DialogId::ToolDetail)
+    );
+    if !tool_modal {
+        if top.is_some() {
+            return false;
+        }
+        let crossterm::event::Event::Mouse(mouse) = event else {
+            return false;
+        };
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return false;
+        }
+        let hit = hits.hit(mouse.column, mouse.row);
+        return crate::input_routing::dispatch_tool_summary_pointer(
+            top,
+            hit.as_ref(),
+            true,
+            projection,
+            side_chat,
+            targets.stack,
+            targets.dialog,
+        );
+    }
+
+    let top = top.expect("tool modal has a top id");
+    match event {
+        crossterm::event::Event::Key(key) if key.kind == KeyEventKind::Press => {
+            if key.code != crossterm::event::KeyCode::Esc {
+                let minimized = match top {
+                    crate::dialogs::DialogId::Tool => targets
+                        .dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.minimized),
+                    crate::dialogs::DialogId::ToolDetail => targets
+                        .detail
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.minimized),
+                    _ => false,
+                };
+                if minimized {
+                    if key.code == crossterm::event::KeyCode::Enter {
+                        match top {
+                            crate::dialogs::DialogId::Tool => {
+                                if let Some(dialog) = targets.dialog.as_mut() {
+                                    dialog.minimized = false;
+                                }
+                            }
+                            crate::dialogs::DialogId::ToolDetail => {
+                                if let Some(dialog) = targets.detail.as_mut() {
+                                    dialog.minimized = false;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return true;
+                }
+            }
+            crate::input_routing::tool_key(
+                top,
+                targets.dialog,
+                targets.detail,
+                targets.stack,
+                key.code,
+            );
+            true
+        }
+        crossterm::event::Event::Mouse(mouse) => {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                let hit = hits.hit(mouse.column, mouse.row);
+                match hit {
+                    Some(crate::view::Hit::TrafficClose) => {
+                        match top {
+                            crate::dialogs::DialogId::Tool => *targets.dialog = None,
+                            crate::dialogs::DialogId::ToolDetail => *targets.detail = None,
+                            _ => {}
+                        }
+                        return true;
+                    }
+                    Some(crate::view::Hit::TrafficMinimize) => {
+                        apply_tool_window_action(
+                            top,
+                            crate::traffic_controls::WindowAction::Minimize,
+                            targets.dialog,
+                            targets.detail,
+                        );
+                        return true;
+                    }
+                    Some(crate::view::Hit::TrafficOpenBrowser) => {
+                        apply_tool_window_action(
+                            top,
+                            crate::traffic_controls::WindowAction::ToggleFullscreen,
+                            targets.dialog,
+                            targets.detail,
+                        );
+                        return true;
+                    }
+                    _ => {}
+                }
+                if top == crate::dialogs::DialogId::Tool {
+                    crate::input_routing::dispatch_tool_detail_pointer(
+                        Some(top),
+                        hit.as_ref(),
+                        &*targets.dialog,
+                        targets.stack,
+                        targets.detail,
+                    );
+                }
+            } else if matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) {
+                let down = mouse.kind == MouseEventKind::ScrollDown;
+                if top == crate::dialogs::DialogId::ToolDetail {
+                    if let Some(detail) = targets.detail.as_mut() {
+                        for _ in 0..3 {
+                            detail.scroll_by(down);
+                        }
+                    }
+                } else {
+                    let code = if down {
+                        crossterm::event::KeyCode::Down
+                    } else {
+                        crossterm::event::KeyCode::Up
+                    };
+                    crate::input_routing::tool_key(
+                        top,
+                        targets.dialog,
+                        targets.detail,
+                        targets.stack,
+                        code,
+                    );
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn apply_tool_window_action(
+    top: crate::dialogs::DialogId,
+    action: crate::traffic_controls::WindowAction,
+    dialog: &mut Option<crate::view::ToolDialog>,
+    detail: &mut Option<crate::view::ToolDetailDialog>,
+) {
+    match top {
+        crate::dialogs::DialogId::Tool => {
+            if let Some(dialog) = dialog.as_mut() {
+                crate::traffic_controls::apply_window_action(
+                    action,
+                    &mut dialog.minimized,
+                    &mut dialog.fullscreen,
+                );
+            }
+        }
+        crate::dialogs::DialogId::ToolDetail => {
+            if let Some(detail) = detail.as_mut() {
+                crate::traffic_controls::apply_window_action(
+                    action,
+                    &mut detail.minimized,
+                    &mut detail.fullscreen,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Follow-ups requested by the connection center (open the model wizard,
+/// model library, or start an OAuth login). The Connect dialog stays below so
+/// the user can return to the remote half.
+fn apply_connect_outcome(dialogs: &mut DaemonDialogTargets<'_, '_, '_>) {
+    let Some(outcome) = dialogs
+        .connect_dialog
+        .as_mut()
+        .and_then(|dialog| dialog.outcome.take())
+    else {
+        return;
+    };
+    match outcome {
+        crate::view::ConnectOutcome::OpenModelSetup { browse } => {
+            dialogs
+                .dialog_stack
+                .activate(crate::dialogs::DialogId::Connect);
+            if browse {
+                dialogs
+                    .dialog_stack
+                    .activate(crate::dialogs::DialogId::Provider);
+                let model = dialogs.model.clone();
+                *dialogs.provider_dialog = Some(crate::provider_dialog::open_provider_dialog(
+                    "crewrouter",
+                    &model,
+                    dialogs.logged_in,
+                ));
+                if let Some(dialog) = dialogs.provider_dialog.as_mut() {
+                    dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
+                }
+            } else {
+                dialogs
+                    .dialog_stack
+                    .activate(crate::dialogs::DialogId::AddProvider);
+                *dialogs.add_dialog = Some(crate::add_provider::open_crewrouter_setup_dialog());
+            }
+        }
+        crate::view::ConnectOutcome::Login => {
+            dialogs
+                .dialog_stack
+                .activate(crate::dialogs::DialogId::Connect);
+            dialogs
+                .dialog_stack
+                .activate(crate::dialogs::DialogId::AddProvider);
+            let mut dialog = crate::add_provider::open_crewrouter_setup_dialog();
+            dialog.step = crate::view::AddProviderStep::ApiKey;
+            dialog.auth_mode = crate::view::CrewAuthMode::OAuthDevice;
+            dialogs
+                .provider_jobs
+                .start_oauth(&mut dialog, dialogs.scope);
+            *dialogs.add_dialog = Some(dialog);
+        }
     }
 }
 
@@ -906,10 +1459,14 @@ pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
     pub theme_dialog: &'a mut Option<crate::view::ThemeDialog>,
     pub connect_dialog: &'a mut Option<crate::view::ConnectDialog>,
     pub permission_dialog: &'a mut Option<crate::view::PermissionDialog>,
+    pub confirmed_permission: &'a mut blora_policy::PermissionMode,
+    pub main_permission_owner: bool,
     pub harness_dialog: &'a mut Option<crate::view::HarnessDialog>,
+    pub tool_dialog: &'a mut Option<crate::view::ToolDialog>,
+    pub tool_detail_dialog: &'a mut Option<crate::view::ToolDetailDialog>,
     pub onboarding: &'a mut Option<crate::onboarding::Onboarding>,
     pub logged_in: bool,
-    pub preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
+    pub display_preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
     pub reduce_motion: &'a mut bool,
     pub message_roles: &'a mut bool,
     pub hide_tools: &'a mut bool,
@@ -929,16 +1486,28 @@ pub(crate) struct Ui {
     confirm_exit: bool,
     confirm_exit_selected: usize,
     switching: bool,
-    mock: bool,
     recovery_review: Option<(SessionId, String)>,
     revisions: std::collections::HashMap<String, String>,
     confirmation: Option<Command>,
     git: git::Ui,
     browsing: bool,
     settings_loaded: bool,
+    workspace_default: Option<(String, Option<(String, String)>)>,
 }
 
 impl Ui {
+    /// Cached workspace default from the worker. `None` means the daemon has
+    /// not answered for this workspace yet; `Some(None)` means no default.
+    pub(crate) fn workspace_default_for(
+        &self,
+        workspace: &str,
+    ) -> Option<Option<(String, String)>> {
+        self.workspace_default
+            .as_ref()
+            .filter(|(key, _)| key == workspace)
+            .map(|(_, default)| default.clone())
+    }
+
     pub(crate) fn confirm_exit(&self) -> Option<usize> {
         self.confirm_exit.then_some(self.confirm_exit_selected)
     }
@@ -961,11 +1530,11 @@ impl Ui {
         dialogs
             .dialog_stack
             .activate(crate::dialogs::DialogId::Settings);
-        let mut dialog =
-            crate::view::SettingsDialog::with_daemon(0, daemon.client.endpoint().to_owned());
+        let mut dialog = crate::view::SettingsDialog::with_daemon(0, daemon.client.endpoint());
         dialog.daemon.loading = true;
         *dialogs.settings_dialog = Some(dialog);
         let _ = self.dispatch(daemon, Command::DaemonStatus);
+        let _ = self.dispatch(daemon, Command::ShadowPreferences);
         if !self.settings_loaded {
             let _ = self.dispatch(daemon, Command::LoadSettings);
         }
@@ -985,6 +1554,13 @@ impl Ui {
         dialog.daemon.loading = true;
         let command = match action {
             crate::settings::DaemonAction::Refresh => Command::DaemonStatus,
+            crate::settings::DaemonAction::SetShadowEvaluation(enabled) => {
+                Command::SetShadowEvaluation(enabled)
+            }
+            crate::settings::DaemonAction::LabelShadowEvaluation {
+                candidate_id,
+                verdict,
+            } => Command::LabelShadowEvaluation(candidate_id, verdict),
             crate::settings::DaemonAction::Restart => {
                 Command::RestartDaemon(workspace.to_path_buf())
             }
@@ -1013,6 +1589,7 @@ impl Ui {
     pub fn drain(
         &mut self,
         daemon: &MainDaemon,
+        input: &mut String,
         sessions: &mut Vec<SessionSummary>,
         index: &mut usize,
         cached: &mut Option<(SessionId, SessionProjection)>,
@@ -1041,7 +1618,9 @@ impl Ui {
                         recovery_blocked,
                         running,
                         agent_error,
+                        workspace_default,
                     } = *update;
+                    self.workspace_default = workspace_default;
                     if let Some(target) = list.iter().position(|row| row.id == active) {
                         if self.active.as_ref() != Some(&active) {
                             self.active = Some(active.clone());
@@ -1053,6 +1632,7 @@ impl Ui {
                             *git_status = None;
                             *context = None;
                             let agents_open = right.agents_focused();
+                            right.cancel_daemon_chat(Some(&daemon.client));
                             *right = crate::right_panel::RightPanel::default();
                             if agents_open {
                                 right.open_agents(true);
@@ -1078,14 +1658,45 @@ impl Ui {
                         self.switching = false;
                     }
                 }
+                Ok(Reply::RejectedInput(id, prompt, error)) => {
+                    changed = true;
+                    *status = error;
+                    if self.active.as_ref() == Some(&id) && input.is_empty() {
+                        *input = prompt;
+                    } else {
+                        *notice = Some(format!("未确认发送 · {id}\n{prompt}"));
+                    }
+                }
                 Ok(Reply::Status(message)) => {
                     changed = true;
                     *status = message;
                     self.switching = false;
                 }
+                Ok(Reply::CrewRouted(model_id, result)) => {
+                    changed = true;
+                    match result {
+                        Ok(message) => {
+                            *provider_override = "crewrouter".to_owned();
+                            *model_override = model_id;
+                            *status = message;
+                        }
+                        Err(error) => {
+                            *status = format!("切换 CrewRouter 模型失败：{error}");
+                        }
+                    }
+                }
                 Ok(Reply::Panel(message)) => {
                     changed = true;
                     *notice = Some(message);
+                }
+                Ok(Reply::WebStatus(id, result)) => {
+                    if let Some(dialog) = settings_dialog.as_mut()
+                        && dialog.web_session.as_ref() == Some(&id)
+                        && dialog.web_status.is_none()
+                    {
+                        dialog.finish_web(result);
+                        changed = true;
+                    }
                 }
                 Ok(Reply::SettingsSnapshot(value)) => {
                     changed = true;
@@ -1121,15 +1732,29 @@ impl Ui {
                         }
                     }
                 }
+                Ok(Reply::ShadowPreferences(result)) => {
+                    changed = true;
+                    if let Some(dialog) = settings_dialog.as_mut() {
+                        match result.as_ref() {
+                            Ok(preferences) => {
+                                dialog.daemon.permission_shadow_evaluation =
+                                    preferences.permission_shadow_evaluation;
+                                dialog.daemon.shadow_evaluations =
+                                    preferences.permission_shadow_evaluations.clone();
+                            }
+                            Err(error) => dialog.daemon.error = Some(error.clone()),
+                        }
+                    }
+                }
                 Ok(Reply::DaemonRestarted(result)) => {
                     changed = true;
                     match result {
                         Ok(()) => {
-                            *status = "daemon 已重启；请重新打开界面".to_owned();
-                            return DrainResult {
-                                exit: true,
-                                changed: true,
-                            };
+                            if let Some(dialog) = settings_dialog.as_mut() {
+                                dialog.daemon.loading = false;
+                                dialog.daemon.error = None;
+                            }
+                            *status = "daemon 已重启，已自动重新连接".to_owned();
                         }
                         Err(error) => {
                             if let Some(dialog) = settings_dialog.as_mut() {
@@ -1294,6 +1919,22 @@ impl Ui {
         }
         let quit = crate::global_quit(&event);
         if !quit && !self.confirm_exit && !self.switching && question.is_none() {
+            let side_chat = right.chat.as_ref().map(|chat| (&chat.id, &chat.projection));
+            if route_tool_event(
+                &event,
+                hits,
+                projection,
+                side_chat,
+                ToolDialogTargets {
+                    stack: &mut *dialogs.dialog_stack,
+                    dialog: &mut *dialogs.tool_dialog,
+                    detail: &mut *dialogs.tool_detail_dialog,
+                },
+            ) {
+                return;
+            }
+        }
+        if !quit && !self.confirm_exit && !self.switching && question.is_none() {
             let hit_for_dialog = match &event {
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
                     hits.hit(mouse.column, mouse.row)
@@ -1376,8 +2017,24 @@ impl Ui {
                                 dialogs.logged_in,
                                 None,
                                 None,
+                                None,
                             );
                             *dialogs.add_dialog = None;
+                            let provider = dialogs.provider.clone();
+                            let model = dialogs.model.clone();
+                            if !provider.trim().is_empty() && !model.trim().is_empty() {
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider,
+                                        model,
+                                    },
+                                );
+                            }
                         }
                     }
                     return;
@@ -1401,8 +2058,24 @@ impl Ui {
                                 dialogs.logged_in,
                                 None,
                                 None,
+                                None,
                             );
                             *dialogs.add_dialog = None;
+                            let provider = dialogs.provider.clone();
+                            let model = dialogs.model.clone();
+                            if !provider.trim().is_empty() && !model.trim().is_empty() {
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider,
+                                        model,
+                                    },
+                                );
+                            }
                         }
                     }
                     return;
@@ -1417,6 +2090,7 @@ impl Ui {
                         logged_in: dialogs.logged_in,
                         runtime: None,
                         session_id: None,
+                        workspace: None,
                         status,
                     },
                 ) {
@@ -1427,71 +2101,16 @@ impl Ui {
                 && let Some(dialog) = dialogs.provider_dialog.as_mut()
             {
                 if let Some(code) = key_for_dialog {
-                    if code == KeyCode::Esc {
-                        match crate::provider_dialog::escape_action(dialog) {
-                            crate::provider_dialog::ProviderEscapeAction::CancelConfirmation => {
-                                dialog.confirmation = None;
-                            }
-                            _ => {
-                                *dialogs.provider_dialog = None;
-                            }
-                        }
-                        return;
-                    }
-                    if code == KeyCode::Enter && dialog.confirmation.is_none() {
-                        if dialog.pane == crate::view::ProviderPane::Providers {
-                            if dialog.is_add() {
-                                dialogs
-                                    .dialog_stack
-                                    .activate(crate::dialogs::DialogId::AddProvider);
-                                *dialogs.add_dialog =
-                                    Some(dialogs.provider_jobs.open_catalog(dialogs.scope));
-                                return;
-                            }
-                            if dialog.current().is_some_and(|option| !option.available) {
-                                if dialog.is_crewrouter() {
-                                    dialogs
-                                        .dialog_stack
-                                        .activate(crate::dialogs::DialogId::AddProvider);
-                                    *dialogs.add_dialog =
-                                        Some(crate::add_provider::open_crewrouter_setup_dialog());
-                                } else {
-                                    dialogs
-                                        .dialog_stack
-                                        .activate(crate::dialogs::DialogId::Onboarding);
-                                    *dialogs.onboarding =
-                                        Some(crate::onboarding::Onboarding::new(true));
-                                }
-                                return;
-                            }
-                            if dialog.is_crewrouter() {
-                                dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
-                                dialog.crew_nav = crate::view::CrewNav::Teams;
-                                dialog.show_models();
-                                return;
-                            }
-                            dialog.show_models();
-                            return;
-                        } else if !dialog.is_crewrouter()
-                            && let Some(option) = dialog.current()
-                        {
-                            let provider_id = option.id.clone();
-                            let model_id = dialog
-                                .current_models()
-                                .get(dialog.model_selected)
-                                .map(|item| item.id.clone())
-                                .unwrap_or_default();
-                            *dialogs.provider = provider_id.clone();
-                            *dialogs.model = model_id.clone();
-                            *dialogs.provider_dialog = None;
-                            *status = format!("已切换为 {provider_id} / {model_id}");
-                            return;
-                        }
-                    }
                     match crate::provider_dialog::key_action(dialog, code) {
                         crate::provider_dialog::KeyAction::Stay => {}
+                        crate::provider_dialog::KeyAction::Close => {
+                            *dialogs.provider_dialog = None;
+                        }
                         crate::provider_dialog::KeyAction::CancelConfirmation => {
                             *status = "已取消 CrewRouter 路由变更".to_owned();
+                        }
+                        crate::provider_dialog::KeyAction::LoadLibrary => {
+                            dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
                         }
                         crate::provider_dialog::KeyAction::LoadModels { team, provider } => {
                             dialogs.provider_jobs.load_models(
@@ -1501,8 +2120,7 @@ impl Ui {
                                 dialogs.scope,
                             );
                         }
-                        crate::provider_dialog::KeyAction::Confirm
-                        | crate::provider_dialog::KeyAction::CommitCrewModel => {
+                        crate::provider_dialog::KeyAction::CommitModel => {
                             if let Some(option) = dialog.current() {
                                 let provider_id = option.id.clone();
                                 let model_id = dialog
@@ -1514,6 +2132,122 @@ impl Ui {
                                 *dialogs.model = model_id.clone();
                                 *dialogs.provider_dialog = None;
                                 *status = format!("已切换为 {provider_id} / {model_id}");
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider: provider_id,
+                                        model: model_id,
+                                    },
+                                );
+                            }
+                        }
+                        crate::provider_dialog::KeyAction::CommitCrewModel => {
+                            let selected = dialog
+                                .filtered_crew_models()
+                                .nth(dialog.crew_model_selected)
+                                .map(|model| model.model_id.clone());
+                            let Some(model_id) = selected else {
+                                *status = "没有可用的匹配模型".to_owned();
+                                return;
+                            };
+                            match crate::provider_dialog::prepare_crew_confirmation(model_id) {
+                                Ok(confirmation) => {
+                                    let key_name = confirmation.key_name.clone();
+                                    dialog.confirmation = Some(confirmation);
+                                    *status =
+                                        format!("请确认 CrewRouter Key「{key_name}」路由队列变更");
+                                }
+                                Err(error) => {
+                                    *status = format!("无法准备 CrewRouter 路由切换：{error}");
+                                }
+                            }
+                        }
+                        crate::provider_dialog::KeyAction::OpenCatalog => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::AddProvider);
+                            *dialogs.add_dialog =
+                                Some(dialogs.provider_jobs.open_catalog(dialogs.scope));
+                        }
+                        crate::provider_dialog::KeyAction::SetupCrew
+                        | crate::provider_dialog::KeyAction::Connect => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::Connect);
+                            *dialogs.connect_dialog = Some(
+                                crate::connect_wizard::open_connect_dialog(Some(&daemon.client)),
+                            );
+                        }
+                        crate::provider_dialog::KeyAction::Login => {
+                            dialogs
+                                .dialog_stack
+                                .activate(crate::dialogs::DialogId::Onboarding);
+                            *dialogs.onboarding = Some(crate::onboarding::Onboarding::new(true));
+                        }
+                        crate::provider_dialog::KeyAction::Confirm => {
+                            if dialog.is_crewrouter() {
+                                if let Some(confirmation) = dialog.confirmation.take() {
+                                    let model_id = confirmation.model_id;
+                                    *dialogs.provider_dialog = None;
+                                    if let Some(id) = self.active.clone() {
+                                        *status = "正在更新 CrewRouter 模型路由…".to_owned();
+                                        if let Err(error) = self.dispatch(
+                                            daemon,
+                                            Command::CrewRoute(
+                                                id,
+                                                model_id,
+                                                crate::slash_support::workspace_preference_key(
+                                                    workspace,
+                                                ),
+                                            ),
+                                        ) {
+                                            *status =
+                                                format!("无法提交 CrewRouter 路由切换：{error}");
+                                        }
+                                    } else {
+                                        *dialogs.provider = "crewrouter".to_owned();
+                                        *dialogs.model = model_id.clone();
+                                        *status = "已切换为 CrewRouter".to_owned();
+                                        let _ = self.dispatch(
+                                            daemon,
+                                            Command::CommitRouting {
+                                                session: None,
+                                                workspace:
+                                                    crate::slash_support::workspace_preference_key(
+                                                        workspace,
+                                                    ),
+                                                provider: "crewrouter".to_owned(),
+                                                model: model_id,
+                                            },
+                                        );
+                                    }
+                                }
+                            } else if let Some(option) = dialog.current() {
+                                let provider_id = option.id.clone();
+                                let model_id = dialog
+                                    .current_models()
+                                    .get(dialog.model_selected)
+                                    .map(|item| item.id.clone())
+                                    .unwrap_or_default();
+                                *dialogs.provider = provider_id.clone();
+                                *dialogs.model = model_id.clone();
+                                *dialogs.provider_dialog = None;
+                                *status = format!("已切换为 {provider_id} / {model_id}");
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider: provider_id,
+                                        model: model_id,
+                                    },
+                                );
                             }
                         }
                     }
@@ -1531,9 +2265,10 @@ impl Ui {
                         Some(crate::provider_dialog::PointerAction::SetupCrew) => {
                             dialogs
                                 .dialog_stack
-                                .activate(crate::dialogs::DialogId::AddProvider);
-                            *dialogs.add_dialog =
-                                Some(crate::add_provider::open_crewrouter_setup_dialog());
+                                .activate(crate::dialogs::DialogId::Connect);
+                            *dialogs.connect_dialog = Some(
+                                crate::connect_wizard::open_connect_dialog(Some(&daemon.client)),
+                            );
                         }
                         Some(crate::provider_dialog::PointerAction::Login) => {
                             dialogs
@@ -1544,8 +2279,58 @@ impl Ui {
                         Some(crate::provider_dialog::PointerAction::LoadLibrary) => {
                             dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
                         }
+                        Some(crate::provider_dialog::PointerAction::LoadModels {
+                            team,
+                            provider,
+                        }) => {
+                            dialogs.provider_jobs.load_models(
+                                dialog,
+                                team,
+                                provider,
+                                dialogs.scope,
+                            );
+                        }
                         Some(crate::provider_dialog::PointerAction::AwaitCrewConfirmation) => {
-                            *status = "CrewRouter 模型已选中，请按 Enter 确认更新队列".to_owned();
+                            *status = "CrewRouter 模型已选中，请确认更新队列".to_owned();
+                        }
+                        Some(crate::provider_dialog::PointerAction::ConfirmCrew) => {
+                            let Some(confirmation) = dialog.confirmation.take() else {
+                                return;
+                            };
+                            let model_id = confirmation.model_id;
+                            *dialogs.provider_dialog = None;
+                            if let Some(id) = self.active.clone() {
+                                *status = "正在更新 CrewRouter 模型路由…".to_owned();
+                                if let Err(error) = self.dispatch(
+                                    daemon,
+                                    Command::CrewRoute(
+                                        id,
+                                        model_id,
+                                        crate::slash_support::workspace_preference_key(workspace),
+                                    ),
+                                ) {
+                                    *status = format!("无法提交 CrewRouter 路由切换：{error}");
+                                }
+                            } else {
+                                *dialogs.provider = "crewrouter".to_owned();
+                                *dialogs.model = model_id.clone();
+                                *status = "已切换为 CrewRouter".to_owned();
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: None,
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider: "crewrouter".to_owned(),
+                                        model: model_id,
+                                    },
+                                );
+                            }
+                        }
+                        Some(crate::provider_dialog::PointerAction::CancelCrew) => {
+                            dialog.confirmation = None;
+                            *status = "已取消 CrewRouter 路由变更".to_owned();
                         }
                         Some(crate::provider_dialog::PointerAction::CommitModel) => {
                             if let Some(option) = dialog.current() {
@@ -1559,6 +2344,17 @@ impl Ui {
                                 *dialogs.model = model_id.clone();
                                 *dialogs.provider_dialog = None;
                                 *status = format!("已切换为 {provider_id} / {model_id}");
+                                let _ = self.dispatch(
+                                    daemon,
+                                    Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider: provider_id,
+                                        model: model_id,
+                                    },
+                                );
                             }
                         }
                         Some(crate::provider_dialog::PointerAction::Stay) | None => {}
@@ -1569,7 +2365,8 @@ impl Ui {
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Settings)
                 && dialogs.settings_dialog.is_some()
             {
-                let values = crate::settings::Values {
+                let previous_permission = *permission;
+                let mut values = crate::settings::Values {
                     reduce_motion: dialogs.reduce_motion,
                     message_roles: dialogs.message_roles,
                     permission,
@@ -1588,11 +2385,18 @@ impl Ui {
                         dialogs.settings_dialog,
                         dialogs.dialog_stack,
                         dialogs.onboarding,
-                        dialogs.preferences,
-                        values,
+                        dialogs.display_preferences,
+                        &mut values,
                         status,
                         &mut daemon_action,
                     );
+                    if dialogs.main_permission_owner
+                        && *permission != previous_permission
+                        && let Err(error) =
+                            dialogs.display_preferences.set_permission_mode(*permission)
+                    {
+                        *status = format!("权限模式已切换，但保存失败：{error}");
+                    }
                     let now_focus = crate::settings::focus_mode();
                     if now_focus != was_focus {
                         sidebar.collapsed = now_focus;
@@ -1617,12 +2421,19 @@ impl Ui {
                         dialogs.settings_dialog,
                         dialogs.dialog_stack,
                         dialogs.onboarding,
-                        dialogs.preferences,
-                        values,
+                        dialogs.display_preferences,
+                        &mut values,
                         status,
                         &mut daemon_action,
                     )
                 {
+                    if dialogs.main_permission_owner
+                        && *permission != previous_permission
+                        && let Err(error) =
+                            dialogs.display_preferences.set_permission_mode(*permission)
+                    {
+                        *status = format!("权限模式已切换，但保存失败：{error}");
+                    }
                     let now_focus = crate::settings::focus_mode();
                     if now_focus != was_focus {
                         sidebar.collapsed = now_focus;
@@ -1682,6 +2493,7 @@ impl Ui {
                         Some(&daemon.client),
                     )
                 {
+                    apply_connect_outcome(&mut dialogs);
                     return;
                 }
                 if crate::connect_wizard::dispatch_pointer(
@@ -1691,6 +2503,7 @@ impl Ui {
                     status,
                     Some(&daemon.client),
                 ) {
+                    apply_connect_outcome(&mut dialogs);
                     return;
                 }
                 if key_for_dialog.is_some() || hit_for_dialog.is_some() {
@@ -1698,22 +2511,47 @@ impl Ui {
                 }
             }
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Permission)
-                && let Some(dialog) = dialogs.permission_dialog.as_mut()
+                && dialogs.permission_dialog.is_some()
             {
-                use crate::view::PermissionAction;
-                let action = match (key_for_dialog, hit_for_dialog.as_ref()) {
-                    (Some(code), _) => dialog.key(code),
-                    (_, Some(Hit::PermissionRow(row))) => dialog.select(*row),
-                    _ => PermissionAction::None,
+                use crate::traffic_controls::{PickerInput, handle_permission_picker};
+                let input = match key_for_dialog {
+                    Some(code) => PickerInput::Key(code),
+                    None => PickerInput::Click(hit_for_dialog.as_ref()),
                 };
-                match action {
-                    PermissionAction::None => {}
-                    PermissionAction::Close => *dialogs.permission_dialog = None,
-                    PermissionAction::Apply(mode) => {
-                        *permission = mode;
-                        *dialogs.permission_dialog = None;
-                        *status = crate::i18n::permission_changed(mode);
+                let picker_permission = &mut *permission;
+                let previous_mode = *picker_permission;
+                let mut picker_status = None;
+                if let Some(message) = handle_permission_picker(
+                    input,
+                    dialogs.permission_dialog,
+                    right,
+                    picker_permission,
+                ) {
+                    picker_status = Some(message);
+                }
+                if dialogs.main_permission_owner && *picker_permission != previous_mode {
+                    *dialogs.confirmed_permission = *picker_permission;
+                    if let Err(error) = dialogs
+                        .display_preferences
+                        .set_permission_mode(*picker_permission)
+                    {
+                        *status = format!("权限模式已切换，但保存失败：{error}");
                     }
+                }
+                if let Some(message) = picker_status {
+                    *status = if dialogs.main_permission_owner
+                        && *picker_permission == blora_policy::PermissionMode::Yolo
+                        && *picker_permission != previous_mode
+                    {
+                        format!("⚠ {message} · 跳过操作审批")
+                    } else {
+                        message
+                    };
+                }
+                if !dialogs.main_permission_owner
+                    && let Some(chat) = right.control_chat()
+                {
+                    *permission = chat.permission(previous_mode);
                 }
                 if key_for_dialog.is_some() || hit_for_dialog.is_some() {
                     return;
@@ -1789,6 +2627,14 @@ impl Ui {
             && menu.is_none()
         {
             use crate::right_panel::DaemonFileAction;
+            if let Event::Mouse(mouse) = &event
+                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            {
+                right.blur_if_outside(mouse.column, mouse.row);
+                if right.daemon_mouse_action(mouse.column, mouse.row, &daemon.client, workspace) {
+                    return;
+                }
+            }
             let save_key = matches!(&event, Event::Key(key) if right.editor_focus && key.kind == KeyEventKind::Press && key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL));
             let file_action = if save_key {
                 Some(DaemonFileAction::Save)
@@ -1840,6 +2686,9 @@ impl Ui {
                     sidebar.set_drawer(MobileDrawer::None);
                     *status = "已返回会话".into();
                 }
+                return;
+            }
+            if right.daemon_panel_event(&event, Some(&daemon.client)) {
                 return;
             }
         }
@@ -2104,8 +2953,11 @@ impl Ui {
                     dialogs
                         .dialog_stack
                         .activate(crate::dialogs::DialogId::Permission);
-                    *dialogs.permission_dialog =
-                        Some(crate::view::PermissionDialog::new(*permission));
+                    let selected = right
+                        .control_chat()
+                        .map(|chat| chat.permission(*permission))
+                        .unwrap_or(*permission);
+                    *dialogs.permission_dialog = Some(crate::view::PermissionDialog::new(selected));
                     None
                 }
                 (_, Some(Hit::ProviderTarget)) => {
@@ -2181,6 +3033,15 @@ impl Ui {
                     *scroll = scroll.saturating_sub(10);
                     None
                 }
+                (Some(KeyCode::Esc), _)
+                    if self.running
+                        && notice.is_none()
+                        && sidebar.drawer() == MobileDrawer::None
+                        && !input.starts_with('/') =>
+                {
+                    id.clone()
+                        .map(|id| Command::Query(id, "cancel".into(), String::new()))
+                }
                 (Some(KeyCode::Esc), _) => {
                     *notice = None;
                     sidebar.set_drawer(MobileDrawer::None);
@@ -2199,6 +3060,47 @@ impl Ui {
                         input.clear();
                     }
                     let (name, args) = crate::split_slash(&command);
+                    let previous_permission = *permission;
+                    let mut permission_message = None;
+                    if let Some(spec) = crate::slash::resolve(name)
+                        && let Some(message) = crate::slash_commands::permission_command(
+                            spec.name,
+                            args,
+                            permission,
+                            if dialogs.main_permission_owner {
+                                dialogs
+                                    .display_preferences
+                                    .permission_mode()
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(blora_policy::PermissionMode::Auto)
+                            } else {
+                                *permission
+                            },
+                        )
+                    {
+                        if dialogs.main_permission_owner
+                            && *permission != previous_permission
+                            && let Err(error) =
+                                dialogs.display_preferences.set_permission_mode(*permission)
+                        {
+                            permission_message =
+                                Some(format!("权限模式已切换，但保存失败：{error}"));
+                        }
+                        if dialogs.main_permission_owner
+                            && *permission == blora_policy::PermissionMode::Yolo
+                        {
+                            *dialogs.confirmed_permission = *permission;
+                            if *permission != previous_permission {
+                                permission_message = Some(format!(
+                                    "⚠ {} · 跳过操作审批",
+                                    crate::i18n::permission_changed(*permission)
+                                ));
+                            }
+                        }
+                        *status = permission_message.unwrap_or(message);
+                        return;
+                    }
                     match name {
                         "quit" | "exit" => {
                             if self.running {
@@ -2215,7 +3117,7 @@ impl Ui {
                         }
                         "settings" => {
                             match crate::settings::apply_settings(
-                                dialogs.preferences,
+                                dialogs.display_preferences,
                                 dialogs.reduce_motion,
                                 dialogs.message_roles,
                                 args,
@@ -2228,7 +3130,20 @@ impl Ui {
                                 crate::SlashOutcome::Panel { body, .. } => *notice = Some(body),
                                 _ => {}
                             }
-                            None
+                            let provider = dialogs.provider.trim().to_owned();
+                            let model = dialogs.model.trim().to_owned();
+                            if provider.is_empty() || model.is_empty() {
+                                None
+                            } else {
+                                Some(Command::CommitRouting {
+                                    session: self.active.clone(),
+                                    workspace: crate::slash_support::workspace_preference_key(
+                                        workspace,
+                                    ),
+                                    provider,
+                                    model,
+                                })
+                            }
                         }
                         "theme" => {
                             if args.is_empty() {
@@ -2255,43 +3170,17 @@ impl Ui {
                             );
                             None
                         }
-                        "permission" => {
-                            if args.is_empty() {
-                                dialogs
-                                    .dialog_stack
-                                    .activate(crate::dialogs::DialogId::Permission);
-                                *dialogs.permission_dialog =
-                                    Some(crate::view::PermissionDialog::new(*permission));
-                            } else if let Some(mode) = blora_policy::PermissionMode::parse(args) {
-                                *permission = mode;
-                                *status = crate::i18n::permission_changed(mode);
+                        "status" | "info" | "session-info" => {
+                            if let Some(session) = projection.and_then(|p| p.session.as_ref()) {
+                                *status = format!(
+                                    "permission={permission} · {}  {}  {}",
+                                    session.id,
+                                    session.mode.as_str(),
+                                    session.status.as_str()
+                                );
                             } else {
-                                *status =
-                                    "可用权限模式：default、acceptEdits、plan、bypassPermissions"
-                                        .into();
+                                *status = format!("permission={permission}");
                             }
-                            None
-                        }
-                        "yes" => {
-                            *permission = match args {
-                                "off" | "false" | "0" | "no" => blora_policy::PermissionMode::Ask,
-                                _ => blora_policy::PermissionMode::AutoEdit,
-                            };
-                            *status = crate::i18n::permission_changed(*permission);
-                            None
-                        }
-                        "no" => {
-                            *permission = blora_policy::PermissionMode::Ask;
-                            *status = crate::i18n::permission_changed(*permission);
-                            None
-                        }
-                        "plan" => {
-                            *permission = if *permission == blora_policy::PermissionMode::Plan {
-                                blora_policy::PermissionMode::Ask
-                            } else {
-                                blora_policy::PermissionMode::Plan
-                            };
-                            *status = crate::i18n::permission_changed(*permission);
                             None
                         }
                         "tools" => {
@@ -2351,6 +3240,7 @@ impl Ui {
                                         .ensure_library(&mut dialog, dialogs.scope);
                                 }
                                 *dialogs.provider_dialog = Some(dialog);
+                                None
                             } else {
                                 if name == "model" {
                                     *dialogs.model = args.to_owned();
@@ -2359,8 +3249,21 @@ impl Ui {
                                     *dialogs.provider = args.to_owned();
                                     *status = format!("供应商已设为 {args}");
                                 }
+                                let provider = dialogs.provider.trim().to_owned();
+                                let model = dialogs.model.trim().to_owned();
+                                if provider.is_empty() || model.is_empty() {
+                                    None
+                                } else {
+                                    Some(Command::CommitRouting {
+                                        session: self.active.clone(),
+                                        workspace: crate::slash_support::workspace_preference_key(
+                                            workspace,
+                                        ),
+                                        provider,
+                                        model,
+                                    })
+                                }
                             }
-                            None
                         }
                         "sessions" | "session" | "find" => {
                             let mut open = open_picker();
@@ -2435,11 +3338,6 @@ impl Ui {
                             *menu = Some(mode_menu(projection));
                             None
                         }
-                        "mock" => {
-                            self.mock = !self.mock;
-                            *status = format!("Mock: {}", self.mock);
-                            None
-                        }
                         "harness" if args.is_empty() => {
                             let current = projection.map(|p| p.harness).unwrap_or_default();
                             dialogs
@@ -2468,6 +3366,13 @@ impl Ui {
                             }
                         }
                         "recovery" => id.clone().map(Command::Review),
+                        "permissions" | "policy" | "permission" => id.clone().map(|id| {
+                            Command::Query(
+                                id,
+                                "permissions".into(),
+                                crate::slash_commands::permission_summary(*permission),
+                            )
+                        }),
                         _ => id
                             .clone()
                             .map(|id| Command::Query(id, name.to_owned(), args.to_owned())),
@@ -2481,8 +3386,16 @@ impl Ui {
                         *status = "中断会话必须先用 /recovery 核对历史与外部副作用".into();
                         None
                     } else {
-                        id.clone()
-                            .map(|id| Command::Submit(id, input.clone(), *permission, self.mock))
+                        id.clone().map(|id| {
+                            Command::Submit(
+                                key.is_some_and(|key| key.modifiers.contains(KeyModifiers::ALT)),
+                                id,
+                                input.clone(),
+                                *permission,
+                                dialogs.provider.clone(),
+                                dialogs.model.clone(),
+                            )
+                        })
                     }
                 }
                 (Some(KeyCode::Backspace), _) => {
@@ -2600,4 +3513,244 @@ fn restart_daemon(client: &DaemonClient, workspace: &std::path::Path) -> Result<
     } else {
         format!("重启 daemon 失败：{last_error}")
     })
+}
+
+#[cfg(test)]
+mod tool_event_tests {
+    use super::*;
+    use crate::dialogs::{DialogId, DialogStack};
+    use crate::view::{Hit, HitMap, ToolDetailDialog, ToolDialog};
+    use blora_session::TranscriptItem;
+    use crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::layout::Rect;
+
+    fn projection_with_tool() -> SessionProjection {
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::Tool {
+            name: "read_file".to_owned(),
+            status: "completed".to_owned(),
+            event_id: blora_types::EventId::generate(),
+            arguments: Some("{\"path\":\"a.txt\"}".to_owned()),
+            output: Some("hello".to_owned()),
+            call_id: None,
+            attachments: Vec::new(),
+        });
+        projection
+    }
+
+    fn summary_hits() -> HitMap {
+        let mut hits = HitMap::default();
+        hits.tool_summary_rows = vec![(Rect::new(0, 0, 40, 1), vec![0])];
+        hits
+    }
+
+    fn left_down(column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn esc() -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+    }
+
+    fn targets<'a>(
+        stack: &'a mut DialogStack,
+        dialog: &'a mut Option<ToolDialog>,
+        detail: &'a mut Option<ToolDetailDialog>,
+    ) -> ToolDialogTargets<'a> {
+        ToolDialogTargets {
+            stack,
+            dialog,
+            detail,
+        }
+    }
+
+    #[test]
+    fn single_summary_click_opens_the_daemon_tool_dialog() {
+        let projection = projection_with_tool();
+        let hits = summary_hits();
+        let mut stack = DialogStack::default();
+        let mut dialog = None;
+        let mut detail = None;
+        assert!(route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert_eq!(stack.top(), Some(DialogId::Tool));
+        assert_eq!(dialog.as_ref().map(|dialog| dialog.tools.len()), Some(1));
+        assert!(detail.is_none());
+    }
+
+    #[test]
+    fn tool_dialog_window_controls_minimize_and_restore_on_enter() {
+        let projection = projection_with_tool();
+        let mut hits = summary_hits();
+        let mut stack = DialogStack::default();
+        let mut dialog = None;
+        let mut detail = None;
+        assert!(route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+
+        hits.traffic_lights = [None, Some(Rect::new(5, 0, 1, 1)), None];
+        assert!(route_tool_event(
+            &left_down(5, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(dialog.as_ref().unwrap().minimized);
+
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(route_tool_event(
+            &enter,
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(!dialog.as_ref().unwrap().minimized);
+        assert!(detail.is_none());
+
+        hits.traffic_lights = [None, None, Some(Rect::new(7, 0, 1, 1))];
+        assert!(route_tool_event(
+            &left_down(7, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(dialog.as_ref().unwrap().fullscreen);
+    }
+
+    #[test]
+    fn tool_dialog_row_click_opens_detail_and_escape_closes_both() {
+        let projection = projection_with_tool();
+        let mut hits = summary_hits();
+        let mut stack = DialogStack::default();
+        let mut dialog = None;
+        let mut detail = None;
+        assert!(route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+
+        hits.tool_detail_rows = vec![(Rect::new(0, 0, 40, 1), 0)];
+        assert!(route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert_eq!(stack.top(), Some(DialogId::ToolDetail));
+        assert_eq!(
+            detail.as_ref().map(|dialog| dialog.tool.name.as_str()),
+            Some("read_file")
+        );
+
+        assert!(route_tool_event(
+            &esc(),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(detail.is_none());
+        stack.sync(&[DialogId::Tool]);
+        assert!(route_tool_event(
+            &esc(),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(dialog.is_none());
+    }
+
+    #[test]
+    fn another_modal_blocks_summary_clicks() {
+        let projection = projection_with_tool();
+        let hits = summary_hits();
+        let mut stack = DialogStack::default();
+        stack.activate(DialogId::Settings);
+        let mut dialog = None;
+        let mut detail = None;
+        assert!(!route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(dialog.is_none());
+    }
+
+    #[test]
+    fn an_open_tool_dialog_consumes_keys_and_clicks_outside_its_rows() {
+        let projection = projection_with_tool();
+        let hits = summary_hits();
+        let mut stack = DialogStack::default();
+        stack.activate(DialogId::Tool);
+        let mut dialog = Some(ToolDialog::new(vec![]));
+        let mut detail = None;
+        assert!(route_tool_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(route_tool_event(
+            &left_down(90, 20),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert!(dialog.is_some());
+    }
+
+    #[test]
+    fn side_summary_click_without_its_projection_opens_an_empty_dialog() {
+        let projection = projection_with_tool();
+        let mut hits = HitMap::default();
+        hits.side_tool_summary_rows =
+            vec![(Rect::new(0, 0, 40, 1), SessionId::generate(), vec![0])];
+        let mut stack = DialogStack::default();
+        let mut dialog = None;
+        let mut detail = None;
+        assert!(route_tool_event(
+            &left_down(3, 0),
+            &hits,
+            Some(&projection),
+            None,
+            targets(&mut stack, &mut dialog, &mut detail),
+        ));
+        assert_eq!(dialog.as_ref().map(|dialog| dialog.tools.len()), Some(0));
+        assert!(matches!(dialog, Some(_)));
+    }
+
+    #[test]
+    fn summary_hit_is_not_a_tool_detail_row() {
+        let hits = summary_hits();
+        assert_eq!(hits.hit(3, 0), Some(Hit::ToolSummary(vec![0])));
+    }
 }

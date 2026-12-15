@@ -15,14 +15,30 @@ impl Runtime {
         mcp: Option<&crate::mcp::McpManager>,
         plugins: &[crate::plugins::PluginSpec],
     ) -> Result<String> {
-        let mcp_tools = mcp
-            .map(crate::mcp::McpManager::tool_declarations)
-            .unwrap_or_default();
         let plan_mode = options.permission_mode() == PermissionMode::Plan;
+        let mcp_tools: Vec<catalog::McpCatalogTool> = mcp
+            .map(|manager| {
+                manager
+                    .catalog_tools()
+                    .into_iter()
+                    .filter(|tool| {
+                        manager.tool_policy(&tool.declaration.name)
+                            != crate::mcp::McpToolPolicy::Deny
+                            && (!(options.read_only || plan_mode) || tool.read_only)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let visible = self.web_visibility(
+            session_id,
+            self.session_permission_mode(session_id, options.permission_mode())?,
+        );
         let mut entries: Vec<_> =
             catalog::entries(mode, options.read_only || plan_mode, &mcp_tools, plugins)
                 .into_iter()
-                .filter(|entry| self.tool_enabled_for_run(&entry.name, options))
+                .filter(|entry| {
+                    visible(&entry.name) && self.tool_enabled_for_run(&entry.name, options)
+                })
                 .collect();
         for declaration in
             self.host_tool_declarations(options, options.read_only || plan_mode, plan_mode)

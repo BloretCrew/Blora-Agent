@@ -15,13 +15,14 @@ use blora_types::{
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
-
+mod agent_messages;
 mod agents;
 mod artifacts;
 mod attachments;
 mod connection;
 mod event_store;
 mod goals;
+mod inbox;
 mod memories;
 mod record_rows;
 mod records;
@@ -34,10 +35,12 @@ mod team_records;
 mod teams;
 mod value;
 
+pub use inbox::InboxItem;
 pub use records::{
-    ArtifactRecord, CreateSession, GoalRecord, MemoryRecord, RunRequestRecord, SessionSpan,
-    SessionSummary, TeamAttachmentRecord, TeamColumnRecord, TeamLinkRecord, TeamRecord,
-    TeamTaskRecord, UsageActivity, UsageSample, UsageTotals, WorkflowRecord, WorkflowRunRecord,
+    AgentMessageMetrics, AgentRunDurationMetrics, ArtifactRecord, CreateSession, GoalRecord,
+    MemoryRecord, RunRequestRecord, SessionSpan, SessionSummary, TeamAttachmentRecord,
+    TeamColumnRecord, TeamLinkRecord, TeamRecord, TeamTaskRecord, UsageActivity, UsageSample,
+    UsageTotals, WorkflowRecord, WorkflowRunRecord,
 };
 
 pub struct SqliteStore {
@@ -60,7 +63,7 @@ impl SqliteStore {
     }
 
     /// Current storage schema version written by this build.
-    pub const STORE_VERSION: u32 = 23;
+    pub const STORE_VERSION: u32 = 31;
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn
@@ -74,10 +77,153 @@ pub(super) use value::parse_time;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AgentAdmission;
+    use crate::{AgentAdmission, FollowUpReservation};
     use blora_events::UserInput;
     use blora_session::TranscriptItem;
     use std::sync::Arc;
+
+    #[test]
+    fn opening_legacy_store_removes_task_mock_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, title TEXT NOT NULL,
+                    prompt TEXT NOT NULL, status TEXT NOT NULL, run_id TEXT, delay_until TEXT,
+                    attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3,
+                    auto_approve INTEGER NOT NULL DEFAULT 0,
+                    mock INTEGER NOT NULL DEFAULT 0, cron TEXT, error TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let conn = store.lock();
+        let has_mock: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'mock')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!has_mock);
+    }
+
+    #[test]
+    fn follow_up_task_reservation_is_idempotent_and_recovery_marks_unknown_work_interrupted() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let parent = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: ".".to_owned(),
+                mode: Mode::Agent,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let child = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: ".".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: Some(parent.clone()),
+            })
+            .unwrap();
+        let now = Utc::now();
+        let agent = AgentRecord {
+            id: AgentId::generate(),
+            parent_session_id: parent.clone(),
+            child_session_id: child,
+            role: "worker".to_owned(),
+            depth: 1,
+            status: "completed".to_owned(),
+            budget_turns: 6,
+            workspace_read_only: true,
+            summary: None,
+            summary_delivered: false,
+            owner_pid: None,
+            cancel_requested: false,
+            created_at: now,
+            updated_at: now,
+        };
+        store.insert_agent(&agent).unwrap();
+        let task = TaskId::generate();
+        let run = RunId::generate();
+        assert!(matches!(
+            store
+                .reserve_agent_follow_up(
+                    &parent,
+                    &agent.id,
+                    &task,
+                    &run,
+                    "stable-key",
+                    "input-hash",
+                    now,
+                    3,
+                    8,
+                    std::process::id(),
+                    true,
+                )
+                .unwrap(),
+            FollowUpReservation::Created(_)
+        ));
+        let event_count = store.load_events(&parent).unwrap().len();
+        assert!(matches!(
+            store
+                .reserve_agent_follow_up(
+                    &parent,
+                    &agent.id,
+                    &TaskId::generate(),
+                    &RunId::generate(),
+                    "stable-key",
+                    "input-hash",
+                    now,
+                    3,
+                    8,
+                    std::process::id(),
+                    true,
+                )
+                .unwrap(),
+            FollowUpReservation::Existing(_)
+        ));
+        assert_eq!(store.load_events(&parent).unwrap().len(), event_count);
+        assert!(matches!(
+            store
+                .reserve_agent_follow_up(
+                    &parent,
+                    &agent.id,
+                    &TaskId::generate(),
+                    &RunId::generate(),
+                    "stable-key",
+                    "different-hash",
+                    now,
+                    3,
+                    8,
+                    std::process::id(),
+                    true,
+                )
+                .unwrap(),
+            FollowUpReservation::InputConflict
+        ));
+        assert_eq!(store.recover_agent_follow_up_tasks(Utc::now()).unwrap(), 1);
+        let events = store.load_events(&parent).unwrap();
+        assert_eq!(events.len(), event_count + 1);
+        assert_eq!(
+            events.last().unwrap().event_type,
+            "agent.follow_up_task_completed"
+        );
+        assert_eq!(events.last().unwrap().payload["status"], "interrupted");
+        assert_eq!(
+            store
+                .get_agent_follow_up(&parent, "stable-key")
+                .unwrap()
+                .unwrap()
+                .status,
+            "interrupted"
+        );
+    }
 
     #[test]
     fn child_session_creation_commits_owner_and_event_together() {
@@ -1229,6 +1375,99 @@ mod tests {
             store.list_run_requests(&id).unwrap()[0].status,
             "interrupted"
         );
+    }
+
+    #[test]
+    fn creates_tui_text_preferences_for_legacy_database_and_reopens_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-preferences.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                 CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, title TEXT, workspace_path TEXT NOT NULL,
+                    mode TEXT NOT NULL, status TEXT NOT NULL, parent_session_id TEXT,
+                    user_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+        }
+        for _ in 0..2 {
+            let store = SqliteStore::open(&path).unwrap();
+            store.set_tui_permission_mode("auto").unwrap();
+            assert_eq!(
+                store.tui_permission_mode().unwrap().as_deref(),
+                Some("auto")
+            );
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_auto_session_permissions_to_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations VALUES (25, 'legacy');
+                 CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, title TEXT, workspace_path TEXT NOT NULL,
+                    mode TEXT NOT NULL, status TEXT NOT NULL, parent_session_id TEXT,
+                    user_id TEXT, permission_mode TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE session_settings (
+                    session_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    PRIMARY KEY (session_id, key)
+                 );
+                 INSERT INTO sessions VALUES ('legacy-session', NULL, '/legacy', 'code', 'active', NULL, NULL, 'auto', 'now', 'now');
+                 INSERT INTO session_settings VALUES ('legacy-session', 'permission_mode', 'auto', 'now');
+                 INSERT INTO session_settings VALUES ('legacy-session', 'permission.before_plan', 'auto', 'now');",
+            )
+            .unwrap();
+        }
+
+        let migrated = SqliteStore::open(&path).unwrap();
+        let conn = migrated.lock();
+        let session_mode: String = conn
+            .query_row(
+                "SELECT permission_mode FROM sessions WHERE id='legacy-session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(session_mode, "bypassPermissions");
+        for key in ["permission_mode", "permission.before_plan"] {
+            let value: String = conn
+                .query_row(
+                    "SELECT value FROM session_settings WHERE session_id='legacy-session' AND key=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                value,
+                if key == "permission_mode" {
+                    "bypassPermissions"
+                } else {
+                    "default"
+                }
+            );
+        }
+        drop(conn);
+        drop(migrated);
+
+        let reopened = SqliteStore::open(&path).unwrap();
+        let conn = reopened.lock();
+        let session_mode: String = conn
+            .query_row(
+                "SELECT permission_mode FROM sessions WHERE id='legacy-session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(session_mode, "bypassPermissions");
     }
 
     #[test]

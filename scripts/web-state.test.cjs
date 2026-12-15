@@ -12,7 +12,7 @@ test('late session selection cannot close the current event stream; bypass requi
   const context = vm.createContext({ state, api: async path => ({ id: path.split('/').pop(), permission_mode: null, mode: 'code', run_status: null }),
     hideAlert() {}, setRunning() {}, window: { dispatchEvent() {} }, CustomEvent: function () {},
     title: {}, pathEl: {}, sessionTitle: s => s.id, applyPermission: mode => { state.permission = mode; }, applyRunMode() {},
-    renderUsage() {}, renderPlan() {}, renderQuestion() {}, renderTranscript() {}, renderSubagents() {}, refreshTasks: async () => {}, refreshWorkPanels: async () => {}, refreshSessions: async () => {}, renderSessionBreadcrumb() {},
+    renderUsage() {}, renderPlan() {}, renderQuestion() {}, renderTranscript() {}, renderSubagents() {}, refreshTasks: async () => {}, refreshWorkPanels: async () => {}, refreshSessions: async () => {}, renderSessionBreadcrumb() {}, syncSettingsControls() {},
     refreshApprovals: () => state.sessionId === 'A' ? delayed.promise : Promise.resolve(), showAlert() {},
     EventSource: function (url) { this.url = url; this.closed = false; this.close = () => { this.closed = true; }; streams.push(this); }, handleSessionEvent() {},
   });

@@ -182,37 +182,6 @@ impl LocalBackend {
     }
 
     pub(crate) fn resolve_for_write(&self, path: &str) -> Result<PathBuf> {
-        let requested = path.trim();
-        let raw = PathBuf::from(requested);
-        let candidate = if raw.is_absolute() {
-            raw
-        } else {
-            self.policy.workspace().join(raw)
-        };
-        if let Some(parent) = candidate.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        self.policy.resolve(requested).or_else(|_| {
-            let normalized = {
-                use std::path::Component;
-                let mut out = PathBuf::new();
-                for component in candidate.components() {
-                    match component {
-                        Component::ParentDir => {
-                            out.pop();
-                        }
-                        Component::CurDir => {}
-                        other => out.push(other.as_os_str()),
-                    }
-                }
-                out
-            };
-            if !normalized.starts_with(self.policy.workspace()) {
-                return Err(BloraError::Policy(format!(
-                    "path escapes workspace: {requested}"
-                )));
-            }
-            Ok(normalized)
-        })
+        self.policy.resolve(path)
     }
 }

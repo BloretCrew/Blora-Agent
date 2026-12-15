@@ -4,6 +4,13 @@
 use super::*;
 use crate::coordinator_helpers::{generate_session_title, wall_clock_exceeded};
 
+pub(super) enum TurnLimitReview {
+    Continue(u32),
+    Pause(String),
+    Cancelled,
+    NestedRunLimit,
+}
+
 pub(super) struct RunStart {
     pub(super) turn_id: TurnId,
     pub(super) wall_started: std::time::Instant,
@@ -15,6 +22,7 @@ pub(super) struct RunLifecycleRequest<'a> {
     pub(super) run_id: &'a RunId,
     pub(super) prompt: &'a str,
     pub(super) references: Option<Value>,
+    pub(super) inbox_id: Option<i64>,
     pub(super) attachments: Vec<blora_content::AttachmentRef>,
     pub(super) cancel: &'a CancelToken,
     pub(super) mode: Mode,
@@ -25,11 +33,8 @@ pub(super) struct RunLifecycleRequest<'a> {
     pub(super) provider: &'a dyn Provider,
     pub(super) title_prompt: &'a str,
     pub(super) exec_root: &'a str,
-}
-
-pub(super) enum ToolFreeTurn {
-    Continue,
-    Completed(RunId),
+    /// True when reusing a paused run: skip `run.created` and title generation.
+    pub(super) resume: bool,
 }
 
 pub(super) enum RunGate {
@@ -61,7 +66,7 @@ impl Runtime {
         Ok(RunGate::Continue)
     }
 
-    pub(super) fn report_turn_limit_progress(
+    pub(super) fn review_turn_limit(
         &self,
         session_id: &SessionId,
         run_id: &RunId,
@@ -69,17 +74,96 @@ impl Runtime {
         providers: &[Box<dyn Provider>],
         provider_index: &mut usize,
         model: &str,
-        mut messages: Vec<ChatMessage>,
         options: &RunOptions,
         cancel: &CancelToken,
-    ) -> Result<()> {
-        messages.push(ChatMessage::text("user", TURN_LIMIT_PROMPT));
-        let Ok(request) =
-            self.completion_request(session_id, model.to_owned(), messages, Vec::new(), options)
-        else {
-            return Ok(());
+    ) -> Result<TurnLimitReview> {
+        if cancel.is_cancelled() {
+            return Ok(TurnLimitReview::Cancelled);
+        }
+        if self.session_depth(session_id)? > 0 {
+            return Ok(TurnLimitReview::NestedRunLimit);
+        }
+        let projection = self.show_session(session_id)?;
+        let events = self.store.load_events(session_id)?;
+        let mut transcript = projection
+            .transcript
+            .iter()
+            .rev()
+            .take(12)
+            .rev()
+            .map(|item| match item {
+                blora_session::TranscriptItem::User { text, .. } => format!("user: {text}"),
+                blora_session::TranscriptItem::Assistant { text, .. } => {
+                    format!("assistant: {text}")
+                }
+                blora_session::TranscriptItem::Tool {
+                    name,
+                    status,
+                    output,
+                    ..
+                } => format!(
+                    "tool {name} ({status}): {}",
+                    output.as_deref().unwrap_or("")
+                ),
+                _ => String::new(),
+            })
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(event) = events
+            .iter()
+            .rev()
+            .find(|event| event.run_id.as_ref() == Some(run_id) && event.event_type == "user.input")
+            && let Some(text) = event
+                .payload
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+        {
+            transcript = format!("Original task:\n{text}\n\nRecent activity:\n{transcript}");
+        }
+        let prompt = format!(
+            "Review the parent run for legitimate progress versus being stuck, repeating work, or blocked. Consider the original task as well as the transcript. Return exactly one JSON object with status (normal/abnormal), diagnosis, and suggested_turns (positive integer when normal, otherwise 0).\n\n{transcript}"
+        );
+        let review = self.spawn_subagent(session_id, "limit_review", &prompt, options, cancel);
+        if cancel.is_cancelled() {
+            return Ok(TurnLimitReview::Cancelled);
+        }
+        let report = match review {
+            Ok(report) => report,
+            Err(error) => {
+                return Err(BloraError::Other(format!(
+                    "turn-limit subagent review failed: {error}"
+                )));
+            }
         };
-        if let Ok((completion, streamed)) = self.call_with_retry(
+        if !Self::is_valid_review(&report) {
+            return Err(BloraError::Other(
+                "turn-limit subagent returned an invalid report".to_owned(),
+            ));
+        }
+        let review = format!("subagent report: {report}");
+        if let Some(turns) = Self::parse_healthy_review(&report) {
+            return Ok(TurnLimitReview::Continue(turns));
+        }
+        let system = "Decide how to proceed after the model-turn budget. If the subagent reports normal progress and a valid positive suggested_turns, continue with a positive additional_turns. If abnormal, missing, invalid, or failed, decide whether to stop and summarize or continue. Reply with exactly one JSON object containing action (continue or stop), additional_turns (integer), and summary (string).";
+        let messages = vec![
+            ChatMessage::text("system", system),
+            ChatMessage::text("user", format!("Subagent report:\n{review}")),
+        ];
+        let request = match self.completion_request(
+            session_id,
+            model.to_owned(),
+            messages,
+            Vec::new(),
+            options,
+        ) {
+            Ok(request) => request,
+            Err(BloraError::Cancelled) if cancel.is_cancelled() => {
+                return Ok(TurnLimitReview::Cancelled);
+            }
+            Err(error) => return Err(error),
+        };
+        let response = self.call_with_retry(
             session_id,
             run_id,
             turn_id,
@@ -88,27 +172,161 @@ impl Runtime {
             model,
             &request,
             cancel,
-        ) {
-            self.record_turn_limit_response(session_id, run_id, turn_id, &completion, &streamed)?;
+        );
+        let (completion, streamed) = match response {
+            Ok(response) => response,
+            Err(BloraError::Cancelled) if cancel.is_cancelled() => {
+                return Ok(TurnLimitReview::Cancelled);
+            }
+            Err(error) => return Err(error),
+        };
+        self.record_turn_limit_response(session_id, run_id, turn_id, &completion, &streamed)?;
+        let text = if completion.text.is_empty() {
+            streamed
+        } else {
+            completion.text
+        };
+        let parsed: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(BloraError::Other(format!(
+                    "turn-limit decision returned invalid JSON: {error}"
+                )));
+            }
+        };
+        match parsed.get("action").and_then(serde_json::Value::as_str) {
+            Some("stop") => {
+                let Some(summary) = parsed.get("summary").and_then(serde_json::Value::as_str)
+                else {
+                    return Ok(TurnLimitReview::Pause(
+                        "The turn-limit decision stopped without a summary.".to_owned(),
+                    ));
+                };
+                if summary.trim().is_empty() {
+                    return Ok(TurnLimitReview::Pause(
+                        "The turn-limit decision stopped without a summary.".to_owned(),
+                    ));
+                }
+                self.emit(
+                    session_id,
+                    Some(run_id),
+                    Some(turn_id),
+                    KnownPayload::AssistantMessageCompleted(AssistantMessageCompleted {
+                        text: summary.to_owned(),
+                        ..Default::default()
+                    }),
+                )?;
+                return Ok(TurnLimitReview::Pause(summary.to_owned()));
+            }
+            Some("continue") => {}
+            _ => {
+                return Err(BloraError::Other(
+                    "turn-limit decision action was invalid".to_owned(),
+                ));
+            }
         }
-        Ok(())
+        let Some(summary) = parsed.get("summary").and_then(serde_json::Value::as_str) else {
+            return Ok(TurnLimitReview::Pause(
+                "The turn-limit decision did not provide a summary.".to_owned(),
+            ));
+        };
+        if summary.trim().is_empty() {
+            return Ok(TurnLimitReview::Pause(
+                "The turn-limit decision did not provide a summary.".to_owned(),
+            ));
+        }
+        {
+            self.emit(
+                session_id,
+                Some(run_id),
+                Some(turn_id),
+                KnownPayload::AssistantMessageCompleted(AssistantMessageCompleted {
+                    text: summary.to_owned(),
+                    ..Default::default()
+                }),
+            )?;
+        }
+        let Some(turns) = parsed
+            .get("additional_turns")
+            .and_then(serde_json::Value::as_u64)
+        else {
+            return Ok(TurnLimitReview::Pause(
+                "The turn-limit decision did not provide a usable continuation budget.".to_owned(),
+            ));
+        };
+        if turns == 0 {
+            return Ok(TurnLimitReview::Pause(summary.to_owned()));
+        }
+        Ok(TurnLimitReview::Continue(
+            u32::try_from(turns).unwrap_or(u32::MAX),
+        ))
     }
 
-    pub(super) fn finish_tool_free_turn(
-        &self,
-        session_id: &SessionId,
-        run_id: &RunId,
-        turn_id: &TurnId,
-        turn: u32,
-        finish_reason: &str,
-        max_turns: u32,
-        policy: &mut TurnPolicy,
-    ) -> Result<ToolFreeTurn> {
-        if policy.should_continue_after_length_limit(finish_reason, turn, max_turns) {
-            return Ok(ToolFreeTurn::Continue);
+    fn parse_healthy_review(report: &str) -> Option<u32> {
+        let value = Self::review_value(report)?;
+        if value.get("status")?.as_str()? != "normal" {
+            return None;
         }
-        self.complete_run(session_id, run_id, turn_id, turn + 1)
-            .map(ToolFreeTurn::Completed)
+        let turns = value.get("suggested_turns")?.as_u64()?;
+        if turns == 0 {
+            return None;
+        }
+        Some(u32::try_from(turns).unwrap_or(u32::MAX))
+    }
+
+    fn is_valid_review(report: &str) -> bool {
+        let Some(value) = Self::review_value(report) else {
+            return false;
+        };
+        let Some(status) = value.get("status").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        if !matches!(status, "normal" | "abnormal")
+            || value
+                .get("diagnosis")
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+        {
+            return false;
+        }
+        let Some(_turns) = value
+            .get("suggested_turns")
+            .and_then(serde_json::Value::as_u64)
+        else {
+            return false;
+        };
+        true
+    }
+
+    fn review_value(report: &str) -> Option<serde_json::Value> {
+        let report = report.trim();
+        let Some((header, body)) = report.split_once('\n') else {
+            return None;
+        };
+        if !header.starts_with("<subagent ")
+            || !header.contains("role=\"limit_review\"")
+            || !header.contains("status=\"completed\"")
+        {
+            return None;
+        }
+        let body = body
+            .split("\n\n[full transcript:")
+            .next()?
+            .split("</subagent>")
+            .next()?
+            .trim();
+        let Some(start) = body.find('{') else {
+            return None;
+        };
+        let Some(end) = body.rfind('}') else {
+            return None;
+        };
+        serde_json::from_str::<serde_json::Value>(&body[start..=end]).ok()
+    }
+
+    #[cfg(test)]
+    pub(super) fn parse_healthy_review_for_test(report: &str) -> Option<u32> {
+        Self::parse_healthy_review(report)
     }
 
     pub(super) fn start_run_lifecycle(&self, request: RunLifecycleRequest<'_>) -> Result<RunStart> {
@@ -118,6 +336,7 @@ impl Runtime {
             prompt,
             references,
             attachments,
+            inbox_id,
             cancel,
             mode,
             permission_mode,
@@ -127,19 +346,22 @@ impl Runtime {
             provider,
             title_prompt,
             exec_root,
+            resume,
         } = request;
         let turn_id = TurnId::generate();
         let wall_started = std::time::Instant::now();
-        self.emit(
-            session_id,
-            Some(run_id),
-            Some(&turn_id),
-            KnownPayload::RunCreated(RunCreated {
-                mode,
-                model: Some(model.to_owned()),
-                permission_mode: Some(permission_mode.as_str().to_owned()),
-            }),
-        )?;
+        if !resume {
+            self.emit(
+                session_id,
+                Some(run_id),
+                Some(&turn_id),
+                KnownPayload::RunCreated(RunCreated {
+                    mode,
+                    model: Some(model.to_owned()),
+                    permission_mode: Some(permission_mode.as_str().to_owned()),
+                }),
+            )?;
+        }
         if cancel.is_cancelled() {
             return match self.cancel_run(session_id, run_id, &turn_id) {
                 Err(error) => Err(error),
@@ -161,6 +383,7 @@ impl Runtime {
             prompt.to_owned(),
             references,
             attachments,
+            inbox_id,
         )?;
         self.maybe_generate_run_title(
             session_id,
@@ -355,6 +578,7 @@ impl Runtime {
         run_id: &RunId,
         turn_id: &TurnId,
         model_turn: u32,
+        internal: bool,
     ) -> Result<RunId> {
         self.emit(
             session_id,
@@ -364,6 +588,9 @@ impl Runtime {
                 summary: Some(format!("completed in {model_turn} model turns")),
             }),
         )?;
+        if internal {
+            return Ok(run_id.clone());
+        }
         let _ = self.checkpoint(session_id, Some(run_id), Some("run completed"));
         if self.config.features.memory && self.config.context.include_memory {
             let _ = self.distill_memories(session_id);
@@ -377,6 +604,26 @@ impl Runtime {
             })
             .to_string(),
         );
+        Ok(run_id.clone())
+    }
+
+    /// Stop a run without completing it. The run is resumable by the next user
+    /// message through [`Runtime::resume_paused_run`].
+    pub(super) fn pause_run(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        turn_id: &TurnId,
+        reason: &str,
+    ) -> Result<RunId> {
+        self.emit(
+            session_id,
+            Some(run_id),
+            Some(turn_id),
+            KnownPayload::RunPaused(blora_events::RunPaused {
+                reason: Some(reason.to_owned()),
+            }),
+        )?;
         Ok(run_id.clone())
     }
 
@@ -458,82 +705,5 @@ impl Runtime {
                 finish_reason: Some(completion.finish_reason.clone()),
             }),
         )
-    }
-
-    pub fn run_mock(
-        &self,
-        session_id: &SessionId,
-        prompt: &str,
-        cancel: &CancelToken,
-        options: &MockRunOptions,
-    ) -> Result<RunId> {
-        if prompt.trim().is_empty() {
-            return Err(BloraError::Other("prompt must not be empty".to_owned()));
-        }
-        let run_id = RunId::generate();
-        let turn_id = TurnId::generate();
-        self.emit(
-            session_id,
-            Some(&run_id),
-            Some(&turn_id),
-            KnownPayload::RunCreated(RunCreated {
-                mode: Mode::Code,
-                model: Some(options.model.clone()),
-                permission_mode: None,
-            }),
-        )?;
-        if cancel.is_cancelled() {
-            return self.cancel_run(session_id, &run_id, &turn_id);
-        }
-        self.emit(
-            session_id,
-            Some(&run_id),
-            Some(&turn_id),
-            KnownPayload::RunStarted(RunStarted {
-                model: Some(options.model.clone()),
-            }),
-        )?;
-        self.emit(
-            session_id,
-            Some(&run_id),
-            Some(&turn_id),
-            KnownPayload::UserInput(UserInput {
-                text: prompt.to_owned(),
-                ..Default::default()
-            }),
-        )?;
-        let mut assembled = String::new();
-        for chunk in &options.chunks {
-            if cancel.is_cancelled() {
-                return self.cancel_run(session_id, &run_id, &turn_id);
-            }
-            assembled.push_str(chunk);
-            self.emit(
-                session_id,
-                Some(&run_id),
-                Some(&turn_id),
-                KnownPayload::AssistantDelta(AssistantDelta {
-                    text: chunk.clone(),
-                }),
-            )?;
-        }
-        self.emit(
-            session_id,
-            Some(&run_id),
-            Some(&turn_id),
-            KnownPayload::AssistantMessageCompleted(AssistantMessageCompleted {
-                text: assembled,
-                ..Default::default()
-            }),
-        )?;
-        self.emit(
-            session_id,
-            Some(&run_id),
-            Some(&turn_id),
-            KnownPayload::RunCompleted(RunCompleted {
-                summary: Some("mock completed".to_owned()),
-            }),
-        )?;
-        Ok(run_id)
     }
 }

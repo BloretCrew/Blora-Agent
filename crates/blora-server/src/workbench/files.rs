@@ -11,35 +11,41 @@ use std::sync::Mutex;
 
 static WORKSPACE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+pub(crate) const REVISION_CONFLICT: &str = "workspace file changed since it was read";
+
+// Logs are scoped by process ownership, not by the (possibly shared) workspace.
+pub(super) fn process_log_path(path: &FsPath) -> bool {
+    let mut previous_blora = false;
+    for part in path.components() {
+        if previous_blora && part.as_os_str().eq_ignore_ascii_case("processes") {
+            return true;
+        }
+        previous_blora = part.as_os_str().eq_ignore_ascii_case(".blora");
+    }
+    false
+}
+
 pub(crate) fn workspace_file_target(
     workspace: &FsPath,
     relative: &str,
 ) -> Result<PathBuf, ApiError> {
-    let root = workspace
-        .canonicalize()
-        .map_err(|_| ApiError::forbidden())?;
     let requested = FsPath::new(relative);
     if relative.is_empty()
+        || process_log_path(&workspace.join(requested))
         || requested.is_absolute()
         || requested
             .components()
             .any(|component| !matches!(component, Component::Normal(_)))
         || requested
             .components()
-            .any(|component| component.as_os_str() == ".git")
+            .any(|component| component.as_os_str().eq_ignore_ascii_case(".git"))
     {
         return Err(ApiError::forbidden());
     }
-    let parent = requested.parent().unwrap_or_else(|| FsPath::new("."));
-    let parent = root
-        .join(parent)
-        .canonicalize()
-        .map_err(|_| ApiError::forbidden())?;
-    if !parent.starts_with(&root) || !parent.is_dir() {
+    let target = validate_write_target(workspace, relative)?;
+    if !target.parent().is_some_and(FsPath::is_dir) {
         return Err(ApiError::forbidden());
     }
-    let name = requested.file_name().ok_or_else(ApiError::forbidden)?;
-    let target = parent.join(name);
     match std::fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             return Err(ApiError::forbidden());
@@ -64,19 +70,36 @@ pub(crate) async fn write_workspace_file(
     headers: HttpHeaderMap,
     Json(body): Json<WorkspaceWriteBody>,
 ) -> Result<Json<Value>, ApiError> {
-    if body.contents.len() > 2 * 1024 * 1024 {
-        return Err(ApiError("workspace file exceeds 2 MiB limit".to_owned()));
-    }
     let (session_id, workspace) = session(&state, &headers, &body.session)?;
-    blocking(move || write_workspace_file_inner(state, session_id, workspace, body)).await
+    blocking(move || {
+        let revision = write_workspace_file_inner(
+            &state,
+            &session_id,
+            &workspace,
+            &body.path,
+            &body.contents,
+            &body.expected_revision,
+        )?;
+        Ok(Json(
+            json!({ "path": body.path, "written": true, "revision": revision }),
+        ))
+    })
+    .await
 }
 
-fn write_workspace_file_inner(
-    state: AppState,
-    session_id: blora_types::SessionId,
-    workspace: PathBuf,
-    body: WorkspaceWriteBody,
-) -> Result<Json<Value>, ApiError> {
+pub(crate) fn write_workspace_file_inner(
+    state: &AppState,
+    session_id: &SessionId,
+    workspace: &FsPath,
+    path: &str,
+    contents: &str,
+    expected_revision: &str,
+) -> Result<String, ApiError> {
+    if contents.len() > 2 * 1024 * 1024 || contents.contains('\0') {
+        return Err(ApiError(
+            "editor requires a UTF-8 text file up to 2 MiB".to_owned(),
+        ));
+    }
     let _admission = state
         .run_admission
         .lock()
@@ -84,8 +107,8 @@ fn write_workspace_file_inner(
     if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(ApiError::conflict("daemon is stopping"));
     }
-    idle(&state, &session_id)?;
-    let target = workspace_file_target(&workspace, &body.path)?;
+    idle(state, session_id)?;
+    let target = workspace_file_target(workspace, path)?;
     let _write_lock = WORKSPACE_WRITE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -113,10 +136,8 @@ fn write_workspace_file_inner(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => ("absent".to_owned(), None),
         Err(_) => return Err(ApiError::forbidden()),
     };
-    if body.expected_revision != current_revision {
-        return Err(ApiError::conflict(
-            "workspace file changed since it was read",
-        ));
+    if expected_revision != current_revision {
+        return Err(ApiError::conflict(REVISION_CONFLICT));
     }
 
     let temporary = target
@@ -146,7 +167,7 @@ fn write_workspace_file_inner(
     }
     use std::io::Write;
     if let Err(error) = file
-        .write_all(body.contents.as_bytes())
+        .write_all(contents.as_bytes())
         .and_then(|()| file.sync_all())
     {
         let _ = std::fs::remove_file(&temporary);
@@ -157,11 +178,23 @@ fn write_workspace_file_inner(
         let _ = std::fs::remove_file(&temporary);
         return Err(ApiError(format!("cannot replace workspace file: {error}")));
     }
-    Ok(Json(json!({
-        "path": body.path,
-        "revision": format!("{:x}", Sha256::digest(body.contents.as_bytes())),
-        "written": true,
-    })))
+    Ok(format!("{:x}", Sha256::digest(contents.as_bytes())))
+}
+
+pub(crate) fn read_editable_file(workspace: &FsPath, path: &str) -> Result<String, ApiError> {
+    let target = workspace_file_target(workspace, path)?;
+    use std::io::Read;
+    const MAX: usize = 2 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(target)
+        .and_then(|file| file.take((MAX + 1) as u64).read_to_end(&mut bytes))
+        .map_err(|_| ApiError("cannot read workspace file".to_owned()))?;
+    if bytes.len() > MAX || bytes.contains(&0) {
+        return Err(ApiError(
+            "editor requires a UTF-8 text file up to 2 MiB".to_owned(),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| ApiError("editor requires valid UTF-8".to_owned()))
 }
 
 #[derive(Deserialize)]
@@ -178,24 +211,14 @@ pub(crate) async fn workspace_file(
     Query(query): Query<FileQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let workspace = query_workspace(&state, &headers, query.session.as_deref())?;
+    if process_log_path(&workspace.join(&query.path)) {
+        return Err(ApiError::forbidden());
+    }
     let contents = if query.editable {
-        let target = workspace_file_target(&workspace, &query.path)?;
-        tokio::task::spawn_blocking(move || {
-            use std::io::Read;
-            const MAX: usize = 2 * 1024 * 1024;
-            let mut bytes = Vec::new();
-            std::fs::File::open(target)
-                .and_then(|file| file.take((MAX + 1) as u64).read_to_end(&mut bytes))
-                .map_err(|_| ApiError("cannot read workspace file".to_owned()))?;
-            if bytes.len() > MAX || bytes.contains(&0) {
-                return Err(ApiError(
-                    "editor requires a UTF-8 text file up to 2 MiB".to_owned(),
-                ));
-            }
-            String::from_utf8(bytes).map_err(|_| ApiError("editor requires valid UTF-8".to_owned()))
-        })
-        .await
-        .map_err(|_| ApiError("workspace read failed".to_owned()))??
+        let path = query.path.clone();
+        tokio::task::spawn_blocking(move || read_editable_file(&workspace, &path))
+            .await
+            .map_err(|_| ApiError("workspace read failed".to_owned()))??
     } else {
         state
             .runtime

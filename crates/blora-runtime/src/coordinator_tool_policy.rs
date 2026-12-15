@@ -44,6 +44,7 @@ impl Runtime {
                     | "skill_manage"
                     | "delegate"
                     | "subagent"
+                    | "agent_message"
                     | "handoff"
                     | "execute_code"
                     | "browser"
@@ -92,8 +93,8 @@ impl Runtime {
             return features.plugins;
         }
         match name {
-            "delegate" | "subagent" | "handoff" | "goal" | "team" | "team_task" | "workflow"
-            | "session_search" => features.subagents,
+            "delegate" | "subagent" | "agent_message" | "handoff" | "goal" | "team"
+            | "team_task" | "workflow" | "session_search" => features.subagents,
             "schedule" | "schedule_task" => features.scheduler,
             "read_file" | "list_dir" | "search" | "grep" | "glob" | "view_image" => {
                 self.config.context.git_snapshot
@@ -108,6 +109,7 @@ impl Runtime {
                     && !matches!(self.config.home, HomeMode::Disabled)
             }
             "browser" | "computer" | "process" | "artifact" => features.background_processes,
+            "present_ui" => features.intelligent_ui,
             "git_worktree" => features.worktree,
             _ => true,
         }
@@ -149,7 +151,7 @@ impl Runtime {
         mode: Mode,
     ) -> Result<Option<(LocalBackend, Value)>> {
         let backend = self.backend_for_permission(session_id, backend)?;
-        let arguments: Value = match parse_tool_arguments(&call.arguments) {
+        let mut arguments: Value = match parse_tool_arguments(&call.arguments) {
             Ok(value) => value,
             Err(message) => {
                 self.emit(
@@ -196,7 +198,27 @@ impl Runtime {
                 call_id: Some(call.id.clone()),
             }),
         )?;
-        if options.read_only && !ToolRegistry::is_read_only(&call.name) {
+        let read_only = self.host_tool(&call.name).map_or_else(
+            || ToolRegistry::is_read_only(&call.name),
+            |tool| tool.read_only(),
+        );
+        if backend.policy().mode() == PermissionMode::Plan
+            && !read_only
+            && !matches!(
+                call.name.as_str(),
+                "exit_plan_mode" | "ask_user" | "write_file" | "apply_patch" | "shell"
+            )
+        {
+            self.record_tool_failure_output(
+                session_id,
+                run_id,
+                turn_id,
+                call,
+                format!("{} blocked in plan mode", call.name),
+            )?;
+            return Ok(None);
+        }
+        if options.read_only && !read_only {
             self.record_tool_failure_output(
                 session_id,
                 run_id,
@@ -205,6 +227,27 @@ impl Runtime {
                 format!("{} blocked in read-only role", call.name),
             )?;
             return Ok(None);
+        }
+        if call.name == "agent_message" && options.permission_mode() == PermissionMode::Plan {
+            self.record_tool_failure_output(
+                session_id,
+                run_id,
+                turn_id,
+                call,
+                "agent_message blocked in plan mode".to_owned(),
+            )?;
+            return Ok(None);
+        }
+        if call.name == "shell"
+            && arguments["cwd"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            arguments["cwd"] = json!(
+                self.show_session(session_id)?
+                    .shell_cwd
+                    .unwrap_or_else(|| ".".into())
+            );
         }
         let before = hooks::run_in(
             self.config.hooks_dir().as_deref(),
@@ -242,12 +285,13 @@ impl Runtime {
             )?;
             return Ok(None);
         }
-        if before.decision == HookDecision::Ask && options.permission_mode() != PermissionMode::Yolo
-        {
+        let mut backend = backend;
+        if before.decision == HookDecision::Ask {
             let summary = format!("hook requested confirmation for {}", call.name);
             let allowed = options.interactive
-                && self
-                    .await_approval(session_id, run_id, turn_id, &call.name, &summary, cancel)?;
+                && self.await_human(session_id, run_id, turn_id, &call.name, &summary, cancel)?
+                && self.session_permission_mode(session_id, backend.policy().mode())?
+                    == backend.policy().mode();
             if !allowed {
                 self.record_tool_failure_output(
                     session_id,
@@ -258,6 +302,10 @@ impl Runtime {
                 )?;
                 return Ok(None);
             }
+            backend = LocalBackend::new(backend.policy().granting(&summary))
+                .with_process_session(session_id)
+                .with_isolation(backend.isolation())
+                .with_pty_enabled(self.config.tool_services.pty_enabled);
         }
         self.emit(
             session_id,
@@ -265,6 +313,7 @@ impl Runtime {
             Some(turn_id),
             KnownPayload::ToolStarted(ToolStarted {
                 tool: call.name.clone(),
+                call_id: Some(call.id.clone()),
             }),
         )?;
         Ok(Some((backend, arguments)))

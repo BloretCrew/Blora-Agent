@@ -226,8 +226,14 @@ impl RunHandle {
     }
 
     pub fn steer(&self, message: &str) -> Result<()> {
-        self.inner.runtime.queue_steer(&self.session_id, message)?;
-        Ok(())
+        self.inner
+            .enqueue(&self.session_id, "steer", message, vec![], "")
+            .map(|_| ())
+    }
+
+    pub fn follow_up(&self, message: &str) -> Result<crate::InboxItem> {
+        self.inner
+            .enqueue(&self.session_id, "follow_up", message, vec![], "")
     }
 
     pub fn approve(&self, approval_id: &ApprovalId, allow: bool) -> Result<()> {

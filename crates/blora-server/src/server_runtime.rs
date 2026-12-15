@@ -18,6 +18,7 @@ pub(super) async fn serve_with_shutdown<F>(
     workspace: PathBuf,
     require_auth: bool,
     shutdown: F,
+    connector_home: Option<PathBuf>,
 ) -> Result<(), String>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -33,6 +34,7 @@ where
         shutdown,
         None,
         None,
+        connector_home,
     )
     .await
 }
@@ -45,6 +47,7 @@ pub(super) async fn serve_with_listener_and_control<F>(
     shutdown: F,
     control_token: impl Into<Option<String>>,
     instance_id: impl Into<Option<String>>,
+    connector_home: Option<PathBuf>,
 ) -> Result<(), String>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -55,8 +58,23 @@ where
     if control_token.is_some() && !bind.ip().is_loopback() {
         return Err("daemon control endpoint requires a loopback bind address".to_owned());
     }
+    let runtime = if require_auth {
+        Arc::new(runtime.for_multi_user())
+    } else {
+        runtime
+    };
     let recovery_runtime = runtime.clone();
     tokio::task::spawn_blocking(move || recovery_runtime.reconcile_stale_agents())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    let task_recovery_runtime = runtime.clone();
+    tokio::task::spawn_blocking(move || task_recovery_runtime.recover_agent_follow_up_tasks())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    let wakeup_runtime = runtime.clone();
+    tokio::task::spawn_blocking(move || wakeup_runtime.recover_agent_message_wakeups())
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
@@ -91,7 +109,7 @@ where
         daemon_mode,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         control_token,
-        connector: connector::ConnectorManager::from_env(true),
+        connector: connector::ConnectorManager::from_env_for_home(true, connector_home.as_deref()),
     };
     let connector_task = connector::spawn_connector_task(state.clone(), shutdown_rx.clone());
     tracing::info!(
@@ -123,10 +141,13 @@ where
         }
     };
     let router = app_routes::build(state.clone(), instance_id);
-    let result = axum::serve(listener, router)
-        .with_graceful_shutdown(combined_shutdown)
-        .await
-        .map_err(|err| err.to_string());
+    let result = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(combined_shutdown)
+    .await
+    .map_err(|err| err.to_string());
     pump.abort();
     let _ = pump.await;
     state.connector.stop_active();
@@ -146,5 +167,6 @@ where
             Err(_) => return Err("subagents did not stop within 30 seconds".to_owned()),
         }
     }
+    runtime_for_shutdown.shutdown_mcp_managers();
     result
 }

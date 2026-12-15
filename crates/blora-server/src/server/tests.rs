@@ -6,12 +6,15 @@ use super::*;
 use std::time::Instant;
 use tower::ServiceExt;
 
+#[path = "session_inputs_http.rs"]
+mod session_inputs_http;
+
 #[test]
 fn cancel_map_cleanup_removes_session_after_panic() {
     let map = Arc::new(Mutex::new(HashMap::new()));
     map.lock()
         .unwrap()
-        .insert("ses_panic".to_owned(), CancelToken::new());
+        .insert("ses_panic".to_owned(), CancelToken::new().into());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
         let map = map.clone();
         move || {
@@ -87,6 +90,33 @@ async fn mock_user(headers: HttpHeaderMap) -> Json<serde_json::Value> {
     Json(serde_json::json!({"username":"alice","nickname":"Alice","email":"alice@example.test"}))
 }
 
+pub(crate) fn test_runtime(store: blora_storage::SqliteStore) -> Runtime {
+    let mut config = blora_runtime::RuntimeConfig::legacy();
+    config.provider = blora_runtime::ProviderSource::Explicit(std::sync::Arc::new(
+        blora_model_test::ScriptedProvider::new(),
+    ));
+    Runtime::with_config(store, config)
+}
+
+pub(crate) fn message_test_state(runtime: Arc<Runtime>, workspace: PathBuf) -> AppState {
+    AppState {
+        runtime,
+        workspace,
+        cancels: Arc::new(Mutex::new(HashMap::new())),
+        require_auth: false,
+        passport: None,
+        device_attempts: Arc::new(Mutex::new(HashMap::new())),
+        passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+        clients: Arc::new(Mutex::new(HashMap::new())),
+        run_admission: Arc::new(Mutex::new(())),
+        shutdown: None,
+        control_token: None,
+        daemon_mode: false,
+        stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
+    }
+}
+
 struct OAuthHarness {
     _dir: tempfile::TempDir,
     state: AppState,
@@ -134,7 +164,7 @@ impl OAuthHarness {
             axum::serve(listener, oauth).await.unwrap();
         });
         let dir = tempfile::tempdir().unwrap();
-        let runtime = Arc::new(Runtime::new(
+        let runtime = Arc::new(test_runtime(
             blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
         ));
         let state = AppState {
@@ -151,7 +181,7 @@ impl OAuthHarness {
             control_token: None,
             daemon_mode: false,
             stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        connector: crate::connector::ConnectorManager::from_env(false),
+            connector: crate::connector::ConnectorManager::from_env(false),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -437,7 +467,7 @@ async fn daemon_control_server_rejects_non_loopback_listener() {
         Err(_) => return,
     };
     let dir = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(Runtime::new(
+    let runtime = Arc::new(test_runtime(
         blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
     ));
     let error = serve_with_listener_and_control(
@@ -503,7 +533,7 @@ async fn daemon_control_routes_require_token_and_stop_gracefully() {
         .cancels
         .lock()
         .unwrap()
-        .insert("ses_active".to_owned(), active_cancel.clone());
+        .insert("ses_active".to_owned(), active_cancel.clone().into());
     let rejected = daemon_stop(
         State(authorized_state.clone()),
         authorized.clone(),
@@ -640,7 +670,7 @@ async fn daemon_stop_times_out_with_unfinished_subagents_and_can_be_retried() {
 async fn agent_cancel_route_distinguishes_requested_and_terminal() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState {
-        runtime: Arc::new(Runtime::new(
+        runtime: Arc::new(test_runtime(
             blora_storage::SqliteStore::open_in_memory().unwrap(),
         )),
         workspace: dir.path().to_path_buf(),
@@ -785,7 +815,21 @@ async fn agent_resume_route_returns_run_id_and_maps_transition_errors() {
     };
     store.insert_agent(&completed).unwrap();
 
-    let resume_body = serde_json::json!({"prompt":"continue","mock":true});
+    let (status, _, body) = h
+        .request(
+            &format!("/api/agents/{}/resume", completed.id),
+            "",
+            Some(serde_json::json!({
+                "prompt": "continue",
+                "auto_approve": true
+            })),
+            "",
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("confirmed: true"));
+
+    let resume_body = serde_json::json!({"prompt":"continue"});
     let (status, _, body) = h
         .request(
             &format!("/api/agents/{}/resume", completed.id),
@@ -814,7 +858,7 @@ async fn agent_resume_route_returns_run_id_and_maps_transition_errors() {
         .request(
             &format!("/api/agents/{missing}/resume"),
             "",
-            Some(serde_json::json!({"prompt":"continue","mock":true})),
+            Some(serde_json::json!({"prompt":"continue"})),
             "",
         )
         .await;
@@ -843,15 +887,7 @@ async fn session_agents_route_is_owned_filtered_and_returns_safe_metadata() {
     let agent_id = blora_types::AgentId::parse(
         &h.state
             .runtime
-            .spawn_subagent_background(
-                &parent,
-                "worker",
-                "safe progress",
-                &RunOptions {
-                    mock: true,
-                    ..RunOptions::default()
-                },
-            )
+            .spawn_subagent_background(&parent, "worker", "safe progress", &RunOptions::default())
             .unwrap(),
     )
     .unwrap();
@@ -894,7 +930,7 @@ async fn session_agents_route_is_owned_filtered_and_returns_safe_metadata() {
     for (action, body) in [
         ("steer", json!({"message": "out of scope"})),
         ("cancel", json!({})),
-        ("resume", json!({"prompt": "out of scope", "mock": true})),
+        ("resume", json!({"prompt": "out of scope"})),
     ] {
         assert_eq!(
             h.request(
@@ -988,7 +1024,6 @@ async fn daemon_stop_route_rejects_new_run_after_stopping_is_latched() {
             Some(serde_json::json!({
                 "request_id":"late-run",
                 "prompt":"must be rejected",
-                "mock":true
             })),
             "stop-route-token",
         )
@@ -1216,11 +1251,11 @@ async fn daemon_projection_marks_interrupted_ledger_run_without_rewriting_events
     let run_id = h
         .state
         .runtime
-        .run_mock(
+        .run(
             &session_id,
             "recovery probe",
             &CancelToken::new(),
-            &blora_runtime::MockRunOptions::default(),
+            &blora_runtime::RunOptions::default(),
         )
         .unwrap();
     h.state
@@ -1314,11 +1349,11 @@ async fn daemon_projection_marks_interrupted_ledger_run_without_rewriting_events
     let old_run_id = h
         .state
         .runtime
-        .run_mock(
+        .run(
             &pre_run_id,
             "completed before crash window",
             &CancelToken::new(),
-            &blora_runtime::MockRunOptions::default(),
+            &blora_runtime::RunOptions::default(),
         )
         .unwrap();
     h.state
@@ -1375,6 +1410,14 @@ async fn interrupted_pending_approval_is_visible_but_cannot_be_resolved() {
     assert_eq!(status, 200, "{created}");
     let created: serde_json::Value = serde_json::from_str(&created).unwrap();
     let session_id = created["id"].as_str().unwrap().to_owned();
+    h.state
+        .runtime
+        .set_permission_mode(
+            &SessionId::parse(&session_id).unwrap(),
+            blora_runtime::PermissionMode::Ask,
+            "test",
+        )
+        .unwrap();
     let (accepted_status, _, accepted_body) = h
         .request(
             &format!("/api/sessions/{session_id}/runs"),
@@ -1382,7 +1425,6 @@ async fn interrupted_pending_approval_is_visible_but_cannot_be_resolved() {
             Some(serde_json::json!({
                 "request_id":"approval-recovery-request",
                 "prompt":"WRITE_FILE please",
-                "mock":true
             })),
             "",
         )
@@ -1612,7 +1654,7 @@ async fn interrupted_pending_input_remains_visible_but_cannot_be_answered() {
             Some(&run_id),
             blora_events::KnownPayload::RunCreated(blora_events::RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         )
@@ -1705,7 +1747,7 @@ async fn interrupted_run_guidance_lists_only_safe_tool_lifecycle_evidence() {
             Some(&run_id),
             blora_events::KnownPayload::RunCreated(blora_events::RunCreated {
                 mode: Mode::Code,
-                model: Some("mock".to_owned()),
+                model: Some("test-model".to_owned()),
                 permission_mode: None,
             }),
         )
@@ -1729,6 +1771,7 @@ async fn interrupted_run_guidance_lists_only_safe_tool_lifecycle_evidence() {
             Some(&run_id),
             blora_events::KnownPayload::ToolStarted(blora_events::ToolStarted {
                 tool: "write_file".to_owned(),
+                call_id: Some("call-1".to_owned()),
             }),
         )
         .unwrap();
@@ -2176,7 +2219,7 @@ async fn client_exit_atomically_preserves_work_for_other_clients() {
         .cancels
         .lock()
         .unwrap()
-        .insert(session_id.to_owned(), cancel.clone());
+        .insert(session_id.to_owned(), cancel.clone().into());
     let (first_status, _, first_body) = h
         .request(
             &format!(
@@ -2393,6 +2436,7 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
     assert_eq!(initial["reduce_motion"], false);
     assert_eq!(initial["message_roles"], true);
     assert_eq!(initial["onboarding_version"], 0);
+    assert_eq!(initial["permission_mode"], serde_json::Value::Null);
 
     let (status, _, body) = harness
         .request(
@@ -2401,7 +2445,8 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
             Some(serde_json::json!({
                 "reduce_motion":true,
                 "message_roles":false,
-                "onboarding_version":2
+                "onboarding_version":2,
+                "permission_mode":"acceptEdits"
             })),
             "prefs-test-token",
         )
@@ -2411,6 +2456,7 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
     assert_eq!(updated["reduce_motion"], true);
     assert_eq!(updated["message_roles"], false);
     assert_eq!(updated["onboarding_version"], 2);
+    assert_eq!(updated["permission_mode"], "acceptEdits");
 
     let (status, _, body) = harness
         .request(
@@ -2425,6 +2471,190 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
     assert_eq!(unchanged["onboarding_version"], 2);
     assert_eq!(unchanged["reduce_motion"], true);
     assert_eq!(unchanged["message_roles"], false);
+    assert_eq!(unchanged["permission_mode"], "acceptEdits");
+    let (status, _, body) = harness
+        .request(
+            "/api/tui/preferences",
+            "",
+            Some(serde_json::json!({"reduce_motion":false})),
+            "prefs-test-token",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let legacy_update: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(legacy_update["permission_mode"], "acceptEdits");
+    let (status, _, _) = harness
+        .request(
+            "/api/tui/preferences",
+            "",
+            Some(serde_json::json!({"permission_mode":"not-a-mode"})),
+            "prefs-test-token",
+        )
+        .await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_defaults_round_trip_through_tui_preferences() {
+    let h = OAuthHarness::new(false).await;
+    let state = AppState {
+        runtime: h.state.runtime.clone(),
+        workspace: h.state.workspace.clone(),
+        cancels: Arc::new(Mutex::new(HashMap::new())),
+        require_auth: false,
+        passport: None,
+        device_attempts: Arc::new(Mutex::new(HashMap::new())),
+        passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+        clients: Arc::new(Mutex::new(HashMap::new())),
+        run_admission: Arc::new(Mutex::new(())),
+        shutdown: None,
+        control_token: Some("workspace-defaults-token".to_owned()),
+        daemon_mode: true,
+        stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
+    };
+    let harness = OAuthHarness::with_state(state).await;
+
+    // No workspace: the route fields stay absent instead of inventing a model.
+    let (status, _, body) = harness
+        .request("/api/tui/preferences", "", None, "workspace-defaults-token")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let initial: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(initial["workspace_provider"].is_null());
+    assert!(initial["workspace_model"].is_null());
+
+    // Unknown workspace reads as empty.
+    let (status, _, body) = harness
+        .request(
+            "/api/tui/preferences?workspace=%2Fwork%2Fmissing",
+            "",
+            None,
+            "workspace-defaults-token",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let missing: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(missing["workspace_provider"].is_null());
+
+    // Writing the pair persists it and echoes it back.
+    let (status, _, body) = harness
+        .request(
+            "/api/tui/preferences",
+            "",
+            Some(serde_json::json!({
+                "workspace":"/work/project",
+                "provider":"crewrouter",
+                "model":"model-one"
+            })),
+            "workspace-defaults-token",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let saved: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["workspace_provider"], "crewrouter");
+    assert_eq!(saved["workspace_model"], "model-one");
+
+    let (status, _, body) = harness
+        .request(
+            "/api/tui/preferences?workspace=%2Fwork%2Fproject",
+            "",
+            None,
+            "workspace-defaults-token",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let read_back: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(read_back["workspace_provider"], "crewrouter");
+    assert_eq!(read_back["workspace_model"], "model-one");
+
+    // Partial pairs are rejected instead of silently ignored.
+    for body in [
+        serde_json::json!({"workspace":"/work/project","provider":"openai"}),
+        serde_json::json!({"workspace":"/work/project","model":"gpt-x"}),
+        serde_json::json!({"provider":"openai","model":"gpt-x"}),
+    ] {
+        let (status, _, response) = harness
+            .request(
+                "/api/tui/preferences",
+                "",
+                Some(body),
+                "workspace-defaults-token",
+            )
+            .await;
+        assert_eq!(status, 400, "{response}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_access_requires_private_transport_owner_and_current_version() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    let h = OAuthHarness::new(false).await;
+    let id = h
+        .state
+        .runtime
+        .create_session(CreateSession {
+            title: None,
+            workspace_path: h.state.workspace.display().to_string(),
+            mode: Mode::Code,
+            parent_session_id: None,
+        })
+        .unwrap();
+    let path = format!("/api/web-access?session={id}");
+    let payload = json!({"version":0,"search":"deny","fetch":"ask","backend":"auto","background":false,"fallback":false});
+    let request = |method: &str, peer: &str| {
+        Request::builder()
+            .method(method)
+            .uri(&path)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    };
+    for method in ["GET", "PUT"] {
+        let response = app(h.state.clone())
+            .oneshot(request(method, "192.0.2.1:8000"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let local = app(h.state.clone())
+        .oneshot(request("GET", "127.0.0.1:8000"))
+        .await
+        .unwrap();
+    assert_eq!(local.status(), StatusCode::OK);
+    let mut state = h.state.clone();
+    state.daemon_mode = true;
+    state.control_token = Some("private".into());
+    let daemon = OAuthHarness::with_state(state).await;
+    assert_eq!(daemon.request(&path, "", None, "").await.0, 401);
+    assert_eq!(
+        daemon.put_json(&path, payload.clone(), "wrong").await.0,
+        401
+    );
+    let (code, body) = daemon.put_json(&path, payload.clone(), "private").await;
+    assert_eq!(code, 200, "{body}");
+    let saved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["version"], 1);
+    assert_eq!(saved["search"], "deny");
+    assert_eq!(
+        daemon.put_json(&path, payload.clone(), "private").await.0,
+        409
+    );
+    let (owner, token) = h.state.runtime.create_user("web-owner").unwrap();
+    h.state.runtime.set_session_user(&id, &owner.id).unwrap();
+    assert_eq!(daemon.request(&path, "", None, "private").await.0, 403);
+    assert_eq!(
+        daemon.put_json(&path, payload.clone(), "private").await.0,
+        403
+    );
+    let mut gateway = h.state.clone();
+    gateway.require_auth = true;
+    let gateway = OAuthHarness::with_state(gateway).await;
+    assert_eq!(gateway.request(&path, "", None, "").await.0, 401);
+    assert_eq!(gateway.request(&path, "", None, &token).await.0, 403);
+    assert_eq!(gateway.put_json(&path, payload, &token).await.0, 403);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2674,7 +2904,17 @@ async fn workbench_api_rejects_unsafe_paths_and_unconfirmed_mutations() {
         .0,
         403
     );
-    assert_eq!(h.request(&format!("/api/sessions/{id}/run"), "", Some(serde_json::json!({"prompt":"hello", "mock":true, "permission_mode":"bypassPermissions"})), "").await.0, 400);
+    assert_eq!(
+        h.request(
+            &format!("/api/sessions/{id}/run"),
+            "",
+            Some(serde_json::json!({"prompt":"hello", "permission_mode":"bypassPermissions"})),
+            ""
+        )
+        .await
+        .0,
+        400
+    );
     assert!(h.state.cancels.lock().unwrap().is_empty());
     assert_eq!(
         h.request(
@@ -2702,7 +2942,7 @@ async fn workbench_api_rejects_unsafe_paths_and_unconfirmed_mutations() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.to_owned(), CancelToken::new());
+        .insert(id.to_owned(), CancelToken::new().into());
     assert_eq!(
         h.request(
             &format!("/api/sessions/{id}/harness"),
@@ -2714,6 +2954,84 @@ async fn workbench_api_rejects_unsafe_paths_and_unconfirmed_mutations() {
         .0,
         400
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_permission_separates_auto_from_confirmed_bypass() {
+    let h = OAuthHarness::new(false).await;
+    let (status, _, created) = h
+        .request(
+            "/api/sessions",
+            "",
+            Some(serde_json::json!({"title":"api-test"})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let id = created["id"].as_str().unwrap();
+    for endpoint in ["run", "runs"] {
+        let (status, _, body) = h
+            .request(
+                &format!("/api/sessions/{id}/{endpoint}"),
+                "",
+                Some(json!({"prompt": "default permission mode"})),
+                "",
+            )
+            .await;
+        assert_ne!(
+            status, 400,
+            "Auto is the default and needs no bypass confirmation: {body}"
+        );
+    }
+    let (status, _, body) = h
+        .request(
+            &format!("/api/sessions/{id}/run"),
+            "",
+            Some(json!({"prompt": "unconfirmed bypass", "permission_mode": "bypassPermissions"})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("confirmed"), "{body}");
+    let path = format!("/api/sessions/{id}/permission");
+    for mode in ["default", "acceptEdits", "auto", "plan"] {
+        let (status, _, body) = h
+            .request(&path, "", Some(json!({"permission_mode": mode})), "")
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["permission_mode"],
+            mode
+        );
+    }
+    for mode in ["bypassPermissions", "yolo"] {
+        let (status, _, body) = h
+            .request(&path, "", Some(json!({"permission_mode": mode})), "")
+            .await;
+        assert_eq!(status, 400, "{body}");
+    }
+    let (status, _, body) = h
+        .request(
+            &path,
+            "",
+            Some(json!({"permission_mode": "bypassPermissions", "confirmed": true})),
+            "",
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    for endpoint in ["run", "runs"] {
+        let (status, _, body) = h
+            .request(
+                &format!("/api/sessions/{id}/{endpoint}"),
+                "",
+                Some(json!({"prompt": "do not inherit unconfirmed bypass"})),
+                "",
+            )
+            .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("confirmed"), "{body}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2981,6 +3299,7 @@ async fn session_snapshot_transcript_details_omit_tool_arguments_and_output() {
         blora_events::ToolCompleted {
             tool: "read_file".to_owned(),
             ok: true,
+            call_id: Some("call_safe_meta".to_owned()),
         },
     ));
 
@@ -3496,7 +3815,7 @@ async fn workbench_session_workspace_and_actions_protocol() {
         .request(
             &format!("/api/sessions/{id}/run"),
             "",
-            Some(serde_json::json!({"prompt":"hello","mock":true})),
+            Some(serde_json::json!({"prompt":"hello"})),
             "",
         )
         .await;
@@ -3531,7 +3850,7 @@ async fn workbench_session_workspace_and_actions_protocol() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.to_owned(), CancelToken::new());
+        .insert(id.to_owned(), CancelToken::new().into());
     for action in ["init", "distill", "uninstall"] {
         assert_eq!(
             h.request(
@@ -3889,7 +4208,7 @@ fn serves_foundation_imports_and_addons() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_client_leases_cover_two_clients_and_atomic_last_leave() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(Runtime::new(
+    let runtime = Arc::new(test_runtime(
         blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
     ));
     let id = runtime
@@ -4075,7 +4394,7 @@ async fn session_client_leases_cover_two_clients_and_atomic_last_leave() {
 async fn event_history_is_bounded_and_ordered() {
     let dir = tempfile::tempdir().unwrap();
     let runtime =
-        Runtime::new(blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap());
+        test_runtime(blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap());
     let id = runtime
         .create_session(CreateSession {
             title: Some("history".into()),
@@ -4425,7 +4744,7 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         .request(
             "/api/sessions/ses_missing/runs",
             "",
-            Some(serde_json::json!({"prompt":"must not run","mock":true})),
+            Some(serde_json::json!({"prompt":"must not run"})),
             "",
         )
         .await;
@@ -4434,11 +4753,20 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         .request(
             "/api/sessions/not-a-session/runs",
             "",
-            Some(serde_json::json!({"prompt":"must not run","mock":true})),
+            Some(serde_json::json!({"prompt":"must not run"})),
             "",
         )
         .await;
     assert_eq!(invalid_id_status, 400);
+    let (removed_option_status, _, _) = h
+        .request(
+            "/api/sessions/not-a-session/runs",
+            "",
+            Some(serde_json::json!({"prompt":"must not run", "mock":true})),
+            "",
+        )
+        .await;
+    assert_eq!(removed_option_status, 422);
     let (status, _, created) = h
         .request(
             "/api/sessions",
@@ -4450,13 +4778,26 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
     assert_eq!(status, 200, "{created}");
     let created: serde_json::Value = serde_json::from_str(&created).unwrap();
     let id = created["id"].as_str().unwrap();
+    let (task_mock_status, _, _) = h
+        .request(
+            "/api/tasks",
+            "",
+            Some(serde_json::json!({
+                "session_id": id,
+                "title": "must not queue",
+                "prompt": "must not run",
+                "mock": true
+            })),
+            "",
+        )
+        .await;
+    assert_eq!(task_mock_status, 422);
     let (permission_status, _, permission_body) = h
         .request(
             &format!("/api/sessions/{id}/runs"),
             "",
             Some(serde_json::json!({
                 "prompt":"must not run",
-                "mock":true,
                 "auto_approve":true,
                 "confirmed":false,
                 "request_id":"unconfirmed-request"
@@ -4473,7 +4814,14 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
             .unwrap()
             .is_none()
     );
-    let (status, _, body) = h.request(&format!("/api/sessions/{id}/runs"), "", Some(serde_json::json!({"prompt":"hello", "mock":true, "auto_approve":true, "confirmed":true})), "").await;
+    let (status, _, body) = h
+        .request(
+            &format!("/api/sessions/{id}/runs"),
+            "",
+            Some(serde_json::json!({"prompt":"hello", "auto_approve":true, "confirmed":true})),
+            "",
+        )
+        .await;
     assert_eq!(status, 202, "{body}");
     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["status"], "accepted");
@@ -4497,7 +4845,14 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
             .as_str()
             .is_some_and(|value| !value.is_empty())
     );
-    let (second_status, _, second_body) = h.request(&format!("/api/sessions/{id}/runs"), "", Some(serde_json::json!({"prompt":"again", "mock":true, "auto_approve":true, "confirmed":true})), "").await;
+    let (second_status, _, second_body) = h
+        .request(
+            &format!("/api/sessions/{id}/runs"),
+            "",
+            Some(serde_json::json!({"prompt":"again", "auto_approve":true, "confirmed":true})),
+            "",
+        )
+        .await;
     assert_eq!(second_status, 409, "{second_body}");
     for _ in 0..100 {
         if !h.state.cancels.lock().unwrap().contains_key(id) {
@@ -4517,7 +4872,7 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let request_id = "retry-req-1";
-    let request = serde_json::json!({"prompt":"idempotent", "mock":true, "auto_approve":true, "confirmed":true, "request_id":request_id});
+    let request = serde_json::json!({"prompt":"idempotent", "auto_approve":true, "confirmed":true, "request_id":request_id});
     let (first_status, _, first_body) = h
         .request(
             &format!("/api/sessions/{id}/runs"),
@@ -4528,7 +4883,17 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         .await;
     assert_eq!(first_status, 202, "{first_body}");
     let first: serde_json::Value = serde_json::from_str(&first_body).unwrap();
-    assert!(first["run_id"].is_null());
+    let first_run_id = first["run_id"]
+        .as_str()
+        .expect("run id is reserved before acceptance");
+    assert!(!first_run_id.is_empty());
+    let ledger = h
+        .state
+        .runtime
+        .get_run_request(&SessionId::parse(id).unwrap(), request_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ledger.run_id.as_deref(), Some(first_run_id));
     for (field, value) in [
         ("worktree", json!(true)),
         ("model", json!("other-model")),
@@ -4591,7 +4956,7 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         persisted["status"].as_str(),
         Some("running" | "succeeded")
     ));
-    let (mismatch_status, _, mismatch_body) = h.request(&format!("/api/sessions/{id}/runs"), "", Some(serde_json::json!({"prompt":"different", "mock":true, "auto_approve":true, "confirmed":true, "request_id":request_id})), "").await;
+    let (mismatch_status, _, mismatch_body) = h.request(&format!("/api/sessions/{id}/runs"), "", Some(serde_json::json!({"prompt":"different", "auto_approve":true, "confirmed":true, "request_id":request_id})), "").await;
     assert_eq!(mismatch_status, 409, "{mismatch_body}");
     for _ in 0..100 {
         let (status_code, _, body) = h
@@ -4645,7 +5010,6 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
             "",
             Some(serde_json::json!({
                 "prompt":"idempotent",
-                "mock":true,
                 "auto_approve":true,
                 "confirmed":true,
                 "request_id":request_id
@@ -4662,7 +5026,7 @@ async fn http_serves_css_and_sessions() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("README.md"), "hello").unwrap();
     let store = blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap();
-    let runtime = Arc::new(Runtime::new(store));
+    let runtime = Arc::new(test_runtime(store));
     let state = AppState {
         runtime,
         workspace: dir.path().to_path_buf(),
@@ -4777,7 +5141,7 @@ async fn request_scoped_run_cancel_targets_only_the_admitted_request() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.clone(), active.clone());
+        .insert(id.clone(), active.clone().into());
     let path = format!("/api/sessions/{id}/runs/req-a/cancel");
     let (status, _, body) = h.request(&path, "", Some(serde_json::json!({})), "").await;
     assert_eq!(status, 200, "{body}");
@@ -4803,7 +5167,7 @@ async fn request_scoped_run_cancel_targets_only_the_admitted_request() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.clone(), newer.clone());
+        .insert(id.clone(), newer.clone().into());
     let (status, _, body) = h.request(&path, "", Some(serde_json::json!({})), "").await;
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("run_not_active"), "{body}");
@@ -4830,7 +5194,7 @@ async fn request_scoped_run_cancel_targets_only_the_admitted_request() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.clone(), concurrent.clone());
+        .insert(id.clone(), concurrent.clone().into());
     let path = format!("/api/sessions/{id}/runs/req-c/cancel");
     let (first, second) = tokio::join!(
         h.request(&path, "", Some(serde_json::json!({})), ""),
@@ -4840,6 +5204,39 @@ async fn request_scoped_run_cancel_targets_only_the_admitted_request() {
     assert_eq!(second.0, 200, "{}", second.2);
     assert!(concurrent.is_cancelled());
     assert!(!newer.is_cancelled());
+}
+
+#[tokio::test]
+async fn session_process_routes_enforce_ownership_before_lookup() {
+    let h = OAuthHarness::new(true).await;
+    let (_, owner) = h.state.runtime.create_user("process-owner").unwrap();
+    let (_, other) = h.state.runtime.create_user("process-other").unwrap();
+    assert_eq!(h.request("/api/processes", "", None, &owner).await.0, 403);
+    let (status, _, body) = h
+        .request("/api/sessions", "", Some(json!({})), &owner)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let session: Value = serde_json::from_str(&body).unwrap();
+    let base = format!(
+        "/api/sessions/{}/processes",
+        session["id"].as_str().unwrap()
+    );
+    for (suffix, params, expected) in [
+        ("", None, 200),
+        ("/proc_missing/output", None, 404),
+        ("/proc_missing/kill", Some(json!({})), 404),
+    ] {
+        let path = format!("{base}{suffix}");
+        assert_eq!(h.request(&path, "", params.clone(), &other).await.0, 403);
+        let (status, _, body) = h.request(&path, "", params, &owner).await;
+        assert_eq!(status, expected, "{body}");
+        if suffix.is_empty() {
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap(),
+                json!({"processes":[]})
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4868,7 +5265,7 @@ async fn request_scoped_run_cancel_requires_session_ownership() {
         .cancels
         .lock()
         .unwrap()
-        .insert(id.clone(), token.clone());
+        .insert(id.clone(), token.clone().into());
     let path = format!("/api/sessions/{id}/runs/owned-req/cancel");
     let (status, _, body) = h
         .request(&path, "", Some(serde_json::json!({})), &other)
@@ -4919,4 +5316,116 @@ async fn health_advertises_request_scoped_run_cancel() {
             .iter()
             .any(|item| item == "runs.cancel_by_request")
     );
+}
+
+#[tokio::test]
+async fn submit_run_resumes_a_paused_run_under_the_same_id() {
+    use blora_model::{Completion, ToolCall};
+
+    fn text(value: &str) -> Completion {
+        Completion {
+            text: value.to_owned(),
+            finish_reason: "stop".to_owned(),
+            ..Completion::default()
+        }
+    }
+    fn tool() -> Completion {
+        Completion {
+            tool_calls: vec![ToolCall {
+                id: "recap-work".to_owned(),
+                name: "list_dir".to_owned(),
+                arguments: r#"{"path":"."}"#.to_owned(),
+            }],
+            finish_reason: "tool_calls".to_owned(),
+            ..Completion::default()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(blora_model_test::ScriptedProvider::new());
+    let mut config = blora_runtime::RuntimeConfig::legacy();
+    config.provider = blora_runtime::ProviderSource::Explicit(provider.clone());
+    let runtime = Arc::new(blora_runtime::Runtime::with_config(
+        blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
+        config,
+    ));
+    let state = AppState {
+        runtime: runtime.clone(),
+        workspace: dir.path().to_path_buf(),
+        cancels: Arc::new(Mutex::new(HashMap::new())),
+        require_auth: false,
+        passport: None,
+        device_attempts: Arc::new(Mutex::new(HashMap::new())),
+        passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+        clients: Arc::new(Mutex::new(HashMap::new())),
+        run_admission: Arc::new(Mutex::new(())),
+        shutdown: None,
+        control_token: None,
+        daemon_mode: false,
+        stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        connector: crate::connector::ConnectorManager::from_env(false),
+    };
+    let session = runtime
+        .create_session(blora_storage::CreateSession {
+            title: Some("resume".to_owned()),
+            workspace_path: dir.path().to_str().unwrap().to_owned(),
+            mode: blora_types::Mode::Code,
+            parent_session_id: None,
+        })
+        .unwrap();
+    let options = blora_runtime::RunOptions {
+        auto_approve: true,
+        recap: Some(true),
+        ..blora_runtime::RunOptions::default()
+    };
+    provider.push(tool());
+    provider.push(text("paused for input"));
+    provider.push(text(
+        r#"{"status":"paused","summary":"需要你提供 key","needed_from_user":"提供 key"}"#,
+    ));
+    let paused_run = runtime
+        .run(&session, "use the API", &CancelToken::new(), &options)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .show_session(&session)
+            .unwrap()
+            .runs
+            .last()
+            .unwrap()
+            .status,
+        blora_types::RunStatus::Paused
+    );
+
+    provider.push(text("finished after resume"));
+    provider.push(text(r#"{"status":"completed","summary":"任务完成"}"#));
+    let (status, Json(accepted)) = super::session_runs::submit_run(
+        state,
+        session.clone(),
+        "here is the key".to_owned(),
+        Some("resume-request".to_owned()),
+        options,
+        Some("test"),
+    )
+    .unwrap_or_else(|error| panic!("{}", error.0));
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(accepted.run_id.as_deref(), Some(paused_run.as_str()));
+
+    let mut completed = false;
+    for _ in 0..200 {
+        let projection = runtime.show_session(&session).unwrap();
+        if projection
+            .runs
+            .last()
+            .is_some_and(|run| run.status == blora_types::RunStatus::Completed)
+        {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(completed, "the resumed run must complete");
+    let projection = runtime.show_session(&session).unwrap();
+    assert_eq!(projection.runs.last().unwrap().id, paused_run);
+    assert_eq!(projection.recap.unwrap().status, "completed");
 }

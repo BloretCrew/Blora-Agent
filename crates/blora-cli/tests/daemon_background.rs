@@ -581,3 +581,60 @@ fn background_start_status_stop_releases_home_for_cli_runtime() {
         String::from_utf8_lossy(&list.stderr)
     );
 }
+
+#[test]
+fn live_client_follows_daemon_restart_to_a_new_endpoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let daemon = DaemonHome {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_blora")),
+        home: temp.path().join("home"),
+    };
+    let start = || {
+        let output = Command::new(&daemon.binary)
+            .arg("--home")
+            .arg(&daemon.home)
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(["daemon", "start", "--background", "--bind", "127.0.0.1:0"])
+            .output()
+            .expect("start daemon");
+        assert!(
+            output.status.success(),
+            "daemon start failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    start();
+    let client = blora_tui::daemon_client::DaemonClient::connect_discovered(&daemon.home)
+        .expect("attach to the running daemon");
+    assert!(client.list_sessions().is_ok());
+
+    let stopped = daemon.command(&["daemon", "stop"]);
+    assert!(
+        stopped.status.success(),
+        "daemon stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    start();
+
+    // The replacement daemon binds a new ephemeral port and rotates the
+    // control token; the long-lived client must follow discovery instead of
+    // pinning the endpoint it first connected to.
+    let sessions = client
+        .list_sessions()
+        .expect("client should reconnect after the daemon restart");
+    assert!(sessions.is_empty());
+    let discovery: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(daemon.home.join("daemon.json")).unwrap()).unwrap();
+    assert_eq!(
+        client.endpoint(),
+        discovery["endpoint"].as_str().unwrap(),
+        "client endpoint must match the restarted daemon's discovery record"
+    );
+
+    let stopped = daemon.command(&["daemon", "stop"]);
+    assert!(stopped.status.success());
+}

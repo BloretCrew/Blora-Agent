@@ -25,8 +25,8 @@ pub(crate) enum GithubCommands {
         /// Model written into the workflow.
         #[arg(long)]
         model: Option<String>,
-        /// Permission mode used by the workflow.
-        #[arg(long, default_value = "yolo")]
+        /// Workflow permissions: auto, acceptEdits, default, plan, or bypassPermissions.
+        #[arg(long, default_value = "auto")]
         permission: String,
         /// Comma-separated trigger phrases.
         #[arg(long, default_value = blora_github::DEFAULT_MENTIONS)]
@@ -83,9 +83,7 @@ pub fn install(
     permission: String,
     mentions: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if PermissionMode::parse(&permission).is_none() {
-        return Err(format!("无法识别的权限模式：{permission}").into());
-    }
+    crate::startup::parse_permission(&permission)?;
     let opts = WorkflowOptions {
         provider: provider.unwrap_or_default(),
         model: model.unwrap_or_default(),
@@ -113,10 +111,9 @@ pub fn run(
         .map_err(|err| format!("无法读取 {}：{err}", event_path.display()))?;
     let event_json: serde_json::Value =
         serde_json::from_str(&raw).map_err(|err| format!("GitHub 事件不是 JSON：{err}"))?;
-    let permission = env_nonempty("BLORA_GITHUB_PERMISSION").unwrap_or_else(|| "yolo".into());
-    if PermissionMode::parse(&permission).is_none() {
-        return Err(format!("无法识别的权限模式：{permission}").into());
-    }
+    let permission = env_nonempty("BLORA_GITHUB_PERMISSION")
+        .unwrap_or_else(|| PermissionMode::default().as_str().to_owned());
+    crate::startup::parse_permission(&permission)?;
     let max_turns = env_nonempty("BLORA_GITHUB_MAX_TURNS")
         .as_deref()
         .map(str::parse::<u32>)
@@ -213,7 +210,6 @@ impl AgentDriver for RuntimeAgent<'_> {
                 &CancelToken::new(),
                 &RunOptions {
                     model: request.model.to_string(),
-                    mock: false,
                     auto_approve: permission.auto_approve(),
                     interactive: false,
                     can_ask: false,
@@ -228,6 +224,8 @@ impl AgentDriver for RuntimeAgent<'_> {
                     tool_allowlist: None,
                     tool_denylist: std::collections::BTreeSet::new(),
                     model_token_limits: Default::default(),
+                    recap: None,
+                    internal: false,
                 },
             )
             .map_err(|err| blora_github::GithubError::new(err.to_string()))?;

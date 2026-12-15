@@ -79,7 +79,6 @@ pub(super) fn child_run_options(
     tool_denylist.extend(parent.tool_denylist.iter().cloned());
     RunOptions {
         model: parent.model.clone(),
-        mock: parent.mock,
         auto_approve: parent.auto_approve && !read_only,
         interactive: parent.interactive,
         can_ask: false,
@@ -107,6 +106,8 @@ pub(super) fn child_run_options(
                 role_spec.token_limits.output,
             ),
         },
+        recap: None,
+        internal: false,
     }
 }
 
@@ -148,6 +149,11 @@ pub(super) fn resolve_role(
             6,
             true,
         )),
+        "limit_review" => Some((
+            r#"You are a read-only run-health reviewer. Inspect the parent run transcript and workspace evidence. Determine whether the agent is making legitimate progress or is stuck, repeating itself, or blocked. Return exactly one JSON object with keys status ("normal" or "abnormal"), diagnosis (string), and suggested_turns (positive integer when normal, otherwise 0). Do not edit files or delegate."#,
+            6,
+            true,
+        )),
         "plan" => Some((
             "You are a read-only planning subagent. Study the relevant code, then produce an ordered implementation plan: steps, files to touch, risks, and how to verify each step. Do not edit files.",
             4,
@@ -161,10 +167,12 @@ pub(super) fn resolve_role(
         _ => None,
     };
     if let Some((duty, budget, read_only)) = builtin {
+        let deny_delegation = role == "limit_review";
         return Ok(RoleSpec {
             duty: duty.to_owned(),
             budget,
             read_only,
+            deny_delegation,
             ..RoleSpec::default()
         });
     }
@@ -347,6 +355,21 @@ mod tests {
     fn invalid_role_names_fall_back_without_path_traversal() {
         assert_eq!(normalize_role("../outside"), "worker");
         assert_eq!(normalize_role("review"), "review");
+    }
+
+    #[test]
+    fn limit_review_is_builtin_read_only_and_cannot_delegate() {
+        let workspace = tempfile::tempdir().unwrap();
+        let role = resolve_role(
+            workspace.path().to_str().unwrap(),
+            "limit_review",
+            &HomeMode::Disabled,
+            false,
+        )
+        .unwrap();
+        assert!(role.read_only);
+        assert!(role.deny_delegation);
+        assert!(role.tool_denylist.is_empty());
     }
 
     #[test]

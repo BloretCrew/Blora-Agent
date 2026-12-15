@@ -210,12 +210,7 @@ pub fn context_limit(model: &str) -> Option<u64> {
         return None;
     }
     let bare = model.rsplit('/').next().unwrap_or(model);
-    let from_list = |models: &[CatalogModel]| {
-        models
-            .iter()
-            .find(|candidate| candidate.id == model || candidate.id == bare)
-            .and_then(|candidate| candidate.context)
-    };
+    let from_list = |models: &[CatalogModel]| exact_model_context(models, model, bare);
     cached_catalog()
         .iter()
         .find_map(|entry| from_list(&entry.models))
@@ -225,6 +220,48 @@ pub fn context_limit(model: &str) -> Option<u64> {
                 .find_map(|saved| from_list(&saved.models))
         })
         .or_else(|| family_context(bare))
+}
+
+fn exact_model_context(models: &[CatalogModel], model: &str, bare: &str) -> Option<u64> {
+    models
+        .iter()
+        .find(|candidate| candidate.id == model)
+        .or_else(|| {
+            (model == bare)
+                .then(|| models.iter().find(|candidate| candidate.id == bare))
+                .flatten()
+        })
+        .and_then(|candidate| candidate.context)
+}
+
+fn parse_openai_models(value: &serde_json::Value, openrouter: bool) -> Vec<CatalogModel> {
+    let mut models = Vec::new();
+    if let Some(arr) = value.get("data").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .or_else(|| item.get("description"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id);
+            let context = openrouter
+                .then(|| {
+                    item.get("context_length")
+                        .and_then(serde_json::Value::as_u64)
+                })
+                .flatten()
+                .filter(|tokens| *tokens > 0);
+            models.push(CatalogModel {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                context,
+            });
+        }
+    }
+    models
 }
 
 /// Conservative windows for common model families when no catalog is loaded.
@@ -435,10 +472,11 @@ pub fn openai_base_candidates(base_url: &str) -> Vec<String> {
 
 /// List models from an OpenAI-compatible `/models` endpoint.
 pub fn fetch_openai_models(base_url: &str, api_key: &str) -> Result<Vec<CatalogModel>> {
+    let openrouter = is_openrouter_url(base_url);
     let mut last_err: Option<BloraError> = None;
     for base in openai_base_candidates(base_url) {
         let url = format!("{base}/models");
-        match fetch_openai_models_url(&url, api_key) {
+        match fetch_openai_models_url(&url, api_key, openrouter) {
             Ok(models) => return Ok(models),
             Err(err) => last_err = Some(err),
         }
@@ -446,39 +484,37 @@ pub fn fetch_openai_models(base_url: &str, api_key: &str) -> Result<Vec<CatalogM
     Err(last_err.unwrap_or_else(|| BloraError::provider("缺少 API 基址")))
 }
 
-fn fetch_openai_models_url(url: &str, api_key: &str) -> Result<Vec<CatalogModel>> {
-    let body: serde_json::Value = ureq::get(url)
-        .set("Authorization", &format!("Bearer {api_key}"))
+fn fetch_openai_models_url(
+    url: &str,
+    api_key: &str,
+    openrouter: bool,
+) -> Result<Vec<CatalogModel>> {
+    let request = ureq::get(url).set("Authorization", &format!("Bearer {api_key}"));
+    let request = if openrouter {
+        request.set("HTTP-Referer", "https://github.com/blora-agent/blora-agent")
+    } else {
+        request
+    };
+    let body: serde_json::Value = request
         .call()
         .map_err(|err| BloraError::provider(err.to_string()))?
         .into_json()
         .map_err(|err| BloraError::provider(err.to_string()))?;
-    let mut models = Vec::new();
-    if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
-        for item in arr {
-            let id = item
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_owned();
-            if id.is_empty() {
-                continue;
-            }
-            let name = item
-                .get("name")
-                .or_else(|| item.get("description"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(id.as_str())
-                .to_owned();
-            models.push(CatalogModel {
-                name,
-                id,
-                context: None,
-            });
-        }
-    }
-    Ok(models)
+    Ok(parse_openai_models(&body, openrouter))
+}
+
+fn is_openrouter_url(base_url: &str) -> bool {
+    let host = base_url
+        .trim()
+        .split_once("://")
+        .map_or(base_url.trim(), |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default();
+    host.eq_ignore_ascii_case("openrouter.ai") || host.eq_ignore_ascii_case("www.openrouter.ai")
 }
 
 /// Merge catalog models with a live `/models` listing when the format is OpenAI-like.
@@ -551,6 +587,53 @@ mod tests {
         assert_eq!(family_context("gemini-2.5-pro"), Some(1_000_000));
         assert_eq!(family_context("mystery"), None);
         assert_eq!(context_limit(""), None);
+    }
+
+    #[test]
+    fn openrouter_models_include_context_length() {
+        let fixture = serde_json::json!({
+            "data": [
+                {"id": "provider/model", "name": "Model", "context_length": 196608},
+                {"id": "provider/unknown", "context_length": null},
+                {"id": "provider/zero", "context_length": 0}
+            ]
+        });
+        let models = parse_openai_models(&fixture, true);
+        assert_eq!(models[0].context, Some(196_608));
+        assert_eq!(models[1].context, None);
+        assert_eq!(models[2].context, None);
+        assert_eq!(parse_openai_models(&fixture, false)[0].context, None);
+    }
+
+    #[test]
+    fn openrouter_detection_uses_the_host() {
+        assert!(is_openrouter_url("https://openrouter.ai/api/v1"));
+        assert!(is_openrouter_url("https://www.openrouter.ai/api/v1"));
+        assert!(!is_openrouter_url("https://openrouter.ai.example.com/v1"));
+    }
+
+    #[test]
+    fn qualified_model_context_does_not_match_another_provider_id() {
+        let models = [
+            CatalogModel {
+                id: "provider-a/shared-model".into(),
+                name: "Model A".into(),
+                context: Some(64_000),
+            },
+            CatalogModel {
+                id: "provider-b/shared-model".into(),
+                name: "Model B".into(),
+                context: Some(256_000),
+            },
+        ];
+        assert_eq!(
+            exact_model_context(&models, "provider-b/shared-model", "shared-model"),
+            Some(256_000)
+        );
+        assert_eq!(
+            exact_model_context(&models, "shared-model", "shared-model"),
+            None
+        );
     }
 
     #[test]

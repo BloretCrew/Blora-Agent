@@ -34,6 +34,24 @@ impl DaemonClient {
         reduce_motion: Option<bool>,
         message_roles: Option<bool>,
         onboarding_version: Option<u32>,
+        permission_mode: Option<&str>,
+    ) -> Result<TuiPreferences, DaemonClientError> {
+        self.update_tui_preferences_with_shadow(
+            reduce_motion,
+            message_roles,
+            onboarding_version,
+            permission_mode,
+            None,
+        )
+    }
+
+    pub fn update_tui_preferences_with_shadow(
+        &self,
+        reduce_motion: Option<bool>,
+        message_roles: Option<bool>,
+        onboarding_version: Option<u32>,
+        permission_mode: Option<&str>,
+        permission_shadow_evaluation: Option<bool>,
     ) -> Result<TuiPreferences, DaemonClientError> {
         self.post_json(
             "/api/tui/preferences",
@@ -41,6 +59,49 @@ impl DaemonClient {
                 "reduce_motion": reduce_motion,
                 "message_roles": message_roles,
                 "onboarding_version": onboarding_version,
+                "permission_mode": permission_mode,
+                "permission_shadow_evaluation": permission_shadow_evaluation,
+            }),
+        )
+    }
+
+    pub fn set_permission_shadow_evaluation(
+        &self,
+        enabled: bool,
+    ) -> Result<TuiPreferences, DaemonClientError> {
+        self.update_tui_preferences_with_shadow(None, None, None, None, Some(enabled))
+    }
+
+    pub fn label_permission_shadow_evaluation(
+        &self,
+        candidate_id: &str,
+        verdict: &str,
+    ) -> Result<(), DaemonClientError> {
+        let _: Value = self.post_json(
+            &format!("/api/tui/permission-shadow/{candidate_id}"),
+            &serde_json::json!({"verdict": verdict}),
+        )?;
+        Ok(())
+    }
+
+    /// Persist the provider/model a workspace should reuse for new sessions.
+    pub fn update_tui_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<TuiPreferences, DaemonClientError> {
+        if !self.supports("tui.workspace_routing") {
+            return Err(DaemonClientError::UnsupportedCapability {
+                capability: "tui.workspace_routing",
+            });
+        }
+        self.post_json(
+            "/api/tui/preferences",
+            &serde_json::json!({
+                "workspace": workspace,
+                "provider": provider,
+                "model": model,
             }),
         )
     }

@@ -4,6 +4,7 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+#[derive(Debug)]
 pub(crate) struct ApiError(pub(crate) String);
 
 impl ApiError {

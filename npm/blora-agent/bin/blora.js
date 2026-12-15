@@ -5,18 +5,18 @@ const { spawn } = require("node:child_process");
 const path = require("node:path");
 
 const CONNECT_HELP_FOOTER = `
-CrewRouter Connector:
-  blora connect pair --server <url> --code <code> [--name <name>]
-  blora connect start [--background]
-  blora connect stop
+CrewRouter connection:
+  blora connect login [--server <url>] [--name <name>] [--model-only]
   blora connect status
-  blora connect doctor
+  blora connect start
+  blora connect stop
   blora connect logout
+  blora connect pair --server <url> --code <code> [--name <name>]   (deprecated)
 
 Single-package quickstart:
   npm install -g @bloret-crew/blora-agent
   blora daemon start --background
-  blora connect pair --server https://crew.example.com --code <CODE>
+  blora connect login --server https://crew.example.com
   blora connect start --background
 `;
 
@@ -45,17 +45,24 @@ function spawnManaged(command, commandArgs, extraEnv = {}, onSuccessExit = null)
   });
 }
 
+const binary = path.join(__dirname, "..", "bin", process.platform === "win32" ? "blora.exe" : "blora");
+
 if (args[0] === "connect") {
-  const connectorEntry = path.join(__dirname, "..", "connector", "bin", "blora-connector.js");
-  if (!existsSync(connectorEntry)) {
-    console.error("Built-in connector runtime is missing. Reinstall @bloret-crew/blora-agent.");
-    process.exit(1);
+  // The native binary owns `connect` whenever it is installed; the bundled
+  // Node connector is only the fallback for binary-less installs.
+  if (existsSync(binary)) {
+    spawnManaged(binary, args);
+  } else {
+    const connectorEntry = path.join(__dirname, "..", "connector", "bin", "blora-connector.js");
+    if (!existsSync(connectorEntry)) {
+      console.error("Built-in connector runtime is missing. Reinstall @bloret-crew/blora-agent.");
+      process.exit(1);
+    }
+    spawnManaged(process.execPath, [connectorEntry, ...args.slice(1)], {
+      BLORA_CONNECT_COMMAND: "blora connect",
+    });
   }
-  spawnManaged(process.execPath, [connectorEntry, ...args.slice(1)], {
-    BLORA_CONNECT_COMMAND: "blora connect",
-  });
 } else {
-  const binary = path.join(__dirname, "..", "bin", process.platform === "win32" ? "blora.exe" : "blora");
   const isTopLevelHelp = args.length === 1 && (args[0] === "--help" || args[0] === "-h" || args[0] === "help");
 
   if (!existsSync(binary)) {

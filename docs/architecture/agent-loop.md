@@ -11,13 +11,15 @@ Run 状态：`queued`、`running`、`waiting_approval`、`waiting_input`、`wait
 5. 无工具调用则 `run.completed`，写 checkpoint，触发 `stop` hook。若 `finish_reason` 是输出上限（`length` / `max_tokens`），先自动续写，最多 2 次；续写提示只出现在请求里，不写入事件日志。
 6. 有工具调用则执行整批：只读工具批次、同批 `delegate` 和 Agent 模式下同批显式同步的 `subagent` 启动可并发执行，结果按调用顺序落库；配置工具钩子时按顺序执行；同一批调用连续重复 3 次注入提醒，6 次终止。工具参数不是合法 JSON 对象时不执行，返回解析错误与原始片段，让模型自行纠正。
 
+无工具调用时，若启用了完成度复核且本轮有工具工作，会先运行一次只读 recap 复核（见 [recap.md](recap.md)）：`completed` 或 `impossible` 进入 `run.completed`，`incomplete` 注入继续指令并留在同一 run，`paused` 发出 `run.paused` 等待用户下一条消息恢复。复核失败按完成放行。
+
 默认回合上限为 40（`RunOptions::default()`、CLI `--max-turns`）。用完时内核再发一次不带工具的收尾请求，让模型说明已完成、未完成和下一步，然后记 `run.failed{maximum model turns reached}`。
 
 Provider 的推理流（reasoning）在每次调用结束时汇总为一条 `assistant.reasoning` 事件（单次最多 32k 字符），只用于展示与审计，不会回放给模型。TUI 与 Web 默认折叠显示，`/reasoning` 切换展开。
 
 `ask_user` 写 `input.requested` 并让 Run 进入 `waiting_input`，回答写 `input.provided` 后恢复 `running`。`RunOptions::can_ask` 表示有人在场（TUI、Web）；无人值守的运行直接得到“请自行判断”的工具结果，不会阻塞。模式与工具集的划分见 [modes.md](modes.md)。
 
-事件序列（mock）：
+事件序列（示例）：
 
 ```text
 run.created

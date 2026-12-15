@@ -199,51 +199,23 @@ mod tool_summary_click_tests {
     use super::*;
 
     #[test]
-    fn summary_double_click_does_not_cross_session_owners() {
+    fn summary_click_opens_for_its_own_session_only() {
         let mut click = ToolSummaryClick::default();
         let now = Instant::now();
         let main = view::Hit::ToolSummary(vec![0]);
         let side = view::Hit::SideToolSummary(blora_types::SessionId::generate(), vec![0]);
-        assert!(!click.register(Some(&main), now));
-        assert!(!click.register(Some(&side), now));
+        assert!(click.register(Some(&main), now));
         assert!(click.register(Some(&side), now));
     }
 
     #[test]
-    fn opens_only_after_two_clicks_on_the_same_summary() {
+    fn a_single_click_opens_the_summary() {
         let mut click = ToolSummaryClick::default();
         let now = Instant::now();
         let first = view::Hit::ToolSummary(vec![2, 3]);
-        let other = view::Hit::ToolSummary(vec![4]);
-        assert!(!click.register(Some(&first), now));
-        assert!(!click.register(Some(&other), now + Duration::from_millis(100)));
-        assert!(!click.register(Some(&first), now + Duration::from_millis(200)));
-        assert!(click.register(Some(&first), now + Duration::from_millis(300)));
-        assert!(!click.register(Some(&first), now + Duration::from_millis(350)));
-    }
-
-    #[test]
-    fn ignores_expired_or_interrupted_clicks() {
-        let mut click = ToolSummaryClick::default();
-        let now = Instant::now();
-        let summary = view::Hit::ToolSummary(vec![1]);
-        assert!(!click.register(Some(&summary), now));
-        assert!(!click.register(
-            Some(&summary),
-            now + TOOL_SUMMARY_DOUBLE_CLICK + Duration::from_millis(1)
-        ));
-        assert!(!click.register(
-            None,
-            now + TOOL_SUMMARY_DOUBLE_CLICK + Duration::from_millis(2)
-        ));
-        assert!(!click.register(
-            Some(&summary),
-            now + TOOL_SUMMARY_DOUBLE_CLICK + Duration::from_millis(3)
-        ));
-        assert!(click.register(
-            Some(&summary),
-            now + TOOL_SUMMARY_DOUBLE_CLICK + Duration::from_millis(4)
-        ));
+        assert!(click.register(Some(&first), now));
+        assert!(!click.register(None, now));
+        assert!(!click.register(Some(&view::Hit::ContextUsage), now));
     }
 }
 
@@ -423,6 +395,11 @@ pub(crate) fn git_changed_files(raw: &str) -> Vec<GitChangedFile> {
             } else {
                 (None, decode_git_path(&path))
             };
+            // An untracked embedded repository or worktree is listed by Git as
+            // a directory entry with a trailing slash; it has no file diff.
+            if path.ends_with('/') {
+                return None;
+            }
             Some(GitChangedFile {
                 original_path,
                 staged: status.as_bytes()[0] != b' ' && status.as_bytes()[0] != b'?',
@@ -474,6 +451,14 @@ R  "old -> name.txt" -> "new name.txt"
         assert_eq!(files[3].path, "plain -> name.txt");
         assert!(files[3].original_path.is_none());
         assert_eq!(files[4].path, "tab\tquote\"slash\\.txt");
+    }
+
+    #[test]
+    fn skips_untracked_directory_entries() {
+        let files = git_changed_files("## main\n?? embedded/\n?? notes.txt\n");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "notes.txt");
+        assert_eq!(files[0].status, "??");
     }
 
     #[test]

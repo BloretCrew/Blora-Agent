@@ -7,6 +7,7 @@ members = [
     "crates/blora-automation",
     "crates/blora-events",
     "crates/blora-session",
+    "crates/blora-ui-protocol",
     "crates/blora-storage",
     "crates/blora-context",
     "crates/blora-policy",
@@ -17,6 +18,7 @@ members = [
     "crates/blora-catalog",
     "crates/blora-crewrouter",
     "crates/blora-model",
+    "crates/blora-model-test",
     "crates/blora-ptc",
     "crates/blora-runtime",
     "crates/blora-agent-worker",
@@ -49,6 +51,7 @@ blora-server = { path = "crates/blora-server" }
 blora-events = { path = "crates/blora-events" }
 blora-context = { path = "crates/blora-context" }
 blora-session = { path = "crates/blora-session" }
+blora-ui-protocol = { path = "crates/blora-ui-protocol" }
 blora-storage = { path = "crates/blora-storage" }
 blora-policy = { path = "crates/blora-policy" }
 blora-exec = { path = "crates/blora-exec" }
@@ -58,6 +61,7 @@ blora-web = { path = "crates/blora-web" }
 blora-catalog = { path = "crates/blora-catalog" }
 blora-crewrouter = { path = "crates/blora-crewrouter" }
 blora-model = { path = "crates/blora-model" }
+blora-model-test = { path = "crates/blora-model-test" }
 blora-ptc = { path = "crates/blora-ptc" }
 blora-runtime = { path = "crates/blora-runtime" }
 blora-sdk = { path = "crates/blora-sdk" }

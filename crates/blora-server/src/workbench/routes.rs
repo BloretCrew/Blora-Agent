@@ -33,6 +33,11 @@ pub(super) fn build() -> Router<AppState> {
                 .post(crewrouter::save_connection)
                 .delete(crewrouter::delete_connection),
         )
+        .route(
+            "/api/crewrouter/oauth/device",
+            post(crewrouter::oauth_device),
+        )
+        .route("/api/crewrouter/oauth/poll", post(crewrouter::oauth_poll))
         .route("/api/crewrouter/instance", get(crewrouter::instance))
         .route("/api/crewrouter/models", get(crewrouter::models))
         .route("/api/crewrouter/keys", get(crewrouter::keys))

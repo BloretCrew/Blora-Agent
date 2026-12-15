@@ -32,6 +32,7 @@ pub struct TerminalPane {
     pid: Option<u32>,
     pending_input: Vec<u8>,
     input_offset: usize,
+    changed: bool,
 }
 
 impl TerminalPane {
@@ -91,6 +92,7 @@ impl TerminalPane {
             pid,
             pending_input: Vec::new(),
             input_offset: 0,
+            changed: true,
         };
         pane.reader = Some(
             thread::Builder::new()
@@ -145,7 +147,13 @@ impl TerminalPane {
         }
         if changed {
             self.refresh_history_screen();
+            self.changed = true;
         }
+    }
+
+    /// Reports whether output changed since the last frame was drawn.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 
     /// The visible screen, including the application's existing mouse modes.

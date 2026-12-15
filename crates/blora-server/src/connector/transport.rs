@@ -16,6 +16,29 @@ use tungstenite::Message;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::HeaderValue;
 
+const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+fn bounded_message(value: &Value) -> Message {
+    let text = value.to_string();
+    if text.len() <= MAX_FRAME_BYTES {
+        return Message::Text(text.into());
+    }
+    let error = if value["type"] == "response" {
+        let id = value["id"]
+            .as_str()
+            .filter(|id| super::rpc::is_safe_id(id))
+            .unwrap_or("");
+        super::rpc::err_response(
+            id,
+            "invalid_request",
+            "Result exceeds connector frame limit",
+        )
+    } else {
+        json!({"type":"event", "event":"error", "payload":{"code":"invalid_request", "message":"Event exceeds connector frame limit"}})
+    };
+    Message::Text(error.to_string().into())
+}
+
 pub(crate) enum SessionOutcome {
     Stopped,
     Revoked(String),
@@ -117,7 +140,10 @@ fn connect_stream(ws_url: &str) -> Result<(WsStream, TcpStream), String> {
     let tls_conn = rustls::ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("初始化 TLS 失败: {e}"))?;
     let clone = tcp.try_clone().map_err(|e| e.to_string())?;
-    Ok((WsStream::Tls(Box::new(rustls::StreamOwned::new(tls_conn, tcp))), clone))
+    Ok((
+        WsStream::Tls(Box::new(rustls::StreamOwned::new(tls_conn, tcp))),
+        clone,
+    ))
 }
 
 pub(crate) fn run_ws_session(
@@ -143,7 +169,10 @@ pub(crate) fn run_ws_session(
     };
     request.headers_mut().insert("Authorization", auth_value);
 
-    let mut ws = match tungstenite::client(request, stream) {
+    let config = tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES));
+    let mut ws = match tungstenite::client::client_with_config(request, stream, Some(config)) {
         Ok((ws, _resp)) => ws,
         Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp))) => {
             let status = resp.status().as_u16();
@@ -164,7 +193,7 @@ pub(crate) fn run_ws_session(
         "method": "hello",
         "params": rpc.hello_params(),
     });
-    if let Err(err) = ws.send(Message::Text(hello_msg.to_string().into())) {
+    if let Err(err) = ws.send(bounded_message(&hello_msg)) {
         return SessionOutcome::Disconnected(format!("发送 hello 失败: {err}"));
     }
 
@@ -197,7 +226,7 @@ pub(crate) fn run_ws_session(
                     "message": "Connector heartbeat timed out",
                 }
             });
-            let _ = ws.send(Message::Text(err_event.to_string().into()));
+            let _ = ws.send(bounded_message(&err_event));
             let _ = ws.close(None);
             return SessionOutcome::Disconnected("心跳超时".to_owned());
         }
@@ -214,7 +243,7 @@ pub(crate) fn run_ws_session(
                 "method": "ping",
                 "params": { "ts": chrono::Utc::now().timestamp_millis() }
             });
-            if let Err(err) = ws.send(Message::Text(ping_msg.to_string().into())) {
+            if let Err(err) = ws.send(bounded_message(&ping_msg)) {
                 return SessionOutcome::Disconnected(format!("发送心跳失败: {err}"));
             }
             last_ping_sent = Instant::now();
@@ -224,8 +253,17 @@ pub(crate) fn run_ws_session(
         if hello_acked && last_poll.elapsed() >= Duration::from_millis(150) {
             last_poll = Instant::now();
             for ev in rpc.poll_subscriptions() {
-                if let Err(err) = ws.send(Message::Text(ev.to_string().into())) {
+                if let Err(err) = ws.send(bounded_message(&ev)) {
                     return SessionOutcome::Disconnected(format!("推送事件失败: {err}"));
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        if hello_acked && let Some(terminals) = rpc.terminals.as_mut() {
+            for ev in terminals.poll() {
+                if let Err(err) = ws.send(bounded_message(&ev)) {
+                    return SessionOutcome::Disconnected(format!("推送终端事件失败: {err}"));
                 }
             }
         }
@@ -259,17 +297,23 @@ pub(crate) fn run_ws_session(
                             on_heartbeat();
                         }
                     }
-                    Some("request") => {
+                    Some("request") if hello_acked => {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            return SessionOutcome::Stopped;
+                        }
                         let req_id = val.get("id").and_then(Value::as_str).unwrap_or("");
                         let method = val.get("method").and_then(Value::as_str).unwrap_or("");
                         let params = val.get("params").cloned().unwrap_or_else(|| json!({}));
-                        let (response, immediate_events) = rpc.handle_request(req_id, method, params);
-                        if let Err(err) = ws.send(Message::Text(response.to_string().into())) {
+                        let (response, immediate_events) =
+                            rpc.handle_request(req_id, method, params);
+                        if let Err(err) = ws.send(bounded_message(&response)) {
                             return SessionOutcome::Disconnected(format!("发送响应失败: {err}"));
                         }
                         for ev in immediate_events {
-                            if let Err(err) = ws.send(Message::Text(ev.to_string().into())) {
-                                return SessionOutcome::Disconnected(format!("推送事件失败: {err}"));
+                            if let Err(err) = ws.send(bounded_message(&ev)) {
+                                return SessionOutcome::Disconnected(format!(
+                                    "推送事件失败: {err}"
+                                ));
                             }
                         }
                     }
@@ -305,4 +349,14 @@ pub(crate) fn run_ws_session(
             }
         }
     }
+}
+
+#[test]
+fn response_limit_counts_json_escaping_and_envelope() {
+    let response = json!({"type":"response", "id":"req_1", "ok":true, "result":{"contents":"\n".repeat(MAX_FRAME_BYTES / 2)}});
+    let frame = bounded_message(&response);
+    let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(reply["id"], "req_1");
+    assert_eq!(reply["error"]["code"], "invalid_request");
+    assert!(frame.len() < MAX_FRAME_BYTES);
 }

@@ -8,7 +8,7 @@ use super::*;
 pub(super) fn resolve_run_model(
     options: &RunOptions,
     projection: &SessionProjection,
-    provider_name: &str,
+    provider: &dyn Provider,
     configured_default: Option<String>,
 ) -> String {
     if !options.model.trim().is_empty() {
@@ -19,12 +19,13 @@ pub(super) fn resolve_run_model(
         .filter(|model| !model.trim().is_empty())
     {
         saved.to_owned()
-    } else if options.mock || provider_name == "mock" {
-        "mock".to_owned()
-    } else if provider_name == "blora" {
+    } else if let Some(default) = configured_default.filter(|model| !model.trim().is_empty()) {
+        default
+    } else if blora_model::is_passport_provider(provider.name()) {
+        // PassPort pins one upstream model, including before login.
         blora_model::PASSPORT_MODEL_NAME.to_owned()
     } else {
-        configured_default.unwrap_or_else(|| "gpt-4o-mini".to_owned())
+        provider.default_model().unwrap_or_default().to_owned()
     }
 }
 
@@ -35,12 +36,11 @@ impl Runtime {
         requested: &str,
     ) -> Result<Vec<Box<dyn Provider>>> {
         #[cfg(test)]
-        if let Some(mock) = self.test_provider.lock().unwrap().clone() {
-            return Ok(vec![Box::new(SharedProvider(mock))]);
+        if let Some(provider) = self.test_provider.lock().unwrap().clone() {
+            return Ok(vec![Box::new(SharedProvider(provider))]);
         }
         match &self.config.provider {
             ProviderSource::FromEnvironment => Ok(resolve_provider_chain(
-                options.mock,
                 requested,
                 options.passport_user_token.as_deref(),
             )),
@@ -81,10 +81,9 @@ impl Runtime {
 mod tests {
     use super::*;
 
-    fn options(model: &str, mock: bool) -> RunOptions {
+    fn options(model: &str) -> RunOptions {
         RunOptions {
             model: model.to_owned(),
-            mock,
             auto_approve: false,
             interactive: false,
             max_turns: DEFAULT_MAX_TURNS,
@@ -99,43 +98,66 @@ mod tests {
             tool_allowlist: None,
             tool_denylist: std::collections::BTreeSet::new(),
             model_token_limits: Default::default(),
+            recap: None,
+            internal: false,
         }
+    }
+
+    fn openai(model: &str) -> blora_model::OpenAiProvider {
+        blora_model::OpenAiProvider::with_identity(
+            "openai",
+            "https://api.example.com/v1",
+            "test-key",
+            model,
+        )
     }
 
     #[test]
     fn run_model_prefers_explicit_then_session_then_provider_defaults() {
         let mut projection = SessionProjection::default();
+        let provider = openai("provider-model");
         assert_eq!(
-            resolve_run_model(&options("explicit", false), &projection, "mock", None),
+            resolve_run_model(&options("explicit"), &projection, &provider, None),
             "explicit"
         );
         projection.model = Some("saved".to_owned());
         assert_eq!(
             resolve_run_model(
-                &options("", false),
+                &options(""),
                 &projection,
-                "openai",
-                Some("default".to_owned())
+                &provider,
+                Some("configured-model".to_owned())
             ),
             "saved"
         );
         projection.model = None;
         assert_eq!(
-            resolve_run_model(&options("", true), &projection, "openai", None),
-            "mock"
-        );
-        assert_eq!(
             resolve_run_model(
-                &options("", false),
+                &options(""),
                 &projection,
-                "openai",
-                Some("default".to_owned())
+                &provider,
+                Some("configured-model".to_owned())
             ),
-            "default"
+            "configured-model"
         );
         assert_eq!(
-            resolve_run_model(&options("", false), &projection, "openai", None),
-            "gpt-4o-mini"
+            resolve_run_model(&options(""), &projection, &provider, None),
+            "provider-model"
+        );
+        assert_eq!(
+            resolve_run_model(&options(""), &projection, &provider, Some("  ".to_owned())),
+            "provider-model"
+        );
+
+        let passport = blora_model::PassportProvider::from_bearer("token");
+        assert_eq!(
+            resolve_run_model(&options(""), &projection, &passport, None),
+            blora_model::PASSPORT_MODEL_NAME
+        );
+        let unconfigured = blora_model::resolve_provider_chain("blora", None).remove(0);
+        assert_eq!(
+            resolve_run_model(&options(""), &projection, unconfigured.as_ref(), None),
+            blora_model::PASSPORT_MODEL_NAME
         );
     }
 }

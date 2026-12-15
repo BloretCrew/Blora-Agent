@@ -16,8 +16,14 @@ use serde_json::Value;
 
 mod device_oauth;
 pub use device_oauth::{
-    DeviceCode, PollResult as DevicePoll, poll_device_code, poll_until_authorized,
-    request_device_code,
+    ConnectorEnrollment, DEFAULT_SCOPE, DeviceCode, PollResult as DevicePoll, enroll_connector,
+    poll_device_code, poll_until_authorized, refresh_oauth, request_device_code,
+    request_device_code_with_scope, scope_for,
+};
+mod oauth_refresh;
+use oauth_refresh::{DEFAULT_REFRESH_SKEW_SECS, ensure_fresh_at};
+pub use oauth_refresh::{
+    ensure_fresh, ensure_fresh_until, refresh_connection_if_stale, refresh_connection_if_stale_at,
 };
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -210,6 +216,9 @@ impl std::error::Error for CrewError {}
 pub struct Client {
     connection: Connection,
     agent: ureq::Agent,
+    /// Credential file used for OAuth refresh; defaults to the standard config
+    /// path when `None`. Embedders and tests may point this elsewhere.
+    config_path: Option<PathBuf>,
 }
 impl Client {
     #[must_use]
@@ -219,7 +228,37 @@ impl Client {
             .timeout_read(Duration::from_secs(5))
             .timeout_write(Duration::from_secs(3))
             .build();
-        Self { connection, agent }
+        Self {
+            connection,
+            agent,
+            config_path: None,
+        }
+    }
+    /// Construct a client whose OAuth refresh reads and writes `config_path`
+    /// instead of the default credential file.
+    #[must_use]
+    pub fn with_config_path(connection: Connection, config_path: impl Into<PathBuf>) -> Self {
+        let mut client = Self::new(connection);
+        client.config_path = Some(config_path.into());
+        client
+    }
+    /// Refresh an expiring OAuth access token before a management request.
+    /// Model calls already do this through `CrewRouterProvider`; the catalog,
+    /// routing and key management endpoints need it too or they start returning
+    /// 401 once the 15-minute access token expires.
+    fn prepared_connection(&self) -> std::result::Result<Connection, CrewError> {
+        if self.connection.oauth.is_none() {
+            return Ok(self.connection.clone());
+        }
+        let result = match self.config_path.as_deref() {
+            Some(path) => ensure_fresh_at(path, &self.connection, DEFAULT_REFRESH_SKEW_SECS),
+            None => ensure_fresh(&self.connection, DEFAULT_REFRESH_SKEW_SECS),
+        };
+        result.map_err(|error| CrewError {
+            status: 0,
+            code: Some("login_expired".to_owned()),
+            message: error.to_string(),
+        })
     }
     pub fn set_oauth_credential(&mut self, credential: OAuthCredential) {
         self.connection.oauth = Some(credential);
@@ -364,8 +403,9 @@ impl Client {
         limit: usize,
         search: &str,
     ) -> std::result::Result<ModelPage, CrewError> {
+        // The provider models endpoint rejects include_hidden=1 with HTTP 500.
         let path = format!(
-            "/api/user/team/{}/provider/{}/models?page={}&limit={}&search={}&include_hidden=1",
+            "/api/user/team/{}/provider/{}/models?page={}&limit={}&search={}",
             url_encode(team_id),
             url_encode(provider_id),
             page.max(1),
@@ -584,12 +624,13 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> std::result::Result<Value, CrewError> {
-        let url = format!("{}{}", self.connection.base_url, path);
+        let connection = self.prepared_connection()?;
+        let url = format!("{}{}", connection.base_url, path);
         let mut req = self
             .agent
             .request(method, &url)
             .set("Accept", "application/json");
-        req = self.apply_auth(req);
+        req = apply_auth(req, &connection);
         req = req.set("User-Agent", "blora-agent/0.1 CrewRouter-client");
         if method == "PUT" || method == "POST" {
             req = req.set("Content-Type", "application/json");
@@ -600,9 +641,10 @@ impl Client {
         }
         .map(|res| res.into_reader())
         .map_err(|error| match error {
-            ureq::Error::Status(status, res) => {
-                self.redact_error(parse_error(status, &res.into_string().unwrap_or_default()))
-            }
+            ureq::Error::Status(status, res) => redact_error(
+                &connection,
+                parse_error(status, &res.into_string().unwrap_or_default()),
+            ),
             ureq::Error::Transport(error) => CrewError {
                 status: 0,
                 code: None,
@@ -611,30 +653,24 @@ impl Client {
         })
         .and_then(read_json)
     }
-    fn apply_auth(&self, request: ureq::Request) -> ureq::Request {
-        if let Some(oauth) = self.connection.oauth.as_ref() {
-            request.set("Authorization", &format!("Bearer {}", oauth.access_token))
-        } else if !self.connection.api_key.is_empty() {
-            request.set(
-                "Authorization",
-                &format!("Bearer {}", self.connection.api_key),
-            )
-        } else {
-            request
-        }
-    }
     fn get(&self, path: &str, authenticated: bool) -> std::result::Result<Value, CrewError> {
-        let url = format!("{}{}", self.connection.base_url, path);
+        let connection = if authenticated {
+            self.prepared_connection()?
+        } else {
+            self.connection.clone()
+        };
+        let url = format!("{}{}", connection.base_url, path);
         let mut req = self.agent.get(&url).set("Accept", "application/json");
         if authenticated {
-            req = self.apply_auth(req);
+            req = apply_auth(req, &connection);
         }
         req.call()
             .map(|res| res.into_reader())
             .map_err(|error| match error {
-                ureq::Error::Status(status, res) => {
-                    self.redact_error(parse_error(status, &res.into_string().unwrap_or_default()))
-                }
+                ureq::Error::Status(status, res) => redact_error(
+                    &connection,
+                    parse_error(status, &res.into_string().unwrap_or_default()),
+                ),
                 ureq::Error::Transport(error) => CrewError {
                     status: 0,
                     code: None,
@@ -643,16 +679,33 @@ impl Client {
             })
             .and_then(read_json)
     }
-    fn redact_error(&self, mut error: CrewError) -> CrewError {
+}
+fn apply_auth(request: ureq::Request, connection: &Connection) -> ureq::Request {
+    if let Some(oauth) = connection.oauth.as_ref() {
+        request.set("Authorization", &format!("Bearer {}", oauth.access_token))
+    } else if !connection.api_key.is_empty() {
+        request.set("Authorization", &format!("Bearer {}", connection.api_key))
+    } else {
+        request
+    }
+}
+fn redact_error(connection: &Connection, mut error: CrewError) -> CrewError {
+    let mut secrets = Vec::new();
+    if !connection.api_key.is_empty() {
+        secrets.push(connection.api_key.as_str());
+    }
+    if let Some(oauth) = connection.oauth.as_ref()
+        && !oauth.access_token.is_empty()
+    {
+        secrets.push(oauth.access_token.as_str());
+    }
+    for secret in secrets {
         error.message = error
             .message
-            .replace(&self.connection.api_key, "[REDACTED]")
-            .replace(
-                &format!("Bearer {}", self.connection.api_key),
-                "Bearer [REDACTED]",
-            );
-        error
+            .replace(&format!("Bearer {secret}"), "Bearer [REDACTED]")
+            .replace(secret, "[REDACTED]");
     }
+    error
 }
 fn model_from_library(item: &Value, provider: &Value, team: &Value) -> Option<CrewModel> {
     let model_id = scalar_string(item.get("model_id").or_else(|| item.get("id"))?)?;
@@ -756,19 +809,28 @@ fn read_json(reader: impl std::io::Read) -> std::result::Result<Value, CrewError
 fn parse_error(status: u16, raw: &str) -> CrewError {
     let value: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
     let error = value.get("error").unwrap_or(&value);
+    // CrewRouter auth failures use `{ "error": "message", "code": "..." }`
+    // while other endpoints nest the message under `error.message`; accept
+    // both shapes instead of collapsing the real reason to "请求失败".
+    let (code, message) = if let Some(message) = error.as_str() {
+        (value.get("code").and_then(Value::as_str), message)
+    } else {
+        (
+            error
+                .get("code")
+                .or_else(|| value.get("code"))
+                .and_then(Value::as_str),
+            error
+                .get("message")
+                .or_else(|| value.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("请求失败"),
+        )
+    };
     CrewError {
         status,
-        code: error
-            .get("code")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        message: error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("请求失败")
-            .chars()
-            .take(500)
-            .collect(),
+        code: code.map(ToOwned::to_owned),
+        message: message.chars().take(500).collect(),
     }
 }
 fn scalar_string(value: &Value) -> Option<String> {
@@ -830,14 +892,13 @@ fn config_path() -> PathBuf {
         .join("blora")
         .join("crewrouter.json")
 }
-pub fn load_connection() -> Result<Option<Connection>> {
-    let path = config_path();
-    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+fn load_connection_at(path: &Path) -> Result<Option<Connection>> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(BloraError::Other(
             "CrewRouter 配置路径是符号链接，拒绝读取凭据".into(),
         ));
     }
-    let raw = match fs::read_to_string(&path) {
+    let raw = match fs::read_to_string(path) {
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(BloraError::Other(format!("读取 CrewRouter 配置失败：{e}"))),
@@ -845,6 +906,9 @@ pub fn load_connection() -> Result<Option<Connection>> {
     let connection = serde_json::from_str(&raw)
         .map_err(|e| BloraError::Other(format!("CrewRouter 配置损坏：{e}")))?;
     Ok(Some(connection))
+}
+pub fn load_connection() -> Result<Option<Connection>> {
+    load_connection_at(&config_path())
 }
 pub fn save_connection(connection: &Connection) -> Result<()> {
     save_connection_at(&config_path(), connection)
@@ -1000,13 +1064,60 @@ mod tests {
     #[test]
     fn error_parser_maps_permission_and_redacts_key() {
         let connection = Connection::new("https://router.example.com", "sk-secret").unwrap();
-        let client = Client::new(connection);
-        let error = client.redact_error(parse_error(
-            403,
-            r#"{"error":{"code":"permission_denied","message":"missing models.read sk-secret"}}"#,
-        ));
+        let error = redact_error(
+            &connection,
+            parse_error(
+                403,
+                r#"{"error":{"code":"permission_denied","message":"missing models.read sk-secret"}}"#,
+            ),
+        );
         assert_eq!(error.code.as_deref(), Some("permission_denied"));
         assert!(!error.message.contains("sk-secret"));
+    }
+    #[test]
+    fn error_parser_reads_flat_auth_error_shape() {
+        let error = parse_error(
+            401,
+            r#"{"error":"OAuth 访问令牌无效","code":"invalid_token"}"#,
+        );
+        assert_eq!(error.status, 401);
+        assert_eq!(error.code.as_deref(), Some("invalid_token"));
+        assert_eq!(error.message, "OAuth 访问令牌无效");
+    }
+    #[test]
+    fn redact_error_keeps_message_for_oauth_only_connections() {
+        let connection = Connection {
+            base_url: "https://router.example.com".to_owned(),
+            api_key: String::new(),
+            key_id: None,
+            oauth: Some(OAuthCredential {
+                client_id: "blora-agent".to_owned(),
+                access_token: "crh-access-secret".to_owned(),
+                refresh_token: None,
+                expires_at: None,
+                scope: DEFAULT_SCOPE.to_owned(),
+                api_key_id: None,
+            }),
+        };
+        let error = redact_error(
+            &connection,
+            parse_error(
+                401,
+                r#"{"error":"OAuth 访问令牌无效","code":"invalid_token"}"#,
+            ),
+        );
+        assert_eq!(error.message, "OAuth 访问令牌无效");
+        assert!(!error.message.contains("[REDACTED]"));
+
+        let echoed = redact_error(
+            &connection,
+            CrewError {
+                status: 401,
+                code: None,
+                message: "Bearer crh-access-secret rejected".to_owned(),
+            },
+        );
+        assert_eq!(echoed.message, "Bearer [REDACTED] rejected");
     }
     #[test]
     fn config_save_round_trips_with_private_permissions() {

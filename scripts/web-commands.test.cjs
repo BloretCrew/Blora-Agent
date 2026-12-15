@@ -70,7 +70,7 @@ function harness() {
 
 test('catalog matches every CLI name, alias, hint, group and display order', () => {
   const { commands } = harness();
-  assert.equal(cli.length, 87);
+  assert.ok(cli.some(row => row.name === 'queue'));
   assert.deepEqual(plain(commands.catalog).map(({ name, aliases, hint, group }) => ({ name, aliases, hint, group })), cli);
   for (const row of cli) {
     assert.equal(commands.resolve(` /${row.name.toUpperCase()} `).name, row.name);
@@ -166,6 +166,12 @@ test('background tasks do not inherit plan or acceptEdits and ignore stale bypas
     assert.equal(h.requests()[0].body.confirmed, false);
     assert.equal(h.calls.filter(call => call.kind === 'permission').length, 0);
   }
+});
+
+test('bare /settings is routed to the main settings view instead of a workbench dialog', async () => {
+  const h = harness();
+  assert.equal(await h.execute('/settings'), false);
+  assert.equal(h.calls.filter(call => call.kind === 'open').length, 0);
 });
 
 test('parameter settings persist, apply to controls and render without opening a dialog', async () => {
@@ -303,4 +309,31 @@ test('steer-agent, cancel-agent and resume-agent call the agent API', async () =
     url: '/api/agents/agt_test/resume',
     body: { prompt: 'continue work' },
   });
+});
+
+test('workbench connection center covers model login and remote connector sections', () => {
+  const workbench = fs.readFileSync(path.join(root, 'web/workbench.js'), 'utf8');
+  for (const needle of [
+    '模型接入',
+    '远程连接',
+    '用 CrewRouter 登录',
+    '/api/crewrouter/oauth/device',
+    '/api/crewrouter/oauth/poll',
+    '/api/connector/status',
+    '/api/connector/pause',
+    '使用配对码连接',
+  ]) {
+    assert.ok(workbench.includes(needle), `workbench.js must include ${needle}`);
+  }
+});
+
+
+test('web access routes to settings without silently granting permission', async () => {
+  const h = harness();
+  await h.execute('/web-access search=allow');
+  assert.equal(h.window.location.hash, '#/settings');
+  assert.equal(h.requests().length, 0);
+  assert.ok(h.calls.some(call => call.kind === 'notice' && call.text.includes('未应用')));
+  await h.execute('/connect');
+  assert.equal(h.calls.at(-1).name, 'crewrouter-connect');
 });

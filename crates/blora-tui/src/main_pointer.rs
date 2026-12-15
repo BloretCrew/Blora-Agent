@@ -57,6 +57,10 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub permission_dialog: &'a mut Option<view::PermissionDialog>,
     pub cancel: &'a mut CancelToken,
     pub pending: &'a [ApprovalSummary],
+    pub main_permission_owner: bool,
+    pub permission_mode: &'a mut PermissionMode,
+    pub confirmed_permission: &'a mut PermissionMode,
+    pub display_preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
     pub project_picker: &'a mut Option<view::ProjectPicker>,
     pub session_coordinator: &'a session_picker::PickerCoordinator,
     pub session_picker: &'a mut Option<session_picker::SessionPicker>,
@@ -83,8 +87,6 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub slash_hits: &'a [&'a slash::SlashCommand],
     pub notice: &'a mut Option<String>,
     pub status: &'a mut String,
-    pub permission_mode: &'a mut PermissionMode,
-    pub confirmed_permission: &'a mut PermissionMode,
 }
 
 pub(super) struct PointerDialogs<'a> {
@@ -114,6 +116,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     }
 
     let left_drawer_was_open = context.sidebar.drawer() == view::MobileDrawer::Left;
+    let workspace_preference = crate::slash_support::workspace_preference_key(context.workspace);
     let drawer_action = match interaction_state::route_drawer_pointer(
         context.sidebar,
         context.drawer_animation,
@@ -187,6 +190,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     ) {
         return PointerOutcome::Consumed;
     }
+    let previous_permission = *context.permission_mode;
     if traffic_controls::dispatch_permission_pointer(
         top_dialog,
         context.hit.as_ref(),
@@ -198,6 +202,14 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.dialog_stack,
         context.status,
     ) {
+        if context.main_permission_owner && *context.permission_mode != previous_permission {
+            if let Err(error) = context
+                .display_preferences
+                .set_permission_mode(*context.permission_mode)
+            {
+                *context.status = format!("权限模式已切换，但保存失败：{error}");
+            }
+        }
         return PointerOutcome::Consumed;
     }
     if traffic_controls::handle_traffic_light(
@@ -450,7 +462,19 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
             provider: context.settings_values.provider,
         },
         context.status,
+        context.main_permission_owner,
+        context.display_preferences,
     ) {
+        if let Some(dialog) = context.settings_dialog.as_mut()
+            && dialog.page == settings::SETTINGS_DAEMON_PAGE
+        {
+            if let Ok(enabled) = context.display_preferences.permission_shadow_evaluation() {
+                dialog.daemon.permission_shadow_evaluation = enabled;
+            }
+            if let Ok(records) = context.display_preferences.permission_shadow_evaluations() {
+                dialog.daemon.shadow_evaluations = records;
+            }
+        }
         let now_focus = settings::focus_mode();
         if now_focus != was_focus {
             context.sidebar.collapsed = now_focus;
@@ -472,6 +496,8 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         provider_dialog::PointerContext {
             dialog: context.provider_dialog,
             add_dialog: context.add_provider_dialog,
+            connect_dialog: context.connect_dialog,
+            daemon: None,
             onboarding: context.onboarding,
             stack: context.dialog_stack,
             jobs: context.provider_jobs,
@@ -481,6 +507,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
             model: context.settings_values.model,
             runtime: context.runtime,
             session_id: context.session_id,
+            workspace: Some(&workspace_preference),
             status: context.status,
         },
     ) {
@@ -505,6 +532,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
                     context.dialogue.logged_in,
                     Some(context.runtime),
                     context.session_id,
+                    Some(&workspace_preference),
                 );
                 *context.add_provider_dialog = None;
             }
@@ -521,6 +549,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
             logged_in: context.dialogue.logged_in,
             runtime: Some(context.runtime),
             session_id: context.session_id,
+            workspace: Some(&workspace_preference),
             status: context.status,
         },
     ) {
@@ -669,8 +698,8 @@ fn is_quit_hit(hit: Option<&view::Hit>) -> bool {
     hit == Some(&view::Hit::Hint(view::HintAction::Quit))
 }
 
-/// Register a transcript summary click even while another tool modal is open.
-/// This preserves double-click progress while the modal-routed open step is blocked.
+/// Report whether a transcript summary click should open its tool dialog. A
+/// click is ignored while a tool modal is already open.
 pub(super) fn register_tool_summary_click(
     click: &mut ToolSummaryClick,
     hit: Option<&view::Hit>,
@@ -717,26 +746,11 @@ mod tests {
     }
 
     #[test]
-    fn summary_clicks_register_without_a_tool_modal_and_reset_behind_one() {
+    fn summary_clicks_open_without_a_tool_modal_and_stay_blocked_behind_one() {
         let now = Instant::now();
         let hit = view::Hit::ToolSummary(vec![0]);
         let mut click = ToolSummaryClick::default();
-        assert!(!register_tool_summary_click(
-            &mut click,
-            Some(&hit),
-            false,
-            false,
-            now,
-        ));
         assert!(register_tool_summary_click(
-            &mut click,
-            Some(&hit),
-            false,
-            false,
-            now + std::time::Duration::from_millis(1),
-        ));
-
-        assert!(!register_tool_summary_click(
             &mut click,
             Some(&hit),
             false,
@@ -748,14 +762,24 @@ mod tests {
             Some(&hit),
             true,
             false,
-            now + std::time::Duration::from_millis(1),
+            now,
         ));
         assert!(!register_tool_summary_click(
             &mut click,
             Some(&hit),
             false,
+            true,
+            now,
+        ));
+        assert!(register_tool_summary_click(
+            &mut click,
+            Some(&hit),
             false,
-            now + std::time::Duration::from_millis(2),
+            false,
+            now,
+        ));
+        assert!(!register_tool_summary_click(
+            &mut click, None, false, false, now
         ));
     }
 

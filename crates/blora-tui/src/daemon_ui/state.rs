@@ -66,24 +66,19 @@ pub(super) fn route_input_key(
 
 pub(super) enum SessionInputModeAction {
     Steer,
-    MockRun,
     Run,
 }
 
 pub(super) fn apply_session_input_mode_action(
     action: SessionInputModeAction,
     input_mode: &mut InputMode,
-    mock_run: &mut bool,
     pending_answer: &mut Option<String>,
     prompt: &mut String,
 ) {
     *input_mode = match action {
         SessionInputModeAction::Steer => InputMode::Steer,
-        SessionInputModeAction::MockRun | SessionInputModeAction::Run => InputMode::Plain,
+        SessionInputModeAction::Run => InputMode::Plain,
     };
-    if !matches!(action, SessionInputModeAction::Steer) {
-        *mock_run = matches!(action, SessionInputModeAction::MockRun);
-    }
     *pending_answer = None;
     prompt.clear();
 }
@@ -389,20 +384,18 @@ mod tests {
     }
 
     #[test]
-    fn session_input_shortcuts_reset_prompt_and_answer_with_mode_specific_mock_state() {
+    fn session_input_shortcuts_reset_prompt_and_answer_with_mode_specific_state() {
         let mut input_mode = InputMode::Answer;
-        let mut mock_run = true;
+
         let mut pending_answer = Some("ask_1".to_owned());
         let mut prompt = "draft".to_owned();
         apply_session_input_mode_action(
             SessionInputModeAction::Steer,
             &mut input_mode,
-            &mut mock_run,
             &mut pending_answer,
             &mut prompt,
         );
         assert_eq!(input_mode, InputMode::Steer);
-        assert!(mock_run);
         assert!(pending_answer.is_none());
         assert!(prompt.is_empty());
 
@@ -411,12 +404,10 @@ mod tests {
         apply_session_input_mode_action(
             SessionInputModeAction::Run,
             &mut input_mode,
-            &mut mock_run,
             &mut pending_answer,
             &mut prompt,
         );
         assert_eq!(input_mode, InputMode::Plain);
-        assert!(!mock_run);
         assert!(pending_answer.is_none());
         assert!(prompt.is_empty());
     }
@@ -752,6 +743,7 @@ mod tests {
             agent_id: agent.id.to_string(),
             parent_session_id: "ses_parent".to_owned(),
             child_session_id: agent.child_session_id.as_ref().unwrap().to_string(),
+            workspace_path: String::new(),
             role: agent.role.clone(),
             status: agent.status.clone(),
             summary: Some("server summary".to_owned()),
@@ -763,6 +755,8 @@ mod tests {
             progress: Some("server progress".to_owned()),
             cancel_requested: false,
             owner_online: true,
+            team_dispatches: Vec::new(),
+            available_operations: Vec::new(),
         }
     }
 

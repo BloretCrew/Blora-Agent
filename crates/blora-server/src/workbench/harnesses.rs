@@ -20,7 +20,7 @@ pub(super) async fn harnesses(
         "provider_selection": *kind == HarnessKind::Blora,
         "imagine": *kind == HarnessKind::Blora,
         "permissions": match kind {
-            HarnessKind::Blora => vec!["plan", "default", "acceptEdits", "bypassPermissions"],
+            HarnessKind::Blora => vec!["default", "acceptEdits", "auto", "plan", "bypassPermissions"],
             HarnessKind::Codex => vec!["plan", "default", "bypassPermissions"],
             HarnessKind::ClaudeCode | HarnessKind::GrokBuild | HarnessKind::QwenCode => vec!["default", "acceptEdits", "bypassPermissions"],
             HarnessKind::OpenCode => vec!["default", "bypassPermissions"],

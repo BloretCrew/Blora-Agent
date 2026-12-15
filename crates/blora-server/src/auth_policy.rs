@@ -156,6 +156,26 @@ pub(super) async fn gateway_auth(
             return error.into_response();
         }
     }
+    if path == "/api/web-access" {
+        // Host and forwarded headers are not proof of a local connection.
+        // Daemon requests already passed the bearer check above.
+        let local = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| peer.0.ip().is_loopback());
+        if state.require_auth
+            || (state.daemon_mode && state.control_token.as_deref().is_none_or(str::is_empty))
+            || (!state.daemon_mode && !local)
+        {
+            return ApiError::forbidden().into_response();
+        }
+        let mut response = next.run(request).await;
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-store"),
+        );
+        return response;
+    }
     next.run(request).await
 }
 

@@ -56,6 +56,9 @@ where
     runtime
         .recover_interrupted_run_requests()
         .map_err(|err| err.to_string())?;
+    runtime
+        .recover_agent_follow_up_tasks()
+        .map_err(|err| err.to_string())?;
     let (stop, _) = watch::channel(false);
     let state = sdk_state(runtime, workspace, stop.clone());
     let shutdown_state = state.clone();
@@ -176,8 +179,6 @@ async fn sdk_create_session(
 struct SdkRunBody {
     prompt: String,
     request_id: Option<String>,
-    #[serde(default)]
-    mock: bool,
 }
 
 async fn sdk_submit_run(
@@ -214,17 +215,12 @@ async fn sdk_submit_run(
     let provider = std::env::var("BLORA_PROVIDER")
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "mock".to_owned());
-    let model = if body.mock || provider == "mock" {
-        "mock".to_owned()
-    } else {
-        std::env::var("BLORA_MODEL")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "gpt-4o-mini".to_owned())
-    };
+        .unwrap_or_default();
+    let model = std::env::var("BLORA_MODEL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_default();
     let options = RunOptions {
-        mock: body.mock,
         provider,
         model,
         read_only: true,
@@ -275,8 +271,15 @@ mod tests {
     async fn sdk_api_auth_admission_history_and_restart_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().canonicalize().unwrap();
-        let runtime = Arc::new(Runtime::new(
+        let config = blora_runtime::RuntimeConfig {
+            provider: blora_runtime::ProviderSource::Explicit(Arc::new(
+                blora_model_test::ScriptedProvider::new(),
+            )),
+            ..blora_runtime::RuntimeConfig::legacy()
+        };
+        let runtime = Arc::new(Runtime::with_config(
             blora_storage::SqliteStore::open_in_memory().unwrap(),
+            config,
         ));
         let (owner, token) = runtime.create_user("sdk-owner").unwrap();
         let (_, other) = runtime.create_user("sdk-other").unwrap();
@@ -382,7 +385,7 @@ mod tests {
                 .0,
             403
         );
-        let submit = json!({"prompt":"hello","mock":true,"request_id":"sdk-request"});
+        let submit = json!({"prompt":"hello","request_id":"sdk-request"});
         assert_eq!(
             request(&base, &runs, &other, Some(submit.clone())).await.0,
             403
@@ -395,6 +398,7 @@ mod tests {
             "provider",
             "model",
             "worktree",
+            "mock",
         ] {
             let mut input = submit.clone();
             input[forbidden] = json!("not allowed");

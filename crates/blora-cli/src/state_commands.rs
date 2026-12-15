@@ -17,6 +17,15 @@ pub(crate) fn resolve_home(home: Option<&Path>) -> Result<PathBuf, Box<dyn std::
     })
 }
 
+/// Interactive installations review tool work by default. SDK hosts retain their own policy.
+pub(crate) fn agent_runtime(store: SqliteStore) -> blora_runtime::Runtime {
+    let mut config = blora_runtime::RuntimeConfig::legacy();
+    if std::env::var_os("BLORA_RECAP").is_none() {
+        config.features.recap = blora_runtime::RecapMode::Work;
+    }
+    blora_runtime::Runtime::with_config(store, config)
+}
+
 pub(crate) fn open_store(home: Option<&Path>) -> Result<SqliteStore, Box<dyn std::error::Error>> {
     let home = resolve_home(home)?;
     daemon::ensure_home_unlocked(&home)?;
@@ -77,6 +86,22 @@ fn copy_sqlite(src: &Path, dest: &Path) -> Result<(), Box<dyn std::error::Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recap_defaults_to_work_only_for_interactive_runtime() {
+        use blora_runtime::RecapMode;
+        let runtime = agent_runtime(SqliteStore::open_in_memory().unwrap());
+        let expected = if std::env::var_os("BLORA_RECAP").is_some() {
+            RecapMode::from_env()
+        } else {
+            RecapMode::Work
+        };
+        assert_eq!(runtime.config().features.recap, expected);
+        assert_eq!(
+            blora_runtime::RuntimeConfig::sdk_default().features.recap,
+            RecapMode::Off
+        );
+    }
 
     #[test]
     fn copy_sqlite_preserves_database_and_sidecars() {

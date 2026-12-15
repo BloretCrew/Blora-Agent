@@ -4,7 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use blora_model::{Completion, MockProvider, StreamEvent, ToolCall};
+use blora_model::{Completion, StreamEvent, ToolCall};
+use blora_model_test::ScriptedProvider;
 use blora_sdk::{
     Agent, ApprovalPolicy, ChatMessage, CompletionRequestSpec, KnownPayload, ModelClient, Profile,
     ProviderConfig, RunStatus, SdkError, Storage, ToolDeclaration, ToolOutcome, tool,
@@ -35,8 +36,8 @@ fn walk(root: &std::path::Path) -> Vec<String> {
     out
 }
 
-fn mock_with(completions: Vec<Completion>) -> Arc<MockProvider> {
-    let provider = Arc::new(MockProvider::new());
+fn mock_with(completions: Vec<Completion>) -> Arc<ScriptedProvider> {
+    let provider = Arc::new(ScriptedProvider::new());
     for completion in completions {
         provider.push(completion);
     }
@@ -159,7 +160,9 @@ fn persistent_store_reopens_session_and_event_history() {
     let reopened_store = Arc::new(SqliteStore::open(&path).unwrap());
     let reopened = Agent::builder()
         .profile(Profile::web())
-        .provider(ProviderConfig::mock())
+        .provider(ProviderConfig::custom(mock_with(vec![text_completion(
+            "reopened",
+        )])))
         .store(reopened_store)
         .auto_title(false)
         .build()
@@ -364,4 +367,51 @@ fn approval_deny_blocks_custom_tool() {
     assert_eq!(outcome.status, RunStatus::Completed);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(outcome.final_text, "denied");
+}
+
+#[test]
+fn live_input_and_follow_up_have_distinct_run_boundaries() {
+    struct Gate(std::sync::Barrier, AtomicUsize);
+    impl blora_model::Provider for Gate {
+        fn name(&self) -> &str {
+            "gate"
+        }
+        fn complete(
+            &self,
+            _: &blora_model::CompletionRequest,
+            _: &blora_types::CancelToken,
+            _: &mut dyn FnMut(StreamEvent) -> blora_types::Result<()>,
+        ) -> blora_types::Result<Completion> {
+            let index = self.1.fetch_add(1, Ordering::SeqCst);
+            if index == 0 {
+                self.0.wait();
+            }
+            Ok(text_completion(&format!("reply {index}")))
+        }
+    }
+    let provider = Arc::new(Gate(std::sync::Barrier::new(2), AtomicUsize::new(0)));
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Agent::builder()
+        .profile(Profile::full())
+        .workspace(dir.path())
+        .storage(Storage::memory())
+        .provider(ProviderConfig::custom(provider.clone()))
+        .auto_title(false)
+        .build()
+        .unwrap();
+    let session = agent.create_session().unwrap();
+    let handle = session.run("start").unwrap();
+    let item = handle.follow_up("later").unwrap();
+    assert!(
+        session
+            .update_input(item.id, "edit", Some("edited"))
+            .unwrap()
+    );
+    let extra = session.follow_up("cancel me").unwrap();
+    assert!(session.update_input(extra.id, "cancel", None).unwrap());
+    provider.0.wait();
+    assert_eq!(handle.wait().unwrap().final_text, "reply 0");
+    assert_eq!(session.projection().unwrap().runs.len(), 2);
+    assert!(session.pending_inputs().unwrap().is_empty());
+    assert_eq!(provider.1.load(Ordering::SeqCst), 2);
 }

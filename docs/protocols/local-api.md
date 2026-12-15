@@ -15,7 +15,7 @@
 | 偏好、引导 | UI preferences → `/api/tui/preferences`；终端主题及显示是客户端设施 | 引导版本单调递增；其他持久偏好没有 CAS，跨端同步未验收 |
 | 文件 | 主 TUI `/files`、`/edit`、编辑器保存；viewer 文件面板 → session workspace directory / file API | 内容摘要 `expected_revision`，僵旧保存拒绝并保留草稿；没有跨端失效通知或完整草稿恢复 |
 | Git | 主 TUI `/git`、viewer Git 面板、Web workbench → session `git/{action}` | 写操作有确认和 workspace 边界；服务端尚未要求选中文件、HEAD 和索引版本 |
-| 任务 | 旧 TUI Runtime、Web tasks → `/api/tasks`、`pause`、`resume`、`cancel` | task lifecycle canonical events；主 daemon TUI 未完成任务管理迁移 |
+| 任务 | 旧 TUI Runtime、Web tasks → `/api/tasks`、`pause`、`resume`、`cancel`；Team task board → `/api/teams/:id/board`、`move`、`cancel`、`retry` | Team task mutation 与 canonical event 在 SQLite transaction 内提交；主 daemon TUI 未完成任务管理迁移 |
 | 插件、记忆 | 旧 TUI Runtime、Web workbench → `extensions`、`actions`、`memory`、`marketplace` | 受 workspace 与现有角色规则约束；主 daemon TUI 未迁移完整编辑，非 canonical 状态需显式重读 |
 | 账户、Provider | 旧 TUI 设置/引导、Web 设置 → `/api/auth/*`、`/api/providers` 等 | 现有账号与 provider 接口不返回密钥；不代表已存在有范围限制的浏览器管理授权 |
 | 工具、PTY、剪贴板 | 工具详情来自 `context` / `tool-details`；剪贴板和呈现本地处理 | daemon workspace 的交互终端不能退回到客户端执行；未授权的服务端 PTY 不开放 |
@@ -34,7 +34,7 @@
 GET       /health                          service=blora-sdk-gateway, protocol_version=1
 GET, POST /sessions                        列举、创建
 GET       /sessions/:id                    会话快照
-POST      /sessions/:id/runs                {prompt, request_id?, mock?}
+POST      /sessions/:id/runs                {prompt, request_id?}
 GET       /sessions/:id/runs/:request_id    持久状态
 POST      /sessions/:id/cancel              取消当前活跃运行，不定位历史 Run
 GET       /sessions/:id/events?after=N      带游标 SSE
@@ -52,7 +52,7 @@ GET    /api/sessions/search?q=&limit=&cursor=  paginated transcript hits with op
 POST   /api/sessions/previews {"ids":["ses_…"]} batch latest-message previews and sequence numbers
 POST   /api/sessions
 GET    /api/sessions/:id
-POST   /api/sessions/:id/run         {"prompt", "permission_mode": "plan|default|acceptEdits|bypassPermissions", "attachments": [AttachmentRef], "output_schema": {...}, ...}
+POST   /api/sessions/:id/run         {"prompt", "permission_mode": "auto|acceptEdits|default|plan|bypassPermissions", "attachments": [AttachmentRef], "output_schema": {...}, ...} (permission_mode is optional and defaults to auto)
 POST   /api/sessions/:id/runs        asynchronous submission with stable request_id and nullable run_id
 GET    /api/sessions/:id/runs/:request_id
 POST   /api/sessions/:id/runs/:request_id/cancel  cancel only this request's active run
@@ -61,8 +61,20 @@ GET    /api/sessions/:id/goals       goals for the session
 GET    /api/sessions/:id/workflows   workflows for the session
 GET    /api/sessions/:id/teams       teams for the session workspace
 GET    /api/teams/:id/board          columns + tasks
-GET    /api/processes                tracked background processes
+POST   /api/teams/:id/tasks/:task/move   {"column_id":"..."}; requires team owner session
+POST   /api/teams/:id/tasks/:task/cancel
+POST   /api/teams/:id/tasks/:task/retry
+GET    /api/processes                legacy global local UI; not for connector use
+GET    /api/sessions/:id/processes   {processes:[{id,command,status}]} for this exact session
+GET    /api/sessions/:id/processes/:processId/output  {output,truncated,status}, first 64 KiB
+POST   /api/sessions/:id/processes/:processId/kill    {message}, running jobs only; no PID aliases
 GET    /api/mcp/servers?session=     configured MCP servers and tool count
+POST   /api/teams/:id/messages       bounded broadcast to active team dispatches
+POST   /api/agents/:id/messages      durable message, optional kind/correlation_id
+GET    /api/agents/:id/messages     visible durable mailbox, supports after/limit/status
+GET    /api/sessions/:id/agent-activity?after_session_id=&after_sequence=&after_timestamp=&limit=  owner-scoped Agent/team lifecycle feed; supply all three cursor fields together
+POST   /api/agents/:id/messages/:message_id/read
+POST   /api/agents/:id/messages/:message_id/respond  correlated response with response_key and message or reason
 GET    /api/sessions/:id/events
 POST   /api/sessions/:id/attachments {"kind":"image|file","mime","name","data":"base64"} → AttachmentRef
 GET    /api/sessions/:id/attachments/:name   stored attachment bytes (path-checked)
@@ -74,6 +86,7 @@ POST   /api/sessions/:id/compact
 POST   /api/sessions/:id/cancel       legacy: cancels the currently active run; it cannot locate a historical run
 POST   /api/sessions/:id/steer        {"message": "..."} — delivered at the next turn boundary
 POST   /api/sessions/:id/input        {"request_id": "...", "answer": "..." | null} — answer or dismiss the open ask_user question; answer is at most 16000 characters
+`present_ui` 工具发出的 `ui.presented` 是只读展示：transcript 中该条目 `kind` 为 `ui`，`details` 携带完整 `document`。回答问题仍走本条 `/input`；组件展示不引入第二套提交通道。
 GET    /api/workspace/list?path=&session=  one directory inside the session workspace: {"path", "entries"}; directory names end with /
 PUT    /api/workspace/file             bearer-authenticated session-scoped atomic UTF-8 write with expected_revision (max 2 MiB)
 GET    /api/tasks
@@ -85,6 +98,8 @@ POST   /api/tasks/pump
 GET    /api/approvals
 POST   /api/approvals/:id/resolve
 GET    /api/workspace
+GET    /api/sessions/:id/workspace/directory?path=     session directory; empty path means root
+GET    /api/workspace/file?session=:id&path=...&editable=true   bounded UTF-8 editor read and revision
 GET    /api/workspace/file?path=
 GET    /api/artifacts
 GET    /api/settings
@@ -118,7 +133,7 @@ GET    /ws
 
 `POST /api/sessions/:id/runs/:request_id/cancel` 在 run-admission 锁内同时检查请求 ledger 与该 session 的活动 cancel token：request 必须属于该 session；只有 ledger 状态为 `running` 且存在活动 run 时才取消。客户端不需要传 `run_id`，服务端从 ledger 解析。响应 `{cancelled:true,session_id,request_id,run_id}`，其中 `run_id` 可能为 `null`（登记后、`run.created` 落盘前）。活动期间重复取消同一 request 幂等；请求已终态时返回 HTTP 409 `conflict: run_not_active`；未知 request 返回 HTTP 404 `not_found: run_request_not_found`，不会静默成功。ledger 为 `interrupted`（包括登记后、RunId 尚未落盘的情况）时按未知/中断语义返回 409，不猜测、不改写历史。取消是协作式的：已经开始的 provider 请求或外部工具副作用不保证被撤销，调用方应检查响应与 canonical history。`POST /api/sessions/:id/cancel` 保留兼容，但它只取消当前活跃 run，不能定位历史 run；需要定位时使用 request-scoped 接口。
 
-`GET /api/approvals`（可带 `?session=`）每项返回 `{id,summary,status,session_id,run_id,capability}`；`run_id` 指向登记该审批的 canonical Run，父会话级审批可能为 `null`。session snapshot 的 `pending_input` 返回 `{request_id,question,options,questions,run_id}`，旧事件省略 `run_id`。审批 resolve 与 input answer 仍要求该 session 存在活动 run；run 已结束时返回 409。
+`GET /api/approvals`（可带 `?session=`）每项返回 `{id,summary,status,session_id,run_id,capability}`；`run_id` 指向登记该审批的 canonical Run，父会话级审批可能为 `null`。自动权限审查的结构化说明以 canonical `permission.reviewed` 事件发布在会话事件历史中，包含脱敏目标、规则来源/效果、判定来源、执行后端、回退原因、耗时和策略版本。可通过 `GET /api/sessions/:id/events/history?after=&limit=` 或 SSE `GET /api/sessions/:id/events` 按序号读取；字段缺省的旧事件继续兼容。session snapshot 的 `pending_input` 返回 `{request_id,question,options,questions,run_id}`，旧事件省略 `run_id`。审批 resolve 与 input answer 仍要求该 session 存在活动 run；run 已结束时返回 409。
 
 ### Interrupted run 的人工核对流程
 
@@ -135,7 +150,7 @@ viewer 的 `POST /api/sessions/:id/runs/:request_id/recovery-ack` body 为 `{"cl
 
 这套流程是操作指引，不是自动恢复机制，也不保证所有外部副作用都可观测或可逆。CLI 可用 `blora session run-status --session ses_… --request <request_id>` 只读查询状态：若 discovery 指向运行中的 daemon，则先验证 daemon health 后通过带 bearer 的 HTTP status API 查询，不打开第二个 SQLite owner；daemon 不在线时才从本地 ledger 查询。interrupted 的 status 响应额外包含 `recovery_guidance`：`outcome:"unknown"`、`automatic_replay:false`、检查 canonical history/tool details/workspace/external systems 的步骤，以及必须由用户明确决定后再用新 `request_id` 启动的建议。若 ledger 有 RunId，还会列出该 RunId 下最多 40 个按 canonical sequence 排序的 `recorded_tools` 事件记录（工具名、单个 lifecycle 事件、allowlisted `verification_focus` 检查方向）；它们只说明哪些 canonical 事件已记录，不含参数、输出或错误，也不能证明外部副作用是否发生。未知工具使用通用核查提示。无 RunId 时不把早先 run 的工具误归属给该 request。daemon 在线时 CLI 直接呈现 status 响应中的结构化检查项和 next_step；daemon 离线时本地 ledger formatter 提供保守的通用建议。CLI 不输出 prompt hash，也不尝试恢复或重放。viewer 附着 session 后按 `u` 可在线查询当前 session 的 request 状态并呈现这些结构化建议；已确认的 replacement request ID 会由 session snapshot/status API 保留，viewer 重启后可恢复同一 request ID。
 
-`GET /health` 返回 `{service:"blora-daemon",protocol_version:1,status:"ready",capabilities:[...]}`，供本机生命周期管理器检查服务版本、就绪状态和能力。当前 viewer/picker 需要 `sessions.read`、`sessions.create`、`sessions.search`、`sessions.previews`、`events.history`、`clients.lease`；mock run capability 标记为 `runs.mock`，中断状态支持标记为 `runs.interrupted`，按 request 取消的能力标记为 `runs.cancel_by_request`（旧 daemon 不返回该标记，客户端应 fail closed）。审批和 input endpoint 承载真实 run 的权限交互。缺少必要能力的 client 必须拒绝附着并显示兼容性错误。daemon 控制面使用每次启动随机生成的 token：一般 `/api/*` 与 `/ws` 使用 `Authorization: Bearer <token>`，控制端点使用 `X-Blora-Daemon-Control`。token 仅放在用户私有 `daemon.control` 文件，不进入 discovery JSON、canonical event 或日志。`/daemon/status` 与 `/daemon/stop` 拒绝无效 token。`POST /daemon/stop` 请求 `{stop_running:boolean}`；服务端在 run-admission 锁内核验 active runs，默认有工作时以 409 拒绝，明确 `true` 时取消活动运行、锁存 stopping、随后 Axum graceful shutdown 并停止 Runtime pump；锁存后新的同步/异步 run 均被拒绝。该 check/cancel/stop 是服务端原子决策，不依赖客户端 status 快照。
+`GET /health` 返回 `{service:"blora-daemon",protocol_version:1,status:"ready",capabilities:[...]}`，供本机生命周期管理器检查服务版本、就绪状态和能力。当前 viewer/picker 需要 `sessions.read`、`sessions.create`、`sessions.search`、`sessions.previews`、`events.history`、`clients.lease`；中断状态支持标记为 `runs.interrupted`，按 request 取消的能力标记为 `runs.cancel_by_request`（旧 daemon 不返回该标记，客户端应 fail closed）。CrewRouter 连接器能力标记为 `connector.status`、`connector.pair`、`connector.reconnect`、`connector.unpair`；旧 daemon 缺少这些标记时，`/connect` 必须显示“后台服务版本过旧、重启 daemon”的兼容性提示，不能把路由 404 直接当作配对失败。审批和 input endpoint 承载真实 run 的权限交互。缺少必要能力的 client 必须拒绝附着并显示兼容性错误。daemon 控制面使用每次启动随机生成的 token：一般 `/api/*` 与 `/ws` 使用 `Authorization: Bearer <token>`，控制端点使用 `X-Blora-Daemon-Control`。token 仅放在用户私有 `daemon.control` 文件，不进入 discovery JSON、canonical event 或日志。`/daemon/status` 与 `/daemon/stop` 拒绝无效 token。`POST /daemon/stop` 请求 `{stop_running:boolean}`；服务端在 run-admission 锁内核验 active runs，默认有工作时以 409 拒绝，明确 `true` 时取消活动运行、锁存 stopping、随后 Axum graceful shutdown 并停止 Runtime pump；锁存后新的同步/异步 run 均被拒绝。该 check/cancel/stop 是服务端原子决策，不依赖客户端 status 快照。
 
 Loopback 地址不构成本机 API 普通 `/api` 的客户端授权边界；daemon token 只能将访问范围约束到同一 Windows SID/Unix 用户，而非同用户进程，因此 daemon 附着客户端不能开放给任意本机进程，更不能把 API 改绑到非 loopback 地址。Windows home/token 已使用当前用户 SID 的受保护 DACL；ACL 和 detached 后台启动已实现但仍待 Windows runner 实测，不等同于 Windows Service。
 
@@ -164,9 +179,18 @@ Loopback 地址不构成本机 API 普通 `/api` 的客户端授权边界；daem
 - `GET /api/harnesses` → `{harnesses:[{id,name,installed,native,provider_selection,imagine,permissions,authentication}]}`。`permissions` 是可请求的 canonical identifier 数组；外部认证为 `external-cli`，模型/配置/认证属于外部 CLI。
 - `GET /api/sessions` 默认仅返回 root sessions；显式 `?include_children=true` 时才含 child。列表项的 `parent_session_id` 仅存在于 child。
 - `GET /api/sessions/:id/agents` 返回直接 child 的安全元数据；支持 `status=queued|running|completed|failed|cancelled|interrupted` 与 `include_descendants=true`。控制端点 `/api/agents/:id/steer|cancel|resume` 都经 parent-session ownership 校验。cancel 的 `requested` 与 `already_requested` 只表示请求登记，等待 canonical 终态确认。
+- `GET /api/sessions/:id/agent-activity` 提供 session 与 Agent descendants 的 user-visible 生命周期摘要。分页 cursor 由 `next_after` 返回的 `session_id`、`sequence`、`timestamp` 组成，下一页须同时提交 `after_session_id`、`after_sequence`、`after_timestamp`。
+
+`GET /api/mcp/servers?session=...` 会按 `BLORA_MCP_CONFIG`、workspace、user 配置优先级返回 server 状态和工具数。读取 status 会惰性连接已启用服务并可能启动 stdio 子进程。解析失败、文件不可读或不安全 symlink 路径以不包含原始配置片段、凭据和本机路径的错误类别返回。
+`GET /api/mcp/metrics?session=...` 返回当前 workspace manager 的内存聚合指标。`mcp` 包含 calls、failures、tool_result_failures、rpc_failures、transport_failures、duration_total_ms、sse_reconnects（GET SSE 请求次数）、sse_messages（收到的 JSON-RPC 消息数）、sse_dropped_messages（客户端有界缓冲区满或关闭时丢弃数）、sse_session_expirations、sse_transport_failures、sse_invalid_messages 和 sse_oversized_messages。`agent_messages` 包含 queued、delivered、pending、failed、delivery_latency_total_ms 与 delivery_latency_samples，耗时从消息 created_at 到 consumed_at 计算。指标不包含正文或凭据。需要认证的 daemon 要求传入当前用户拥有的 session。
 - `POST /api/agents/:id/steer` 返回 `queued: true` 和字符串 `message_id`。已请求取消或已结束的子代理返回 HTTP 409。执行结束前未被读取的插话不会进入下一次恢复的执行。
 - `POST /api/agents/:id/cancel` 返回 `agent_id`、`outcome` 和 `owner_online`。后者表示登记请求时记录的执行进程通过了存活检测，终态子代理返回 `false`。执行进程离线时，请求仍可写入持久存储。
 - `POST /api/agents/:id/resume` 返回 `agent_id`、`resumed: true` 和子会话的 `run_id`。父会话的 `subagent.resumed` 事件以 `child_run_id` 记录相同标识。历史事件可省略该字段。子代理控制接口用 404 表示 ID 不存在、403 表示无权限、409 表示状态或工作区冲突、429 表示并发额度耗尽、503 表示 daemon 正在停机、500 表示持久化故障。
+- `POST /api/agents/:id/follow-up` 接受与 resume 相同的 prompt/provider/model 请求，以及可选的稳定 `request_key`。请求键按 owner session 唯一，首个请求原子创建 durable task、设置 Agent running 并写入 `agent.follow_up_task_created` 与 `subagent.resumed` canonical events。task 完成、失败、取消或恢复为 interrupted 时，以 `agent.follow_up_task_completed` 记录独立终态，并与 task ledger 更新、Agent/team terminal projection 同事务提交。响应包含 `task_id`、`run_id`、`follow_up: true` 和 ledger 查询得到的 `task_status`（`running|completed|failed|cancelled|interrupted`）。相同键与相同 prompt 重放返回既有引用及当前 task 状态，不同 prompt 或不同 Agent 复用该键返回 409。未传请求键时服务端生成键，客户端重试应显式复用同一个键。该操作仅对终态 Agent 建立新 run，复用 child session、原角色权限和默认预算，并执行 owner、run admission 和 bypass 确认校验。`task_status` 是响应时的快照，可通过 owner-scoped agent activity endpoint 跟踪后续终态事件。
+- `POST /api/agents/:id/messages` 接受 `{message, message_id, sender_session_id?, kind?, correlation_id?, delivery?}`。`kind` 支持 `text|task|task_result|approval_request|approval_response|shutdown_request|shutdown_response|status`，缺省为 `text`。`correlation_id` 用于关联请求和响应。`delivery` 为 `queue|wake`，缺省为 `queue`。`message_id` 为 1–256 字节的发送方幂等键，`message` 为 1–20,000 个字符。发送会话必须是目标 Agent 的 parent session、同 parent 的运行中 sibling Agent，或与目标共享已派发 team 的运行中 Agent。HTTP 调用者必须有权访问目标 parent session，指定的 `sender_session_id` 也必须可访问并满足 Runtime 的关系校验。响应包含 `{agent_id, message}`，同一发送方、目标和 key 的重试返回同一消息；相同 key 携带不同内容会冲突。`queue` 仅接受运行中的目标，`wake` 可请求唤醒空闲或失败目标。
+- `GET /api/agents/:id/messages` 支持 `status=pending|delivered|read|rejected|failed`、非负 `after` 和 `limit=1..100`，默认 50，响应为 `{agent_id, messages, next_after, has_more}`。结果会按调用者可访问的关联会话收窄，包括 parent/child、同 parent 的 Agent 会话，以及双方共享 team 的消息。使用 `next_after` 作为下一页的 `after`。消息在接收 Agent 的 turn 边界成为 canonical `user.input` 并标记 delivered。
+- `POST /api/agents/:id/messages/:message_id/read` 为已投递消息写入 `agent.message.read` 回执，同一消息重复提交不会重复产生事件。
+- `POST /api/teams/:id/messages` 接受 `{sender_session_id, message, message_id, kind?, correlation_id?, delivery?}`，要求发送会话属于 team workspace 的 leader session。响应 `recipients` 按 Agent 返回每个接收人的接受状态、消息 ID 或拒绝原因。
 - `POST /api/sessions/:id/harness`，请求 `{harness:"blora|claude-code|codex|grok-build|hermes-agent|openclaw|opencode|qwen-code|deepseek-harness"}` → 完整 SessionJson。运行中或 CLI 未安装拒绝。
 - `POST /api/sessions/:id/routing`，请求 `{provider:"供应商ID",model:"模型ID"}` → SessionJson。model 可省略默认空字符串；运行中及外部内核会话拒绝。
 - SessionJson 提供 `run_status`（string/null）、`harness`、`provider`（string/null）、`model`（string/null）、`external_model`（string/null）、`external_sessions`（`[{harness,external_session_id}]`）。daemon mode 另在当前 session 有 interrupted request 时提供可选 `interrupted_request_id` 与 `recovery_replacement_request_id`，供只读核对和 viewer 重启恢复已审计的 replacement ID；不存在时省略。外部内核实际模型以 `external_model` 为准，不能把原生 model 显示为实际模型。普通 Web 的 `run_status` 来自 `projection.runs.last().status`；daemon mode 对应 ledger RunRecord 的 interrupted 状态覆盖为 `interrupted`，在 request 登记与 `run.created` 间崩溃、无 RunId 时也会按最新 ledger 状态显示 interrupted。值为 `queued|running|waiting_approval|waiting_input|waiting_task|compacting|paused|completed|failed|cancelled|interrupted`；completed/failed/cancelled 是 canonical terminal run states，interrupted 表示结果未知且不代表仍有活动 run。

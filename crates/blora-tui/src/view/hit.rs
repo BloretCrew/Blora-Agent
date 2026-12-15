@@ -64,6 +64,11 @@ pub enum Hit {
     ProviderModelRow(usize),
     CrewTeamRow(usize),
     CrewProviderRow(usize),
+    /// The breadcrumb back control in the CrewRouter picker.
+    CrewBack,
+    /// Confirmation actions for a pending CrewRouter routing change.
+    ProviderConfirm,
+    ProviderCancel,
     /// A row in the add-provider catalog list.
     AddProviderRow(usize),
     AddProviderFormat(i8),

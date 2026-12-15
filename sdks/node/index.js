@@ -238,7 +238,7 @@ export class Agent {
       protocolVersion: "1.0",
       profile: this.options.profile ?? "full",
       persistence: this.options.persistence ?? { kind: "memory" },
-      provider: this.options.provider ?? { kind: "mock" },
+      provider: this.options.provider ?? { kind: "env" },
       workspace: this.options.workspace,
       callbacks: {
         ...(this.options.onApproval ? { approval: "manual" } : {}),

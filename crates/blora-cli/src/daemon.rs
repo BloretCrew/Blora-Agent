@@ -134,7 +134,10 @@ pub(super) fn start_background(
         command.arg("--workspace").arg(workspace);
     }
     let mut child = BackgroundChild(Some(command.spawn()?));
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    // Database migration and startup-lock recovery can legitimately take
+    // longer than ten seconds on a large home; killing the child early would
+    // make every following launch fail the same way.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = child.0.as_mut().unwrap().try_wait()? {
             child.0.take();
@@ -149,7 +152,7 @@ pub(super) fn start_background(
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            return Err("background daemon did not become healthy within 10 seconds".into());
+            return Err("background daemon did not become healthy within 30 seconds".into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -174,27 +177,57 @@ pub(super) fn status(home: &Path, json: bool) -> Result<(), Box<dyn std::error::
         return Err("no daemon discovery record".into());
     };
     let client = connect_required(home)?;
-    let status = client.daemon_status()?;
+    let mut status = client.daemon_status()?;
+    let replaced = running_executable_was_replaced(pid);
+    if replaced {
+        status["binary_replaced"] = serde_json::json!(true);
+    }
     println!("{}", format_status(&status, endpoint, pid, json)?);
+    if replaced {
+        eprintln!(
+            "warning: the running daemon was started from a binary that has since been replaced; \
+             stop and restart the daemon to apply the rebuilt code"
+        );
+    }
     Ok(())
+}
+
+fn executable_path_is_replaced(path: &Path) -> bool {
+    path.to_string_lossy().ends_with(" (deleted)")
+}
+
+#[cfg(unix)]
+fn running_executable_was_replaced(pid: u32) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|path| executable_path_is_replaced(&path))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn running_executable_was_replaced(_pid: u32) -> bool {
+    false
 }
 
 pub(super) fn ensure_running(
     home: &Path,
     workspace: Option<&Path>,
 ) -> Result<blora_tui::daemon_client::DaemonClient, Box<dyn std::error::Error>> {
-    if read_discovery(home)?.is_none() {
-        let start_result = start_background(home, workspace, "127.0.0.1:0");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while read_discovery(home)?.is_none() {
+    if read_discovery(home)?.is_some() {
+        return connect_required(home);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut attempts = 0u32;
+    let mut last_start_error: Option<String> = None;
+    loop {
+        // Wait until no daemon or Runtime owns the home lock. Another client
+        // may publish discovery meanwhile; adopt it instead of starting a
+        // second daemon.
+        loop {
+            if read_discovery(home)?.is_some() {
+                return connect_required(home);
+            }
             match ensure_home_unlocked(home) {
-                Ok(()) => {
-                    if read_discovery(home)?.is_some() {
-                        break;
-                    }
-                    start_result?;
-                    return Err("daemon exited before clients could connect".into());
-                }
+                Ok(()) => break,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error.into()),
             }
@@ -205,8 +238,30 @@ pub(super) fn ensure_running(
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+        if std::time::Instant::now() >= deadline {
+            return Err(last_start_error
+                .unwrap_or_else(|| "daemon did not publish readiness".to_owned())
+                .into());
+        }
+        if attempts >= 2 {
+            return Err(last_start_error
+                .unwrap_or_else(|| "daemon exited before clients could connect".to_owned())
+                .into());
+        }
+        attempts += 1;
+        if let Err(error) = start_background(home, workspace, "127.0.0.1:0") {
+            // A concurrently starting client, or a previous daemon that is
+            // still shutting down, can win the home lock after the initial
+            // discovery check. Keep watching for its discovery record and
+            // retry once the lock frees instead of surfacing a transient race
+            // as a startup failure.
+            last_start_error = Some(error.to_string());
+            continue;
+        }
+        if read_discovery(home)?.is_some() {
+            return connect_required(home);
+        }
     }
-    connect_required(home)
 }
 
 #[cfg(all(test, unix))]
@@ -828,6 +883,16 @@ mod status_tests {
         assert_eq!(json["endpoint"], "127.0.0.1:8787");
         assert_eq!(json["pid"], 42);
         assert_eq!(json["active_sessions"], status["active_sessions"]);
+    }
+
+    #[test]
+    fn detects_replaced_executable_paths() {
+        assert!(super::executable_path_is_replaced(std::path::Path::new(
+            "/opt/blora (deleted)"
+        )));
+        assert!(!super::executable_path_is_replaced(std::path::Path::new(
+            "/opt/blora"
+        )));
     }
 
     #[test]

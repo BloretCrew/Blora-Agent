@@ -234,7 +234,7 @@ fn tidy(text: &str) -> String {
     out
 }
 
-fn attribute(tag: &str, name: &str) -> Option<String> {
+pub(crate) fn attribute(tag: &str, name: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
     let mut search_from = 0;
     while let Some(found) = lower[search_from..].find(name) {

@@ -34,11 +34,85 @@ fn check_binding(
     Ok(oauth_binding)
 }
 
-pub(in crate::provider_dialog) fn confirm_route(
-    confirm: RoutingConfirmation,
-    runtime: &Runtime,
-    session: Option<&SessionId>,
-) -> Result<String, String> {
+/// Resolve the current connection to the owned key and the queue or harness
+/// binding that a confirmed model switch would apply.
+pub(crate) fn prepare_crew_confirmation(model_id: String) -> Result<RoutingConfirmation, String> {
+    let connection = load_connection()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "请先连接 CrewRouter".to_owned())?;
+    let client = Client::new(connection.clone());
+    let keys = client
+        .list_keys()
+        .map_err(|error| format!("无法读取 CrewRouter API Key（需 keys.read）：{error}"))?;
+    let oauth_key_id = connection
+        .oauth
+        .as_ref()
+        .and_then(|oauth| oauth.api_key_id.as_deref());
+    let key = keys
+        .iter()
+        .find(|key| {
+            key.is_owner
+                && (connection.key_id.as_deref() == Some(key.id.as_str())
+                    || oauth_key_id == Some(key.id.as_str()))
+        })
+        .or_else(|| {
+            keys.iter().find(|key| {
+                key.is_owner && key.key_value.as_deref() == Some(connection.api_key.as_str())
+            })
+        });
+    let Some(key) = key else {
+        return Err(
+            "当前 CrewRouter 凭据无法确定可管理的本人 Key；请使用具备 keys.read/keys.write 权限的 Key"
+                .to_owned(),
+        );
+    };
+    let direct_key_match = key.key_value.as_deref() == Some(connection.api_key.as_str());
+    let oauth_scoped = oauth_key_id == Some(key.id.as_str());
+    let harness_scoped =
+        !direct_key_match && !oauth_scoped && connection.key_id.as_deref() == Some(key.id.as_str());
+    if !direct_key_match && !oauth_scoped && !harness_scoped {
+        return Err(
+            "当前 CrewRouter Key 无法安全绑定到本人 API Key；请用本人 Key 重新连接".to_owned(),
+        );
+    }
+    if harness_scoped {
+        Ok(RoutingConfirmation {
+            model_id,
+            queue: Vec::new(),
+            key_name: key.name.clone(),
+            key_id: key.id.clone(),
+            harness: Some("deepseek_harness".to_owned()),
+        })
+    } else if oauth_scoped {
+        Ok(RoutingConfirmation {
+            model_id,
+            queue: Vec::new(),
+            key_name: key.name.clone(),
+            key_id: key.id.clone(),
+            harness: None,
+        })
+    } else {
+        let mut queue = key.model_ids.clone();
+        if queue.is_empty() {
+            if let Some(current) = &key.current_model_id {
+                queue.push(current.clone());
+            }
+        }
+        queue.retain(|item| item != &model_id);
+        queue.insert(0, model_id.clone());
+        queue.truncate(10);
+        Ok(RoutingConfirmation {
+            model_id,
+            queue,
+            key_name: key.name.clone(),
+            key_id: key.id.clone(),
+            harness: None,
+        })
+    }
+}
+
+/// Push a prepared confirmation to CrewRouter and persist the connection.
+fn apply_crew_confirmation(confirm: &RoutingConfirmation) -> Result<String, String> {
     let mut connection = load_connection()
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "CrewRouter 连接已删除".to_owned())?;
@@ -51,7 +125,7 @@ pub(in crate::provider_dialog) fn confirm_route(
                 .find(|key| key.id == confirm.key_id && key.is_owner)
         })
         .ok_or_else(|| "目标 CrewRouter Key 已不可访问或不再属于当前账户；未更新队列".to_owned())?;
-    let oauth_binding = check_binding(&connection, &key, &confirm)?;
+    let oauth_binding = check_binding(&connection, &key, confirm)?;
     let harness = confirm
         .harness
         .as_deref()
@@ -63,15 +137,10 @@ pub(in crate::provider_dialog) fn confirm_route(
     }
     .map_err(|error| format!("CrewRouter 模型队列更新失败（需 keys.write）：{error}"))?;
     if confirm.harness.is_none() {
-        connection.key_id = Some(confirm.key_id);
+        connection.key_id = Some(confirm.key_id.clone());
     }
     save_connection(&connection)
         .map_err(|error| format!("模型路由已更新，但无法保存连接配置：{error}"))?;
-    if let Some(session) = session
-        && let Err(error) = runtime.set_session_routing(session, "crewrouter", confirm.model_id)
-    {
-        return Ok(format!("Key 路由已更新，但会话路由更新失败：{error}"));
-    }
     let scope = if confirm.harness.is_some() {
         "DeepSeek Harness 专属模型绑定"
     } else {
@@ -81,6 +150,27 @@ pub(in crate::provider_dialog) fn confirm_route(
         "已更新 CrewRouter Key「{}」的{scope}",
         confirm.key_name
     ))
+}
+
+pub(in crate::provider_dialog) fn confirm_route(
+    confirm: RoutingConfirmation,
+    runtime: &Runtime,
+    session: Option<&SessionId>,
+) -> Result<String, String> {
+    let status = apply_crew_confirmation(&confirm)?;
+    if let Some(session) = session
+        && let Err(error) = runtime.set_session_routing(session, "crewrouter", &confirm.model_id)
+    {
+        return Ok(format!("{status}，但会话路由更新失败：{error}"));
+    }
+    Ok(status)
+}
+
+/// Apply a CrewRouter model switch without a local Runtime, for daemon-backed
+/// sessions where the route is written through the daemon API.
+pub(crate) fn apply_crew_route(model_id: &str) -> Result<String, String> {
+    let confirmation = prepare_crew_confirmation(model_id.to_owned())?;
+    apply_crew_confirmation(&confirmation)
 }
 
 #[cfg(test)]

@@ -3,14 +3,15 @@
 
 use std::sync::Arc;
 
-use blora_model::{Completion, MockProvider, ToolCall};
+use blora_model::{Completion, ToolCall};
+use blora_model_test::ScriptedProvider;
 use blora_runtime::ToolServices;
 use blora_sdk::{Agent, Profile, ProviderConfig, ToolOutcome};
 use serde_json::json;
 
 #[test]
 fn web_profile_exposes_search_only_with_explicit_services() {
-    let provider = Arc::new(MockProvider::new());
+    let provider = Arc::new(ScriptedProvider::new());
     provider.push(Completion {
         text: "done".to_owned(),
         finish_reason: "stop".to_owned(),
@@ -48,7 +49,7 @@ fn web_profile_search_config_does_not_depend_on_process_environment() {
 
 #[test]
 fn web_profile_configure_cannot_reopen_filesystem_features() {
-    let provider = Arc::new(MockProvider::new());
+    let provider = Arc::new(ScriptedProvider::new());
     provider.push(Completion {
         tool_calls: vec![ToolCall {
             id: "write-attempt".to_owned(),

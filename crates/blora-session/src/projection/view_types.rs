@@ -7,6 +7,7 @@ use blora_types::{
     AgentId, ApprovalId, EventId, HarnessKind, Mode, RunId, RunStatus, SessionId, SessionStatus,
     TaskId, TaskStatus, TurnId,
 };
+use blora_ui_protocol::UiDocument;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +92,11 @@ pub enum TranscriptItem {
         status: String,
         event_id: EventId,
     },
+    /// A generated interface published by the agent.
+    Ui {
+        document: UiDocument,
+        event_id: EventId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -156,4 +162,25 @@ pub struct ExternalSessionBinding {
 pub struct PlanStepView {
     pub title: String,
     pub status: String,
+}
+
+/// Latest completion-review result for a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecapView {
+    /// `completed`, `paused`, or `impossible`.
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub needed_from_user: Option<String>,
+    #[serde(default)]
+    pub cycle: u32,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub run_id: Option<RunId>,
+    pub event_id: EventId,
 }

@@ -119,40 +119,47 @@ impl Runtime {
             let outcome = loop {
                 let mut streamed = String::new();
                 let mut reasoning = String::new();
-                let result = provider.complete(request, cancel, &mut |event| match event {
-                    StreamEvent::TextDelta(text) => {
-                        streamed.push_str(&text);
-                        self.emit(
-                            session_id,
-                            Some(run_id),
-                            Some(turn_id),
-                            KnownPayload::AssistantDelta(AssistantDelta { text }),
-                        )
-                    }
-                    StreamEvent::ReasoningDelta(text) => {
-                        if reasoning.len() < MAX_REASONING_CHARS {
-                            reasoning.push_str(&text);
+                let result = provider
+                    .complete(request, cancel, &mut |event| match event {
+                        StreamEvent::TextDelta(text) => {
+                            streamed.push_str(&text);
+                            self.emit(
+                                session_id,
+                                Some(run_id),
+                                Some(turn_id),
+                                KnownPayload::AssistantDelta(AssistantDelta { text }),
+                            )
                         }
-                        Ok(())
-                    }
-                    StreamEvent::ReasoningComplete => Ok(()),
-                    StreamEvent::ToolCall(call) => {
-                        let arguments = serde_json::from_str(&call.arguments)
-                            .unwrap_or_else(|_| json!({ "raw": call.arguments }));
-                        self.emit(
-                            session_id,
-                            Some(run_id),
-                            Some(turn_id),
-                            KnownPayload::ToolRequested(ToolRequested {
-                                tool: call.name,
-                                arguments,
-                                call_id: Some(call.id),
-                            }),
-                        )
-                    }
-                });
+                        StreamEvent::ReasoningDelta(text) => {
+                            if reasoning.len() < MAX_REASONING_CHARS {
+                                reasoning.push_str(&text);
+                            }
+                            Ok(())
+                        }
+                        StreamEvent::ReasoningComplete => Ok(()),
+                        StreamEvent::ToolCall(_) => Ok(()),
+                    })
+                    .and_then(|completion| {
+                        completion.validate_output(&streamed)?;
+                        Ok(completion)
+                    });
                 match result {
                     Ok(completion) => {
+                        // Failed attempts must not leave tool declarations in the transcript.
+                        for call in &completion.tool_calls {
+                            let arguments = serde_json::from_str(&call.arguments)
+                                .unwrap_or_else(|_| json!({ "raw": call.arguments }));
+                            self.emit(
+                                session_id,
+                                Some(run_id),
+                                Some(turn_id),
+                                KnownPayload::ToolRequested(ToolRequested {
+                                    tool: call.name.clone(),
+                                    arguments,
+                                    call_id: Some(call.id.clone()),
+                                }),
+                            )?;
+                        }
                         if !reasoning.trim().is_empty() {
                             self.emit(
                                 session_id,
@@ -165,9 +172,24 @@ impl Runtime {
                         }
                         break Ok((completion, streamed));
                     }
-                    Err(BloraError::Cancelled) => return Err(BloraError::Cancelled),
+                    Err(BloraError::Cancelled) => {
+                        if !streamed.trim().is_empty() {
+                            self.emit(
+                                session_id,
+                                Some(run_id),
+                                Some(turn_id),
+                                KnownPayload::AssistantMessageCompleted(
+                                    AssistantMessageCompleted {
+                                        text: format!("{streamed}\n[stream interrupted]"),
+                                        ..Default::default()
+                                    },
+                                ),
+                            )?;
+                        }
+                        return Err(BloraError::Cancelled);
+                    }
                     Err(err) => {
-                        if !streamed.is_empty() {
+                        if !streamed.trim().is_empty() {
                             self.emit(
                                 session_id,
                                 Some(run_id),

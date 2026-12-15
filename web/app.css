@@ -779,6 +779,43 @@ details.ba-subagent__summary {
   max-width: 32rem;
 }
 
+#settings-web-access fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+#settings-web-access fieldset:not([hidden]) {
+  display: grid;
+  gap: var(--blora-space-3);
+}
+
+#settings-web-access .ba-settings__row:has(input[type="checkbox"]) {
+  grid-template-columns: 1fr auto;
+  align-items: center;
+}
+
+.ba-settings__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--blora-space-3);
+}
+
+.ba-settings__row {
+  display: grid;
+  gap: var(--blora-space-1);
+}
+
+.ba-settings__row > span {
+  color: var(--blora-color-text-muted);
+  font-size: var(--blora-text-sm);
+}
+
+.ba-settings__row > select {
+  width: 100%;
+}
+
 #view-tasks,
 #view-approvals,
 #view-timeline,
@@ -1389,6 +1426,13 @@ blora-sidebar-layout[hidden],
 .ba-kanban-card small {
   color: var(--blora-text-muted, inherit);
 }
+
+.ba-kanban-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.25rem;
+}
 .ba-session-filter {
   display: flex;
   align-items: center;
@@ -1397,4 +1441,84 @@ blora-sidebar-layout[hidden],
   padding-inline: 0.75rem;
   color: var(--ba-text-dim, var(--blora-color-text-muted));
   font-size: 0.875rem;
+}
+
+/* Generated interfaces (present_ui). Read-only display; interaction stays in
+   the ask_user dialog. */
+.ba-ui {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.ba-ui__card {
+  padding: 0.875rem 1rem;
+}
+
+.ba-ui__title {
+  margin: 0 0 0.375rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.ba-ui__note {
+  margin: 0.125rem 0 0;
+  color: var(--blora-color-text-muted, inherit);
+  font-size: 0.8125rem;
+}
+
+.ba-ui__items,
+.ba-ui__list {
+  margin: 0.25rem 0 0;
+  padding-left: 1.125rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.8125rem;
+}
+
+.ba-ui__item {
+  display: flex;
+  align-items: baseline;
+  gap: 0.375rem;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.ba-ui__mark {
+  color: var(--blora-color-text-muted, inherit);
+}
+
+.ba-ui__mark.is-done,
+.ba-ui__item .is-done {
+  color: var(--blora-color-success, inherit);
+}
+
+.ba-ui__badge {
+  font-size: 0.6875rem;
+}
+
+.ba-ui__table {
+  width: 100%;
+  font-size: 0.8125rem;
+}
+
+.ba-ui__table th,
+.ba-ui__table td {
+  text-align: left;
+  padding: 0.3125rem 0.5rem;
+  border-bottom: 1px solid var(--blora-border-subtle, currentColor);
+}
+
+.ba-ui__cell-label {
+  color: var(--blora-color-text-muted, inherit);
+  white-space: nowrap;
+}
+
+.ba-ui__fallback {
+  margin: 0;
+  color: var(--blora-color-text-muted, inherit);
+  font-size: 0.8125rem;
+  font-style: italic;
 }

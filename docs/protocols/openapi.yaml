@@ -53,7 +53,6 @@ paths:
                 provider: { type: string }
                 model: { type: string }
                 worktree: { type: boolean }
-                mock: { type: boolean }
       responses:
         "200": { description: Updated session }
   /api/sessions/{id}/events:
@@ -121,7 +120,6 @@ paths:
               required: [prompt]
               properties:
                 prompt: { type: string }
-                mock: { type: boolean }
                 auto_approve: { type: boolean }
                 confirmed: { type: boolean }
                 provider: { type: string }
@@ -212,6 +210,35 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: Board }
+  /api/sessions/{id}/processes:
+    get:
+      summary: List background jobs launched by this session only
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "Session processes with id, command and status" }
+        "403": { description: Access denied }
+  /api/sessions/{id}/processes/{process_id}/output:
+    get:
+      summary: Read the first 64 KiB of a session job log
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - { in: path, name: process_id, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Output with truncation flag and status }
+        "403": { description: Access denied }
+        "404": { description: Unknown process in this session }
+  /api/sessions/{id}/processes/{process_id}/kill:
+    post:
+      summary: Terminate a running background job owned by this session
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - { in: path, name: process_id, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Termination message }
+        "400": { description: Process not running }
+        "403": { description: Access denied }
+        "404": { description: Unknown process in this session }
   /api/processes:
     get:
       summary: Tracked background processes

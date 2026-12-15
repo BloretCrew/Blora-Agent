@@ -273,7 +273,9 @@ dependencies = [
 name = "blora-cli"
 version = "27.0.0-beta.5"
 dependencies = [
+ "blora-crewrouter",
  "blora-github",
+ "blora-policy",
  "blora-runtime",
  "blora-sdk-protocol",
  "blora-server",
@@ -326,6 +328,7 @@ dependencies = [
  "blora-types",
  "chrono",
  "dirs",
+ "fs4",
  "serde",
  "serde_json",
  "sha2",
@@ -340,6 +343,7 @@ version = "27.0.0-beta.5"
 dependencies = [
  "blora-content",
  "blora-types",
+ "blora-ui-protocol",
  "chrono",
  "serde",
  "serde_json",
@@ -420,9 +424,20 @@ dependencies = [
  "blora-content",
  "blora-crewrouter",
  "blora-types",
+ "chrono",
  "serde",
  "serde_json",
+ "tempfile",
  "ureq",
+]
+
+[[package]]
+name = "blora-model-test"
+version = "27.0.0-beta.5"
+dependencies = [
+ "blora-model",
+ "blora-types",
+ "serde_json",
 ]
 
 [[package]]
@@ -430,6 +445,9 @@ name = "blora-policy"
 version = "27.0.0-beta.5"
 dependencies = [
  "blora-types",
+ "globset",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
@@ -455,6 +473,7 @@ dependencies = [
  "blora-harness",
  "blora-imagine",
  "blora-model",
+ "blora-model-test",
  "blora-policy",
  "blora-ptc",
  "blora-sdk",
@@ -462,15 +481,18 @@ dependencies = [
  "blora-storage",
  "blora-tools",
  "blora-types",
+ "blora-ui-protocol",
  "blora-web",
  "chrono",
  "dirs",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
  "ureq",
+ "url",
 ]
 
 [[package]]
@@ -481,6 +503,7 @@ dependencies = [
  "blora-events",
  "blora-exec",
  "blora-model",
+ "blora-model-test",
  "blora-policy",
  "blora-runtime",
  "blora-session",
@@ -521,12 +544,16 @@ dependencies = [
  "blora-exec",
  "blora-harness",
  "blora-model",
+ "blora-model-test",
  "blora-runtime",
  "blora-session",
  "blora-storage",
  "blora-tools",
  "blora-types",
+ "blora-ui-protocol",
  "chrono",
+ "nix 0.29.0",
+ "portable-pty",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -541,6 +568,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "url",
+ "uuid",
  "webpki-roots 1.0.9",
 ]
 
@@ -551,6 +579,7 @@ dependencies = [
  "blora-content",
  "blora-events",
  "blora-types",
+ "blora-ui-protocol",
  "chrono",
  "serde",
  "serde_json",
@@ -608,11 +637,13 @@ dependencies = [
  "blora-exec",
  "blora-harness",
  "blora-model",
+ "blora-model-test",
  "blora-policy",
  "blora-runtime",
  "blora-session",
  "blora-storage",
  "blora-types",
+ "blora-ui-protocol",
  "chrono",
  "crossterm",
  "memchr",
@@ -641,14 +672,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "blora-ui-protocol"
+version = "27.0.0-beta.5"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "blora-web"
 version = "27.0.0-beta.5"
 dependencies = [
+ "blora-crewrouter",
  "blora-types",
  "flate2",
  "serde_json",
+ "sha2",
  "tempfile",
  "ureq",
+ "url",
 ]
 
 [[package]]

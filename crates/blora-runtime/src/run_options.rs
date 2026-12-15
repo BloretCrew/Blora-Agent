@@ -8,21 +8,6 @@ use std::collections::BTreeSet;
 /// Default model turns per run. Each turn is one model call plus its tool batch.
 pub const DEFAULT_MAX_TURNS: u32 = 40;
 
-#[derive(Clone, Debug)]
-pub struct MockRunOptions {
-    pub model: String,
-    pub chunks: Vec<String>,
-}
-
-impl Default for MockRunOptions {
-    fn default() -> Self {
-        Self {
-            model: "mock".to_owned(),
-            chunks: vec!["Hello".to_owned(), ", ".to_owned(), "world.".to_owned()],
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceInfo {
     pub path: String,
@@ -40,9 +25,8 @@ pub struct WorkspaceInfo {
 #[derive(Clone, Debug)]
 pub struct RunOptions {
     pub model: String,
-    pub mock: bool,
     /// Legacy switch: `true` means [`PermissionMode::Yolo`] unless `permission`
-    /// is set explicitly.
+    /// is set explicitly. `false` falls through to [`PermissionMode::Auto`].
     pub auto_approve: bool,
     pub interactive: bool,
     pub max_turns: u32,
@@ -66,6 +50,11 @@ pub struct RunOptions {
     pub tool_denylist: BTreeSet<String>,
     /// Input token estimate and provider output cap for each primary model request.
     pub model_token_limits: ModelTokenLimits,
+    /// Override the runtime completion-review setting for this run.
+    pub recap: Option<bool>,
+    /// Internal runtime work (for example a completion review). Internal runs
+    /// skip memory distillation and stop hooks and never trigger another review.
+    pub internal: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -86,7 +75,7 @@ impl RunOptions {
     }
 
     /// Effective permission mode: explicit `permission` wins, then `read_only`
-    /// forces plan mode, then the legacy `auto_approve` flag.
+    /// forces plan mode, then the legacy `auto_approve` flag, otherwise auto.
     #[must_use]
     pub fn permission_mode(&self) -> PermissionMode {
         if let Some(mode) = self.permission {
@@ -98,7 +87,7 @@ impl RunOptions {
         if self.auto_approve {
             PermissionMode::Yolo
         } else {
-            PermissionMode::Ask
+            PermissionMode::default()
         }
     }
 }
@@ -107,7 +96,6 @@ impl Default for RunOptions {
     fn default() -> Self {
         Self {
             model: String::new(),
-            mock: false,
             auto_approve: false,
             interactive: false,
             max_turns: DEFAULT_MAX_TURNS,
@@ -122,6 +110,8 @@ impl Default for RunOptions {
             tool_allowlist: None,
             tool_denylist: BTreeSet::new(),
             model_token_limits: ModelTokenLimits::default(),
+            recap: None,
+            internal: false,
         }
     }
 }
@@ -160,6 +150,18 @@ mod tests {
             .permission_mode(),
             PermissionMode::Yolo
         );
-        assert_eq!(RunOptions::default().permission_mode(), PermissionMode::Ask);
+        assert_eq!(
+            RunOptions::default().permission_mode(),
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            RunOptions {
+                auto_approve: false,
+                permission: None,
+                ..RunOptions::default()
+            }
+            .permission_mode(),
+            PermissionMode::Auto
+        );
     }
 }

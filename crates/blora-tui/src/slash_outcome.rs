@@ -160,18 +160,6 @@ pub(super) fn panel(status: impl Into<String>, body: impl Into<String>) -> Slash
     }
 }
 
-pub(super) fn guard_bypass_transition(
-    mode: &mut PermissionMode,
-    confirmed: PermissionMode,
-) -> bool {
-    if *mode == PermissionMode::Yolo && confirmed != PermissionMode::Yolo {
-        *mode = confirmed;
-        true
-    } else {
-        false
-    }
-}
-
 pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>) -> bool {
     let SlashApplyContext {
         dialog_stack,
@@ -374,7 +362,7 @@ mod passport_login_tests {
     #[test]
     fn allows_explicit_provider_without_passport_token() {
         assert!(!passport_login_required("crewrouter", None));
-        assert!(!passport_login_required("mock", None));
+        assert!(!passport_login_required("scripted", None));
     }
 }
 

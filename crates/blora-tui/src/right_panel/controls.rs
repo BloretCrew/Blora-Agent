@@ -231,7 +231,7 @@ mod tests {
         let mut stack = crate::dialogs::DialogStack::default();
         let mut permission = None;
         let mut main = PermissionMode::Ask;
-        let mut confirmed = main;
+        let mut side = PermissionMode::Auto;
         let event = Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert!(
             SideControlDialogs {
@@ -240,7 +240,15 @@ mod tests {
                 permission: &mut permission,
                 context: &mut None
             }
-            .route(&mut panel, &event, &runtime, ("", ""), main, false)
+            .route(
+                &mut panel,
+                &event,
+                &runtime,
+                ("", ""),
+                main,
+                &mut side,
+                false,
+            )
         );
         assert_eq!(stack.top(), Some(crate::dialogs::DialogId::Permission));
         assert_eq!(panel.control_chat().map(|chat| &chat.id), Some(&side_id));
@@ -255,8 +263,7 @@ mod tests {
                 PickerInput::Click(Some(&row)),
                 &mut permission,
                 &mut panel,
-                &mut main,
-                &mut confirmed
+                &mut side,
             )
             .is_some()
         );
@@ -265,6 +272,6 @@ mod tests {
             PermissionMode::Plan
         );
         assert_eq!(main, PermissionMode::Ask);
-        assert_eq!(confirmed, PermissionMode::Ask);
+        assert_eq!(main, PermissionMode::Ask);
     }
 }

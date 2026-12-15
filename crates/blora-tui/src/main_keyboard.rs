@@ -24,6 +24,7 @@ use crate::{
 
 pub(super) enum KeyboardOutcome {
     Consumed,
+    Stop,
     Submit(PendingSubmit),
 }
 
@@ -41,6 +42,7 @@ pub(super) fn global_shortcut(
     top_dialog: Option<DialogId>,
     key: &KeyEvent,
     input: &str,
+    main_owner: bool,
 ) -> Option<GlobalShortcut> {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
         return (top_dialog.is_none()).then_some(GlobalShortcut::NewSession);
@@ -58,7 +60,10 @@ pub(super) fn global_shortcut(
     ) {
         return Some(GlobalShortcut::OpenSlashMenu);
     }
-    if input_routing::next_main_permission_mode(top_dialog, key, PermissionMode::Ask).is_some() {
+    if main_owner
+        && top_dialog.is_none()
+        && input_routing::next_main_permission_mode(top_dialog, key, PermissionMode::Ask).is_some()
+    {
         return Some(GlobalShortcut::NextPermissionMode);
     }
     None
@@ -69,6 +74,7 @@ pub(super) fn apply_global_shortcut(
     top_dialog: Option<DialogId>,
     key: &KeyEvent,
     permission_mode: &mut PermissionMode,
+    confirmed_permission: &mut PermissionMode,
     status: &mut String,
 ) -> bool {
     match action {
@@ -83,10 +89,70 @@ pub(super) fn apply_global_shortcut(
                 return false;
             };
             *permission_mode = next;
-            *status = crate::i18n::permission_changed(next);
+            if next == PermissionMode::Yolo {
+                *confirmed_permission = next;
+            }
+            *status = if next == PermissionMode::Yolo {
+                format!("⚠ {} · 跳过操作审批", crate::i18n::permission_changed(next))
+            } else {
+                crate::i18n::permission_changed(next)
+            };
             true
         }
     }
+}
+
+pub(super) fn apply_global_shortcut_with_preferences(
+    action: GlobalShortcut,
+    top_dialog: Option<DialogId>,
+    key: &KeyEvent,
+    permission_mode: &mut PermissionMode,
+    confirmed_permission: &mut PermissionMode,
+    preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
+    status: &mut String,
+) -> bool {
+    if !apply_global_shortcut(
+        action,
+        top_dialog,
+        key,
+        permission_mode,
+        confirmed_permission,
+        status,
+    ) {
+        return false;
+    }
+    if action == GlobalShortcut::NextPermissionMode {
+        if *permission_mode == PermissionMode::Yolo {
+            *confirmed_permission = PermissionMode::Yolo;
+        }
+        if let Err(error) = preferences.set_permission_mode(*permission_mode) {
+            *status = format!("权限模式已切换，但保存失败：{error}");
+        }
+    }
+    true
+}
+
+pub(super) fn apply_right_permission_shortcut(
+    action: GlobalShortcut,
+    top_dialog: Option<DialogId>,
+    key: &KeyEvent,
+    permission_mode: &mut PermissionMode,
+    status: &mut String,
+) -> bool {
+    if action != GlobalShortcut::NextPermissionMode || top_dialog.is_some() {
+        return false;
+    }
+    let Some(next) = input_routing::next_main_permission_mode(top_dialog, key, *permission_mode)
+    else {
+        return false;
+    };
+    *permission_mode = next;
+    *status = if next == PermissionMode::Yolo {
+        format!("⚠ {} · 跳过操作审批", crate::i18n::permission_changed(next))
+    } else {
+        crate::i18n::permission_changed(next)
+    };
+    true
 }
 
 /// Application state borrowed for one main-loop key transaction.
@@ -156,6 +222,8 @@ pub(super) struct KeyboardValues<'a, 'scope> {
     pub git_status: &'a mut Option<view::GitStatusInfo>,
     pub git_file_click: &'a mut git_dialog::FileClickState,
     pub question_frame: &'a question::FrameSync,
+    pub display_preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
+    pub main_permission_owner: bool,
 }
 
 pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutcome {
@@ -373,7 +441,10 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
             key,
             context.values.status,
             None,
-        ) => {}
+        ) =>
+        {
+            apply_connect_outcome(&mut context);
+        }
         code if let Some(action) = settings::InputAction::key(code)
             && {
                 let was_focus = settings::focus_mode();
@@ -393,7 +464,27 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                         provider: context.values.provider,
                     },
                     context.values.status,
+                    context.values.main_permission_owner,
+                    context.values.display_preferences,
                 );
+                if let Some(dialog) = context.modal_presence.settings_dialog.as_mut()
+                    && dialog.page == settings::SETTINGS_DAEMON_PAGE
+                {
+                    if let Ok(enabled) = context
+                        .values
+                        .display_preferences
+                        .permission_shadow_evaluation()
+                    {
+                        dialog.daemon.permission_shadow_evaluation = enabled;
+                    }
+                    if let Ok(records) = context
+                        .values
+                        .display_preferences
+                        .permission_shadow_evaluations()
+                    {
+                        dialog.daemon.shadow_evaluations = records;
+                    }
+                }
                 let now_focus = settings::focus_mode();
                 if now_focus != was_focus {
                     context.sidebar.collapsed = now_focus;
@@ -442,7 +533,12 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         KeyCode::Enter
             if composer_enter_submits(top_dialog, context.modal_presence.mode_menu.is_some()) =>
         {
-            return KeyboardOutcome::Submit(PendingSubmit::Input(SubmitSource::Keyboard));
+            let source = if key.modifiers.contains(KeyModifiers::ALT) {
+                SubmitSource::FollowUp
+            } else {
+                SubmitSource::Keyboard
+            };
+            return KeyboardOutcome::Submit(PendingSubmit::Input(source));
         }
         KeyCode::Backspace | KeyCode::Char(_) => {
             if matches!(
@@ -457,6 +553,15 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
             ) {
                 return KeyboardOutcome::Consumed;
             }
+        }
+        KeyCode::Esc
+            if top_dialog.is_none()
+                && context.values.foreground_running
+                && context.sidebar.drawer() == view::MobileDrawer::None
+                && context.notice.is_none()
+                && !context.input.starts_with('/') =>
+        {
+            return KeyboardOutcome::Stop;
         }
         KeyCode::Esc if top_dialog.is_none() => {
             if slash::apply_dismiss(
@@ -517,6 +622,7 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                 context: context.modal_presence.context_dialog,
                 tool: context.modal_presence.tool_dialog,
                 detail: context.modal_presence.tool_detail_dialog,
+                stack: context.modal_presence.dialog_stack,
             },
         ) => {}
         KeyCode::Esc if top_dialog.is_none() => {
@@ -553,17 +659,29 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
     use provider_dialog::KeyAction;
     match provider_dialog::key_action(dialog, code) {
         KeyAction::Stay => {}
+        KeyAction::Close => *context.modal_presence.provider_dialog = None,
         KeyAction::CancelConfirmation => {
             *context.values.status = "已取消 CrewRouter 路由变更".to_owned()
         }
         KeyAction::Confirm => {
+            let workspace =
+                crate::slash_support::workspace_preference_key(context.active_workspace);
             if let Some(message) = provider_dialog::confirm_pending_route(
                 context.modal_presence.provider_dialog,
                 context.runtime,
                 context.session_id,
+                context.values.provider,
+                context.values.model,
+                Some(&workspace),
             ) {
                 *context.values.status = message;
             }
+        }
+        KeyAction::LoadLibrary => {
+            context
+                .values
+                .provider_jobs
+                .ensure_library(dialog, context.scope);
         }
         KeyAction::LoadModels { team, provider } => {
             context
@@ -571,16 +689,105 @@ fn dispatch_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_
                 .provider_jobs
                 .load_models(dialog, team, provider, context.scope)
         }
-        KeyAction::CommitCrewModel => {
+        KeyAction::CommitModel | KeyAction::CommitCrewModel => {
+            let workspace =
+                crate::slash_support::workspace_preference_key(context.active_workspace);
             if let Some(message) = provider_dialog::commit_provider_dialog(
                 dialog,
                 context.values.provider,
                 context.values.model,
                 context.runtime,
                 context.session_id,
+                Some(&workspace),
             ) {
                 *context.values.status = message;
             }
+        }
+        KeyAction::OpenCatalog => {
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::AddProvider);
+            *context.modal_presence.add_provider_dialog =
+                Some(context.values.provider_jobs.open_catalog(context.scope));
+        }
+        KeyAction::SetupCrew | KeyAction::Connect => {
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::Connect);
+            *context.modal_presence.connect_dialog =
+                Some(crate::connect_wizard::open_connect_dialog(None));
+        }
+        KeyAction::Login => {
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::Onboarding);
+            *context.modal_presence.onboarding = Some(crate::onboarding::Onboarding::new(true));
+        }
+    }
+}
+
+fn apply_connect_outcome(context: &mut KeyboardContext<'_, '_, '_>) {
+    let Some(outcome) = context
+        .modal_presence
+        .connect_dialog
+        .as_mut()
+        .and_then(|dialog| dialog.outcome.take())
+    else {
+        return;
+    };
+    match outcome {
+        view::ConnectOutcome::OpenModelSetup { browse } => {
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::Connect);
+            if browse {
+                context
+                    .modal_presence
+                    .dialog_stack
+                    .activate(DialogId::Provider);
+                *context.modal_presence.provider_dialog =
+                    Some(crate::provider_dialog::open_provider_dialog(
+                        "crewrouter",
+                        context.values.model,
+                        context.values.logged_in,
+                    ));
+                if let Some(dialog) = context.modal_presence.provider_dialog.as_mut() {
+                    context
+                        .values
+                        .provider_jobs
+                        .ensure_library(dialog, context.scope);
+                }
+            } else {
+                context
+                    .modal_presence
+                    .dialog_stack
+                    .activate(DialogId::AddProvider);
+                *context.modal_presence.add_provider_dialog =
+                    Some(crate::add_provider::open_crewrouter_setup_dialog());
+            }
+        }
+        view::ConnectOutcome::Login => {
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::Connect);
+            context
+                .modal_presence
+                .dialog_stack
+                .activate(DialogId::AddProvider);
+            let mut dialog = crate::add_provider::open_crewrouter_setup_dialog();
+            dialog.step = view::AddProviderStep::ApiKey;
+            dialog.auth_mode = view::CrewAuthMode::OAuthDevice;
+            context
+                .values
+                .provider_jobs
+                .start_oauth(&mut dialog, context.scope);
+            *context.modal_presence.add_provider_dialog = Some(dialog);
+            *context.values.status = "正在启动 CrewRouter OAuth 登录…".to_owned();
         }
     }
 }
@@ -598,6 +805,8 @@ fn dispatch_add_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_
         add_provider::KeyOutcome::Close => *context.modal_presence.add_provider_dialog = None,
         add_provider::KeyOutcome::OpenBrowser(url) => blora_runtime::open_url(&url),
         add_provider::KeyOutcome::Saved(saved) => {
+            let workspace =
+                crate::slash_support::workspace_preference_key(context.active_workspace);
             *context.values.status = crate::accept_saved_provider(
                 saved,
                 context.values.provider,
@@ -606,6 +815,7 @@ fn dispatch_add_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_
                 context.values.logged_in,
                 Some(context.runtime),
                 context.session_id,
+                Some(&workspace),
             );
             *context.modal_presence.add_provider_dialog = None;
         }
@@ -667,7 +877,8 @@ mod tests {
             global_shortcut(
                 None,
                 &key(KeyCode::Char('n'), KeyModifiers::CONTROL),
-                "draft"
+                "draft",
+                true
             ),
             Some(GlobalShortcut::NewSession)
         );
@@ -675,25 +886,37 @@ mod tests {
             global_shortcut(
                 Some(DialogId::Settings),
                 &key(KeyCode::Char('n'), KeyModifiers::CONTROL),
-                "draft"
+                "draft",
+                true
             ),
             None
         );
         assert_eq!(
-            global_shortcut(None, &key(KeyCode::Char('p'), KeyModifiers::CONTROL), ""),
+            global_shortcut(
+                None,
+                &key(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                "",
+                true
+            ),
             Some(GlobalShortcut::OpenSlashMenu)
         );
 
         let mut permission = PermissionMode::Ask;
+        let mut confirmed_permission = PermissionMode::Ask;
         let mut status = String::new();
         assert!(apply_global_shortcut(
             GlobalShortcut::NextPermissionMode,
             None,
             &key(KeyCode::BackTab, KeyModifiers::SHIFT),
             &mut permission,
+            &mut confirmed_permission,
             &mut status,
         ));
-        assert_ne!(permission, PermissionMode::Ask);
+        assert_eq!(permission, PermissionMode::Plan);
         assert!(!status.is_empty());
+        assert_eq!(
+            global_shortcut(None, &key(KeyCode::BackTab, KeyModifiers::SHIFT), "", false),
+            None
+        );
     }
 }

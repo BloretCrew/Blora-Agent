@@ -17,7 +17,8 @@ impl Runtime {
         if message.trim().is_empty() {
             return Err(BloraError::Other("steer message is empty".to_owned()));
         }
-        self.store.queue_steer(session_id, message.trim())
+        self.submit_input(session_id, "steer", message, Vec::new(), "")
+            .map(|_| ())
     }
 
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
@@ -155,6 +156,10 @@ impl Runtime {
 
     pub fn recover_interrupted_run_requests(&self) -> Result<usize> {
         self.store.recover_interrupted_run_requests()
+    }
+
+    pub fn recover_agent_follow_up_tasks(&self) -> Result<usize> {
+        self.store.recover_agent_follow_up_tasks(chrono::Utc::now())
     }
 
     pub fn reserve_run_request(

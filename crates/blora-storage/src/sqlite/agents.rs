@@ -1,5 +1,5 @@
 use super::*;
-use crate::{AgentAdmission, AgentCancelRequest};
+use crate::{AgentAdmission, AgentCancelRequest, AgentFollowUpTask, FollowUpReservation};
 use std::path::Path;
 
 fn workspace_has_writer(conn: &Connection, parent: &str) -> Result<bool> {
@@ -36,7 +36,244 @@ fn workspace_has_writer(conn: &Connection, parent: &str) -> Result<bool> {
     Ok(false)
 }
 
+fn read_follow_up(
+    conn: &Connection,
+    owner: &SessionId,
+    key: &str,
+) -> Result<Option<AgentFollowUpTask>> {
+    let row = conn.query_row(
+        "SELECT id,agent_id,child_session_id,run_id,input_hash,status,error,created_at,updated_at FROM agent_follow_up_tasks WHERE owner_session_id=?1 AND request_key=?2",
+        params![owner.as_str(), key],
+        |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?)),
+    ).optional().map_err(BloraError::storage)?;
+    row.map(
+        |(id, agent, child, run, input_hash, status, error, created, updated)| {
+            Ok(AgentFollowUpTask {
+                id: TaskId::parse(id)?,
+                owner_session_id: owner.clone(),
+                agent_id: AgentId::parse(agent)?,
+                child_session_id: SessionId::parse(child)?,
+                run_id: RunId::parse(run)?,
+                request_key: key.to_owned(),
+                input_hash,
+                status,
+                error,
+                created_at: DateTime::parse_from_rfc3339(&created)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+                updated_at: DateTime::parse_from_rfc3339(&updated)
+                    .map_err(BloraError::storage)?
+                    .with_timezone(&Utc),
+            })
+        },
+    )
+    .transpose()
+}
+
 impl SqliteStore {
+    pub fn reserve_agent_follow_up(
+        &self,
+        owner_session: &SessionId,
+        agent_id: &AgentId,
+        task_id: &TaskId,
+        run_id: &RunId,
+        request_key: &str,
+        input_hash: &str,
+        now: DateTime<Utc>,
+        parent_max: u32,
+        global_max: u32,
+        owner_pid: u32,
+        workspace_read_only: bool,
+    ) -> Result<FollowUpReservation> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(BloraError::storage)?;
+        if let Some(existing) = read_follow_up(&tx, owner_session, request_key)? {
+            let result = if existing.input_hash == input_hash {
+                FollowUpReservation::Existing(existing)
+            } else {
+                FollowUpReservation::InputConflict
+            };
+            tx.commit().map_err(BloraError::storage)?;
+            return Ok(result);
+        }
+        let agent: Option<(String, String, String, bool, String)> = tx.query_row(
+            "SELECT parent_session_id, child_session_id, status, workspace_read_only, updated_at FROM agents WHERE id=?1",
+            [agent_id.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        ).optional().map_err(BloraError::storage)?;
+        let Some((parent, child, status, previous_read_only, updated_at)) = agent else {
+            return Err(BloraError::AgentNotFound(agent_id.to_string()));
+        };
+        if parent != owner_session.as_str()
+            || status == "running"
+            || (previous_read_only && !workspace_read_only)
+        {
+            tx.commit().map_err(BloraError::storage)?;
+            return Ok(FollowUpReservation::AgentNotTerminal);
+        }
+        let running: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM agents WHERE parent_session_id=?1 AND status='running'",
+                [parent.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(BloraError::storage)?;
+        if running >= i64::from(parent_max) {
+            return Err(BloraError::AgentCapacity(
+                "parent agent capacity exhausted".into(),
+            ));
+        }
+        let running: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM agents WHERE status='running'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(BloraError::storage)?;
+        if running >= i64::from(global_max) {
+            return Err(BloraError::AgentCapacity(
+                "global agent capacity exhausted".into(),
+            ));
+        }
+        if !workspace_read_only && workspace_has_writer(&tx, &parent)? {
+            return Err(BloraError::AgentCapacity(
+                "workspace already has a running writer".into(),
+            ));
+        }
+        let stamp = now.to_rfc3339();
+        let changed = tx.execute("UPDATE agents SET status='running',summary=NULL,owner_pid=?1,cancel_requested=0,summary_delivered=0,updated_at=?2,workspace_read_only=?3 WHERE id=?4 AND status!='running' AND updated_at=?5", params![i64::from(owner_pid), stamp, workspace_read_only, agent_id.as_str(), updated_at]).map_err(BloraError::storage)?;
+        if changed == 0 {
+            tx.commit().map_err(BloraError::storage)?;
+            return Ok(FollowUpReservation::AgentNotTerminal);
+        }
+        discard_agent_steers(&tx, agent_id)?;
+        let task = AgentFollowUpTask {
+            id: task_id.clone(),
+            owner_session_id: owner_session.clone(),
+            agent_id: agent_id.clone(),
+            child_session_id: SessionId::parse(child.clone())?,
+            run_id: run_id.clone(),
+            request_key: request_key.to_owned(),
+            input_hash: input_hash.to_owned(),
+            status: "running".into(),
+            error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        tx.execute("INSERT INTO agent_follow_up_tasks (id,owner_session_id,agent_id,child_session_id,run_id,request_key,input_hash,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,'running',?8,?8)", params![task.id.as_str(), owner_session.as_str(), agent_id.as_str(), task.child_session_id.as_str(), run_id.as_str(), request_key, input_hash, stamp]).map_err(BloraError::storage)?;
+        self.append_agent_event(
+            &tx,
+            owner_session.as_str(),
+            KnownPayload::AgentFollowUpTaskCreated(blora_events::AgentFollowUpTaskCreated {
+                task_id: task_id.clone(),
+                agent_id: agent_id.clone(),
+                child_session_id: task.child_session_id.clone(),
+                child_run_id: run_id.clone(),
+                request_key: request_key.to_owned(),
+                input_hash: input_hash.to_owned(),
+            }),
+        )?;
+        self.append_agent_event(
+            &tx,
+            owner_session.as_str(),
+            KnownPayload::SubagentResumed(blora_events::SubagentResumed {
+                agent_id: agent_id.clone(),
+                child_run_id: Some(run_id.clone()),
+            }),
+        )?;
+        tx.commit().map_err(BloraError::storage)?;
+        Ok(FollowUpReservation::Created(task))
+    }
+
+    pub fn get_agent_follow_up(
+        &self,
+        owner_session: &SessionId,
+        request_key: &str,
+    ) -> Result<Option<AgentFollowUpTask>> {
+        read_follow_up(&*self.lock(), owner_session, request_key)
+    }
+
+    pub fn update_agent_follow_up(
+        &self,
+        task_id: &TaskId,
+        status: &str,
+        error: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if !matches!(status, "completed" | "failed" | "cancelled" | "interrupted") {
+            return Err(BloraError::storage(
+                "invalid follow-up task terminal status",
+            ));
+        }
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(BloraError::storage)?;
+        let task: Option<(String, String, String, String, String)> = tx
+            .query_row(
+                "SELECT owner_session_id,agent_id,child_session_id,run_id,status FROM agent_follow_up_tasks WHERE id=?1",
+                [task_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()
+            .map_err(BloraError::storage)?;
+        let Some((owner, agent, child, run, previous_status)) = task else {
+            return Err(BloraError::storage("follow-up task not found"));
+        };
+        if previous_status != "running" {
+            tx.commit().map_err(BloraError::storage)?;
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE agent_follow_up_tasks SET status=?1,error=?2,updated_at=?3 WHERE id=?4 AND status='running'",
+            params![status, error, now.to_rfc3339(), task_id.as_str()],
+        )
+        .map_err(BloraError::storage)?;
+        self.append_agent_event(
+            &tx,
+            &owner,
+            KnownPayload::AgentFollowUpTaskCompleted(blora_events::AgentFollowUpTaskCompleted {
+                task_id: task_id.clone(),
+                agent_id: AgentId::parse(&agent)?,
+                child_session_id: SessionId::parse(&child)?,
+                child_run_id: RunId::parse(&run)?,
+                status: status.to_owned(),
+                error: error.map(str::to_owned),
+            }),
+        )?;
+        tx.commit().map_err(BloraError::storage)?;
+        Ok(())
+    }
+
+    pub fn recover_agent_follow_up_tasks(&self, now: DateTime<Utc>) -> Result<usize> {
+        let tasks: Vec<(TaskId, Option<String>)> = {
+            let conn = self.lock();
+            let mut statement = conn
+                .prepare(
+                    "SELECT task.id,(SELECT CASE event_type WHEN 'run.completed' THEN 'completed' WHEN 'run.failed' THEN 'failed' WHEN 'run.cancelled' THEN 'cancelled' END FROM events WHERE session_id=task.child_session_id AND run_id=task.run_id AND event_type IN ('run.completed','run.failed','run.cancelled') ORDER BY sequence DESC LIMIT 1) FROM agent_follow_up_tasks task WHERE task.status='running'",
+                )
+                .map_err(BloraError::storage)?;
+            statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .map_err(BloraError::storage)?
+                .map(|row| {
+                    let (task, status) = row.map_err(BloraError::storage)?;
+                    Ok((TaskId::parse(&task)?, status))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let mut recovered = 0;
+        for (task_id, status) in tasks {
+            let status = status.as_deref().unwrap_or("interrupted");
+            self.update_agent_follow_up(&task_id, status, None, now)?;
+            recovered += 1;
+        }
+        Ok(recovered)
+    }
+
     pub fn queue_agent_steer(&self, id: &AgentId, message: &str) -> Result<Option<i64>> {
         let conn = self.lock();
         conn.query_row(
@@ -263,6 +500,7 @@ impl SqliteStore {
         if !workspace_read_only && workspace_has_writer(&tx, &parent)? {
             return Ok(AgentAdmission::WorkspaceBusy);
         }
+        let reservation_updated_at = now.to_rfc3339();
         let changed = tx
             .execute(
                 "UPDATE agents SET status = 'running', summary = NULL, owner_pid = ?1,
@@ -270,7 +508,7 @@ impl SqliteStore {
                  WHERE id = ?3 AND status != 'running' AND (?5 IS NULL OR updated_at = ?5)",
                 params![
                     i64::from(owner_pid),
-                    now.to_rfc3339(),
+                    reservation_updated_at,
                     agent_id.as_str(),
                     workspace_read_only,
                     resume.map(|(at, _)| at.to_rfc3339()),
@@ -310,6 +548,55 @@ impl SqliteStore {
         )
         .map_err(BloraError::storage)?;
         Ok(())
+    }
+
+    /// Restore a terminal agent snapshot if a resumed worker could not launch.
+    /// The transition does not touch queued messages or append a terminal event.
+    pub fn restore_agent_after_resume_launch_failure(
+        &self,
+        id: &AgentId,
+        status: &str,
+        summary: Option<&str>,
+        expected_updated_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        error: &str,
+        message_id: Option<i64>,
+    ) -> Result<bool> {
+        if !matches!(status, "completed" | "failed" | "interrupted" | "cancelled") {
+            return Err(BloraError::storage(
+                "resume rollback needs a terminal status",
+            ));
+        }
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(BloraError::storage)?;
+        let changed = tx.execute(
+            "UPDATE agents SET status=?2, summary=?3, owner_pid=NULL, cancel_requested=0, updated_at=?4
+             WHERE id=?1 AND status='running' AND updated_at=?5",
+            params![id.as_str(), status, summary, now.to_rfc3339(), expected_updated_at.to_rfc3339()],
+        ).map_err(BloraError::storage)?;
+        if changed > 0 {
+            let parent: String = tx
+                .query_row(
+                    "SELECT parent_session_id FROM agents WHERE id=?1",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(BloraError::storage)?;
+            self.append_agent_event(
+                &tx,
+                &parent,
+                KnownPayload::SubagentResumeFailed(blora_events::SubagentResumeFailed {
+                    agent_id: id.clone(),
+                    restored_status: status.to_owned(),
+                    error: error.to_owned(),
+                    message_id,
+                }),
+            )?;
+        }
+        tx.commit().map_err(BloraError::storage)?;
+        Ok(changed > 0)
     }
 
     pub fn deliver_agent_summary(
@@ -464,6 +751,7 @@ impl SqliteStore {
             .map_err(BloraError::storage)?;
         let changed = tx.execute("UPDATE agents SET status=?2, summary=?3, summary_delivered=CASE WHEN ?3 IS NULL THEN summary_delivered ELSE 0 END, cancel_requested=0, updated_at=?4 WHERE id=?1 AND status='running'", params![id.as_str(), status, summary, now.to_rfc3339()]).map_err(BloraError::storage)?;
         if changed > 0 {
+            reject_pending_agent_messages(&tx, id, status, &now.to_rfc3339())?;
             discard_agent_steers(&tx, id)?;
         }
         tx.commit().map_err(BloraError::storage)?;
@@ -497,13 +785,147 @@ impl SqliteStore {
             return Ok(false);
         };
         tx.execute("UPDATE agents SET status=?2, summary=?3, summary_delivered=CASE WHEN ?3 IS NULL THEN summary_delivered ELSE 0 END, cancel_requested=0, updated_at=?4 WHERE id=?1", params![id.as_str(),status,summary,now.to_rfc3339()]).map_err(BloraError::storage)?;
+        reject_pending_agent_messages(&tx, id, status, &now.to_rfc3339())?;
         discard_agent_steers(&tx, id)?;
         self.append_agent_event(&tx, &parent, payload)?;
         tx.commit().map_err(BloraError::storage)?;
         Ok(true)
     }
 
-    fn append_agent_event(
+    pub fn finish_agent_and_team_task_with_events(
+        &self,
+        id: &AgentId,
+        agent_status: &str,
+        summary: Option<&str>,
+        agent_event: NewEvent,
+        team_status: Option<&str>,
+        team_event: Option<NewEvent>,
+        follow_up_run: Option<&RunId>,
+        now: DateTime<Utc>,
+        expected_updated_at: Option<DateTime<Utc>>,
+    ) -> Result<(Option<EventEnvelope>, Option<EventEnvelope>)> {
+        if !matches!(
+            agent_status,
+            "completed" | "failed" | "cancelled" | "interrupted"
+        ) {
+            return Err(BloraError::storage("invalid terminal agent status"));
+        }
+        if team_event.is_some() != team_status.is_some() {
+            return Err(BloraError::storage(
+                "team status and event must be supplied together",
+            ));
+        }
+        if team_status.is_some_and(|status| !matches!(status, "review" | "failed" | "cancelled")) {
+            return Err(BloraError::storage("invalid team dispatch terminal status"));
+        }
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(BloraError::storage)?;
+        let parent: Option<String> = tx
+            .query_row(
+                "SELECT parent_session_id FROM agents WHERE id=?1 AND status='running'",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(BloraError::storage)?;
+        let Some(parent) = parent else {
+            tx.commit().map_err(BloraError::storage)?;
+            return Ok((None, None));
+        };
+        if agent_event.session_id.as_str() != parent {
+            return Err(BloraError::storage(
+                "agent completion event must use its parent session",
+            ));
+        }
+        let changed = tx
+            .execute(
+                "UPDATE agents SET status=?2, summary=?3,
+                    summary_delivered=CASE WHEN ?3 IS NULL THEN summary_delivered ELSE 0 END,
+                    cancel_requested=0, updated_at=?4
+                 WHERE id=?1 AND status='running' AND (?5 IS NULL OR updated_at=?5)",
+                params![
+                    id.as_str(),
+                    agent_status,
+                    summary,
+                    now.to_rfc3339(),
+                    expected_updated_at.map(|at| at.to_rfc3339()),
+                ],
+            )
+            .map_err(BloraError::storage)?;
+        if changed == 0 {
+            tx.commit().map_err(BloraError::storage)?;
+            return Ok((None, None));
+        }
+        reject_pending_agent_messages(&tx, id, agent_status, &now.to_rfc3339())?;
+        discard_agent_steers(&tx, id)?;
+        if let Some(run_id) = follow_up_run {
+            let follow_up: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT id,child_session_id FROM agent_follow_up_tasks WHERE agent_id=?1 AND run_id=?2 AND status='running'",
+                    params![id.as_str(), run_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(BloraError::storage)?;
+            tx.execute("UPDATE agent_follow_up_tasks SET status=?1,error=?2,updated_at=?3 WHERE agent_id=?4 AND run_id=?5 AND status='running'", params![agent_status, (agent_status == "failed").then_some(summary).flatten(), now.to_rfc3339(), id.as_str(), run_id.as_str()]).map_err(BloraError::storage)?;
+            if let Some((task_id, child_session_id)) = follow_up {
+                self.append_agent_event(
+                    &tx,
+                    &parent,
+                    KnownPayload::AgentFollowUpTaskCompleted(
+                        blora_events::AgentFollowUpTaskCompleted {
+                            task_id: blora_types::TaskId::parse(&task_id)?,
+                            agent_id: id.clone(),
+                            child_session_id: SessionId::parse(&child_session_id)?,
+                            child_run_id: run_id.clone(),
+                            status: agent_status.to_owned(),
+                            error: (agent_status == "failed")
+                                .then(|| summary.map(str::to_owned))
+                                .flatten(),
+                        },
+                    ),
+                )?;
+            }
+        }
+        let agent_envelope = self.append_in_transaction(&tx, agent_event)?;
+
+        let team_envelope = if let (Some(status), Some(event)) = (team_status, team_event) {
+            let task_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM team_tasks WHERE dispatch_agent_id=?1 AND status='in_progress'",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(BloraError::storage)?;
+            if let Some(task_id) = task_id {
+                let updated = tx
+                    .execute(
+                        "UPDATE team_tasks SET status=?2, updated_at=?3,
+                            completed_at=CASE WHEN ?2='review' THEN NULL ELSE ?3 END,
+                            dispatch_agent_id=CASE WHEN ?2='review' THEN dispatch_agent_id ELSE NULL END
+                         WHERE id=?1 AND status='in_progress' AND dispatch_agent_id=?4",
+                        params![task_id, status, now.to_rfc3339(), id.as_str()],
+                    )
+                    .map_err(BloraError::storage)?;
+                if updated == 1 {
+                    Some(self.append_in_transaction(&tx, event)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        tx.commit().map_err(BloraError::storage)?;
+        Ok((Some(agent_envelope), team_envelope))
+    }
+
+    pub(super) fn append_agent_event(
         &self,
         tx: &rusqlite::Transaction<'_>,
         parent: &str,
@@ -626,5 +1048,89 @@ fn discard_agent_steers(conn: &Connection, id: &AgentId) -> Result<()> {
         [id.as_str()],
     )
     .map_err(BloraError::storage)?;
+    Ok(())
+}
+
+fn reject_pending_agent_messages(
+    tx: &rusqlite::Transaction<'_>,
+    id: &AgentId,
+    status: &str,
+    now: &str,
+) -> Result<()> {
+    let mut statement = tx
+        .prepare(
+            "SELECT id, session_id, sender_session_id, sender_agent_id, target_agent_id,
+                    message_team_id, message, message_kind, correlation_id
+             FROM steers WHERE target_agent_id=?1 AND mode='agent_message' AND status='pending'",
+        )
+        .map_err(BloraError::storage)?;
+    let rows = statement
+        .query_map([id.as_str()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+            ))
+        })
+        .map_err(BloraError::storage)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(BloraError::storage)?;
+    drop(statement);
+    let reason = format!("target agent finished with status {status}");
+    for (
+        message_id,
+        session,
+        sender_session,
+        sender_agent,
+        target_agent,
+        team,
+        text,
+        kind,
+        correlation_id,
+    ) in rows
+    {
+        tx.execute(
+            "UPDATE steers SET status='rejected', rejection_reason=?2, consumed_at=?3
+             WHERE id=?1 AND status='pending'",
+            params![message_id, reason, now],
+        )
+        .map_err(BloraError::storage)?;
+        let target_session_id = SessionId::parse(&session)?;
+        let payload = blora_events::AgentMessage {
+            message_id,
+            schema_version: 1,
+            correlation_id,
+            kind: kind.unwrap_or_else(|| "text".to_owned()),
+            sender_session_id: SessionId::parse(&sender_session)?,
+            sender_agent_id: sender_agent.as_deref().map(AgentId::parse).transpose()?,
+            target_session_id: target_session_id.clone(),
+            target_agent_id: AgentId::parse(&target_agent)?,
+            team_id: team
+                .as_deref()
+                .map(blora_types::TeamId::parse)
+                .transpose()?,
+            summary: text.chars().take(160).collect(),
+            text: Some(text),
+            reason: Some(reason.clone()),
+        };
+        let envelope = EventEnvelope::from_new(
+            NewEvent::new(
+                target_session_id,
+                KnownPayload::AgentMessageRejected(payload),
+            ),
+            crate::sqlite::event_store::next_sequence(tx, &SessionId::parse(&session)?)?,
+            &SystemClock,
+        )?;
+        envelope.validate()?;
+        crate::sqlite::event_store::insert_event(tx, &envelope)?;
+        crate::sqlite::event_store::apply_denormalized(tx, &envelope)?;
+        crate::search::index_event(tx, &envelope)?;
+    }
     Ok(())
 }

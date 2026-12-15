@@ -420,6 +420,7 @@ fn run<R: BufRead, W: Write>(ipc: &mut Ipc<R, W>) -> Result<()> {
             }))?;
             ipc.event(KnownPayload::ToolStarted(ToolStarted {
                 tool: call.name.clone(),
+                call_id: Some(call.id.clone()),
             }))?;
             let id = ipc.next_id();
             ipc.send(WorkerFrame::ToolRequest {
@@ -448,6 +449,7 @@ fn run<R: BufRead, W: Write>(ipc: &mut Ipc<R, W>) -> Result<()> {
             ipc.event(KnownPayload::ToolCompleted(ToolCompleted {
                 tool: call.name,
                 ok: !is_error,
+                call_id: Some(call.id.clone()),
             }))?;
             messages.push(ChatMessage::tool_result(call.id, output));
         }

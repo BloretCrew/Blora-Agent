@@ -41,8 +41,8 @@
 
 | 工具 | 模式 | R | 说明 |
 |---|---|---|---|
-| `web_search` | C/W/A | ✓ | 需要网络策略 |
-| `web_fetch` | C/W/A | ✓ | HTML 转文本 |
+| `web_search` | C/W/A | ✓ | 需要搜索后端与独立授权，见 `/web-access` |
+| `web_fetch` | C/W/A | ✓ | 独立授权，逐跳检查公开地址，HTML 转文本 |
 | `read_document` | C/W/A | ✓ | PDF/DOCX/XLSX/PPTX |
 
 ## 规划、委派与提问

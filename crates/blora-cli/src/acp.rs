@@ -49,18 +49,8 @@ pub fn serve(
                     .ok_or("missing sessionId")?;
                 let prompt = params.get("prompt").and_then(Value::as_str).unwrap_or("");
                 cancel = CancelToken::new();
-                let run = runtime.run(
-                    &session.parse()?,
-                    prompt,
-                    &cancel,
-                    &RunOptions {
-                        mock: std::env::var("BLORA_API_KEY").is_err()
-                            && std::env::var("OPENAI_API_KEY").is_err()
-                            && std::env::var("ANTHROPIC_API_KEY").is_err()
-                            && std::env::var("GEMINI_API_KEY").is_err(),
-                        ..RunOptions::default()
-                    },
-                )?;
+                let run =
+                    runtime.run(&session.parse()?, prompt, &cancel, &RunOptions::default())?;
                 json!({"runId": run.to_string()})
             }
             "session/cancel" => {

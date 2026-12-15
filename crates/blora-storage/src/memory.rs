@@ -29,6 +29,321 @@ impl InMemoryStore {
 }
 
 impl RuntimeStore for InMemoryStore {
+    fn get_team_task_for_agent(&self, agent: &AgentId) -> Result<Option<TeamTaskRecord>> {
+        self.inner.get_team_task_for_agent(agent)
+    }
+    fn team_agent_ids(&self, workspace: &str) -> Result<Vec<(blora_types::TeamId, AgentId)>> {
+        self.inner.team_agent_ids(workspace)
+    }
+    fn agent_is_active_in_team(&self, team: &blora_types::TeamId, agent: &AgentId) -> Result<bool> {
+        self.inner.agent_is_active_in_team(team, agent)
+    }
+    fn claim_team_task(
+        &self,
+        id: &blora_types::TeamTaskId,
+        assignee: Option<&str>,
+        column_id: Option<&str>,
+    ) -> Result<bool> {
+        self.inner.claim_team_task(id, assignee, column_id)
+    }
+    fn record_team_task_dispatch(
+        &self,
+        id: &blora_types::TeamTaskId,
+        agent: &AgentId,
+    ) -> Result<()> {
+        self.inner.record_team_task_dispatch(id, agent)
+    }
+    fn record_team_task_dispatch_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        agent: &AgentId,
+        event: NewEvent,
+    ) -> Result<EventEnvelope> {
+        self.inner
+            .record_team_task_dispatch_with_event(id, agent, event)
+    }
+    fn set_team_task_status_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        status: &str,
+        column_id: Option<&str>,
+        assignee: Option<&str>,
+        blocked_reason: Option<&str>,
+        review_state: Option<&str>,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        self.inner.set_team_task_status_with_event(
+            id,
+            status,
+            column_id,
+            assignee,
+            blocked_reason,
+            review_state,
+            event,
+        )
+    }
+    fn retry_team_task(
+        &self,
+        id: &blora_types::TeamTaskId,
+        column_id: Option<&str>,
+    ) -> Result<bool> {
+        self.inner.retry_team_task(id, column_id)
+    }
+    fn retry_team_task_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        column_id: Option<&str>,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        self.inner.retry_team_task_with_event(id, column_id, event)
+    }
+    fn cancel_team_task(&self, id: &blora_types::TeamTaskId) -> Result<bool> {
+        self.inner.cancel_team_task(id)
+    }
+    fn cancel_team_task_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        self.inner.cancel_team_task_with_event(id, event)
+    }
+    fn reconcile_stale_team_dispatches(
+        &self,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Vec<(blora_types::TeamTaskId, AgentId, SessionId, SessionId, u32)>> {
+        self.inner.reconcile_stale_team_dispatches(stale_before)
+    }
+    fn finish_agent_and_team_task_with_events(
+        &self,
+        id: &AgentId,
+        agent_status: &str,
+        summary: Option<&str>,
+        agent_event: NewEvent,
+        team_status: Option<&str>,
+        team_event: Option<NewEvent>,
+        follow_up_run: Option<&RunId>,
+        now: DateTime<Utc>,
+        expected_updated_at: Option<DateTime<Utc>>,
+    ) -> Result<(Option<EventEnvelope>, Option<EventEnvelope>)> {
+        self.inner.finish_agent_and_team_task_with_events(
+            id,
+            agent_status,
+            summary,
+            agent_event,
+            team_status,
+            team_event,
+            follow_up_run,
+            now,
+            expected_updated_at,
+        )
+    }
+    fn reserve_agent_follow_up(
+        &self,
+        owner: &SessionId,
+        agent: &AgentId,
+        task: &TaskId,
+        run: &RunId,
+        request_key: &str,
+        input_hash: &str,
+        now: DateTime<Utc>,
+        parent_max: u32,
+        global_max: u32,
+        owner_pid: u32,
+        read_only: bool,
+    ) -> Result<FollowUpReservation> {
+        self.inner.reserve_agent_follow_up(
+            owner,
+            agent,
+            task,
+            run,
+            request_key,
+            input_hash,
+            now,
+            parent_max,
+            global_max,
+            owner_pid,
+            read_only,
+        )
+    }
+    fn get_agent_follow_up(
+        &self,
+        owner: &SessionId,
+        request_key: &str,
+    ) -> Result<Option<AgentFollowUpTask>> {
+        self.inner.get_agent_follow_up(owner, request_key)
+    }
+    fn update_agent_follow_up(
+        &self,
+        task: &TaskId,
+        status: &str,
+        error: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.inner.update_agent_follow_up(task, status, error, now)
+    }
+    fn restore_agent_after_resume_launch_failure(
+        &self,
+        id: &AgentId,
+        status: &str,
+        summary: Option<&str>,
+        expected_updated_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        error: &str,
+        message_id: Option<i64>,
+    ) -> Result<bool> {
+        self.inner.restore_agent_after_resume_launch_failure(
+            id,
+            status,
+            summary,
+            expected_updated_at,
+            now,
+            error,
+            message_id,
+        )
+    }
+    fn agent_message_metrics(&self, workspace: &str) -> Result<AgentMessageMetrics> {
+        self.inner.agent_message_metrics(workspace)
+    }
+    fn agent_run_duration_metrics(&self, workspace: &str) -> Result<AgentRunDurationMetrics> {
+        self.inner.agent_run_duration_metrics(workspace)
+    }
+    fn pending_agent_messages(&self, session: &SessionId) -> Result<Vec<InboxItem>> {
+        self.inner.pending_agent_messages(session)
+    }
+    fn deliver_agent_message(
+        &self,
+        id: i64,
+        event: NewEvent,
+    ) -> Result<Option<Vec<EventEnvelope>>> {
+        self.inner.deliver_agent_message(id, event)
+    }
+    fn record_agent_message_delivered(&self, id: i64) -> Result<bool> {
+        self.inner.record_agent_message_delivered(id)
+    }
+    fn list_agent_messages(
+        &self,
+        agent: &AgentId,
+        status: Option<&str>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<InboxItem>> {
+        self.inner.list_agent_messages(agent, status, after, limit)
+    }
+    fn list_visible_agent_messages(
+        &self,
+        agent: &AgentId,
+        visible_sessions: &[SessionId],
+        team_ids: &[blora_types::TeamId],
+        status: Option<&str>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<InboxItem>> {
+        self.inner.list_visible_agent_messages(
+            agent,
+            visible_sessions,
+            team_ids,
+            status,
+            after,
+            limit,
+        )
+    }
+    fn insert_agent_message(
+        &self,
+        target_session: &SessionId,
+        sender_session: &SessionId,
+        sender_agent: Option<&AgentId>,
+        target_agent: &AgentId,
+        team: Option<&blora_types::TeamId>,
+        key: &str,
+        text: &str,
+        wake: bool,
+        kind: &str,
+        correlation_id: Option<&str>,
+        event: Box<dyn FnOnce(i64) -> KnownPayload + Send>,
+    ) -> Result<(InboxItem, Option<EventEnvelope>)> {
+        self.inner.insert_agent_message(
+            target_session,
+            sender_session,
+            sender_agent,
+            target_agent,
+            team,
+            key,
+            text,
+            wake,
+            kind,
+            correlation_id,
+            event,
+        )
+    }
+    fn get_agent_message(&self, id: i64) -> Result<Option<InboxItem>> {
+        self.inner.get_agent_message(id)
+    }
+    fn mark_agent_message_read_for_agent(
+        &self,
+        id: i64,
+        agent: &AgentId,
+        team_ids: &[blora_types::TeamId],
+    ) -> Result<Option<EventEnvelope>> {
+        self.inner
+            .mark_agent_message_read_for_agent(id, agent, team_ids)
+    }
+    fn complete_agent_message_response(
+        &self,
+        request_id: i64,
+        responder_session: &SessionId,
+        response_key: &str,
+        response_text: Option<&str>,
+        failure_reason: Option<&str>,
+        event: Box<dyn FnOnce(blora_events::AgentMessageResponse) -> KnownPayload + Send>,
+    ) -> Result<Option<(i64, EventEnvelope)>> {
+        self.inner.complete_agent_message_response(
+            request_id,
+            responder_session,
+            response_key,
+            response_text,
+            failure_reason,
+            event,
+        )
+    }
+    fn list_agents_for_message_wakeup(&self) -> Result<Vec<AgentRecord>> {
+        self.inner.list_agents_for_message_wakeup()
+    }
+    fn recover_agent_follow_up_tasks(&self, now: DateTime<Utc>) -> Result<usize> {
+        self.inner.recover_agent_follow_up_tasks(now)
+    }
+    fn tui_shadow_evaluation(&self) -> Result<bool> {
+        self.inner.tui_shadow_evaluation()
+    }
+    fn set_tui_shadow_evaluation(&self, enabled: bool) -> Result<()> {
+        self.inner.set_tui_shadow_evaluation(enabled)
+    }
+    fn record_shadow_evaluation(&self, record: &ShadowEvaluationRecord) -> Result<()> {
+        self.inner.record_shadow_evaluation(record)
+    }
+    fn clear_shadow_evaluations_before(&self, before: &str) -> Result<usize> {
+        self.inner.clear_shadow_evaluations_before(before)
+    }
+    fn list_shadow_evaluations(&self, limit: usize) -> Result<Vec<ShadowEvaluationSummary>> {
+        self.inner.list_shadow_evaluations(limit)
+    }
+    fn label_shadow_evaluation(&self, candidate_id: &str, verdict: &str) -> Result<()> {
+        self.inner.label_shadow_evaluation(candidate_id, verdict)
+    }
+    fn web_access(&self, owner: &str, workspace: &str) -> Result<Option<(u64, String)>> {
+        self.inner.web_access(owner, workspace)
+    }
+
+    fn set_web_access(
+        &self,
+        owner: &str,
+        workspace: &str,
+        expected: u64,
+        settings: &str,
+    ) -> Result<u64> {
+        self.inner
+            .set_web_access(owner, workspace, expected, settings)
+    }
+
     fn add_team_attachment(
         &self,
         task_id: &blora_types::TeamTaskId,
@@ -300,6 +615,12 @@ impl RuntimeStore for InMemoryStore {
     fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         self.inner.list_sessions()
     }
+    fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
+        self.inner.list_workspaces()
+    }
+    fn add_workspace(&self, path: &str, now: DateTime<Utc>) -> Result<()> {
+        self.inner.add_workspace(path, now)
+    }
     fn list_session_tools(&self, session_id: &SessionId) -> Result<Vec<String>> {
         self.inner.list_session_tools(session_id)
     }
@@ -407,6 +728,31 @@ impl RuntimeStore for InMemoryStore {
     }
     fn recover_interrupted_run_requests(&self) -> Result<usize> {
         self.inner.recover_interrupted_run_requests()
+    }
+    fn inbox_push(
+        &self,
+        session: &SessionId,
+        mode: &str,
+        text: &str,
+        attachments: &serde_json::Value,
+        key: &str,
+    ) -> Result<InboxItem> {
+        self.inner.inbox_push(session, mode, text, attachments, key)
+    }
+    fn inbox_list(&self, session: &SessionId) -> Result<Vec<InboxItem>> {
+        self.inner.inbox_list(session)
+    }
+    fn inbox_update(
+        &self,
+        session: &SessionId,
+        id: i64,
+        action: &str,
+        text: Option<&str>,
+    ) -> Result<bool> {
+        self.inner.inbox_update(session, id, action, text)
+    }
+    fn inbox_paused(&self, session: &SessionId) -> Result<bool> {
+        self.inner.inbox_paused(session)
     }
     fn queue_steer(&self, session_id: &SessionId, message: &str) -> Result<()> {
         self.inner.queue_steer(session_id, message)
@@ -517,6 +863,24 @@ impl RuntimeStore for InMemoryStore {
     }
     fn tui_reduce_motion(&self) -> Result<bool> {
         self.inner.tui_reduce_motion()
+    }
+    fn tui_permission_mode(&self) -> Result<Option<String>> {
+        self.inner.tui_permission_mode()
+    }
+    fn set_tui_permission_mode(&self, mode: &str) -> Result<()> {
+        self.inner.set_tui_permission_mode(mode)
+    }
+    fn tui_workspace_default(&self, workspace: &str) -> Result<Option<WorkspaceDefault>> {
+        self.inner.tui_workspace_default(workspace)
+    }
+    fn set_tui_workspace_default(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<()> {
+        self.inner
+            .set_tui_workspace_default(workspace, provider, model)
     }
     fn resume_agent_if_terminal(
         &self,

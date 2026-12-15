@@ -13,14 +13,21 @@ static MARKDOWN_BLOCK_SPACING: AtomicBool = AtomicBool::new(true);
 static HIDE_EMPTY_SESSIONS: AtomicBool = AtomicBool::new(true);
 static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
 
-pub(crate) const SETTINGS_PAGE_COUNT: usize = 4;
+pub(crate) const SETTINGS_PAGE_COUNT: usize = 5;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DaemonAction {
     Refresh,
+    SetShadowEvaluation(bool),
+    LabelShadowEvaluation {
+        candidate_id: String,
+        verdict: String,
+    },
     Restart,
-    Stop { stop_running: bool },
+    Stop {
+        stop_running: bool,
+    },
 }
 
 pub(crate) fn focus_mode() -> bool {
@@ -100,6 +107,9 @@ impl InputAction {
         if dialog.page == SETTINGS_DAEMON_PAGE {
             return self.apply_daemon(dialog);
         }
+        if dialog.page == crate::web_settings::PAGE {
+            return self.apply_web(dialog);
+        }
         let onboarding_row = |row| dialog.page == 0 && row == 4;
         match self {
             Self::Move(down) => dialog.move_selection(down, settings_page_len(dialog.page)),
@@ -116,6 +126,38 @@ impl InputAction {
             Self::Adjust(increase) => return InputOutcome::Adjust { increase },
             Self::Confirm => return InputOutcome::Saved,
             Self::Cancel => return InputOutcome::Close,
+        }
+        InputOutcome::Stay
+    }
+
+    fn apply_web(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        use crate::web_settings::{RELOAD, SAVE};
+        if dialog.web_editor.saving || dialog.web_editor.submit {
+            return InputOutcome::Stay;
+        }
+        match self {
+            Self::Move(down) => dialog.move_selection(down, RELOAD + 1),
+            Self::Cancel if dialog.web_dirty() => dialog.web_editor = Default::default(),
+            Self::Cancel => return InputOutcome::Close,
+            Self::NextPage | Self::SelectPage(_) if dialog.web_dirty() => (),
+            Self::NextPage => dialog.next_page(SETTINGS_PAGE_COUNT),
+            Self::SelectPage(page) => dialog.select_page(page, SETTINGS_PAGE_COUNT),
+            Self::Adjust(forward) => dialog.adjust_web(forward),
+            Self::SelectRow(row) if row > RELOAD => (),
+            Self::SelectRow(_) | Self::Confirm => {
+                if let Self::SelectRow(row) = self {
+                    dialog.selected = row;
+                }
+                if dialog.selected == RELOAD && dialog.web_status.is_some() {
+                    dialog.web_session = None;
+                    dialog.web_status = None;
+                    dialog.web_editor = Default::default();
+                } else if dialog.web_dirty() && (self == Self::Confirm || dialog.selected == SAVE) {
+                    dialog.web_editor.submit = true;
+                } else if dialog.selected < SAVE && self != Self::Confirm {
+                    dialog.adjust_web(true);
+                }
+            }
         }
         InputOutcome::Stay
     }
@@ -142,25 +184,58 @@ impl InputAction {
                 let armed = dialog.daemon_confirm == Some(row);
                 dialog.daemon_confirm = None;
                 dialog.select_row(row, count);
+                if row >= 10 {
+                    let offset = row - 10;
+                    if let Some(record) = dialog.daemon.shadow_evaluations.get(offset) {
+                        return InputOutcome::Daemon(DaemonAction::LabelShadowEvaluation {
+                            candidate_id: record.candidate_id.clone(),
+                            verdict: cycle_shadow_verdict(record.human_verdict.as_deref(), true),
+                        });
+                    }
+                    return InputOutcome::Stay;
+                }
                 if !dialog.daemon.available || dialog.daemon.loading {
                     return InputOutcome::Stay;
                 }
+                if row == 5 {
+                    let enabled = !dialog.daemon.permission_shadow_evaluation;
+                    return InputOutcome::Daemon(DaemonAction::SetShadowEvaluation(enabled));
+                }
                 match row {
-                    5 => InputOutcome::Daemon(DaemonAction::Refresh),
-                    6..=8 if armed => InputOutcome::Daemon(daemon_action_for_row(row)),
-                    6..=8 => {
+                    6 => InputOutcome::Daemon(DaemonAction::Refresh),
+                    7..=9 if armed => InputOutcome::Daemon(daemon_action_for_row(row)),
+                    7..=9 => {
                         dialog.daemon_confirm = Some(row);
                         InputOutcome::Stay
                     }
                     _ => InputOutcome::Stay,
                 }
             }
+            Self::Adjust(forward) if dialog.selected >= 10 => {
+                let offset = dialog.selected - 10;
+                dialog
+                    .daemon
+                    .shadow_evaluations
+                    .get(offset)
+                    .map_or(InputOutcome::Stay, |record| {
+                        InputOutcome::Daemon(DaemonAction::LabelShadowEvaluation {
+                            candidate_id: record.candidate_id.clone(),
+                            verdict: cycle_shadow_verdict(record.human_verdict.as_deref(), forward),
+                        })
+                    })
+            }
             Self::Adjust(_) => InputOutcome::Stay,
+            Self::Confirm if dialog.selected == 5 => InputOutcome::Daemon(
+                DaemonAction::SetShadowEvaluation(!dialog.daemon.permission_shadow_evaluation),
+            ),
             Self::Confirm if dialog.daemon.available && !dialog.daemon.loading => {
                 let row = dialog.selected;
                 match row {
-                    5 => InputOutcome::Daemon(DaemonAction::Refresh),
-                    6..=8 => confirm_daemon_action(dialog, row, daemon_action_for_row(row)),
+                    5 => InputOutcome::Daemon(DaemonAction::SetShadowEvaluation(
+                        !dialog.daemon.permission_shadow_evaluation,
+                    )),
+                    6 => InputOutcome::Daemon(DaemonAction::Refresh),
+                    7..=9 => confirm_daemon_action(dialog, row, daemon_action_for_row(row)),
                     _ => InputOutcome::Stay,
                 }
             }
@@ -176,10 +251,22 @@ impl InputAction {
     }
 }
 
+fn cycle_shadow_verdict(current: Option<&str>, forward: bool) -> String {
+    let verdicts = ["allow", "deny", "ask"];
+    let index = current.and_then(|value| verdicts.iter().position(|item| *item == value));
+    let next = match (index, forward) {
+        (Some(index), true) => (index + 1) % verdicts.len(),
+        (Some(index), false) => (index + verdicts.len() - 1) % verdicts.len(),
+        (None, true) => 0,
+        (None, false) => verdicts.len() - 1,
+    };
+    verdicts[next].to_owned()
+}
+
 fn daemon_action_for_row(row: usize) -> DaemonAction {
     match row {
-        6 => DaemonAction::Restart,
-        8 => DaemonAction::Stop { stop_running: true },
+        7 => DaemonAction::Restart,
+        9 => DaemonAction::Stop { stop_running: true },
         _ => DaemonAction::Stop {
             stop_running: false,
         },
@@ -228,6 +315,30 @@ pub(super) fn handle_input(
             *status = "设置已保存".to_owned();
         }
         InputOutcome::OpenOnboarding => return true,
+        InputOutcome::Daemon(DaemonAction::SetShadowEvaluation(enabled)) => {
+            match preferences.set_permission_shadow_evaluation(enabled) {
+                Ok(()) => {
+                    dialog.daemon.permission_shadow_evaluation = enabled;
+                    *status = format!(
+                        "影子评估已{}，仅记录，不影响权限决定",
+                        if enabled { "开启" } else { "关闭" }
+                    );
+                }
+                Err(error) => *status = format!("保存设置失败：{error}"),
+            }
+        }
+        InputOutcome::Daemon(DaemonAction::LabelShadowEvaluation {
+            candidate_id,
+            verdict,
+        }) => match preferences.label_permission_shadow_evaluation(&candidate_id, &verdict) {
+            Ok(()) => {
+                if let Ok(records) = preferences.permission_shadow_evaluations() {
+                    dialog.daemon.shadow_evaluations = records;
+                }
+                *status = format!("人工影子标签已记为 {verdict}");
+            }
+            Err(error) => *status = format!("标注失败：{error}"),
+        },
         InputOutcome::Daemon(action) => *daemon_action = Some(action),
         InputOutcome::Adjust { increase } => {
             if let Err(error) = apply_settings_row(
@@ -256,21 +367,32 @@ pub(super) fn dispatch_input(
     stack: &mut crate::dialogs::DialogStack,
     onboarding: &mut Option<crate::onboarding::Onboarding>,
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
-    values: Values<'_>,
+    mut values: Values<'_>,
     status: &mut String,
+    persist_permission: bool,
+    display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
 ) -> bool {
+    let previous_permission = *values.permission;
     let mut daemon_action = None;
-    dispatch_input_with(
+    let handled = dispatch_input_with(
         action,
         top,
         slot,
         stack,
         onboarding,
         preferences,
-        values,
+        &mut values,
         status,
         &mut daemon_action,
-    )
+    );
+    if handled && persist_permission && *values.permission != previous_permission {
+        if let Err(error) = display_preferences.set_permission_mode(*values.permission) {
+            *status = permission_change_status(*values.permission, Some(&error));
+        } else {
+            *status = permission_change_status(*values.permission, None);
+        }
+    }
+    handled
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -281,14 +403,37 @@ pub(super) fn dispatch_input_with(
     stack: &mut crate::dialogs::DialogStack,
     onboarding: &mut Option<crate::onboarding::Onboarding>,
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
-    values: Values<'_>,
+    values: &mut Values<'_>,
     status: &mut String,
     daemon_action: &mut Option<DaemonAction>,
 ) -> bool {
     if top != Some(crate::dialogs::DialogId::Settings) || slot.is_none() {
         return false;
     }
-    if handle_input(action, slot, preferences, values, status, daemon_action) {
+    if let Some(dialog) = slot.as_mut()
+        && dialog.page == SETTINGS_DAEMON_PAGE
+        && let Ok(enabled) = preferences.permission_shadow_evaluation()
+    {
+        dialog.daemon.permission_shadow_evaluation = enabled;
+        if let Ok(records) = preferences.permission_shadow_evaluations() {
+            dialog.daemon.shadow_evaluations = records;
+        }
+    }
+    if handle_input(
+        action,
+        slot,
+        preferences,
+        Values {
+            reduce_motion: values.reduce_motion,
+            message_roles: values.message_roles,
+            permission: values.permission,
+            hide_tools: values.hide_tools,
+            model: values.model,
+            provider: values.provider,
+        },
+        status,
+        daemon_action,
+    ) {
         stack.activate(crate::dialogs::DialogId::Onboarding);
         *onboarding = Some(crate::onboarding::Onboarding::new(false));
     }
@@ -302,21 +447,45 @@ pub(super) fn dispatch_pointer(
     stack: &mut crate::dialogs::DialogStack,
     onboarding: &mut Option<crate::onboarding::Onboarding>,
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
-    values: Values<'_>,
+    mut values: Values<'_>,
     status: &mut String,
+    persist_permission: bool,
+    display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
 ) -> bool {
+    let previous_permission = *values.permission;
     let mut daemon_action = None;
-    dispatch_pointer_with(
+    let handled = dispatch_pointer_with(
         hit,
         top,
         slot,
         stack,
         onboarding,
         preferences,
-        values,
+        &mut values,
         status,
         &mut daemon_action,
-    )
+    );
+    if handled && persist_permission && *values.permission != previous_permission {
+        if let Err(error) = display_preferences.set_permission_mode(*values.permission) {
+            *status = permission_change_status(*values.permission, Some(&error));
+        } else {
+            *status = permission_change_status(*values.permission, None);
+        }
+    }
+    handled
+}
+
+fn permission_change_status(mode: PermissionMode, save_error: Option<&str>) -> String {
+    let changed = crate::i18n::permission_changed(mode);
+    let warning = if mode == PermissionMode::Yolo {
+        format!("⚠ {changed} · 跳过操作审批")
+    } else {
+        changed
+    };
+    match save_error {
+        Some(error) => format!("{warning}，但保存失败：{error}"),
+        None => warning,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -327,7 +496,7 @@ pub(super) fn dispatch_pointer_with(
     stack: &mut crate::dialogs::DialogStack,
     onboarding: &mut Option<crate::onboarding::Onboarding>,
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
-    values: Values<'_>,
+    values: &mut Values<'_>,
     status: &mut String,
     daemon_action: &mut Option<DaemonAction>,
 ) -> bool {
@@ -351,7 +520,8 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
     match page {
         0 => 5,
         1 => 10,
-        SETTINGS_DAEMON_PAGE => 9,
+        crate::web_settings::PAGE => crate::web_settings::ROWS,
+        SETTINGS_DAEMON_PAGE => 13,
         _ => 4,
     }
 }
@@ -359,6 +529,63 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn web_settings_are_explicit_versioned_and_workspace_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let create = |path: &std::path::Path| {
+            crate::create_session(&runtime, path, blora_types::Mode::Code, None).unwrap()
+        };
+        let session = create(dir.path());
+        let mut dialog = view::SettingsDialog::new(crate::web_settings::PAGE);
+        dialog.web_session = Some(session.clone());
+        dialog.finish_web(Ok(runtime.web_access_status(&session).unwrap()));
+        assert_eq!(dialog.web_rows(0).len(), settings_page_len(dialog.page));
+        InputAction::Adjust(false).apply(&mut dialog);
+        assert!(dialog.web_dirty());
+        assert!(dialog.take_web_update().is_none());
+        InputAction::Cancel.apply(&mut dialog);
+        assert!(!dialog.web_dirty());
+        for row in 0..=1 {
+            dialog.selected = row;
+            if dialog.web_rows(0)[row].1 == "继承策略" {
+                InputAction::Adjust(true).apply(&mut dialog);
+            } else {
+                assert_eq!(dialog.web_rows(0)[row].1, "启用 · 先询问");
+                InputAction::Adjust(false).apply(&mut dialog);
+            }
+        }
+        for row in 2..=crate::web_settings::SAVE {
+            InputAction::SelectRow(row).apply(&mut dialog);
+        }
+        let update = dialog.take_web_update().unwrap();
+        assert_eq!(
+            update,
+            serde_json::json!({"version":0,"search":"deny","fetch":"deny","backend":"hosted","background":true,"fallback":true})
+        );
+        InputAction::Confirm.apply(&mut dialog);
+        assert!(dialog.take_web_update().is_none());
+        dialog.finish_web(Ok(runtime.set_web_access(&session, &update).unwrap()));
+        assert!(dialog.web_editor.saved);
+        assert_eq!(
+            runtime.web_access_status(&create(dir.path())).unwrap()["backend"],
+            "hosted"
+        );
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(
+            runtime.web_access_status(&create(other.path())).unwrap()["backend"],
+            "auto"
+        );
+        InputAction::Move(false).apply(&mut dialog);
+        InputAction::Adjust(false).apply(&mut dialog);
+        InputAction::Confirm.apply(&mut dialog);
+        assert_eq!(dialog.take_web_update().unwrap()["version"], 1);
+        dialog.finish_web(Err("conflict".into()));
+        assert!(!dialog.web_editor.saved);
+        InputAction::SelectRow(crate::web_settings::RELOAD).apply(&mut dialog);
+        assert!(dialog.web_session.is_none());
+    }
 
     #[test]
     fn sidebar_pointer_open_commits_settings_and_stack_atomically() {
@@ -442,6 +669,8 @@ mod input_tests {
                 provider: &mut provider,
             },
             &mut status,
+            true,
+            &runtime,
         ));
         assert!(onboarding.is_none());
         assert!(dispatch_input(
@@ -460,6 +689,8 @@ mod input_tests {
                 provider: &mut provider,
             },
             &mut status,
+            true,
+            &runtime,
         ));
         assert_eq!(stack.top(), Some(crate::dialogs::DialogId::Onboarding));
         assert!(onboarding.is_some());
@@ -469,12 +700,12 @@ mod input_tests {
     #[test]
     fn daemon_stop_requires_a_second_enter_and_escape_cancels_it() {
         let mut dialog = view::SettingsDialog::with_daemon(3, "127.0.0.1:8787".to_owned());
-        dialog.selected = 7;
+        dialog.selected = 8;
         assert!(matches!(
             InputAction::Confirm.apply(&mut dialog),
             InputOutcome::Stay
         ));
-        assert_eq!(dialog.daemon_confirm, Some(7));
+        assert_eq!(dialog.daemon_confirm, Some(8));
         assert!(matches!(
             InputAction::Cancel.apply(&mut dialog),
             InputOutcome::Stay
@@ -508,18 +739,46 @@ mod input_tests {
     #[test]
     fn daemon_page_refresh_and_restart_dispatch_actions() {
         let mut dialog = view::SettingsDialog::with_daemon(SETTINGS_DAEMON_PAGE, "x".to_owned());
-        dialog.selected = 5;
+        dialog.selected = 6;
         assert!(matches!(
             InputAction::Confirm.apply(&mut dialog),
             InputOutcome::Daemon(DaemonAction::Refresh)
         ));
-        dialog.selected = 6;
+        dialog.selected = 7;
         InputAction::Confirm.apply(&mut dialog);
         assert!(matches!(
             InputAction::Confirm.apply(&mut dialog),
             InputOutcome::Daemon(DaemonAction::Restart)
         ));
-        assert_eq!(settings_page_len(SETTINGS_DAEMON_PAGE), 9);
+        assert_eq!(settings_page_len(SETTINGS_DAEMON_PAGE), 13);
+    }
+
+    #[test]
+    fn shadow_settings_toggle_and_label_rows_dispatch_without_approval() {
+        let mut dialog = view::SettingsDialog::with_daemon(SETTINGS_DAEMON_PAGE, "x".to_owned());
+        dialog.selected = 5;
+        assert!(matches!(
+            InputAction::Confirm.apply(&mut dialog),
+            InputOutcome::Daemon(DaemonAction::SetShadowEvaluation(true))
+        ));
+        dialog
+            .daemon
+            .shadow_evaluations
+            .push(crate::daemon_client::PermissionShadowEvaluation {
+                candidate_id: "0123456789abcdef".to_owned(),
+                capability: "shell".to_owned(),
+                shadow_verdict: "ask".to_owned(),
+                human_verdict: None,
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                elapsed_ms: 1,
+                policy_version: 1,
+                created_at: "now".to_owned(),
+            });
+        dialog.selected = 10;
+        assert!(
+            matches!(InputAction::Adjust(true).apply(&mut dialog), InputOutcome::Daemon(DaemonAction::LabelShadowEvaluation { verdict, .. }) if verdict == "allow")
+        );
     }
 
     #[test]
@@ -622,10 +881,12 @@ pub(super) fn apply_settings_row(
             *permission_mode = if increase {
                 permission_mode.cycle()
             } else {
-                match permission_mode {
-                    PermissionMode::Ask => PermissionMode::Plan,
-                    PermissionMode::AutoEdit => PermissionMode::Ask,
-                    _ => PermissionMode::AutoEdit,
+                match *permission_mode {
+                    PermissionMode::Auto => PermissionMode::Yolo,
+                    PermissionMode::AutoEdit => PermissionMode::Auto,
+                    PermissionMode::Ask => PermissionMode::AutoEdit,
+                    PermissionMode::Plan => PermissionMode::Ask,
+                    PermissionMode::Yolo => PermissionMode::Plan,
                 }
             };
         }
@@ -692,15 +953,23 @@ pub(super) fn apply_settings(
                 SlashOutcome::Status(i18n::permission_changed(mode))
             }
             None => SlashOutcome::Status(
-                "权限模式：default、acceptEdits、plan、bypassPermissions".to_owned(),
+                crate::slash_commands::PERMISSION_USAGE.to_owned(),
             ),
         },
-        "auto-approve" | "auto" => match parse_setting_bool(value) {
+        "auto-approve" => match parse_setting_bool(value) {
             Some(enabled) => {
-                *permission_mode = legacy_permission(enabled);
+                let mode = legacy_permission(enabled);
+                *permission_mode = mode;
                 SlashOutcome::Status(format!("auto-approve={enabled}"))
             }
             None => SlashOutcome::Status("布尔设置使用 on 或 off".to_owned()),
+        },
+        "auto" => match parse_setting_bool(value) {
+            Some(false) => {
+                *permission_mode = PermissionMode::Auto;
+                SlashOutcome::Status(i18n::permission_changed(*permission_mode))
+            }
+            _ => SlashOutcome::Status("旧 auto 开关已停用；请使用 /settings permission=auto 自动模式，或 /yes 显式开启全自动".to_owned()),
         },
         "hide-tools" | "tools" => match parse_setting_bool(value) {
             Some(enabled) => {

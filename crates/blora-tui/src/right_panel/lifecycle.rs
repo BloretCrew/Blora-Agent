@@ -151,6 +151,9 @@ impl RightPanel {
         }
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.poll();
+            if terminal.take_changed() {
+                self.redraw_requested.set(true);
+            }
             if let Some(area) = self.area.get() {
                 let _ =
                     terminal.resize(area.width.saturating_sub(1), area.height.saturating_sub(4));
@@ -209,7 +212,7 @@ impl RightPanel {
         }
     }
 
-    pub(super) fn open(&mut self, tab: Tab, runtime: &Runtime, workspace: &Path) {
+    pub(crate) fn open(&mut self, tab: Tab, runtime: &Runtime, workspace: &Path) {
         self.collapsed = false;
         if !self.tabs.contains(&tab) {
             self.tabs.push(tab);

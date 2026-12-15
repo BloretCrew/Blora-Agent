@@ -23,6 +23,7 @@ impl SqliteStore {
         let next = next_sequence(tx, &new.session_id)?;
         let envelope = EventEnvelope::from_new(new, next, &self.clock)?;
         envelope.validate()?;
+        inbox::acknowledge_input(tx, &envelope)?;
         insert_event(tx, &envelope)?;
         apply_denormalized(tx, &envelope)?;
         crate::search::index_event(tx, &envelope)?;

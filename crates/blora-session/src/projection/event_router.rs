@@ -9,10 +9,12 @@ use super::accounting_projection::apply_accounting_event;
 use super::conversation_projection::apply_conversation_event;
 use super::lifecycle_projection::apply_lifecycle_event;
 use super::operation_projection::apply_operation_event;
+use super::recap_projection::apply_recap_event;
 use super::run_projection::apply_run_event;
 use super::session_projection::apply_session_event;
 use super::tool_projection::apply_tool_event;
 use super::transcript_projection::apply_model_event;
+use super::ui_projection::apply_ui_event;
 use super::work_projection::apply_work_event;
 
 pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) -> Result<()> {
@@ -42,6 +44,7 @@ pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) ->
             apply_session_event(projection, event, payload)?;
         }
         KnownPayload::PermissionChanged(_)
+        | KnownPayload::PermissionReviewed(_)
         | KnownPayload::PlanModeChanged(_)
         | KnownPayload::StructuredOutput(_)
         | KnownPayload::SessionCwdChanged(_)
@@ -76,18 +79,32 @@ pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) ->
         | KnownPayload::TaskStarted(_)
         | KnownPayload::TaskCompleted(_)
         | KnownPayload::TaskFailed(_)
+        | KnownPayload::TaskPaused(_)
         | KnownPayload::TaskWakeup(_)
         | KnownPayload::SubagentSpawned(_)
         | KnownPayload::SubagentResumed(_)
+        | KnownPayload::SubagentResumeFailed(_)
         | KnownPayload::SubagentMessage(_)
+        | KnownPayload::AgentMessageQueued(_)
+        | KnownPayload::AgentMessageDelivered(_)
+        | KnownPayload::AgentMessageRejected(_)
         | KnownPayload::SubagentCompleted(_)
         | KnownPayload::SubagentFailed(_) => {
             apply_work_event(projection, event, &payload);
+        }
+        KnownPayload::UiPresented(_) => {
+            apply_ui_event(projection, event, payload)?;
         }
         KnownPayload::ModelRequested(_)
         | KnownPayload::RoutingChanged(_)
         | KnownPayload::ProviderChanged(_) => {
             apply_model_event(projection, event, payload)?;
+        }
+        KnownPayload::RecapStarted(_)
+        | KnownPayload::RecapCompleted(_)
+        | KnownPayload::RecapFeedback(_)
+        | KnownPayload::RecapFailed(_) => {
+            apply_recap_event(projection, event, payload)?;
         }
         other => apply_lifecycle_event(projection, event, &other)?,
     }

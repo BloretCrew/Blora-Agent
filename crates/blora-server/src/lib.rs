@@ -27,6 +27,7 @@ mod session_collection;
 mod session_controls;
 mod session_editor_workspace;
 mod session_events;
+mod session_inputs;
 mod session_json;
 mod session_lifecycle_api;
 mod session_runs;
@@ -39,6 +40,7 @@ use session_events::session_event_history;
 pub(crate) use session_json::{SessionJson, TaskJson, task_json, to_json};
 use session_runs::session_run_status;
 mod usage_api;
+mod web_access_api;
 mod websocket;
 mod workbench;
 #[cfg(test)]
@@ -80,7 +82,7 @@ use tower_http::cors::CorsLayer;
 pub(crate) struct AppState {
     runtime: Arc<Runtime>,
     workspace: PathBuf,
-    cancels: Arc<Mutex<HashMap<String, CancelToken>>>,
+    cancels: Arc<Mutex<HashMap<String, session_runs::ActiveRun>>>,
     require_auth: bool,
     passport: Option<PassportConfig>,
     device_attempts: Arc<Mutex<HashMap<String, auth_api::DeviceAttempt>>>,
@@ -106,6 +108,7 @@ pub async fn serve(
         workspace,
         require_auth,
         std::future::pending(),
+        None,
     )
     .await
 }
@@ -120,7 +123,8 @@ pub async fn serve_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    server_runtime::serve_with_shutdown(runtime, bind, workspace, require_auth, shutdown).await
+    server_runtime::serve_with_shutdown(runtime, bind, workspace, require_auth, shutdown, None)
+        .await
 }
 
 pub async fn serve_with_listener(
@@ -128,6 +132,18 @@ pub async fn serve_with_listener(
     listener: TcpListener,
     workspace: PathBuf,
     require_auth: bool,
+) -> Result<(), String> {
+    serve_with_listener_at(runtime, listener, workspace, require_auth, None).await
+}
+
+/// Home-aware variant: a non-default `connector_home` keeps the built-in
+/// connector offline unless `BLORA_CONNECTOR_CONFIG` is set explicitly.
+pub async fn serve_with_listener_at(
+    runtime: Arc<Runtime>,
+    listener: TcpListener,
+    workspace: PathBuf,
+    require_auth: bool,
+    connector_home: Option<PathBuf>,
 ) -> Result<(), String> {
     server_runtime::serve_with_listener_and_control(
         runtime,
@@ -137,6 +153,7 @@ pub async fn serve_with_listener(
         std::future::pending(),
         None::<String>,
         None::<String>,
+        connector_home,
     )
     .await
 }
@@ -153,6 +170,33 @@ pub async fn serve_with_listener_and_control<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    serve_with_listener_and_control_at(
+        runtime,
+        listener,
+        workspace,
+        require_auth,
+        shutdown,
+        control_token,
+        instance_id,
+        None,
+    )
+    .await
+}
+
+/// Home-aware daemon variant used by the CLI.
+pub async fn serve_with_listener_and_control_at<F>(
+    runtime: Arc<Runtime>,
+    listener: TcpListener,
+    workspace: PathBuf,
+    require_auth: bool,
+    shutdown: F,
+    control_token: String,
+    instance_id: String,
+    connector_home: Option<PathBuf>,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     server_runtime::serve_with_listener_and_control(
         runtime,
         listener,
@@ -161,6 +205,7 @@ where
         shutdown,
         control_token,
         instance_id,
+        connector_home,
     )
     .await
 }

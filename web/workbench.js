@@ -91,7 +91,7 @@
     }
     return Boolean(await win.result);
   }
-  const permissions = { ask: 'default', default: 'default', 'auto-edit': 'acceptEdits', acceptEdits: 'acceptEdits', plan: 'plan', yolo: 'bypassPermissions', bypassPermissions: 'bypassPermissions' };
+  const permissions = { ask: 'default', default: 'default', 'auto-edit': 'acceptEdits', acceptEdits: 'acceptEdits', auto: 'auto', plan: 'plan', yolo: 'bypassPermissions', bypassPermissions: 'bypassPermissions' };
   async function requestPermission(mode) {
     const canonical = permissions[mode]; if (!canonical) return false;
     if (canonical !== 'bypassPermissions') return true;
@@ -189,10 +189,18 @@
     });
   }
   function crewRouterConnect(win) {
-    const base = field(win.body, 'CrewRouter 实例地址（HTTPS）', { type: 'url', required: true });
-    const key = field(win.body, 'CrewRouter API Key（已连接时留空可重新验证）', { type: 'password' }); key.autocomplete = 'new-password';
-    note(win.body, '仅保存 CrewRouter API Key；完整模型库和 Key 管理分别需要 models.read、keys.read、keys.write 权限。模型切换会更新所选 Key 的服务端路由队列。');
-    action(win, win.body, '验证并连接', async () => {
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const modelSection = node('section', null, 'ba-window__section');
+    modelSection.append(node('h3', '模型接入'));
+    const remoteSection = node('section', null, 'ba-window__section');
+    remoteSection.append(node('h3', '远程连接'));
+    win.body.append(modelSection, remoteSection);
+
+    // ---- 模型接入 ----
+    const base = field(modelSection, 'CrewRouter 实例地址（HTTPS）', { type: 'url', required: true, value: 'https://crewrouter.com' });
+    const key = field(modelSection, 'CrewRouter API Key（已连接时留空可重新验证）', { type: 'password' }); key.autocomplete = 'new-password';
+    note(modelSection, '仅保存 CrewRouter API Key；完整模型库和 Key 管理分别需要 models.read、keys.read、keys.write 权限。模型切换会更新所选 Key 的服务端路由队列。');
+    action(win, modelSection, '验证并连接', async () => {
       if (!base.reportValidity()) throw new Error('请填写实例地址。');
       if (!key.value) { const existing = await crewRouterConnection(); if (!existing.connected || existing.base_url !== base.value.replace(/\/$/, '')) throw new Error('首次连接或更换实例地址时必须提供 API Key。'); }
       const url = new URL(base.value); if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) throw new Error('远程 CrewRouter 必须使用 HTTPS。');
@@ -201,7 +209,70 @@
       finally { key.value = ''; }
       await win.close(true); open('crewrouter-models');
     }, true);
+
+    const oauthStatus = note(modelSection, '或用 CrewRouter 登录：一次授权同时启用模型调用与远程连接。');
+    button(modelSection, '用 CrewRouter 登录', async () => {
+      const baseValue = (base.value || 'https://crewrouter.com').trim();
+      oauthStatus.textContent = '正在申请设备码…';
+      let device;
+      try { device = await post('/api/crewrouter/oauth/device', { base_url: baseValue }); }
+      catch (err) { oauthStatus.textContent = `申请设备码失败：${err.message || err}`; return; }
+      oauthStatus.textContent = `请在浏览器打开 ${device.verification_uri}，用户码 ${device.user_code}（等待授权…）`;
+      try { window.open(device.verification_uri_complete || device.verification_uri, '_blank', 'noopener'); } catch {}
+      let interval = Math.max(1, Number(device.interval) || 5);
+      const deadline = Date.now() + Math.min(Number(device.expires_in) || 600, 900) * 1000;
+      while (Date.now() < deadline) {
+        await wait(interval * 1000);
+        let result;
+        try { result = await post('/api/crewrouter/oauth/poll', { base_url: baseValue, device }); }
+        catch (err) { oauthStatus.textContent = `轮询授权失败：${err.message || err}`; return; }
+        if (result.status === 'slow_down') { interval += 5; continue; }
+        if (result.status === 'authorized') {
+          if (result.connector_error) {
+            oauthStatus.textContent = `模型已登录，但远程连接未能建立：${result.connector_error}`;
+            return;
+          }
+          await win.close(true); open('crewrouter-models');
+          return;
+        }
+      }
+      oauthStatus.textContent = '设备码已过期，请重新点击登录。';
+    });
+    crewRouterConnection().then(existing => {
+      if (existing.connected) oauthStatus.textContent = `已登录：${existing.base_url}${existing.has_api_key ? '（API Key）' : '（OAuth）'}`;
+    }).catch(() => {});
     win.onClose = () => { key.value = ''; };
+
+    // ---- 远程连接 ----
+    const remoteStatus = note(remoteSection, '正在读取连接器状态…');
+    const refreshRemote = async () => {
+      try {
+        const snap = await bridge().api('/api/connector/status', { silent: true });
+        remoteStatus.textContent = snap.paired
+          ? `状态：${snap.state} · ${snap.name || '未命名'} · ${snap.connected ? '在线' : '离线'}`
+          : '未配对';
+      } catch (err) {
+        remoteStatus.textContent = `连接器状态不可用：${err.message || err}`;
+      }
+    };
+    button(remoteSection, '立即重连', async () => {
+      try { await post('/api/connector/reconnect', {}); } catch (err) { throw new Error(`重连失败：${err.message || err}`); }
+      await refreshRemote();
+    });
+    button(remoteSection, '离线（保留凭据）', async () => {
+      try { await post('/api/connector/pause', {}); } catch (err) { throw new Error(`离线失败：${err.message || err}`); }
+      await refreshRemote();
+    });
+    const pairServer = field(remoteSection, '配对服务端地址（高级）', { value: 'https://crewrouter.com' });
+    const pairCode = field(remoteSection, '配对码（高级）', {});
+    button(remoteSection, '使用配对码连接（高级）', async () => {
+      if (!pairCode.value.trim()) throw new Error('请输入配对码。');
+      try { await post('/api/connector/pair', { server: pairServer.value.trim(), code: pairCode.value.trim() }); }
+      catch (err) { throw new Error(`配对失败：${err.message || err}`); }
+      pairCode.value = '';
+      await refreshRemote();
+    });
+    refreshRemote();
   }
   function crewRouterModels(win) {
     const search = field(win.body, '搜索模型', { placeholder: '输入名称或模型 ID' });
@@ -267,7 +338,8 @@
   }
   function permissionDialog(win) {
     note(win.body, `当前权限：${permissions[state().permission || state().session?.permission_mode || state().projection?.session?.permission_mode || bridge().stored('blora-permission', 'default')] || 'default'}`);
-    for (const [mode, label] of [['default', '默认确认'], ['plan', '计划（只读）'], ['acceptEdits', '自动接受编辑'], ['bypassPermissions', '跳过权限确认']]) action(win, win.body, label, async () => {
+    note(win.body, 'Shift+Tab 只切换三种日常模式。自动判断按风险审核操作，不代表跳过权限确认。');
+    for (const [mode, label] of [['default', '默认确认'], ['acceptEdits', '自动接受编辑'], ['auto', '自动判断'], ['plan', '计划（只读）'], ['bypassPermissions', '跳过权限确认（需确认）']]) action(win, win.body, label, async () => {
       if (!await requestPermission(mode)) return;
       await bridge().applyPermission(mode); win.close(true);
     });
@@ -293,31 +365,6 @@
     button(win.body, '保存主题', () => {
       bridge().store('blora-theme', preview.theme); bridge().store('blora-color-scheme', preview.scheme); saved = true; win.close(true);
     }, true); button(win.body, '取消', () => win.close(false));
-  }
-  function settingsDialog(win) {
-    const [general, appearance, model] = tabs(win.body, ['常规', '外观', '模型']);
-    button(general, '权限', () => open('permission')); button(general, '工作模式', () => open('mode')); button(general, '执行内核', () => open('harness'));
-    const worktree = check(general, '在 Git worktree 中执行', bridge().stored('blora-worktree') === 'on');
-    const worktreeControl = document.querySelector('#pref-worktree');
-    worktree.checked = worktreeControl ? (worktreeControl.checked || worktreeControl.getAttribute('value') === 'on') : worktree.checked;
-    worktree.addEventListener('change', () => { bridge().store('blora-worktree', worktree.checked ? 'on' : 'off'); if (worktreeControl) { worktreeControl.setAttribute('value', worktree.checked ? 'on' : 'off'); worktreeControl.checked = worktree.checked; } });
-    button(general, 'PassPort 账号', () => open('passport')); button(general, '首次使用引导', () => { win.close(); bridge().enterOnboarding(); });
-    button(appearance, '主题预览', () => open('theme'));
-    for (const [key, label] of [['blora-message-roles', '显示消息角色'], ['blora-hide-tools', '隐藏工具摘要']]) {
-      const input = check(appearance, label, key === 'blora-hide-tools' ? bridge().stored(key) === 'on' : bridge().stored(key, 'on') !== 'off');
-      input.addEventListener('change', () => { bridge().store(key, input.checked ? 'on' : 'off'); bridge().renderTranscript?.(); window.dispatchEvent(new CustomEvent('blora:preferences-changed', { detail: { key, value: input.checked } })); });
-    }
-    const reduceMotion = check(appearance, '减少动效（Reduce Motion）', localStorage.getItem('blora-reduce-motion') === 'true');
-    reduceMotion.addEventListener('change', () => {
-      const val = reduceMotion.checked ? 'true' : 'false';
-      try { localStorage.setItem('blora-reduce-motion', val); } catch {}
-      document.documentElement.dataset.reduceMotion = val;
-    });
-    button(model, '选择供应商', () => open('provider')); button(model, '选择模型', () => open('model')); button(model, '新增供应商', () => open('add-provider'));
-    load(win, () => bridge().api('/api/settings', { silent: true }), data => {
-      note(model, `默认供应商：${data.provider_display || data.provider} · 模型：${data.model} · 凭据：${data.has_api_key ? '已配置' : '未配置'}`);
-      note(general, `执行环境：${data.exec || '-'} · MCP：${data.mcp ? '已配置' : '未配置'}`);
-    }, false);
   }
   function contextDialog(win) {
     const [currentTab, overviewTab, modelsTab] = tabs(win.body, ['当前上下文', '总览热力图', '模型明细']);
@@ -488,10 +535,16 @@
       })); if (!items.length) note(market, '市场没有可用插件。');
     });
   }
-  const titles = { session: '会话', project: '项目', folder: '目录', file: '文件', mode: '工作模式', harness: '执行内核', provider: '供应商', model: '模型', 'add-provider': '新增供应商', 'crewrouter-connect': '连接 CrewRouter', 'crewrouter-models': 'CrewRouter 模型库', permission: '权限', theme: '主题预览', settings: '设置', context: '上下文', tools: '工具', 'tool-detail': '工具详情', 'reasoning-detail': '完整思考过程', git: 'Git', tasks: '任务', memory: '记忆', plugins: '插件与集成', diagnostics: '诊断', help: '帮助', passport: 'PassPort 账号' };
+  const titles = { session: '会话', project: '项目', folder: '目录', file: '文件', mode: '工作模式', harness: '执行内核', provider: '供应商', model: '模型', 'add-provider': '新增供应商', 'crewrouter-connect': '连接 CrewRouter', 'crewrouter-models': 'CrewRouter 模型库', permission: '权限', theme: '主题预览', context: '上下文', tools: '工具', 'tool-detail': '工具详情', 'reasoning-detail': '完整思考过程', git: 'Git', tasks: '任务', memory: '记忆', plugins: '插件与集成', diagnostics: '诊断', help: '帮助', passport: 'PassPort 账号' };
   const aliases = { sessions: 'session', projects: 'project', files: 'folder', permissions: 'permission', models: 'model', providers: 'provider', 'provider-add': 'add-provider', 'tool-details': 'tool-detail', 'run-mode': 'mode', 'git-operations': 'git' };
   function open(name, options = {}) {
     name = aliases[name] || name;
+    if (name === 'settings') {
+      const current = dialogs.top();
+      if (current) current.close();
+      window.location.hash = '#/settings';
+      return null;
+    }
     if (!titles[name]) { bridge().showAlert(`未知工作台窗口：${name}`); return null; }
     const win = dialogs.open(name, { title: titles[name], parent: options.parent });
     if (win.initialized) return win; win.initialized = true;
@@ -519,7 +572,6 @@
         case 'crewrouter-models': crewRouterModels(win); break;
         case 'permission': permissionDialog(win); break;
         case 'theme': themeDialog(win); break;
-        case 'settings': settingsDialog(win); break;
         case 'context': contextDialog(win); break;
         case 'reasoning-detail':
           output(win.body, options.text || '没有思考过程。');
@@ -546,7 +598,7 @@
           output(win.body, (window.BloraCommands?.catalog || []).filter(item => !options.query || `${item.name} ${item.about}`.includes(options.query)).map(item => `/${item.name} ${item.hint} · ${item.about}`).join('\n'));
           note(win.body, 'Esc 关闭顶层窗口；Tab 在顶层循环；最小化后 Enter 恢复。双击工具摘要查看详情。Git 复选框可触控或用空格选择。');
           note(win.body, '浏览器关闭页面不会终止服务端。CLI 的退出、终端键位与启动 Web 命令不适用于浏览器。');
-          for (const target of ['session', 'project', 'mode', 'harness', 'provider', 'permission', 'settings', 'context', 'tools', 'git', 'tasks', 'memory', 'plugins', 'diagnostics']) button(win.body, titles[target], () => open(target));
+          for (const target of ['session', 'project', 'mode', 'harness', 'provider', 'permission', 'settings', 'context', 'tools', 'git', 'tasks', 'memory', 'plugins', 'diagnostics']) button(win.body, titles[target] || '设置', () => open(target));
            break;
       }
     } catch (err) { error(win, err); }
@@ -564,7 +616,7 @@
     const projection = current.projection || session;
     const id = sessionId(); const harness = projection.harness || session.harness || 'blora';
     const permission = permissions[current.permission || projection.permission_mode || session.permission_mode || bridge().stored('blora-permission', 'default')];
-    const labels = { default: '默认确认', plan: '计划', acceptEdits: '自动接受编辑', bypassPermissions: '跳过权限确认' };
+    const labels = { default: '默认确认', plan: '计划', acceptEdits: '自动接受编辑', auto: '自动判断', bypassPermissions: '跳过权限确认' };
     const model = projection.external_model || session.external_model || projection.model || session.model || (id ? '默认模型（未报告）' : '未选择');
     const values = { harness: `内核 · ${id ? harness : '未选择'}`, model: `模型 · ${model}`, permission: `权限 · ${labels[permission] || '默认确认'}`, git: `Git · ${gitState.id === id ? gitState.label : id ? '加载中' : '未选择'}` };
     for (const [key, value] of Object.entries(values)) {

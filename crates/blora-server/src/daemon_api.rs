@@ -167,6 +167,7 @@ pub(super) async fn drain_with_timeout(
             )))
         });
     }
+    state.runtime.shutdown_mcp_managers();
     if let Some(shutdown) = &state.shutdown {
         shutdown.send_replace(true);
     }

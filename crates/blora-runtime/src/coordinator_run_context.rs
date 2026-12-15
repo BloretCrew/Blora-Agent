@@ -21,7 +21,7 @@ mod tests {
     fn session_snapshot_refreshes_only_dynamic_run_environment_fields() {
         let mut environment = EnvSnapshot {
             shell_cwd: "old/path".to_owned(),
-            permission_mode: "ask".to_owned(),
+            permission_mode: "auto".to_owned(),
             compactions: 99,
             ..EnvSnapshot::default()
         };
@@ -31,7 +31,7 @@ mod tests {
         refresh_environment(&mut environment, &session);
         assert_eq!(environment.shell_cwd, "nested");
         assert_eq!(environment.compactions, 3);
-        assert_eq!(environment.permission_mode, "ask");
+        assert_eq!(environment.permission_mode, "auto");
 
         session.shell_cwd = Some(String::new());
         refresh_environment(&mut environment, &session);

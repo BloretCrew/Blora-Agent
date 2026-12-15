@@ -171,6 +171,17 @@ export class DaemonAgent {
 
   get capabilities() { return this.#capabilities; }
 
+  supports(capability) { return Array.isArray(this.#capabilities) && this.#capabilities.includes(capability); }
+
+  // Connector endpoints are only meaningful for a local daemon.
+  connectorStatus() { return this.#json("/api/connector/status"); }
+  connectorPair(server, code, name) {
+    return this.#json("/api/connector/pair", { method: "POST", body: { server, code, name } });
+  }
+  connectorReconnect() { return this.#json("/api/connector/reconnect", { method: "POST", body: {} }); }
+  connectorPause() { return this.#json("/api/connector/pause", { method: "POST", body: {} }); }
+  connectorUnpair() { return this.#json("/api/connector/pair", { method: "DELETE" }); }
+
   async #request(path, { method = "GET", body, signal, authenticated = true } = {}) {
     this.#abort.signal.throwIfAborted();
     const payload = body === undefined ? undefined : JSON.stringify(body);
@@ -234,6 +245,24 @@ export class DaemonAgent {
 
   listSessions() { return this.#json(this.#sessionsPath); }
 
+  connectorWorkspace(method, { sessionId, path, contents, expectedRevision, processId }) {
+    if (this.#remote) throw new DaemonError("Workspace access requires a local daemon", 403);
+    const base = `${this.#sessionsPath}/${segment(sessionId)}`;
+    switch (method) {
+      case "files.list":
+        return this.#json(`${base}/workspace/directory?${new URLSearchParams({ path })}`);
+      case "files.read":
+        return this.#json(`/api/workspace/file?${new URLSearchParams({ session: sessionId, path, editable: "true" })}`);
+      case "files.write":
+        return this.#json("/api/workspace/file", { method: "PUT",
+          body: { session: sessionId, path, contents, expected_revision: expectedRevision } });
+      case "processes.list": return this.#json(`${base}/processes`);
+      case "processes.output": return this.#json(`${base}/processes/${segment(processId)}/output`);
+      case "processes.kill": return this.#json(`${base}/processes/${segment(processId)}/kill`, { method: "POST", body: {} });
+      default: throw new DaemonError("Unsupported workspace operation", 400);
+    }
+  }
+
   async createSession({ title, workspace, mode } = {}) {
     if (this.#remote && (workspace !== undefined || mode !== undefined)) {
       throw new DaemonError("Remote sessions use the gateway's configured workspace and mode");
@@ -253,9 +282,9 @@ export class DaemonAgent {
     return Object.freeze({
       id,
       snapshot: () => this.#json(path),
-      run: async (prompt, { requestId = randomUUID(), mock = false } = {}) => {
+      run: async (prompt, { requestId = randomUUID() } = {}) => {
         const run = this.#run(path, requestId);
-        await this.#json(`${path}/runs`, { method: "POST", body: { request_id: requestId, prompt, mock } });
+        await this.#json(`${path}/runs`, { method: "POST", body: { request_id: requestId, prompt } });
         return run;
       },
       runByRequestId: requestId => this.#run(path, requestId),

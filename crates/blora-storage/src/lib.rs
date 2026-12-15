@@ -17,13 +17,19 @@ mod workflows;
 
 pub use approvals::ApprovalRecord;
 pub use memory::InMemoryStore;
+pub use preferences::{ShadowEvaluationRecord, ShadowEvaluationSummary, WorkspaceDefault};
 pub use search::{SearchMatch, SearchPage};
+pub use sqlite::AgentMessageMetrics;
+pub use sqlite::InboxItem;
 pub use sqlite::{
-    ArtifactRecord, CreateSession, GoalRecord, MemoryRecord, RunRequestRecord, SessionSpan,
-    SessionSummary, SqliteStore, TeamAttachmentRecord, TeamColumnRecord, TeamLinkRecord,
-    TeamRecord, TeamTaskRecord, UsageActivity, UsageSample, UsageTotals, WorkflowRecord,
-    WorkflowRunRecord,
+    AgentRunDurationMetrics, ArtifactRecord, CreateSession, GoalRecord, MemoryRecord,
+    RunRequestRecord, SessionSpan, SessionSummary, SqliteStore, TeamAttachmentRecord,
+    TeamColumnRecord, TeamLinkRecord, TeamRecord, TeamTaskRecord, UsageActivity, UsageSample,
+    UsageTotals, WorkflowRecord, WorkflowRunRecord,
 };
 pub use store::RuntimeStore;
-pub use tasks::{AgentAdmission, AgentCancelRequest, AgentRecord, CreateTask, TaskRecord};
+pub use tasks::{
+    AgentAdmission, AgentCancelRequest, AgentFollowUpTask, AgentRecord, CreateTask,
+    FollowUpReservation, TaskRecord, WorkspaceRecord,
+};
 pub use users::UserRecord;

@@ -7,12 +7,14 @@ mod acp;
 mod agent_commands;
 mod cli_schema;
 mod command_dispatch;
+mod connect_commands;
 mod daemon;
 mod daemon_commands;
 mod daemon_session_commands;
 mod github;
 mod memory_commands;
 mod output;
+mod permission_commands;
 mod plugin_commands;
 mod port_conflict;
 mod run_commands;
@@ -26,7 +28,7 @@ mod user_commands;
 mod web_service;
 pub(crate) use cli_schema::{Cli, Commands};
 pub(crate) use session_commands::SessionCommands;
-pub(crate) use state_commands::open_store;
+pub(crate) use state_commands::{open_store, resolve_home};
 
 #[cfg(test)]
 use blora_runtime::PermissionMode;
@@ -467,6 +469,7 @@ mod tests {
             ("ask", PermissionMode::Ask),
             ("acceptEdits", PermissionMode::AutoEdit),
             ("auto-edit", PermissionMode::AutoEdit),
+            ("auto", PermissionMode::Auto),
             ("plan", PermissionMode::Plan),
             ("bypassPermissions", PermissionMode::Yolo),
             ("yolo", PermissionMode::Yolo),
@@ -474,6 +477,39 @@ mod tests {
             let cli =
                 Cli::try_parse_from(["blora", "--permission", name, "--print", "hello"]).unwrap();
             assert_eq!(cli.permission, Some(expected));
+        }
+        assert_eq!(
+            blora_runtime::RunOptions::default().permission_mode(),
+            PermissionMode::Auto
+        );
+    }
+
+    #[test]
+    fn auto_is_not_a_bypass_even_with_yes() {
+        for args in [
+            vec!["blora", "--permission", "auto", "--yes", "--print", "hi"],
+            vec![
+                "blora",
+                "run",
+                "--session",
+                "ses_x",
+                "--permission",
+                "auto",
+                "--yes",
+                "hi",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let (permission, yes) = match cli.command {
+                Some(Commands::Run {
+                    permission, yes, ..
+                }) => (permission, yes),
+                None => (cli.permission, cli.yes),
+                _ => unreachable!(),
+            };
+            assert!(yes);
+            assert_eq!(permission, Some(PermissionMode::Auto));
+            assert!(!permission.map_or(yes, PermissionMode::auto_approve));
         }
     }
 
@@ -643,9 +679,13 @@ mod tests {
             Some(Commands::Github {
                 command:
                     GithubCommands::Install {
-                        force, provider, ..
+                        force,
+                        provider,
+                        permission,
+                        ..
                     },
             }) => {
+                assert_eq!(permission, "auto");
                 assert!(force);
                 assert_eq!(provider.as_deref(), Some("openai"));
             }
@@ -748,25 +788,14 @@ mod tests {
 
     #[test]
     fn agent_resume_command_parses() {
-        let cli = Cli::try_parse_from([
-            "blora",
-            "agent",
-            "resume",
-            "agt_x",
-            "continue work",
-            "--mock",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["blora", "agent", "resume", "agt_x", "continue work"]).unwrap();
         match cli.command {
             Some(Commands::Agent {
-                command:
-                    AgentCommands::Resume {
-                        id, prompt, mock, ..
-                    },
+                command: AgentCommands::Resume { id, prompt, .. },
             }) => {
                 assert_eq!(id, "agt_x");
                 assert_eq!(prompt, "continue work");
-                assert!(mock);
             }
             other => panic!("expected agent resume, got {other:?}"),
         }
@@ -781,6 +810,62 @@ mod tests {
             }) => assert_eq!(id, "agt_x"),
             other => panic!("expected agent cancel, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn agent_message_command_parses_sender_and_delivery() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "agent",
+            "message",
+            "agt_x",
+            "hello",
+            "--from",
+            "ses_parent",
+            "--delivery",
+            "wake",
+            "--message-id",
+            "msg-1",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Commands::Agent {
+            command: AgentCommands::Message { delivery, message_id, .. }
+        }) if delivery == "wake" && message_id.as_deref() == Some("msg-1")));
+    }
+
+    #[test]
+    fn agent_follow_up_command_accepts_stable_request_key() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "agent",
+            "follow-up",
+            "agt_x",
+            "continue",
+            "--request-key",
+            "retry-1",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Commands::Agent {
+            command: AgentCommands::FollowUp { request_key, .. }
+        }) if request_key.as_deref() == Some("retry-1")));
+    }
+
+    #[test]
+    fn agent_team_board_command_parses_session_and_action() {
+        let cli = Cli::try_parse_from([
+            "blora",
+            "agent",
+            "team-board",
+            "ses_owner",
+            "team_a retry task_1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Agent {
+                command: AgentCommands::TeamBoard { session, command }
+            }) if session == "ses_owner" && command == "team_a retry task_1"
+        ));
     }
 
     #[test]

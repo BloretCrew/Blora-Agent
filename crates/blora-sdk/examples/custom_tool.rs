@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
-use blora_model::{Completion, MockProvider, ToolCall};
+use blora_model::{Completion, ToolCall};
+use blora_model_test::ScriptedProvider;
 use blora_sdk::{Agent, Profile, ProviderConfig, ToolOutcome};
 use serde_json::json;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = Arc::new(MockProvider::new());
+    let provider = Arc::new(ScriptedProvider::new());
     provider.push(Completion {
         tool_calls: vec![ToolCall {
             id: "call_echo".to_owned(),

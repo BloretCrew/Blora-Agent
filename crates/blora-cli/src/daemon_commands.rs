@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use crate::state_commands::resolve_home;
-use crate::{Runtime, daemon, tui_commands};
+use crate::{daemon, tui_commands};
 use clap::Subcommand;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -65,7 +65,9 @@ pub(crate) fn dispatch(
             let bound_address = listener.local_addr()?;
             let control_token = uuid::Uuid::new_v4().to_string();
             let instance_id = uuid::Uuid::new_v4();
-            let runtime = Arc::new(Runtime::new(open_store_daemon_owner(&home)?));
+            let runtime = Arc::new(crate::state_commands::agent_runtime(
+                open_store_daemon_owner(&home)?,
+            ));
             runtime.recover_interrupted_run_requests()?;
             runtime.reconcile_stale_agents()?;
             let workspace = explicit_workspace
@@ -80,7 +82,7 @@ pub(crate) fn dispatch(
                 &control_token,
             )?;
             println!("Blora daemon listening on http://{bound_address}");
-            runtime_handle.block_on(blora_server::serve_with_listener_and_control(
+            runtime_handle.block_on(blora_server::serve_with_listener_and_control_at(
                 runtime,
                 listener,
                 workspace,
@@ -88,6 +90,7 @@ pub(crate) fn dispatch(
                 shutdown_signal(),
                 control_token,
                 instance_id.to_string(),
+                Some(home.clone()),
             ))?;
             drop(runtime_handle);
             drop(lock);

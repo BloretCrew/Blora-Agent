@@ -9,7 +9,7 @@ export function openAgent(options: LocalDaemonOptions | RemoteGatewayOptions): P
 export function openAgent(options: ManagedAgentOptions | EmbeddedOptions | LocalDaemonOptions | RemoteGatewayOptions): Promise<Agent | EmbeddedAgent | DaemonAgent>;
 
 export interface ProviderConfig {
-  kind: "mock" | "scripted" | "openai-compatible" | "openai" | "anthropic" | "responses" | "gemini" | "env";
+  kind: "scripted" | "openai-compatible" | "openai" | "anthropic" | "responses" | "gemini" | "env";
   baseUrl?: string;
   apiKey?: string;
   model?: string;
