@@ -149,6 +149,7 @@ impl Runtime {
         options: &RunOptions,
         cancel: &CancelToken,
         mode: Mode,
+        mcp: Option<&crate::mcp::McpManager>,
     ) -> Result<Option<(LocalBackend, Value)>> {
         let backend = self.backend_for_permission(session_id, backend)?;
         let mut arguments: Value = match parse_tool_arguments(&call.arguments) {
@@ -199,7 +200,13 @@ impl Runtime {
             }),
         )?;
         let read_only = self.host_tool(&call.name).map_or_else(
-            || ToolRegistry::is_read_only(&call.name),
+            || {
+                if call.name.starts_with("mcp__") {
+                    mcp.is_some_and(|manager| manager.server_tool_is_read_only(&call.name))
+                } else {
+                    ToolRegistry::is_read_only(&call.name)
+                }
+            },
             |tool| tool.read_only(),
         );
         if backend.policy().mode() == PermissionMode::Plan

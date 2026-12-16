@@ -145,6 +145,7 @@ fn base<'a>(
         running: false,
         tick: 0,
         pointer: None,
+        reduce_motion: false,
         text_selection: None,
     }
 }

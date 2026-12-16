@@ -559,6 +559,7 @@ mod tests {
             cursor: Some(("ses_one".to_owned(), 4, Instant::now())),
             stream: None,
             lines: Vec::new(),
+            ..Default::default()
         };
         assert!(apply_lease_renewal_ui(LeaseRenewal::Renewed, &mut feed).is_none());
         assert!(feed.cursor.is_some());
@@ -582,6 +583,7 @@ mod tests {
             cursor: Some(("ses_one".to_owned(), 4, Instant::now())),
             stream: None,
             lines: Vec::new(),
+            ..Default::default()
         };
         let mut message = "unchanged".to_owned();
         let mut redraw = false;

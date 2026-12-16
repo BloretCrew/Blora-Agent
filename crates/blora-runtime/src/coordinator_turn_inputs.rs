@@ -20,6 +20,9 @@ impl Runtime {
         permission_mode: &mut PermissionMode,
         environment: &mut EnvSnapshot,
         tool_catalog: &mut tool_lifecycle::RunToolCatalog,
+        imagine: bool,
+        mcp: Option<&crate::mcp::McpManager>,
+        plugins: &[crate::plugins::PluginSpec],
     ) -> Result<TurnInputs> {
         let current = self.show_session(session_id)?;
         run_context::refresh_environment(environment, &current);
@@ -33,6 +36,9 @@ impl Runtime {
             options,
             permission_mode,
             environment,
+            imagine,
+            mcp,
+            plugins,
         )?;
         let visible = self.web_visibility(session_id, *permission_mode);
         tools.retain(|tool| visible(&tool.name));

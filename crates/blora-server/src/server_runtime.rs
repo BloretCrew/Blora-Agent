@@ -78,6 +78,13 @@ where
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
+    let team_recovery_runtime = runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        team_recovery_runtime.reconcile_stale_team_dispatches(chrono::Duration::seconds(300))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let tick_runtime = runtime.clone();
     let pump = tokio::spawn(async move {

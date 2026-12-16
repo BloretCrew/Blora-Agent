@@ -70,17 +70,11 @@ impl SessionList {
     pub(super) fn apply_monitor_transition(
         &mut self,
         update: super::run_monitor::MonitorUpdate,
-        transcript: &mut Vec<ratatui::text::Line<'static>>,
+        feed: &mut EventFeed,
         message: &mut String,
         redraw: &mut bool,
     ) {
-        super::run_monitor::apply_monitor_transition(
-            update,
-            &mut self.rows,
-            transcript,
-            message,
-            redraw,
-        );
+        super::run_monitor::apply_monitor_transition(update, &mut self.rows, feed, message, redraw);
     }
 
     pub(super) fn handle_key(
@@ -325,8 +319,15 @@ pub(super) fn change_session_mode(
         Ok(snapshot) => {
             let sequence = snapshot.last_sequence;
             *session_mode = Some(snapshot.mode.clone());
-            event_feed.lines = super::view::session_projection_lines(&snapshot, width);
+            let (lines, blocks) = super::view::session_projection_transcript(&snapshot, width);
             event_feed.subscribe(client, session_id.to_owned(), sequence);
+            event_feed.load_snapshot_transcript(
+                lines,
+                blocks,
+                session_id,
+                sequence,
+                snapshot.live_assistant_text.as_deref(),
+            );
             ModeChangeResult::Updated(format!("session mode 已切换为 {title}。"))
         }
         Err(error) => {
@@ -367,8 +368,15 @@ pub(super) fn apply_session_snapshot(
 ) -> u64 {
     let cursor = snapshot.last_sequence;
     *session_mode = Some(snapshot.mode.clone());
-    event_feed.lines = super::view::session_projection_lines(snapshot, width);
+    let (lines, blocks) = super::view::session_projection_transcript(snapshot, width);
     event_feed.subscribe(client, session_id.to_owned(), cursor);
+    event_feed.load_snapshot_transcript(
+        lines,
+        blocks,
+        session_id,
+        cursor,
+        snapshot.live_assistant_text.as_deref(),
+    );
     recovery.restore_snapshot(snapshot);
     cursor
 }
@@ -392,8 +400,15 @@ pub(super) fn refresh_current_session(
         Ok(snapshot) => {
             let cursor = snapshot.last_sequence;
             *session_mode = Some(snapshot.mode.clone());
-            event_feed.lines = super::view::session_projection_lines(&snapshot, width);
+            let (lines, blocks) = super::view::session_projection_transcript(&snapshot, width);
             event_feed.subscribe(client, session_id.to_owned(), cursor);
+            event_feed.load_snapshot_transcript(
+                lines,
+                blocks,
+                session_id,
+                cursor,
+                snapshot.live_assistant_text.as_deref(),
+            );
             RefreshCurrentResult::Refreshed { snapshot, cursor }
         }
         Err(error) => RefreshCurrentResult::Failed(error.to_string()),
@@ -1534,7 +1549,7 @@ mod tests {
         };
         let mut list = SessionList::new(vec![row("first"), row("second")]);
         list.selected = 1;
-        let mut transcript = Vec::new();
+        let mut feed = EventFeed::default();
         let mut message = String::new();
         let mut redraw = false;
 
@@ -1542,10 +1557,10 @@ mod tests {
             MonitorUpdate::Changed(FinishedRunUpdate {
                 message: "finished".to_owned(),
                 sessions: Some(vec![row("first")]),
-                transcript: None,
+                snapshot: None,
                 redraw: true,
             }),
-            &mut transcript,
+            &mut feed,
             &mut message,
             &mut redraw,
         );
@@ -1673,6 +1688,7 @@ mod tests {
             interrupted_request_id: None,
             recovery_replacement_request_id: None,
             transcript: Vec::new(),
+            live_assistant_text: None,
             pending_input: None,
         };
         match project_attach_result(
@@ -2367,6 +2383,7 @@ mod tests {
             cursor: Some(("session".to_owned(), 9, std::time::Instant::now())),
             stream: Some(("session".to_owned(), receiver)),
             lines: vec![ratatui::text::Line::raw("old event")],
+            ..Default::default()
         };
         let mut composer = Composer::default();
         composer.apply_question(super::requests::PendingQuestionResult::Pending {

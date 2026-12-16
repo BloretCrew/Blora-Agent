@@ -208,6 +208,7 @@ mod tests {
                 "process",
                 "apply_patch",
                 "subagent",
+                "agent_message",
                 "delegate",
                 "remember",
                 "recall",
@@ -306,9 +307,16 @@ mod tests {
         );
         let agent_start = names.iter().position(|name| *name == "subagent").unwrap();
         assert_eq!(
-            &names[agent_start..agent_start + 7],
+            &names[agent_start..agent_start + 8],
             [
-                "subagent", "delegate", "remember", "recall", "forget", "handoff", "skill"
+                "subagent",
+                "agent_message",
+                "delegate",
+                "remember",
+                "recall",
+                "forget",
+                "handoff",
+                "skill"
             ]
         );
         let interaction_start = names
@@ -535,5 +543,53 @@ mod tests {
         assert!(diff.parameters["properties"]["staged"].is_object());
         let log = specs.iter().find(|s| s.name == "git_log").unwrap();
         assert!(log.parameters["properties"]["limit"].is_object());
+    }
+
+    #[test]
+    fn team_task_schema_covers_mutations_and_limits() {
+        let specs = ToolRegistry::specs();
+        let task = specs.iter().find(|spec| spec.name == "team_task").unwrap();
+        let actions: Vec<&str> = task.parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        for action in [
+            "create",
+            "get",
+            "list",
+            "claim",
+            "complete",
+            "cancel",
+            "retry",
+            "redispatch",
+            "block",
+            "unblock",
+            "update",
+            "request_review",
+            "request_changes",
+            "approve",
+            "heartbeat",
+            "comment",
+            "comments",
+            "attach",
+            "attachments",
+            "link",
+            "links",
+            "delete",
+        ] {
+            assert!(
+                actions.contains(&action),
+                "missing team_task action: {action}"
+            );
+        }
+        assert!(task.parameters["properties"]["column_id"].is_object());
+        assert_eq!(
+            task.parameters["properties"]["max_attempts"]["type"],
+            "integer"
+        );
+        assert_eq!(task.parameters["properties"]["max_attempts"]["minimum"], 1);
+        assert_eq!(task.parameters["properties"]["max_attempts"]["maximum"], 20);
     }
 }

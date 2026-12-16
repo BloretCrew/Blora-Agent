@@ -1165,9 +1165,16 @@ mod tests {
         let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
         let mut model = "existing-model".to_owned();
         let mut provider = "existing-provider".to_owned();
+        let panel = right_panel::RightPanel::default();
+        let mut permission = PermissionMode::Ask;
+        let mut confirmed = PermissionMode::Ask;
         for command in ["/model", "/m", "/provider", "/model chosen-model"] {
+            let mut panel = right_panel::RightPanel::default();
+            let mut confirmation = PermissionMode::Ask;
+            let main_permission = permission;
             let result = slash(crate::slash_commands::SlashContext {
                 runtime: &runtime,
+                daemon: None,
                 approval_backend: &runtime,
                 session_usage_backend: &runtime,
                 display_preferences: &runtime,
@@ -1176,7 +1183,10 @@ mod tests {
                 message_roles: &mut true,
                 command,
                 session_id: &SessionId::generate(),
-                permission_mode: &mut PermissionMode::Ask,
+                permission_mode: &mut permission,
+                main_permission,
+                permission_panel: &mut panel,
+                permission_confirmation: &mut confirmed,
                 sessions: &mut Vec::new(),
                 index: &mut 0,
                 workspace: Path::new("."),

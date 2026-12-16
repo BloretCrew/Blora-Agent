@@ -128,6 +128,7 @@ pub(crate) enum SubagentSpawnFault {
     SpawnEvent,
     WorkerLaunch,
     WorkerPanic,
+    DispatchEvent,
 }
 
 #[derive(Clone)]
@@ -609,6 +610,9 @@ impl Runtime {
                 &mut permission_mode,
                 &mut env,
                 &mut tool_catalog,
+                imagine,
+                mcp,
+                plugins,
             ) {
                 Ok(inputs) => inputs,
                 Err(error) => {

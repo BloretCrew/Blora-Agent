@@ -53,45 +53,87 @@ fn persist_explicit_route(
 
 pub(super) const PERMISSION_USAGE: &str = "权限模式：auto（自动模式）、acceptEdits（允许编辑）、default（默认确认）、plan（计划只读）、bypassPermissions（全自动）";
 
-/// Explicitly selected modes take effect immediately; the UI persists the choice.
-pub(super) fn permission_command(
-    name: &str,
-    args: &str,
-    mode: &mut PermissionMode,
-    default_mode: PermissionMode,
-) -> Option<String> {
-    let next = match name {
-        "permissions" if !args.is_empty() => match PermissionMode::parse(args) {
-            Some(mode) => mode,
-            None => return Some(PERMISSION_USAGE.to_owned()),
-        },
-        "auto" | "yes" | "plan" => {
-            let target = match name {
-                "auto" => PermissionMode::Auto,
-                "plan" => PermissionMode::Plan,
-                _ => PermissionMode::Yolo,
-            };
-            let enable = if args.is_empty() {
-                target == PermissionMode::Auto || *mode != target
-            } else if let Some(enable) = settings::parse_setting_bool(args) {
-                enable
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PermissionCommandPlan {
+    Query,
+    Set(PermissionMode),
+    Message(String),
+}
+
+/// Parse permission-related slash commands without changing UI state.
+pub(super) fn permission_command_plan(name: &str, args: &str) -> Option<PermissionCommandPlan> {
+    let args = args.trim();
+    let invalid_boolean = || PermissionCommandPlan::Message(format!("用法：/{name} [on|off]"));
+    match name {
+        "permissions" | "permission" | "policy" => {
+            if args.is_empty() {
+                Some(PermissionCommandPlan::Query)
             } else {
-                return Some(format!("用法：/{name} [on|off]"));
-            };
-            if enable { target } else { default_mode }
+                Some(match PermissionMode::parse(args) {
+                    Some(mode) => PermissionCommandPlan::Set(mode),
+                    None => PermissionCommandPlan::Message(PERMISSION_USAGE.to_owned()),
+                })
+            }
         }
-        "no" => PermissionMode::Auto,
-        "permissions" => return None,
-        _ => return None,
-    };
-    let previous = *mode;
-    let entered_bypass = next == PermissionMode::Yolo && previous != PermissionMode::Yolo;
-    *mode = next;
-    Some(if entered_bypass {
-        format!("⚠ {} · 跳过操作审批", i18n::permission_changed(next))
-    } else {
-        i18n::permission_changed(next)
-    })
+        "yes" => {
+            if args.is_empty() {
+                Some(PermissionCommandPlan::Set(PermissionMode::Yolo))
+            } else {
+                match settings::parse_setting_bool(args) {
+                    Some(true) => Some(PermissionCommandPlan::Set(PermissionMode::Yolo)),
+                    Some(false) => Some(PermissionCommandPlan::Set(PermissionMode::Auto)),
+                    None => Some(invalid_boolean()),
+                }
+            }
+        }
+        "no" => Some(PermissionCommandPlan::Set(PermissionMode::Auto)),
+        "auto" => {
+            if args.is_empty() {
+                Some(PermissionCommandPlan::Set(PermissionMode::Auto))
+            } else {
+                match settings::parse_setting_bool(args) {
+                    Some(_) => Some(PermissionCommandPlan::Set(PermissionMode::Auto)),
+                    None => Some(invalid_boolean()),
+                }
+            }
+        }
+        "plan" => {
+            if args.is_empty() {
+                Some(PermissionCommandPlan::Set(PermissionMode::Plan))
+            } else {
+                match settings::parse_setting_bool(args) {
+                    Some(true) => Some(PermissionCommandPlan::Set(PermissionMode::Plan)),
+                    Some(false) => Some(PermissionCommandPlan::Set(PermissionMode::Auto)),
+                    None => Some(invalid_boolean()),
+                }
+            }
+        }
+        "settings" => {
+            let (key, value) = args.split_once('=')?;
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim();
+            match key.as_str() {
+                "permission" | "permission-mode" => Some(match PermissionMode::parse(value) {
+                    Some(mode) => PermissionCommandPlan::Set(mode),
+                    None => PermissionCommandPlan::Message(PERMISSION_USAGE.to_owned()),
+                }),
+                "auto-approve" => Some(match settings::parse_setting_bool(value) {
+                    Some(true) => PermissionCommandPlan::Set(PermissionMode::Yolo),
+                    Some(false) => PermissionCommandPlan::Set(PermissionMode::Auto),
+                    None => PermissionCommandPlan::Message("布尔设置使用 on 或 off".to_owned()),
+                }),
+                "auto" => Some(match settings::parse_setting_bool(value) {
+                    Some(false) => PermissionCommandPlan::Set(PermissionMode::Auto),
+                    _ => PermissionCommandPlan::Message(
+                        "旧 auto 开关已停用；请使用 /settings permission=auto 自动模式，或 /yes 显式开启全自动"
+                            .to_owned(),
+                    ),
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn permission_summary(mode: PermissionMode) -> String {
@@ -105,6 +147,7 @@ pub(super) fn permission_summary(mode: PermissionMode) -> String {
 
 pub(super) struct SlashContext<'a> {
     pub runtime: &'a Runtime,
+    pub daemon: Option<&'a crate::daemon_client::DaemonClient>,
     pub approval_backend: &'a dyn approval_backend::ApprovalBackend,
     pub session_usage_backend: &'a dyn session_usage::SessionUsageBackend,
     pub display_preferences: &'a dyn display_preferences::DisplayPreferencesBackend,
@@ -113,7 +156,10 @@ pub(super) struct SlashContext<'a> {
     pub command: &'a str,
     pub session_id: &'a SessionId,
     pub permission_mode: &'a mut PermissionMode,
+    pub main_permission: PermissionMode,
     pub main_permission_owner: bool,
+    pub permission_panel: &'a mut crate::right_panel::RightPanel,
+    pub permission_confirmation: &'a mut PermissionMode,
     pub sessions: &'a mut Vec<blora_storage::SessionSummary>,
     pub index: &'a mut usize,
     pub workspace: &'a Path,
@@ -127,6 +173,7 @@ pub(super) struct SlashContext<'a> {
 pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
     let SlashContext {
         runtime,
+        daemon,
         approval_backend,
         session_usage_backend,
         display_preferences,
@@ -135,7 +182,10 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         command,
         session_id,
         permission_mode,
+        main_permission,
         main_permission_owner,
+        permission_panel,
+        permission_confirmation,
         sessions,
         index,
         workspace,
@@ -149,33 +199,36 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
     let Some(spec) = slash::resolve(raw) else {
         return SlashOutcome::Status(format!("unknown command /{raw}  try /help"));
     };
-    let previous_permission = *permission_mode;
-    let mut permission_persistence_error = None;
-    let right_session_default = *permission_mode;
-    let default_mode = if main_permission_owner {
-        match display_preferences.permission_mode() {
-            Ok(Some(mode)) => mode,
-            Ok(None) => PermissionMode::Auto,
-            Err(_) => PermissionMode::Auto,
-        }
-    } else {
-        right_session_default
-    };
-    let default_mode = if spec.name == "yes" && !args.is_empty() {
-        PermissionMode::Auto
-    } else {
-        default_mode
-    };
-    if let Some(status) = permission_command(spec.name, args, permission_mode, default_mode) {
-        if main_permission_owner && *permission_mode != previous_permission {
-            if let Err(error) = display_preferences.set_permission_mode(*permission_mode) {
-                permission_persistence_error = Some(error);
+    if let Some(plan) = permission_command_plan(spec.name, args) {
+        return match plan {
+            PermissionCommandPlan::Query => {
+                SlashOutcome::Status(permission_summary(*permission_mode))
             }
-        }
-        if let Some(error) = permission_persistence_error {
-            return SlashOutcome::Status(format!("权限模式已切换，但保存失败：{error}"));
-        }
-        return SlashOutcome::Status(status);
+            PermissionCommandPlan::Message(message) => SlashOutcome::Status(message),
+            PermissionCommandPlan::Set(next) => {
+                let previous = *permission_mode;
+                if next == previous {
+                    return SlashOutcome::Status(i18n::permission_changed(next));
+                }
+                *permission_mode = next;
+                let status = if main_permission_owner {
+                    crate::traffic_controls::commit_main_mode(
+                        previous,
+                        next,
+                        permission_confirmation,
+                        display_preferences,
+                    )
+                } else {
+                    crate::traffic_controls::commit_side_mode(
+                        previous,
+                        next,
+                        main_permission,
+                        permission_panel,
+                    )
+                };
+                SlashOutcome::Status(status)
+            }
+        };
     }
     match spec.name {
         "help" => panel("help", slash::help_text(args)),
@@ -192,6 +245,7 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         "connect" => SlashOutcome::ConnectDialog,
         "settings" if args.is_empty() => SlashOutcome::SettingsDialog,
         "settings" => {
+            let previous_permission = *permission_mode;
             let outcome = apply_settings(
                 display_preferences,
                 reduce_motion,
@@ -202,15 +256,25 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
                 model,
                 provider,
             );
-            if main_permission_owner && *permission_mode != previous_permission {
-                if let Err(error) = display_preferences.set_permission_mode(*permission_mode) {
-                    permission_persistence_error = Some(error);
-                }
-            }
-            if let Some(error) = permission_persistence_error {
-                return SlashOutcome::Status(format!("权限模式已切换，但保存失败：{error}"));
-            }
             persist_explicit_route(runtime, workspace, session_id, model, provider);
+            if *permission_mode != previous_permission {
+                let status = if main_permission_owner {
+                    crate::traffic_controls::commit_main_mode(
+                        previous_permission,
+                        *permission_mode,
+                        permission_confirmation,
+                        display_preferences,
+                    )
+                } else {
+                    crate::traffic_controls::commit_side_mode(
+                        previous_permission,
+                        *permission_mode,
+                        main_permission,
+                        permission_panel,
+                    )
+                };
+                return SlashOutcome::Status(status);
+            }
             outcome
         }
         "new" => open_session(runtime, workspace, sessions, index, Mode::Code, "tui"),
@@ -603,17 +667,66 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             }
         }
         "skills" => panel("skills", list_skills(workspace)),
-        "mcp" => match blora_runtime::McpManager::load(workspace) {
-            Some(manager) => {
-                let servers = manager.server_names();
-                if servers.is_empty() {
-                    SlashOutcome::Status("no MCP servers configured".to_owned())
-                } else {
-                    panel("mcp", servers.join("\n"))
-                }
+        "mcp" => {
+            let servers = match daemon {
+                Some(daemon) => daemon
+                    .mcp_servers(session_id.as_str())
+                    .map(|value| {
+                        value["servers"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|server| {
+                                format!(
+                                    "{} [{}] {} tools/resources/prompts={}/{}/{} read_only={}",
+                                    server["name"].as_str().unwrap_or_default(),
+                                    if server["connected"].as_bool().unwrap_or(false) {
+                                        "connected"
+                                    } else if server["error"].is_string() {
+                                        "error"
+                                    } else {
+                                        "disconnected"
+                                    },
+                                    server["transport"].as_str().unwrap_or_default(),
+                                    server["tool_count"].as_u64().unwrap_or(0),
+                                    server["resource_count"].as_u64().unwrap_or(0),
+                                    server["prompt_count"].as_u64().unwrap_or(0),
+                                    server["read_only"].as_bool().unwrap_or(false),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_else(|error| vec![error.to_string()]),
+                None => runtime
+                    .mcp_server_statuses(workspace)
+                    .into_iter()
+                    .map(|server| {
+                        format!(
+                            "{} [{}] {} tools/resources/prompts={}/{}/{} read_only={}",
+                            server.name,
+                            if server.connected {
+                                "connected"
+                            } else if server.error.is_some() {
+                                "error"
+                            } else {
+                                "disconnected"
+                            },
+                            server.transport,
+                            server.tool_count,
+                            server.resource_count,
+                            server.prompt_count,
+                            server.read_only,
+                        )
+                    })
+                    .collect(),
+            };
+            if servers.is_empty() {
+                SlashOutcome::Status("no MCP servers configured".to_owned())
+            } else {
+                panel("mcp", servers.join("\n"))
             }
-            None => SlashOutcome::Status("no MCP servers configured".to_owned()),
-        },
+        }
         "goals" => match runtime.list_goals(session_id) {
             Ok(rows) if rows.is_empty() => SlashOutcome::Status("no goals".to_owned()),
             Ok(rows) => panel(

@@ -38,7 +38,7 @@ test('workspace revision, session-scoped output and canonical side messages', as
       if (path.endsWith('/runs')) return { status: 'accepted' };
       if (path.endsWith('/runs/request')) return { status: 'succeeded' };
       if (path.endsWith('/agents')) return { agents: [{ id: 'agt_worker', role: 'worker', status: 'running' }] };
-      if (path.includes('/messages?limit=20')) return { messages: [{ id: 4, status: 'delivered', message_kind: 'task', text: '<script>private task</script>' }] };
+      if (path.includes('/messages?limit=20')) return { messages: [{ id: 4, status: 'delivered', message_kind: 'task', text: '<script>private task</script>', response_deadline_at: '2026-12-15T00:05:00Z', response_overdue: true }] };
       if (path.includes('/events/history')) return { events: ['user.input', 'assistant.delta', 'assistant.message.completed'].map((type, i) => ({ type, sequence: i + 1, payload: { text: ['hi', 'he', 'hello'][i] } })) };
       throw new Error(path);
     },
@@ -85,7 +85,7 @@ test('agent inbox is owner-scoped, marks delivered messages read and renders bod
     async api(path, options = {}) {
       calls.push([path, options.body && JSON.parse(options.body)]);
       if (path.endsWith('/agents')) return { agents: [{ id: 'agt_worker', role: 'worker', status: 'running' }] };
-      if (path.includes('/messages?limit=20')) return { messages: [{ id: 4, status: 'delivered', message_kind: 'task', text: '<script>private task</script>' }] };
+      if (path.includes('/messages?limit=20')) return { messages: [{ id: 4, status: 'delivered', message_kind: 'task', text: '<script>private task</script>', response_deadline_at: '2026-12-15T00:05:00Z', response_overdue: true }] };
       return {};
     },
   } };
@@ -104,6 +104,7 @@ test('agent inbox is owner-scoped, marks delivered messages read and renders bod
   assert.ok(calls.some(([path]) => path === '/api/agents/agt_worker/messages?limit=20'));
   const serialized = JSON.stringify(agentPane.children);
   assert.ok(serialized.includes('<script>private task</script>'));
+  assert.ok(serialized.includes('overdue 2026-12-15T00:05:00Z'));
   const source = fs.readFileSync(`${__dirname}/right-panel.js`, 'utf8');
   assert.match(source, /body.textContent = message.text/);
   assert.doesNotMatch(source, /body.innerHTML = message.text/);

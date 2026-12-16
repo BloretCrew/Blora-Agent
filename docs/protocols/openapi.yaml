@@ -23,20 +23,14 @@ paths:
     get:
       summary: Session projection
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       responses:
         "200": { description: Session }
   /api/sessions/{id}/run:
     post:
       summary: Start a run
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       requestBody:
         content:
           application/json:
@@ -47,7 +41,7 @@ paths:
                 prompt: { type: string }
                 permission_mode:
                   type: string
-                  enum: [default, acceptEdits, plan, bypassPermissions, ask, auto-edit, yolo]
+                  enum: [auto, default, acceptEdits, plan, bypassPermissions, ask, auto-edit, yolo]
                   description: Overrides auto_approve when present.
                 auto_approve: { type: boolean, description: Legacy; true means bypassPermissions. }
                 provider: { type: string }
@@ -59,40 +53,28 @@ paths:
     get:
       summary: SSE event stream
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       responses:
         "200": { description: text/event-stream }
   /api/sessions/{id}/export:
     get:
       summary: Canonical event log as JSON
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       responses:
         "200": { description: Event array }
   /api/sessions/{id}/cancel:
     post:
       summary: Cancel the in-flight run
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       responses:
         "200": { description: Cancelled }
   /api/agents/{id}/steer:
     post:
       summary: Queue a steering message for a running subagent
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       requestBody:
         required: true
         content:
@@ -103,39 +85,197 @@ paths:
               properties:
                 message: { type: string }
       responses:
-        "200": { description: Queued }
+        "200":
+          description: Steering message queued
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SteerResponse" }
   /api/agents/{id}/resume:
     post:
       summary: Resume a terminal subagent in its existing child session
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       requestBody:
+        required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [prompt]
-              properties:
-                prompt: { type: string }
-                auto_approve: { type: boolean }
-                confirmed: { type: boolean }
-                provider: { type: string }
-                model: { type: string }
+            schema: { $ref: "#/components/schemas/ResumeAgentRequest" }
       responses:
-        "200": { description: Resume scheduled }
+        "200":
+          description: Resume scheduled
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ResumeAgentResponse" }
+        "400": { description: Invalid prompt or bypass confirmation }
+        "403": { description: Access denied }
+        "404": { description: Agent not found }
+        "409": { description: Agent state or workspace conflict }
+        "429": { description: Concurrency limit exhausted }
+        "500": { description: Storage failure }
+        "503": { description: Daemon stopping }
+  /api/agents/{id}/follow-up:
+    post:
+      summary: Create or replay an idempotent follow-up task for a terminal subagent
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ResumeAgentRequest" }
+      responses:
+        "200":
+          description: Follow-up created or replayed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FollowUpAgentResponse" }
+        "400": { description: Invalid prompt, request key, or bypass confirmation }
+        "403": { description: Access denied }
+        "404": { description: Agent not found }
+        "409": { description: Request key conflict or state/workspace conflict }
+        "429": { description: Concurrency limit exhausted }
+        "500": { description: Storage failure }
+        "503": { description: Daemon stopping }
   /api/agents/{id}/cancel:
     post:
       summary: Cancel one subagent without stopping its parent run
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       responses:
-        "200": { description: Cancellation requested }
+        "200":
+          description: Cancellation outcome
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CancelAgentResponse" }
+  /api/sessions/{id}/agents:
+    get:
+      summary: Owner-scoped Agent roster
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [queued, running, completed, failed, cancelled, interrupted]
+        - in: query
+          name: include_descendants
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Agent roster
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentRosterResponse" }
+        "400": { description: Unsupported status filter }
+        "403": { description: Access denied }
+  /api/sessions/{id}/agent-activity:
+    get:
+      summary: Owner-scoped Agent and team lifecycle activity feed
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - { in: query, name: after_session_id, schema: { type: string } }
+        - { in: query, name: after_sequence, schema: { type: integer, format: int64 } }
+        - { in: query, name: after_timestamp, schema: { type: string, format: date-time } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: Activity page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentActivityResponse" }
+        "400": { description: Partial or invalid cursor }
+        "403": { description: Access denied }
+  /api/agents/{id}/messages:
+    get:
+      summary: List visible durable agent messages
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [pending, delivered, read, responded, rejected, failed]
+        - { in: query, name: after, schema: { type: integer, format: int64, minimum: 0 } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { in: query, name: sender_session_id, schema: { type: string } }
+      responses:
+        "200":
+          description: Agent message page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentMessagesResponse" }
+        "400": { description: Invalid status or after value }
+        "403": { description: Access denied }
+    post:
+      summary: Send a durable point-to-point agent message
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SendAgentMessageRequest" }
+      responses:
+        "200":
+          description: Message persisted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SendAgentMessageResponse" }
+        "400": { description: Invalid message payload }
+        "403": { description: Access denied or relationship not allowed }
+        "404": { description: Agent or session not found }
+        "409": { description: Target state or idempotency conflict }
+        "503": { description: Daemon stopping }
+  /api/agents/{id}/messages/{message_id}/read:
+    post:
+      summary: Mark a delivered agent message read
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - { in: path, name: message_id, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        "200":
+          description: Read receipt result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentMessageReadResponse" }
+  /api/agents/{id}/messages/{message_id}/respond:
+    post:
+      summary: Record a correlated response for an agent message
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - { in: path, name: message_id, required: true, schema: { type: integer, format: int64 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AgentMessageRespondRequest" }
+      responses:
+        "200":
+          description: Response result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentMessageRespondResponse" }
+        "403": { description: Not the recipient or dispatch revoked }
+        "404": { description: Message not found }
+        "409": { description: Response key conflict or terminal request state }
+  /api/teams/{id}/messages:
+    post:
+      summary: Broadcast a message to active team dispatches
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BroadcastTeamMessageRequest" }
+      responses:
+        "200":
+          description: Per-recipient broadcast outcomes
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BroadcastTeamMessageResponse" }
+        "403": { description: Caller is not the team leader session }
+        "404": { description: Team not found }
   /api/tasks:
     get:
       summary: List tasks
@@ -159,10 +299,7 @@ paths:
     get:
       summary: Read a workspace file
       parameters:
-        - in: query
-          name: path
-          required: true
-          schema: { type: string }
+        - { in: query, name: path, required: true, schema: { type: string } }
       responses:
         "200": { description: File contents }
   /api/artifacts:
@@ -174,42 +311,83 @@ paths:
     get:
       summary: List session goals
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       responses:
         "200": { description: Goals }
   /api/sessions/{id}/workflows:
     get:
       summary: List session workflows
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       responses:
         "200": { description: Workflows }
   /api/sessions/{id}/teams:
     get:
-      summary: List workspace teams
+      summary: List teams owned by this session
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       responses:
-        "200": { description: Teams }
+        "200":
+          description: Teams
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionTeamsResponse" }
   /api/teams/{id}/board:
     get:
       summary: Team columns and tasks
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       responses:
-        "200": { description: Board }
+        "200":
+          description: Board
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TeamBoardResponse" }
+        "403": { description: Team owner access denied }
+  /api/teams/{id}/tasks/{task}/move:
+    post:
+      summary: Move a team task to another column
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - { in: path, name: task, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MoveTeamTaskRequest" }
+      responses:
+        "200":
+          description: Updated task
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MoveTeamTaskResponse" }
+        "403": { description: Team owner access denied }
+  /api/teams/{id}/tasks/{task}/cancel:
+    post:
+      summary: Cancel a team task
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - { in: path, name: task, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Cancellation result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TeamTaskMutationResponse" }
+        "403": { description: Team owner access denied }
+  /api/teams/{id}/tasks/{task}/retry:
+    post:
+      summary: Retry a failed, interrupted, or cancelled team task
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - { in: path, name: task, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Retry result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TeamTaskRetryResponse" }
+        "403": { description: Team owner access denied }
   /api/sessions/{id}/processes:
     get:
       summary: List background jobs launched by this session only
@@ -246,44 +424,35 @@ paths:
         "200": { description: Processes }
   /api/mcp/servers:
     get:
-      summary: Configured MCP servers
+      summary: Configured MCP servers and aggregate tool count
       parameters:
-        - in: query
-          name: session
-          schema: { type: string }
+        - { in: query, name: session, schema: { type: string } }
       responses:
-        "200": { description: MCP server list and tool count }
-  /api/teams/{id}/tasks/{task}/move:
-    post:
-      summary: Move a team task to another column
+        "200":
+          description: MCP server statuses
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/McpServersResponse" }
+        "401": { description: Authenticated daemon requires a session }
+        "403": { description: Session access denied }
+  /api/mcp/metrics:
+    get:
+      summary: Workspace-scoped MCP, Agent message, and Agent run metrics
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
-        - in: path
-          name: task
-          required: true
-          schema: { type: string }
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [column_id]
-              properties:
-                column_id: { type: string }
+        - { in: query, name: session, schema: { type: string } }
       responses:
-        "200": { description: Updated task }
+        "200":
+          description: Aggregated metrics
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/McpMetricsResponse" }
+        "400": { description: Authenticated daemon requires a session }
+        "403": { description: Session access denied }
   /api/processes/{id}/kill:
     post:
       summary: Terminate a tracked background process
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       responses:
         "200": { description: Kill result }
         "400": { description: Unknown or already-exited process }
@@ -291,10 +460,7 @@ paths:
     post:
       summary: Update goal status or progress
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       requestBody:
         required: true
         content:
@@ -313,10 +479,7 @@ paths:
     get:
       summary: Read a tracked process log
       parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string }
+        - { in: path, name: id, required: true, schema: { type: string } }
       responses:
         "200": { description: Process output, capped at 64 KiB }
         "400": { description: Unknown process }
@@ -329,10 +492,407 @@ paths:
     get:
       summary: Blora Design assets
       parameters:
-        - in: path
-          name: path
-          required: true
-          schema: { type: string }
+        - { in: path, name: path, required: true, schema: { type: string } }
       responses:
         "200": { description: CSS or JS }
         "404": { description: Unknown asset }
+components:
+  schemas:
+    Agent:
+      type: object
+      required:
+        [agent_id, parent_session_id, child_session_id, workspace_path, role, status, depth,
+         duration_ms, input_tokens, output_tokens, tokens, turns, cancel_requested, owner_online,
+         team_dispatches, available_operations]
+      properties:
+        agent_id: { type: string }
+        parent_session_id: { type: string }
+        child_session_id: { type: string }
+        workspace_path: { type: string }
+        role: { type: string }
+        status:
+          type: string
+          enum: [queued, running, completed, failed, cancelled, interrupted]
+        summary: { type: string, nullable: true }
+        depth: { type: integer }
+        duration_ms: { type: integer, format: int64 }
+        input_tokens: { type: integer, format: int64 }
+        output_tokens: { type: integer, format: int64 }
+        tokens: { type: integer, format: int64 }
+        turns: { type: integer }
+        progress: { type: string, nullable: true }
+        cancel_requested: { type: boolean }
+        owner_online: { type: boolean }
+        team_dispatches:
+          type: array
+          items: { $ref: "#/components/schemas/AgentTeamDispatch" }
+        available_operations:
+          type: array
+          items: { type: string }
+    AgentTeamDispatch:
+      type: object
+      required: [team_id, task_id, status, attempt, max_attempts]
+      properties:
+        team_id: { type: string }
+        task_id: { type: string }
+        status:
+          type: string
+          enum: [backlog, ready, in_progress, review, blocked, done, failed, cancelled, interrupted]
+        attempt: { type: integer }
+        max_attempts: { type: integer }
+    AgentRosterResponse:
+      type: object
+      required: [session_id, include_descendants, status, agents]
+      properties:
+        session_id: { type: string }
+        include_descendants: { type: boolean }
+        status: { type: string, nullable: true }
+        agents:
+          type: array
+          items: { $ref: "#/components/schemas/Agent" }
+    AgentActivityItem:
+      type: object
+      required: [session_id, sequence, timestamp, type, summary, actor]
+      properties:
+        session_id: { type: string }
+        sequence: { type: integer, format: int64 }
+        timestamp: { type: string, format: date-time }
+        type: { type: string }
+        summary: { type: string }
+        actor: { type: string }
+    AgentActivityResponse:
+      type: object
+      required: [session_id, items, next_after, has_more]
+      properties:
+        session_id: { type: string }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AgentActivityItem" }
+        next_after:
+          oneOf:
+            - $ref: "#/components/schemas/AgentActivityCursor"
+            - type: object
+              nullable: true
+        has_more: { type: boolean }
+    AgentActivityCursor:
+      type: object
+      required: [session_id, sequence, timestamp]
+      properties:
+        session_id: { type: string }
+        sequence: { type: integer, format: int64 }
+        timestamp: { type: string, format: date-time }
+    InboxItem:
+      type: object
+      required:
+        [id, mode, text, attachments, client_message_id, status, wake_requested,
+         response_overdue]
+      properties:
+        id: { type: integer, format: int64 }
+        mode: { type: string, enum: [agent_message] }
+        text: { type: string }
+        attachments: { type: array, items: {} }
+        client_message_id: { type: string }
+        status:
+          type: string
+          enum: [pending, delivered, read, responded, rejected, failed]
+        created_at: { type: string, format: date-time, nullable: true }
+        sender_session_id: { type: string, nullable: true }
+        sender_agent_id: { type: string, nullable: true }
+        target_agent_id: { type: string, nullable: true }
+        message_team_id: { type: string, nullable: true }
+        wake_requested: { type: boolean }
+        message_kind: { type: string, nullable: true }
+        correlation_id: { type: string, nullable: true }
+        rejection_reason: { type: string, nullable: true }
+        response_deadline_at: { type: string, format: date-time, nullable: true }
+        response_overdue: { type: boolean }
+    AgentMessagesResponse:
+      type: object
+      required: [agent_id, messages, next_after, has_more]
+      properties:
+        agent_id: { type: string }
+        messages:
+          type: array
+          items: { $ref: "#/components/schemas/InboxItem" }
+        next_after: { type: integer, format: int64, nullable: true }
+        has_more: { type: boolean }
+    SendAgentMessageRequest:
+      type: object
+      required: [message, message_id]
+      properties:
+        sender_session_id: { type: string }
+        message: { type: string, maxLength: 20000 }
+        message_id: { type: string, minLength: 1, maxLength: 256 }
+        kind:
+          type: string
+          description: 1..64 bytes without control characters; known kinds are documented, unknown kinds are preserved.
+        correlation_id: { type: string, minLength: 1, maxLength: 256 }
+        delivery:
+          type: string
+          enum: [queue, wake]
+          default: queue
+    SendAgentMessageResponse:
+      type: object
+      required: [agent_id, message]
+      properties:
+        agent_id: { type: string }
+        message: { $ref: "#/components/schemas/InboxItem" }
+    AgentMessageReadResponse:
+      type: object
+      required: [agent_id, message_id, read]
+      properties:
+        agent_id: { type: string }
+        message_id: { type: integer, format: int64 }
+        read: { type: boolean }
+    AgentMessageRespondRequest:
+      type: object
+      required: [response_key]
+      properties:
+        response_key: { type: string, minLength: 1, maxLength: 256 }
+        message: { type: string, maxLength: 20000 }
+        reason: { type: string, maxLength: 2048 }
+      description: Exactly one of message or reason must be supplied.
+    AgentMessageRespondResponse:
+      type: object
+      required: [agent_id, message_id, recorded]
+      properties:
+        agent_id: { type: string }
+        message_id: { type: integer, format: int64 }
+        recorded: { type: boolean }
+    BroadcastTeamMessageRequest:
+      type: object
+      required: [sender_session_id, message, message_id]
+      properties:
+        sender_session_id: { type: string }
+        message: { type: string, maxLength: 20000 }
+        message_id: { type: string, minLength: 1, maxLength: 256 }
+        kind: { type: string }
+        correlation_id: { type: string, minLength: 1, maxLength: 256 }
+        delivery:
+          type: string
+          enum: [queue, wake]
+          default: queue
+    BroadcastTeamRecipient:
+      type: object
+      required: [agent_id, accepted]
+      properties:
+        agent_id: { type: string }
+        accepted: { type: boolean }
+        message_id: { type: integer, format: int64 }
+        status:
+          type: string
+          enum: [pending, delivered, read, responded, rejected, failed]
+        error: { type: string }
+    BroadcastTeamMessageResponse:
+      type: object
+      required: [team_id, recipients]
+      properties:
+        team_id: { type: string }
+        recipients:
+          type: array
+          items: { $ref: "#/components/schemas/BroadcastTeamRecipient" }
+    ResumeAgentRequest:
+      type: object
+      required: [prompt]
+      properties:
+        prompt: { type: string }
+        request_key: { type: string }
+        auto_approve: { type: boolean, default: false }
+        confirmed: { type: boolean, default: false }
+        provider: { type: string }
+        model: { type: string }
+    ResumeAgentResponse:
+      type: object
+      required: [agent_id, resumed, follow_up, task_id, run_id]
+      properties:
+        agent_id: { type: string }
+        resumed: { type: boolean }
+        follow_up: { type: boolean, enum: [false] }
+        task_id: { type: string, nullable: true, enum: [null] }
+        run_id: { type: string }
+    FollowUpAgentResponse:
+      type: object
+      required: [agent_id, resumed, follow_up, task_id, run_id]
+      properties:
+        agent_id: { type: string }
+        resumed: { type: boolean }
+        follow_up: { type: boolean, enum: [true] }
+        task_id: { type: string }
+        run_id: { type: string }
+        task_status:
+          type: string
+          enum: [running, completed, failed, cancelled, interrupted]
+    SteerResponse:
+      type: object
+      required: [queued, agent_id, message_id]
+      properties:
+        queued: { type: boolean }
+        agent_id: { type: string }
+        message_id: { type: string }
+    CancelAgentOutcome:
+      type: object
+      required: [status, cancel_requested]
+      properties:
+        status:
+          type: string
+          enum: [requested, already_requested, already_terminal]
+        cancel_requested: { type: boolean }
+    CancelAgentResponse:
+      type: object
+      required: [agent_id, outcome, owner_online]
+      properties:
+        agent_id: { type: string }
+        outcome: { $ref: "#/components/schemas/CancelAgentOutcome" }
+        owner_online: { type: boolean }
+    SessionTeam:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string, nullable: true }
+    SessionTeamsResponse:
+      type: object
+      required: [teams]
+      properties:
+        teams:
+          type: array
+          items: { $ref: "#/components/schemas/SessionTeam" }
+    TeamColumn:
+      type: object
+      required: [id, name, position, wip_limit]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        position: { type: integer }
+        wip_limit: { type: integer, nullable: true }
+    TeamTaskSummary:
+      type: object
+      required: [id, column_id, title, status, priority, assignee, attempt, max_attempts]
+      properties:
+        id: { type: string }
+        column_id: { type: string, nullable: true }
+        title: { type: string }
+        status:
+          type: string
+          enum: [backlog, ready, in_progress, review, blocked, done, failed, cancelled, interrupted]
+        priority: { type: integer }
+        assignee: { type: string, nullable: true }
+        attempt: { type: integer }
+        max_attempts: { type: integer }
+    TeamBoardResponse:
+      type: object
+      required: [columns, tasks]
+      properties:
+        columns:
+          type: array
+          items: { $ref: "#/components/schemas/TeamColumn" }
+        tasks:
+          type: array
+          items: { $ref: "#/components/schemas/TeamTaskSummary" }
+    MoveTeamTaskRequest:
+      type: object
+      required: [column_id]
+      properties:
+        column_id: { type: string }
+    MoveTeamTaskResponse:
+      type: object
+      required: [task]
+      properties:
+        task:
+          type: object
+          required: [id, column_id, title, status, priority]
+          properties:
+            id: { type: string }
+            column_id: { type: string, nullable: true }
+            title: { type: string }
+            status:
+              type: string
+              enum: [backlog, ready, in_progress, review, blocked, done, failed, cancelled, interrupted]
+            priority: { type: integer }
+    TeamTaskMutationResponse:
+      type: object
+      required: [task_id, cancelled]
+      properties:
+        task_id: { type: string }
+        cancelled: { type: boolean }
+    TeamTaskRetryResponse:
+      type: object
+      required: [task_id, queued]
+      properties:
+        task_id: { type: string }
+        queued: { type: boolean }
+    McpServerStatus:
+      type: object
+      required:
+        [name, transport, enabled, read_only, connected, tool_count, resource_count,
+         prompt_count, tools, resources, prompts]
+      properties:
+        name: { type: string }
+        transport: { type: string, enum: [stdio, http] }
+        enabled: { type: boolean }
+        read_only: { type: boolean }
+        connected: { type: boolean }
+        tool_count: { type: integer }
+        resource_count: { type: integer }
+        prompt_count: { type: integer }
+        tools: { type: array, items: { type: string } }
+        resources: { type: array, items: { type: string } }
+        prompts: { type: array, items: { type: string } }
+        error: { type: string, nullable: true }
+        diagnostic: { type: string }
+    McpServersResponse:
+      type: object
+      required: [servers, tools]
+      properties:
+        servers:
+          type: array
+          items: { $ref: "#/components/schemas/McpServerStatus" }
+        tools: { type: integer }
+    McpMetrics:
+      type: object
+      required:
+        [calls, failures, tool_result_failures, rpc_failures, transport_failures,
+         duration_total_ms, sse_reconnects, sse_messages, sse_dropped_messages,
+         sse_session_expirations, sse_transport_failures, sse_invalid_messages,
+         sse_oversized_messages]
+      properties:
+        calls: { type: integer, format: int64 }
+        failures: { type: integer, format: int64 }
+        tool_result_failures: { type: integer, format: int64 }
+        rpc_failures: { type: integer, format: int64 }
+        transport_failures: { type: integer, format: int64 }
+        duration_total_ms: { type: integer, format: int64 }
+        sse_reconnects: { type: integer, format: int64 }
+        sse_messages: { type: integer, format: int64 }
+        sse_dropped_messages: { type: integer, format: int64 }
+        sse_session_expirations: { type: integer, format: int64 }
+        sse_transport_failures: { type: integer, format: int64 }
+        sse_invalid_messages: { type: integer, format: int64 }
+        sse_oversized_messages: { type: integer, format: int64 }
+    AgentMessageMetrics:
+      type: object
+      required:
+        [queued, delivered, pending, failed, delivery_latency_total_ms,
+         delivery_latency_samples, delivery_retries]
+      properties:
+        queued: { type: integer, format: int64 }
+        delivered: { type: integer, format: int64 }
+        pending: { type: integer, format: int64 }
+        failed: { type: integer, format: int64 }
+        delivery_latency_total_ms: { type: integer, format: int64 }
+        delivery_latency_samples: { type: integer, format: int64 }
+        delivery_retries: { type: integer, format: int64 }
+    AgentRunMetrics:
+      type: object
+      required: [duration_total_ms, duration_samples]
+      properties:
+        duration_total_ms: { type: integer, format: int64 }
+        duration_samples: { type: integer, format: int64 }
+    McpMetricsResponse:
+      type: object
+      required: [mcp, agent_messages, agent_runs]
+      properties:
+        mcp: { $ref: "#/components/schemas/McpMetrics" }
+        agent_messages: { $ref: "#/components/schemas/AgentMessageMetrics" }
+        agent_runs: { $ref: "#/components/schemas/AgentRunMetrics" }

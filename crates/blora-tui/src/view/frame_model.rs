@@ -51,6 +51,7 @@ pub struct FrameModel<'a> {
     pub search: Option<&'a str>,
     pub hide_tools: bool,
     pub message_roles: bool,
+    pub reduce_motion: bool,
     pub scroll: usize,
     pub permission_mode: PermissionMode,
     pub model: &'a str,

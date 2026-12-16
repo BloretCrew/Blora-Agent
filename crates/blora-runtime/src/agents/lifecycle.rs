@@ -85,7 +85,20 @@ pub(super) fn run_child_cancellable(
     result
 }
 
-pub(super) fn launch_prepared(runtime: &Runtime, prepared: PreparedSubagent) -> Result<RunId> {
+enum WorkerLaunchState {
+    Pending,
+    Start,
+    Abort,
+}
+
+pub(super) fn launch_prepared_with<F>(
+    runtime: &Runtime,
+    prepared: PreparedSubagent,
+    before_start: F,
+) -> Result<RunId>
+where
+    F: FnOnce(&AgentId) -> Result<()>,
+{
     let mut workers = runtime
         .subagent_workers
         .lock()
@@ -96,24 +109,30 @@ pub(super) fn launch_prepared(runtime: &Runtime, prepared: PreparedSubagent) -> 
     let agent_id = prepared.agent_id.clone();
     let child_run = prepared.child_run.clone();
     let worker_runtime = runtime.for_background();
-    let registration =
-        std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let registration = std::sync::Arc::new((
+        std::sync::Mutex::new(WorkerLaunchState::Pending),
+        std::sync::Condvar::new(),
+    ));
     let launch = || {
         std::thread::Builder::new()
             .name(format!("blora-subagent-{agent_id}"))
             .spawn({
                 let registration = registration.clone();
                 move || {
-                    let (registered, wake) = &*registration;
-                    let mut registered = registered
+                    let (state, wake) = &*registration;
+                    let mut state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    while !*registered {
-                        registered = wake
-                            .wait(registered)
+                    while matches!(*state, WorkerLaunchState::Pending) {
+                        state = wake
+                            .wait(state)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
-                    drop(registered);
+                    let start = matches!(*state, WorkerLaunchState::Start);
+                    drop(state);
+                    if !start {
+                        return;
+                    }
                     let completed = Arc::new(AtomicBool::new(false));
                     let guard = CompletionGuard {
                         runtime: worker_runtime.clone(),
@@ -164,11 +183,22 @@ pub(super) fn launch_prepared(runtime: &Runtime, prepared: PreparedSubagent) -> 
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(previous);
     }
-    {
-        let (registered, wake) = &*registration;
-        *registered
+    if let Err(error) = before_start(&agent_id) {
+        let (state, wake) = &*registration;
+        *state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = WorkerLaunchState::Abort;
+        wake.notify_one();
+        if let Some(worker) = workers.remove(&agent_id) {
+            let _ = worker.join();
+        }
+        return Err(error);
+    }
+    {
+        let (state, wake) = &*registration;
+        *state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = WorkerLaunchState::Start;
         wake.notify_one();
     }
     Ok(child_run)
@@ -182,9 +212,32 @@ pub(super) fn spawn_background_cancellable(
     options: &RunOptions,
     cancel: &CancelToken,
 ) -> Result<String> {
+    spawn_background_cancellable_with(
+        runtime,
+        parent_session,
+        role,
+        prompt,
+        options,
+        cancel,
+        |_| Ok(()),
+    )
+}
+
+pub(super) fn spawn_background_cancellable_with<F>(
+    runtime: &Runtime,
+    parent_session: &blora_types::SessionId,
+    role: &str,
+    prompt: &str,
+    options: &RunOptions,
+    cancel: &CancelToken,
+    before_start: F,
+) -> Result<String>
+where
+    F: FnOnce(&AgentId) -> Result<()>,
+{
     let prepared = runtime.prepare_subagent(parent_session, role, prompt, options, cancel)?;
     let agent_id = prepared.agent_id.clone();
-    runtime.launch_background_subagent(prepared)?;
+    runtime.launch_background_subagent_with(prepared, before_start)?;
     Ok(agent_id.to_string())
 }
 
@@ -406,6 +459,7 @@ impl Runtime {
         status: Option<&str>,
         after: i64,
         limit: usize,
+        sender_session_id: Option<&blora_types::SessionId>,
     ) -> Result<Vec<blora_storage::InboxItem>> {
         if status.is_some_and(|status| {
             !matches!(
@@ -424,6 +478,7 @@ impl Runtime {
             status,
             after.max(0),
             limit.clamp(1, 101),
+            sender_session_id,
         )
     }
 }

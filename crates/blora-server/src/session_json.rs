@@ -57,6 +57,8 @@ pub(crate) struct SessionJson {
     pub(crate) pending_input: Option<blora_session::PendingInput>,
     pub(crate) recap: Option<blora_session::RecapView>,
     pub(crate) transcript: Vec<TranscriptJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) live_assistant_text: Option<String>,
     pub(crate) tasks: Vec<TaskJson>,
     pub(crate) subagents: Vec<SubagentJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,6 +186,7 @@ fn imagine_tool_text(group: &[&blora_session::TranscriptItem]) -> String {
 
 pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, ApiError> {
     let projection = state.runtime.show_session(id).map_err(ApiError::from)?;
+    let live_assistant_text = projection.live_assistant().map(str::to_owned);
     let session = projection
         .session
         .ok_or_else(|| ApiError("session missing".to_owned()))?;
@@ -303,6 +306,7 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
         compaction_count: projection.compaction_count,
         pending_input: projection.pending_input.clone(),
         recap: projection.recap.clone(),
+        live_assistant_text,
         transcript: {
             let items = projection.transcript;
             let mut out = Vec::new();

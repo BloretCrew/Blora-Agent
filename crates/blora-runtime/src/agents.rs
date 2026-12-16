@@ -888,6 +888,28 @@ impl Runtime {
         )
     }
 
+    pub(crate) fn spawn_subagent_background_with<F>(
+        &self,
+        parent_session: &SessionId,
+        role: &str,
+        prompt: &str,
+        options: &RunOptions,
+        before_start: F,
+    ) -> Result<String>
+    where
+        F: FnOnce(&AgentId) -> Result<()>,
+    {
+        lifecycle::spawn_background_cancellable_with(
+            self,
+            parent_session,
+            role,
+            prompt,
+            options,
+            &CancelToken::new(),
+            before_start,
+        )
+    }
+
     fn join_finished_subagents(&self) {
         let mut finished = {
             let mut workers = self
@@ -1219,7 +1241,18 @@ impl Runtime {
     }
 
     fn launch_background_subagent(&self, prepared: PreparedSubagent) -> Result<RunId> {
-        let launch = lifecycle::launch_prepared(self, prepared.clone());
+        self.launch_background_subagent_with(prepared, |_| Ok(()))
+    }
+
+    fn launch_background_subagent_with<F>(
+        &self,
+        prepared: PreparedSubagent,
+        before_start: F,
+    ) -> Result<RunId>
+    where
+        F: FnOnce(&AgentId) -> Result<()>,
+    {
+        let launch = lifecycle::launch_prepared_with(self, prepared.clone(), before_start);
         if let Err(error) = launch {
             let rollback = prepared.resume_previous.as_ref().map(|previous| {
                 self.store.restore_agent_after_resume_launch_failure(
@@ -1805,7 +1838,7 @@ impl Runtime {
         let sender_agent = self.store.agent_for_child_session(session_id)?;
         let relationship = self.agent_message_authorization(session_id, &agent)?;
         Ok(match relationship {
-            AgentMessageRelationship::ParentChild => Some((agent.parent_session_id.clone(), None)),
+            AgentMessageRelationship::ParentChild => Some((session_id.clone(), None)),
             AgentMessageRelationship::Sibling => {
                 sender_agent.map(|sender| (sender.child_session_id, None))
             }
@@ -2077,6 +2110,7 @@ impl Runtime {
             status,
             after.max(0),
             limit.clamp(1, 100),
+            None,
         )
     }
 
@@ -2152,8 +2186,25 @@ impl Runtime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn parse_agent_message_tool_id(value: &Value) -> Result<i64> {
+        let parsed = match value {
+            Value::Number(number) => number.as_i64(),
+            Value::String(text) => {
+                let text = text.trim();
+                if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                    None
+                } else {
+                    text.parse::<i64>().ok()
+                }
+            }
+            _ => None,
+        };
+        parsed
+            .filter(|id| *id > 0)
+            .ok_or_else(|| BloraError::Other("message_id must be a positive integer".to_owned()))
+    }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn agent_message_tool(
         &self,
         sender: &SessionId,
@@ -2165,10 +2216,18 @@ impl Runtime {
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("send");
-        if action == "respond" || action == "fail" {
-            let request_id = arguments
+        let message_id = if action == "send" {
+            None
+        } else {
+            arguments
                 .get("message_id")
-                .and_then(Value::as_i64)
+                .map(Self::parse_agent_message_tool_id)
+                .transpose()?
+        };
+        if action == "respond" || action == "fail" {
+            let request_id = message_id
+                .as_ref()
+                .copied()
                 .ok_or_else(|| BloraError::Other("response needs numeric message_id".to_owned()))?;
             let response = arguments.get("message").and_then(Value::as_str);
             let reason = arguments.get("reason").and_then(Value::as_str);
@@ -2210,20 +2269,10 @@ impl Runtime {
                     "read receipt must be issued by the message recipient".to_owned(),
                 ));
             }
-            let target = arguments
-                .get("target_agent_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    BloraError::Other("agent_message read needs target_agent_id".to_owned())
-                })
-                .and_then(AgentId::parse)?;
-            let message_id = arguments
-                .get("message_id")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| {
-                    BloraError::Other("agent_message read needs numeric message_id".to_owned())
-                })?;
-            return Ok(if self.mark_agent_message_read(&target, message_id)? {
+            let message_id = message_id.as_ref().copied().ok_or_else(|| {
+                BloraError::Other("agent_message read needs numeric message_id".to_owned())
+            })?;
+            return Ok(if self.mark_agent_message_read(&recipient, message_id)? {
                 format!("message {message_id} marked read")
             } else {
                 format!("message {message_id} is not awaiting a read receipt")
@@ -2246,6 +2295,9 @@ impl Runtime {
         let key = arguments
             .get("message_id")
             .and_then(Value::as_str)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_owned())
             .ok_or_else(|| BloraError::Other("agent_message needs message_id".to_owned()))?;
         let delivery = arguments
             .get("delivery")
@@ -2259,7 +2311,7 @@ impl Runtime {
         let item = self.send_structured_agent_message(
             sender,
             &target,
-            key,
+            &key,
             kind,
             correlation_id,
             message,
@@ -2439,6 +2491,7 @@ fn admission_error(admission: AgentAdmission, global_max: u32) -> BloraError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn insert_message_test_agent(
         runtime: &Runtime,
@@ -2494,7 +2547,7 @@ mod tests {
                 column_id: None,
                 title: "message authorization task".to_owned(),
                 description: None,
-                status: "in_progress".to_owned(),
+                status: "ready".to_owned(),
                 priority: 0,
                 assignee_agent_id: None,
                 depends_on_json: None,
@@ -2506,6 +2559,7 @@ mod tests {
                 completed_at: None,
             })
             .unwrap();
+        runtime.store.claim_team_task(&task_id, None, None).unwrap();
         runtime
             .store
             .record_team_task_dispatch(&task_id, &agent.id)
@@ -2684,6 +2738,178 @@ mod tests {
             &CancelToken::new(),
         );
         assert!(matches!(result, Err(BloraError::Other(message)) if message.contains("256")));
+    }
+
+    #[test]
+    fn agent_message_tool_accepts_numeric_and_decimal_string_message_ids() {
+        assert_eq!(Runtime::parse_agent_message_tool_id(&json!(7)).unwrap(), 7);
+        assert_eq!(
+            Runtime::parse_agent_message_tool_id(&json!("7")).unwrap(),
+            7
+        );
+        assert_eq!(
+            Runtime::parse_agent_message_tool_id(&json!(" 7 ")).unwrap(),
+            7
+        );
+        for invalid in [
+            json!(""),
+            json!("7abc"),
+            json!(0),
+            json!(-1),
+            json!("99999999999999999999"),
+        ] {
+            assert!(
+                Runtime::parse_agent_message_tool_id(&invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_message_tool_read_respond_and_fail_use_real_message_ids() {
+        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+        let parent = runtime
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: workspace_path.clone(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let sender = insert_message_test_agent(&runtime, &parent, &workspace_path, "running");
+        let responder = insert_message_test_agent(&runtime, &parent, &workspace_path, "running");
+        let options = RunOptions::default();
+        let cancel = CancelToken::new();
+
+        let read_request = runtime
+            .send_structured_agent_message(
+                &sender.child_session_id,
+                &responder.id,
+                "tool-read-request",
+                "task",
+                Some("tool-read-correlation"),
+                "read this request",
+                "queue",
+                &options,
+                &cancel,
+            )
+            .unwrap();
+        runtime
+            .record_agent_message_delivered(
+                read_request.id,
+                &sender.child_session_id,
+                &responder.id,
+            )
+            .unwrap();
+        let read_result = runtime
+            .agent_message_tool(
+                &responder.child_session_id,
+                &json!({
+                    "action": "read",
+                    "target_agent_id": responder.id,
+                    "message_id": read_request.id
+                }),
+                &options,
+                &cancel,
+            )
+            .unwrap();
+        assert!(read_result.contains("marked read"));
+        assert_eq!(
+            runtime
+                .get_agent_message(read_request.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "read"
+        );
+
+        let respond_request = runtime
+            .send_structured_agent_message(
+                &sender.child_session_id,
+                &responder.id,
+                "tool-respond-request",
+                "task",
+                Some("tool-respond-correlation"),
+                "respond to this request",
+                "queue",
+                &options,
+                &cancel,
+            )
+            .unwrap();
+        runtime
+            .record_agent_message_delivered(
+                respond_request.id,
+                &sender.child_session_id,
+                &responder.id,
+            )
+            .unwrap();
+        let respond_result = runtime
+            .agent_message_tool(
+                &responder.child_session_id,
+                &json!({
+                    "action": "respond",
+                    "message_id": respond_request.id.to_string(),
+                    "message": "completed via tool",
+                    "response_key": "tool-response-key"
+                }),
+                &options,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(respond_result, "response recorded");
+        assert_eq!(
+            runtime
+                .get_agent_message(respond_request.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "responded"
+        );
+
+        let fail_request = runtime
+            .send_structured_agent_message(
+                &sender.child_session_id,
+                &responder.id,
+                "tool-fail-request",
+                "task",
+                Some("tool-fail-correlation"),
+                "fail this request",
+                "queue",
+                &options,
+                &cancel,
+            )
+            .unwrap();
+        runtime
+            .record_agent_message_delivered(
+                fail_request.id,
+                &sender.child_session_id,
+                &responder.id,
+            )
+            .unwrap();
+        let fail_result = runtime
+            .agent_message_tool(
+                &responder.child_session_id,
+                &json!({
+                    "action": "fail",
+                    "message_id": fail_request.id,
+                    "reason": "worker cannot complete",
+                    "response_key": "tool-fail-key"
+                }),
+                &options,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(fail_result, "response recorded");
+        assert_eq!(
+            runtime
+                .get_agent_message(fail_request.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
     }
 
     #[test]
@@ -3358,6 +3584,10 @@ mod tests {
             .unwrap();
         runtime
             .store
+            .set_team_task_status(&sender_task, "review", None, None, None, None)
+            .unwrap();
+        runtime
+            .store
             .set_team_task_status(&sender_task, "done", None, None, None, None)
             .unwrap();
         assert!(
@@ -3434,11 +3664,23 @@ mod tests {
 
         runtime
             .store
+            .set_team_task_status(&sender_task, "review", None, None, None, None)
+            .unwrap();
+        runtime
+            .store
             .set_team_task_status(&sender_task, "done", None, None, None, None)
             .unwrap();
         assert!(
             runtime
-                .visible_agent_messages(&target.id, &[], std::slice::from_ref(&team), None, 0, 10,)
+                .visible_agent_messages(
+                    &target.id,
+                    &[],
+                    std::slice::from_ref(&team),
+                    None,
+                    0,
+                    10,
+                    None
+                )
                 .unwrap()
                 .is_empty()
         );
@@ -3469,6 +3711,10 @@ mod tests {
 
         // The direct sibling endpoint remains available even when the target's
         // team dispatch ends. Team broadcasts only address active dispatches.
+        runtime
+            .store
+            .set_team_task_status(&target_task, "review", None, None, None, None)
+            .unwrap();
         runtime
             .store
             .set_team_task_status(&target_task, "done", None, None, None, None)

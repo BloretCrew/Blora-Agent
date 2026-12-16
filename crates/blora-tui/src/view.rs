@@ -4,6 +4,7 @@
 //! Frame layout: open canvas, focused composer, dim chrome.
 
 mod composer;
+mod content_animation;
 mod context_dialog;
 pub(crate) use composer::visible_input;
 pub(super) use composer::{
@@ -43,6 +44,7 @@ pub(super) use layers::{
 };
 use layout_helpers::{catalog_window_offset, paint_prompt_block};
 pub use mode_dialog::{MODE_OPTIONS, ModeMenu, ModeOption};
+pub(super) use transcript::render_transcript;
 mod overlay;
 mod overlay_layout;
 #[cfg(test)]
@@ -92,11 +94,13 @@ pub(super) use tool_dialog::{render_tool_detail_dialog, render_tool_dialog};
 #[cfg(test)]
 use transcript::transcript_lines;
 pub(crate) use transcript::{
-    TranscriptCache, composer_placeholder, highlight_selection, is_error_summary,
-    plain_transcript_lines, render_transcript, role_block_lines, spinner_line, toggle_reasoning,
-    tool_summary_hit_rows, transcript_window, welcome_lines,
+    AssistantBlock, RevealState, TranscriptCache, assistant_body_column, assistant_body_start_line,
+    composer_placeholder, conceal_line_consume, highlight_selection, is_error_summary,
+    plain_transcript_lines, role_block_lines, toggle_reasoning, transcript_window,
 };
 use transcript::{highlight_spans, workspace_status};
+#[cfg(test)]
+use transcript::{tool_summary_hit_rows, welcome_lines};
 
 use std::path::Path;
 
@@ -155,8 +159,11 @@ pub fn draw(
 pub use hit::{AddProviderAction, ConnectAction, HintAction, Hit};
 pub(super) use modal_layer::render_layer;
 
-/// Render each live window before caching only its uncomposited rectangle.
+#[cfg(test)]
 pub use animated::draw_animated;
+/// Render each live window before caching only its uncomposited rectangle.
+pub use animated::{draw_animated_with_content, draw_animated_with_content_and_exit_confirm};
+pub(crate) use content_animation::ContentAnimation;
 
 #[cfg(test)]
 mod tests {
@@ -164,6 +171,12 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    fn reasoning_toggle_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     #[test]
     fn welcome_adapts_to_small_and_large_canvases() {
@@ -311,6 +324,7 @@ mod tests {
 
     #[test]
     fn question_bar_reasoning_fold_and_compaction_badge() {
+        let _guard = reasoning_toggle_test_lock();
         let projection = question_projection();
         assert!(projection.pending_input.is_some());
         let mut model = FrameModel {
@@ -361,6 +375,7 @@ mod tests {
             running: true,
             tick: 0,
             pointer: None,
+            reduce_motion: false,
             text_selection: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -508,6 +523,7 @@ mod tests {
                 running: false,
                 tick: 0,
                 pointer: None,
+                reduce_motion: false,
                 text_selection: None,
             };
             let mut cache = TranscriptCache::default();
@@ -593,6 +609,7 @@ mod tests {
             running: false,
             tick: 0,
             pointer: None,
+            reduce_motion: false,
             text_selection: None,
         };
         let mut projection = SessionProjection::new();
@@ -724,6 +741,7 @@ mod tests {
             running: false,
             tick: 0,
             pointer: None,
+            reduce_motion: false,
             text_selection: None,
         };
         for (width, height) in [(20, 10), (24, 10), (36, 12), (40, 24), (100, 30)] {
@@ -1397,6 +1415,7 @@ mod tests {
             running: false,
             tick: 0,
             pointer: None,
+            reduce_motion: false,
             text_selection: None,
         }
     }
@@ -1667,6 +1686,7 @@ mod tests {
             running: false,
             tick: 0,
             pointer: None,
+            reduce_motion: false,
             text_selection: None,
         };
         for (width, height) in [(20, 10), (24, 10), (32, 12), (40, 14), (60, 16), (80, 18)] {
@@ -2507,6 +2527,7 @@ mod tests {
 
     #[test]
     fn reasoning_and_tools_fold_into_one_activity_line() {
+        let _guard = reasoning_toggle_test_lock();
         let mut projection = SessionProjection::new();
         projection.transcript.push(TranscriptItem::Reasoning {
             text: "先看看项目结构".to_owned(),
@@ -3569,6 +3590,7 @@ mod tests {
             running: false,
             tick: 0,
             pointer: None,
+            reduce_motion: false,
             text_selection: None,
         };
         let commands = slash::matches("/");
@@ -4048,6 +4070,7 @@ mod dialog_layer_tests {
             running: false,
             tick: 0,
             pointer: None,
+            reduce_motion: false,
             text_selection: None,
         };
         for (width, height) in [(120, 40), (40, 12)] {

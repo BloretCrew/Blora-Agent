@@ -4,10 +4,9 @@
 use super::{
     recovery::RecoveryState,
     sessions::{ViewerSessionRow, list_sessions_with_previews},
-    view::{interrupted_run_notice, session_projection_lines},
+    view::interrupted_run_notice,
 };
 use crate::daemon_client::{DaemonClient, RunReceipt, RunRequestStatus};
-use ratatui::prelude::Line;
 
 pub(super) fn query_status(
     client: &DaemonClient,
@@ -45,20 +44,20 @@ pub(super) fn apply_manual_status(
 pub(super) struct FinishedRunUpdate {
     pub(super) message: String,
     pub(super) sessions: Option<Vec<ViewerSessionRow>>,
-    pub(super) transcript: Option<Vec<Line<'static>>>,
+    pub(super) snapshot: Option<crate::daemon_client::SessionSnapshot>,
     pub(super) redraw: bool,
 }
 
-pub(super) fn apply_finished_run(
+pub(super) fn apply_finished_run_to_feed(
     update: FinishedRunUpdate,
     sessions: &mut Vec<ViewerSessionRow>,
-    transcript: &mut Vec<Line<'static>>,
+    feed: &mut super::recovery::EventFeed,
 ) -> String {
     if let Some(next_sessions) = update.sessions {
         *sessions = next_sessions;
     }
-    if let Some(next_transcript) = update.transcript {
-        *transcript = next_transcript;
+    if let Some(snapshot) = update.snapshot {
+        feed.merge_snapshot_transcript(&snapshot);
     }
     update.message
 }
@@ -69,7 +68,7 @@ pub(super) fn finish_run(
     request_id: String,
     status: RunRequestStatus,
     session_id: Option<&str>,
-    width: usize,
+    _width: usize,
 ) -> FinishedRunUpdate {
     let interrupted = status.status == "interrupted";
     let mut message = format!("Run {request_id}: {}", status.status);
@@ -83,13 +82,11 @@ pub(super) fn finish_run(
         }
     }
     let sessions = list_sessions_with_previews(client).ok();
-    let transcript = session_id
-        .and_then(|id| client.show_session(id).ok())
-        .map(|snapshot| session_projection_lines(&snapshot, width));
+    let snapshot = session_id.and_then(|id| client.show_session(id).ok());
     FinishedRunUpdate {
         message,
         sessions,
-        transcript,
+        snapshot,
         redraw: true,
     }
 }
@@ -101,34 +98,26 @@ pub(super) enum MonitorUpdate {
     Failed(String),
 }
 
-pub(super) fn apply_monitor_update(
-    update: MonitorUpdate,
-    sessions: &mut Vec<ViewerSessionRow>,
-    transcript: &mut Vec<Line<'static>>,
-) -> (Option<String>, bool) {
-    match update {
-        MonitorUpdate::None | MonitorUpdate::Pending => (None, false),
-        MonitorUpdate::Failed(error) => (Some(format!("读取 run 状态失败：{error}")), false),
-        MonitorUpdate::Changed(update) => {
-            let redraw = update.redraw;
-            (
-                Some(apply_finished_run(update, sessions, transcript)),
-                redraw,
-            )
-        }
-    }
-}
-
 pub(super) fn apply_monitor_transition(
     update: MonitorUpdate,
     sessions: &mut Vec<ViewerSessionRow>,
-    transcript: &mut Vec<Line<'static>>,
+    feed: &mut super::recovery::EventFeed,
     message: &mut String,
     redraw: &mut bool,
 ) {
-    if let (Some(next_message), needs_redraw) = apply_monitor_update(update, sessions, transcript) {
-        *redraw |= needs_redraw || *message != next_message;
-        *message = next_message;
+    match update {
+        MonitorUpdate::None | MonitorUpdate::Pending => {}
+        MonitorUpdate::Failed(error) => {
+            let next_message = format!("读取 run 状态失败：{error}");
+            *redraw |= *message != next_message;
+            *message = next_message;
+        }
+        MonitorUpdate::Changed(update) => {
+            let update_redraw = update.redraw;
+            let next_message = apply_finished_run_to_feed(update, sessions, feed);
+            *redraw |= update_redraw || *message != next_message;
+            *message = next_message;
+        }
     }
 }
 use std::time::{Duration, Instant};
@@ -247,12 +236,11 @@ impl PendingRun {
 #[cfg(test)]
 mod tests {
     use super::{
-        FinishedRunUpdate, MonitorUpdate, RunMonitor, apply_finished_run, apply_manual_status,
+        FinishedRunUpdate, MonitorUpdate, RunMonitor, apply_manual_status,
         apply_monitor_transition, apply_status_to_recovery, is_terminal_status,
     };
     use crate::daemon_client::RunRequestStatus;
     use crate::daemon_ui::recovery::RecoveryState;
-    use ratatui::prelude::Line;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -275,13 +263,13 @@ mod tests {
     #[test]
     fn monitor_transition_commits_message_and_redraw_projection() {
         let mut sessions = Vec::new();
-        let mut transcript = Vec::new();
+        let mut feed = super::super::recovery::EventFeed::default();
         let mut message = "current".to_owned();
         let mut redraw = false;
         apply_monitor_transition(
             MonitorUpdate::Failed("offline".to_owned()),
             &mut sessions,
-            &mut transcript,
+            &mut feed,
             &mut message,
             &mut redraw,
         );
@@ -293,7 +281,7 @@ mod tests {
         apply_monitor_transition(
             MonitorUpdate::Pending,
             &mut sessions,
-            &mut transcript,
+            &mut feed,
             &mut message,
             &mut redraw,
         );
@@ -367,33 +355,59 @@ mod tests {
     #[test]
     fn finished_run_apply_commits_available_refreshes_and_preserves_failed_ones() {
         let mut sessions = Vec::new();
-        let mut transcript = vec![Line::raw("old")];
-        let message = apply_finished_run(
+        let mut feed = super::super::recovery::EventFeed::default();
+        let snapshot = crate::daemon_client::SessionSnapshot {
+            id: "ses_one".to_owned(),
+            title: None,
+            workspace_path: "/workspace".to_owned(),
+            mode: "code".to_owned(),
+            status: "active".to_owned(),
+            last_sequence: 1,
+            run_status: Some("succeeded".to_owned()),
+            interrupted_request_id: None,
+            recovery_replacement_request_id: None,
+            transcript: vec![crate::daemon_client::SessionTranscriptItem {
+                kind: "assistant.message".to_owned(),
+                text: "new".to_owned(),
+                details: None,
+            }],
+            live_assistant_text: None,
+            pending_input: None,
+        };
+        let message = super::apply_finished_run_to_feed(
             FinishedRunUpdate {
                 message: "Run request: succeeded".to_owned(),
                 sessions: None,
-                transcript: Some(vec![Line::raw("new")]),
+                snapshot: Some(snapshot),
                 redraw: true,
             },
             &mut sessions,
-            &mut transcript,
+            &mut feed,
         );
         assert_eq!(message, "Run request: succeeded");
         assert!(sessions.is_empty());
-        assert_eq!(transcript, vec![Line::raw("new")]);
+        assert!(
+            feed.lines
+                .iter()
+                .any(|line| line.to_string().contains("new"))
+        );
 
-        let message = apply_finished_run(
+        let message = super::apply_finished_run_to_feed(
             FinishedRunUpdate {
                 message: "Run request: failed".to_owned(),
                 sessions: None,
-                transcript: None,
+                snapshot: None,
                 redraw: false,
             },
             &mut sessions,
-            &mut transcript,
+            &mut feed,
         );
         assert_eq!(message, "Run request: failed");
-        assert_eq!(transcript, vec![Line::raw("new")]);
+        assert!(
+            feed.lines
+                .iter()
+                .any(|line| line.to_string().contains("new"))
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! single-server compatibility fallback.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 use blora_model::ToolDeclaration;
 use blora_types::{BloraError, Result};
 use serde::Deserialize;
+use serde::de::{self, MapAccess, Visitor};
 use serde_json::{Value, json};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -80,11 +82,67 @@ pub struct McpServerConfig {
     pub headers: BTreeMap<String, String>,
 }
 
+#[derive(Default)]
+struct ServersSeed(BTreeMap<String, McpServerConfig>);
+
+impl<'de> Deserialize<'de> for ServersSeed {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_unique_servers(deserializer).map(Self)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct McpConfigFile {
+struct RawMcpConfigFile {
     #[serde(default)]
-    servers: BTreeMap<String, McpServerConfig>,
+    servers: Option<ServersSeed>,
+}
+
+fn parse_mcp_config(text: &str) -> std::result::Result<BTreeMap<String, McpServerConfig>, String> {
+    let raw: RawMcpConfigFile = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    Ok(raw.servers.unwrap_or_default().0)
+}
+
+fn duplicate_server_key(key: &str) -> String {
+    format!("duplicate MCP server name: {key}")
+}
+
+fn deserialize_unique_servers<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, McpServerConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ServersVisitor;
+
+    impl<'de> Visitor<'de> for ServersVisitor {
+        type Value = BTreeMap<String, McpServerConfig>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of MCP server names")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut servers = BTreeMap::new();
+            let mut seen = HashSet::new();
+            while let Some(name) = map.next_key::<String>()? {
+                if !seen.insert(name.clone()) {
+                    return Err(de::Error::custom(duplicate_server_key(&name)));
+                }
+                let config = map.next_value::<McpServerConfig>()?;
+                servers.insert(name, config);
+            }
+            Ok(servers)
+        }
+    }
+
+    deserializer.deserialize_map(ServersVisitor)
 }
 
 struct McpServer {
@@ -93,12 +151,24 @@ struct McpServer {
     client: Mutex<Option<McpClient>>,
     config_error: Option<String>,
     metrics: Arc<McpMetrics>,
+    leases: Mutex<usize>,
 }
 
 #[derive(Clone, Default)]
 pub struct McpManager {
     servers: Arc<Vec<Arc<McpServer>>>,
     metrics: Arc<McpMetrics>,
+    leases: Arc<Mutex<usize>>,
+}
+
+pub struct McpLease {
+    manager: McpManager,
+}
+
+impl Drop for McpLease {
+    fn drop(&mut self) {
+        self.manager.release_lease();
+    }
 }
 
 #[derive(Debug, Default)]
@@ -143,6 +213,11 @@ pub struct McpServerStatus {
     pub read_only: bool,
     pub connected: bool,
     pub tool_count: usize,
+    pub resource_count: usize,
+    pub prompt_count: usize,
+    pub tools: Vec<String>,
+    pub resources: Vec<String>,
+    pub prompts: Vec<String>,
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
@@ -153,6 +228,13 @@ struct McpToolInfo {
     name: String,
     description: String,
     parameters: Value,
+}
+
+#[derive(Clone, Debug)]
+struct McpCatalog {
+    tools: Vec<McpToolInfo>,
+    resources: Vec<String>,
+    prompts: Vec<String>,
 }
 
 impl McpManager {
@@ -226,38 +308,49 @@ impl McpManager {
                     tracing::warn!("invalid MCP config at {}: {error}", path.display());
                     let status_error = if error.kind() == std::io::ErrorKind::InvalidInput {
                         "MCP configuration path must use regular files and non-symlink directories"
+                            .to_owned()
                     } else {
-                        "MCP configuration file is unreadable"
+                        "MCP configuration file is unreadable".to_owned()
                     };
                     configs.insert(
                         format!("config-{}", configs.len() + 1),
-                        (McpServerConfig::default(), Some(status_error.to_owned())),
+                        (McpServerConfig::default(), Some(status_error)),
                     );
                     continue;
                 }
             };
-            let file = match serde_json::from_str::<McpConfigFile>(&text) {
-                Ok(file) => file,
+            let file = match parse_mcp_config(&text) {
+                Ok(servers) => servers,
                 Err(error) => {
                     tracing::warn!("invalid MCP config at {}: {error}", path.display());
                     configs.insert(
                         format!("config-{}", configs.len() + 1),
                         (
                             McpServerConfig::default(),
-                            Some("MCP configuration file is not valid JSON or has unsupported fields".to_owned()),
+                            Some(format!(
+                                "MCP configuration file is not valid JSON or has unsupported fields at {}: {}",
+                                path.display(),
+                                sanitize_status_error(&error)
+                            )),
                         ),
                     );
                     continue;
                 }
             };
             let mut invalid_servers = BTreeMap::new();
-            for (name, config) in &file.servers {
+            for (name, config) in &file {
                 if let Err(error) = config.validate(name) {
                     tracing::warn!("invalid MCP server {name} in {}: {error}", path.display());
-                    invalid_servers.insert(name.clone(), error);
+                    invalid_servers.insert(
+                        name.clone(),
+                        format!(
+                            "MCP configuration file {} field servers.{name}: {error}",
+                            path.display()
+                        ),
+                    );
                 }
             }
-            for (name, config) in file.servers {
+            for (name, config) in file {
                 if configs.contains_key(&name) {
                     continue;
                 }
@@ -295,12 +388,63 @@ impl McpManager {
                 client: Mutex::new(None),
                 config_error,
                 metrics: Arc::new(McpMetrics::default()),
+                leases: Mutex::new(0),
             }));
         }
         (!servers.is_empty()).then_some(Self {
             servers: Arc::new(servers),
             metrics: Arc::new(McpMetrics::default()),
+            leases: Arc::new(Mutex::new(0)),
         })
+    }
+
+    #[must_use]
+    pub fn acquire(&self) -> McpLease {
+        *self
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        for server in self.servers.iter() {
+            *server
+                .leases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        }
+        McpLease {
+            manager: self.clone(),
+        }
+    }
+
+    pub fn release_all_connections(&self) {
+        for server in self.servers.iter() {
+            let _ = server.reset_client();
+        }
+    }
+
+    fn release_lease(&self) {
+        let mut leases = self
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *leases = leases.saturating_sub(1);
+        for server in self.servers.iter() {
+            let mut server_leases = server
+                .leases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *server_leases = server_leases.saturating_sub(1);
+            if *server_leases == 0 {
+                let _ = server.reset_client();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_leases(&self) -> usize {
+        *self
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[must_use]
@@ -315,12 +459,14 @@ impl McpManager {
         self.servers
             .iter()
             .map(|server| {
-                let (connected, tool_count, error) = if let Some(error) = &server.config_error {
-                    (false, 0, Some(error.clone()))
+                let (connected, catalog, error) = if let Some(error) = &server.config_error {
+                    (false, None, Some(error.clone()))
                 } else {
-                    match server.with_client(|client| client.list_tools()) {
-                        Ok(tools) => (true, tools.len(), None),
-                        Err(error) => (false, 0, Some(sanitize_status_error(&error.to_string()))),
+                    match server.with_client(|client| client.catalog()) {
+                        Ok(catalog) => (true, Some(catalog), None),
+                        Err(error) => {
+                            (false, None, Some(sanitize_status_error(&error.to_string())))
+                        }
                     }
                 };
                 McpServerStatus {
@@ -329,7 +475,20 @@ impl McpManager {
                     enabled: server.config.enabled.unwrap_or(true),
                     read_only: server.config.read_only,
                     connected,
-                    tool_count,
+                    tool_count: catalog.as_ref().map_or(0, |catalog| catalog.tools.len()),
+                    resource_count: catalog
+                        .as_ref()
+                        .map_or(0, |catalog| catalog.resources.len()),
+                    prompt_count: catalog.as_ref().map_or(0, |catalog| catalog.prompts.len()),
+                    tools: catalog.as_ref().map_or_else(Vec::new, |catalog| {
+                        catalog.tools.iter().map(|tool| tool.name.clone()).collect()
+                    }),
+                    resources: catalog
+                        .as_ref()
+                        .map_or_else(Vec::new, |catalog| catalog.resources.clone()),
+                    prompts: catalog
+                        .as_ref()
+                        .map_or_else(Vec::new, |catalog| catalog.prompts.clone()),
                     error,
                     diagnostic: server
                         .client
@@ -465,15 +624,26 @@ impl McpManager {
     }
 
     pub fn call(&self, name: &str, arguments: &Value) -> Result<String> {
-        let started = Instant::now();
         let (server_name, tool) = self.split_tool_name(name)?;
         let server = self.server(&server_name)?;
-        let result = server.with_client(|client| client.call_tool(&tool, arguments));
+        self.run_request(server, |client| client.call_tool(&tool, arguments))
+    }
+
+    fn run_request<T>(
+        &self,
+        server: &McpServer,
+        action: impl Fn(&mut McpClient) -> Result<T>,
+    ) -> Result<T> {
+        let started = Instant::now();
+        let result = server.with_client(action);
         self.metrics.calls.fetch_add(1, Ordering::Relaxed);
         if result.is_err() {
             self.metrics.failures.fetch_add(1, Ordering::Relaxed);
-            let error = result.as_ref().unwrap_err();
-            let message = error.to_string();
+            let message = result
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_default();
             let counter = if message.starts_with("MCP tool ") && message.ends_with(" failed") {
                 &self.metrics.tool_result_failures
             } else if message.starts_with("MCP JSON-RPC request failed")
@@ -489,38 +659,35 @@ impl McpManager {
             started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
         );
-        if is_mcp_connection_closed(&result) {
-            server.reset_client()?;
-        }
         result
     }
 
     pub fn list_resources(&self, server: Option<&str>) -> Result<String> {
         let mut out = Vec::new();
         for entry in self.selected(server)? {
-            let resources = entry.with_client(|client| client.list_resources())?;
+            let resources = self.run_request(entry, |client| client.list_resources())?;
             out.push(format!("[{}]\n{}", entry.name, resources));
         }
         Ok(out.join("\n\n"))
     }
 
     pub fn read_resource(&self, server: &str, uri: &str) -> Result<String> {
-        self.server(server)?
-            .with_client(|client| client.read_resource(uri))
+        let server = self.server(server)?;
+        self.run_request(server, |client| client.read_resource(uri))
     }
 
     pub fn list_prompts(&self, server: Option<&str>) -> Result<String> {
         let mut out = Vec::new();
         for entry in self.selected(server)? {
-            let prompts = entry.with_client(|client| client.list_prompts())?;
+            let prompts = self.run_request(entry, |client| client.list_prompts())?;
             out.push(format!("[{}]\n{}", entry.name, prompts));
         }
         Ok(out.join("\n\n"))
     }
 
     pub fn get_prompt(&self, server: &str, name: &str, arguments: &Value) -> Result<String> {
-        self.server(server)?
-            .with_client(|client| client.get_prompt(name, arguments))
+        let server = self.server(server)?;
+        self.run_request(server, |client| client.get_prompt(name, arguments))
     }
 
     fn server(&self, name: &str) -> Result<&McpServer> {
@@ -558,16 +725,43 @@ impl McpManager {
 
 fn sanitize_status_error(error: &str) -> String {
     let mut sanitized = error.to_owned();
-    for marker in ["Bearer ", "token=", "api_key=", "password="] {
-        if let Some(start) = sanitized.find(marker) {
+    let markers = [
+        "Bearer ",
+        "token=",
+        "api_key=",
+        "password=",
+        "secret=",
+        "authorization=",
+        "access_token=",
+        "client_secret=",
+    ];
+    for marker in markers {
+        let mut search_start = 0;
+        while let Some(relative) = sanitized[search_start..].find(marker) {
+            let start = search_start + relative;
             let value_start = start + marker.len();
             let end = sanitized[value_start..]
                 .find(|character: char| {
-                    character.is_whitespace() || character == ',' || character == ';'
+                    character.is_whitespace()
+                        || matches!(character, ',' | ';' | '&' | '"' | '\'' | ')' | ']' | '}')
                 })
                 .map(|offset| value_start + offset)
                 .unwrap_or(sanitized.len());
-            sanitized.replace_range(value_start..end, "[redacted]");
+            if end > value_start {
+                sanitized.replace_range(value_start..end, "[redacted]");
+                search_start = value_start + "[redacted]".len();
+            } else {
+                search_start = value_start;
+            }
+        }
+    }
+    if let Some(start) = sanitized.find("://") {
+        let authority_start = start + 3;
+        let authority_end = sanitized[authority_start..]
+            .find(|character: char| character == '/' || character.is_whitespace())
+            .map_or(sanitized.len(), |offset| authority_start + offset);
+        if let Some(at) = sanitized[authority_start..authority_end].rfind('@') {
+            sanitized.replace_range(authority_start..authority_start + at, "[redacted]");
         }
     }
     sanitized
@@ -582,19 +776,22 @@ impl McpServer {
         if guard.is_none() {
             *guard = Some(McpClient::connect(&self.config, Arc::clone(&self.metrics))?);
         }
-        let result = action(guard.as_mut().expect("client initialized"));
-        let session_expired = matches!(
-            &result,
+        let initial = action(guard.as_mut().expect("client initialized"));
+        if matches!(
+            &initial,
             Err(BloraError::Other(message)) if message.contains("MCP session expired")
-        );
-        if session_expired {
+        ) {
             *guard = Some(McpClient::connect(&self.config, Arc::clone(&self.metrics))?);
-            return action(guard.as_mut().expect("client reinitialized"));
+            let retry = action(guard.as_mut().expect("client reinitialized"));
+            if is_mcp_connection_closed(&retry) {
+                *guard = None;
+            }
+            return retry;
         }
-        if is_mcp_connection_closed(&result) {
+        if is_mcp_connection_closed(&initial) {
             *guard = None;
         }
-        result
+        initial
     }
 
     fn reset_client(&self) -> Result<()> {
@@ -604,6 +801,14 @@ impl McpServer {
             .map_err(|_| BloraError::Other("MCP client lock poisoned".to_owned()))?;
         *guard = None;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn is_connected(&self) -> bool {
+        self.client
+            .lock()
+            .ok()
+            .is_some_and(|client| client.is_some())
     }
 }
 
@@ -980,6 +1185,29 @@ impl McpClient {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    fn catalog(&mut self) -> Result<McpCatalog> {
+        let tools = self.list_tools()?;
+        let resources = self
+            .list_resources()?
+            .lines()
+            .filter(|line| *line != "(no resources)")
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_owned)
+            .collect();
+        let prompts = self
+            .list_prompts()?
+            .lines()
+            .filter(|line| *line != "(no prompts)")
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_owned)
+            .collect();
+        Ok(McpCatalog {
+            tools,
+            resources,
+            prompts,
+        })
     }
 
     fn call_tool(&mut self, name: &str, arguments: &Value) -> Result<String> {
@@ -2374,8 +2602,10 @@ mod tests {
                 client: Mutex::new(None),
                 config_error: None,
                 metrics: Arc::new(McpMetrics::default()),
+                leases: Mutex::new(0),
             })]),
             metrics: Arc::new(McpMetrics::default()),
+            leases: Arc::new(Mutex::new(0)),
         };
         let http_error = manager
             .call(
@@ -2480,8 +2710,10 @@ mod tests {
                 client: Mutex::new(None),
                 config_error: None,
                 metrics: Arc::new(McpMetrics::default()),
+                leases: Mutex::new(0),
             })]),
             metrics: Arc::new(McpMetrics::default()),
+            leases: Arc::new(Mutex::new(0)),
         };
         assert!(
             manager
@@ -2604,8 +2836,10 @@ mod tests {
                 client: Mutex::new(None),
                 config_error: None,
                 metrics: Arc::new(McpMetrics::default()),
+                leases: Mutex::new(0),
             })]),
             metrics: Arc::new(McpMetrics::default()),
+            leases: Arc::new(Mutex::new(0)),
         };
         assert!(
             manager
@@ -2811,8 +3045,10 @@ mod tests {
                 client: Mutex::new(None),
                 config_error: None,
                 metrics: Arc::new(McpMetrics::default()),
+                leases: Mutex::new(0),
             })]),
             metrics: Arc::new(McpMetrics::default()),
+            leases: Arc::new(Mutex::new(0)),
         };
         let content_error = manager
             .call(
@@ -2899,6 +3135,8 @@ mod tests {
                 .unwrap()
                 .contains("Hello, Ada!")
         );
+        assert_eq!(manager.metrics().calls, 6);
+        assert_eq!(manager.metrics().failures, 1);
     }
 
     #[test]
@@ -2932,7 +3170,9 @@ mod tests {
                 client: Mutex::new(None),
                 metrics: Arc::new(McpMetrics::default()),
                 config_error: None,
+                leases: Mutex::new(0),
             })]),
+            leases: Arc::new(Mutex::new(0)),
         };
 
         let first = manager.call("mcp__crashing__echo", &json!({"text": "first"}));
@@ -2980,7 +3220,9 @@ mod tests {
                 client: Mutex::new(None),
                 metrics: Arc::new(McpMetrics::default()),
                 config_error: None,
+                leases: Mutex::new(0),
             })]),
+            leases: Arc::new(Mutex::new(0)),
         };
 
         let first = manager.call("mcp__slow__echo", &json!({"text": "first"}));
@@ -3019,7 +3261,9 @@ mod tests {
                 client: Mutex::new(None),
                 metrics: Arc::new(McpMetrics::default()),
                 config_error: None,
+                leases: Mutex::new(0),
             })]),
+            leases: Arc::new(Mutex::new(0)),
         };
         assert_eq!(
             manager
@@ -3062,7 +3306,9 @@ mod tests {
                 client: Mutex::new(None),
                 metrics: Arc::new(McpMetrics::default()),
                 config_error: None,
+                leases: Mutex::new(0),
             })]),
+            leases: Arc::new(Mutex::new(0)),
         };
         assert!(
             manager
@@ -3099,7 +3345,9 @@ mod tests {
                 client: Mutex::new(None),
                 metrics: Arc::new(McpMetrics::default()),
                 config_error: None,
+                leases: Mutex::new(0),
             })]),
+            leases: Arc::new(Mutex::new(0)),
         };
         let pid = {
             let server = manager.server("sleepy").unwrap();
@@ -3305,7 +3553,9 @@ mod tests {
                 client: Mutex::new(None),
                 metrics: Arc::new(McpMetrics::default()),
                 config_error: None,
+                leases: Mutex::new(0),
             })]),
+            leases: Arc::new(Mutex::new(0)),
         };
         assert!(manager.server_tool_is_explicitly_read_only("mcp__query__echo"));
         assert!(!manager.server_tool_is_explicitly_read_only("mcp__query__missing"));
@@ -3313,13 +3563,16 @@ mod tests {
 
     #[test]
     fn tool_effects_are_exact_and_unknown_tools_default_to_write() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
         let manager = McpManager {
             metrics: Arc::new(McpMetrics::default()),
             servers: Arc::new(vec![Arc::new(McpServer {
                 name: "remote".to_owned(),
                 config: McpServerConfig {
+                    command: Some("python3".to_owned()),
+                    args: vec![script.display().to_string()],
                     effects: BTreeMap::from([
-                        ("lookup".to_owned(), McpToolEffect::Read),
+                        ("echo".to_owned(), McpToolEffect::Read),
                         ("publish".to_owned(), McpToolEffect::External),
                     ]),
                     ..McpServerConfig::default()
@@ -3327,9 +3580,11 @@ mod tests {
                 client: Mutex::new(None),
                 metrics: Arc::new(McpMetrics::default()),
                 config_error: None,
+                leases: Mutex::new(0),
             })]),
+            leases: Arc::new(Mutex::new(0)),
         };
-        assert!(manager.server_tool_is_read_only("mcp__remote__lookup"));
+        assert!(manager.server_tool_is_read_only("mcp__remote__echo"));
         assert!(!manager.server_tool_is_read_only("mcp__remote__publish"));
         assert!(!manager.server_tool_is_read_only("mcp__remote__unknown"));
     }
@@ -3344,7 +3599,9 @@ mod tests {
                 client: Mutex::new(None),
                 metrics: Arc::new(McpMetrics::default()),
                 config_error: None,
+                leases: Mutex::new(0),
             })]),
+            leases: Arc::new(Mutex::new(0)),
         };
         let (server, tool) = manager.split_tool_name("mcp__github__list_issues").unwrap();
         assert_eq!(server, "github");
@@ -3367,7 +3624,9 @@ mod tests {
                 client: Mutex::new(None),
                 metrics: Arc::new(McpMetrics::default()),
                 config_error: None,
+                leases: Mutex::new(0),
             })]),
+            leases: Arc::new(Mutex::new(0)),
         };
         assert_eq!(
             manager.tool_policy("mcp__remote__write"),
@@ -3381,5 +3640,52 @@ mod tests {
             manager.tool_policy("mcp__remote__missing"),
             McpToolPolicy::Ask
         );
+    }
+
+    #[test]
+    fn run_lease_releases_connections_only_when_the_last_run_finishes() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+        let config = McpServerConfig {
+            command: Some("python3".to_owned()),
+            args: vec![script.display().to_string()],
+            ..McpServerConfig::default()
+        };
+        let manager = McpManager {
+            servers: Arc::new(vec![Arc::new(McpServer {
+                name: "leased".to_owned(),
+                config,
+                client: Mutex::new(None),
+                config_error: None,
+                metrics: Arc::new(McpMetrics::default()),
+                leases: Mutex::new(0),
+            })]),
+            metrics: Arc::new(McpMetrics::default()),
+            leases: Arc::new(Mutex::new(0)),
+        };
+        let first = manager.acquire();
+        let second = manager.acquire();
+        let server = &manager.servers[0];
+        assert!(
+            manager
+                .call("mcp__leased__echo", &json!({"text": "connected"}))
+                .is_ok()
+        );
+        assert!(server.is_connected());
+        drop(first);
+        assert!(server.is_connected());
+        drop(second);
+        assert!(!server.is_connected());
+        assert_eq!(manager.active_leases(), 0);
+    }
+
+    #[test]
+    fn status_errors_redact_repeated_headers_urls_and_queries() {
+        let error = sanitize_status_error(
+            "https://user:pass@example.test:8443/mcp token=one api_key=two&secret=three authorization=four",
+        );
+        for secret in ["user:pass", "one", "two", "three", "four"] {
+            assert!(!error.contains(secret), "{error}");
+        }
+        assert!(error.contains("[redacted]@example.test:8443"));
     }
 }

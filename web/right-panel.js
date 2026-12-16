@@ -735,7 +735,10 @@
               const row = document.createElement('article');
               row.className = 'ba-dialog__card';
               const meta = document.createElement('small');
-              meta.textContent = `${message.message_kind || 'text'} · ${message.status}`;
+              const deadline = message.response_deadline_at
+                ? ` · ${message.response_overdue ? 'overdue' : 'deadline'} ${message.response_deadline_at}`
+                : '';
+              meta.textContent = `${message.message_kind || 'text'} · ${message.status}${deadline}`;
               const body = document.createElement('p');
               body.textContent = message.text || '';
               row.append(meta, body);

@@ -46,6 +46,19 @@ impl RuntimeStore for InMemoryStore {
     ) -> Result<bool> {
         self.inner.claim_team_task(id, assignee, column_id)
     }
+    fn claim_team_task_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        assignee: Option<&str>,
+        column_id: Option<&str>,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        self.inner
+            .claim_team_task_with_event(id, assignee, column_id, event)
+    }
+    fn restore_unclaimed_team_task(&self, id: &blora_types::TeamTaskId) -> Result<bool> {
+        self.inner.restore_unclaimed_team_task(id)
+    }
     fn record_team_task_dispatch(
         &self,
         id: &blora_types::TeamTaskId,
@@ -237,6 +250,7 @@ impl RuntimeStore for InMemoryStore {
         status: Option<&str>,
         after: i64,
         limit: usize,
+        sender_session_id: Option<&SessionId>,
     ) -> Result<Vec<InboxItem>> {
         self.inner.list_visible_agent_messages(
             agent,
@@ -245,6 +259,7 @@ impl RuntimeStore for InMemoryStore {
             status,
             after,
             limit,
+            sender_session_id,
         )
     }
     fn insert_agent_message(
@@ -417,6 +432,13 @@ impl RuntimeStore for InMemoryStore {
     fn delete_team_task(&self, id: &blora_types::TeamTaskId) -> Result<bool> {
         self.inner.delete_team_task(id)
     }
+    fn delete_team_task_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        self.inner.delete_team_task_with_event(id, event)
+    }
     fn delete_workflow(&self, id: &blora_types::WorkflowId) -> Result<bool> {
         self.inner.delete_workflow(id)
     }
@@ -575,6 +597,13 @@ impl RuntimeStore for InMemoryStore {
     }
     fn insert_team_task(&self, task: &TeamTaskRecord) -> Result<()> {
         self.inner.insert_team_task(task)
+    }
+    fn insert_team_task_with_event(
+        &self,
+        task: &TeamTaskRecord,
+        event: NewEvent,
+    ) -> Result<EventEnvelope> {
+        self.inner.insert_team_task_with_event(task, event)
     }
     fn insert_workflow(&self, workflow: &WorkflowRecord) -> Result<()> {
         self.inner.insert_workflow(workflow)

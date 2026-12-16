@@ -16,6 +16,7 @@ pub(super) struct RunSetup {
 
 pub(super) struct RunResources<'a> {
     pub(super) mcp: Option<crate::mcp::McpManager>,
+    pub(super) _mcp_lease: Option<crate::mcp::McpLease>,
     pub(super) plugins: Vec<crate::plugins::PluginSpec>,
     pub(super) tool_catalog: super::tool_lifecycle::RunToolCatalog,
     pub(super) tools: Vec<ToolDeclaration>,
@@ -35,10 +36,15 @@ impl Runtime {
     ) -> RunResources<'a> {
         let imagine = mode == Mode::Imagine;
         let plan_mode = permission_mode == PermissionMode::Plan;
-        let mcp = if self.config.features.mcp && !options.internal {
+        let (mcp, mcp_lease) = if self.config.features.mcp && !options.internal {
             self.mcp_manager(std::path::Path::new(exec_root))
+                .map(|manager| {
+                    let lease = manager.acquire();
+                    (Some(manager), Some(lease))
+                })
+                .unwrap_or((None, None))
         } else {
-            None
+            (None, None)
         };
         let plugins = if options.internal {
             Vec::new()
@@ -68,6 +74,7 @@ impl Runtime {
         );
         RunResources {
             mcp,
+            _mcp_lease: mcp_lease,
             plugins,
             tool_catalog,
             tools,

@@ -157,6 +157,7 @@ pub(super) fn render(
                         model,
                         theme: &theme,
                         focused: panel.focused,
+                        reduce_motion: panel.reduce_motion,
                     },
                 );
                 panel.controls.borrow_mut().extend(rendered.controls);

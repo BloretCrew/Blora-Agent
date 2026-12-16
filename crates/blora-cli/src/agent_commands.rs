@@ -1,5 +1,4 @@
-use blora_runtime::{RunOptions, Runtime};
-use blora_types::{AgentId, SessionId};
+use blora_types::AgentId;
 use clap::Subcommand;
 
 #[derive(Debug, Subcommand)]
@@ -26,7 +25,7 @@ pub(crate) enum AgentCommands {
         text: String,
         #[arg(long)]
         from: String,
-        #[arg(long, default_value = "queue", value_parser = ["queue", "wake"]) ]
+        #[arg(long, default_value = "queue", value_parser = ["queue", "wake"])]
         delivery: String,
         #[arg(long)]
         message_id: Option<String>,
@@ -59,17 +58,17 @@ pub(crate) enum AgentCommands {
     },
 }
 
-pub(super) fn dispatch(
-    runtime: &Runtime,
+pub(crate) fn dispatch(
+    client: &blora_tui::daemon_client::DaemonClient,
     command: AgentCommands,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         AgentCommands::List { session } => {
-            let parent = SessionId::parse(&session)?;
-            for agent in runtime.list_subagents(&parent)? {
+            let agents = client.list_agent_details(&session)?;
+            for agent in agents {
                 println!(
-                    "{}  {}  {}  shared workspace  {}",
-                    agent.id,
+                    "{}  {}  {}  {}",
+                    agent.agent_id,
                     agent.role,
                     agent.status,
                     agent.summary.as_deref().unwrap_or("-")
@@ -77,23 +76,26 @@ pub(super) fn dispatch(
             }
         }
         AgentCommands::Steer { id, message } => {
-            let id = AgentId::parse(&id)?;
-            runtime.steer_subagent(&id, &message)?;
-            println!("queued for {id}");
+            let response = client.steer_agent(&id, &message)?;
+            println!("queued for {}", response.agent_id);
         }
         AgentCommands::Cancel { id } => {
-            let id = AgentId::parse(&id)?;
-            runtime.cancel_subagent(&id)?;
-            println!("cancel requested for {id}");
+            let response = client.cancel_agent(&id)?;
+            if response.cancel_requested() {
+                println!("cancel requested for {id}");
+            } else if response.terminal() {
+                println!("agent {id} is already terminal");
+            } else {
+                return Err(format!("agent {id} did not accept cancellation").into());
+            }
         }
         AgentCommands::Resume { id, prompt, yes } => {
             let agent_id = AgentId::parse(&id)?;
-            let options = RunOptions {
-                auto_approve: yes,
-                ..RunOptions::default()
-            };
-            let resumed = runtime.resume_subagent(&agent_id, &prompt, &options)?;
-            println!("resumed {resumed}");
+            let response = client.resume_agent_with_permission(agent_id.as_str(), &prompt, yes)?;
+            let run = response
+                .run_id
+                .ok_or("daemon did not return a resumed run id")?;
+            println!("resumed {run}");
         }
         AgentCommands::Message {
             id,
@@ -103,18 +105,20 @@ pub(super) fn dispatch(
             message_id,
         } => {
             let agent_id = AgentId::parse(&id)?;
-            let sender = SessionId::parse(&from)?;
+            let sender = blora_types::SessionId::parse(&from)?;
             let key = message_id.unwrap_or_else(|| blora_types::EventId::generate().to_string());
-            let item = runtime.send_agent_message(
-                &sender,
-                &agent_id,
+            let response = client.send_agent_message(
+                agent_id.as_str(),
+                sender.as_str(),
                 &key,
                 &text,
                 &delivery,
-                &RunOptions::default(),
-                &blora_types::CancelToken::new(),
             )?;
-            println!("message {} {} ({})", item.id, item.status, key);
+            println!(
+                "message {} {} ({key})",
+                response["message_id"].as_i64().unwrap_or_default(),
+                response["status"].as_str().unwrap_or("queued")
+            );
         }
         AgentCommands::Messages {
             id,
@@ -125,16 +129,22 @@ pub(super) fn dispatch(
             show_body,
         } => {
             let agent_id = AgentId::parse(&id)?;
-            let sender = SessionId::parse(&from)?;
-            for item in runtime.agent_messages_for_session(
-                &agent_id,
-                &sender,
-                status.as_deref(),
+            let sender = blora_types::SessionId::parse(&from)?;
+            let items = client.agent_inbox_filtered(
+                agent_id.as_str(),
                 after,
                 limit,
-            )? {
+                status.as_deref(),
+                Some(sender.as_str()),
+            )?;
+            for item in items.messages {
                 if show_body {
-                    println!("{}  {}  {}", item.id, item.status, item.text);
+                    println!(
+                        "{}  {}  {}",
+                        item.id,
+                        item.status,
+                        item.text.as_deref().unwrap_or("")
+                    );
                 } else {
                     println!(
                         "{}  {}  {}",
@@ -152,17 +162,18 @@ pub(super) fn dispatch(
             yes,
         } => {
             let agent_id = AgentId::parse(&id)?;
-            let key = request_key.unwrap_or_else(|| blora_types::EventId::generate().to_string());
-            let options = RunOptions {
-                auto_approve: yes,
-                ..RunOptions::default()
-            };
-            let (task, run) =
-                runtime.follow_up_subagent_with_task(&agent_id, &prompt, &key, &options)?;
-            println!("task {task} run {run} request_key {key}");
+            let response =
+                client.follow_up_agent(agent_id.as_str(), &prompt, request_key.as_deref(), yes)?;
+            let task = response
+                .task_id
+                .ok_or("daemon did not return a follow-up task id")?;
+            let run = response
+                .run_id
+                .ok_or("daemon did not return a follow-up run id")?;
+            println!("task {task} run {run}");
         }
         AgentCommands::TeamBoard { .. } => {
-            return Err("agent team-board requires the authenticated daemon API".into());
+            unreachable!("team board is dispatched via DaemonClient")
         }
     }
     Ok(())

@@ -8,6 +8,7 @@ pub(in crate::right_panel) fn handle_event(
     chat: &mut SideChat,
     event: &Event,
     runtime: Option<&Runtime>,
+    main_permission: blora_policy::PermissionMode,
 ) -> bool {
     if let Event::Key(key) = event
         && !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
@@ -38,17 +39,26 @@ pub(in crate::right_panel) fn handle_event(
             chat.slash_selected = chat.slash_selected.saturating_sub(1);
         }
         Event::Key(key) if crate::slash::is_open(&chat.draft) && key.code == KeyCode::Down => {
-            let count = crate::slash::matches(&chat.draft).len();
+            let count = crate::slash::matches(&chat.draft)
+                .iter()
+                .filter(|command| side_slash_supported(command.name))
+                .count();
             if count > 0 {
                 chat.slash_selected = (chat.slash_selected + 1).min(count - 1);
             }
         }
         Event::Key(key) if crate::slash::is_open(&chat.draft) && key.code == KeyCode::Tab => {
-            if let Some(command) = crate::slash::matches(&chat.draft).get(chat.slash_selected) {
+            if let Some(command) = crate::slash::matches(&chat.draft)
+                .into_iter()
+                .filter(|command| side_slash_supported(command.name))
+                .nth(chat.slash_selected)
+            {
                 chat.draft = crate::slash::complete(command);
                 chat.cursor = chat.draft.len();
                 chat.slash_selected = 0;
                 chat.slash_notice = None;
+            } else {
+                chat.slash_selected = 0;
             }
         }
         Event::Key(key) if key.code == KeyCode::Esc && crate::slash::is_open(&chat.draft) => {
@@ -57,7 +67,10 @@ pub(in crate::right_panel) fn handle_event(
             chat.slash_dismissed = true;
         }
         Event::Key(key) if key.code == KeyCode::Enter && crate::slash::is_open(&chat.draft) => {
-            let hits = crate::slash::matches(&chat.draft);
+            let hits: Vec<_> = crate::slash::matches(&chat.draft)
+                .into_iter()
+                .filter(|command| side_slash_supported(command.name))
+                .collect();
             if let Some(command) = hits.get(chat.slash_selected) {
                 if crate::slash::needs_args(command) {
                     chat.draft = crate::slash::complete(command);
@@ -65,7 +78,19 @@ pub(in crate::right_panel) fn handle_event(
                     chat.slash_selected = 0;
                 } else {
                     match runtime {
-                        Some(runtime) => chat.run_command(runtime, &format!("/{}", command.name)),
+                        Some(runtime) => {
+                            if let Some(plan) =
+                                crate::slash_commands::permission_command_plan(command.name, "")
+                            {
+                                apply_permission_plan(chat, plan, main_permission);
+                            } else {
+                                chat.run_command(
+                                    runtime,
+                                    &format!("/{}", command.name),
+                                    main_permission,
+                                );
+                            }
+                        }
                         None => daemon_command_notice(chat),
                     }
                 }
@@ -74,8 +99,19 @@ pub(in crate::right_panel) fn handle_event(
             }
         }
         Event::Key(key) if key.code == KeyCode::Enter && chat.draft.starts_with('/') => {
+            let command = chat.draft.clone();
             match runtime {
-                Some(runtime) => chat.run_command(runtime, &chat.draft.clone()),
+                Some(runtime) => {
+                    let (name, args) = crate::split_slash(&command);
+                    if let Some(plan) = crate::slash_commands::permission_command_plan(name, args) {
+                        apply_permission_plan(chat, plan, main_permission);
+                        chat.draft.clear();
+                        chat.cursor = 0;
+                        chat.history.invalidate();
+                    } else {
+                        chat.run_command(runtime, &command, main_permission);
+                    }
+                }
                 None => daemon_command_notice(chat),
             }
         }
@@ -92,12 +128,61 @@ pub(in crate::right_panel) fn handle_event(
     true
 }
 
+fn apply_permission_plan(
+    chat: &mut SideChat,
+    plan: crate::slash_commands::PermissionCommandPlan,
+    main_permission: blora_policy::PermissionMode,
+) {
+    let current = chat.permission(main_permission);
+    chat.slash_notice = Some(match plan {
+        crate::slash_commands::PermissionCommandPlan::Query => {
+            crate::slash_commands::permission_summary(current)
+        }
+        crate::slash_commands::PermissionCommandPlan::Message(message) => message,
+        crate::slash_commands::PermissionCommandPlan::Set(next) => {
+            chat.set_permission(next, main_permission);
+            if next == blora_policy::PermissionMode::Yolo
+                && current != blora_policy::PermissionMode::Yolo
+            {
+                crate::traffic_controls::bypass_warning(next)
+            } else {
+                crate::i18n::permission_changed(next)
+            }
+        }
+    });
+}
+
 fn paste_clipboard(chat: &mut SideChat) {
     insert_pasted_text(chat, &String::new());
 }
 
 fn daemon_command_notice(chat: &mut SideChat) {
     chat.slash_notice = Some("daemon 模式暂不支持侧聊命令".to_owned());
+}
+
+fn side_slash_supported(name: &str) -> bool {
+    matches!(
+        name,
+        "id" | "status"
+            | "context"
+            | "compact"
+            | "checkpoint"
+            | "cancel"
+            | "resume"
+            | "archive"
+            | "usage"
+            | "approvals"
+            | "steer"
+            | "mode"
+            | "yes"
+            | "no"
+            | "auto"
+            | "plan"
+            | "permissions"
+            | "permission"
+            | "policy"
+            | "settings"
+    )
 }
 
 fn insert_pasted_text(chat: &mut SideChat, text: &str) {

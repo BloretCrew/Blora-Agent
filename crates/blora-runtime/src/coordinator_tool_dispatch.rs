@@ -41,7 +41,7 @@ impl Runtime {
         nudge: bool,
     ) -> Result<()> {
         let Some((backend, arguments)) = self.prepare_tool_dispatch(
-            session_id, run_id, turn_id, backend, call, options, cancel, mode,
+            session_id, run_id, turn_id, backend, call, options, cancel, mode, mcp,
         )?
         else {
             return Ok(());

@@ -33,29 +33,62 @@ use exit::{apply_exit_key_result, handle_exit_key};
 use state::session_is_busy;
 pub(crate) use state::{AgentDetailsRefresh, AgentDetailsSource, refresh_agent_details};
 use state::{ExitDecision, LeaseRenewal, exit_confirmation_decision, renew_lease_if_due};
+use view::draw_page_with_content;
+#[cfg(test)]
+use view::event_display_line;
 #[cfg(test)]
 use view::run_request_notice;
-use view::{draw_page, event_display_line};
 
 pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error::Error>> {
     let _terminal_session = TerminalSession::enter_daemon()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut ui = Coordinator::load(&client)?;
+    let mut animation = crate::view::ContentAnimation::default();
+    let mut reduce_motion = client
+        .tui_preferences()
+        .map(|preferences| preferences.reduce_motion)
+        .unwrap_or(false);
+    let mut last_preferences_refresh = Instant::now();
     loop {
-        if let Some(view) = ui.next_frame() {
-            terminal.draw(|frame| draw_page(frame, &view))?;
-        }
+        let now = Instant::now();
         let width = terminal_width(&terminal);
-        ui.tick(&client, Instant::now(), width);
-        if !event::poll(ui.poll_delay())? {
+        if now.saturating_duration_since(last_preferences_refresh)
+            >= std::time::Duration::from_secs(1)
+        {
+            last_preferences_refresh = now;
+            if let Ok(preferences) = client.tui_preferences() {
+                reduce_motion = preferences.reduce_motion;
+            }
+        }
+        ui.set_layout(width, reduce_motion);
+        if let Some(view) = ui.next_frame() {
+            terminal.draw(|frame| {
+                draw_page_with_content(frame, &view, Some(&mut animation), reduce_motion, now)
+            })?;
+        }
+        let animating = animation.active(now) || ui.reveal_active(now);
+        ui.tick(&client, now, width);
+        let animating = animating || animation.active(now) || ui.reveal_active(now);
+        if animating || ui.needs_redraw() {
+            ui.request_redraw();
+        }
+        if !event::poll(ui.poll_delay(animating))? {
             continue;
         }
         if let EventOutcome::ExitRequested(key) =
             ui.handle_event(&client, event::read()?, || terminal_width(&terminal))
         {
             let (lease, message) = ui.exit_context();
-            let result =
-                handle_exit_key(key, &client, lease, &mut terminal, message, Instant::now())?;
+            let result = handle_exit_key(
+                key,
+                &client,
+                lease,
+                &mut terminal,
+                &mut animation,
+                message,
+                reduce_motion,
+                Instant::now(),
+            )?;
             if apply_exit_key_result(result, message) {
                 break;
             }

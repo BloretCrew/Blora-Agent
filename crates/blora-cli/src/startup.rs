@@ -108,12 +108,14 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", usage_commands::summary(&home, session.as_deref())?);
             Ok(())
         }
-        Some(Commands::Agent {
-            command: agent_commands::AgentCommands::TeamBoard { session, command },
-        }) => {
+        Some(Commands::Agent { command }) => {
             let home = resolve_home(cli.home.as_deref())?;
             let client = daemon::connect_required(&home)?;
-            agent_commands::dispatch_team_board(&client, &session, &command)
+            if let agent_commands::AgentCommands::TeamBoard { session, command } = &command {
+                agent_commands::dispatch_team_board(&client, session, command)
+            } else {
+                agent_commands::dispatch(&client, command)
+            }
         }
         Some(other) => {
             if let Commands::Session { command } = &other {

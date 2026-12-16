@@ -15,6 +15,7 @@ pub struct SessionDisplaySnapshot {
     pub mode: String,
     pub last_sequence: u64,
     pub transcript: Vec<DisplayTranscriptItem>,
+    pub live_assistant: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,20 +80,125 @@ impl SessionDisplaySnapshot {
             mode: snapshot.mode.clone(),
             last_sequence: snapshot.last_sequence,
             transcript,
+            live_assistant: snapshot.live_assistant_text.clone(),
         }
     }
 
     pub fn transcript_ratatui_lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-        let display_items = self.transcript.iter().map(|item| match item {
-            DisplayTranscriptItem::User(text) => crate::conversation::DisplayMessage::User(text),
-            DisplayTranscriptItem::Assistant(text) => {
-                crate::conversation::DisplayMessage::Assistant(text)
-            }
-            other => crate::conversation::DisplayMessage::Notice(format_display_item(other)),
-        });
-        crate::conversation::display_message_lines(display_items, width, theme)
+        let (lines, _) = self.transcript_lines_and_metadata(width, theme, None);
+        lines
     }
 
+    pub(crate) fn transcript_ratatui_lines_with_metadata(
+        &self,
+        width: usize,
+        theme: &Theme,
+    ) -> (Vec<Line<'static>>, Vec<crate::view::AssistantBlock>) {
+        self.transcript_lines_and_metadata(width, theme, None)
+    }
+
+    fn transcript_lines_and_metadata(
+        &self,
+        width: usize,
+        theme: &Theme,
+        mut reveal: Option<(&mut crate::view::RevealState, bool)>,
+    ) -> (Vec<Line<'static>>, Vec<crate::view::AssistantBlock>) {
+        let mut lines = Vec::new();
+        let mut blocks = Vec::new();
+        let mut assistant_index = 0usize;
+        for item in &self.transcript {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            match item {
+                DisplayTranscriptItem::User(text) => lines.extend(crate::view::role_block_lines(
+                    "you", theme.rose, text, width, None, true, theme,
+                )),
+                DisplayTranscriptItem::Assistant(text) => {
+                    let start_line = lines.len();
+                    lines.extend(crate::view::role_block_lines(
+                        "Blora", theme.sage, text, width, None, true, theme,
+                    ));
+                    blocks.push(crate::view::AssistantBlock {
+                        start_line,
+                        body_start_line: crate::view::assistant_body_start_line(start_line, true),
+                        end_line: lines.len(),
+                        text: text.clone(),
+                        key: format!("assistant:{assistant_index}"),
+                        live: false,
+                        body_column: crate::view::assistant_body_column(width),
+                    });
+                    assistant_index += 1;
+                }
+                other => lines.push(Line::from(ratatui::text::Span::styled(
+                    format_display_item(other),
+                    theme.dim(),
+                ))),
+            }
+        }
+        if let Some(live) = self.live_assistant.as_deref()
+            && !live.is_empty()
+        {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            let start_line = lines.len();
+            lines.extend(crate::view::role_block_lines(
+                "Blora", theme.sage, live, width, None, true, theme,
+            ));
+            blocks.push(crate::view::AssistantBlock {
+                start_line,
+                body_start_line: crate::view::assistant_body_start_line(start_line, true),
+                end_line: lines.len(),
+                text: live.to_owned(),
+                key: format!("live:{}", self.id),
+                live: true,
+                body_column: crate::view::assistant_body_column(width),
+            });
+        }
+        if let Some((reveal, reduce_motion)) = reveal.as_mut() {
+            let now = std::time::Instant::now();
+            reveal.advance(&self.id, &blocks, now, *reduce_motion);
+            let counts = reveal.counts(&self.id, &blocks, now, *reduce_motion);
+            for (block, count) in blocks.iter().zip(counts) {
+                let Some(visible) = count else {
+                    continue;
+                };
+                let mut remaining = visible;
+                for line in &mut lines[block.body_start_line..block.end_line] {
+                    let consumed =
+                        crate::view::conceal_line_consume(line, block.body_column, remaining);
+                    remaining = remaining.saturating_sub(consumed);
+                }
+            }
+        }
+        (lines, blocks)
+    }
+
+    pub(crate) fn transcript_ratatui_lines_with_reveal(
+        &self,
+        width: usize,
+        theme: &Theme,
+        reveal: &mut crate::view::RevealState,
+        reduce_motion: bool,
+    ) -> Vec<Line<'static>> {
+        self.transcript_lines_and_metadata(width, theme, Some((reveal, reduce_motion)))
+            .0
+    }
+
+    pub(crate) fn transcript_lines_with_reveal_metadata(
+        &self,
+        width: usize,
+        theme: &Theme,
+        reveal: &mut crate::view::RevealState,
+        reduce_motion: bool,
+    ) -> (Vec<Line<'static>>, Vec<crate::view::AssistantBlock>) {
+        self.transcript_lines_and_metadata(width, theme, Some((reveal, reduce_motion)))
+    }
+
+    /// Render the snapshot with the same per-assistant reveal used by the
+    /// main and side-chat transcript views. Each assistant block is tagged so
+    /// callers can advance its progress without changing the source snapshot.
     pub fn transcript_lines(&self) -> Vec<String> {
         self.transcript.iter().map(format_display_item).collect()
     }

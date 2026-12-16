@@ -65,6 +65,73 @@ pub(super) fn response_deadline(
     (Some(deadline.to_rfc3339()), overdue)
 }
 
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn response_deadline_is_dynamic_for_correlated_requests() {
+        let created = DateTime::parse_from_rfc3339("2026-12-15T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let before = created + chrono::Duration::minutes(4);
+        let overdue = created + chrono::Duration::minutes(6);
+        for status in ["pending", "delivered", "read"] {
+            for kind in ["task", "approval_request", "shutdown_request"] {
+                let (deadline, late) = response_deadline(
+                    Some(&created.to_rfc3339()),
+                    status,
+                    Some(kind),
+                    Some("corr-1"),
+                    before,
+                );
+                assert!(deadline.is_some());
+                assert!(!late);
+                let (_, late) = response_deadline(
+                    Some(&created.to_rfc3339()),
+                    status,
+                    Some(kind),
+                    Some("corr-1"),
+                    overdue,
+                );
+                assert!(late);
+            }
+        }
+        for kind in ["text", "status", "task_result"] {
+            assert_eq!(
+                response_deadline(
+                    Some(&created.to_rfc3339()),
+                    "pending",
+                    Some(kind),
+                    Some("corr-1"),
+                    overdue,
+                ),
+                (None, false)
+            );
+        }
+        assert_eq!(
+            response_deadline(
+                Some(&created.to_rfc3339()),
+                "pending",
+                Some("task"),
+                None,
+                overdue,
+            ),
+            (None, false)
+        );
+        assert_eq!(
+            response_deadline(
+                Some(&created.to_rfc3339()),
+                "responded",
+                Some("task"),
+                Some(" "),
+                overdue,
+            ),
+            (None, false)
+        );
+    }
+}
+
 pub(super) fn read_item(
     row: &rusqlite::Row<'_>,
     now: DateTime<Utc>,

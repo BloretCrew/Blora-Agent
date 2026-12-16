@@ -367,32 +367,30 @@ pub(super) fn dispatch_input(
     stack: &mut crate::dialogs::DialogStack,
     onboarding: &mut Option<crate::onboarding::Onboarding>,
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
-    mut values: Values<'_>,
+    values: Values<'_>,
     status: &mut String,
-    persist_permission: bool,
-    display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    _persist_permission: bool,
+    _display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
 ) -> bool {
-    let previous_permission = *values.permission;
     let mut daemon_action = None;
-    let handled = dispatch_input_with(
+    dispatch_input_with(
         action,
         top,
         slot,
         stack,
         onboarding,
         preferences,
-        &mut values,
+        &mut Values {
+            reduce_motion: values.reduce_motion,
+            message_roles: values.message_roles,
+            permission: values.permission,
+            hide_tools: values.hide_tools,
+            model: values.model,
+            provider: values.provider,
+        },
         status,
         &mut daemon_action,
-    );
-    if handled && persist_permission && *values.permission != previous_permission {
-        if let Err(error) = display_preferences.set_permission_mode(*values.permission) {
-            *status = permission_change_status(*values.permission, Some(&error));
-        } else {
-            *status = permission_change_status(*values.permission, None);
-        }
-    }
-    handled
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -447,45 +445,30 @@ pub(super) fn dispatch_pointer(
     stack: &mut crate::dialogs::DialogStack,
     onboarding: &mut Option<crate::onboarding::Onboarding>,
     preferences: &dyn display_preferences::DisplayPreferencesBackend,
-    mut values: Values<'_>,
+    values: Values<'_>,
     status: &mut String,
-    persist_permission: bool,
-    display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    _persist_permission: bool,
+    _display_preferences: &dyn display_preferences::DisplayPreferencesBackend,
 ) -> bool {
-    let previous_permission = *values.permission;
     let mut daemon_action = None;
-    let handled = dispatch_pointer_with(
+    dispatch_pointer_with(
         hit,
         top,
         slot,
         stack,
         onboarding,
         preferences,
-        &mut values,
+        &mut Values {
+            reduce_motion: values.reduce_motion,
+            message_roles: values.message_roles,
+            permission: values.permission,
+            hide_tools: values.hide_tools,
+            model: values.model,
+            provider: values.provider,
+        },
         status,
         &mut daemon_action,
-    );
-    if handled && persist_permission && *values.permission != previous_permission {
-        if let Err(error) = display_preferences.set_permission_mode(*values.permission) {
-            *status = permission_change_status(*values.permission, Some(&error));
-        } else {
-            *status = permission_change_status(*values.permission, None);
-        }
-    }
-    handled
-}
-
-fn permission_change_status(mode: PermissionMode, save_error: Option<&str>) -> String {
-    let changed = crate::i18n::permission_changed(mode);
-    let warning = if mode == PermissionMode::Yolo {
-        format!("⚠ {changed} · 跳过操作审批")
-    } else {
-        changed
-    };
-    match save_error {
-        Some(error) => format!("{warning}，但保存失败：{error}"),
-        None => warning,
-    }
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -960,7 +943,7 @@ pub(super) fn apply_settings(
             Some(enabled) => {
                 let mode = legacy_permission(enabled);
                 *permission_mode = mode;
-                SlashOutcome::Status(format!("auto-approve={enabled}"))
+                SlashOutcome::Status(i18n::permission_changed(mode))
             }
             None => SlashOutcome::Status("布尔设置使用 on 或 off".to_owned()),
         },

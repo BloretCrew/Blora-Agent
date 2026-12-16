@@ -143,6 +143,20 @@ impl DaemonClient {
         )
     }
 
+    pub(crate) fn set_session_permission(
+        &self,
+        session_id: &str,
+        permission: blora_policy::PermissionMode,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!("/api/sessions/{session_id}/permission"),
+            &serde_json::json!({
+                "permission_mode": permission.as_str(),
+                "confirmed": permission == blora_policy::PermissionMode::Yolo,
+            }),
+        )
+    }
+
     pub fn fork_session(&self, session_id: &str) -> Result<Value, DaemonClientError> {
         self.post_json(
             &format!("/api/sessions/{session_id}/fork"),

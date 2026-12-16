@@ -224,11 +224,7 @@ fn run_main(
             Some(format!("读取权限模式偏好失败，已回退到自动模式：{error}")),
         ),
     };
-    let mut last_main_permission_mode = permission_mode;
     let mut confirmed_permission = permission_mode;
-    let mut persisted_permission = permission_mode;
-    let mut main_permission_dirty = false;
-    let mut last_permission_save_error: Option<String> = None;
     let mut input = String::new();
     let mut input_history = conversation::InputHistory::default();
     let mut paste_preview: Option<String> = None;
@@ -273,6 +269,7 @@ fn run_main(
     let mut tool_summary_click = ToolSummaryClick::default();
     let mut hits = view::HitMap::default();
     let mut transcript_cache = view::TranscriptCache::default();
+    let mut content_animation = view::ContentAnimation::default();
     let mut cancel = CancelToken::new();
     let mut cached: Option<(SessionId, blora_session::SessionProjection)> = None;
     let result = thread::scope(|scope| -> Result<()> {
@@ -280,8 +277,6 @@ fn run_main(
         let mut session_job = session_picker::PickerJob::new();
         let mut git_jobs = git_dialog::GitJobs::default();
         let mut foreground = ForegroundRun::default();
-        let mut right_panel = right_panel::RightPanel::default();
-        let mut right_permission_mode = permission_mode;
         let mut side_jobs = side_jobs::SideJobs::default();
         let mut git_frame = git_status::GitFrameCoordinator::new();
         let mut needs_redraw = true;
@@ -289,54 +284,18 @@ fn run_main(
             let _ = daemon_ui.dispatch(daemon, main_daemon::Command::LoadSettings);
         }
         loop {
-            let main_owner = matches!(right_panel.control_owner, right_panel::ControlOwner::Main);
-            let main_mode = if main_owner {
-                permission_mode
-            } else {
-                right_permission_mode
-            };
-            let entered_bypass = traffic_controls::prepare_loop_permission_state(
-                main_mode,
+            let _ = traffic_controls::prepare_loop_permission_state_with_settings(
+                permission_mode,
                 &mut confirmed_permission,
                 &mut right_panel,
                 provider_dialog.is_some(),
                 add_provider_dialog.is_some(),
                 permission_dialog.is_some(),
                 context_dialog.is_some(),
+                settings_dialog.is_some(),
                 &mut dialog_stack,
             );
-            if main_owner && permission_mode != last_main_permission_mode {
-                last_main_permission_mode = permission_mode;
-                main_permission_dirty = true;
-                last_permission_save_error = None;
-                if permission_mode != PermissionMode::Yolo {
-                    status = i18n::permission_changed(permission_mode);
-                }
-            }
-            if main_owner && main_permission_dirty && permission_mode != persisted_permission {
-                match preferences.set_permission_mode(permission_mode) {
-                    Ok(()) => {
-                        persisted_permission = permission_mode;
-                        main_permission_dirty = false;
-                        last_permission_save_error = None;
-                    }
-                    Err(error) => {
-                        if last_permission_save_error.as_deref() != Some(error.as_str()) {
-                            status = format!("权限模式已切换，但保存失败：{error}");
-                            last_permission_save_error = Some(error);
-                        }
-                        main_permission_dirty = false;
-                    }
-                }
-            } else if main_owner && main_permission_dirty {
-                main_permission_dirty = false;
-            }
-            if main_owner && permission_mode == PermissionMode::Yolo {
-                confirmed_permission = PermissionMode::Yolo;
-            }
-            if entered_bypass && main_owner {
-                status = format!("⚠ {} · 跳过操作审批", i18n::permission_changed(main_mode));
-            }
+            let main_owner = matches!(right_panel.control_owner, right_panel::ControlOwner::Main);
             if let Some(daemon) = &daemon {
                 let drained = daemon_ui.drain(
                     daemon,
@@ -657,7 +616,11 @@ fn run_main(
             let animating = dialog_visuals.active(animation_now)
                 || scroll_animation.active(animation_now)
                 || drawer_animation.active(animation_now)
-                || right_panel.motion_active(animation_now);
+                || right_panel.motion_active(animation_now)
+                || content_animation.active(animation_now)
+                || transcript_cache.reveal_active(animation_now)
+                || (presentation.running && !reduce_motion)
+                || (right_panel.chat.as_ref().is_some_and(|chat| chat.running) && !reduce_motion);
             let active_work = presentation.running
                 || right_panel.chat.as_ref().is_some_and(|chat| chat.running)
                 || git_jobs.actions_pending()
@@ -673,7 +636,7 @@ fn run_main(
                 terminal
                     .draw(|frame| {
                         if frame.area().width < 20 || frame.area().height < 10 {
-                            hits = view::draw_animated(
+                            hits = view::draw_animated_with_content(
                                 frame,
                                 None,
                                 &mut transcript_cache,
@@ -682,6 +645,8 @@ fn run_main(
                                 onboarding.as_mut(),
                                 &passport_username,
                                 passport_user_token.is_some(),
+                                &mut content_animation,
+                                reduce_motion,
                             );
                             return;
                         }
@@ -689,7 +654,8 @@ fn run_main(
                         if view::canvas_regions(canvas).0.is_some() {
                             sidebar.sync(&sessions, index, &active_workspace, canvas.height);
                         }
-                        hits = view::draw_animated(
+                        let exit_confirm = daemon_ui.confirm_exit();
+                        hits = view::draw_animated_with_content_and_exit_confirm(
                             frame,
                             Some(&view::FrameModel {
                                 suppress_cursor: false,
@@ -726,6 +692,7 @@ fn run_main(
                                 search: search.as_deref(),
                                 hide_tools,
                                 message_roles,
+                                reduce_motion,
                                 scroll: presentation.animated_scroll,
                                 permission_mode,
                                 model: &presentation.model,
@@ -747,18 +714,10 @@ fn run_main(
                             onboarding.as_mut(),
                             &passport_username,
                             passport_user_token.is_some(),
+                            &mut content_animation,
+                            reduce_motion,
+                            exit_confirm,
                         );
-                        if let Some(selected) = daemon_ui.confirm_exit() {
-                            let theme = theme::Theme::current();
-                            view::render_exit_confirm_dialog(
-                                frame,
-                                frame.area(),
-                                pointer,
-                                selected,
-                                &theme,
-                                &mut hits,
-                            );
-                        }
                     })
                     .map_err(blora_types::BloraError::exec)?;
                 needs_redraw = false;
@@ -797,6 +756,8 @@ fn run_main(
                 scroll_animation: scroll_animation.active(animation_now),
                 drawer_animation: drawer_animation.active(animation_now),
                 panel_motion: right_panel.motion_active(animation_now),
+                content_animation: content_animation.active(animation_now),
+                transcript_reveal: transcript_cache.reveal_active(animation_now),
                 chat_running: right_panel.chat.as_ref().is_some_and(|chat| chat.running),
                 foreground_running: foreground.running() || daemon_ui.running,
                 git_actions_pending: git_jobs.actions_pending(),
@@ -943,11 +904,7 @@ fn run_main(
                             projection,
                             &mut question_dialog,
                             &active_workspace,
-                            if main_owner {
-                                &mut permission_mode
-                            } else {
-                                &mut right_permission_mode
-                            },
+                            &mut permission_mode,
                             &mut right_panel,
                             &mut context_dialog,
                             &mut git_dialog,
@@ -1004,7 +961,6 @@ fn run_main(
                     model_override: &model_override,
                     provider_override: &provider_override,
                     permission_mode,
-                    right_permission_mode: &mut right_permission_mode,
                     logged_in,
                     active_workspace: &active_workspace,
                     notice_visible: notice.is_some(),
@@ -1116,14 +1072,6 @@ fn run_main(
                                                 preferences,
                                                 &mut status,
                                             );
-                                    } else {
-                                        let _ = main_keyboard::apply_right_permission_shortcut(
-                                            action,
-                                            top_dialog,
-                                            &key,
-                                            &mut right_permission_mode,
-                                            &mut status,
-                                        );
                                     }
                                 }
                                 main_keyboard::GlobalShortcut::ToggleInfoPanel => {
@@ -1185,11 +1133,7 @@ fn run_main(
                                 dialog_stack: &mut dialog_stack,
                             },
                             values: main_keyboard::KeyboardValues {
-                                permission_mode: if main_owner {
-                                    &mut permission_mode
-                                } else {
-                                    &mut right_permission_mode
-                                },
+                                permission_mode: &mut permission_mode,
                                 confirmed_permission: &mut confirmed_permission,
                                 reduce_motion: &mut reduce_motion,
                                 message_roles: &mut message_roles,
@@ -1375,11 +1319,7 @@ fn run_main(
                                         picker_backend,
                                     },
                                     main_permission_owner: main_owner,
-                                    permission_mode: if main_owner {
-                                        &mut permission_mode
-                                    } else {
-                                        &mut right_permission_mode
-                                    },
+                                    permission_mode: &mut permission_mode,
                                     confirmed_permission: &mut confirmed_permission,
                                     display_preferences: preferences,
                                     tool_summary_click: &mut tool_summary_click,
@@ -1448,8 +1388,14 @@ fn run_main(
                         );
                         let Some(command) = command else { continue };
                         if let Some(id) = session_id.as_ref() {
+                            let previous_side_permission =
+                                right_panel.side_permission(permission_mode);
+                            let mut command_side_mode =
+                                previous_side_permission.unwrap_or(permission_mode);
+                            let slash_main_permission = permission_mode;
                             let outcome = slash(SlashContext {
                                 runtime,
+                                daemon: client.as_ref(),
                                 approval_backend: runtime,
                                 session_usage_backend: runtime,
                                 display_preferences: runtime,
@@ -1460,9 +1406,12 @@ fn run_main(
                                 permission_mode: if main_owner {
                                     &mut permission_mode
                                 } else {
-                                    &mut right_permission_mode
+                                    &mut command_side_mode
                                 },
+                                main_permission: slash_main_permission,
                                 main_permission_owner: main_owner,
+                                permission_panel: &mut right_panel,
+                                permission_confirmation: &mut confirmed_permission,
                                 sessions: &mut sessions,
                                 index: &mut index,
                                 workspace: &active_workspace,

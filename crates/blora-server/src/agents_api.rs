@@ -128,7 +128,9 @@ fn agent_error(error: blora_types::BloraError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use super::AgentListQuery;
     use super::agent_error;
+    use super::list_agents;
     use crate::tests::{message_test_state, test_runtime};
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
@@ -160,6 +162,139 @@ mod tests {
             status(BloraError::Storage("write failed".to_owned())),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[tokio::test]
+    async fn agent_roster_exposes_workspace_dispatch_and_operations_to_owner() {
+        use axum::{
+            extract::{Path, Query, State},
+            http::HeaderMap,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_path = workspace.to_string_lossy().into_owned();
+        let store = std::sync::Arc::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut config = blora_runtime::RuntimeConfig::legacy();
+        config.provider = blora_runtime::ProviderSource::Explicit(std::sync::Arc::new(
+            blora_model_test::ScriptedProvider::new(),
+        ));
+        let runtime =
+            std::sync::Arc::new(blora_runtime::Runtime::from_store(store.clone(), config));
+        let parent = runtime
+            .create_session(blora_storage::CreateSession {
+                title: None,
+                workspace_path: workspace_path.clone(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let (owner, token) = runtime.create_user("roster owner").unwrap();
+        let (other, other_token) = runtime.create_user("roster other").unwrap();
+        runtime.set_session_user(&parent, &owner.id).unwrap();
+        let agent_id = runtime
+            .spawn_subagent_background(
+                &parent,
+                "worker",
+                "stay available",
+                &RunOptions {
+                    auto_approve: true,
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap();
+        let agent = runtime.get_subagent(&agent_id.parse().unwrap()).unwrap();
+        runtime
+            .set_session_user(&agent.child_session_id, &owner.id)
+            .unwrap();
+        let team_id = blora_types::TeamId::generate();
+        let task_id = blora_types::TeamTaskId::generate();
+        let now = chrono::Utc::now();
+        store
+            .insert_team(&blora_storage::TeamRecord {
+                owner_session_id: Some(parent.clone()),
+                id: team_id.clone(),
+                workspace_path: workspace_path.clone(),
+                name: "roster team".to_owned(),
+                description: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        store
+            .insert_team_task(&blora_storage::TeamTaskRecord {
+                dispatch_agent_id: Some(agent.id.clone()),
+                attempt: 2,
+                max_attempts: 5,
+                id: task_id.clone(),
+                team_id: team_id.clone(),
+                column_id: None,
+                title: "roster dispatch".to_owned(),
+                description: None,
+                status: "in_progress".to_owned(),
+                priority: 0,
+                assignee_agent_id: Some(agent.id.clone()),
+                depends_on_json: None,
+                blocked_reason: None,
+                review_state: None,
+                heartbeat_at: None,
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+            })
+            .unwrap();
+        let mut owner_state = crate::tests::message_test_state(runtime.clone(), workspace);
+        owner_state.require_auth = true;
+        let response = list_agents(
+            State(owner_state),
+            HeaderMap::from_iter([(
+                "authorization".parse().unwrap(),
+                format!("Bearer {token}").parse().unwrap(),
+            )]),
+            Path(parent.to_string()),
+            Query(AgentListQuery {
+                status: None,
+                include_descendants: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let body = response.0;
+        let entry = &body["agents"][0];
+        assert_eq!(entry["workspace_path"], workspace_path);
+        assert_eq!(entry["team_dispatches"][0]["team_id"], team_id.to_string());
+        assert_eq!(entry["team_dispatches"][0]["task_id"], task_id.to_string());
+        assert_eq!(entry["team_dispatches"][0]["status"], "in_progress");
+        assert_eq!(entry["team_dispatches"][0]["attempt"], 2);
+        assert_eq!(entry["team_dispatches"][0]["max_attempts"], 5);
+        assert!(
+            entry["available_operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op == "cancel")
+        );
+
+        let mut other_state =
+            crate::tests::message_test_state(runtime, directory.path().join("workspace"));
+        other_state.require_auth = true;
+        let denied = list_agents(
+            State(other_state),
+            HeaderMap::from_iter([(
+                "authorization".parse().unwrap(),
+                format!("Bearer {other_token}").parse().unwrap(),
+            )]),
+            Path(parent.to_string()),
+            Query(AgentListQuery {
+                status: None,
+                include_descendants: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.0, "forbidden");
+        let _ = other;
     }
 
     #[tokio::test]
@@ -1031,7 +1166,7 @@ mod tests {
         assert_eq!(reverse_body["message"]["status"], "pending");
         assert_eq!(reverse_body["message"]["correlation_id"], "corr-reverse-1");
         runtime
-            .record_agent_message_delivered(reverse_message_id, &sender_session, &sender_agent_id)
+            .record_agent_message_delivered(reverse_message_id, &child, &sender_agent_id)
             .unwrap();
         let reverse_message = runtime
             .get_agent_message(reverse_message_id)
@@ -1070,20 +1205,12 @@ mod tests {
             .unwrap();
         let (owner, token) = runtime.create_user("team owner").unwrap();
         runtime.set_session_user(&parent, &owner.id).unwrap();
-        let options = RunOptions {
-            auto_approve: true,
-            ..RunOptions::default()
-        };
-        runtime
-            .spawn_subagent_background(&parent, "worker", "stay available", &options)
-            .unwrap();
-        let mut agents = runtime.list_subagents(&parent).unwrap();
-        assert_eq!(agents.len(), 1);
         let now = chrono::Utc::now();
+        let mut agents = Vec::new();
         let team_id = blora_types::TeamId::generate();
         setup_store
             .insert_team(&blora_storage::TeamRecord {
-                owner_session_id: None,
+                owner_session_id: Some(parent.clone()),
                 id: team_id.clone(),
                 workspace_path: workspace_path.clone(),
                 name: "Active workers".to_owned(),
@@ -1092,35 +1219,35 @@ mod tests {
                 updated_at: now,
             })
             .unwrap();
-        let second_child = runtime
-            .create_session(blora_storage::CreateSession {
-                title: None,
-                workspace_path: workspace_path.clone(),
-                mode: blora_types::Mode::Code,
-                parent_session_id: Some(parent.clone()),
-            })
-            .unwrap();
-        let second_agent = blora_storage::AgentRecord {
-            id: blora_types::AgentId::generate(),
-            parent_session_id: parent.clone(),
-            child_session_id: second_child,
-            role: "worker".to_owned(),
-            depth: 1,
-            status: "running".to_owned(),
-            budget_turns: 1,
-            workspace_read_only: true,
-            summary: None,
-            summary_delivered: false,
-            owner_pid: Some(std::process::id()),
-            cancel_requested: false,
-            created_at: now,
-            updated_at: now,
-        };
-        setup_store.insert_agent(&second_agent).unwrap();
-        runtime
-            .set_session_user(&second_agent.child_session_id, &owner.id)
-            .unwrap();
-        agents.push(second_agent);
+        for _ in 0..2 {
+            let child = runtime
+                .create_session(blora_storage::CreateSession {
+                    title: None,
+                    workspace_path: workspace_path.clone(),
+                    mode: blora_types::Mode::Code,
+                    parent_session_id: Some(parent.clone()),
+                })
+                .unwrap();
+            let agent = blora_storage::AgentRecord {
+                id: blora_types::AgentId::generate(),
+                parent_session_id: parent.clone(),
+                child_session_id: child.clone(),
+                role: "worker".to_owned(),
+                depth: 1,
+                status: "running".to_owned(),
+                budget_turns: 1,
+                workspace_read_only: true,
+                summary: None,
+                summary_delivered: false,
+                owner_pid: Some(std::process::id()),
+                cancel_requested: false,
+                created_at: now,
+                updated_at: now,
+            };
+            setup_store.insert_agent(&agent).unwrap();
+            runtime.set_session_user(&child, &owner.id).unwrap();
+            agents.push(agent);
+        }
         let task_ids = agents
             .iter()
             .map(|agent| {
@@ -1134,7 +1261,7 @@ mod tests {
                         column_id: None,
                         title: "Keep workers active".to_owned(),
                         description: None,
-                        status: "ready".to_owned(),
+                        status: "in_progress".to_owned(),
                         priority: 1,
                         assignee_agent_id: None,
                         depends_on_json: None,
@@ -1147,7 +1274,6 @@ mod tests {
                         dispatch_agent_id: None,
                     })
                     .unwrap();
-                assert!(setup_store.claim_team_task(&task_id, None, None).unwrap());
                 setup_store
                     .record_team_task_dispatch(&task_id, &agent.id)
                     .unwrap();
@@ -1210,6 +1336,9 @@ mod tests {
             }
         }
         for task_id in &task_ids {
+            setup_store
+                .set_team_task_status(task_id, "review", None, None, None, None)
+                .unwrap();
             setup_store
                 .set_team_task_status(task_id, "done", None, None, None, None)
                 .unwrap();
@@ -1491,6 +1620,7 @@ pub(super) async fn steer_agent(
 
 #[derive(Deserialize)]
 pub(super) struct AgentMessagesQuery {
+    sender_session_id: Option<SessionId>,
     status: Option<String>,
     #[serde(default)]
     after: i64,
@@ -1544,6 +1674,10 @@ pub(super) async fn list_agent_messages(
     }) {
         return Err(ApiError("unsupported agent message status".to_owned()));
     }
+    let sender_session = query.sender_session_id;
+    if let Some(sender_session) = sender_session.as_ref() {
+        ensure_session(&state, &headers, sender_session)?;
+    }
     let mut authorized_sessions = Vec::new();
     authorized_sessions.push(agent.parent_session_id.clone());
     authorized_sessions.extend(
@@ -1573,6 +1707,16 @@ pub(super) async fn list_agent_messages(
         .runtime
         .agent_message_visibility_scope(&agent_id, &owner_sessions)
         .map_err(agent_error)?;
+    if let Some(sender_session) = sender_session.as_ref()
+        && !visible_sessions.contains(sender_session)
+    {
+        return Ok(Json(json!({
+            "agent_id": agent.id,
+            "messages": [],
+            "next_after": null,
+            "has_more": false
+        })));
+    }
     let mut messages = state
         .runtime
         .visible_agent_messages(
@@ -1582,6 +1726,7 @@ pub(super) async fn list_agent_messages(
             query.status.as_deref(),
             query.after,
             limit + 1,
+            sender_session.as_ref(),
         )
         .map_err(agent_error)?;
     let has_more = messages.len() > limit;
@@ -1664,11 +1809,12 @@ pub(super) async fn broadcast_team_message(
         .into_iter()
         .find(|team| team.id == team_id)
         .ok_or_else(|| ApiError::not_found("team not found"))?;
-    if state
-        .runtime
-        .session_id_as_agent(&sender_session)
-        .map_err(agent_error)?
-        .is_some()
+    if team.owner_session_id.as_ref() != Some(&sender_session)
+        || state
+            .runtime
+            .session_id_as_agent(&sender_session)
+            .map_err(agent_error)?
+            .is_some()
         || !same_workspace_path(&sender_workspace, &team.workspace_path)
     {
         return Err(ApiError::forbidden());

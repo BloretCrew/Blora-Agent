@@ -1,7 +1,4 @@
-use crate::{
-    Commands, Runtime, SessionCommands, agent_commands, run_commands, session_commands,
-    task_commands,
-};
+use crate::{Commands, Runtime, SessionCommands, run_commands, session_commands, task_commands};
 
 pub(crate) fn dispatch(
     runtime: Runtime,
@@ -29,7 +26,9 @@ pub(crate) fn dispatch(
         | Commands::Github { .. }
         | Commands::Connect { .. } => unreachable!(),
         Commands::Task { command } => task_commands::dispatch(&runtime, command)?,
-        Commands::Agent { command } => agent_commands::dispatch(&runtime, command)?,
+        Commands::Agent { .. } => {
+            unreachable!("agent commands are dispatched via DaemonClient")
+        }
         Commands::Tui { .. } => {
             unreachable!("TUI backend mode is dispatched before Runtime construction")
         }

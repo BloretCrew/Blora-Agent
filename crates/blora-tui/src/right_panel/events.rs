@@ -2,6 +2,21 @@ use super::*;
 
 impl RightPanel {
     pub fn event(&mut self, event: &Event, runtime: &Runtime, workspace: &Path) -> bool {
+        self.event_with_main_permission(
+            event,
+            runtime,
+            workspace,
+            blora_policy::PermissionMode::Auto,
+        )
+    }
+
+    pub(crate) fn event_with_main_permission(
+        &mut self,
+        event: &Event,
+        runtime: &Runtime,
+        workspace: &Path,
+        main_permission: blora_policy::PermissionMode,
+    ) -> bool {
         if self.document_picker_events(event) {
             return true;
         }
@@ -82,7 +97,7 @@ impl RightPanel {
             }
             Tab::Chat => {
                 if let Some(chat) = self.chat.as_mut()
-                    && chat::handle_event(chat, event, Some(runtime))
+                    && chat::handle_event(chat, event, Some(runtime), main_permission)
                 {
                     return true;
                 }

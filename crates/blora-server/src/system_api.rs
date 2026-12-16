@@ -23,13 +23,11 @@ pub(super) async fn mcp_servers(
     let workspace = if let Some(session) = query.get("session") {
         let session_id = SessionId::parse(session).map_err(ApiError::from)?;
         ensure_session(&state, &headers, &session_id)?;
-        state
-            .runtime
-            .show_session(&session_id)
-            .map_err(ApiError::from)?
-            .session
-            .ok_or_else(|| ApiError("session missing".to_owned()))?
-            .workspace_path
+        crate::workbench::session_workspace(&state, &session_id)?
+            .to_string_lossy()
+            .into_owned()
+    } else if state.require_auth {
+        return Err(ApiError::unauthorized());
     } else {
         state.workspace.display().to_string()
     };
@@ -52,13 +50,9 @@ pub(super) async fn mcp_metrics(
     let workspace = if let Some(session) = query.get("session") {
         let session_id = SessionId::parse(session).map_err(ApiError::from)?;
         ensure_session(&state, &headers, &session_id)?;
-        state
-            .runtime
-            .show_session(&session_id)
-            .map_err(ApiError::from)?
-            .session
-            .ok_or_else(|| ApiError("session missing".to_owned()))?
-            .workspace_path
+        crate::workbench::session_workspace(&state, &session_id)?
+            .to_string_lossy()
+            .into_owned()
     } else {
         state.workspace.display().to_string()
     };
@@ -134,12 +128,14 @@ pub(super) async fn settings(
     } else {
         default_provider.clone()
     };
+    let mcp_servers = state.runtime.mcp_server_statuses(&state.workspace);
     Json(serde_json::json!({
         "provider": default_provider,
         "provider_display": provider_display,
         "model": default_model,
         "has_api_key": has_api_key,
-        "mcp": std::env::var("BLORA_MCP_COMMAND").is_ok(),
+        "mcp": !mcp_servers.is_empty(),
+        "mcp_servers": mcp_servers,
         "worktree": std::env::var("BLORA_WORKTREE").is_ok(),
         "exec": std::env::var("BLORA_EXEC").unwrap_or_else(|_| "local".to_owned()),
         "max_tokens": std::env::var("BLORA_MAX_TOKENS").ok(),

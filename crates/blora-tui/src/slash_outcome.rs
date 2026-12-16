@@ -224,6 +224,13 @@ pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>)
             false
         }
         SlashOutcome::SettingsDialog => {
+            if right_panel.chat_focused()
+                && let Some(chat) = right_panel.chat.as_ref()
+            {
+                right_panel.control_owner = right_panel::ControlOwner::Side(chat.id.clone());
+            } else {
+                right_panel.control_owner = right_panel::ControlOwner::Main;
+            }
             dialog_stack.activate(DialogId::Settings);
             *settings_dialog = Some(view::SettingsDialog::new(0));
             false

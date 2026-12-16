@@ -23,6 +23,8 @@ pub(super) fn routes() -> Router<AppState> {
 mod tests {
     use crate::tests::{message_test_state, test_runtime};
     use axum::{body::Body, http::Request};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -269,6 +271,7 @@ mod tests {
             ("interrupted", 0, 3, "retry", true, Some("ready")),
             ("failed", 0, 3, "retry", true, Some("ready")),
             ("cancelled", 0, 3, "retry", true, Some("ready")),
+            ("ready", 0, 3, "cancel", true, Some("cancelled")),
             ("done", 0, 3, "cancel", false, None),
             ("done", 0, 3, "retry", false, None),
             ("failed", 3, 3, "retry", false, None),
@@ -327,17 +330,366 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), axum::http::StatusCode::OK);
-            let body: serde_json::Value = serde_json::from_slice(
-                &axum::body::to_bytes(response.into_body(), usize::MAX)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
+            let status_code = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                status_code,
+                axum::http::StatusCode::OK,
+                "{status} {action}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body[result_field], *expected_result, "{status} {action}");
             let task = store.get_team_task(task_id).unwrap().unwrap();
             assert_eq!(task.status.as_str(), expected_status.unwrap_or(status));
         }
+    }
+
+    #[tokio::test]
+    async fn restarted_runtime_recovers_stale_dispatch_and_owner_can_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("restart-recovery.db");
+        let workspace = directory.path().join("recovery-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_path = workspace.to_string_lossy().into_owned();
+        let session;
+        let team;
+        let task;
+        let child;
+        {
+            let store = blora_storage::SqliteStore::open(&database).unwrap();
+            let runtime = test_runtime(blora_storage::SqliteStore::open(&database).unwrap());
+            let (owner, _) = runtime.create_user("restart recovery owner").unwrap();
+            session = runtime
+                .create_session(blora_storage::CreateSession {
+                    title: None,
+                    workspace_path: workspace_path.clone(),
+                    mode: blora_types::Mode::Code,
+                    parent_session_id: None,
+                })
+                .unwrap();
+            runtime.set_session_user(&session, &owner.id).unwrap();
+            child = runtime
+                .create_session(blora_storage::CreateSession {
+                    title: None,
+                    workspace_path: workspace_path.clone(),
+                    mode: blora_types::Mode::Code,
+                    parent_session_id: Some(session.clone()),
+                })
+                .unwrap();
+            let agent_id = blora_types::AgentId::generate();
+            let created = chrono::Utc::now() - chrono::Duration::minutes(20);
+            store
+                .insert_agent(&blora_storage::AgentRecord {
+                    id: agent_id.clone(),
+                    parent_session_id: session.clone(),
+                    child_session_id: child.clone(),
+                    role: "worker".to_owned(),
+                    depth: 1,
+                    status: "running".to_owned(),
+                    budget_turns: 4,
+                    workspace_read_only: false,
+                    summary: None,
+                    summary_delivered: false,
+                    owner_pid: None,
+                    cancel_requested: false,
+                    created_at: created,
+                    updated_at: created,
+                })
+                .unwrap();
+            team = blora_types::TeamId::generate();
+            store
+                .insert_team(&blora_storage::TeamRecord {
+                    owner_session_id: Some(session.clone()),
+                    id: team.clone(),
+                    workspace_path: workspace_path.clone(),
+                    name: "restart recovery".to_owned(),
+                    description: None,
+                    created_at: created,
+                    updated_at: created,
+                })
+                .unwrap();
+            task = blora_types::TeamTaskId::generate();
+            store
+                .insert_team_task(&blora_storage::TeamTaskRecord {
+                    id: task.clone(),
+                    team_id: team.clone(),
+                    column_id: None,
+                    title: "recover interrupted work".to_owned(),
+                    description: None,
+                    status: "in_progress".to_owned(),
+                    priority: 1,
+                    assignee_agent_id: Some(agent_id.clone()),
+                    dispatch_agent_id: Some(agent_id),
+                    depends_on_json: None,
+                    blocked_reason: None,
+                    review_state: None,
+                    heartbeat_at: None,
+                    created_at: created,
+                    updated_at: created,
+                    completed_at: None,
+                    attempt: 1,
+                    max_attempts: 3,
+                })
+                .unwrap();
+            drop(runtime);
+        }
+
+        let recovery_store = blora_storage::SqliteStore::open(&database).unwrap();
+        let restarted_runtime = std::sync::Arc::new(test_runtime(
+            blora_storage::SqliteStore::open(&database).unwrap(),
+        ));
+        // The user token is intentionally not recoverable from its stored
+        // hash, so establish a new owner identity after the restart.
+        let (owner, owner_token) = restarted_runtime.create_user("recovery operator").unwrap();
+        restarted_runtime
+            .set_session_user(&session, &owner.id)
+            .unwrap();
+        restarted_runtime
+            .set_session_user(&child, &owner.id)
+            .unwrap();
+        let recovered = restarted_runtime
+            .reconcile_stale_team_dispatches(chrono::Duration::seconds(1))
+            .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(
+            restarted_runtime
+                .reconcile_stale_team_dispatches(chrono::Duration::seconds(1))
+                .unwrap()
+                .is_empty()
+        );
+        let recovery_event = recovery_store
+            .load_events(&session)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_type == "team.task.updated")
+            .unwrap();
+        assert_eq!(recovery_event.payload["task_id"], task.to_string());
+        assert_eq!(recovery_event.payload["status"], "interrupted");
+        assert_eq!(recovery_event.payload["action"], "stale_dispatch_recovered");
+        assert_eq!(
+            recovery_event.payload["agent_session_id"],
+            child.to_string()
+        );
+        let mut state = crate::tests::message_test_state(restarted_runtime.clone(), workspace);
+        state.require_auth = true;
+        let router = crate::app(state);
+        let board = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/teams/{team}/board"))
+                    .header("host", "127.0.0.1")
+                    .header("authorization", format!("Bearer {owner_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(board.status(), axum::http::StatusCode::OK);
+        let board: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(board.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(board["tasks"][0]["id"], task.to_string());
+        assert_eq!(board["tasks"][0]["status"], "interrupted");
+        assert_eq!(board["tasks"][0]["attempt"], 1);
+
+        let retry = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/teams/{team}/tasks/{task}/retry"))
+                    .header("host", "127.0.0.1")
+                    .header("authorization", format!("Bearer {owner_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), axum::http::StatusCode::OK);
+        let retried = recovery_store.get_team_task(&task).unwrap().unwrap();
+        assert_eq!(retried.status, "ready");
+        assert_eq!(retried.attempt, 1);
+        assert_eq!(retried.dispatch_agent_id, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_startup_recovers_stale_dispatch_through_listener_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("listener-recovery.db");
+        let workspace = directory.path().join("listener-recovery-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_path = workspace.to_string_lossy().into_owned();
+        let session;
+        let child;
+        let team;
+        let task;
+        let created = chrono::Utc::now() - chrono::Duration::minutes(20);
+        {
+            let store = blora_storage::SqliteStore::open(&database).unwrap();
+            let runtime = test_runtime(blora_storage::SqliteStore::open(&database).unwrap());
+            let (owner, _) = runtime.create_user("listener recovery owner").unwrap();
+            session = runtime
+                .create_session(blora_storage::CreateSession {
+                    title: None,
+                    workspace_path: workspace_path.clone(),
+                    mode: blora_types::Mode::Code,
+                    parent_session_id: None,
+                })
+                .unwrap();
+            runtime.set_session_user(&session, &owner.id).unwrap();
+            child = runtime
+                .create_session(blora_storage::CreateSession {
+                    title: None,
+                    workspace_path: workspace_path.clone(),
+                    mode: blora_types::Mode::Code,
+                    parent_session_id: Some(session.clone()),
+                })
+                .unwrap();
+            let agent_id = blora_types::AgentId::generate();
+            store
+                .insert_agent(&blora_storage::AgentRecord {
+                    id: agent_id.clone(),
+                    parent_session_id: session.clone(),
+                    child_session_id: child.clone(),
+                    role: "worker".to_owned(),
+                    depth: 1,
+                    status: "running".to_owned(),
+                    budget_turns: 4,
+                    workspace_read_only: false,
+                    summary: None,
+                    summary_delivered: false,
+                    owner_pid: None,
+                    cancel_requested: false,
+                    created_at: created,
+                    updated_at: created,
+                })
+                .unwrap();
+            team = blora_types::TeamId::generate();
+            store
+                .insert_team(&blora_storage::TeamRecord {
+                    owner_session_id: Some(session.clone()),
+                    id: team.clone(),
+                    workspace_path: workspace_path.clone(),
+                    name: "listener recovery".to_owned(),
+                    description: None,
+                    created_at: created,
+                    updated_at: created,
+                })
+                .unwrap();
+            task = blora_types::TeamTaskId::generate();
+            store
+                .insert_team_task(&blora_storage::TeamTaskRecord {
+                    id: task.clone(),
+                    team_id: team.clone(),
+                    column_id: None,
+                    title: "recover through listener".to_owned(),
+                    description: None,
+                    status: "in_progress".to_owned(),
+                    priority: 1,
+                    assignee_agent_id: Some(agent_id.clone()),
+                    dispatch_agent_id: Some(agent_id),
+                    depends_on_json: None,
+                    blocked_reason: None,
+                    review_state: None,
+                    heartbeat_at: None,
+                    created_at: created,
+                    updated_at: created,
+                    completed_at: None,
+                    attempt: 1,
+                    max_attempts: 3,
+                })
+                .unwrap();
+        }
+
+        let rerun_runtime = Arc::new(test_runtime(
+            blora_storage::SqliteStore::open(&database).unwrap(),
+        ));
+        let (owner, owner_token) = rerun_runtime.create_user("listener operator").unwrap();
+        rerun_runtime.set_session_user(&session, &owner.id).unwrap();
+        rerun_runtime.set_session_user(&child, &owner.id).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_runtime = rerun_runtime.clone();
+        let server_workspace = workspace.clone();
+        let connector_home = Some(directory.path().join("connector-home"));
+        let server = tokio::spawn(async move {
+            crate::server_runtime::serve_with_listener_and_control(
+                server_runtime,
+                listener,
+                server_workspace,
+                true,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                None,
+                None,
+                connector_home,
+            )
+            .await
+        });
+
+        let board_url = format!("http://{address}/api/teams/{team}/board");
+        let board_token = owner_token.clone();
+        let board_body = tokio::task::spawn_blocking(move || {
+            let response = ureq::get(&board_url)
+                .set("Authorization", &format!("Bearer {board_token}"))
+                .call()
+                .unwrap();
+            response.into_string().unwrap()
+        })
+        .await
+        .unwrap();
+        let board: serde_json::Value = serde_json::from_str(&board_body).unwrap();
+        assert_eq!(board["tasks"][0]["id"], task.to_string());
+        assert_eq!(board["tasks"][0]["status"], "interrupted");
+
+        let store = blora_storage::SqliteStore::open(&database).unwrap();
+        assert_eq!(
+            store.get_team_task(&task).unwrap().unwrap().status,
+            "interrupted"
+        );
+        let non_listener_recovered = rerun_runtime
+            .reconcile_stale_team_dispatches(chrono::Duration::seconds(1))
+            .unwrap();
+        assert!(non_listener_recovered.is_empty());
+        let recovery_events = store
+            .load_events(&session)
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event.event_type == "team.task.updated"
+                    && event.payload["action"] == "stale_dispatch_recovered"
+            })
+            .count();
+        assert_eq!(recovery_events, 1);
+
+        let retry_url = format!("http://{address}/api/teams/{team}/tasks/{task}/retry");
+        let retry_body = tokio::task::spawn_blocking(move || {
+            let response = ureq::post(&retry_url)
+                .set("Authorization", &format!("Bearer {owner_token}"))
+                .call()
+                .unwrap();
+            response.into_string().unwrap()
+        })
+        .await
+        .unwrap();
+        let retry: serde_json::Value = serde_json::from_str(&retry_body).unwrap();
+        assert_eq!(retry["queued"], true);
+        assert_eq!(store.get_team_task(&task).unwrap().unwrap().status, "ready");
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }
 

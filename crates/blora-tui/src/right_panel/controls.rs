@@ -28,12 +28,11 @@ impl RightPanel {
 
     pub fn inherit_controls(
         &mut self,
-        permission: blora_policy::PermissionMode,
+        _permission: blora_policy::PermissionMode,
         model: &str,
         provider: &str,
     ) {
         if let Some(chat) = self.chat.as_mut() {
-            chat.permission.get_or_insert(permission);
             chat.route.get_or_insert_with(|| {
                 (
                     if model.is_empty() {
@@ -75,13 +74,35 @@ impl RightPanel {
         main: &mut blora_policy::PermissionMode,
     ) {
         match &self.control_owner {
-            ControlOwner::Main => *main = mode,
+            ControlOwner::Main => {
+                *main = mode;
+            }
             ControlOwner::Side(id) => {
                 if let Some(chat) = self.chat.as_mut().filter(|chat| &chat.id == id) {
-                    chat.permission = Some(mode);
+                    chat.set_permission(mode, *main);
                 }
             }
         }
+    }
+
+    /// Apply a side-chat permission choice without touching the main mode.
+    pub(crate) fn apply_permission_with_main(
+        &mut self,
+        mode: blora_policy::PermissionMode,
+        main: blora_policy::PermissionMode,
+    ) {
+        if let Some(chat_id) = self.control_chat().map(|chat| chat.id.clone())
+            && let Some(chat) = self.chat.as_mut().filter(|chat| chat.id == chat_id)
+        {
+            chat.set_permission(mode, main);
+        }
+    }
+
+    pub(crate) fn side_permission(
+        &self,
+        main: blora_policy::PermissionMode,
+    ) -> Option<blora_policy::PermissionMode> {
+        self.control_chat().map(|chat| chat.permission(main))
     }
 
     pub fn cancel_guard(&self) -> super::lifecycle::CancelGuard {
@@ -215,7 +236,9 @@ mod tests {
 
     #[test]
     fn side_permission_control_targets_the_focused_chat_not_the_main_session() {
-        use crate::traffic_controls::{PickerInput, SideControlDialogs, handle_permission_picker};
+        use crate::traffic_controls::{
+            PermissionPickerOutcome, PickerInput, SideControlDialogs, handle_permission_picker,
+        };
         use blora_policy::PermissionMode;
 
         let runtime =
@@ -230,8 +253,7 @@ mod tests {
         panel.focused = true;
         let mut stack = crate::dialogs::DialogStack::default();
         let mut permission = None;
-        let mut main = PermissionMode::Ask;
-        let mut side = PermissionMode::Auto;
+        let main = PermissionMode::Ask;
         let event = Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert!(
             SideControlDialogs {
@@ -240,15 +262,7 @@ mod tests {
                 permission: &mut permission,
                 context: &mut None
             }
-            .route(
-                &mut panel,
-                &event,
-                &runtime,
-                ("", ""),
-                main,
-                &mut side,
-                false,
-            )
+            .route(&mut panel, &event, &runtime, ("", ""), main, false,)
         );
         assert_eq!(stack.top(), Some(crate::dialogs::DialogId::Permission));
         assert_eq!(panel.control_chat().map(|chat| &chat.id), Some(&side_id));
@@ -258,15 +272,18 @@ mod tests {
                 .position(|mode| *mode == PermissionMode::Plan)
                 .unwrap(),
         );
-        assert!(
-            handle_permission_picker(
-                PickerInput::Click(Some(&row)),
-                &mut permission,
-                &mut panel,
-                &mut side,
-            )
-            .is_some()
-        );
+        let outcome =
+            handle_permission_picker(PickerInput::Click(Some(&row)), &mut permission, main, false);
+        assert!(matches!(
+            outcome,
+            PermissionPickerOutcome::Applied {
+                main_owner: false,
+                ..
+            }
+        ));
+        let mut side_main = main;
+        panel.apply_permission(PermissionMode::Plan, &mut side_main);
+        assert_eq!(side_main, main);
         assert_eq!(
             panel.control_chat().unwrap().permission(main),
             PermissionMode::Plan

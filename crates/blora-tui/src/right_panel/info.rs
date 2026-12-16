@@ -655,6 +655,7 @@ mod tests {
             running: false,
             tick: 0,
             pointer: None,
+            reduce_motion: false,
             text_selection: None,
         };
         let content = build(&model, false, 40, &Theme::current());

@@ -901,10 +901,21 @@ impl SqliteStore {
                 .optional()
                 .map_err(BloraError::storage)?;
             if let Some(task_id) = task_id {
+                if let Some(current_status) = tx
+                    .query_row(
+                        "SELECT status FROM team_tasks WHERE id=?1",
+                        [&task_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(BloraError::storage)?
+                {
+                    Self::validate_team_task_transition(&current_status, status)?;
+                }
                 let updated = tx
                     .execute(
                         "UPDATE team_tasks SET status=?2, updated_at=?3,
-                            completed_at=CASE WHEN ?2='review' THEN NULL ELSE ?3 END,
+                            completed_at=CASE WHEN ?2 IN ('done','cancelled') THEN ?3 ELSE NULL END,
                             dispatch_agent_id=CASE WHEN ?2='review' THEN dispatch_agent_id ELSE NULL END
                          WHERE id=?1 AND status='in_progress' AND dispatch_agent_id=?4",
                         params![task_id, status, now.to_rfc3339(), id.as_str()],

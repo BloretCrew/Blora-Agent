@@ -32,6 +32,9 @@ pub(super) struct DaemonViewState<'a> {
     pub workspace_entries: &'a [String],
     pub workspace_selection: usize,
     pub transcript_lines: &'a [Line<'static>],
+    pub transcript_blocks: &'a [crate::view::AssistantBlock],
+    pub transcript_reveal: Option<&'a crate::view::RevealState>,
+    pub transcript_session: &'a str,
     pub search_mode: bool,
     pub input_mode: bool,
     pub creating_session: bool,
@@ -44,6 +47,16 @@ pub(super) struct DaemonViewState<'a> {
 }
 
 pub(super) fn draw_page(frame: &mut ratatui::Frame<'_>, state: &DaemonViewState<'_>) {
+    draw_page_with_content(frame, state, None, false, std::time::Instant::now());
+}
+
+pub(super) fn draw_page_with_content(
+    frame: &mut ratatui::Frame<'_>,
+    state: &DaemonViewState<'_>,
+    mut animation: Option<&mut crate::view::ContentAnimation>,
+    reduce_motion: bool,
+    now: std::time::Instant,
+) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(5), Constraint::Length(3)])
@@ -172,14 +185,29 @@ pub(super) fn draw_page(frame: &mut ratatui::Frame<'_>, state: &DaemonViewState<
             Block::default().title(title).borders(Borders::ALL),
             chunks[0],
         );
-        crate::conversation::render_readonly_lines(
-            frame,
-            inner,
-            state.transcript_lines,
-            0,
-            None,
-            &crate::theme::Theme::current(),
-        );
+        let theme = crate::theme::Theme::current();
+        if let Some(reveal) = state.transcript_reveal {
+            let lines = reveal_render_lines(
+                state.transcript_lines,
+                &state.transcript_blocks,
+                reveal,
+                state.transcript_session,
+                inner.width as usize,
+                &theme,
+                now,
+                reduce_motion,
+            );
+            crate::conversation::render_readonly_lines(frame, inner, &lines, 0, None, &theme);
+        } else {
+            crate::conversation::render_readonly_lines(
+                frame,
+                inner,
+                state.transcript_lines,
+                0,
+                None,
+                &theme,
+            );
+        }
     } else {
         frame.render_widget(
             List::new(items).block(Block::default().title(title).borders(Borders::ALL)),
@@ -211,6 +239,9 @@ pub(super) fn draw_page(frame: &mut ratatui::Frame<'_>, state: &DaemonViewState<
         ))),
         chunks[1],
     );
+    if let Some(animation) = animation.as_deref_mut() {
+        animation.present(frame, now, reduce_motion);
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +272,9 @@ mod tests {
                         workspace_entries: &[],
                         workspace_selection: 0,
                         transcript_lines: &[],
+                        transcript_blocks: &[],
+                        transcript_reveal: None,
+                        transcript_session: "",
                         search_mode: false,
                         input_mode: false,
                         creating_session: false,
@@ -263,8 +297,64 @@ pub(super) fn session_projection_lines(
     snapshot: &SessionSnapshot,
     width: usize,
 ) -> Vec<Line<'static>> {
-    crate::session_snapshot_view::SessionDisplaySnapshot::from_daemon(snapshot)
-        .transcript_ratatui_lines(width, &crate::theme::Theme::current())
+    session_projection_lines_with_state(snapshot, width, None, false).0
+}
+
+pub(super) fn session_projection_transcript(
+    snapshot: &SessionSnapshot,
+    width: usize,
+) -> (Vec<Line<'static>>, Vec<crate::view::AssistantBlock>) {
+    session_projection_lines_with_state(snapshot, width, None, false)
+}
+
+fn reveal_render_lines(
+    lines: &[Line<'static>],
+    blocks: &[crate::view::AssistantBlock],
+    reveal: &crate::view::RevealState,
+    session_id: &str,
+    _width: usize,
+    _theme: &crate::theme::Theme,
+    now: std::time::Instant,
+    reduce_motion: bool,
+) -> Vec<Line<'static>> {
+    if blocks.is_empty() || reduce_motion {
+        return lines.to_vec();
+    }
+    let mut source = lines.to_vec();
+    let counts = reveal.counts(session_id, blocks, now, reduce_motion);
+    for (block, count) in blocks.iter().zip(counts) {
+        let Some(visible) = count else {
+            continue;
+        };
+        let mut remaining = visible;
+        let start = block.body_start_line.min(source.len());
+        let end = block.end_line.min(source.len());
+        for line in &mut source[start..end] {
+            let consumed = crate::view::conceal_line_consume(line, block.body_column, remaining);
+            remaining = remaining.saturating_sub(consumed);
+        }
+    }
+    source
+}
+
+pub(super) fn session_projection_lines_with_state(
+    snapshot: &SessionSnapshot,
+    width: usize,
+    mut reveal: Option<&mut crate::view::RevealState>,
+    reduce_motion: bool,
+) -> (Vec<Line<'static>>, Vec<crate::view::AssistantBlock>) {
+    let display = crate::session_snapshot_view::SessionDisplaySnapshot::from_daemon(snapshot);
+    match reveal.as_deref_mut() {
+        Some(reveal) => display.transcript_lines_with_reveal_metadata(
+            width,
+            &crate::theme::Theme::current(),
+            reveal,
+            reduce_motion,
+        ),
+        None => {
+            display.transcript_ratatui_lines_with_metadata(width, &crate::theme::Theme::current())
+        }
+    }
 }
 
 pub(super) fn event_display_line(sequence: u64, event: &Value) -> String {
@@ -301,8 +391,85 @@ pub(super) fn event_display_line(sequence: u64, event: &Value) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TranscriptEventKind {
+    User,
+    AssistantDelta,
+    AssistantCompleted,
+    Other,
+}
+
+pub(super) fn transcript_event_kind(event: &Value) -> TranscriptEventKind {
+    match event["type"].as_str() {
+        Some("user.input") => TranscriptEventKind::User,
+        Some("assistant.delta") => TranscriptEventKind::AssistantDelta,
+        Some("assistant.message.completed") => TranscriptEventKind::AssistantCompleted,
+        _ => TranscriptEventKind::Other,
+    }
+}
+
+pub(super) fn event_role_block_lines(
+    role: &str,
+    accent: ratatui::style::Color,
+    text: &str,
+    width: usize,
+    theme: &crate::theme::Theme,
+) -> Vec<Line<'static>> {
+    crate::view::role_block_lines(role, accent, text, width, None, true, theme)
+}
+
+pub(super) fn append_display_event(lines: &mut Vec<Line<'static>>, sequence: u64, event: &Value) {
+    lines.push(Line::raw(event_display_line(sequence, event)));
+}
+
 pub(super) fn interrupted_run_notice(snapshot: &SessionSnapshot) -> Option<&'static str> {
     (snapshot.run_status.as_deref() == Some("interrupted")).then_some(
         "此 session 有 interrupted run；副作用结果未知且不会自动恢复。检查历史/工具详情及工作区后，再决定是否以新请求重新运行。",
     )
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+
+    #[test]
+    fn reveal_render_hides_assistant_body_but_keeps_header() {
+        let snapshot: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "id":"ses_reveal",
+            "title":"reveal",
+            "workspace_path":"/workspace",
+            "mode":"code",
+            "status":"active",
+            "last_sequence":1,
+            "run_status":"idle",
+            "transcript":[{"kind":"assistant.message","text":"hello world"}]
+        }))
+        .unwrap();
+        let (lines, blocks) = session_projection_transcript(&snapshot, 80);
+        let mut reveal = crate::view::RevealState::new();
+        reveal.reset_session("ses_reveal");
+        reveal.advance("ses_reveal", &blocks, std::time::Instant::now(), false);
+        reveal.synthetic_started(
+            &blocks[0].key,
+            std::time::Instant::now(),
+            blocks[0].text.chars().count(),
+            &blocks[0].text,
+        );
+        let rendered = reveal_render_lines(
+            &lines,
+            &blocks,
+            &reveal,
+            "ses_reveal",
+            80,
+            &crate::theme::Theme::current(),
+            std::time::Instant::now(),
+            false,
+        );
+        assert!(rendered[0].to_string().contains("Blora"));
+        assert!(
+            !rendered
+                .iter()
+                .any(|line| line.to_string().contains("hello"))
+        );
+    }
 }

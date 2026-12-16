@@ -190,7 +190,6 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     ) {
         return PointerOutcome::Consumed;
     }
-    let previous_permission = *context.permission_mode;
     if traffic_controls::dispatch_permission_pointer(
         top_dialog,
         context.hit.as_ref(),
@@ -198,18 +197,12 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.permission_dialog,
         context.right_panel,
         context.permission_mode,
+        context.main_permission_owner,
         context.confirmed_permission,
+        Some(context.display_preferences),
         context.dialog_stack,
         context.status,
     ) {
-        if context.main_permission_owner && *context.permission_mode != previous_permission {
-            if let Err(error) = context
-                .display_preferences
-                .set_permission_mode(*context.permission_mode)
-            {
-                *context.status = format!("权限模式已切换，但保存失败：{error}");
-            }
-        }
         return PointerOutcome::Consumed;
     }
     if traffic_controls::handle_traffic_light(
@@ -370,6 +363,16 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.dialog_stack,
         context.settings_dialog,
     ) {
+        // Sidebar settings are opened by the active UI context. If the side
+        // chat currently owns focus, keep that owner so permission changes in
+        // settings stay scoped to the side session.
+        if context.right_panel.chat_focused()
+            && let Some(chat) = context.right_panel.chat.as_ref()
+        {
+            context.right_panel.control_owner = right_panel::ControlOwner::Side(chat.id.clone());
+        } else {
+            context.right_panel.control_owner = right_panel::ControlOwner::Main;
+        }
         return PointerOutcome::Consumed;
     }
     if let Some(project_index) = project_picker::project_pointer_row(context.hit.as_ref()) {
@@ -446,6 +449,16 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         return PointerOutcome::Consumed;
     }
     let was_focus = settings::focus_mode();
+    let main_owner = context.main_permission_owner;
+    let previous_settings_permission = if main_owner {
+        *context.permission_mode
+    } else {
+        context
+            .right_panel
+            .side_permission(*context.permission_mode)
+            .unwrap_or(*context.permission_mode)
+    };
+    let mut settings_permission = previous_settings_permission;
     if settings::dispatch_pointer(
         context.hit.as_ref(),
         top_dialog,
@@ -456,7 +469,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         settings::Values {
             reduce_motion: context.settings_values.reduce_motion,
             message_roles: context.settings_values.message_roles,
-            permission: context.permission_mode,
+            permission: &mut settings_permission,
             hide_tools: context.settings_values.hide_tools,
             model: context.settings_values.model,
             provider: context.settings_values.provider,
@@ -465,6 +478,24 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.main_permission_owner,
         context.display_preferences,
     ) {
+        if settings_permission != previous_settings_permission {
+            if main_owner {
+                *context.permission_mode = settings_permission;
+                *context.status = traffic_controls::commit_main_mode(
+                    previous_settings_permission,
+                    settings_permission,
+                    context.confirmed_permission,
+                    context.display_preferences,
+                );
+            } else {
+                *context.status = traffic_controls::commit_side_mode(
+                    previous_settings_permission,
+                    settings_permission,
+                    *context.permission_mode,
+                    context.right_panel,
+                );
+            }
+        }
         if let Some(dialog) = context.settings_dialog.as_mut()
             && dialog.page == settings::SETTINGS_DAEMON_PAGE
         {
@@ -599,7 +630,9 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.permission_dialog,
         context.right_panel,
         context.permission_mode,
+        context.main_permission_owner,
         context.confirmed_permission,
+        Some(context.display_preferences),
         context.dialog_stack,
         context.status,
     ) {

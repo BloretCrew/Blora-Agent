@@ -192,7 +192,7 @@ mod tests {
                         error: "worker launch failed".to_owned(),
                         message_id: Some(message_id),
                     }),
-                 ))
+                ))
                 .unwrap();
         }
         let metrics = store.agent_message_metrics("/tmp/retry-metrics").unwrap();
@@ -674,7 +674,7 @@ mod tests {
                     column_id: None,
                     title: title.to_owned(),
                     description: None,
-                        status: "ready".to_owned(),
+                    status: "ready".to_owned(),
                     priority: 0,
                     assignee_agent_id: None,
                     depends_on_json: None,
@@ -765,13 +765,193 @@ mod tests {
         assert_eq!(page_one.len(), 1);
         assert_eq!(page_one[0].text, "message-0");
         let page_two = store
-            .list_visible_agent_messages(&target, &visible_sessions, &[], None, page_one[0].id, 2, None)
+            .list_visible_agent_messages(
+                &target,
+                &visible_sessions,
+                &[],
+                None,
+                page_one[0].id,
+                2,
+                None,
+            )
             .unwrap();
         assert_eq!(page_two.len(), 1);
         assert_eq!(page_two[0].text, "message-1");
         assert!(
             store
                 .list_visible_agent_messages(&target, &[], &[], None, 0, 10, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn visible_agent_message_listing_filters_by_visible_sender_and_pages() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let target_session = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: "/tmp/sender-filter".to_owned(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let first_sender = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: "/tmp/sender-filter".to_owned(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let second_sender = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: "/tmp/sender-filter".to_owned(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let target = AgentId::generate();
+        let now = chrono::Utc::now();
+        store
+            .insert_agent(&crate::AgentRecord {
+                id: target.clone(),
+                parent_session_id: first_sender.clone(),
+                child_session_id: target_session.clone(),
+                role: "worker".to_owned(),
+                depth: 1,
+                status: "running".to_owned(),
+                budget_turns: 1,
+                workspace_read_only: false,
+                summary: None,
+                summary_delivered: false,
+                owner_pid: None,
+                cancel_requested: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        for (index, sender) in [&first_sender, &second_sender, &first_sender]
+            .into_iter()
+            .enumerate()
+        {
+            let event_sender = sender.clone();
+            let event_target = target.clone();
+            let event_target_session = target_session.clone();
+            store
+                .insert_agent_message(
+                    &target_session,
+                    sender,
+                    None,
+                    &target,
+                    None,
+                    &format!("sender-filter-{index}"),
+                    &format!("message-{index}"),
+                    false,
+                    "text",
+                    None,
+                    Box::new(move |id| {
+                        KnownPayload::AgentMessageQueued(blora_events::AgentMessage {
+                            message_id: id,
+                            schema_version: 1,
+                            correlation_id: None,
+                            kind: "text".to_owned(),
+                            sender_session_id: event_sender,
+                            sender_agent_id: None,
+                            target_session_id: event_target_session,
+                            target_agent_id: event_target,
+                            team_id: None,
+                            summary: format!("message-{index}"),
+                            text: Some(format!("message-{index}")),
+                            reason: None,
+                        })
+                    }),
+                )
+                .unwrap();
+        }
+
+        let visible_sessions = [first_sender.clone(), second_sender.clone()];
+        let first_page = store
+            .list_visible_agent_messages(
+                &target,
+                &visible_sessions,
+                &[],
+                None,
+                0,
+                1,
+                Some(&first_sender),
+            )
+            .unwrap();
+        assert_eq!(first_page.len(), 1);
+        assert_eq!(first_page[0].text, "message-0");
+        assert_eq!(
+            first_page[0].sender_session_id.as_ref(),
+            Some(&first_sender)
+        );
+
+        let second_page = store
+            .list_visible_agent_messages(
+                &target,
+                &visible_sessions,
+                &[],
+                None,
+                first_page[0].id,
+                1,
+                Some(&first_sender),
+            )
+            .unwrap();
+        assert_eq!(second_page.len(), 1);
+        assert_eq!(second_page[0].text, "message-2");
+        assert_eq!(
+            second_page[0].sender_session_id.as_ref(),
+            Some(&first_sender)
+        );
+
+        let third_page = store
+            .list_visible_agent_messages(
+                &target,
+                &visible_sessions,
+                &[],
+                None,
+                second_page[0].id,
+                1,
+                Some(&first_sender),
+            )
+            .unwrap();
+        assert!(third_page.is_empty());
+
+        let second_sender_messages = store
+            .list_visible_agent_messages(
+                &target,
+                &visible_sessions,
+                &[],
+                None,
+                0,
+                10,
+                Some(&second_sender),
+            )
+            .unwrap();
+        assert_eq!(second_sender_messages.len(), 1);
+        assert_eq!(second_sender_messages[0].text, "message-1");
+
+        assert!(
+            store
+                .list_visible_agent_messages(&target, &[], &[], None, 0, 10, Some(&first_sender),)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_visible_agent_messages(
+                    &target,
+                    &visible_sessions,
+                    &[],
+                    None,
+                    0,
+                    10,
+                    Some(&SessionId::generate()),
+                )
                 .unwrap()
                 .is_empty()
         );
@@ -929,7 +1109,15 @@ mod tests {
             )
             .unwrap();
         let page = store
-            .list_visible_agent_messages(&target, &[], std::slice::from_ref(&team_id), None, 0, 10, None)
+            .list_visible_agent_messages(
+                &target,
+                &[],
+                std::slice::from_ref(&team_id),
+                None,
+                0,
+                10,
+                None,
+            )
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].id, message.id);
@@ -2212,19 +2400,15 @@ impl SqliteStore {
         let mut messages = Vec::new();
         for row in rows {
             let message = row.map_err(BloraError::storage)?;
-            let session_visible = message.sender_session_id.as_ref().is_some_and(|session| {
-                visible_sessions.contains(session)
-            });
+            let session_visible = message
+                .sender_session_id
+                .as_ref()
+                .is_some_and(|session| visible_sessions.contains(session));
             let team_visible = message.message_team_id.as_ref().is_some_and(|team| {
                 team_ids.contains(team)
                     && message.sender_session_id.as_ref().is_some_and(|sender| {
-                        self.store_team_message_is_active_in_transaction(
-                            &conn,
-                            agent,
-                            sender,
-                            team,
-                        )
-                        .unwrap_or(false)
+                        self.store_team_message_is_active_in_transaction(&conn, agent, sender, team)
+                            .unwrap_or(false)
                     })
             });
             if session_visible || team_visible {

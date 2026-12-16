@@ -18,9 +18,93 @@ pub fn draw_animated(
     transcript_cache: &mut TranscriptCache,
     visuals: &mut crate::dialogs::DialogVisuals,
     now: std::time::Instant,
+    guide: Option<&mut crate::onboarding::Onboarding>,
+    username: &str,
+    logged_in: bool,
+) -> HitMap {
+    draw_animated_impl(
+        frame,
+        model,
+        transcript_cache,
+        visuals,
+        now,
+        guide,
+        username,
+        logged_in,
+        None,
+        false,
+        None,
+    )
+}
+
+pub fn draw_animated_with_content(
+    frame: &mut Frame<'_>,
+    model: Option<&FrameModel<'_>>,
+    transcript_cache: &mut TranscriptCache,
+    visuals: &mut crate::dialogs::DialogVisuals,
+    now: std::time::Instant,
+    guide: Option<&mut crate::onboarding::Onboarding>,
+    username: &str,
+    logged_in: bool,
+    animation: &mut super::ContentAnimation,
+    reduce_motion: bool,
+) -> HitMap {
+    draw_animated_impl(
+        frame,
+        model,
+        transcript_cache,
+        visuals,
+        now,
+        guide,
+        username,
+        logged_in,
+        Some(animation),
+        reduce_motion,
+        None,
+    )
+}
+
+pub fn draw_animated_with_content_and_exit_confirm(
+    frame: &mut Frame<'_>,
+    model: Option<&FrameModel<'_>>,
+    transcript_cache: &mut TranscriptCache,
+    visuals: &mut crate::dialogs::DialogVisuals,
+    now: std::time::Instant,
+    guide: Option<&mut crate::onboarding::Onboarding>,
+    username: &str,
+    logged_in: bool,
+    animation: &mut super::ContentAnimation,
+    reduce_motion: bool,
+    exit_confirm: Option<usize>,
+) -> HitMap {
+    draw_animated_impl(
+        frame,
+        model,
+        transcript_cache,
+        visuals,
+        now,
+        guide,
+        username,
+        logged_in,
+        Some(animation),
+        reduce_motion,
+        exit_confirm,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_animated_impl(
+    frame: &mut Frame<'_>,
+    model: Option<&FrameModel<'_>>,
+    transcript_cache: &mut TranscriptCache,
+    visuals: &mut crate::dialogs::DialogVisuals,
+    now: std::time::Instant,
     mut guide: Option<&mut crate::onboarding::Onboarding>,
     username: &str,
     logged_in: bool,
+    mut animation: Option<&mut super::ContentAnimation>,
+    reduce_motion: bool,
+    exit_confirm: Option<usize>,
 ) -> HitMap {
     let theme = Theme::current();
     let area = frame.area();
@@ -111,6 +195,19 @@ pub fn draw_animated(
     }
     if top_is_settings {
         hits = base_hits;
+    }
+    if let Some(selected) = exit_confirm {
+        super::render_exit_confirm_dialog(
+            frame,
+            area,
+            model.and_then(|model| model.pointer),
+            selected,
+            &theme,
+            &mut hits,
+        );
+    }
+    if let Some(animation) = animation.as_deref_mut() {
+        animation.present(frame, now, reduce_motion);
     }
     hits
 }

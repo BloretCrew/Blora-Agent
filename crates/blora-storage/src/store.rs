@@ -34,6 +34,20 @@ pub trait RuntimeStore: Send + Sync {
     ) -> Result<bool> {
         Err(BloraError::storage("team task claim not supported"))
     }
+    fn claim_team_task_with_event(
+        &self,
+        _id: &blora_types::TeamTaskId,
+        _assignee: Option<&str>,
+        _column_id: Option<&str>,
+        _event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        Err(BloraError::storage("team task claim not supported"))
+    }
+    fn restore_unclaimed_team_task(&self, _id: &blora_types::TeamTaskId) -> Result<bool> {
+        Err(BloraError::storage(
+            "team task claim rollback not supported",
+        ))
+    }
     fn record_team_task_dispatch(
         &self,
         _id: &blora_types::TeamTaskId,
@@ -186,6 +200,7 @@ pub trait RuntimeStore: Send + Sync {
         _status: Option<&str>,
         _after: i64,
         _limit: usize,
+        _sender_session_id: Option<&SessionId>,
     ) -> Result<Vec<InboxItem>> {
         Err(BloraError::storage("agent message listing not supported"))
     }
@@ -295,6 +310,13 @@ pub trait RuntimeStore: Send + Sync {
     fn delete_task(&self, task_id: &TaskId) -> Result<bool>;
     fn delete_team(&self, id: &blora_types::TeamId) -> Result<bool>;
     fn delete_team_task(&self, id: &blora_types::TeamTaskId) -> Result<bool>;
+    fn delete_team_task_with_event(
+        &self,
+        _id: &blora_types::TeamTaskId,
+        _event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        Err(BloraError::storage("team task deletion not supported"))
+    }
     fn delete_workflow(&self, id: &blora_types::WorkflowId) -> Result<bool>;
     fn enable_session_tool(
         &self,
@@ -378,6 +400,13 @@ pub trait RuntimeStore: Send + Sync {
     fn insert_team(&self, team: &TeamRecord) -> Result<()>;
     fn insert_team_column(&self, column: &TeamColumnRecord) -> Result<()>;
     fn insert_team_task(&self, task: &TeamTaskRecord) -> Result<()>;
+    fn insert_team_task_with_event(
+        &self,
+        _task: &TeamTaskRecord,
+        _event: NewEvent,
+    ) -> Result<EventEnvelope> {
+        Err(BloraError::storage("team task creation not supported"))
+    }
     fn insert_workflow(&self, workflow: &WorkflowRecord) -> Result<()>;
     fn insert_workflow_run(&self, run: &WorkflowRunRecord) -> Result<()>;
     fn last_sequence(&self, session_id: &SessionId) -> Result<u64>;
@@ -693,6 +722,18 @@ impl RuntimeStore for SqliteStore {
     ) -> Result<bool> {
         SqliteStore::claim_team_task(self, id, assignee, column_id)
     }
+    fn claim_team_task_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        assignee: Option<&str>,
+        column_id: Option<&str>,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        SqliteStore::claim_team_task_with_event(self, id, assignee, column_id, event)
+    }
+    fn restore_unclaimed_team_task(&self, id: &blora_types::TeamTaskId) -> Result<bool> {
+        SqliteStore::restore_unclaimed_team_task(self, id)
+    }
     fn record_team_task_dispatch(
         &self,
         id: &blora_types::TeamTaskId,
@@ -887,6 +928,7 @@ impl RuntimeStore for SqliteStore {
         status: Option<&str>,
         after: i64,
         limit: usize,
+        sender_session_id: Option<&SessionId>,
     ) -> Result<Vec<InboxItem>> {
         SqliteStore::list_visible_agent_messages(
             self,
@@ -896,6 +938,7 @@ impl RuntimeStore for SqliteStore {
             status,
             after,
             limit,
+            sender_session_id,
         )
     }
     fn insert_agent_message(
@@ -1066,6 +1109,13 @@ impl RuntimeStore for SqliteStore {
     fn delete_team_task(&self, id: &blora_types::TeamTaskId) -> Result<bool> {
         SqliteStore::delete_team_task(self, id)
     }
+    fn delete_team_task_with_event(
+        &self,
+        id: &blora_types::TeamTaskId,
+        event: NewEvent,
+    ) -> Result<Option<EventEnvelope>> {
+        SqliteStore::delete_team_task_with_event(self, id, event)
+    }
     fn delete_workflow(&self, id: &blora_types::WorkflowId) -> Result<bool> {
         SqliteStore::delete_workflow(self, id)
     }
@@ -1226,6 +1276,13 @@ impl RuntimeStore for SqliteStore {
     }
     fn insert_team_task(&self, task: &TeamTaskRecord) -> Result<()> {
         SqliteStore::insert_team_task(self, task)
+    }
+    fn insert_team_task_with_event(
+        &self,
+        task: &TeamTaskRecord,
+        event: NewEvent,
+    ) -> Result<EventEnvelope> {
+        SqliteStore::insert_team_task_with_event(self, task, event)
     }
     fn insert_workflow(&self, workflow: &WorkflowRecord) -> Result<()> {
         SqliteStore::insert_workflow(self, workflow)

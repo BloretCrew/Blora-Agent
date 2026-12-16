@@ -131,14 +131,15 @@ impl Runtime {
         let report = match review {
             Ok(report) => report,
             Err(error) => {
-                return Err(BloraError::Other(format!(
-                    "turn-limit subagent review failed: {error}"
+                return Ok(TurnLimitReview::Pause(format!(
+                    "Turn-limit review could not complete: {error}"
                 )));
             }
         };
         if !Self::is_valid_review(&report) {
-            return Err(BloraError::Other(
-                "turn-limit subagent returned an invalid report".to_owned(),
+            return Ok(TurnLimitReview::Pause(
+                "The turn-limit review returned an invalid report. Resume the task to continue."
+                    .to_owned(),
             ));
         }
         let review = format!("subagent report: {report}");
@@ -188,10 +189,10 @@ impl Runtime {
         };
         let parsed: serde_json::Value = match serde_json::from_str(&text) {
             Ok(value) => value,
-            Err(error) => {
-                return Err(BloraError::Other(format!(
-                    "turn-limit decision returned invalid JSON: {error}"
-                )));
+            Err(_) => {
+                return Ok(TurnLimitReview::Pause(
+                    "The turn-limit decision was invalid. Resume the task to continue.".to_owned(),
+                ));
             }
         };
         match parsed.get("action").and_then(serde_json::Value::as_str) {
@@ -220,8 +221,9 @@ impl Runtime {
             }
             Some("continue") => {}
             _ => {
-                return Err(BloraError::Other(
-                    "turn-limit decision action was invalid".to_owned(),
+                return Ok(TurnLimitReview::Pause(
+                    "The turn-limit decision action was invalid. Resume the task to continue."
+                        .to_owned(),
                 ));
             }
         }

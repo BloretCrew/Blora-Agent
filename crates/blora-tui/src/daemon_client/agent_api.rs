@@ -51,6 +51,10 @@ pub struct AgentMutationResponse {
     #[serde(default)]
     pub message_id: Option<String>,
     #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_status: Option<String>,
+    #[serde(default)]
     pub run_id: Option<String>,
 }
 
@@ -196,7 +200,22 @@ impl DaemonClient {
                     return Ok("暂无 Agent 消息".to_owned());
                 }
                 Ok(page.messages.into_iter().map(|message| {
-                    format!("#{} [{}] {}", message.id, message.status, message.text.unwrap_or_else(|| "(无正文)".to_owned()))
+                    let deadline = message.response_deadline_at.as_deref().map_or_else(
+                        String::new,
+                        |deadline| {
+                            if message.response_overdue {
+                                format!(" overdue={deadline}")
+                            } else {
+                                format!(" deadline={deadline}")
+                            }
+                        },
+                    );
+                    format!(
+                        "#{} [{}]{deadline} {}",
+                        message.id,
+                        message.status,
+                        message.text.unwrap_or_else(|| "(无正文)".to_owned())
+                    )
                 }).collect::<Vec<_>>().join("\n"))
             }
             "read" => {
@@ -223,9 +242,26 @@ impl DaemonClient {
         limit: usize,
         status: Option<&str>,
     ) -> Result<AgentInboxPage, DaemonClientError> {
+        self.agent_inbox_filtered(agent_id, after, limit, status, None)
+    }
+
+    pub fn agent_inbox_filtered(
+        &self,
+        agent_id: &str,
+        after: i64,
+        limit: usize,
+        status: Option<&str>,
+        sender_session_id: Option<&str>,
+    ) -> Result<AgentInboxPage, DaemonClientError> {
         let mut query = format!("after={}&limit={}", after.max(0), limit.clamp(1, 100));
         if let Some(status) = status {
             query.push_str(&format!("&status={}", encode_query_component(status)));
+        }
+        if let Some(sender_session_id) = sender_session_id {
+            query.push_str(&format!(
+                "&sender_session_id={}",
+                encode_query_component(sender_session_id)
+            ));
         }
         self.get_json(&format!(
             "/api/agents/{}/messages?{query}",
@@ -399,6 +435,24 @@ impl DaemonClient {
             &format!("/api/agents/{}/resume", encode_query_component(agent_id)),
             &serde_json::json!({
                 "prompt": prompt,
+                "auto_approve": auto_approve,
+                "confirmed": auto_approve,
+            }),
+        )
+    }
+
+    pub fn follow_up_agent(
+        &self,
+        agent_id: &str,
+        prompt: &str,
+        request_key: Option<&str>,
+        auto_approve: bool,
+    ) -> Result<AgentMutationResponse, DaemonClientError> {
+        self.post_json(
+            &format!("/api/agents/{}/follow-up", encode_query_component(agent_id)),
+            &serde_json::json!({
+                "prompt": prompt,
+                "request_key": request_key,
                 "auto_approve": auto_approve,
                 "confirmed": auto_approve,
             }),

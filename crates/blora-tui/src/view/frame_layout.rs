@@ -376,6 +376,7 @@ mod tests {
             running: false,
             tick: 0,
             pointer: None,
+            reduce_motion: false,
             text_selection: None,
         };
         let compact = geometry(Rect::new(0, 0, 123, 24), &model);

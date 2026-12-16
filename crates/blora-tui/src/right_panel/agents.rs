@@ -1205,6 +1205,7 @@ mod tests {
             running: true,
             tick: 0,
             pointer: None,
+            reduce_motion: false,
             text_selection: None,
         };
         let mut hits = Vec::new();

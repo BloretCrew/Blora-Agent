@@ -104,15 +104,11 @@ pub(super) async fn extensions(
         }
     }
     skills.sort();
-    let mcp_configured = std::env::var_os("BLORA_MCP_COMMAND").is_some()
-        || std::env::var_os("BLORA_MCP_CONFIG").is_some()
-        || path.join(".blora/mcp.json").exists()
-        || std::env::var_os("BLORA_HOME")
-            .map(|home| PathBuf::from(home).join("mcp.json").exists())
-            .unwrap_or(false);
+    let mcp_servers = state.runtime.mcp_server_statuses(&path);
+    let mcp_configured = !mcp_servers.is_empty();
     Ok(Json(
         json!({"plugins": state.runtime.list_plugins(&path).iter().map(|plugin| json!({"name": plugin.name, "description": plugin.description, "parameters": plugin.parameters})).collect::<Vec<_>>(),
-        "tools": tools, "skills": skills, "mcp_configured": mcp_configured, "hooks_configured": std::env::var_os("BLORA_HOOKS_DIR").is_some()}),
+        "tools": tools, "skills": skills, "mcp_configured": mcp_configured, "mcp_servers": mcp_servers, "hooks_configured": std::env::var_os("BLORA_HOOKS_DIR").is_some()}),
     ))
 }
 
@@ -123,12 +119,13 @@ pub(super) async fn diagnostics(
 ) -> Result<Json<Value>, ApiError> {
     let (id, path) = session(&state, &headers, &id)?;
     let projection = state.runtime.show_session(&id)?;
+    let mcp_servers = state.runtime.mcp_server_statuses(&path);
     Ok(Json(
         json!({"workspace_path": path, "harness": projection.harness, "provider": projection.provider, "model": projection.model,
         "external_model": projection.external_model, "permission_mode": projection.permission_mode,
         "exec": std::env::var("BLORA_EXEC").unwrap_or_else(|_| "local".to_owned()),
         "worktree": std::env::var_os("BLORA_WORKTREE").is_some(), "network": state.runtime.config().network_allowed().unwrap_or(false),
-        "pty": std::env::var_os("BLORA_PTY").is_some(), "mcp_configured": std::env::var_os("BLORA_MCP_COMMAND").is_some(),
+        "pty": std::env::var_os("BLORA_PTY").is_some(), "mcp_configured": !mcp_servers.is_empty(), "mcp_servers": mcp_servers,
         "hooks_configured": std::env::var_os("BLORA_HOOKS_DIR").is_some(), "gateway": state.require_auth}),
     ))
 }

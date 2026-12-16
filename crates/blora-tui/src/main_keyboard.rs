@@ -77,28 +77,29 @@ pub(super) fn apply_global_shortcut(
     confirmed_permission: &mut PermissionMode,
     status: &mut String,
 ) -> bool {
-    match action {
-        GlobalShortcut::NewSession
-        | GlobalShortcut::OpenSlashMenu
-        | GlobalShortcut::ToggleInfoPanel
-        | GlobalShortcut::OpenSessionPicker => false,
-        GlobalShortcut::NextPermissionMode => {
-            let Some(next) =
-                input_routing::next_main_permission_mode(top_dialog, key, *permission_mode)
-            else {
-                return false;
-            };
-            *permission_mode = next;
-            if next == PermissionMode::Yolo {
-                *confirmed_permission = next;
-            }
-            *status = if next == PermissionMode::Yolo {
-                format!("⚠ {} · 跳过操作审批", crate::i18n::permission_changed(next))
-            } else {
-                crate::i18n::permission_changed(next)
-            };
-            true
-        }
+    #[cfg(test)]
+    {
+        apply_global_shortcut_with_preferences(
+            action,
+            top_dialog,
+            key,
+            permission_mode,
+            confirmed_permission,
+            &traffic_controls::NoopPermissionPreferences,
+            status,
+        )
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (
+            action,
+            top_dialog,
+            key,
+            permission_mode,
+            confirmed_permission,
+            status,
+        );
+        false
     }
 }
 
@@ -111,47 +112,16 @@ pub(super) fn apply_global_shortcut_with_preferences(
     preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
     status: &mut String,
 ) -> bool {
-    if !apply_global_shortcut(
-        action,
-        top_dialog,
-        key,
-        permission_mode,
-        confirmed_permission,
-        status,
-    ) {
-        return false;
-    }
-    if action == GlobalShortcut::NextPermissionMode {
-        if *permission_mode == PermissionMode::Yolo {
-            *confirmed_permission = PermissionMode::Yolo;
-        }
-        if let Err(error) = preferences.set_permission_mode(*permission_mode) {
-            *status = format!("权限模式已切换，但保存失败：{error}");
-        }
-    }
-    true
-}
-
-pub(super) fn apply_right_permission_shortcut(
-    action: GlobalShortcut,
-    top_dialog: Option<DialogId>,
-    key: &KeyEvent,
-    permission_mode: &mut PermissionMode,
-    status: &mut String,
-) -> bool {
-    if action != GlobalShortcut::NextPermissionMode || top_dialog.is_some() {
+    if action != GlobalShortcut::NextPermissionMode {
         return false;
     }
     let Some(next) = input_routing::next_main_permission_mode(top_dialog, key, *permission_mode)
     else {
         return false;
     };
+    let previous = *permission_mode;
     *permission_mode = next;
-    *status = if next == PermissionMode::Yolo {
-        format!("⚠ {} · 跳过操作审批", crate::i18n::permission_changed(next))
-    } else {
-        crate::i18n::permission_changed(next)
-    };
+    *status = traffic_controls::commit_main_mode(previous, next, confirmed_permission, preferences);
     true
 }
 
@@ -250,7 +220,9 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         context.modal_presence.permission_dialog,
         context.right_panel,
         context.values.permission_mode,
+        context.values.main_permission_owner,
         context.values.confirmed_permission,
+        Some(context.values.display_preferences),
         context.values.status,
     ) {
         return KeyboardOutcome::Consumed;
@@ -448,6 +420,16 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         code if let Some(action) = settings::InputAction::key(code)
             && {
                 let was_focus = settings::focus_mode();
+                let main_owner = context.values.main_permission_owner;
+                let previous_permission = if main_owner {
+                    *context.values.permission_mode
+                } else {
+                    context
+                        .right_panel
+                        .side_permission(*context.values.permission_mode)
+                        .unwrap_or(*context.values.permission_mode)
+                };
+                let mut settings_permission = previous_permission;
                 let handled = settings::dispatch_input(
                     action,
                     top_dialog,
@@ -458,7 +440,7 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                     settings::Values {
                         reduce_motion: context.values.reduce_motion,
                         message_roles: context.values.message_roles,
-                        permission: context.values.permission_mode,
+                        permission: &mut settings_permission,
                         hide_tools: context.values.hide_tools,
                         model: context.values.model,
                         provider: context.values.provider,
@@ -467,6 +449,24 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                     context.values.main_permission_owner,
                     context.values.display_preferences,
                 );
+                if handled && settings_permission != previous_permission {
+                    if main_owner {
+                        *context.values.permission_mode = settings_permission;
+                        *context.values.status = traffic_controls::commit_main_mode(
+                            previous_permission,
+                            settings_permission,
+                            context.values.confirmed_permission,
+                            context.values.display_preferences,
+                        );
+                    } else {
+                        *context.values.status = traffic_controls::commit_side_mode(
+                            previous_permission,
+                            settings_permission,
+                            *context.values.permission_mode,
+                            context.right_panel,
+                        );
+                    }
+                }
                 if let Some(dialog) = context.modal_presence.settings_dialog.as_mut()
                     && dialog.page == settings::SETTINGS_DAEMON_PAGE
                 {

@@ -6,6 +6,10 @@
 use super::*;
 use blora_session::{SessionProjection, TranscriptItem};
 use ratatui::text::{Line, Span};
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn render_transcript(
     frame: &mut Frame<'_>,
@@ -59,6 +63,7 @@ pub(super) struct RenderedTranscript {
     pub(super) lines: Vec<Line<'static>>,
     pub(super) marks: Vec<ToolSummaryMark>,
     pub(super) live_visible: bool,
+    pub(super) assistant_blocks: Vec<AssistantBlock>,
 }
 
 /// Cached transcript layout. `tick` repaints only the trailing spinner.
@@ -68,6 +73,8 @@ pub(crate) struct TranscriptCache {
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) marks: Vec<ToolSummaryMark>,
     pub(crate) live_visible: bool,
+    assistant_blocks: Vec<AssistantBlock>,
+    reveal: RevealState,
     rebuilds: u64,
 }
 
@@ -117,8 +124,120 @@ impl TranscriptCache {
         self.lines = rendered.lines;
         self.marks = rendered.marks;
         self.live_visible = rendered.live_visible;
+        self.assistant_blocks = rendered.assistant_blocks;
         self.key = Some(key);
         self.rebuilds += 1;
+    }
+
+    pub(crate) fn render_in(
+        &mut self,
+        frame: &mut Frame<'_>,
+        inner: Rect,
+        model: &FrameModel<'_>,
+        theme: &Theme,
+    ) -> Vec<(Rect, Vec<usize>)> {
+        self.render_with_reduce_motion(frame, inner, model, theme, model.reduce_motion)
+    }
+
+    pub(crate) fn render_with_reduce_motion(
+        &mut self,
+        frame: &mut Frame<'_>,
+        inner: Rect,
+        model: &FrameModel<'_>,
+        theme: &Theme,
+        reduce_motion: bool,
+    ) -> Vec<(Rect, Vec<usize>)> {
+        let width = inner.width.saturating_sub(2).max(8) as usize;
+        let session_id = model
+            .projection
+            .and_then(|projection| projection.session.as_ref())
+            .map(|session| session.id.to_string())
+            .unwrap_or_default();
+        if let Some(projection) = model.projection {
+            self.ensure(
+                projection,
+                &session_id,
+                model.search,
+                model.hide_tools,
+                model.message_roles,
+                width,
+                model.user_label,
+                theme,
+            );
+        }
+        let show_cached = model.projection.is_some() && !self.lines.is_empty();
+        let spinner = show_cached && model.running;
+        let line_count = if show_cached {
+            self.lines.len() + usize::from(spinner)
+        } else {
+            0
+        };
+        let mut visible = if show_cached {
+            transcript_window(
+                &self.lines,
+                spinner.then(|| spinner_line(model.tick, theme)),
+                inner.height as usize,
+                model.scroll,
+            )
+        } else {
+            welcome_lines(inner.width as usize, inner.height as usize, theme)
+        };
+        let start_row = if show_cached {
+            window_start(line_count, inner.height as usize, model.scroll)
+        } else {
+            0
+        };
+        if show_cached {
+            let reveal_now = Instant::now();
+            self.reveal.advance(
+                &session_id,
+                &self.assistant_blocks,
+                reveal_now,
+                reduce_motion,
+            );
+            let counts = self.reveal.counts(
+                &session_id,
+                &self.assistant_blocks,
+                reveal_now,
+                reduce_motion,
+            );
+            for (block_index, count) in counts.into_iter().enumerate() {
+                let Some(block) = self.assistant_blocks.get(block_index) else {
+                    break;
+                };
+                if let Some(visible_limit) = count {
+                    let visible_start = block.body_start_line.max(start_row);
+                    let visible_end = block.end_line.min(start_row + inner.height as usize);
+                    let mut remaining = visible_limit;
+                    if visible_start > block.body_start_line {
+                        let hidden_end = visible_start.min(self.lines.len());
+                        for line in &self.lines[block.body_start_line..hidden_end] {
+                            remaining = remaining
+                                .saturating_sub(line_visible_graphemes(line, block.body_column));
+                        }
+                    }
+                    for line_index in visible_start..visible_end {
+                        if let Some(line) = visible.get_mut(line_index - start_row) {
+                            let consumed = conceal_line_consume(line, block.body_column, remaining);
+                            remaining = remaining.saturating_sub(consumed);
+                        }
+                    }
+                }
+            }
+        }
+        let visible = highlight_selection(visible, inner, model.text_selection, theme);
+        frame.render_widget(Paragraph::new(visible).style(theme.base()), inner);
+        if show_cached {
+            render_transcript_scrollbar(frame, inner, line_count, model.scroll, theme);
+            tool_summary_hit_rows(&self.marks, line_count, inner, model.scroll)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn reveal_active(&self, now: Instant) -> bool {
+        let _ = now;
+        self.reveal.reveal_active(now)
     }
 }
 
@@ -154,6 +273,530 @@ pub(crate) fn tool_summary_hit_rows(
         }
     }
     rows
+}
+
+fn render_transcript_scrollbar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    total_lines: usize,
+    scroll: usize,
+    theme: &Theme,
+) {
+    let height = area.height as usize;
+    if height < 3 || area.width < 8 || total_lines <= height {
+        return;
+    }
+    let max_scroll = total_lines - height;
+    let clamped_scroll = scroll.min(max_scroll);
+    let thumb_len = ((height * height) / total_lines).clamp(1, height);
+    let track_span = height.saturating_sub(thumb_len);
+    let from_top = max_scroll.saturating_sub(clamped_scroll);
+    let thumb_start = if max_scroll == 0 {
+        0
+    } else {
+        (from_top * track_span) / max_scroll
+    };
+    let bar_x = area.right().saturating_sub(1);
+    let thumb_style = if clamped_scroll > 0 {
+        theme.fg(theme.sage)
+    } else {
+        theme.fg(theme.text_dim)
+    };
+    let track_style = theme.fg(theme.hairline);
+    for row in 0..height {
+        let is_thumb = row >= thumb_start && row < thumb_start + thumb_len;
+        let (glyph, style) = if is_thumb {
+            ("┃", thumb_style)
+        } else {
+            ("│", track_style)
+        };
+        frame.render_widget(
+            Paragraph::new(glyph).style(style),
+            Rect::new(bar_x, area.y + row as u16, 1, 1),
+        );
+    }
+    if clamped_scroll > 0 && area.width >= 20 {
+        let badge = format!(" ↓ {clamped_scroll}L ");
+        let badge_w = u16::try_from(badge.len()).unwrap_or(0);
+        if badge_w > 0 && badge_w < area.width.saturating_sub(2) {
+            let badge_rect = Rect::new(
+                bar_x.saturating_sub(badge_w + 1),
+                area.bottom().saturating_sub(1),
+                badge_w,
+                1,
+            );
+            frame.render_widget(
+                Paragraph::new(badge).style(
+                    ratatui::style::Style::default()
+                        .fg(theme.amber)
+                        .bg(theme.bg_raised)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                badge_rect,
+            );
+        }
+    }
+}
+
+const LIVE_REVEAL_MS_PER_GRAPHEME: u64 = 24;
+
+#[derive(Clone, Debug)]
+struct RevealEntry {
+    started: Instant,
+    visible_base: usize,
+    total: usize,
+    text: String,
+    live: bool,
+}
+
+impl RevealEntry {
+    fn new(started: Instant, visible_base: usize, block: &AssistantBlock) -> Self {
+        let total = block_grapheme_count(block);
+        Self {
+            started,
+            visible_base: visible_base.min(total),
+            total,
+            text: block.text.clone(),
+            live: block.live,
+        }
+    }
+
+    fn target(&self, now: Instant) -> usize {
+        let elapsed = now.saturating_duration_since(self.started);
+        let steps = elapsed.as_millis() / u128::from(LIVE_REVEAL_MS_PER_GRAPHEME);
+        let steps = usize::try_from(steps).unwrap_or(usize::MAX);
+        self.visible_base.saturating_add(steps).min(self.total)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RevealState {
+    session_id: String,
+    entries: HashMap<String, RevealEntry>,
+    seen: HashSet<String>,
+    baseline_pending: bool,
+    reduced_motion_baseline: bool,
+}
+
+impl Default for RevealState {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            entries: HashMap::new(),
+            seen: HashSet::new(),
+            baseline_pending: false,
+            reduced_motion_baseline: false,
+        }
+    }
+}
+
+impl RevealState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Prepare reveal tracking for a session. Repeated calls for the same
+    /// session preserve in-flight progress; switching sessions starts fresh.
+    pub(crate) fn begin(&mut self, session_id: &str) {
+        self.begin_at(session_id, Instant::now());
+    }
+
+    fn begin_at(&mut self, session_id: &str, now: Instant) {
+        if self.session_id == session_id {
+            return;
+        }
+        self.reset_at(session_id, now);
+    }
+
+    fn reset_at(&mut self, session_id: &str, _now: Instant) {
+        self.entries.clear();
+        self.seen.clear();
+        self.session_id = session_id.to_owned();
+        self.baseline_pending = true;
+        self.reduced_motion_baseline = false;
+    }
+
+    pub(crate) fn reset_session(&mut self, session_id: &str) {
+        self.reset_at(session_id, Instant::now());
+    }
+
+    pub(crate) fn reset_session_at(&mut self, session_id: &str, now: Instant) {
+        self.reset_at(session_id, now);
+    }
+
+    pub(crate) fn counts(
+        &self,
+        session_id: &str,
+        blocks: &[AssistantBlock],
+        now: Instant,
+        reduce_motion: bool,
+    ) -> Vec<Option<usize>> {
+        if reduce_motion {
+            return vec![None; blocks.len()];
+        }
+        if self.session_id != session_id {
+            return vec![None; blocks.len()];
+        }
+        blocks
+            .iter()
+            .map(|block| self.visible_count(block, now))
+            .collect()
+    }
+
+    pub(crate) fn counts_at(
+        &self,
+        session_id: &str,
+        blocks: &[AssistantBlock],
+        now: Instant,
+        reduce_motion: bool,
+    ) -> Vec<Option<usize>> {
+        self.counts(session_id, blocks, now, reduce_motion)
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        session_id: &str,
+        blocks: &[AssistantBlock],
+        now: Instant,
+        reduce_motion: bool,
+    ) {
+        if self.session_id != session_id {
+            self.reset_at(session_id, now);
+        }
+        if reduce_motion {
+            self.entries.clear();
+            self.seen
+                .extend(blocks.iter().map(|block| block.key.clone()));
+            self.baseline_pending = false;
+            self.reduced_motion_baseline = true;
+            return;
+        }
+        if self.reduced_motion_baseline {
+            self.reduced_motion_baseline = false;
+            self.entries.clear();
+            self.seen
+                .extend(blocks.iter().map(|block| block.key.clone()));
+            for block in blocks.iter().filter(|block| block.live) {
+                let total = block_grapheme_count(block);
+                if total > 0 {
+                    self.entries
+                        .insert(block.key.clone(), RevealEntry::new(now, total, block));
+                }
+            }
+            self.baseline_pending = false;
+            return;
+        }
+        if self.baseline_pending {
+            self.baseline_pending = false;
+            self.seed_baseline(blocks, now);
+            return;
+        }
+
+        let active_live_keys: HashSet<&str> = blocks
+            .iter()
+            .filter(|block| block.live)
+            .map(|block| block.key.as_str())
+            .collect();
+
+        // Completed blocks keep reveal progress from a matching live block, even
+        // when the completion event assigns a new stable key.
+        for block in blocks.iter().filter(|block| !block.live) {
+            let total = block_grapheme_count(block);
+            if total == 0 {
+                self.entries.remove(&block.key);
+                self.seen.insert(block.key.clone());
+                continue;
+            }
+            if let Some(entry) = self.entries.get_mut(&block.key) {
+                update_entry(entry, block, now, false);
+                self.seen.insert(block.key.clone());
+                continue;
+            }
+            if self.seen.contains(&block.key) {
+                continue;
+            }
+            let donor = self.entries.iter().find_map(|(key, entry)| {
+                ((entry.live || key.starts_with("live:"))
+                    && !active_live_keys.contains(key.as_str())
+                    && text_prefix_compatible(&block.text, &entry.text))
+                .then(|| key.clone())
+            });
+            self.seen.insert(block.key.clone());
+            if let Some(donor) = donor {
+                if let Some(mut entry) = self.entries.remove(&donor) {
+                    update_entry(&mut entry, block, now, false);
+                    self.entries.insert(block.key.clone(), entry);
+                }
+            } else {
+                // A newly observed completed block starts revealing from its
+                // first grapheme, even when no deltas preceded it. Historical
+                // blocks are handled by `seed_baseline` and remain visible.
+                self.entries
+                    .insert(block.key.clone(), RevealEntry::new(now, 0, block));
+            }
+        }
+
+        for block in blocks.iter().filter(|block| block.live) {
+            let total = block_grapheme_count(block);
+            if total == 0 {
+                self.seen.insert(block.key.clone());
+                self.entries
+                    .insert(block.key.clone(), RevealEntry::new(now, 0, block));
+                continue;
+            }
+            if self.seen.insert(block.key.clone()) {
+                self.entries
+                    .entry(block.key.clone())
+                    .or_insert_with(|| RevealEntry::new(now, 0, block));
+                if let Some(entry) = self.entries.get_mut(&block.key) {
+                    update_entry(entry, block, now, true);
+                }
+            } else {
+                // A previously seen live block may have been fully revealed
+                // and dropped from `entries`; recreate it at the current
+                // visible prefix so subsequent deltas continue smoothly.
+                let mut entry = self
+                    .entries
+                    .remove(&block.key)
+                    .unwrap_or_else(|| RevealEntry::new(now, total.saturating_sub(1), block));
+                update_entry(&mut entry, block, now, true);
+                self.entries.insert(block.key.clone(), entry);
+            }
+        }
+
+        self.entries.retain(|key, entry| {
+            let Some(block) = blocks.iter().find(|block| &block.key == key) else {
+                return false;
+            };
+            if block.live {
+                return true;
+            }
+            if entry.target(now) >= entry.total {
+                self.seen.insert(key.clone());
+                return false;
+            }
+            true
+        });
+    }
+
+    fn seed_baseline(&mut self, blocks: &[AssistantBlock], now: Instant) {
+        for block in blocks {
+            self.seen.insert(block.key.clone());
+            if block.live && block_grapheme_count(block) > 0 {
+                self.entries
+                    .insert(block.key.clone(), RevealEntry::new(now, 0, block));
+            }
+        }
+    }
+
+    pub(crate) fn reset_and_advance(
+        &mut self,
+        session_id: &str,
+        blocks: &[AssistantBlock],
+        now: Instant,
+        reduce_motion: bool,
+    ) {
+        if self.session_id != session_id {
+            self.reset_at(session_id, now);
+        }
+        self.advance(session_id, blocks, now, reduce_motion);
+    }
+
+    pub(crate) fn reveal_active(&self, now: Instant) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.target(now) < entry.total)
+    }
+
+    pub(crate) fn rebase_at(
+        &mut self,
+        session_id: &str,
+        blocks: &[AssistantBlock],
+        live_started: Option<Instant>,
+    ) {
+        if self.session_id != session_id {
+            self.reset_at(session_id, live_started.unwrap_or_else(Instant::now));
+        }
+        self.entries.clear();
+        self.seen.clear();
+        self.baseline_pending = false;
+        self.reduced_motion_baseline = false;
+        for block in blocks {
+            self.seen.insert(block.key.clone());
+            if block.live
+                && let Some(started) = live_started
+                && block_grapheme_count(block) > 0
+            {
+                self.entries
+                    .insert(block.key.clone(), RevealEntry::new(started, 0, block));
+            }
+        }
+    }
+
+    pub(crate) fn reveal_active_for(&self, session_id: &str, now: Instant) -> bool {
+        self.session_id == session_id && self.reveal_active(now)
+    }
+
+    fn visible_count(&self, block: &AssistantBlock, now: Instant) -> Option<usize> {
+        let total = block_grapheme_count(block);
+        if total == 0 {
+            return None;
+        }
+        let Some(entry) = self.entries.get(&block.key) else {
+            return (block.live && !self.seen.contains(&block.key)).then_some(0);
+        };
+        let visible = entry.target(now).min(total);
+        (visible < total).then_some(visible)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_started(&mut self, key: &str, now: Instant, total: usize, text: &str) {
+        self.entries.insert(
+            key.to_owned(),
+            RevealEntry {
+                started: now,
+                visible_base: 0,
+                total,
+                text: text.to_owned(),
+                live: false,
+            },
+        );
+    }
+}
+
+fn update_entry(entry: &mut RevealEntry, block: &AssistantBlock, now: Instant, live: bool) {
+    let total = block_grapheme_count(block);
+    if block.text == entry.text {
+        entry.total = total;
+        entry.live = live;
+        entry.visible_base = entry.visible_base.min(total);
+        return;
+    }
+    if block.text.starts_with(&entry.text) {
+        let was_caught_up = entry.target(now) >= entry.total;
+        if was_caught_up {
+            entry.started = now;
+            entry.visible_base = entry.total.min(total);
+        }
+        entry.text.clone_from(&block.text);
+        entry.total = total;
+        entry.live = live;
+        entry.visible_base = entry.visible_base.min(total);
+    } else if entry.text.starts_with(&block.text) {
+        entry.text.clone_from(&block.text);
+        entry.total = total;
+        entry.live = live;
+        entry.visible_base = entry.visible_base.min(total);
+    } else {
+        entry.started = now;
+        entry.visible_base = 0;
+        entry.total = total;
+        entry.text.clone_from(&block.text);
+        entry.live = live;
+    }
+}
+
+fn block_grapheme_count(block: &AssistantBlock) -> usize {
+    block.text.graphemes(true).count()
+}
+
+fn text_prefix_compatible(left: &str, right: &str) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+fn body_span(line: &Line<'static>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn count_body_graphemes(units: &[(String, usize)]) -> usize {
+    units.iter().filter(|(_, width)| *width > 0).count()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AssistantBlock {
+    pub(crate) start_line: usize,
+    pub(crate) body_start_line: usize,
+    pub(crate) end_line: usize,
+    pub(crate) text: String,
+    pub(crate) key: String,
+    pub(crate) live: bool,
+    pub(crate) body_column: usize,
+}
+
+fn conceal_line(line: &mut Line<'static>, body_column: usize, visible: &mut usize) {
+    let mut column = 0usize;
+    let mut rebuilt = Vec::new();
+    for span in &line.spans {
+        let mut next = String::new();
+        for grapheme in span.content.graphemes(true) {
+            let width = grapheme.width();
+            if column >= body_column {
+                if width == 0 {
+                    next.push_str(grapheme);
+                    continue;
+                }
+                if *visible > 0 {
+                    next.push_str(grapheme);
+                    *visible -= 1;
+                } else {
+                    next.push_str(&" ".repeat(width));
+                }
+            } else if column + width <= body_column {
+                next.push_str(grapheme);
+            } else {
+                // A grapheme that crosses the rail/text boundary is treated as
+                // body content so it can never leak before its reveal time.
+                if width == 0 {
+                    next.push_str(grapheme);
+                } else if *visible > 0 {
+                    next.push_str(grapheme);
+                    *visible -= 1;
+                } else {
+                    next.push_str(&" ".repeat(width));
+                }
+            }
+            column += width;
+        }
+        rebuilt.push(Span::styled(next, span.style));
+    }
+    line.spans = rebuilt;
+}
+
+pub(crate) fn conceal_line_consume(
+    line: &mut Line<'static>,
+    body_column: usize,
+    visible_graphemes: usize,
+) -> usize {
+    let available = line_body_grapheme_count(line, body_column);
+    let consumed = available.min(visible_graphemes);
+    let mut remaining = visible_graphemes;
+    conceal_line(line, body_column, &mut remaining);
+    consumed
+}
+
+fn line_body_units(line: &Line<'static>, body_column: usize) -> Vec<(String, usize)> {
+    let text = body_span(line);
+    let mut column = 0usize;
+    let mut units = Vec::new();
+    for grapheme in text.graphemes(true) {
+        let width = grapheme.width();
+        if column >= body_column || column + width > body_column {
+            units.push((grapheme.to_owned(), width));
+        }
+        column += width;
+    }
+    units
+}
+
+fn line_body_grapheme_count(line: &Line<'static>, body_column: usize) -> usize {
+    count_body_graphemes(&line_body_units(line, body_column))
+}
+
+pub(crate) fn line_visible_graphemes(line: &Line<'static>, body_column: usize) -> usize {
+    line_body_grapheme_count(line, body_column)
 }
 
 pub(crate) fn welcome_lines(width: usize, height: usize, theme: &Theme) -> Vec<Line<'static>> {
@@ -360,6 +1003,7 @@ fn imagine_lines(
         lines: out,
         marks: Vec::new(),
         live_visible: false,
+        assistant_blocks: Vec::new(),
     }
 }
 
@@ -538,10 +1182,11 @@ pub(super) fn transcript_lines(
     {
         return imagine_lines(projection, width, theme);
     }
-    let needle = search.map(str::to_ascii_lowercase);
+    let needle = search.map(str::to_lowercase);
     let show_reasoning = show_reasoning();
     let mut out = Vec::new();
     let mut marks = Vec::new();
+    let mut assistant_blocks = Vec::new();
     let visible: Vec<(usize, &TranscriptItem)> = projection
         .transcript
         .iter()
@@ -592,7 +1237,8 @@ pub(super) fn transcript_lines(
                     theme,
                 );
             }
-            TranscriptItem::Assistant { text, .. } => {
+            TranscriptItem::Assistant { text, event_id } => {
+                let start_line = out.len();
                 push_block(
                     &mut out,
                     "Blora",
@@ -603,6 +1249,15 @@ pub(super) fn transcript_lines(
                     message_roles,
                     theme,
                 );
+                assistant_blocks.push(AssistantBlock {
+                    start_line,
+                    body_start_line: assistant_body_start_line(start_line, message_roles),
+                    end_line: out.len(),
+                    text: text.clone(),
+                    key: format!("assistant:{event_id}"),
+                    live: false,
+                    body_column: assistant_body_column(width),
+                });
             }
             TranscriptItem::Tool { .. } => {
                 // Tool runs and reasoning are rendered together by the
@@ -680,7 +1335,8 @@ pub(super) fn transcript_lines(
                     _ => {}
                 }
             }
-            TranscriptItem::Ui { document, .. } => {
+            TranscriptItem::Ui { document, event_id } => {
+                let start_line = out.len();
                 push_block(
                     &mut out,
                     "Blora",
@@ -691,6 +1347,15 @@ pub(super) fn transcript_lines(
                     message_roles,
                     theme,
                 );
+                assistant_blocks.push(AssistantBlock {
+                    start_line,
+                    body_start_line: assistant_body_start_line(start_line, message_roles),
+                    end_line: out.len(),
+                    text: blora_ui_protocol::plain_text(document),
+                    key: format!("ui:{event_id}"),
+                    live: false,
+                    body_column: assistant_body_column(width),
+                });
             }
             TranscriptItem::Routing {
                 from_provider,
@@ -724,16 +1389,22 @@ pub(super) fn transcript_lines(
         }
     }
     let mut live_visible = false;
+    let session_key = projection
+        .session
+        .as_ref()
+        .map(|session| session.id.to_string())
+        .unwrap_or_default();
     if let Some(live) = projection.live_assistant() {
         let show = match needle.as_deref() {
             None => true,
-            Some(needle) => live.to_ascii_lowercase().contains(needle),
+            Some(needle) => live.to_lowercase().contains(needle),
         };
         if show {
             live_visible = true;
             if !out.is_empty() {
                 out.push(Line::default());
             }
+            let start_line = out.len();
             push_block(
                 &mut out,
                 "blora",
@@ -744,12 +1415,22 @@ pub(super) fn transcript_lines(
                 message_roles,
                 theme,
             );
+            assistant_blocks.push(AssistantBlock {
+                start_line,
+                body_start_line: assistant_body_start_line(start_line, message_roles),
+                end_line: out.len(),
+                text: live.to_owned(),
+                key: format!("live:{session_key}"),
+                live: true,
+                body_column: assistant_body_column(width),
+            });
         }
     }
     RenderedTranscript {
         lines: out,
         marks,
         live_visible,
+        assistant_blocks,
     }
 }
 
@@ -836,7 +1517,7 @@ fn item_matches(item: &TranscriptItem, needle: Option<&str>) -> bool {
     };
     match item {
         TranscriptItem::User { text, .. } | TranscriptItem::Assistant { text, .. } => {
-            text.to_ascii_lowercase().contains(needle)
+            text.to_lowercase().contains(needle)
         }
         TranscriptItem::Tool {
             name,
@@ -852,8 +1533,8 @@ fn item_matches(item: &TranscriptItem, needle: Option<&str>) -> bool {
                     .as_deref()
                     .is_some_and(|text| text.to_ascii_lowercase().contains(needle))
         }
-        TranscriptItem::System { summary, .. } => summary.to_ascii_lowercase().contains(needle),
-        TranscriptItem::Reasoning { text, .. } => text.to_ascii_lowercase().contains(needle),
+        TranscriptItem::System { summary, .. } => summary.to_lowercase().contains(needle),
+        TranscriptItem::Reasoning { text, .. } => text.to_lowercase().contains(needle),
         TranscriptItem::Question {
             question, answer, ..
         } => {
@@ -1075,6 +1756,15 @@ pub(crate) fn role_block_lines(
     lines
 }
 
+/// Body column used by `role_block_lines` for an assistant block.
+pub(crate) fn assistant_body_column(width: usize) -> usize {
+    if width < 16 { 0 } else { 2 }
+}
+
+pub(crate) fn assistant_body_start_line(start_line: usize, message_roles: bool) -> usize {
+    start_line + usize::from(message_roles)
+}
+
 pub(super) fn highlight_spans(
     text: &str,
     needle: Option<&str>,
@@ -1110,7 +1800,7 @@ pub(super) fn highlight_spans(
 
 #[cfg(test)]
 mod tests {
-    use super::{spinner, spinner_line};
+    use super::{AssistantBlock, RevealState, conceal_line_consume, spinner, spinner_line};
     use crate::theme::Theme;
 
     fn spinner_line_text(tick: u64) -> String {
@@ -1137,5 +1827,232 @@ mod tests {
         assert_eq!(spinner_line_text(19).trim(), "✽");
         assert_eq!(spinner_line_text(20).trim(), "✼");
         assert_eq!(spinner_line_text(38).trim(), "✦");
+    }
+
+    #[test]
+    fn conceal_consumes_exact_visible_grapheme_budget_across_short_lines() {
+        let theme = Theme::dark();
+        let mut lines = vec![
+            ratatui::text::Line::from("│ abc"),
+            ratatui::text::Line::from("│ de"),
+        ];
+        let first = conceal_line_consume(&mut lines[0], 2, 1);
+        assert_eq!(first, 1);
+        assert_eq!(lines[0].to_string(), "│ a  ");
+        let second = conceal_line_consume(&mut lines[1], 2, 0);
+        assert_eq!(second, 0);
+        assert_eq!(lines[1].to_string(), "│   ");
+        let _ = theme;
+    }
+
+    #[test]
+    fn body_column_preserves_rail_and_counts_spaces() {
+        let mut line = ratatui::text::Line::from("│ a b");
+        let consumed = conceal_line_consume(&mut line, 2, 2);
+        assert_eq!(consumed, 2);
+        assert_eq!(line.to_string(), "│ a  ");
+    }
+
+    #[test]
+    fn reveal_counts_advance_with_elapsed_time_and_clamp() {
+        let start = std::time::Instant::now();
+        let mut state = RevealState::new();
+        state.begin_at("ses", start);
+        let block = AssistantBlock {
+            start_line: 0,
+            body_start_line: 1,
+            end_line: 2,
+            text: "abcd".to_owned(),
+            key: "live:ses".to_owned(),
+            live: true,
+            body_column: 2,
+        };
+        state.advance("ses", std::slice::from_ref(&block), start, false);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), start, false),
+            vec![Some(0)]
+        );
+        let later = start + std::time::Duration::from_millis(48);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), later, false),
+            vec![Some(2)]
+        );
+        let done = start + std::time::Duration::from_millis(24 * 10);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), done, false),
+            vec![None]
+        );
+    }
+
+    #[test]
+    fn reduce_motion_clears_reveal_progress() {
+        let start = std::time::Instant::now();
+        let mut state = RevealState::new();
+        let block = AssistantBlock {
+            start_line: 0,
+            body_start_line: 1,
+            end_line: 2,
+            text: "abcd".to_owned(),
+            key: "live:ses".to_owned(),
+            live: true,
+            body_column: 2,
+        };
+        state.advance("ses", std::slice::from_ref(&block), start, false);
+        state.advance("ses", std::slice::from_ref(&block), start, true);
+        assert!(state.entries.is_empty());
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), start, true),
+            vec![None]
+        );
+    }
+
+    #[test]
+    fn live_reveal_keeps_progress_after_full_display_and_continues_with_delta() {
+        let start = std::time::Instant::now();
+        let mut state = RevealState::new();
+        state.reset_session_at("ses", start);
+        let mut block = AssistantBlock {
+            start_line: 0,
+            body_start_line: 1,
+            end_line: 2,
+            text: "abcd".to_owned(),
+            key: "live:ses".to_owned(),
+            live: true,
+            body_column: 2,
+        };
+        state.advance("ses", std::slice::from_ref(&block), start, false);
+        let done = start + std::time::Duration::from_millis(24 * 10);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), done, false),
+            vec![None]
+        );
+        assert!(state.entries.contains_key(&block.key));
+
+        block.text.push_str("ef");
+        let next = done + std::time::Duration::from_millis(1);
+        state.advance("ses", std::slice::from_ref(&block), next, false);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), next, false),
+            vec![Some(4)]
+        );
+        let later = next + std::time::Duration::from_millis(48);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), later, false),
+            vec![None]
+        );
+    }
+
+    #[test]
+    fn live_to_completed_preserves_reveal_progress() {
+        let start = std::time::Instant::now();
+        let mut state = RevealState::new();
+        state.reset_session_at("ses", start);
+        let live = AssistantBlock {
+            start_line: 0,
+            body_start_line: 1,
+            end_line: 2,
+            text: "hello".to_owned(),
+            key: "live:daemon:1".to_owned(),
+            live: true,
+            body_column: 2,
+        };
+        state.advance("ses", std::slice::from_ref(&live), start, false);
+        let completed = AssistantBlock {
+            key: "assistant:1".to_owned(),
+            live: false,
+            ..live.clone()
+        };
+        let later = start + std::time::Duration::from_millis(48);
+        state.advance("ses", std::slice::from_ref(&completed), later, false);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&completed), later, false),
+            vec![Some(2)]
+        );
+    }
+
+    #[test]
+    fn live_reveal_resumes_from_visible_prefix_when_seen_key_lost_entry() {
+        let start = std::time::Instant::now();
+        let mut state = RevealState::new();
+        state.reset_session_at("ses", start);
+        let mut block = AssistantBlock {
+            start_line: 0,
+            body_start_line: 1,
+            end_line: 2,
+            text: "abcd".to_owned(),
+            key: "live:ses".to_owned(),
+            live: true,
+            body_column: 2,
+        };
+        state.advance("ses", std::slice::from_ref(&block), start, false);
+        state.entries.clear();
+        block.text.push_str("e");
+        let next = start + std::time::Duration::from_millis(48);
+        state.advance("ses", std::slice::from_ref(&block), next, false);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), next, false),
+            vec![Some(4)]
+        );
+        let later = next + std::time::Duration::from_millis(24);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), later, false),
+            vec![None]
+        );
+    }
+
+    #[test]
+    fn reduce_motion_toggle_back_does_not_hide_running_live_text() {
+        let start = std::time::Instant::now();
+        let mut state = RevealState::new();
+        state.reset_session_at("ses", start);
+        let mut block = AssistantBlock {
+            start_line: 0,
+            body_start_line: 1,
+            end_line: 2,
+            text: "abcd".to_owned(),
+            key: "live:ses".to_owned(),
+            live: true,
+            body_column: 2,
+        };
+        state.advance("ses", std::slice::from_ref(&block), start, true);
+        let next = start + std::time::Duration::from_millis(24);
+        block.text.push_str("e");
+        state.advance("ses", std::slice::from_ref(&block), next, false);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), next, false),
+            vec![None]
+        );
+    }
+
+    #[test]
+    fn historical_blocks_are_baseline_and_new_completed_blocks_reveal_from_start() {
+        let start = std::time::Instant::now();
+        let mut state = RevealState::new();
+        state.reset_session_at("ses", start);
+        let historical = AssistantBlock {
+            start_line: 0,
+            body_start_line: 1,
+            end_line: 2,
+            text: "history".to_owned(),
+            key: "assistant:history".to_owned(),
+            live: false,
+            body_column: 2,
+        };
+        state.advance("ses", std::slice::from_ref(&historical), start, false);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&historical), start, false),
+            vec![None]
+        );
+        let fresh = AssistantBlock {
+            key: "assistant:fresh".to_owned(),
+            text: "fresh reply".to_owned(),
+            ..historical.clone()
+        };
+        let next = start + std::time::Duration::from_millis(1);
+        state.advance("ses", &[historical.clone(), fresh.clone()], next, false);
+        assert_eq!(
+            state.counts("ses", &[historical, fresh], next, false),
+            vec![None, Some(0)]
+        );
     }
 }

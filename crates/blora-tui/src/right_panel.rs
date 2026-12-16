@@ -79,6 +79,7 @@ pub struct SideChat {
     pub status: String,
     route: Option<(String, String)>,
     permission: Option<blora_policy::PermissionMode>,
+    confirmed_permission: Option<blora_policy::PermissionMode>,
     cache: std::cell::RefCell<crate::view::TranscriptCache>,
     tool_rows: std::cell::RefCell<Vec<(Rect, Vec<usize>)>>,
 }
@@ -205,7 +206,10 @@ impl RightPanel {
                 now.saturating_duration_since(start) < animation::EDITOR_TRANSITION_DURATION
             }) || self.transitions.page_started().is_some_and(|start| {
                 now.saturating_duration_since(start) < animation::PAGE_TRANSITION_DURATION
-            }))
+            }) || self
+                .chat
+                .as_ref()
+                .is_some_and(|chat| chat.running || chat.cache.borrow().reveal_active(now)))
     }
     pub(crate) fn take_redraw_request(&self) -> bool {
         self.redraw_requested.replace(false)

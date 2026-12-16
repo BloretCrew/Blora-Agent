@@ -64,6 +64,8 @@
 
 - Team leader broadcast 只面向当前 active dispatch 成员，生成的 team-tagged inbox 消息在 dispatch 结束后从 API 可见列表撤权，Storage transaction 拒绝撤权后对此类消息的 read/respond。普通单播 API 按 parent-child/sibling 关系授权，不隐式转为 team scope。Runtime 与 SQLite 回归覆盖 sender/recipient dispatch 撤权、terminal target、read 和 correlated response。
 - P2 Agent roster API 已补充 workspace、team dispatch/task 状态与可用操作字段。workspace 路径只从已 owner 校验的 agent session 详情返回，旧 TUI DTO 对新增字段使用默认值兼容。
+- P3 新增 file-backed SQLite daemon restart recovery route test：销毁旧 Runtime 后用同库启动新 Runtime，stale dispatch recovery 只产生一次 `team.task.updated` 事件并将 task 标记为 `interrupted`；owner 通过 authenticated board API 读取 task，再经 retry API 将其放回 `ready`。该测试覆盖 Server/Storage 重启恢复与人工恢复路径，未执行真实 Agent worker，也未覆盖 CLI/TUI/Web 跨界面 E2E。
+- Local API 文档已补齐 Agent roster 的 workspace/team dispatch/available operations、消息列表 `responded` 状态和 metrics 的 delivery retries、终态 Agent run duration 字段。
 - Follow-up task 新增 `agent.follow_up_task_completed` canonical event。正常 Agent/team terminal、worker 启动失败和启动恢复均在 task ledger 更新事务里记录 event；owner-scoped activity projection 能显示 follow-up 终态，recovery 缺少 run terminal event 时标记 interrupted 并发出终态 event。Runtime 与 Storage recovery 测试通过。
 - TUI `RightPanel::open` 已提升为 crate 可见，修复 `traffic_controls.rs` 测试编译阻断；activity cursor mock 正确处理 health 探测和完整 HTTP headers。TUI 全量 879 passed、1 ignored。
 - MCP HTTP metrics 将工具结果、JSON-RPC 与 HTTP/transport 错误分开计数；HTTP 503 与 JSON-RPC 错误 fixture 验证不暴露响应正文，404/410 重初始化回归仍通过。
@@ -86,3 +88,31 @@
 - CLI 新增 authenticated daemon-only `agent team-board` 命令，通过已有 DaemonClient 复用 owner-scoped session/team/task API。未发现 daemon 时不退回直接本地 SQLite mutation。
 - 2026-12-15 验收追踪：Runtime coordinator 的 turn-limit reviewer 挂起根因是 test-only spawn-fault mutex 在持有 subagent worker registry mutex 时获取，形成锁顺序等待。现将 fault 注入状态读取移到 registry 临界区之前，原挂起回归与 spawn-event rollback 测试通过。修正 SSE HTTP 集成 fixture 的连接数量及 EOF 生命周期后，Runtime 全量 242 项单测、6 项 integration tests 通过；`cargo check --workspace`、`cargo fmt --all -- --check` 和 `git diff --check` 通过。workspace check 仍报告 TUI 既有 dead-code warnings，Runtime test 保留一处既有 unused `recorder` warning。
 - 本轮验证将 Web、TUI 与 CLI 的 Team task API 操作分别覆盖到现有 route/client 测试，但尚未建立跨界面并行 worker crash、重启后人工恢复与 UI 联动的完整端到端场景。该项继续作为 P3 未完成验收；durable worker 仍按 ADR 延后，permission memory 仍需独立协议评审。
+
+## 实施进展（2026-12-16）
+
+- 修复运行中切换到 Plan 模式后 MCP 工具目录未重建的问题。`RunToolCatalog::refresh_base` 现在同时重建 base、MCP 与 plugin 工具目录，并按 Plan/read-only 规则过滤 MCP 工具；同一 run 内进入 Plan 后写工具从模型请求中隐藏，只读 MCP 工具继续保留。新增 Runtime 回归 `switching_to_plan_mid_run_hides_write_mcp_tools_and_keeps_read_tools`。
+- MCP resources/prompts 的 `list_resources`、`read_resource`、`list_prompts`、`get_prompt` 统一经 `McpManager::run_request` 调用，与工具调用共享 metrics 记录和连接恢复路径。`McpServer::with_client` 仅在 `MCP session expired` 时重新 initialize 并对当前 RPC 重试一次；stdio crash、timeout 与超大行仍丢弃连接、不重放失败调用，下一调用重连。相关 MCP 回归中 fake stdio server 全路径断言 calls=6、failures=1。
+- MCP lease 由最后一个 run 释放时清理连接，session expiry 单次重试与 SSE reader 终止/重建行为保持独立；相关配置、HTTP/SSE、stdio 恢复与 metrics 测试通过。
+- 补充 Agent 消息 sender filter 分页、Runtime `agent_message` 工具 read/respond/fail 使用真实 message ID，以及真实 Server listener 启动路径上的 stale dispatch recovery 测试。
+- 修复回归：CLI `agent message --delivery` 参数恢复缺省值，TUI 共享权限选择器在主/侧聊所有者之间保持权限隔离，并修正 bypass 确认基线；TUI 思考过程折叠测试增加全局开关互斥保护。
+- 本轮验收通过：`cargo test -p blora-cli`（单元 63 项、集成 6 项）、`cargo test -p blora-tui --lib`（889 passed、1 ignored）、`cargo test -p blora-runtime`（单元 255 项、集成 6 项）、`cargo test -p blora-storage`（单元 72 项、集成 2 项）、`cargo test -p blora-server`（135 项）、`node --test web/*.test.js`（22 项）、`cargo check --workspace`、`cargo fmt --all -- --check` 与 `git diff --check`。
+- 未完成项保持原计划边界：连接前服务身份审批与跨运行授权记忆需独立 permission-memory 协议评审；durable worker at-least-once 跨重启执行仍待 ADR 批准；多 Agent 并行 worker crash 与跨 CLI/TUI/Web 完整 E2E 验收尚未建立。`cargo test -p blora-tui` 的默认 ignored PTY 测试未运行。
+
+## 最终验收记录（2026-12-17）
+
+- 已完成实现与文档复核：Team task 状态机、claim CAS、dispatch provenance/rollback、worker completion、stale recovery 与事件事务；Agent roster、活动分页、消息权限/投递/响应/广播、follow-up ledger、CLI/TUI/Web/API 接入；自定义 MCP 配置优先级、schema/诊断脱敏、stdio/HTTP/SSE 生命周期、effects/策略、metrics 与连接恢复。
+- 文档已同步 `docs/architecture/teams.md`、`docs/architecture/agent-messages.md`、`docs/architecture/mcp.md`、`docs/protocols/local-api.md` 与 `docs/protocols/openapi.yaml`。PyYAML 解析通过，OpenAPI 当前包含 39 个 path 与 37 个 schema。
+- 补充 TUI 历史重放回归：`load_snapshot_transcript` 在快照仅有 `live_assistant_text`、没有 live block 时恢复 live assistant；`sync` 在 SSE 断开后历史页重复返回当前游标事件时不会重复写入 transcript。两项定向测试通过，`daemon_ui::recovery::tests` 共 21 项通过。
+- 本轮实际验收结果：
+  - `cargo fmt --all` 与 `cargo fmt --all -- --check` 通过。
+  - `cargo check --workspace` 通过，保留既有 Runtime unused assignment 与 TUI dead-code warnings。
+  - `cargo test -p blora-storage`：单元 75 项、store contract 集成 2 项通过。
+  - `cargo test -p blora-runtime`：单元 262 项、`tool_services` 集成 5 项、`web_defaults` 集成 1 项通过；测试目标保留既有 unused `recorder` warning。
+  - `cargo test -p blora-server`：135 项通过。
+  - `cargo test -p blora-tools`：14 项通过。
+  - `cargo test -p blora-cli`：单元 63 项、`daemon_background` 集成 6 项通过。
+  - `cargo test -p blora-tui --lib`：907 passed、1 ignored。
+  - `node --test web/*.test.js`：22 项通过。
+  - `git diff --check` 通过。
+- 未完成边界：权限记忆的独立评审尚未批准；durable worker 跨重启 at-least-once 仍待 ADR 批准；多 Agent 并行 worker crash、恢复与跨 CLI/TUI/Web 完整 E2E 尚未系统验收；TUI 默认 ignored PTY 测试未运行。

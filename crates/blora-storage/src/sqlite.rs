@@ -1381,10 +1381,12 @@ mod tests {
     fn creates_tui_text_preferences_for_legacy_database_and_reopens_idempotently() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy-preferences.sqlite");
+        let old_stamp = "2026-01-01T00:00:00+00:00";
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(
                 "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations VALUES (31, '2026-01-01T00:00:00+00:00');
                  CREATE TABLE sessions (
                     id TEXT PRIMARY KEY, title TEXT, workspace_path TEXT NOT NULL,
                     mode TEXT NOT NULL, status TEXT NOT NULL, parent_session_id TEXT,
@@ -1392,14 +1394,35 @@ mod tests {
                  );",
             )
             .unwrap();
+            let has_table: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tui_text_preferences')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!has_table);
         }
-        for _ in 0..2 {
+        for mode in ["auto", "bypassPermissions"] {
             let store = SqliteStore::open(&path).unwrap();
-            store.set_tui_permission_mode("auto").unwrap();
-            assert_eq!(
-                store.tui_permission_mode().unwrap().as_deref(),
-                Some("auto")
-            );
+            store.set_tui_permission_mode(mode).unwrap();
+            assert_eq!(store.tui_permission_mode().unwrap().as_deref(), Some(mode));
+            let conn = store.lock();
+            let version: u32 = conn
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let applied_at: String = conn
+                .query_row(
+                    "SELECT applied_at FROM schema_migrations WHERE version = 31",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(version, SqliteStore::STORE_VERSION);
+            assert_eq!(applied_at, old_stamp);
+            drop(conn);
         }
     }
 

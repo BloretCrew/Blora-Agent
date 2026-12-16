@@ -12,9 +12,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 use unicode_width::UnicodeWidthChar;
-use view::{
-    highlight_selection, spinner_line, tool_summary_hit_rows, transcript_window, welcome_lines,
-};
+use view::{highlight_selection, transcript_window};
 
 pub(crate) fn tool_details_for_indices(
     projection: &blora_session::SessionProjection,
@@ -76,118 +74,7 @@ pub(crate) fn render_transcript(
     theme: &Theme,
     cache: &mut TranscriptCache,
 ) -> Vec<(Rect, Vec<usize>)> {
-    let width = inner.width.saturating_sub(2).max(8) as usize;
-    let session_id = model
-        .projection
-        .and_then(|projection| projection.session.as_ref())
-        .map(|session| session.id.to_string())
-        .unwrap_or_default();
-    if let Some(projection) = model.projection {
-        cache.ensure(
-            projection,
-            &session_id,
-            model.search,
-            model.hide_tools,
-            model.message_roles,
-            width,
-            model.user_label,
-            theme,
-        );
-    }
-    let show_cached = model.projection.is_some() && !cache.lines.is_empty();
-    let spinner = show_cached && model.running;
-    let line_count = if show_cached {
-        cache.lines.len() + usize::from(spinner)
-    } else {
-        0
-    };
-    let visible = if show_cached {
-        transcript_window(
-            &cache.lines,
-            spinner.then(|| spinner_line(model.tick, theme)),
-            inner.height as usize,
-            model.scroll,
-        )
-    } else {
-        welcome_lines(inner.width as usize, inner.height as usize, theme)
-    };
-    render_readonly_lines(
-        frame,
-        inner,
-        &visible,
-        model.scroll,
-        model.text_selection,
-        theme,
-    );
-    if show_cached {
-        render_transcript_scrollbar(frame, inner, line_count, model.scroll, theme);
-        tool_summary_hit_rows(&cache.marks, line_count, inner, model.scroll)
-    } else {
-        Vec::new()
-    }
-}
-
-fn render_transcript_scrollbar(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    total_lines: usize,
-    scroll: usize,
-    theme: &Theme,
-) {
-    let height = area.height as usize;
-    if height < 3 || area.width < 8 || total_lines <= height {
-        return;
-    }
-    let max_scroll = total_lines - height;
-    let clamped_scroll = scroll.min(max_scroll);
-    let thumb_len = ((height * height) / total_lines).clamp(1, height);
-    let track_span = height.saturating_sub(thumb_len);
-    let from_top = max_scroll.saturating_sub(clamped_scroll);
-    let thumb_start = if max_scroll == 0 {
-        0
-    } else {
-        (from_top * track_span) / max_scroll
-    };
-    let bar_x = area.right().saturating_sub(1);
-    let thumb_style = if clamped_scroll > 0 {
-        theme.fg(theme.sage)
-    } else {
-        theme.fg(theme.text_dim)
-    };
-    let track_style = theme.fg(theme.hairline);
-    for row in 0..height {
-        let is_thumb = row >= thumb_start && row < thumb_start + thumb_len;
-        let (glyph, style) = if is_thumb {
-            ("┃", thumb_style)
-        } else {
-            ("│", track_style)
-        };
-        frame.render_widget(
-            Paragraph::new(glyph).style(style),
-            Rect::new(bar_x, area.y + row as u16, 1, 1),
-        );
-    }
-    if clamped_scroll > 0 && area.width >= 20 {
-        let badge = format!(" ↓ {clamped_scroll}L ");
-        let badge_w = u16::try_from(badge.len()).unwrap_or(0);
-        if badge_w > 0 && badge_w < area.width.saturating_sub(2) {
-            let badge_rect = Rect::new(
-                bar_x.saturating_sub(badge_w + 1),
-                area.bottom().saturating_sub(1),
-                badge_w,
-                1,
-            );
-            frame.render_widget(
-                Paragraph::new(badge).style(
-                    ratatui::style::Style::default()
-                        .fg(theme.amber)
-                        .bg(theme.bg_raised)
-                        .add_modifier(ratatui::style::Modifier::BOLD),
-                ),
-                badge_rect,
-            );
-        }
-    }
+    cache.render_with_reduce_motion(frame, inner, model, theme, model.reduce_motion)
 }
 
 pub(crate) enum DisplayMessage<'a> {

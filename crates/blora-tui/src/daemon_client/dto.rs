@@ -162,6 +162,10 @@ pub struct AgentInboxMessage {
     pub created_at: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub response_deadline_at: Option<String>,
+    #[serde(default)]
+    pub response_overdue: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -360,5 +364,23 @@ mod tests {
         let mut malformed = valid;
         malformed.as_object_mut().unwrap().remove("id");
         assert!(serde_json::from_value::<DaemonSessionSummary>(malformed).is_err());
+    }
+
+    #[test]
+    fn agent_roster_accepts_older_daemon_responses() {
+        let response: AgentListResponse = serde_json::from_value(serde_json::json!({
+            "agents": [{
+                "agent_id": "agt_worker",
+                "parent_session_id": "ses_parent",
+                "child_session_id": "ses_child",
+                "role": "worker",
+                "status": "running"
+            }]
+        }))
+        .unwrap();
+        let agent = &response.agents[0];
+        assert!(agent.workspace_path.is_empty());
+        assert!(agent.team_dispatches.is_empty());
+        assert!(agent.available_operations.is_empty());
     }
 }

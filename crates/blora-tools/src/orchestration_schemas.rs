@@ -70,18 +70,20 @@ pub(super) fn team() -> ToolSpec {
 pub(super) fn team_task() -> ToolSpec {
     ToolSpec {
         name: "team_task",
-        description: "Manage team tasks: create, get, list, claim, complete, block, unblock, update, request_review, request_changes, approve, heartbeat, comment, comments, attach, attachments, link, links, delete. claim enforces depends_on.",
+        description: "Manage team tasks: create, get, list, claim, complete, cancel, retry, redispatch, block, unblock, update, request_review, request_changes, approve, heartbeat, comment, comments, attach, attachments, link, links, delete. claim enforces depends_on; retry/redispatch requeue failed, interrupted, or cancelled tasks within max_attempts.",
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["create", "get", "list", "claim", "complete", "block", "unblock", "update", "request_review", "request_changes", "approve", "heartbeat", "comment", "comments", "attach", "attachments", "link", "links", "delete"]},
+                "action": {"type": "string", "enum": ["create", "get", "list", "claim", "complete", "cancel", "retry", "redispatch", "block", "unblock", "update", "request_review", "request_changes", "approve", "heartbeat", "comment", "comments", "attach", "attachments", "link", "links", "delete"]},
                 "team_id": {"type": "string"},
                 "task_id": {"type": "string"},
+                "column_id": {"type": "string"},
                 "title": {"type": "string"},
                 "description": {"type": "string"},
                 "status": {"type": "string"},
                 "priority": {"type": "integer"},
                 "assignee": {"type": "string"},
+                "max_attempts": {"type": "integer", "minimum": 1, "maximum": 20},
                 "review_state": {"type": "string"},
                 "reason": {"type": "string"},
                 "body": {"type": "string"},

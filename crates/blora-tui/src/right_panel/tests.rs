@@ -197,6 +197,7 @@ fn embedded_editor_mouse_click_moves_utf8_cursor_and_scrolls() {
         running: false,
         tick: 0,
         pointer: None,
+        reduce_motion: false,
         text_selection: None,
     };
     let mut terminal = Terminal::new(TestBackend::new(124, 20)).unwrap();
@@ -378,23 +379,27 @@ fn side_bypass_applies_from_the_shared_permission_picker() {
         Path::new("/tmp"),
     ));
     panel.control_owner = ControlOwner::Side(panel.chat.as_ref().unwrap().id.clone());
-    let mut side_mode = Auto;
     let mut picker = Some(crate::view::PermissionDialog::new(Auto));
     let selected = blora_policy::PermissionMode::ALL
         .iter()
         .position(|mode| *mode == Yolo)
         .unwrap();
     let row = crate::view::Hit::PermissionRow(selected);
-    assert!(
+    assert!(matches!(
         crate::traffic_controls::handle_permission_picker(
             crate::traffic_controls::PickerInput::Click(Some(&row)),
             &mut picker,
-            &mut panel,
-            &mut side_mode,
-        )
-        .is_some()
-    );
-    assert_eq!(side_mode, Auto);
+            main_mode,
+            false,
+        ),
+        crate::traffic_controls::PermissionPickerOutcome::Applied {
+            main_owner: false,
+            ..
+        }
+    ));
+    let mut side_main = main_mode;
+    panel.apply_permission(Yolo, &mut side_main);
+    assert_eq!(side_main, main_mode);
     assert_eq!(panel.control_chat().unwrap().permission(main_mode), Yolo);
 }
 #[test]
@@ -901,13 +906,13 @@ fn side_commands_are_session_scoped_and_global_commands_are_blocked() {
     panel.open(Tab::Chat, &runtime, Path::new("/tmp"));
     let chat = panel.chat.as_mut().unwrap();
     let id = chat.id.clone();
-    chat.run_command(&runtime, "/id");
+    chat.run_command_default(&runtime, "/id");
     assert_eq!(chat.slash_notice.as_deref(), Some(id.to_string().as_str()));
-    chat.run_command(&runtime, "/new");
+    chat.run_command_default(&runtime, "/new");
     assert!(chat.slash_notice.as_deref().unwrap().contains("暂不支持"));
     assert_eq!(chat.id, id);
     chat.queue.push_back("queued".into());
-    chat.run_command(&runtime, "/cancel");
+    chat.run_command_default(&runtime, "/cancel");
     assert!(chat.queue.is_empty());
     assert!(chat.cancel.is_cancelled());
 }
@@ -1132,6 +1137,7 @@ fn drawn_chat_cursor_tabs_controls_and_info_expand_hit_regions() {
         running: true,
         tick: 0,
         pointer: None,
+        reduce_motion: false,
         text_selection: None,
     };
     for _ in 0..2 {
@@ -1219,6 +1225,7 @@ fn drawn_chat_cursor_tabs_controls_and_info_expand_hit_regions() {
         running: true,
         tick: 0,
         pointer: None,
+        reduce_motion: false,
         text_selection: None,
     };
     terminal

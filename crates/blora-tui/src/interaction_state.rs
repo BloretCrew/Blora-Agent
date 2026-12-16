@@ -14,6 +14,8 @@ pub(super) struct EventPollState {
     pub scroll_animation: bool,
     pub drawer_animation: bool,
     pub panel_motion: bool,
+    pub content_animation: bool,
+    pub transcript_reveal: bool,
     pub chat_running: bool,
     pub foreground_running: bool,
     pub git_actions_pending: bool,
@@ -24,7 +26,12 @@ pub(super) struct EventPollState {
 
 impl EventPollState {
     fn animating(self) -> bool {
-        self.dialog_animation || self.scroll_animation || self.drawer_animation || self.panel_motion
+        self.dialog_animation
+            || self.scroll_animation
+            || self.drawer_animation
+            || self.panel_motion
+            || self.content_animation
+            || self.transcript_reveal
     }
 
     fn work_pending(self) -> bool {

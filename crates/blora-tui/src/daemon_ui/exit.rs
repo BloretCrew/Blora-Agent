@@ -4,6 +4,7 @@
 use super::requests::lease_renewal_failure_message;
 use super::sessions::{ExitSessionResult, session_may_exit, submit_exit_decision};
 use super::{ClientLease, DaemonClient, ExitDecision, LeaseRenewal, exit_confirmation_decision};
+use crate::view::ContentAnimation;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -56,7 +57,9 @@ pub(super) fn handle_exit_key(
     client: &DaemonClient,
     lease: &mut Option<(String, ClientLease, Instant)>,
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    animation: &mut ContentAnimation,
     message: &mut String,
+    reduce_motion: bool,
     now: Instant,
 ) -> std::result::Result<ExitKeyResult, Box<dyn std::error::Error>> {
     if !is_exit_key(key) {
@@ -73,7 +76,7 @@ pub(super) fn handle_exit_key(
     let active_work = !session_may_exit(client, &session_id);
     let decision = if active_work {
         *message = "正在退出：1 停止工作并退出  2 继续后台工作并退出  3 取消退出".to_owned();
-        confirm_exit(client, lease, terminal, message)?
+        confirm_exit(client, lease, terminal, animation, message, reduce_motion)?
     } else {
         Some(ExitDecision::Continue)
     };
@@ -139,16 +142,11 @@ pub(super) fn confirm_exit(
     client: &DaemonClient,
     lease: &mut Option<(String, ClientLease, Instant)>,
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    animation: &mut ContentAnimation,
     message: &mut String,
+    reduce_motion: bool,
 ) -> std::result::Result<Option<ExitDecision>, Box<dyn std::error::Error>> {
-    terminal.draw(|frame| {
-        frame.render_widget(
-            Paragraph::new(message.clone())
-                .style(Style::default().fg(Color::Yellow))
-                .block(Block::default().title("确认退出").borders(Borders::ALL)),
-            frame.area(),
-        );
-    })?;
+    draw_exit_confirmation(terminal, animation, message, reduce_motion, Instant::now())?;
     loop {
         if let Some(renewal) = super::renew_lease_if_due(client, lease, Instant::now()) {
             match renewal {
@@ -159,7 +157,15 @@ pub(super) fn confirm_exit(
                 }
             }
         }
-        if event::poll(Duration::from_millis(250))?
+        let now = Instant::now();
+        let animating = animation.active(now) && !reduce_motion;
+        draw_exit_confirmation(terminal, animation, message, reduce_motion, now)?;
+        let delay = if animating {
+            crate::dialogs::ANIMATION_FRAME
+        } else {
+            Duration::from_millis(250)
+        };
+        if event::poll(delay)?
             && let Event::Key(choice) = event::read()?
         {
             if choice.kind != KeyEventKind::Press {
@@ -170,6 +176,25 @@ pub(super) fn confirm_exit(
             }
         }
     }
+}
+
+fn draw_exit_confirmation(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    animation: &mut ContentAnimation,
+    message: &str,
+    reduce_motion: bool,
+    now: Instant,
+) -> std::io::Result<()> {
+    terminal.draw(|frame| {
+        frame.render_widget(
+            Paragraph::new(message.to_owned())
+                .style(Style::default().fg(Color::Yellow))
+                .block(Block::default().title("确认退出").borders(Borders::ALL)),
+            frame.area(),
+        );
+        animation.present(frame, now, reduce_motion);
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]

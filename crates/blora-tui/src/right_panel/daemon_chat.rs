@@ -145,6 +145,19 @@ impl RightPanel {
         event: &Event,
         client: Option<&DaemonClient>,
     ) -> bool {
+        self.daemon_panel_event_with_main_permission(
+            event,
+            client,
+            blora_policy::PermissionMode::Auto,
+        )
+    }
+
+    pub(crate) fn daemon_panel_event_with_main_permission(
+        &mut self,
+        event: &Event,
+        client: Option<&DaemonClient>,
+        main_permission: blora_policy::PermissionMode,
+    ) -> bool {
         if self.active == Tab::Files {
             return false;
         }
@@ -217,10 +230,52 @@ impl RightPanel {
                 self.terminal_event(event);
                 true
             }
-            Tab::Chat => self
-                .chat
-                .as_mut()
-                .is_some_and(|chat| chat::handle_event(chat, event, None)),
+            Tab::Chat => {
+                let Some(chat) = self.chat.as_mut() else {
+                    return false;
+                };
+                if let (Some(client), Event::Key(key)) = (client, event)
+                    && key.kind == KeyEventKind::Press
+                    && key.code == KeyCode::Enter
+                    && chat.draft.starts_with('/')
+                {
+                    let (name, args) = crate::split_slash(&chat.draft);
+                    if let Some(plan) = crate::slash_commands::permission_command_plan(name, args) {
+                        let current = chat.permission(main_permission);
+                        match plan {
+                            crate::slash_commands::PermissionCommandPlan::Query => {
+                                chat.slash_notice =
+                                    Some(crate::slash_commands::permission_summary(current));
+                            }
+                            crate::slash_commands::PermissionCommandPlan::Message(message) => {
+                                chat.slash_notice = Some(message);
+                            }
+                            crate::slash_commands::PermissionCommandPlan::Set(target) => {
+                                if let Err(error) =
+                                    client.set_session_permission(chat.id.as_str(), target)
+                                {
+                                    chat.slash_notice = Some(format!("侧聊权限切换失败：{error}"));
+                                } else {
+                                    chat.set_permission(target, main_permission);
+                                    chat.slash_notice = Some(
+                                        if target == blora_policy::PermissionMode::Yolo
+                                            && current != blora_policy::PermissionMode::Yolo
+                                        {
+                                            crate::traffic_controls::bypass_warning(target)
+                                        } else {
+                                            crate::i18n::permission_changed(target)
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        chat.draft.clear();
+                        chat.cursor = 0;
+                        return true;
+                    }
+                }
+                chat::handle_event(chat, event, None, main_permission)
+            }
             _ => false,
         }
     }
@@ -274,6 +329,16 @@ impl RightPanel {
                 }
                 let request_id = SessionId::generate().to_string();
                 let run_permission = request.options.permission.unwrap_or(permission);
+                if run_permission == blora_policy::PermissionMode::Yolo
+                    && self.chat.as_ref().is_some_and(|chat| {
+                        chat.confirmed_permission_mode(permission) != run_permission
+                    })
+                {
+                    if let Some(chat) = self.chat.as_mut() {
+                        chat.finish_run("无法向 daemon 显式确认侧聊全自动权限".to_owned());
+                    }
+                    return;
+                }
                 match client.submit_main_run(
                     &request.id,
                     &request_id,
@@ -282,7 +347,12 @@ impl RightPanel {
                     provider,
                     model,
                 ) {
-                    Ok(_) => self.daemon_chat_request = Some(request_id),
+                    Ok(_) => {
+                        self.daemon_chat_request = Some(request_id);
+                        if let Some(chat) = self.chat.as_mut() {
+                            chat.mark_permission_confirmed(run_permission);
+                        }
+                    }
                     Err(error) => {
                         if let Some(chat) = self.chat.as_mut() {
                             chat.finish_run(format!("发送侧聊失败：{error}"));

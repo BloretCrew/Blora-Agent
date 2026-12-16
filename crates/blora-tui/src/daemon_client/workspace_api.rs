@@ -3,6 +3,13 @@ use super::{DaemonClient, DaemonClientError, DirectoryListing, encode_query_comp
 use serde_json::Value;
 
 impl DaemonClient {
+    pub fn mcp_servers(&self, session_id: &str) -> Result<Value, DaemonClientError> {
+        self.get_json(&format!(
+            "/api/mcp/servers?session={}",
+            encode_query_component(session_id)
+        ))
+    }
+
     pub fn workspace_snapshot(&self, session_id: &str) -> Result<Value, DaemonClientError> {
         self.get_json(&format!(
             "/api/workspace?session={}",

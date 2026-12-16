@@ -3,7 +3,12 @@
 use super::*;
 
 impl SideChat {
-    pub(in crate::right_panel) fn run_command(&mut self, runtime: &Runtime, command: &str) {
+    pub(in crate::right_panel) fn run_command_with_main(
+        &mut self,
+        runtime: &Runtime,
+        command: &str,
+        main_permission: blora_policy::PermissionMode,
+    ) {
         let trimmed = command.trim();
         let (name, args) = trimmed
             .strip_prefix('/')
@@ -25,6 +30,14 @@ impl SideChat {
                 | "approvals"
                 | "steer"
                 | "mode"
+                | "yes"
+                | "no"
+                | "auto"
+                | "plan"
+                | "permissions"
+                | "permission"
+                | "policy"
+                | "settings"
         );
         self.slash_notice = Some(if !allowed {
             format!("侧聊暂不支持 /{name}")
@@ -117,6 +130,29 @@ impl SideChat {
                     .and_then(|projection| projection.session)
                     .map(|session| session.mode.as_str().to_owned())
                     .unwrap_or_else(|| "unknown".to_owned()),
+                "yes" | "no" | "auto" | "plan" | "permissions" | "permission" | "policy"
+                | "settings" => {
+                    let current = self.permission(main_permission);
+                    match crate::slash_commands::permission_command_plan(name, args) {
+                        Some(crate::slash_commands::PermissionCommandPlan::Query) => {
+                            crate::slash_commands::permission_summary(current)
+                        }
+                        Some(crate::slash_commands::PermissionCommandPlan::Message(message)) => {
+                            message
+                        }
+                        Some(crate::slash_commands::PermissionCommandPlan::Set(next)) => {
+                            self.set_permission(next, main_permission);
+                            if next == blora_policy::PermissionMode::Yolo
+                                && current != blora_policy::PermissionMode::Yolo
+                            {
+                                crate::traffic_controls::bypass_warning(next)
+                            } else {
+                                crate::i18n::permission_changed(next)
+                            }
+                        }
+                        None => crate::slash_commands::PERMISSION_USAGE.to_owned(),
+                    }
+                }
                 _ => unreachable!("side chat command allowlist must match implementation"),
             }
         });

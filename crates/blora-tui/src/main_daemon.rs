@@ -1495,6 +1495,53 @@ pub(crate) struct Ui {
     workspace_default: Option<(String, Option<(String, String)>)>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_daemon_permission_change(
+    client: Option<&crate::daemon_client::DaemonClient>,
+    main_owner: bool,
+    previous_main: blora_policy::PermissionMode,
+    previous_side: Option<blora_policy::PermissionMode>,
+    selected: blora_policy::PermissionMode,
+    permission: &mut blora_policy::PermissionMode,
+    right: &mut crate::right_panel::RightPanel,
+    confirmed: &mut blora_policy::PermissionMode,
+    preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
+    status: &mut String,
+) {
+    if main_owner && selected != previous_main {
+        *permission = selected;
+        *status = crate::traffic_controls::commit_main_mode(
+            previous_main,
+            selected,
+            confirmed,
+            preferences,
+        );
+    } else if !main_owner {
+        let previous = previous_side.unwrap_or(previous_main);
+        if selected == previous {
+            return;
+        }
+        let Some(chat_id) = right.control_chat().map(|chat| chat.id.clone()) else {
+            *status = "侧聊会话不可用，权限切换失败".to_owned();
+            return;
+        };
+        let Some(client) = client else {
+            *status = "侧聊权限切换失败：daemon 客户端不可用".to_owned();
+            return;
+        };
+        if let Err(error) = client.set_session_permission(chat_id.as_str(), selected) {
+            *status = format!("侧聊权限切换失败：{error}");
+            return;
+        }
+        *status = crate::traffic_controls::commit_daemon_side_mode(
+            previous,
+            selected,
+            *permission,
+            right,
+        );
+    }
+}
+
 impl Ui {
     /// Cached workspace default from the worker. `None` means the daemon has
     /// not answered for this workspace yet; `Some(None)` means no default.
@@ -1915,6 +1962,47 @@ impl Ui {
             Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
         };
         if self.exiting {
+            return;
+        }
+        if question.is_none()
+            && !right.agents_focused()
+            && !right.editor_focus
+            && !right.chat_focused()
+            && dialogs.top_dialog.is_none()
+            && !self.switching
+            && let Event::Key(key) = &event
+            && key.kind == KeyEventKind::Press
+            && key.code == KeyCode::BackTab
+        {
+            let previous = *permission;
+            let next = previous.cycle();
+            *permission = next;
+            *status = crate::traffic_controls::commit_main_mode(
+                previous,
+                next,
+                dialogs.confirmed_permission,
+                dialogs.display_preferences,
+            );
+            return;
+        }
+        if question.is_none()
+            && !right.agents_focused()
+            && !right.editor_focus
+            && right.chat_focused()
+            && let Event::Key(key) = &event
+            && key.kind == KeyEventKind::Press
+            && key.code == KeyCode::BackTab
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+            && dialogs.top_dialog.is_none()
+            && !self.switching
+        {
+            right.control_owner =
+                crate::right_panel::ControlOwner::Side(right.chat.as_ref().unwrap().id.clone());
+            let current = right.side_permission(*permission).unwrap_or(*permission);
+            *dialogs.permission_dialog = Some(crate::view::PermissionDialog::new(current));
+            dialogs
+                .dialog_stack
+                .activate(crate::dialogs::DialogId::Permission);
             return;
         }
         let quit = crate::global_quit(&event);
@@ -2366,10 +2454,17 @@ impl Ui {
                 && dialogs.settings_dialog.is_some()
             {
                 let previous_permission = *permission;
+                let main_owner = dialogs.main_permission_owner;
+                let previous_side_permission = right.side_permission(*permission);
+                let mut settings_permission = if main_owner {
+                    *permission
+                } else {
+                    previous_side_permission.unwrap_or(*permission)
+                };
                 let mut values = crate::settings::Values {
                     reduce_motion: dialogs.reduce_motion,
                     message_roles: dialogs.message_roles,
-                    permission,
+                    permission: &mut settings_permission,
                     hide_tools: dialogs.hide_tools,
                     model: dialogs.model,
                     provider: dialogs.provider,
@@ -2390,13 +2485,18 @@ impl Ui {
                         status,
                         &mut daemon_action,
                     );
-                    if dialogs.main_permission_owner
-                        && *permission != previous_permission
-                        && let Err(error) =
-                            dialogs.display_preferences.set_permission_mode(*permission)
-                    {
-                        *status = format!("权限模式已切换，但保存失败：{error}");
-                    }
+                    apply_daemon_permission_change(
+                        Some(&daemon.client),
+                        main_owner,
+                        previous_permission,
+                        previous_side_permission,
+                        settings_permission,
+                        permission,
+                        right,
+                        dialogs.confirmed_permission,
+                        dialogs.display_preferences,
+                        status,
+                    );
                     let now_focus = crate::settings::focus_mode();
                     if now_focus != was_focus {
                         sidebar.collapsed = now_focus;
@@ -2427,13 +2527,18 @@ impl Ui {
                         &mut daemon_action,
                     )
                 {
-                    if dialogs.main_permission_owner
-                        && *permission != previous_permission
-                        && let Err(error) =
-                            dialogs.display_preferences.set_permission_mode(*permission)
-                    {
-                        *status = format!("权限模式已切换，但保存失败：{error}");
-                    }
+                    apply_daemon_permission_change(
+                        Some(&daemon.client),
+                        main_owner,
+                        previous_permission,
+                        previous_side_permission,
+                        settings_permission,
+                        permission,
+                        right,
+                        dialogs.confirmed_permission,
+                        dialogs.display_preferences,
+                        status,
+                    );
                     let now_focus = crate::settings::focus_mode();
                     if now_focus != was_focus {
                         sidebar.collapsed = now_focus;
@@ -2451,6 +2556,66 @@ impl Ui {
                 }
                 if key_for_dialog.is_some() || hit_for_dialog.is_some() {
                     return;
+                }
+            }
+
+            if dialogs.top_dialog == Some(crate::dialogs::DialogId::Permission)
+                && dialogs.permission_dialog.is_some()
+            {
+                let input = match key_for_dialog {
+                    Some(code) => crate::traffic_controls::PickerInput::Key(code),
+                    None => crate::traffic_controls::PickerInput::Click(hit_for_dialog.as_ref()),
+                };
+                if dialogs.main_permission_owner {
+                    let handled = crate::traffic_controls::dispatch_permission_picker(
+                        dialogs.top_dialog,
+                        input,
+                        dialogs.permission_dialog,
+                        right,
+                        permission,
+                        true,
+                        dialogs.confirmed_permission,
+                        Some(dialogs.display_preferences),
+                        status,
+                    );
+                    if handled || key_for_dialog.is_some() || hit_for_dialog.is_some() {
+                        return;
+                    }
+                } else {
+                    let current = right.side_permission(*permission).unwrap_or(*permission);
+                    let outcome = crate::traffic_controls::handle_permission_picker(
+                        input,
+                        dialogs.permission_dialog,
+                        current,
+                        false,
+                    );
+                    if let crate::traffic_controls::PermissionPickerOutcome::Applied {
+                        previous,
+                        next,
+                        ..
+                    } = outcome
+                    {
+                        let mut message = String::new();
+                        apply_daemon_permission_change(
+                            Some(&daemon.client),
+                            false,
+                            *permission,
+                            Some(current),
+                            next,
+                            permission,
+                            right,
+                            dialogs.confirmed_permission,
+                            dialogs.display_preferences,
+                            &mut message,
+                        );
+                        if previous == next {
+                            message = crate::i18n::permission_changed(next);
+                        }
+                        *status = message;
+                    }
+                    if key_for_dialog.is_some() || hit_for_dialog.is_some() {
+                        return;
+                    }
                 }
             }
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Theme)
@@ -2505,53 +2670,6 @@ impl Ui {
                 ) {
                     apply_connect_outcome(&mut dialogs);
                     return;
-                }
-                if key_for_dialog.is_some() || hit_for_dialog.is_some() {
-                    return;
-                }
-            }
-            if dialogs.top_dialog == Some(crate::dialogs::DialogId::Permission)
-                && dialogs.permission_dialog.is_some()
-            {
-                use crate::traffic_controls::{PickerInput, handle_permission_picker};
-                let input = match key_for_dialog {
-                    Some(code) => PickerInput::Key(code),
-                    None => PickerInput::Click(hit_for_dialog.as_ref()),
-                };
-                let picker_permission = &mut *permission;
-                let previous_mode = *picker_permission;
-                let mut picker_status = None;
-                if let Some(message) = handle_permission_picker(
-                    input,
-                    dialogs.permission_dialog,
-                    right,
-                    picker_permission,
-                ) {
-                    picker_status = Some(message);
-                }
-                if dialogs.main_permission_owner && *picker_permission != previous_mode {
-                    *dialogs.confirmed_permission = *picker_permission;
-                    if let Err(error) = dialogs
-                        .display_preferences
-                        .set_permission_mode(*picker_permission)
-                    {
-                        *status = format!("权限模式已切换，但保存失败：{error}");
-                    }
-                }
-                if let Some(message) = picker_status {
-                    *status = if dialogs.main_permission_owner
-                        && *picker_permission == blora_policy::PermissionMode::Yolo
-                        && *picker_permission != previous_mode
-                    {
-                        format!("⚠ {message} · 跳过操作审批")
-                    } else {
-                        message
-                    };
-                }
-                if !dialogs.main_permission_owner
-                    && let Some(chat) = right.control_chat()
-                {
-                    *permission = chat.permission(previous_mode);
                 }
                 if key_for_dialog.is_some() || hit_for_dialog.is_some() {
                     return;
@@ -2688,7 +2806,11 @@ impl Ui {
                 }
                 return;
             }
-            if right.daemon_panel_event(&event, Some(&daemon.client)) {
+            if right.daemon_panel_event_with_main_permission(
+                &event,
+                Some(&daemon.client),
+                *permission,
+            ) {
                 return;
             }
         }
@@ -2946,6 +3068,14 @@ impl Ui {
                     .clone()
                     .map(|id| Command::GitPanel(id, git::Request::Open)),
                 (_, Some(Hit::SidebarSettings)) => {
+                    if right.chat_focused()
+                        && let Some(chat) = right.chat.as_ref()
+                    {
+                        right.control_owner =
+                            crate::right_panel::ControlOwner::Side(chat.id.clone());
+                    } else {
+                        right.control_owner = crate::right_panel::ControlOwner::Main;
+                    }
                     self.open_settings(daemon, &mut dialogs);
                     None
                 }
@@ -2953,10 +3083,14 @@ impl Ui {
                     dialogs
                         .dialog_stack
                         .activate(crate::dialogs::DialogId::Permission);
-                    let selected = right
-                        .control_chat()
-                        .map(|chat| chat.permission(*permission))
-                        .unwrap_or(*permission);
+                    let selected = if dialogs.main_permission_owner {
+                        *permission
+                    } else {
+                        right
+                            .control_chat()
+                            .map(|chat| chat.permission(*permission))
+                            .unwrap_or(*permission)
+                    };
                     *dialogs.permission_dialog = Some(crate::view::PermissionDialog::new(selected));
                     None
                 }
@@ -3060,45 +3194,59 @@ impl Ui {
                         input.clear();
                     }
                     let (name, args) = crate::split_slash(&command);
-                    let previous_permission = *permission;
-                    let mut permission_message = None;
+                    let main_owner = dialogs.main_permission_owner;
+                    let previous_side_permission = right.side_permission(*permission);
+                    let command_permission = if main_owner {
+                        *permission
+                    } else {
+                        previous_side_permission.unwrap_or(*permission)
+                    };
                     if let Some(spec) = crate::slash::resolve(name)
-                        && let Some(message) = crate::slash_commands::permission_command(
-                            spec.name,
-                            args,
-                            permission,
-                            if dialogs.main_permission_owner {
-                                dialogs
-                                    .display_preferences
-                                    .permission_mode()
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or(blora_policy::PermissionMode::Auto)
-                            } else {
-                                *permission
-                            },
-                        )
+                        && let Some(plan) =
+                            crate::slash_commands::permission_command_plan(spec.name, args)
                     {
-                        if dialogs.main_permission_owner
-                            && *permission != previous_permission
-                            && let Err(error) =
-                                dialogs.display_preferences.set_permission_mode(*permission)
-                        {
-                            permission_message =
-                                Some(format!("权限模式已切换，但保存失败：{error}"));
-                        }
-                        if dialogs.main_permission_owner
-                            && *permission == blora_policy::PermissionMode::Yolo
-                        {
-                            *dialogs.confirmed_permission = *permission;
-                            if *permission != previous_permission {
-                                permission_message = Some(format!(
-                                    "⚠ {} · 跳过操作审批",
-                                    crate::i18n::permission_changed(*permission)
+                        match plan {
+                            crate::slash_commands::PermissionCommandPlan::Query => {
+                                *notice = Some(crate::slash_commands::permission_summary(
+                                    command_permission,
                                 ));
                             }
+                            crate::slash_commands::PermissionCommandPlan::Message(message) => {
+                                *status = message;
+                            }
+                            crate::slash_commands::PermissionCommandPlan::Set(next) => {
+                                let previous = command_permission;
+                                if main_owner {
+                                    *permission = next;
+                                }
+                                let message = if previous == next {
+                                    crate::i18n::permission_changed(next)
+                                } else if main_owner {
+                                    crate::traffic_controls::commit_main_mode(
+                                        previous,
+                                        next,
+                                        dialogs.confirmed_permission,
+                                        dialogs.display_preferences,
+                                    )
+                                } else {
+                                    let mut message = String::new();
+                                    apply_daemon_permission_change(
+                                        Some(&daemon.client),
+                                        false,
+                                        *permission,
+                                        previous_side_permission,
+                                        next,
+                                        permission,
+                                        right,
+                                        dialogs.confirmed_permission,
+                                        dialogs.display_preferences,
+                                        &mut message,
+                                    );
+                                    message
+                                };
+                                *status = message;
+                            }
                         }
-                        *status = permission_message.unwrap_or(message);
                         return;
                     }
                     match name {
@@ -3116,17 +3264,44 @@ impl Ui {
                             None
                         }
                         "settings" => {
-                            match crate::settings::apply_settings(
+                            let previous_permission = *permission;
+                            let main_owner = dialogs.main_permission_owner;
+                            let previous_side_permission = right.side_permission(*permission);
+                            let mut settings_permission = if main_owner {
+                                *permission
+                            } else {
+                                previous_side_permission.unwrap_or(*permission)
+                            };
+                            let previous_effective = settings_permission;
+                            let outcome = crate::settings::apply_settings(
                                 dialogs.display_preferences,
                                 dialogs.reduce_motion,
                                 dialogs.message_roles,
                                 args,
-                                permission,
+                                &mut settings_permission,
                                 dialogs.hide_tools,
                                 dialogs.model,
                                 dialogs.provider,
-                            ) {
-                                crate::SlashOutcome::Status(msg) => *status = msg,
+                            );
+                            if settings_permission != previous_effective {
+                                apply_daemon_permission_change(
+                                    Some(&daemon.client),
+                                    main_owner,
+                                    previous_permission,
+                                    previous_side_permission,
+                                    settings_permission,
+                                    permission,
+                                    right,
+                                    dialogs.confirmed_permission,
+                                    dialogs.display_preferences,
+                                    status,
+                                );
+                                return;
+                            }
+                            match outcome {
+                                crate::SlashOutcome::Status(msg) => {
+                                    *status = msg;
+                                }
                                 crate::SlashOutcome::Panel { body, .. } => *notice = Some(body),
                                 _ => {}
                             }
@@ -3366,13 +3541,6 @@ impl Ui {
                             }
                         }
                         "recovery" => id.clone().map(Command::Review),
-                        "permissions" | "policy" | "permission" => id.clone().map(|id| {
-                            Command::Query(
-                                id,
-                                "permissions".into(),
-                                crate::slash_commands::permission_summary(*permission),
-                            )
-                        }),
                         _ => id
                             .clone()
                             .map(|id| Command::Query(id, name.to_owned(), args.to_owned())),

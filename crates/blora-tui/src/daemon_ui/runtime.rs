@@ -85,7 +85,7 @@ pub(super) fn tick(
 
     let session_id = lease.as_ref().map(|(session_id, _, _)| session_id.as_str());
     let monitor_update = run_monitor.update(client, recovery, now, session_id, width);
-    sessions.apply_monitor_transition(monitor_update, &mut event_feed.lines, message, redraw);
+    sessions.apply_monitor_transition(monitor_update, event_feed, message, redraw);
 }
 
 #[cfg(test)]

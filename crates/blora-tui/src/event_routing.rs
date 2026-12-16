@@ -29,7 +29,6 @@ pub(super) struct EarlyRouteContext<'a> {
     pub model_override: &'a str,
     pub provider_override: &'a str,
     pub permission_mode: PermissionMode,
-    pub right_permission_mode: &'a mut PermissionMode,
     pub logged_in: bool,
     pub active_workspace: &'a Path,
     pub notice_visible: bool,
@@ -52,9 +51,12 @@ pub(super) fn dispatch_early(context: EarlyRouteContext<'_>) -> EarlyRoute {
     ) {
         interaction_state::DrawerEvent::Consume => return EarlyRoute::Consumed,
         interaction_state::DrawerEvent::DelegatePanel => {
-            context
-                .right_panel
-                .event(context.event, context.runtime, context.active_workspace);
+            context.right_panel.event_with_main_permission(
+                context.event,
+                context.runtime,
+                context.active_workspace,
+                context.permission_mode,
+            );
             return EarlyRoute::Consumed;
         }
         interaction_state::DrawerEvent::SelectSession(target) => {
@@ -149,7 +151,6 @@ pub(super) fn dispatch_early(context: EarlyRouteContext<'_>) -> EarlyRoute {
             context.runtime,
             (context.model_override, context.provider_override),
             context.permission_mode,
-            context.right_permission_mode,
             context.logged_in,
         )
     {
@@ -171,9 +172,12 @@ pub(super) fn dispatch_early(context: EarlyRouteContext<'_>) -> EarlyRoute {
     }
 
     if context.routing.main_panel_allowed()
-        && context
-            .right_panel
-            .event(context.event, context.runtime, context.active_workspace)
+        && context.right_panel.event_with_main_permission(
+            context.event,
+            context.runtime,
+            context.active_workspace,
+            context.permission_mode,
+        )
     {
         return EarlyRoute::Consumed;
     }
@@ -241,7 +245,6 @@ mod tests {
             model_override: "",
             provider_override: "",
             permission_mode: PermissionMode::Ask,
-            right_permission_mode: &mut PermissionMode::Ask,
             logged_in: false,
             active_workspace: Path::new("."),
             notice_visible: false,

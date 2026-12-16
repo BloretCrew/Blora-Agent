@@ -32,6 +32,7 @@ impl SideChat {
             status: String::new(),
             route: None,
             permission: None,
+            confirmed_permission: None,
             cache: Default::default(),
             tool_rows: Default::default(),
         }
@@ -88,6 +89,47 @@ impl SideChat {
         fallback: blora_policy::PermissionMode,
     ) -> blora_policy::PermissionMode {
         self.permission.unwrap_or(fallback)
+    }
+    pub(crate) fn set_permission(
+        &mut self,
+        mode: blora_policy::PermissionMode,
+        main: blora_policy::PermissionMode,
+    ) -> bool {
+        let previous = self.permission(main);
+        if mode == previous {
+            return false;
+        }
+        self.permission = Some(mode);
+        if mode == blora_policy::PermissionMode::Yolo {
+            self.mark_permission_confirmed(mode);
+        } else {
+            self.confirmed_permission = None;
+        }
+        true
+    }
+    pub(crate) fn confirmed_permission_mode(
+        &self,
+        fallback: blora_policy::PermissionMode,
+    ) -> blora_policy::PermissionMode {
+        self.confirmed_permission
+            .unwrap_or_else(|| self.permission(fallback))
+    }
+    pub(crate) fn mark_permission_confirmed(&mut self, mode: blora_policy::PermissionMode) {
+        if self.permission(mode) == mode {
+            self.confirmed_permission = Some(mode);
+        }
+    }
+    pub(in crate::right_panel) fn run_command(
+        &mut self,
+        runtime: &Runtime,
+        command: &str,
+        main: blora_policy::PermissionMode,
+    ) {
+        self.run_command_with_main(runtime, command, main);
+    }
+
+    pub(crate) fn run_command_default(&mut self, runtime: &Runtime, command: &str) {
+        self.run_command_with_main(runtime, command, blora_policy::PermissionMode::Auto);
     }
     pub(crate) fn route(&self) -> Option<(&str, &str)> {
         self.route

@@ -13,6 +13,7 @@ pub(in crate::right_panel) struct ChatRenderContext<'a> {
     pub model: &'a FrameModel<'a>,
     pub theme: &'a Theme,
     pub focused: bool,
+    pub reduce_motion: bool,
 }
 
 pub(in crate::right_panel) struct ChatRenderResult {
@@ -123,8 +124,17 @@ pub(in crate::right_panel) fn render(
                 | "approvals"
                 | "steer"
                 | "mode"
+                | "yes"
+                | "no"
+                | "auto"
+                | "plan"
+                | "permissions"
+                | "permission"
+                | "policy"
+                | "settings"
         )
     });
+    let _ = &mut slash_hits;
     let slash_open =
         crate::slash::is_open(&chat.draft) && !chat.slash_dismissed && chat.paste_preview.is_none();
     let slash_height = if slash_open {
@@ -231,7 +241,7 @@ pub(in crate::right_panel) fn render(
     let distance = chat.viewport(count, content.height as usize);
     side_model.scroll = distance;
     *chat.tool_rows.borrow_mut() =
-        crate::conversation::render_transcript(frame, content, &side_model, theme, &mut cache);
+        cache.render_with_reduce_motion(frame, content, &side_model, theme, context.reduce_motion);
     crate::conversation::render_mentions(frame, mention_area, &chat.mentions, theme);
     let (cursor_row, cursor_col) =
         crate::conversation::render_editor(frame, draft, &side_model, theme, Some(chat.cursor));

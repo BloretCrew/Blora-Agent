@@ -28,8 +28,14 @@ impl Runtime {
         let Some(task) = self.store.get_team_task_for_agent(agent_id)? else {
             return Ok(None);
         };
+        let parent_session = self.store.get_agent(agent_id)?.parent_session_id;
+        let event_session = self
+            .get_team(&task.team_id)?
+            .and_then(|team| team.owner_session_id)
+            .filter(|session| self.show_session(session).is_ok())
+            .unwrap_or(parent_session);
         let event = NewEvent::new(
-            self.store.get_agent(agent_id)?.parent_session_id,
+            event_session,
             KnownPayload::TeamTaskUpdated(TeamTaskUpdated {
                 task_id: task.id,
                 status: status.to_owned(),
@@ -83,7 +89,8 @@ impl Runtime {
         let session = sender
             .session
             .ok_or_else(|| BloraError::SessionNotFound(sender_session.to_string()))?;
-        if !same_workspace(&session.workspace_path, &team.workspace_path)
+        if team.owner_session_id.as_ref() != Some(sender_session)
+            || !same_workspace(&session.workspace_path, &team.workspace_path)
             || self
                 .store
                 .agent_for_child_session(sender_session)?
@@ -164,8 +171,16 @@ impl Runtime {
             .ok_or_else(|| BloraError::Other(format!("unknown column: {column_id}")))?;
         let status = column.name.to_ascii_lowercase().replace(' ', "_");
         if let Some(session_id) = self.team_event_session(team_id)? {
-            let event =
-                team_task_event(session_id, task_id, &status, "move", None, None, None, None);
+            let event = team_task_event(
+                session_id,
+                task_id,
+                &status,
+                "move",
+                None,
+                None,
+                Some(task.attempt),
+                None,
+            );
             if let Some(envelope) = self.store.set_team_task_status_with_event(
                 task_id,
                 &status,
@@ -191,15 +206,7 @@ impl Runtime {
                 "task does not belong to this team".to_owned(),
             ));
         }
-        if let Some(agent) = task.dispatch_agent_id.as_ref() {
-            if self
-                .store
-                .get_agent(agent)
-                .is_ok_and(|record| record.status == "running")
-            {
-                let _ = self.request_subagent_cancel(agent)?;
-            }
-        }
+        self.cancel_dispatched_agent(&task)?;
         let changed = if let Some(session_id) = self.team_event_session(team_id)? {
             let event = team_task_event(
                 session_id,
@@ -226,6 +233,18 @@ impl Runtime {
         Ok(changed)
     }
 
+    fn cancel_dispatched_agent(&self, task: &TeamTaskRecord) -> Result<()> {
+        if let Some(agent) = task.dispatch_agent_id.as_ref()
+            && self
+                .store
+                .get_agent(agent)
+                .is_ok_and(|record| record.status == "running")
+        {
+            let _ = self.request_subagent_cancel(agent)?;
+        }
+        Ok(())
+    }
+
     pub fn retry_team_task(&self, team_id: &TeamId, task_id: &TeamTaskId) -> Result<bool> {
         let task = self.require_team_task(task_id)?;
         if &task.team_id != team_id {
@@ -242,7 +261,7 @@ impl Runtime {
                 "retry",
                 None,
                 None,
-                Some(task.attempt.saturating_add(1)),
+                Some(task.attempt),
                 None,
             );
             if let Some(envelope) =
@@ -432,20 +451,27 @@ impl Runtime {
             }
             "dispatch" => {
                 let team = self.require_team(team_id)?;
+                let event_session = self
+                    .team_event_session(&team.id)?
+                    .unwrap_or_else(|| session_id.clone());
                 let tasks = self.store.list_team_tasks(&team.id)?;
                 let limit = arguments
                     .get("limit")
                     .and_then(Value::as_u64)
                     .map_or(3, |value| value.clamp(1, 8) as usize);
                 let mut dispatched = Vec::new();
-                let candidates = tasks
-                    .iter()
-                    .filter(|task| task.status == "ready")
-                    .take(limit)
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let mut skipped = Vec::new();
+                let mut candidates = Vec::new();
+                for task in tasks.iter().filter(|task| task.status == "ready") {
+                    match self.ensure_dependencies_done(task) {
+                        Ok(()) => candidates.push(task.clone()),
+                        Err(error) => skipped.push(format!("{} skipped: {error}", task.id)),
+                    }
+                }
                 for task in candidates {
-                    self.ensure_dependencies_done(&task)?;
+                    if dispatched.len() >= limit {
+                        break;
+                    }
                     let column = self.column_id_for(&task.team_id, "in_progress");
                     if !self
                         .store
@@ -453,57 +479,73 @@ impl Runtime {
                     {
                         continue;
                     }
+                    let claimed_task = self.require_team_task(&task.id)?;
                     let prompt = format!(
                         "Team task {}: {}\n\n{}",
                         task.id,
                         task.title,
                         task.description.as_deref().unwrap_or("")
                     );
-                    let agent = match self
-                        .spawn_subagent_background(session_id, "worker", &prompt, options)
-                    {
+                    let agent = match self.spawn_subagent_background_with(
+                        session_id,
+                        "worker",
+                        &prompt,
+                        options,
+                        |agent_id| {
+                            let agent_record = self.store.get_agent(agent_id)?;
+                            let event = NewEvent::new(
+                                event_session.clone(),
+                                KnownPayload::TeamTaskUpdated(TeamTaskUpdated {
+                                    task_id: task.id.clone(),
+                                    status: "in_progress".to_owned(),
+                                    action: "dispatch".to_owned(),
+                                    agent_id: Some(agent_id.clone()),
+                                    agent_session_id: Some(agent_record.child_session_id),
+                                    attempt: Some(claimed_task.attempt),
+                                    occurred_at: Some(Utc::now().to_rfc3339()),
+                                    result_summary: None,
+                                }),
+                            )
+                            .with_turn(turn_id.clone());
+                            let event = if event_session == *session_id {
+                                event.with_run(run_id.clone())
+                            } else {
+                                event
+                            };
+                            #[cfg(test)]
+                            {
+                                let mut fault = self
+                                    .subagent_spawn_fault
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if *fault == crate::coordinator::SubagentSpawnFault::DispatchEvent {
+                                    *fault = crate::coordinator::SubagentSpawnFault::None;
+                                    return Err(BloraError::Event(
+                                        "injected team dispatch event failure".to_owned(),
+                                    ));
+                                }
+                            }
+                            let envelope = self
+                                .store
+                                .record_team_task_dispatch_with_event(&task.id, agent_id, event)?;
+                            self.notify(&envelope);
+                            Ok(())
+                        },
+                    ) {
                         Ok(agent) => agent,
                         Err(error) => {
-                            self.store
-                                .set_team_task_status(&task.id, "ready", None, None, None, None)?;
+                            let _ = self.store.restore_unclaimed_team_task(&task.id)?;
                             return Err(error);
                         }
                     };
-                    let agent_id = AgentId::parse(&agent)?;
-                    let agent_record = self.store.get_agent(&agent_id)?;
-                    let event = NewEvent::new(
-                        session_id.clone(),
-                        KnownPayload::TeamTaskUpdated(TeamTaskUpdated {
-                            task_id: task.id.clone(),
-                            status: "in_progress".to_owned(),
-                            action: "dispatch".to_owned(),
-                            agent_id: Some(agent_id.clone()),
-                            agent_session_id: Some(agent_record.child_session_id),
-                            attempt: Some(task.attempt),
-                            occurred_at: Some(Utc::now().to_rfc3339()),
-                            result_summary: None,
-                        }),
-                    )
-                    .with_run(run_id.clone())
-                    .with_turn(turn_id.clone());
-                    match self
-                        .store
-                        .record_team_task_dispatch_with_event(&task.id, &agent_id, event)
-                    {
-                        Ok(envelope) => self.notify(&envelope),
-                        Err(error) => {
-                            let _ = self.request_subagent_cancel(&agent_id);
-                            let _ = self
-                                .store
-                                .set_team_task_status(&task.id, "ready", None, None, None, None);
-                            return Err(error);
-                        }
-                    }
                     dispatched.push(format!("{} -> {agent}", task.id));
                 }
                 if dispatched.is_empty() {
-                    return Ok("no ready tasks to dispatch".to_owned());
+                    let mut output = vec!["no ready tasks to dispatch".to_owned()];
+                    output.extend(skipped);
+                    return Ok(output.join("\n"));
                 }
+                dispatched.extend(skipped);
                 Ok(dispatched.join("\n"))
             }
             "delete" => {
@@ -554,39 +596,59 @@ impl Runtime {
                 let status = arguments
                     .get("status")
                     .and_then(Value::as_str)
-                    .unwrap_or("ready")
-                    .to_owned();
+                    .unwrap_or("ready");
+                if !matches!(status, "backlog" | "ready") {
+                    return Err(BloraError::Other(
+                        "team_task create status must be backlog or ready".to_owned(),
+                    ));
+                }
+                let status = status.to_owned();
                 let column_id = self.column_id_for(&team_id, &status);
-                self.store.insert_team_task(&TeamTaskRecord {
-                    dispatch_agent_id: None,
-                    attempt: 0,
-                    max_attempts: arguments
-                        .get("max_attempts")
-                        .and_then(Value::as_u64)
-                        .map_or(3, |attempts| attempts.clamp(1, 20) as u32),
-                    id: id.clone(),
-                    team_id,
-                    column_id,
-                    title: title.to_owned(),
-                    description: arguments
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    status: status.clone(),
-                    priority: arguments
-                        .get("priority")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0),
-                    assignee_agent_id: None,
-                    depends_on_json: arguments.get("depends_on").map(Value::to_string),
-                    blocked_reason: None,
-                    review_state: None,
-                    heartbeat_at: None,
-                    created_at: now,
-                    updated_at: now,
-                    completed_at: None,
-                })?;
-                self.emit_task(session_id, run_id, turn_id, &id, &status, "create")?;
+                let (_event_session, event) = self.team_task_command_event(
+                    &team_id,
+                    session_id,
+                    run_id,
+                    turn_id,
+                    &id,
+                    &status,
+                    "create",
+                    None,
+                    None,
+                    Some(0),
+                )?;
+                let envelope = self.store.insert_team_task_with_event(
+                    &TeamTaskRecord {
+                        dispatch_agent_id: None,
+                        attempt: 0,
+                        max_attempts: arguments
+                            .get("max_attempts")
+                            .and_then(Value::as_u64)
+                            .map_or(3, |attempts| attempts.clamp(1, 20) as u32),
+                        id: id.clone(),
+                        team_id,
+                        column_id,
+                        title: title.to_owned(),
+                        description: arguments
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        status: status.clone(),
+                        priority: arguments
+                            .get("priority")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                        assignee_agent_id: None,
+                        depends_on_json: arguments.get("depends_on").map(Value::to_string),
+                        blocked_reason: None,
+                        review_state: None,
+                        heartbeat_at: None,
+                        created_at: now,
+                        updated_at: now,
+                        completed_at: None,
+                    },
+                    event,
+                )?;
+                self.notify(&envelope);
                 Ok(format!("created team task {id}"))
             }
             "get" => {
@@ -616,56 +678,133 @@ impl Runtime {
                 self.ensure_dependencies_done(&task)?;
                 let assignee = arguments.get("assignee").and_then(Value::as_str);
                 let column = self.column_id_for(&task.team_id, "in_progress");
-                if !self
-                    .store
-                    .claim_team_task(&id, assignee, column.as_deref())?
-                {
+                let next_attempt = task.attempt.saturating_add(1);
+                let (_event_session, event) = self.team_task_command_event(
+                    &task.team_id,
+                    session_id,
+                    run_id,
+                    turn_id,
+                    &id,
+                    "in_progress",
+                    "claim",
+                    None,
+                    None,
+                    Some(next_attempt),
+                )?;
+                let Some(envelope) = self.store.claim_team_task_with_event(
+                    &id,
+                    assignee,
+                    column.as_deref(),
+                    event,
+                )?
+                else {
                     return Err(BloraError::IllegalTransition {
                         from: task.status,
                         to: "in_progress (already claimed)".to_owned(),
                     });
-                }
-                self.emit_task(session_id, run_id, turn_id, &id, "in_progress", "claim")?;
+                };
+                self.notify(&envelope);
                 Ok(format!("claimed {id}"))
             }
             "complete" => {
                 let id = require_task(task_id)?;
                 let task = self.require_team_task(&id)?;
-                let column = self.column_id_for(&task.team_id, "done");
-                self.store.set_team_task_status(
+                let status = match task.status.as_str() {
+                    "in_progress" => "review",
+                    "review" => "done",
+                    _ => {
+                        return Err(BloraError::IllegalTransition {
+                            from: task.status,
+                            to: "done".to_owned(),
+                        });
+                    }
+                };
+                let column = self.column_id_for(&task.team_id, status);
+                let (_event_session, event) = self.team_task_command_event(
+                    &task.team_id,
+                    session_id,
+                    run_id,
+                    turn_id,
                     &id,
-                    "done",
+                    status,
+                    "complete",
+                    None,
+                    None,
+                    Some(task.attempt),
+                )?;
+                let Some(envelope) = self.store.set_team_task_status_with_event(
+                    &id,
+                    status,
                     column.as_deref(),
                     None,
                     None,
-                    None,
-                )?;
-                self.emit_task(session_id, run_id, turn_id, &id, "done", "complete")?;
-                Ok(format!("completed {id}"))
+                    (status == "review").then_some("requested"),
+                    event,
+                )?
+                else {
+                    return Err(BloraError::IllegalTransition {
+                        from: task.status.clone(),
+                        to: status.to_owned(),
+                    });
+                };
+                self.notify(&envelope);
+                if status == "done" {
+                    Ok(format!("completed {id}"))
+                } else {
+                    Ok(format!("submitted {id} for review"))
+                }
             }
             "cancel" => {
                 let id = require_task(task_id)?;
                 let task = self.require_team_task(&id)?;
-                if self.cancel_team_task(&task.team_id, &id)? {
-                    self.emit_task(session_id, run_id, turn_id, &id, "cancelled", "cancel")?;
-                    Ok(format!("cancelled {id}"))
-                } else {
-                    Err(BloraError::IllegalTransition {
+                self.cancel_dispatched_agent(&task)?;
+                let (_event_session, event) = self.team_task_command_event(
+                    &task.team_id,
+                    session_id,
+                    run_id,
+                    turn_id,
+                    &id,
+                    "cancelled",
+                    "cancel",
+                    None,
+                    None,
+                    Some(task.attempt),
+                )?;
+                let Some(envelope) = self.store.cancel_team_task_with_event(&id, event)? else {
+                    return Err(BloraError::IllegalTransition {
                         from: task.status,
                         to: "cancelled".to_owned(),
-                    })
-                }
+                    });
+                };
+                self.notify(&envelope);
+                Ok(format!("cancelled {id}"))
             }
             "retry" | "redispatch" => {
                 let id = require_task(task_id)?;
                 let task = self.require_team_task(&id)?;
-                if !self.retry_team_task(&task.team_id, &id)? {
+                let column = self.column_id_for(&task.team_id, "ready");
+                let (_event_session, event) = self.team_task_command_event(
+                    &task.team_id,
+                    session_id,
+                    run_id,
+                    turn_id,
+                    &id,
+                    "ready",
+                    "retry",
+                    None,
+                    None,
+                    Some(task.attempt),
+                )?;
+                let Some(envelope) =
+                    self.store
+                        .retry_team_task_with_event(&id, column.as_deref(), event)?
+                else {
                     return Err(BloraError::IllegalTransition {
                         from: format!("{} after {} attempts", task.status, task.attempt),
                         to: "ready".to_owned(),
                     });
-                }
-                self.emit_task(session_id, run_id, turn_id, &id, "ready", "retry")?;
+                };
+                self.notify(&envelope);
                 Ok(format!("re-queued {id}"))
             }
             "block" => {
@@ -673,30 +812,68 @@ impl Runtime {
                 let task = self.require_team_task(&id)?;
                 let reason = arguments.get("reason").and_then(Value::as_str);
                 let column = self.column_id_for(&task.team_id, "blocked");
-                self.store.set_team_task_status(
+                let (_event_session, event) = self.team_task_command_event(
+                    &task.team_id,
+                    session_id,
+                    run_id,
+                    turn_id,
+                    &id,
+                    "blocked",
+                    "block",
+                    None,
+                    None,
+                    Some(task.attempt),
+                )?;
+                let Some(envelope) = self.store.set_team_task_status_with_event(
                     &id,
                     "blocked",
                     column.as_deref(),
                     None,
                     reason,
                     None,
-                )?;
-                self.emit_task(session_id, run_id, turn_id, &id, "blocked", "block")?;
+                    event,
+                )?
+                else {
+                    return Err(BloraError::IllegalTransition {
+                        from: task.status,
+                        to: "blocked".to_owned(),
+                    });
+                };
+                self.notify(&envelope);
                 Ok(format!("blocked {id}"))
             }
             "unblock" => {
                 let id = require_task(task_id)?;
                 let task = self.require_team_task(&id)?;
                 let column = self.column_id_for(&task.team_id, "ready");
-                self.store.set_team_task_status(
+                let (_event_session, event) = self.team_task_command_event(
+                    &task.team_id,
+                    session_id,
+                    run_id,
+                    turn_id,
+                    &id,
+                    "ready",
+                    "unblock",
+                    None,
+                    None,
+                    Some(task.attempt),
+                )?;
+                let Some(envelope) = self.store.set_team_task_status_with_event(
                     &id,
                     "ready",
                     column.as_deref(),
                     None,
                     None,
                     None,
-                )?;
-                self.emit_task(session_id, run_id, turn_id, &id, "ready", "unblock")?;
+                    event,
+                )?
+                else {
+                    return Err(BloraError::IllegalTransition {
+                        from: task.status,
+                        to: "ready".to_owned(),
+                    });
+                };
+                self.notify(&envelope);
                 Ok(format!("unblocked {id}"))
             }
             "request_review" | "request_changes" | "approve" => {
@@ -708,15 +885,34 @@ impl Runtime {
                     _ => ("done", "approved"),
                 };
                 let column = self.column_id_for(&task.team_id, status);
-                self.store.set_team_task_status(
+                let (_event_session, event) = self.team_task_command_event(
+                    &task.team_id,
+                    session_id,
+                    run_id,
+                    turn_id,
+                    &id,
+                    status,
+                    action,
+                    None,
+                    None,
+                    Some(task.attempt),
+                )?;
+                let Some(envelope) = self.store.set_team_task_status_with_event(
                     &id,
                     status,
                     column.as_deref(),
                     None,
                     None,
                     Some(review),
-                )?;
-                self.emit_task(session_id, run_id, turn_id, &id, status, action)?;
+                    event,
+                )?
+                else {
+                    return Err(BloraError::IllegalTransition {
+                        from: task.status,
+                        to: status.to_owned(),
+                    });
+                };
+                self.notify(&envelope);
                 Ok(format!("{action} {id}"))
             }
             "update" => {
@@ -725,19 +921,45 @@ impl Runtime {
                 let status = arguments
                     .get("status")
                     .and_then(Value::as_str)
-                    .unwrap_or("ready");
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| task.status.clone());
+                let fallback_column = (status != task.status)
+                    .then(|| self.column_id_for(&task.team_id, &status))
+                    .flatten();
+                let column = arguments
+                    .get("column_id")
+                    .and_then(Value::as_str)
+                    .or(fallback_column.as_deref());
                 let assignee = arguments.get("assignee").and_then(Value::as_str);
                 let review = arguments.get("review_state").and_then(Value::as_str);
-                let column = self.column_id_for(&task.team_id, status);
-                self.store.set_team_task_status(
+                let (_event_session, event) = self.team_task_command_event(
+                    &task.team_id,
+                    session_id,
+                    run_id,
+                    turn_id,
                     &id,
-                    status,
+                    &status,
+                    "update",
+                    None,
+                    None,
+                    Some(task.attempt),
+                )?;
+                let Some(envelope) = self.store.set_team_task_status_with_event(
+                    &id,
+                    &status,
                     column.as_deref(),
                     assignee,
                     None,
                     review,
-                )?;
-                self.emit_task(session_id, run_id, turn_id, &id, status, "update")?;
+                    event,
+                )?
+                else {
+                    return Err(BloraError::IllegalTransition {
+                        from: task.status,
+                        to: status,
+                    });
+                };
+                self.notify(&envelope);
                 Ok(format!("updated {id}"))
             }
             "heartbeat" => {
@@ -830,8 +1052,23 @@ impl Runtime {
             }
             "delete" => {
                 let id = require_task(task_id)?;
-                self.store.delete_team_task(&id)?;
-                self.emit_task(session_id, run_id, turn_id, &id, "deleted", "delete")?;
+                let task = self.require_team_task(&id)?;
+                let (_event_session, event) = self.team_task_command_event(
+                    &task.team_id,
+                    session_id,
+                    run_id,
+                    turn_id,
+                    &id,
+                    "deleted",
+                    "delete",
+                    None,
+                    None,
+                    Some(task.attempt),
+                )?;
+                let Some(envelope) = self.store.delete_team_task_with_event(&id, event)? else {
+                    return Err(BloraError::Other("team task not found".to_owned()));
+                };
+                self.notify(&envelope);
                 Ok(format!("deleted {id}"))
             }
             other => Err(BloraError::Other(format!(
@@ -866,45 +1103,61 @@ impl Runtime {
         let Some(dependencies) = &task.depends_on_json else {
             return Ok(());
         };
-        let ids: Vec<String> = serde_json::from_str(dependencies).unwrap_or_default();
+        let ids: Vec<String> = serde_json::from_str(dependencies).map_err(|_| {
+            BloraError::Other("team task dependencies must be a JSON string array".to_owned())
+        })?;
         for id in ids {
             let dependency = TeamTaskId::parse(&id)?;
-            if let Some(dependency) = self.store.get_team_task(&dependency)? {
-                if dependency.status != "done" {
-                    return Err(BloraError::Other(format!(
-                        "task {} depends on {} which is {}",
-                        task.id, dependency.id, dependency.status
-                    )));
-                }
+            let Some(dependency) = self.store.get_team_task(&dependency)? else {
+                return Err(BloraError::Other(format!(
+                    "task {} depends on missing task {dependency}",
+                    task.id
+                )));
+            };
+            if dependency.status != "done" {
+                return Err(BloraError::Other(format!(
+                    "task {} depends on {} which is {}",
+                    task.id, dependency.id, dependency.status
+                )));
             }
         }
         Ok(())
     }
 
-    fn emit_task(
+    #[allow(clippy::too_many_arguments)]
+    fn team_task_command_event(
         &self,
-        session_id: &SessionId,
+        team_id: &TeamId,
+        caller_session: &SessionId,
         run_id: &RunId,
         turn_id: &TurnId,
         task_id: &TeamTaskId,
         status: &str,
         action: &str,
-    ) -> Result<()> {
-        self.emit(
-            session_id,
-            Some(run_id),
-            Some(turn_id),
-            KnownPayload::TeamTaskUpdated(TeamTaskUpdated {
-                task_id: task_id.clone(),
-                status: status.to_owned(),
-                action: action.to_owned(),
-                agent_id: None,
-                agent_session_id: None,
-                attempt: None,
-                occurred_at: Some(Utc::now().to_rfc3339()),
-                result_summary: None,
-            }),
+        agent_id: Option<AgentId>,
+        agent_session_id: Option<SessionId>,
+        attempt: Option<u32>,
+    ) -> Result<(SessionId, NewEvent)> {
+        let event_session = self
+            .team_event_session(team_id)?
+            .unwrap_or_else(|| caller_session.clone());
+        let event = team_task_event(
+            event_session.clone(),
+            task_id,
+            status,
+            action,
+            agent_id,
+            agent_session_id,
+            attempt,
+            None,
         )
+        .with_turn(turn_id.clone());
+        let event = if event_session == *caller_session {
+            event.with_run(run_id.clone())
+        } else {
+            event
+        };
+        Ok((event_session, event))
     }
 }
 
@@ -944,13 +1197,27 @@ fn status_matches_column(status: &str, name: &str) -> bool {
 fn format_team_task(task: &TeamTaskRecord) -> String {
     json!({
         "id": task.id,
+        "team_id": task.team_id,
+        "column_id": task.column_id,
         "title": task.title,
         "status": task.status,
         "priority": task.priority,
         "assignee": task.assignee_agent_id,
+        "dispatch_agent_id": task.dispatch_agent_id,
         "description": task.description,
+        "depends_on": task
+            .depends_on_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or_else(|| task.depends_on_json.as_ref().map_or(Value::Null, |raw| Value::String(raw.clone()))),
+        "attempt": task.attempt,
+        "max_attempts": task.max_attempts,
         "blocked_reason": task.blocked_reason,
         "review_state": task.review_state,
+        "heartbeat_at": task.heartbeat_at,
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+        "completed_at": task.completed_at,
     })
     .to_string()
 }
@@ -989,6 +1256,16 @@ mod tests {
         runtime
             .store
             .insert_team_column(&TeamColumnRecord {
+                id: "col_ready".to_owned(),
+                team_id: team_id.clone(),
+                name: "Ready".to_owned(),
+                position: 0,
+                wip_limit: None,
+            })
+            .unwrap();
+        runtime
+            .store
+            .insert_team_column(&TeamColumnRecord {
                 id: "col_progress".to_owned(),
                 team_id: team_id.clone(),
                 name: "In Progress".to_owned(),
@@ -1019,6 +1296,9 @@ mod tests {
                 updated_at: now,
                 completed_at: None,
             })
+            .unwrap();
+        runtime
+            .move_team_task(&team_id, &task_id, "col_ready")
             .unwrap();
         let moved = runtime
             .move_team_task(&team_id, &task_id, "col_progress")
@@ -1078,5 +1358,75 @@ mod tests {
                 .move_team_task(&team_id, &task_id, "col_progress")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn team_task_create_rejects_non_initial_statuses() {
+        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+        let session = runtime
+            .store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: "/tmp".to_owned(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let turn_id = TurnId::generate();
+        crate::test_support::run_text(&runtime, &session, "init guard team", &["done"]).unwrap();
+        let run_id = runtime
+            .show_session(&session)
+            .unwrap()
+            .runs
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        runtime
+            .team_tool(
+                &session,
+                &run_id,
+                &turn_id,
+                &json!({"action":"create","name":"guard"}),
+                &RunOptions::default(),
+            )
+            .unwrap();
+        let team = runtime.store.list_teams("/tmp").unwrap()[0].id.clone();
+        for status in [
+            "in_progress",
+            "review",
+            "blocked",
+            "done",
+            "failed",
+            "cancelled",
+            "interrupted",
+        ] {
+            let error = runtime
+                .team_task_tool(
+                    &session,
+                    &run_id,
+                    &turn_id,
+                    &json!({"action":"create","team_id":team,"title":"bad","status":status}),
+                )
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("team_task create status must be backlog or ready"),
+                "{status}"
+            );
+        }
+        assert!(runtime.store.list_team_tasks(&team).unwrap().is_empty());
+        for status in ["backlog", "ready"] {
+            runtime
+                .team_task_tool(
+                    &session,
+                    &run_id,
+                    &turn_id,
+                    &json!({"action":"create","team_id":team,"title":"ok","status":status}),
+                )
+                .unwrap();
+        }
+        assert_eq!(runtime.store.list_team_tasks(&team).unwrap().len(), 2);
     }
 }

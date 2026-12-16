@@ -59,11 +59,7 @@ impl Coordinator {
             run_monitor: RunMonitor::default(),
             recovery: RecoveryState::default(),
             pending_approval: None,
-            event_feed: EventFeed {
-                cursor: None,
-                stream: None,
-                lines: Vec::new(),
-            },
+            event_feed: EventFeed::default(),
             workspace: Workspace::default(),
             git: GitWorkspace::default(),
             usage: Default::default(),
@@ -95,6 +91,9 @@ impl Coordinator {
             workspace_entries,
             workspace_selection,
             transcript_lines: &self.event_feed.lines,
+            transcript_blocks: &self.event_feed.transcript_blocks,
+            transcript_reveal: Some(&self.event_feed.reveal),
+            transcript_session: &self.event_feed.session_id,
             search_mode: self.sessions.search_active(),
             input_mode: self.composer.mode().is_active(),
             creating_session: self.composer.mode() == InputMode::CreateSession,
@@ -105,6 +104,24 @@ impl Coordinator {
             prompt: self.composer.prompt(),
             message: &self.message,
         })
+    }
+
+    pub(super) fn request_redraw(&mut self) {
+        self.redraw = true;
+    }
+
+    pub(super) fn set_layout(&mut self, width: usize, reduce_motion: bool) {
+        if self.event_feed.set_layout(width, reduce_motion) {
+            self.redraw = true;
+        }
+    }
+
+    pub(super) fn reveal_active(&self, now: Instant) -> bool {
+        self.event_feed.reveal_active(now)
+    }
+
+    pub(super) fn needs_redraw(&self) -> bool {
+        self.redraw
     }
 
     pub(super) fn tick(&mut self, client: &DaemonClient, now: Instant, width: usize) {
@@ -124,8 +141,10 @@ impl Coordinator {
         );
     }
 
-    pub(super) fn poll_delay(&self) -> Duration {
-        if self.redraw {
+    pub(super) fn poll_delay(&self, animating: bool) -> Duration {
+        if animating {
+            crate::dialogs::ANIMATION_FRAME
+        } else if self.redraw {
             Duration::ZERO
         } else {
             Duration::from_millis(100)
@@ -366,11 +385,15 @@ mod tests {
     #[test]
     fn frame_requests_are_consumed_and_project_the_current_composer() {
         let mut coordinator = Coordinator::new(SessionList::new(Vec::new()));
-        assert_eq!(coordinator.poll_delay(), Duration::ZERO);
+        assert_eq!(coordinator.poll_delay(false), Duration::ZERO);
+        assert_eq!(
+            coordinator.poll_delay(true),
+            crate::dialogs::ANIMATION_FRAME
+        );
         let first = coordinator.next_frame().unwrap();
         assert!(!first.input_mode);
         assert!(coordinator.next_frame().is_none());
-        assert_eq!(coordinator.poll_delay(), Duration::from_millis(100));
+        assert_eq!(coordinator.poll_delay(false), Duration::from_millis(100));
 
         coordinator.composer.begin(InputMode::CreateSession);
         coordinator.redraw = true;

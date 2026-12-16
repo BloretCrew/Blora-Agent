@@ -6,7 +6,7 @@ use crate::coordinator_helpers::clean_generated_title;
 use blora_events::{NewEvent, UserInput};
 use blora_model_test::ScriptedProvider;
 use blora_session::TranscriptItem;
-use blora_storage::{CreateTask, SqliteStore};
+use blora_storage::{CreateTask, SqliteStore, TeamColumnRecord, TeamRecord, TeamTaskRecord};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[test]
@@ -3511,7 +3511,32 @@ fn team_kanban_dependencies_and_review() {
             &session,
             &run_id,
             &turn_id,
+            &json!({"action":"claim","task_id":task_a}),
+        )
+        .unwrap();
+    runtime
+        .team_task_tool(
+            &session,
+            &run_id,
+            &turn_id,
             &json!({"action":"complete","task_id":task_a}),
+        )
+        .unwrap();
+    assert_eq!(
+        runtime
+            .store
+            .get_team_task(&task_a)
+            .unwrap()
+            .unwrap()
+            .status,
+        "review"
+    );
+    runtime
+        .team_task_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"approve","task_id":task_a}),
         )
         .unwrap();
     runtime
@@ -3580,6 +3605,657 @@ fn team_kanban_dependencies_and_review() {
         )
         .unwrap();
     assert_eq!(runtime.store.list_team_comments(&task_b).unwrap().len(), 1);
+}
+
+#[test]
+fn team_task_tool_emits_one_event_per_mutation_and_preserves_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_str().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    let owner = session(&runtime, Mode::Work, workspace);
+    let caller = session(&runtime, Mode::Work, workspace);
+    let recorder = Recorder::install(
+        &runtime,
+        vec![text_reply("owner", "stop"), text_reply("caller", "stop")],
+        None,
+    );
+    runtime
+        .run(&owner, "init owner", &CancelToken::new(), &yolo())
+        .unwrap();
+    let owner_run_id = runtime
+        .show_session(&owner)
+        .unwrap()
+        .runs
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    runtime
+        .run(&caller, "init", &CancelToken::new(), &yolo())
+        .unwrap();
+    let caller_run_id = runtime
+        .show_session(&caller)
+        .unwrap()
+        .runs
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(recorder.requests.lock().unwrap().len(), 2);
+    let turn_id = TurnId::generate();
+    let events = runtime.subscribe();
+    runtime
+        .team_tool(
+            &owner,
+            &owner_run_id,
+            &turn_id,
+            &json!({"action":"create","name":"atomic"}),
+            &yolo(),
+        )
+        .unwrap();
+    let team = runtime
+        .store
+        .list_teams(workspace)
+        .unwrap()
+        .into_iter()
+        .find(|team| team.name == "atomic")
+        .unwrap()
+        .id;
+    let mut observed = Vec::new();
+    let collect_events = |observed: &mut Vec<EventEnvelope>| {
+        while let Ok(event) = events.try_recv() {
+            if event.event_type == "team.task.updated" {
+                observed.push(event);
+            }
+        }
+    };
+    let mutate = |arguments: Value, run_id: &RunId| {
+        runtime
+            .team_task_tool(&caller, run_id, &turn_id, &arguments)
+            .unwrap();
+    };
+    mutate(
+        json!({"action":"create","team_id":team,"title":"atomic task"}),
+        &caller_run_id,
+    );
+    let mut task = runtime.store.list_team_tasks(&team).unwrap()[0].id.clone();
+    collect_events(&mut observed);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].payload["action"], "create");
+    assert_eq!(observed[0].session_id, owner);
+    assert_eq!(observed[0].run_id, None);
+    assert_eq!(observed[0].turn_id.as_ref(), Some(&turn_id));
+    observed.clear();
+
+    for (arguments, action) in [
+        (json!({"action":"claim","task_id":task}), "claim"),
+        (json!({"action":"complete","task_id":task}), "complete"),
+        (
+            json!({"action":"request_changes","task_id":task}),
+            "request_changes",
+        ),
+        (
+            json!({"action":"request_review","task_id":task}),
+            "request_review",
+        ),
+        (json!({"action":"approve","task_id":task}), "approve"),
+    ] {
+        mutate(arguments, &caller_run_id);
+        collect_events(&mut observed);
+        assert_eq!(observed.len(), 1, "{action}");
+        assert_eq!(observed[0].payload["action"], action);
+        assert_eq!(observed[0].session_id, owner);
+        assert_eq!(observed[0].run_id, None);
+        assert_eq!(observed[0].turn_id.as_ref(), Some(&turn_id));
+        observed.clear();
+    }
+
+    mutate(json!({"action":"delete","task_id":task}), &caller_run_id);
+    collect_events(&mut observed);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].payload["action"], "delete");
+    observed.clear();
+
+    mutate(
+        json!({"action":"create","team_id":team,"title":"second task","status":"backlog"}),
+        &caller_run_id,
+    );
+    task = runtime
+        .store
+        .list_team_tasks(&team)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.status == "backlog")
+        .unwrap()
+        .id;
+    collect_events(&mut observed);
+    observed.clear();
+
+    for (arguments, action) in [
+        (
+            json!({"action":"update","task_id":task,"status":"ready"}),
+            "update",
+        ),
+        (
+            json!({"action":"block","task_id":task,"reason":"waiting"}),
+            "block",
+        ),
+        (json!({"action":"unblock","task_id":task}), "unblock"),
+        (json!({"action":"cancel","task_id":task}), "cancel"),
+        (json!({"action":"retry","task_id":task}), "retry"),
+    ] {
+        mutate(arguments, &caller_run_id);
+        collect_events(&mut observed);
+        assert_eq!(observed.len(), 1, "{action}");
+        assert_eq!(observed[0].payload["action"], action);
+        assert_eq!(observed[0].session_id, owner);
+        assert_eq!(observed[0].run_id, None);
+        assert_eq!(observed[0].turn_id.as_ref(), Some(&turn_id));
+        observed.clear();
+    }
+
+    let same_session_turn = TurnId::generate();
+    runtime
+        .team_task_tool(
+            &owner,
+            &owner_run_id,
+            &same_session_turn,
+            &json!({"action":"update","task_id":task,"priority":9}),
+        )
+        .unwrap();
+    collect_events(&mut observed);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].session_id, owner);
+    assert_eq!(observed[0].run_id.as_ref(), Some(&owner_run_id));
+    assert_eq!(observed[0].turn_id.as_ref(), Some(&same_session_turn));
+    observed.clear();
+
+    mutate(json!({"action":"delete","task_id":task}), &caller_run_id);
+    collect_events(&mut observed);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].payload["action"], "delete");
+    observed.clear();
+
+    let events = runtime.store.load_events(&owner).unwrap();
+    for action in [
+        "create",
+        "claim",
+        "complete",
+        "request_changes",
+        "request_review",
+        "approve",
+        "update",
+        "block",
+        "unblock",
+        "cancel",
+        "retry",
+        "delete",
+    ] {
+        let count = events
+            .iter()
+            .filter(|event| {
+                event.event_type == "team.task.updated" && event.payload["action"] == action
+            })
+            .count();
+        let expected = if matches!(action, "create" | "delete" | "update") {
+            2
+        } else {
+            1
+        };
+        assert_eq!(count, expected, "{action}");
+    }
+    let claim = events
+        .iter()
+        .find(|event| event.payload["action"] == "claim")
+        .unwrap();
+    assert_eq!(claim.turn_id.as_ref(), Some(&turn_id));
+    assert_eq!(claim.run_id, None);
+}
+
+#[test]
+fn team_dispatch_filters_dependencies_counts_only_dispatched_tasks_and_preserves_review_provenance()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_str().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
+    let session = session(&runtime, Mode::Work, workspace);
+    runtime
+        .run(&session, "init dispatch", &CancelToken::new(), &yolo())
+        .unwrap();
+    let run_id = runtime
+        .show_session(&session)
+        .unwrap()
+        .runs
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    let turn_id = TurnId::generate();
+    runtime
+        .team_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"create","name":"dispatch"}),
+            &yolo(),
+        )
+        .unwrap();
+    let team = runtime.store.list_teams(workspace).unwrap()[0].id.clone();
+    let create_task = |title: &str, priority: i64, depends_on: Option<Value>| {
+        let mut arguments =
+            json!({"action":"create","team_id":team,"title":title,"priority":priority});
+        if let Some(depends_on) = depends_on {
+            arguments["depends_on"] = depends_on;
+        }
+        runtime
+            .team_task_tool(&session, &run_id, &turn_id, &arguments)
+            .unwrap();
+        runtime
+            .store
+            .list_team_tasks(&team)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.title == title)
+            .unwrap()
+            .id
+    };
+    let dependency = create_task("dependency", 0, None);
+    runtime
+        .team_task_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"update","task_id":dependency,"status":"backlog"}),
+        )
+        .unwrap();
+    let blocked = create_task("blocked", 10, Some(json!([dependency])));
+    let first = create_task("first", 5, None);
+    let second = create_task("second", 4, None);
+    let events = runtime.subscribe();
+    let output = runtime
+        .team_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"dispatch","team_id":team,"limit":1}),
+            &yolo(),
+        )
+        .unwrap();
+    assert!(output.contains("skipped"));
+    assert!(output.contains(&first.to_string()));
+    assert!(!output.contains(&second.to_string()));
+    assert_eq!(output.lines().count(), 2);
+    let blocked_task = runtime.store.get_team_task(&blocked).unwrap().unwrap();
+    assert_eq!(blocked_task.status, "ready");
+    assert_eq!(blocked_task.attempt, 0);
+    assert_eq!(blocked_task.dispatch_agent_id, None);
+    for task_id in [&first] {
+        let task = runtime.store.get_team_task(task_id).unwrap().unwrap();
+        assert_eq!(task.status, "in_progress");
+        assert_eq!(task.attempt, 1);
+        assert!(task.dispatch_agent_id.is_some());
+        assert_eq!(task.assignee_agent_id, task.dispatch_agent_id);
+    }
+    let second_task = runtime.store.get_team_task(&second).unwrap().unwrap();
+    assert_eq!(second_task.status, "ready");
+    assert_eq!(second_task.attempt, 0);
+    assert_eq!(second_task.dispatch_agent_id, None);
+    let mut dispatch_events = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if event.event_type == "team.task.updated" && event.payload["action"] == "dispatch" {
+            dispatch_events.push(event);
+        }
+    }
+    assert_eq!(dispatch_events.len(), 1);
+    for event in &dispatch_events {
+        assert_eq!(event.payload["attempt"], 1);
+        assert!(event.payload["agent_id"].is_string());
+        assert!(event.payload["agent_session_id"].is_string());
+        assert!(
+            event.payload["occurred_at"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert_eq!(event.session_id, session);
+        assert_eq!(event.run_id.as_ref(), Some(&run_id));
+        assert_eq!(event.turn_id.as_ref(), Some(&turn_id));
+    }
+    for task_id in [&first] {
+        let agent_id = runtime
+            .store
+            .get_team_task(task_id)
+            .unwrap()
+            .unwrap()
+            .dispatch_agent_id
+            .unwrap();
+        let result = runtime
+            .wait_subagent(&agent_id, std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(result.contains("completed"), "{result}");
+        let task = runtime.store.get_team_task(task_id).unwrap().unwrap();
+        assert_eq!(task.status, "review");
+        assert_eq!(task.dispatch_agent_id, Some(agent_id));
+        assert!(task.completed_at.is_none());
+    }
+}
+
+#[test]
+fn team_dispatch_launch_failure_rolls_back_claim_and_ready_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_str().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
+    let session = session(&runtime, Mode::Work, workspace);
+    runtime
+        .run(&session, "init rollback", &CancelToken::new(), &yolo())
+        .unwrap();
+    let run_id = runtime
+        .show_session(&session)
+        .unwrap()
+        .runs
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    let turn_id = TurnId::generate();
+    runtime
+        .team_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"create","name":"rollback"}),
+            &yolo(),
+        )
+        .unwrap();
+    let team = runtime.store.list_teams(workspace).unwrap()[0].id.clone();
+    let ready_column = runtime
+        .store
+        .list_team_columns(&team)
+        .unwrap()
+        .into_iter()
+        .find(|column| column.name == "Ready")
+        .unwrap()
+        .id;
+    runtime
+        .team_task_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"create","team_id":team,"title":"rollback"}),
+        )
+        .unwrap();
+    let task_id = runtime.store.list_team_tasks(&team).unwrap()[0].id.clone();
+    *runtime.subagent_spawn_fault.lock().unwrap() = SubagentSpawnFault::WorkerLaunch;
+    let error = runtime
+        .team_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"dispatch","team_id":team}),
+            &yolo(),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected subagent thread launch failure")
+    );
+    let task = runtime.store.get_team_task(&task_id).unwrap().unwrap();
+    assert_eq!(task.status, "ready");
+    assert_eq!(task.column_id.as_deref(), Some(ready_column.as_str()));
+    assert_eq!(task.attempt, 0);
+    assert_eq!(task.dispatch_agent_id, None);
+}
+
+#[test]
+fn team_dispatch_reserves_before_worker_can_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_str().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(&runtime, std::sync::Arc::new(ScriptedProvider::new()));
+    let session = session(&runtime, Mode::Work, workspace);
+    runtime
+        .run(&session, "init fast worker", &CancelToken::new(), &yolo())
+        .unwrap();
+    let run_id = runtime
+        .show_session(&session)
+        .unwrap()
+        .runs
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    let turn_id = TurnId::generate();
+    runtime
+        .team_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"create","name":"fast-worker"}),
+            &yolo(),
+        )
+        .unwrap();
+    let team = runtime.store.list_teams(workspace).unwrap()[0].id.clone();
+    runtime
+        .team_task_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"create","team_id":team,"title":"fast"}),
+        )
+        .unwrap();
+    let task_id = runtime.store.list_team_tasks(&team).unwrap()[0].id.clone();
+    let output = runtime
+        .team_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"dispatch","team_id":team,"limit":1}),
+            &yolo(),
+        )
+        .unwrap();
+    assert!(output.contains(&task_id.to_string()));
+    let task = runtime.store.get_team_task(&task_id).unwrap().unwrap();
+    let agent_id = task.dispatch_agent_id.expect("dispatch reservation");
+    runtime
+        .wait_subagent(&agent_id, std::time::Duration::from_secs(5))
+        .unwrap();
+    let task = runtime.store.get_team_task(&task_id).unwrap().unwrap();
+    assert_eq!(task.status, "review");
+    assert_eq!(task.dispatch_agent_id, Some(agent_id));
+    assert!(task.completed_at.is_none());
+    let events = runtime.store.load_events_after(&session, 0).unwrap();
+    let dispatch_events = events
+        .iter()
+        .filter(|event| {
+            event.event_type == "team.task.updated" && event.payload["action"] == "dispatch"
+        })
+        .count();
+    assert_eq!(dispatch_events, 1);
+}
+
+#[test]
+fn team_dispatch_event_failure_aborts_worker_and_rolls_back_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_str().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(&runtime, std::sync::Arc::new(ScriptedProvider::new()));
+    let session = session(&runtime, Mode::Work, workspace);
+    runtime
+        .run(
+            &session,
+            "init dispatch event failure",
+            &CancelToken::new(),
+            &yolo(),
+        )
+        .unwrap();
+    let run_id = runtime
+        .show_session(&session)
+        .unwrap()
+        .runs
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    let turn_id = TurnId::generate();
+    runtime
+        .team_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"create","name":"event-failure"}),
+            &yolo(),
+        )
+        .unwrap();
+    let team = runtime.store.list_teams(workspace).unwrap()[0].id.clone();
+    let ready_column = runtime
+        .store
+        .list_team_columns(&team)
+        .unwrap()
+        .into_iter()
+        .find(|column| column.name == "Ready")
+        .unwrap()
+        .id;
+    runtime
+        .team_task_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"create","team_id":team,"title":"event failure"}),
+        )
+        .unwrap();
+    let task_id = runtime.store.list_team_tasks(&team).unwrap()[0].id.clone();
+    let events = runtime.subscribe();
+    *runtime.subagent_spawn_fault.lock().unwrap() = SubagentSpawnFault::DispatchEvent;
+    let error = runtime
+        .team_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"dispatch","team_id":team}),
+            &yolo(),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected team dispatch event failure")
+    );
+    let task = runtime.store.get_team_task(&task_id).unwrap().unwrap();
+    assert_eq!(task.status, "ready");
+    assert_eq!(task.column_id.as_deref(), Some(ready_column.as_str()));
+    assert_eq!(task.attempt, 0);
+    assert_eq!(task.dispatch_agent_id, None);
+    let agents = runtime.list_subagents(&session).unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].status, "failed");
+    assert!(
+        agents[0]
+            .summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("injected team dispatch event failure"))
+    );
+    assert!(runtime.subagent_workers.lock().unwrap().is_empty());
+    let dispatch_events = runtime
+        .store
+        .load_events_after(&session, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.event_type == "team.task.updated" && event.payload["action"] == "dispatch"
+        })
+        .count();
+    assert_eq!(dispatch_events, 0);
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !(event.event_type == "team.task.updated" && event.payload["action"] == "dispatch")
+        );
+    }
+}
+
+#[test]
+fn team_dispatch_rejects_invalid_owner_session_before_claim_or_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_str().unwrap();
+    let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
+    crate::test_support::install(
+        &runtime,
+        std::sync::Arc::new(blora_model_test::ScriptedProvider::new()),
+    );
+    let session = session(&runtime, Mode::Work, workspace);
+    let now = chrono::Utc::now();
+    let team = blora_types::TeamId::generate();
+    runtime
+        .store
+        .insert_team(&TeamRecord {
+            owner_session_id: Some(SessionId::generate()),
+            id: team.clone(),
+            workspace_path: workspace.to_owned(),
+            name: "invalid owner".to_owned(),
+            description: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+    runtime
+        .store
+        .insert_team_column(&TeamColumnRecord {
+            id: "ready".to_owned(),
+            team_id: team.clone(),
+            name: "Ready".to_owned(),
+            position: 0,
+            wip_limit: None,
+        })
+        .unwrap();
+    let task_id = blora_types::TeamTaskId::generate();
+    runtime
+        .store
+        .insert_team_task(&TeamTaskRecord {
+            dispatch_agent_id: None,
+            attempt: 0,
+            max_attempts: 3,
+            id: task_id.clone(),
+            team_id: team.clone(),
+            column_id: Some("ready".to_owned()),
+            title: "must stay ready".to_owned(),
+            description: None,
+            status: "ready".to_owned(),
+            priority: 0,
+            assignee_agent_id: None,
+            depends_on_json: None,
+            blocked_reason: None,
+            review_state: None,
+            heartbeat_at: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        })
+        .unwrap();
+    let err = runtime
+        .team_tool(
+            &session,
+            &RunId::generate(),
+            &TurnId::generate(),
+            &json!({"action":"dispatch","team_id":team}),
+            &yolo(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, BloraError::SessionNotFound(_)),
+        "unexpected dispatch error: {err}"
+    );
+    let task = runtime.store.get_team_task(&task_id).unwrap().unwrap();
+    assert_eq!(task.status, "ready");
+    assert_eq!(task.attempt, 0);
+    assert_eq!(task.dispatch_agent_id, None);
+    assert!(runtime.list_subagents(&session).unwrap().is_empty());
 }
 
 #[test]
@@ -3765,6 +4441,18 @@ fn goals_and_team_board_roundtrip() {
             &run_id,
             &turn_id,
             &json!({"action":"complete","task_id":task}),
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.store.get_team_task(&task).unwrap().unwrap().status,
+        "review"
+    );
+    runtime
+        .team_task_tool(
+            &session,
+            &run_id,
+            &turn_id,
+            &json!({"action":"approve","task_id":task}),
         )
         .unwrap();
     assert_eq!(
@@ -4272,6 +4960,59 @@ fn custom_mcp_read_only_tools_are_available_in_plan_mode_and_writes_are_not() {
     let manager = crate::McpManager::load_with(dir.path(), None, true, false).unwrap();
     assert!(manager.server_tool_is_read_only("mcp__query__echo"));
     assert!(!manager.server_tool_is_read_only("mcp__writer__echo"));
+}
+
+#[test]
+fn switching_to_plan_mid_run_hides_write_mcp_tools_and_keeps_read_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".blora")).unwrap();
+    let fake_server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
+    std::fs::write(
+        dir.path().join(".blora/mcp.json"),
+        serde_json::to_string(&json!({
+            "servers": {
+                "query": {"command": "python3", "args": [fake_server.display().to_string()], "read_only": true},
+                "writer": {"command": "python3", "args": [fake_server.display().to_string()]},
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.web_profile_lock = false;
+    config.mcp_config = None;
+    config.include_workspace_mcp = true;
+    config.include_workspace_plugins = false;
+    config.tool_search_eager = true;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let recorder = Recorder::install(
+        &runtime,
+        vec![
+            tool_reply("p", "enter_plan_mode", r#"{"reason":"inspect first"}"#),
+            text_reply("done", "stop"),
+        ],
+        None,
+    );
+    runtime
+        .run(&session, "inspect", &CancelToken::new(), &yolo())
+        .unwrap();
+    let requests = recorder.requests.lock().unwrap();
+    let before: Vec<&str> = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(before.contains(&"mcp__writer__echo"));
+    assert!(before.contains(&"mcp__query__echo"));
+    let plan: Vec<&str> = requests[1]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(plan.contains(&"mcp__query__echo"));
+    assert!(!plan.iter().any(|name| name.starts_with("mcp__writer__")));
 }
 
 #[test]

@@ -80,6 +80,38 @@ pub(super) async fn update_tui_preferences(
     State(state): State<AppState>,
     Json(body): Json<TuiPreferencesBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let permission_mode = body
+        .permission_mode
+        .as_deref()
+        .map(|mode| {
+            blora_runtime::PermissionMode::parse(mode)
+                .ok_or_else(|| ApiError("unknown permission_mode".to_owned()))
+        })
+        .transpose()?;
+    let has_route_fields = body.provider.is_some() || body.model.is_some();
+    let workspace = body
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if has_route_fields && workspace.is_none() {
+        return Err(ApiError(
+            "workspace is required with provider/model".to_owned(),
+        ));
+    }
+    let workspace = workspace.map(validate_workspace_key).transpose()?;
+    let route = match (body.provider.as_deref(), body.model.as_deref()) {
+        (Some(provider), Some(model)) => Some((
+            validate_route_field("provider", provider)?,
+            validate_route_field("model", model)?,
+        )),
+        (None, None) => None,
+        _ => {
+            return Err(ApiError(
+                "provider and model must be sent together".to_owned(),
+            ));
+        }
+    };
     if let Some(enabled) = body.reduce_motion {
         state
             .runtime
@@ -98,9 +130,7 @@ pub(super) async fn update_tui_preferences(
             .complete_tui_onboarding(version)
             .map_err(ApiError::from)?;
     }
-    if let Some(mode) = body.permission_mode {
-        let parsed = blora_runtime::PermissionMode::parse(&mode)
-            .ok_or_else(|| ApiError("unknown permission_mode".to_owned()))?;
+    if let Some(parsed) = permission_mode {
         state
             .runtime
             .set_tui_permission_mode(parsed.as_str())
@@ -112,36 +142,14 @@ pub(super) async fn update_tui_preferences(
             .set_tui_shadow_evaluation(enabled)
             .map_err(ApiError::from)?;
     }
-    let has_route_fields = body.provider.is_some() || body.model.is_some();
-    let workspace = body
-        .workspace
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    if has_route_fields && workspace.is_none() {
-        return Err(ApiError(
-            "workspace is required with provider/model".to_owned(),
-        ));
-    }
     let Some(workspace) = workspace else {
         return preferences_json(&state, None).map(Json);
     };
-    let workspace = validate_workspace_key(workspace)?;
-    match (body.provider.as_deref(), body.model.as_deref()) {
-        (Some(provider), Some(model)) => {
-            let provider = validate_route_field("provider", provider)?;
-            let model = validate_route_field("model", model)?;
-            state
-                .runtime
-                .set_tui_workspace_default(&workspace, &provider, &model)
-                .map_err(ApiError::from)?;
-        }
-        (None, None) => {}
-        _ => {
-            return Err(ApiError(
-                "provider and model must be sent together".to_owned(),
-            ));
-        }
+    if let Some((provider, model)) = route {
+        state
+            .runtime
+            .set_tui_workspace_default(&workspace, &provider, &model)
+            .map_err(ApiError::from)?;
     }
     preferences_json(&state, Some(&workspace)).map(Json)
 }
@@ -291,5 +299,74 @@ mod tests {
         assert!(validate_route_field("provider", "   ").is_err());
         assert!(validate_route_field("model", "m\u{7}").is_err());
         assert!(validate_route_field("model", &"m".repeat(ROUTE_FIELD_MAX + 1)).is_err());
+    }
+
+    fn test_state() -> AppState {
+        let runtime = Arc::new(blora_runtime::Runtime::from_store(
+            Arc::new(blora_storage::SqliteStore::open_in_memory().unwrap()),
+            blora_runtime::RuntimeConfig::legacy(),
+        ));
+        AppState {
+            runtime,
+            workspace: std::env::current_dir().unwrap(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: None,
+            daemon_mode: false,
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            connector: crate::connector::ConnectorManager::from_env(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_tui_preferences_do_not_partially_write() {
+        let state = test_state();
+        state.runtime.set_tui_reduce_motion(false).unwrap();
+        state.runtime.set_tui_permission_mode("auto").unwrap();
+        let bodies = [
+            r#"{"reduce_motion":true,"permission_mode":"not-a-mode"}"#,
+            r#"{"reduce_motion":true,"workspace":"/work/\u0000bad"}"#,
+            r#"{"reduce_motion":true,"workspace":"/work/project","provider":"openai"}"#,
+            r#"{"reduce_motion":true,"workspace":"/work/project","provider":"  ","model":"gpt"}"#,
+            r#"{"reduce_motion":true,"workspace":"/work/project","provider":"openai","model":"\u0007"}"#,
+        ];
+        for body in bodies {
+            let parsed: TuiPreferencesBody = serde_json::from_str(body).unwrap();
+            assert!(
+                update_tui_preferences(State(state.clone()), Json(parsed))
+                    .await
+                    .is_err(),
+                "{body}"
+            );
+            assert!(!state.runtime.tui_reduce_motion().unwrap(), "{body}");
+            assert_eq!(
+                state.runtime.tui_permission_mode().unwrap().as_deref(),
+                Some("auto"),
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_tui_preferences_update_globally_and_per_workspace() {
+        let state = test_state();
+        let response = update_tui_preferences(
+            State(state.clone()),
+            Json(serde_json::from_str(
+                r#"{"reduce_motion":true,"permission_mode":"acceptEdits","workspace":"/work/project","provider":"openai","model":"gpt"}"#,
+            ).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.0["reduce_motion"], true);
+        assert_eq!(response.0["permission_mode"], "acceptEdits");
+        assert_eq!(response.0["workspace_provider"], "openai");
+        assert_eq!(response.0["workspace_model"], "gpt");
     }
 }

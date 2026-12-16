@@ -187,6 +187,7 @@ mod tests {
             running: false,
             tick: 0,
             pointer: None,
+            reduce_motion: false,
             text_selection: None,
         };
         let plan = OverlayLayout::plan(&model, 24, 100);

@@ -63,12 +63,41 @@ impl RunToolCatalog {
         mode: Mode,
         options: &RunOptions,
         plan_mode: bool,
+        imagine: bool,
+        mcp: Option<&crate::mcp::McpManager>,
+        plugins: &[crate::plugins::PluginSpec],
     ) {
         self.base = declared_tools(mode, options.read_only, plan_mode);
         self.base
             .retain(|tool| runtime.tool_enabled_for_run(&tool.name, options));
         self.base
             .extend(runtime.host_tool_declarations(options, options.read_only, plan_mode));
+        self.mcp = if imagine || !runtime.config.features.mcp {
+            Vec::new()
+        } else {
+            mcp.map(|manager| {
+                manager
+                    .catalog_tools()
+                    .into_iter()
+                    .filter(|tool| {
+                        manager.tool_policy(&tool.declaration.name)
+                            != crate::mcp::McpToolPolicy::Deny
+                            && (!(options.read_only || plan_mode) || tool.read_only)
+                    })
+                    .map(|tool| tool.declaration)
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
+        self.plugins =
+            if options.read_only || imagine || plan_mode || !runtime.config.features.plugins {
+                Vec::new()
+            } else {
+                plugins
+                    .iter()
+                    .map(crate::plugins::PluginSpec::declaration)
+                    .collect()
+            };
     }
 
     pub(super) fn active(
@@ -114,6 +143,9 @@ impl RunToolCatalog {
         options: &RunOptions,
         permission_mode: &mut PermissionMode,
         env: &mut EnvSnapshot,
+        imagine: bool,
+        mcp: Option<&crate::mcp::McpManager>,
+        plugins: &[crate::plugins::PluginSpec],
     ) -> Result<Vec<ToolDeclaration>> {
         let current_permission = runtime
             .store
@@ -124,7 +156,7 @@ impl RunToolCatalog {
             *permission_mode = current_permission;
             let plan_mode = current_permission == PermissionMode::Plan;
             env.permission_mode = current_permission.as_str().to_owned();
-            self.refresh_base(runtime, mode, options, plan_mode);
+            self.refresh_base(runtime, mode, options, plan_mode, imagine, mcp, plugins);
         }
         let enabled = runtime
             .store

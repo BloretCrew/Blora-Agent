@@ -4,7 +4,9 @@
 //! Fail-closed workspace policy.
 //!
 //! A [`PermissionMode`] decides how much the agent may do without asking. Shell
-//! commands are additionally classified by [`classify_shell`]. Default confirms all shell commands.
+//! commands are additionally classified by [`classify_shell`]. Unspecified modes default to
+//! [`PermissionMode::Auto`], which permits ordinary workspace edits, reviews narrowly scoped
+//! local checks, and requires confirmation for high-impact or uncertain operations.
 
 /// Increment when capability defaults change. Recorded on approval events.
 pub const POLICY_VERSION: u32 = 7;

@@ -586,7 +586,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         "plugins",
     ),
     cmd("skills", &[], "", "List workspace skills", "plugins"),
-    cmd("mcp", &["mcps"], "", "Show BLORA_MCP_COMMAND", "plugins"),
+    cmd(
+        "mcp",
+        &["mcps"],
+        "",
+        "Show configured MCP servers and status",
+        "plugins",
+    ),
     cmd(
         "agents",
         &["subagents"],

@@ -3,16 +3,53 @@
 
 //! Safety gates and state restoration for interrupted daemon runs.
 
-use super::{SessionSnapshot, event_display_line};
+use super::SessionSnapshot;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonEvent, EventStreamMessage};
+use crate::theme::Theme;
+use crate::view::AssistantBlock;
 use crossterm::event::KeyCode;
 use ratatui::text::Line;
+use serde_json::Value;
 use std::sync::mpsc::{self, Receiver};
+
+#[derive(Debug, Default)]
+pub(super) struct LiveAssistant {
+    key: String,
+    text: String,
+}
 
 pub(super) struct EventFeed {
     pub(super) cursor: Option<(String, u64, std::time::Instant)>,
     pub(super) stream: Option<(String, Receiver<EventStreamMessage>)>,
     pub(super) lines: Vec<Line<'static>>,
+    pub(super) transcript_blocks: Vec<crate::view::AssistantBlock>,
+    pub(super) reveal: crate::view::RevealState,
+    pub(super) session_id: String,
+    pub(super) last_sequence: Option<u64>,
+    pub(super) base_lines: Vec<Line<'static>>,
+    pub(super) base_blocks: Vec<AssistantBlock>,
+    pub(super) live_assistant: Option<LiveAssistant>,
+    pub(super) layout_width: usize,
+    pub(super) reduce_motion: bool,
+}
+
+impl Default for EventFeed {
+    fn default() -> Self {
+        Self {
+            cursor: None,
+            stream: None,
+            lines: Vec::new(),
+            transcript_blocks: Vec::new(),
+            reveal: crate::view::RevealState::new(),
+            session_id: String::new(),
+            last_sequence: None,
+            base_lines: Vec::new(),
+            base_blocks: Vec::new(),
+            live_assistant: None,
+            layout_width: 80,
+            reduce_motion: false,
+        }
+    }
 }
 
 pub(super) struct FeedUpdate {
@@ -53,14 +90,330 @@ impl EventFeed {
     pub(super) fn clear_stream(&mut self) {
         self.cursor = None;
         self.stream = None;
+        self.reveal
+            .reset_session_at("daemon", std::time::Instant::now());
+        self.session_id.clear();
+        self.last_sequence = None;
+        self.lines.clear();
+        self.transcript_blocks.clear();
+        self.base_lines.clear();
+        self.base_blocks.clear();
+        self.live_assistant = None;
+    }
+
+    fn rebuild_transcript(&mut self, now: std::time::Instant) {
+        let width = self.layout_width.max(16);
+        let theme = Theme::current();
+        let mut lines = self.base_lines.clone();
+        let mut blocks = self.base_blocks.clone();
+        if let Some(live) = self
+            .live_assistant
+            .as_ref()
+            .filter(|live| !live.text.is_empty())
+        {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            let start_line = lines.len();
+            lines.extend(super::view::event_role_block_lines(
+                "Blora", theme.sage, &live.text, width, &theme,
+            ));
+            blocks.push(AssistantBlock {
+                start_line,
+                body_start_line: crate::view::assistant_body_start_line(start_line, true),
+                end_line: lines.len(),
+                text: live.text.clone(),
+                key: live.key.clone(),
+                live: true,
+                body_column: crate::view::assistant_body_column(width),
+            });
+        }
+        self.lines = lines;
+        self.transcript_blocks = blocks;
+        self.reveal.advance(
+            &self.session_id,
+            &self.transcript_blocks,
+            now,
+            self.reduce_motion,
+        );
+    }
+
+    pub(super) fn set_layout(&mut self, width: usize, reduce_motion: bool) -> bool {
+        let width = width.max(16);
+        if self.layout_width == width && self.reduce_motion == reduce_motion {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        self.layout_width = width;
+        self.reduce_motion = reduce_motion;
+        if reduce_motion {
+            self.reveal
+                .advance(&self.session_id, &self.transcript_blocks, now, true);
+        }
+        if !self.base_blocks.is_empty() || self.live_assistant.is_some() {
+            self.rebuild_transcript(now);
+        }
+        true
+    }
+
+    /// Merge a refreshed snapshot into an existing streamed transcript. When
+    /// the feed is already showing a transcript, keep the live baseline and
+    /// let subsequent SSE/history events supply new blocks so reveal progress
+    /// is not replaced by a full redraw. When empty, establish the snapshot as
+    /// a baseline (historical messages stay visible).
+    pub(super) fn merge_snapshot_transcript(&mut self, snapshot: &SessionSnapshot) {
+        let session_id = snapshot.id.as_str();
+        if self.session_id == session_id
+            && (!self.base_lines.is_empty() || self.live_assistant.is_some())
+        {
+            return;
+        }
+        let (mut lines, mut blocks) =
+            super::view::session_projection_transcript(snapshot, self.layout_width.max(16));
+        if let Some(index) = blocks.iter().position(|block| block.live) {
+            let live = blocks.remove(index);
+            if live.start_line < lines.len() {
+                lines.truncate(live.start_line);
+            }
+            if lines
+                .last()
+                .is_some_and(|line| line.to_string().trim().is_empty())
+            {
+                lines.pop();
+            }
+            self.live_assistant = (!live.text.is_empty()).then(|| LiveAssistant {
+                key: live.key,
+                text: live.text,
+            });
+        } else if let Some(live) = snapshot.live_assistant_text.as_deref()
+            && !live.is_empty()
+        {
+            self.live_assistant = Some(LiveAssistant {
+                key: format!("live:{session_id}"),
+                text: live.to_owned(),
+            });
+        }
+        self.base_lines = lines;
+        self.base_blocks = blocks;
+        self.session_id = snapshot.id.clone();
+        self.rebuild_transcript(std::time::Instant::now());
     }
 
     pub(super) fn subscribe(&mut self, client: &DaemonClient, session_id: String, cursor: u64) {
+        if self.session_id != session_id {
+            self.reveal.begin(&session_id);
+            self.live_assistant = None;
+        }
+        self.session_id = session_id.clone();
+        self.last_sequence = Some(cursor);
         self.cursor = Some((session_id.clone(), cursor, std::time::Instant::now()));
         self.stream = Some((
             session_id.clone(),
             client.subscribe_events(session_id, cursor),
         ));
+    }
+
+    pub(super) fn load_snapshot_transcript(
+        &mut self,
+        mut lines: Vec<Line<'static>>,
+        mut blocks: Vec<crate::view::AssistantBlock>,
+        session_id: &str,
+        cursor: u64,
+        live_assistant_text: Option<&str>,
+    ) {
+        let now = std::time::Instant::now();
+        if let Some(index) = blocks.iter().position(|block| block.live) {
+            let live = blocks.remove(index);
+            if live.start_line < lines.len() {
+                lines.truncate(live.start_line);
+            }
+            if lines
+                .last()
+                .is_some_and(|line| line.to_string().trim().is_empty())
+            {
+                lines.pop();
+            }
+            if live.text.is_empty() {
+                self.live_assistant = None;
+            } else {
+                self.live_assistant = Some(LiveAssistant {
+                    key: live.key,
+                    text: live.text,
+                });
+            }
+        } else if let Some(live) = live_assistant_text
+            && !live.is_empty()
+        {
+            self.live_assistant = Some(LiveAssistant {
+                key: format!("live:{session_id}"),
+                text: live.to_owned(),
+            });
+        } else {
+            self.live_assistant = None;
+        }
+        if self.session_id != session_id {
+            self.reveal.begin(session_id);
+        }
+        self.base_lines = lines;
+        self.base_blocks = blocks;
+        self.session_id = session_id.to_owned();
+        self.last_sequence = Some(cursor);
+        self.rebuild_transcript(now);
+        self.reveal.rebase_at(
+            session_id,
+            &self.transcript_blocks,
+            self.live_assistant
+                .as_ref()
+                .map(|_| self.cursor.as_ref().map_or(now, |cursor| cursor.2)),
+        );
+    }
+
+    pub(super) fn apply_live_event(
+        &mut self,
+        sequence: u64,
+        event: &Value,
+        now: std::time::Instant,
+    ) {
+        match super::view::transcript_event_kind(event) {
+            super::view::TranscriptEventKind::User => {
+                let theme = Theme::current();
+                let text = event["payload"]["text"].as_str().unwrap_or("");
+                if !self.base_lines.is_empty() {
+                    self.base_lines.push(Line::default());
+                }
+                self.base_lines.extend(super::view::event_role_block_lines(
+                    "you",
+                    theme.rose,
+                    text,
+                    self.layout_width.max(16),
+                    &theme,
+                ));
+                // A user message begins a new turn; any prior uncompleted
+                // assistant stream is no longer live.
+                self.live_assistant = None;
+            }
+            super::view::TranscriptEventKind::AssistantDelta => {
+                let delta = event["payload"]["text"].as_str().unwrap_or("");
+                if delta.is_empty() {
+                    return;
+                }
+                let live = self.live_assistant.get_or_insert_with(|| LiveAssistant {
+                    key: format!("live:daemon:{sequence}"),
+                    text: String::new(),
+                });
+                live.text.push_str(delta);
+            }
+            super::view::TranscriptEventKind::AssistantCompleted => {
+                let completed = event["payload"]["text"].as_str().unwrap_or("");
+                let live = self.live_assistant.take();
+                let key = live
+                    .as_ref()
+                    .map(|live| live.key.clone())
+                    .unwrap_or_else(|| format!("assistant:daemon:{sequence}"));
+                let text = if completed.is_empty() {
+                    live.as_ref()
+                        .map(|live| live.text.clone())
+                        .unwrap_or_default()
+                } else {
+                    completed.to_owned()
+                };
+                if text.is_empty() {
+                    return;
+                }
+                let theme = Theme::current();
+                let width = self.layout_width.max(16);
+                if !self.base_lines.is_empty() {
+                    self.base_lines.push(Line::default());
+                }
+                let start_line = self.base_lines.len();
+                let rendered =
+                    super::view::event_role_block_lines("Blora", theme.sage, &text, width, &theme);
+                let end_line = start_line + rendered.len();
+                self.base_lines.extend(rendered);
+                self.base_blocks.push(AssistantBlock {
+                    start_line,
+                    body_start_line: crate::view::assistant_body_start_line(start_line, true),
+                    end_line,
+                    text,
+                    key,
+                    live: false,
+                    body_column: crate::view::assistant_body_column(width),
+                });
+            }
+            super::view::TranscriptEventKind::Other => {
+                super::view::append_display_event(&mut self.base_lines, sequence, event);
+            }
+        }
+        self.rebuild_transcript(now);
+    }
+
+    pub(super) fn apply_history_events(
+        &mut self,
+        after: u64,
+        events: &[DaemonEvent],
+        now: std::time::Instant,
+    ) -> usize {
+        let mut loaded = 0;
+        for event in events.iter().filter(|event| event.sequence > after) {
+            let value = serde_json::json!({
+                "type": event.event_type,
+                "payload": event.payload,
+            });
+            self.apply_live_event(event.sequence, &value, now);
+            self.last_sequence = Some(event.sequence);
+            loaded += 1;
+        }
+        loaded
+    }
+
+    pub(super) fn apply_history_page(
+        &mut self,
+        cursor: &mut u64,
+        events: &[DaemonEvent],
+        now: std::time::Instant,
+    ) -> (usize, bool) {
+        let gap = events
+            .iter()
+            .find(|event| event.sequence > *cursor)
+            .is_some_and(|event| event.sequence != cursor.saturating_add(1));
+        let loaded = self.apply_history_events(*cursor, events, now);
+        if let Some(last) = events.iter().rev().find(|event| event.sequence > *cursor) {
+            *cursor = last.sequence;
+        }
+        (loaded, gap)
+    }
+
+    pub(super) fn apply_contiguous_history_page(
+        &mut self,
+        cursor: &mut u64,
+        events: &[DaemonEvent],
+        now: std::time::Instant,
+    ) -> std::result::Result<usize, (usize, u64)> {
+        let mut replayed = 0;
+        let mut next_cursor = *cursor;
+        for event in events.iter().filter(|event| event.sequence > *cursor) {
+            if next_cursor.checked_add(1) != Some(event.sequence) {
+                *cursor = next_cursor;
+                return Err((replayed, event.sequence));
+            }
+            let value = serde_json::json!({
+                "type": event.event_type,
+                "payload": event.payload,
+            });
+            self.apply_live_event(event.sequence, &value, now);
+            self.last_sequence = Some(event.sequence);
+            next_cursor = event.sequence;
+            replayed += 1;
+        }
+        *cursor = next_cursor;
+        Ok(replayed)
+    }
+
+    pub(super) fn reveal_active(&self, now: std::time::Instant) -> bool {
+        if self.transcript_blocks.is_empty() {
+            return false;
+        }
+        self.reveal.reveal_active_for(&self.session_id, now)
     }
 
     pub(super) fn load_history(
@@ -69,7 +422,7 @@ impl EventFeed {
         session_id: &str,
         restart: bool,
     ) -> Result<HistoryUpdate, DaemonClientError> {
-        let Some((cursor_session, cursor, _)) = &mut self.cursor else {
+        let Some(cursor_session) = self.cursor.as_ref().map(|cursor| cursor.0.clone()) else {
             return Ok(HistoryUpdate {
                 loaded: 0,
                 gap: false,
@@ -83,18 +436,30 @@ impl EventFeed {
                 complete: false,
             });
         }
+
+        let now = std::time::Instant::now();
         if restart {
-            *cursor = 0;
+            if let Some(cursor) = self.cursor.as_mut() {
+                cursor.1 = 0;
+            }
+            self.base_lines.clear();
+            self.base_blocks.clear();
+            self.live_assistant = None;
             self.lines.clear();
+            self.transcript_blocks.clear();
+            self.reveal.reset_session_at(session_id, now);
+            self.session_id = session_id.to_owned();
+            self.last_sequence = None;
         }
         let mut update = HistoryUpdate {
             loaded: 0,
             gap: false,
             complete: false,
         };
+        let mut cursor_value = self.cursor.as_ref().map_or(0, |cursor| cursor.1);
         loop {
-            let page = client.event_page(session_id, *cursor, 200)?;
-            let (loaded, gap) = append_history_page(cursor, &page.events, &mut self.lines);
+            let page = client.event_page(session_id, cursor_value, 200)?;
+            let (loaded, gap) = self.apply_history_page(&mut cursor_value, &page.events, now);
             update.loaded += loaded;
             update.gap |= gap;
             if !page.has_more || page.next_after == page.after {
@@ -102,6 +467,16 @@ impl EventFeed {
                 break;
             }
         }
+        if let Some(cursor) = self.cursor.as_mut() {
+            cursor.1 = cursor_value;
+        }
+        // History loaded in one burst is a baseline, not a fresh animation.
+        // Only a still-open live assistant keeps its reveal progress.
+        self.reveal.rebase_at(
+            session_id,
+            &self.transcript_blocks,
+            (self.live_assistant.is_some()).then_some(now),
+        );
         Ok(update)
     }
 
@@ -147,20 +522,22 @@ impl EventFeed {
     }
 
     pub(super) fn sync(&mut self, client: &DaemonClient, message: &str) -> FeedUpdate {
-        let Some((session_id, cursor, _)) = &mut self.cursor else {
+        let Some((session_id, cursor, _)) = &self.cursor else {
             return FeedUpdate {
                 redraw: false,
                 message: None,
             };
         };
+        let session_id = session_id.clone();
+        let mut cursor_value = *cursor;
         if self
             .stream
             .as_ref()
-            .is_none_or(|(stream_session, _)| stream_session != session_id)
+            .is_none_or(|(stream_session, _)| stream_session != &session_id)
         {
             self.stream = Some((
                 session_id.clone(),
-                client.subscribe_events(session_id.clone(), *cursor),
+                client.subscribe_events(session_id.clone(), cursor_value),
             ));
         }
         let mut update = FeedUpdate {
@@ -168,6 +545,7 @@ impl EventFeed {
             message: None,
         };
         let mut needs_replay = false;
+        let mut live_events = Vec::new();
         if let Some((_, receiver)) = &self.stream {
             loop {
                 match receiver.try_recv() {
@@ -181,17 +559,17 @@ impl EventFeed {
                             continue;
                         }
                         let sequence = item["sequence"].as_u64().unwrap_or(0);
-                        if sequence > cursor.saturating_add(1) {
+                        if sequence > cursor_value.saturating_add(1) {
                             needs_replay = true;
                             break;
                         }
-                        if sequence > *cursor {
+                        if sequence > cursor_value {
                             update.redraw = true;
-                            *cursor = sequence;
-                            self.lines
-                                .push(Line::raw(event_display_line(sequence, &item)));
+                            cursor_value = sequence;
+                            self.last_sequence = Some(sequence);
                             update.message =
                                 Some(format!("daemon 新事件：{kind}，cursor={sequence}"));
+                            live_events.push((sequence, item));
                         }
                     }
                     Ok(EventStreamMessage::Disconnected(error)) => {
@@ -208,25 +586,36 @@ impl EventFeed {
                 }
             }
         }
+        let now = std::time::Instant::now();
+        for (sequence, item) in live_events {
+            self.apply_live_event(sequence, &item, now);
+        }
         if needs_replay || self.stream.is_none() {
             self.stream = None;
             let mut replayed = 0usize;
             let mut replay_error = None;
             'replay: loop {
-                match client.event_page(session_id, *cursor, 200) {
+                match client.event_page(&session_id, cursor_value, 200) {
                     Ok(page) => {
-                        match replay_contiguous_page(cursor, &page.events, &mut self.lines) {
+                        let page_after = cursor_value;
+                        match self.apply_contiguous_history_page(
+                            &mut cursor_value,
+                            &page.events,
+                            now,
+                        ) {
                             Ok(count) => replayed += count,
                             Err((count, sequence)) => {
                                 replayed += count;
                                 replay_error =
-                                    Some(format!("历史序号不连续：{cursor} → {sequence}"));
+                                    Some(format!("历史序号不连续：{cursor_value} → {sequence}"));
                                 break 'replay;
                             }
                         }
-                        if page.next_after != *cursor || (page.has_more && page.events.is_empty()) {
+                        if page.next_after != cursor_value
+                            || (page.has_more && cursor_value == page_after)
+                        {
                             replay_error = Some("历史分页游标不一致".to_owned());
-                            break;
+                            break 'replay;
                         }
                         if !page.has_more {
                             break;
@@ -238,6 +627,13 @@ impl EventFeed {
                     }
                 }
             }
+            if replayed > 0 {
+                self.reveal.rebase_at(
+                    &session_id,
+                    &self.transcript_blocks,
+                    (self.live_assistant.is_some()).then_some(now),
+                );
+            }
             if let Some(error) = replay_error {
                 let notice = format!("历史事件同步失败：{error}");
                 update.redraw |= replayed > 0 || message != notice;
@@ -247,14 +643,17 @@ impl EventFeed {
                     update.redraw = true;
                     update.message = Some(format!(
                         "已从 canonical history 补放 {replayed} 项，cursor={}",
-                        *cursor
+                        cursor_value
                     ));
                 }
                 self.stream = Some((
                     session_id.clone(),
-                    client.subscribe_events(session_id.clone(), *cursor),
+                    client.subscribe_events(session_id.clone(), cursor_value),
                 ));
             }
+        }
+        if let Some((_, cursor, _)) = &mut self.cursor {
+            *cursor = cursor_value;
         }
         update
     }
@@ -575,49 +974,6 @@ pub(super) fn recovery_history_is_reviewable(complete: bool, gap: bool) -> bool 
     complete && !gap
 }
 
-pub(super) fn append_history_page(
-    cursor: &mut u64,
-    events: &[DaemonEvent],
-    lines: &mut Vec<Line<'static>>,
-) -> (usize, bool) {
-    let gap = events
-        .first()
-        .is_some_and(|event| event.sequence != cursor.saturating_add(1));
-    let mut loaded = 0;
-    for event in events {
-        if event.sequence <= *cursor {
-            continue;
-        }
-        *cursor = event.sequence;
-        loaded += 1;
-        lines.push(Line::raw(super::event_display_line(
-            event.sequence,
-            &serde_json::json!({"type":event.event_type,"payload":event.payload}),
-        )));
-    }
-    (loaded, gap)
-}
-
-pub(super) fn replay_contiguous_page(
-    cursor: &mut u64,
-    events: &[DaemonEvent],
-    lines: &mut Vec<Line<'static>>,
-) -> std::result::Result<usize, (usize, u64)> {
-    let mut replayed = 0;
-    for event in events {
-        if cursor.checked_add(1) != Some(event.sequence) {
-            return Err((replayed, event.sequence));
-        }
-        *cursor = event.sequence;
-        replayed += 1;
-        lines.push(Line::raw(super::event_display_line(
-            event.sequence,
-            &serde_json::json!({"type":event.event_type,"payload":event.payload}),
-        )));
-    }
-    Ok(replayed)
-}
-
 pub(super) fn can_acknowledge_recovery_review(
     recovery_required: bool,
     history_reviewed: bool,
@@ -721,6 +1077,7 @@ mod tests {
             cursor: None,
             stream: None,
             lines: Vec::new(),
+            ..Default::default()
         }
         .history_load_failed(&mut recovery);
         assert!(recovery.history_reviewed);
@@ -730,6 +1087,7 @@ mod tests {
             cursor: None,
             stream: None,
             lines: Vec::new(),
+            ..Default::default()
         }
         .history_load_failed(&mut recovery);
         assert!(!recovery.history_reviewed);
@@ -910,15 +1268,31 @@ mod tests {
             payload: serde_json::json!({"text": format!("event {sequence}")}),
         };
         let mut cursor = 2;
-        let mut lines = Vec::new();
-        let (loaded, gap) = append_history_page(&mut cursor, &[event(2), event(3)], &mut lines);
-        assert_eq!((loaded, gap, cursor), (1, true, 3));
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].to_string().contains("event 3"));
+        let mut feed = EventFeed::default();
+        let now = std::time::Instant::now();
+        let (loaded, gap) = feed.apply_history_page(&mut cursor, &[event(2), event(3)], now);
+        assert_eq!((loaded, gap, cursor), (1, false, 3));
+        assert_eq!(feed.base_blocks.len(), 1);
+        assert!(
+            feed.lines
+                .iter()
+                .any(|line| line.to_string().contains("event 3"))
+        );
+        assert!(
+            !feed
+                .lines
+                .iter()
+                .any(|line| line.to_string().contains("event 2"))
+        );
 
-        let (loaded, gap) = append_history_page(&mut cursor, &[event(5)], &mut lines);
+        let (loaded, gap) = feed.apply_history_page(&mut cursor, &[event(5)], now);
         assert_eq!((loaded, gap, cursor), (1, true, 5));
-        assert!(lines[1].to_string().contains("event 5"));
+        assert_eq!(feed.base_blocks.len(), 2);
+        assert!(
+            feed.lines
+                .iter()
+                .any(|line| line.to_string().contains("event 5"))
+        );
     }
 
     #[test]
@@ -929,20 +1303,180 @@ mod tests {
             payload: serde_json::json!({"text": format!("event {sequence}")}),
         };
         let mut cursor = 4;
-        let mut lines = Vec::new();
+        let mut feed = EventFeed::default();
+        let now = std::time::Instant::now();
         assert_eq!(
-            replay_contiguous_page(&mut cursor, &[event(5), event(6)], &mut lines),
+            feed.apply_contiguous_history_page(&mut cursor, &[event(5), event(6)], now),
             Ok(2)
         );
         assert_eq!(cursor, 6);
-        assert_eq!(lines.len(), 2);
+        assert_eq!(feed.base_blocks.len(), 2);
 
         assert_eq!(
-            replay_contiguous_page(&mut cursor, &[event(7), event(9), event(10)], &mut lines),
+            feed.apply_contiguous_history_page(&mut cursor, &[event(7), event(9), event(10)], now),
             Err((1, 9))
         );
         assert_eq!(cursor, 7);
-        assert_eq!(lines.len(), 3);
+        assert_eq!(feed.base_blocks.len(), 3);
+        assert!(
+            !feed
+                .lines
+                .iter()
+                .any(|line| line.to_string().contains("event 9"))
+        );
+    }
+
+    #[test]
+    fn history_replay_baseline_keeps_replayed_messages_visible_and_live_reveals() {
+        let start = std::time::Instant::now();
+        let mut feed = EventFeed {
+            session_id: "ses_history".to_owned(),
+            cursor: Some(("ses_history".to_owned(), 0, start)),
+            ..Default::default()
+        };
+        let mut cursor = 0;
+        let events = [
+            DaemonEvent {
+                sequence: 1,
+                event_type: "user.input".to_owned(),
+                payload: serde_json::json!({"text": "question"}),
+            },
+            DaemonEvent {
+                sequence: 2,
+                event_type: "assistant.message.completed".to_owned(),
+                payload: serde_json::json!({"text": "historical answer"}),
+            },
+            DaemonEvent {
+                sequence: 3,
+                event_type: "assistant.delta".to_owned(),
+                payload: serde_json::json!({"text": "live answer"}),
+            },
+        ];
+        assert_eq!(feed.apply_history_page(&mut cursor, &events, start).0, 3);
+        feed.reveal.rebase_at(
+            "ses_history",
+            &feed.transcript_blocks,
+            (feed.live_assistant.is_some()).then_some(start),
+        );
+        let counts = feed
+            .reveal
+            .counts("ses_history", &feed.transcript_blocks, start, false);
+        assert_eq!(counts, vec![None, Some(0)]);
+    }
+
+    #[test]
+    fn snapshot_transcript_restores_live_assistant_text_without_a_live_block() {
+        let mut feed = EventFeed::default();
+        feed.load_snapshot_transcript(
+            Vec::new(),
+            Vec::new(),
+            "ses_snapshot",
+            4,
+            Some("snapshot live text"),
+        );
+
+        let live = feed
+            .live_assistant
+            .as_ref()
+            .expect("live assistant restored");
+        assert_eq!(live.key, "live:ses_snapshot");
+        assert_eq!(live.text, "snapshot live text");
+        assert!(
+            feed.lines
+                .iter()
+                .any(|line| line.to_string().contains("snapshot live text"))
+        );
+    }
+
+    #[test]
+    fn sync_does_not_duplicate_current_cursor_events_replayed_after_sse_disconnect() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let read_request = |stream: &mut std::net::TcpStream| {
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0_u8; 1];
+                    stream.read_exact(&mut byte).unwrap();
+                    bytes.push(byte[0]);
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            assert!(request.starts_with("GET /health HTTP/1.1"), "{request}");
+            let health = r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{health}",
+                health.len()
+            )
+            .unwrap();
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            assert!(
+                request.starts_with("GET /api/sessions/ses_sync/events?after=2 HTTP/1.1"),
+                "{request}"
+            );
+            let event = "data: {\"sequence\":3,\"type\":\"assistant.message.completed\",\"payload\":{\"text\":\"event 3\"}}\n\n";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{event}"
+            )
+            .unwrap();
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            assert!(
+                request.starts_with(
+                    "GET /api/sessions/ses_sync/events/history?after=3&limit=200 HTTP/1.1"
+                ),
+                "{request}"
+            );
+            let page = r#"{"events":[{"sequence":3,"type":"assistant.message.completed","payload":{"text":"event 3"}},{"sequence":4,"type":"assistant.message.completed","payload":{"text":"event 4"}}],"after":3,"next_after":4,"has_more":false}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            )
+            .unwrap();
+        });
+
+        let client = DaemonClient::connect_with_token(endpoint, None).unwrap();
+        let mut feed = EventFeed {
+            session_id: "ses_sync".to_owned(),
+            cursor: Some(("ses_sync".to_owned(), 2, std::time::Instant::now())),
+            ..Default::default()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while feed.last_sequence != Some(4) && std::time::Instant::now() < deadline {
+            feed.sync(&client, "");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert_eq!(feed.last_sequence, Some(4));
+        assert_eq!(feed.base_blocks.len(), 2);
+        assert_eq!(
+            feed.lines
+                .iter()
+                .filter(|line| line.to_string().contains("event 3"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            feed.lines
+                .iter()
+                .filter(|line| line.to_string().contains("event 4"))
+                .count(),
+            1
+        );
+        server.join().unwrap();
     }
 
     #[test]

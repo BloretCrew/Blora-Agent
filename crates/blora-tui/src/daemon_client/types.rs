@@ -22,6 +22,8 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub transcript: Vec<SessionTranscriptItem>,
     #[serde(default)]
+    pub live_assistant_text: Option<String>,
+    #[serde(default)]
     pub pending_input: Option<Value>,
 }
 
