@@ -284,8 +284,7 @@ impl McpManager {
         format!("{:016x}", hasher.finish())
     }
 
-    /// Load configured servers. Returns `None` when nothing is configured or
-    /// every server is disabled.
+    /// Load configured servers. Returns `None` only when no server is configured.
     #[must_use]
     pub fn load(workspace: &Path) -> Option<Self> {
         Self::load_with(workspace, None, true, true)
@@ -376,10 +375,7 @@ impl McpManager {
                 }
             }
         }
-        let configs = configs
-            .into_iter()
-            .filter(|(_, (config, error))| error.is_some() || config.enabled.unwrap_or(true))
-            .collect::<Vec<_>>();
+        let configs = configs.into_iter().collect::<Vec<_>>();
         let mut servers = Vec::with_capacity(configs.len());
         for (name, (config, config_error)) in configs {
             servers.push(Arc::new(McpServer {
@@ -451,6 +447,7 @@ impl McpManager {
     pub fn server_names(&self) -> Vec<String> {
         self.servers
             .iter()
+            .filter(|server| server.enabled())
             .map(|server| server.name.clone())
             .collect()
     }
@@ -461,6 +458,8 @@ impl McpManager {
             .map(|server| {
                 let (connected, catalog, error) = if let Some(error) = &server.config_error {
                     (false, None, Some(error.clone()))
+                } else if !server.enabled() {
+                    (false, None, None)
                 } else {
                     match server.with_client(|client| client.catalog()) {
                         Ok(catalog) => (true, Some(catalog), None),
@@ -512,6 +511,9 @@ impl McpManager {
     fn server_tool_effect(&self, tool_name: &str) -> Option<McpToolEffect> {
         let (server_name, short_name) = self.split_tool_name(tool_name).ok()?;
         let server = self.server(&server_name).ok()?;
+        if !server.enabled() {
+            return None;
+        }
         let exists = server
             .with_client(|client| client.list_tools())
             .ok()?
@@ -543,6 +545,9 @@ impl McpManager {
         let Ok(server) = self.server(server_name) else {
             return McpToolPolicy::Deny;
         };
+        if !server.enabled() {
+            return McpToolPolicy::Deny;
+        }
         tool_name
             .and_then(|tool| server.config.tools.get(tool).copied())
             .filter(|policy| *policy != McpToolPolicy::Inherit)
@@ -560,9 +565,14 @@ impl McpManager {
     /// A single compatibility server named `default` keeps the old
     /// `mcp__tool` spelling.
     pub fn tool_declarations(&self) -> Vec<ToolDeclaration> {
-        let single_default = self.servers.len() == 1 && self.servers[0].name == "default";
+        let enabled_servers = self
+            .servers
+            .iter()
+            .filter(|server| server.enabled())
+            .collect::<Vec<_>>();
+        let single_default = enabled_servers.len() == 1 && enabled_servers[0].name == "default";
         let mut out = Vec::new();
-        for server in self.servers.iter() {
+        for server in enabled_servers {
             let tools = match server.with_client(|client| client.list_tools()) {
                 Ok(tools) => tools,
                 Err(err) => {
@@ -587,9 +597,14 @@ impl McpManager {
     }
 
     pub fn catalog_tools(&self) -> Vec<crate::catalog::McpCatalogTool> {
-        let single_default = self.servers.len() == 1 && self.servers[0].name == "default";
+        let enabled_servers = self
+            .servers
+            .iter()
+            .filter(|server| server.enabled())
+            .collect::<Vec<_>>();
+        let single_default = enabled_servers.len() == 1 && enabled_servers[0].name == "default";
         let mut catalog = Vec::new();
-        for server in self.servers.iter() {
+        for server in enabled_servers {
             let tools = match server.with_client(|client| client.list_tools()) {
                 Ok(tools) => tools,
                 Err(error) => {
@@ -626,6 +641,12 @@ impl McpManager {
     pub fn call(&self, name: &str, arguments: &Value) -> Result<String> {
         let (server_name, tool) = self.split_tool_name(name)?;
         let server = self.server(&server_name)?;
+        if !server.enabled() {
+            return Err(BloraError::Other(format!(
+                "MCP server {} is disabled",
+                server.name
+            )));
+        }
         self.run_request(server, |client| client.call_tool(&tool, arguments))
     }
 
@@ -673,6 +694,12 @@ impl McpManager {
 
     pub fn read_resource(&self, server: &str, uri: &str) -> Result<String> {
         let server = self.server(server)?;
+        if !server.enabled() {
+            return Err(BloraError::Other(format!(
+                "MCP server {} is disabled",
+                server.name
+            )));
+        }
         self.run_request(server, |client| client.read_resource(uri))
     }
 
@@ -687,6 +714,12 @@ impl McpManager {
 
     pub fn get_prompt(&self, server: &str, name: &str, arguments: &Value) -> Result<String> {
         let server = self.server(server)?;
+        if !server.enabled() {
+            return Err(BloraError::Other(format!(
+                "MCP server {} is disabled",
+                server.name
+            )));
+        }
         self.run_request(server, |client| client.get_prompt(name, arguments))
     }
 
@@ -701,7 +734,12 @@ impl McpManager {
     fn selected(&self, server: Option<&str>) -> Result<Vec<&McpServer>> {
         match server {
             Some(name) => Ok(vec![self.server(name)?]),
-            None => Ok(self.servers.iter().map(Arc::as_ref).collect()),
+            None => Ok(self
+                .servers
+                .iter()
+                .filter(|server| server.enabled())
+                .map(Arc::as_ref)
+                .collect()),
         }
     }
 
@@ -714,8 +752,13 @@ impl McpManager {
                 return Ok((server.to_owned(), tool.to_owned()));
             }
         }
-        if self.servers.len() == 1 {
-            return Ok((self.servers[0].name.clone(), rest.to_owned()));
+        let enabled_servers = self
+            .servers
+            .iter()
+            .filter(|server| server.enabled())
+            .collect::<Vec<_>>();
+        if enabled_servers.len() == 1 {
+            return Ok((enabled_servers[0].name.clone(), rest.to_owned()));
         }
         Err(BloraError::Other(format!(
             "MCP tool needs a server prefix: {name}"
@@ -768,7 +811,17 @@ fn sanitize_status_error(error: &str) -> String {
 }
 
 impl McpServer {
+    fn enabled(&self) -> bool {
+        self.config.enabled.unwrap_or(true)
+    }
+
     fn with_client<T>(&self, action: impl Fn(&mut McpClient) -> Result<T>) -> Result<T> {
+        if !self.enabled() {
+            return Err(BloraError::Other(format!(
+                "MCP server {} is disabled",
+                self.name
+            )));
+        }
         let mut guard = self
             .client
             .lock()
@@ -3373,8 +3426,102 @@ mod tests {
         )
         .unwrap();
         let manager = McpManager::load(dir.path()).unwrap();
-        assert_eq!(manager.servers.len(), 1);
+        assert_eq!(manager.servers.len(), 2);
         assert_eq!(manager.servers[0].name, "a");
+        assert_eq!(manager.servers[1].name, "b");
+        let statuses = manager.server_statuses();
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses[0].enabled);
+        assert!(statuses[1].enabled == false);
+        assert!(!statuses[1].connected);
+        assert_eq!(statuses[1].tool_count, 0);
+        assert!(statuses[1].error.is_none());
+        assert_eq!(
+            manager.server_names(),
+            vec!["a"].into_iter().map(str::to_owned).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn disabled_only_manager_retains_status_without_connecting_or_exposing_capabilities() {
+        if !cfg!(unix) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("stdio-started");
+        let config = dir.path().join("mcp.json");
+        std::fs::write(
+            &config,
+            serde_json::to_string(&json!({
+                "servers": {
+                    "disabled": {
+                        "command": "sh",
+                        "args": ["-c", format!("printf started > {}", marker.display())],
+                        "enabled": false,
+                        "policy": "allow",
+                        "read_only": true,
+                        "tools": {"echo": "allow"},
+                        "effects": {"echo": "read"}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let manager = McpManager::load_with(dir.path(), Some(&config), false, false)
+            .expect("disabled configuration stays diagnosable");
+        let statuses = manager.server_statuses();
+        assert_eq!(statuses.len(), 1);
+        let status = &statuses[0];
+        assert_eq!(status.name, "disabled");
+        assert!(!status.enabled);
+        assert!(!status.connected);
+        assert_eq!(status.tool_count, 0);
+        assert_eq!(status.resource_count, 0);
+        assert_eq!(status.prompt_count, 0);
+        assert!(status.tools.is_empty());
+        assert!(status.resources.is_empty());
+        assert!(status.prompts.is_empty());
+        assert!(status.error.is_none());
+        assert!(status.diagnostic.is_none());
+        assert!(manager.server_names().is_empty());
+        assert!(manager.tool_declarations().is_empty());
+        assert!(manager.catalog_tools().is_empty());
+        assert!(manager.list_resources(None).unwrap().is_empty());
+        assert!(manager.list_prompts(None).unwrap().is_empty());
+
+        let call_error = manager
+            .call("mcp__disabled__echo", &json!({"text": "no"}))
+            .unwrap_err()
+            .to_string();
+        assert!(call_error.contains("disabled"), "{call_error}");
+        let resource_error = manager
+            .read_resource("disabled", "fake://readme")
+            .unwrap_err()
+            .to_string();
+        assert!(resource_error.contains("disabled"), "{resource_error}");
+        let prompt_error = manager
+            .get_prompt("disabled", "greet", &json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(prompt_error.contains("disabled"), "{prompt_error}");
+        assert!(!manager.server_tool_is_read_only("mcp__disabled__echo"));
+        assert!(!manager.server_tool_is_explicitly_read_only("mcp__disabled__echo"));
+        assert_eq!(manager.server_policy("disabled", None), McpToolPolicy::Deny);
+        assert_eq!(
+            manager.server_policy("disabled", Some("echo")),
+            McpToolPolicy::Deny
+        );
+        assert_eq!(
+            manager.tool_policy("mcp__disabled__echo"),
+            McpToolPolicy::Deny
+        );
+        assert_eq!(manager.metrics().calls, 0);
+        assert!(
+            !marker.exists(),
+            "disabled stdio server must not be started"
+        );
     }
 
     #[test]

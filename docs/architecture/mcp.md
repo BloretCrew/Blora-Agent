@@ -40,13 +40,13 @@ Blora 支持多个 MCP 服务器，工具、resources 和 prompts 都可从模�
 }
 ```
 
-`${ENV}` 会从进程环境展开；token 不写入事件或日志。`enabled=false` 跳过该服务器，但诊断会保留在 status 中。无效配置和无效 server 会作为 state 诊断保留，不会静默忽略。配置文件必须是普通非 symlink 文件，任何路径祖先也不能是 symlink。配置解析失败或字段校验失败的错误包含文件路径、字段名和错误类别，但不输出原始配置片段、凭据、URL userinfo、token、query 或 header 值；status 错误还会脱敏常见凭据形态。路径或 symlink 违规会报告为不安全路径类别，且不泄漏链接目标路径。
+`${ENV}` 会从进程环境展开；token 不写入事件或日志。`enabled=false` 的服务器仍保留在 status 列表，显示 `enabled=false`、`connected=false`、各项 count 为 0，配置本身有效时 `error=null`。这类服务器不会启动 stdio、进入工具声明、catalog、policy 或 server names；直接调用工具、resources 或 prompts 会返回明确的 disabled 错误。无效配置和无效 server 会作为 state 诊断保留，不会静默忽略。配置文件必须是普通非 symlink 文件，任何路径祖先也不能是 symlink。配置解析失败或字段校验失败的错误包含文件路径、字段名和错误类别，但不输出原始配置片段、凭据、URL userinfo、token、query 或 header 值；status 错误还会脱敏常见凭据形态。路径或 symlink 违规会报告为不安全路径类别，且不泄漏链接目标路径。
 
 Runtime 按规范化 workspace 缓存 manager 与连接集，并按 workspace、配置源内容、`BLORA_MCP_CONFIG`、`BLORA_MCP_COMMAND` 和 `BLORA_HOME` 计算 fingerprint。下一次 run 或状态查询发现配置变化时替换缓存；已经运行的 run 继续持有它开始时取得的 manager。`server status` 与相同 workspace 的 run 共用 manager 和已打开连接。
 
 ## 连接与工具命名
 
-服务连接是惰性的；模型请求工具目录、执行资源/提示查询或调用状态 API 时才建立连接。状态 API 与 run 共用按 workspace 缓存的连接集。连接由运行租约共享；run 正常结束、失败或取消时释放租约，最后一个租约释放后重置连接并回收 stdio 子进程。`shutdown_mcp_managers` 会清空全部管理器缓存。
+服务连接是惰性的；模型请求工具目录、执行资源/提示查询或调用已启用服务的状态 API 时才建立连接。`enabled=false` 的服务器不会因 status 查询而连接或启动 stdio。状态 API 与 run 共用按 workspace 缓存的连接集。连接由运行租约共享；run 正常结束、失败或取消时释放租约，最后一个租约释放后重置连接并回收 stdio 子进程。`shutdown_mcp_managers` 会清空全部管理器缓存。
 
 - 多服务器：`mcp__{server}__{tool}`
 - 只有一个兼容服务器 `default`（来自 `BLORA_MCP_COMMAND`）：保留旧的 `mcp__{tool}`
@@ -78,7 +78,7 @@ MCP 工具默认不直接进入声明。模型调用 `tool_search`（可按 `sou
 
 ## 状态与指标
 
-`GET /api/mcp/servers?session=...` 返回 `{"servers":[...],"tools":所有 server tool_count 之和}`。每个 server 项包含 `name`、`transport`、`enabled`、`read_only`、`connected`、`tool_count`、`resource_count`、`prompt_count`、`tools`、`resources`、`prompts` 和 `error`；`diagnostic` 仅在本地有非空 stdio stderr 缓存时出现。读取 status 会惰性连接已启用服务并可能启动 stdio 子进程。认证 daemon 必须传入当前用户拥有的 session；未认证本地模式可省略 session 并使用启动 workspace。TUI 的 `/mcp` 与 daemon session diagnostics 使用同一目录来源。
+`GET /api/mcp/servers?session=...` 返回 `{"servers":[...],"tools":所有 server tool_count 之和}`。每个 server 项包含 `name`、`transport`、`enabled`、`read_only`、`connected`、`tool_count`、`resource_count`、`prompt_count`、`tools`、`resources`、`prompts` 和 `error`；`diagnostic` 仅在本地有非空 stdio stderr 缓存时出现。禁用服务器仍在响应中，`enabled=false`、`connected=false`、各项 count 为 0、列表为空且 `error` 为 null，除非该 server 的配置本身无效。读取 status 只惰性连接已启用服务并可能启动 stdio 子进程。认证 daemon 必须传入当前用户拥有的 session；未认证本地模式可省略 session 并使用启动 workspace。TUI 的 `/mcp` 与 daemon session diagnostics 使用同一目录来源。
 
 `GET /api/mcp/metrics?session=...` 返回 workspace 范围的内存聚合指标：
 

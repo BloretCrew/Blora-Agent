@@ -192,6 +192,29 @@ pub trait RuntimeStore: Send + Sync {
     ) -> Result<Vec<InboxItem>> {
         Err(BloraError::storage("agent message listing not supported"))
     }
+    fn get_agent_message_by_client_id(
+        &self,
+        agent: &AgentId,
+        client_message_id: &str,
+    ) -> Result<Option<InboxItem>> {
+        let mut after = 0;
+        loop {
+            let page = self.list_agent_messages(agent, None, after, 100)?;
+            if let Some(message) = page
+                .iter()
+                .find(|message| message.client_message_id == client_message_id)
+            {
+                return Ok(Some(message.clone()));
+            }
+            let Some(last) = page.last() else {
+                return Ok(None);
+            };
+            if page.len() < 100 {
+                return Ok(None);
+            }
+            after = last.id;
+        }
+    }
     fn list_visible_agent_messages(
         &self,
         _agent: &AgentId,
@@ -919,6 +942,13 @@ impl RuntimeStore for SqliteStore {
         limit: usize,
     ) -> Result<Vec<InboxItem>> {
         SqliteStore::list_agent_messages(self, agent, status, after, limit)
+    }
+    fn get_agent_message_by_client_id(
+        &self,
+        agent: &AgentId,
+        client_message_id: &str,
+    ) -> Result<Option<InboxItem>> {
+        SqliteStore::get_agent_message_by_client_id(self, agent, client_message_id)
     }
     fn list_visible_agent_messages(
         &self,

@@ -466,6 +466,157 @@ mod tests {
     }
 
     #[test]
+    fn agent_message_idempotency_rejects_changed_routing_fields() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let sender_session = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: "/tmp".to_owned(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let target_session = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: "/tmp".to_owned(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: Some(sender_session.clone()),
+            })
+            .unwrap();
+        let target = AgentId::generate();
+        let now = chrono::Utc::now();
+        store
+            .insert_agent(&crate::AgentRecord {
+                id: target.clone(),
+                parent_session_id: sender_session.clone(),
+                child_session_id: target_session.clone(),
+                role: "worker".to_owned(),
+                depth: 1,
+                status: "running".to_owned(),
+                budget_turns: 1,
+                workspace_read_only: false,
+                summary: None,
+                summary_delivered: false,
+                owner_pid: None,
+                cancel_requested: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let sender_agent = AgentId::generate();
+        let other_sender_agent = AgentId::generate();
+        let team = blora_types::TeamId::generate();
+        let other_team = blora_types::TeamId::generate();
+        let make_event = |sender_agent: Option<AgentId>, team: Option<blora_types::TeamId>| {
+            let sender_session = sender_session.clone();
+            let target_session = target_session.clone();
+            let target = target.clone();
+            Box::new(move |id| {
+                KnownPayload::AgentMessageQueued(blora_events::AgentMessage {
+                    message_id: id,
+                    schema_version: 1,
+                    correlation_id: None,
+                    kind: "text".to_owned(),
+                    sender_session_id: sender_session.clone(),
+                    sender_agent_id: sender_agent.clone(),
+                    target_session_id: target_session.clone(),
+                    target_agent_id: target.clone(),
+                    team_id: team.clone(),
+                    summary: "body".to_owned(),
+                    text: Some("body".to_owned()),
+                    reason: None,
+                })
+            }) as Box<dyn FnOnce(i64) -> KnownPayload + Send>
+        };
+        let (initial, _) = store
+            .insert_agent_message(
+                &target_session,
+                &sender_session,
+                Some(&sender_agent),
+                &target,
+                Some(&team),
+                "idempotency-routing",
+                "body",
+                false,
+                "text",
+                None,
+                make_event(Some(sender_agent.clone()), Some(team.clone())),
+            )
+            .unwrap();
+
+        let wake_conflict = store.insert_agent_message(
+            &target_session,
+            &sender_session,
+            Some(&sender_agent),
+            &target,
+            Some(&team),
+            "idempotency-routing",
+            "body",
+            true,
+            "text",
+            None,
+            make_event(Some(sender_agent.clone()), Some(team.clone())),
+        );
+        assert!(wake_conflict.is_err_and(|error| {
+            error
+                .to_string()
+                .contains("agent message idempotency key conflict")
+        }));
+
+        let team_conflict = store.insert_agent_message(
+            &target_session,
+            &sender_session,
+            Some(&sender_agent),
+            &target,
+            Some(&other_team),
+            "idempotency-routing",
+            "body",
+            false,
+            "text",
+            None,
+            make_event(Some(sender_agent.clone()), Some(other_team.clone())),
+        );
+        assert!(team_conflict.is_err_and(|error| {
+            error
+                .to_string()
+                .contains("agent message idempotency key conflict")
+        }));
+
+        let sender_conflict = store.insert_agent_message(
+            &target_session,
+            &sender_session,
+            Some(&other_sender_agent),
+            &target,
+            Some(&team),
+            "idempotency-routing",
+            "body",
+            false,
+            "text",
+            None,
+            make_event(Some(other_sender_agent.clone()), Some(team.clone())),
+        );
+        assert!(sender_conflict.is_err_and(|error| {
+            error
+                .to_string()
+                .contains("agent message idempotency key conflict")
+        }));
+
+        let messages = store.list_agent_messages(&target, None, 0, 100).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, initial.id);
+        assert_eq!(
+            store
+                .load_events(&target_session)
+                .unwrap()
+                .iter()
+                .filter(|event| event.event_type == "agent.message.queued")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn agent_message_listing_is_scoped_to_related_session_or_shared_team() {
         let store = SqliteStore::open_in_memory().unwrap();
         let parent = store
@@ -1203,6 +1354,226 @@ mod tests {
                 .list_visible_agent_messages(&target, &[], &[], None, 0, 10, None)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn owner_leader_team_messages_are_visible_and_readable_until_dispatch_ends() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let workspace = "/tmp/owner-leader-visibility";
+        let owner = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: workspace.to_owned(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let target_session = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: workspace.to_owned(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: Some(owner.clone()),
+            })
+            .unwrap();
+        let target = AgentId::generate();
+        let now = chrono::Utc::now();
+        store
+            .insert_agent(&crate::AgentRecord {
+                id: target.clone(),
+                parent_session_id: owner.clone(),
+                child_session_id: target_session.clone(),
+                role: "worker".to_owned(),
+                depth: 1,
+                status: "running".to_owned(),
+                budget_turns: 1,
+                workspace_read_only: false,
+                summary: None,
+                summary_delivered: false,
+                owner_pid: None,
+                cancel_requested: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let team_id = blora_types::TeamId::generate();
+        store
+            .insert_team(&crate::TeamRecord {
+                owner_session_id: Some(owner.clone()),
+                id: team_id.clone(),
+                workspace_path: workspace.to_owned(),
+                name: "owner leader visibility".to_owned(),
+                description: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let task = blora_types::TeamTaskId::generate();
+        store
+            .insert_team_task(&crate::TeamTaskRecord {
+                dispatch_agent_id: None,
+                attempt: 0,
+                max_attempts: 2,
+                id: task.clone(),
+                team_id: team_id.clone(),
+                column_id: None,
+                title: "owner leader target".to_owned(),
+                description: None,
+                status: "in_progress".to_owned(),
+                priority: 0,
+                assignee_agent_id: None,
+                depends_on_json: None,
+                blocked_reason: None,
+                review_state: None,
+                heartbeat_at: None,
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+            })
+            .unwrap();
+        store.record_team_task_dispatch(&task, &target).unwrap();
+        let event_owner = owner.clone();
+        let event_target = target.clone();
+        let event_target_session = target_session.clone();
+        let event_team = team_id.clone();
+        let (message, _) = store
+            .insert_agent_message(
+                &target_session,
+                &owner,
+                None,
+                &target,
+                Some(&team_id),
+                "owner-leader-message",
+                "owner leader instruction",
+                false,
+                "task",
+                Some("owner-leader-correlation"),
+                Box::new(move |id| {
+                    KnownPayload::AgentMessageQueued(blora_events::AgentMessage {
+                        message_id: id,
+                        schema_version: 1,
+                        correlation_id: Some("owner-leader-correlation".to_owned()),
+                        kind: "task".to_owned(),
+                        sender_session_id: event_owner,
+                        sender_agent_id: None,
+                        target_session_id: event_target_session,
+                        target_agent_id: event_target,
+                        team_id: Some(event_team),
+                        summary: "owner leader instruction".to_owned(),
+                        text: Some("owner leader instruction".to_owned()),
+                        reason: None,
+                    })
+                }),
+            )
+            .unwrap();
+
+        let visible = store
+            .list_visible_agent_messages(
+                &target,
+                &[],
+                std::slice::from_ref(&team_id),
+                None,
+                0,
+                10,
+                Some(&owner),
+            )
+            .unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, message.id);
+        assert!(visible[0].sender_agent_id.is_none());
+        assert!(store.record_agent_message_delivered(message.id).unwrap());
+        assert!(
+            store
+                .mark_agent_message_read_for_agent(
+                    message.id,
+                    &target,
+                    std::slice::from_ref(&team_id),
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store.get_agent_message(message.id).unwrap().unwrap().status,
+            "read"
+        );
+
+        let event_owner = owner.clone();
+        let event_target = target.clone();
+        let event_target_session = target_session.clone();
+        let event_team = team_id.clone();
+        let (revoked_message, _) = store
+            .insert_agent_message(
+                &target_session,
+                &owner,
+                None,
+                &target,
+                Some(&team_id),
+                "owner-leader-message-revoked",
+                "must revoke after dispatch",
+                false,
+                "task",
+                Some("owner-leader-revoked-correlation"),
+                Box::new(move |id| {
+                    KnownPayload::AgentMessageQueued(blora_events::AgentMessage {
+                        message_id: id,
+                        schema_version: 1,
+                        correlation_id: Some("owner-leader-revoked-correlation".to_owned()),
+                        kind: "task".to_owned(),
+                        sender_session_id: event_owner,
+                        sender_agent_id: None,
+                        target_session_id: event_target_session,
+                        target_agent_id: event_target,
+                        team_id: Some(event_team),
+                        summary: "must revoke after dispatch".to_owned(),
+                        text: Some("must revoke after dispatch".to_owned()),
+                        reason: None,
+                    })
+                }),
+            )
+            .unwrap();
+        assert!(
+            store
+                .record_agent_message_delivered(revoked_message.id)
+                .unwrap()
+        );
+        store
+            .set_team_task_status(&task, "review", None, None, None, None)
+            .unwrap();
+        store
+            .set_team_task_status(&task, "done", None, None, None, None)
+            .unwrap();
+        assert!(
+            store
+                .list_visible_agent_messages(
+                    &target,
+                    &[],
+                    std::slice::from_ref(&team_id),
+                    None,
+                    0,
+                    10,
+                    Some(&owner),
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .mark_agent_message_read_for_agent(
+                    revoked_message.id,
+                    &target,
+                    std::slice::from_ref(&team_id),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .get_agent_message(revoked_message.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "delivered"
         );
     }
 
@@ -2162,9 +2533,14 @@ impl SqliteStore {
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
             ).map_err(BloraError::storage)?;
-            if original_item.4 != kind || original_item.5.as_deref() != correlation_id {
+            if original_item.1.as_deref() != sender_agent.map(AgentId::as_str)
+                || original_item.2.as_deref() != team.map(blora_types::TeamId::as_str)
+                || original_item.3 != wake
+                || original_item.4 != kind
+                || original_item.5.as_deref() != correlation_id
+            {
                 return Err(BloraError::storage(
-                    "agent message idempotency key conflicts with stored kind or correlation_id",
+                    "agent message idempotency key conflict",
                 ));
             }
             let attachments = serde_json::from_str(&attachments).map_err(BloraError::storage)?;
@@ -2302,6 +2678,27 @@ impl SqliteStore {
         .map_err(BloraError::storage)
     }
 
+    pub fn get_agent_message_by_client_id(
+        &self,
+        agent: &AgentId,
+        client_message_id: &str,
+    ) -> Result<Option<InboxItem>> {
+        let conn = self.lock();
+        let now = self.clock.now();
+        conn.query_row(
+            "SELECT id, mode, message, attachments, client_message_id, status, sender_session_id,
+                    sender_agent_id, target_agent_id, message_team_id, wake_requested, created_at,
+                    message_kind, correlation_id, rejection_reason
+             FROM steers
+             WHERE target_agent_id=?1 AND mode='agent_message' AND client_message_id=?2
+             LIMIT 1",
+            params![agent.as_str(), client_message_id],
+            move |row| read_item(row, now),
+        )
+        .optional()
+        .map_err(BloraError::storage)
+    }
+
     pub fn list_agent_messages_for_session(
         &self,
         agent: &AgentId,
@@ -2400,18 +2797,26 @@ impl SqliteStore {
         let mut messages = Vec::new();
         for row in rows {
             let message = row.map_err(BloraError::storage)?;
-            let session_visible = message
-                .sender_session_id
-                .as_ref()
-                .is_some_and(|session| visible_sessions.contains(session));
-            let team_visible = message.message_team_id.as_ref().is_some_and(|team| {
-                team_ids.contains(team)
-                    && message.sender_session_id.as_ref().is_some_and(|sender| {
-                        self.store_team_message_is_active_in_transaction(&conn, agent, sender, team)
-                            .unwrap_or(false)
-                    })
-            });
-            if session_visible || team_visible {
+            let visible = if let Some(team) = message.message_team_id.as_ref() {
+                if !team_ids.contains(team) {
+                    false
+                } else if let Some(sender) = message.sender_session_id.as_ref() {
+                    self.store_team_message_is_active_in_transaction(
+                        &conn,
+                        agent,
+                        sender.as_str(),
+                        team.as_str(),
+                    )?
+                } else {
+                    false
+                }
+            } else {
+                message
+                    .sender_session_id
+                    .as_ref()
+                    .is_some_and(|session| visible_sessions.contains(session))
+            };
+            if visible {
                 messages.push(message);
             }
             if messages.len() >= limit.clamp(1, 101) {
@@ -2425,8 +2830,8 @@ impl SqliteStore {
         &self,
         conn: &rusqlite::Connection,
         agent: &AgentId,
-        sender_session: &SessionId,
-        team: &blora_types::TeamId,
+        sender_session: &str,
+        team: &str,
     ) -> Result<bool> {
         conn.query_row(
             "SELECT EXISTS (
@@ -2434,14 +2839,19 @@ impl SqliteStore {
                WHERE recipient_task.dispatch_agent_id=?1
                  AND recipient_task.team_id=?2
                  AND recipient_task.status IN ('in_progress','review')
-             ) AND EXISTS (
-               SELECT 1 FROM agents sender
-               JOIN team_tasks sender_task ON sender_task.dispatch_agent_id=sender.id
-               WHERE sender.child_session_id=?3
-                 AND sender_task.team_id=?2
-                 AND sender_task.status IN ('in_progress','review')
+             ) AND (
+               EXISTS (
+                 SELECT 1 FROM agents sender
+                 JOIN team_tasks sender_task ON sender_task.dispatch_agent_id=sender.id
+                 WHERE sender.child_session_id=?3
+                   AND sender_task.team_id=?2
+                   AND sender_task.status IN ('in_progress','review')
+               ) OR EXISTS (
+                 SELECT 1 FROM teams
+                 WHERE teams.id=?2 AND teams.owner_session_id=?3
+               )
              )",
-            params![agent.as_str(), team.as_str(), sender_session.as_str()],
+            params![agent.as_str(), team, sender_session],
             |row| row.get(0),
         )
         .map_err(BloraError::storage)
@@ -2859,36 +3269,31 @@ impl SqliteStore {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(BloraError::storage)?;
-        let message: Option<(Option<String>, Option<String>, Option<String>)> = tx
+        let message: Option<(Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT message_team_id, sender_agent_id, sender_session_id FROM steers
+                "SELECT message_team_id, sender_session_id FROM steers
                  WHERE id=?1 AND mode='agent_message' AND target_agent_id=?2 AND status='delivered'",
                 params![id, agent.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(BloraError::storage)?;
-        let Some((team, sender_agent, sender_session)) = message else {
+        let Some((team, sender_session)) = message else {
             tx.commit().map_err(BloraError::storage)?;
             return Ok(None);
         };
         if let Some(team) = team {
             let authorized = team_ids.iter().any(|team_id| team_id.as_str() == team);
-            let Some(sender_agent) = sender_agent else {
+            let Some(sender_session) = sender_session else {
                 tx.commit().map_err(BloraError::storage)?;
                 return Ok(None);
             };
-            let sender_session = sender_session.unwrap_or_default();
-            let active: bool = tx
-                .query_row(
-                    "SELECT
-                        EXISTS(SELECT 1 FROM team_tasks WHERE team_id=?1 AND dispatch_agent_id=?2 AND status IN ('in_progress','review'))
-                        AND EXISTS(SELECT 1 FROM team_tasks WHERE team_id=?1 AND dispatch_agent_id=?3 AND status IN ('in_progress','review'))
-                        AND EXISTS(SELECT 1 FROM agents WHERE id=?3 AND child_session_id=?4)",
-                    params![team, agent.as_str(), sender_agent, sender_session],
-                    |row| row.get(0),
-                )
-                .map_err(BloraError::storage)?;
+            let active = self.store_team_message_is_active_in_transaction(
+                &tx,
+                agent,
+                &sender_session,
+                &team,
+            )?;
             if !authorized || !active {
                 tx.commit().map_err(BloraError::storage)?;
                 return Ok(None);

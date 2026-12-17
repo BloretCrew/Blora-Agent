@@ -90,6 +90,11 @@ impl Runtime {
         delivery: &str,
         options: &RunOptions,
     ) -> Result<Vec<serde_json::Value>> {
+        if key.trim().is_empty() || key.len() > 256 {
+            return Err(BloraError::Other(
+                "message key must be 1..=256 bytes".to_owned(),
+            ));
+        }
         let team = self
             .get_team(team_id)?
             .ok_or_else(|| BloraError::Other(format!("unknown team: {team_id}")))?;
@@ -122,18 +127,40 @@ impl Runtime {
         let mut outcomes = Vec::new();
         for agent_id in active {
             let recipient_key = format!("{key}:{agent_id}");
+            if recipient_key.len() > 256 {
+                outcomes.push(serde_json::json!({
+                    "agent_id": agent_id,
+                    "accepted": false,
+                    "error": "per-recipient message key must be 1..=256 bytes"
+                }));
+                continue;
+            }
+            let expected_client_message_id =
+                format!("agent-message:{sender_session}:{recipient_key}");
             let already_accepted = self
                 .store
-                .list_agent_messages(&agent_id, None, 0, 100)?
-                .into_iter()
-                .find(|message| message.client_message_id.ends_with(&recipient_key));
+                .get_agent_message_by_client_id(&agent_id, &expected_client_message_id)?;
             if let Some(message) = already_accepted {
+                let matches_request = message.sender_session_id.as_ref() == Some(sender_session)
+                    && message.text == text
+                    && message.message_kind.as_deref() == Some(kind)
+                    && message.correlation_id.as_deref() == correlation_id
+                    && message.message_team_id.as_ref() == Some(team_id)
+                    && message.wake_requested == (delivery == "wake");
+                if !matches_request {
+                    outcomes.push(serde_json::json!({
+                        "agent_id": agent_id,
+                        "accepted": false,
+                        "error": "agent message idempotency key conflict"
+                    }));
+                    continue;
+                }
                 outcomes.push(serde_json::json!({
                     "agent_id": agent_id, "accepted": true, "message_id": message.id, "status": message.status
                 }));
                 continue;
             }
-            let result = self.send_structured_agent_message(
+            let result = self.send_structured_agent_message_with_team(
                 sender_session,
                 &agent_id,
                 &recipient_key,
@@ -143,6 +170,7 @@ impl Runtime {
                 delivery,
                 options,
                 &CancelToken::new(),
+                Some(team_id),
             );
             outcomes.push(match result {
                 Ok(message) => serde_json::json!({

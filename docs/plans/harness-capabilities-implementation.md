@@ -115,3 +115,22 @@
   - `node --test web/*.test.js`：21/22 通过；`permissions.test.js` 因并行修改中的 Web 权限默认值和 `/auto off` 语义变更而失败（期望 `default`，实际 `auto`），本任务未改动 Web 文件。
   - 本任务相关 9 个文件 `git diff --check` 通过。
 - 未完成边界：权限记忆的独立评审尚未批准；durable worker 跨重启 at-least-once 仍待 ADR 批准；多 Agent 并行 worker crash/恢复已由 Storage/Runtime/Server 回归覆盖，但跨 CLI/TUI/Web 完整 UI E2E 尚未系统验收；TUI 默认 ignored PTY 测试因当前 TUI 编译阻断未运行。
+
+## 补充验收记录（2026-12-17）
+
+- Agent 消息可见性与授权收尾：普通单播只允许 parent-child 与 same-parent sibling，共享 active team 不隐式扩大普通单播 scope；显式 team 发送和 team broadcast 生成 `message_team_id`。team-tagged 消息在相关双方 dispatch 结束后从列表、read、respond 撤权，独立 sibling 普通消息保留。非目标 parent 的 team owner session 现在纳入 API 与 Runtime 可见范围，owner leader broadcast 保留 `sender_agent_id=None`，当前不支持 owner leader correlated response。
+- 广播幂等按 `agent-message:{sender_session}:{recipient_key}` 逐收件人生成，重放复用原消息且不重复创建 queued event；`wake`、`team`、`sender_agent`、`kind`、`correlation_id` 或正文不一致时返回逐收件人冲突，单收件人 key 超过 256 字节时仅该收件人失败。
+- MCP 禁用服务器保留在 status 列表，返回 `enabled=false`、`connected=false`、counts 为 0、`error=null`（有效配置时），不启动 stdio，不进入工具声明、catalog、policy 或 server names，直接调用返回 disabled 错误。
+- 文档已同步 `docs/architecture/agent-messages.md`、`docs/architecture/mcp.md`、`docs/protocols/local-api.md` 与 `docs/protocols/openapi.yaml`。PyYAML 解析通过，OpenAPI 为 39 个 path、37 个 schema。
+- 本轮实际执行并通过：
+  - `cargo test -p blora-storage agent_message_idempotency_rejects_changed_routing_fields -- --nocapture`：1 项通过。
+  - `cargo test -p blora-runtime owner_leader_broadcast_is_team_scoped_and_revoked_after_dispatch -- --nocapture`：1 项通过。
+  - `cargo test -p blora-runtime same_workspace_paths_accept_parent_child_message -- --nocapture`：1 项通过。
+  - `cargo test -p blora-server owner_leader_messages_are_listed_for_non_parent_owner_until_dispatch_ends -- --nocapture`：1 项通过。
+  - `cargo test -p blora-server agents_api:: -- --nocapture`：10 项通过。
+  - `cargo test -p blora-storage`：单元 79 项、store contract 集成 2 项通过。
+  - `cargo test -p blora-runtime`：单元 267 项、`tool_services` 集成 5 项、`web_defaults` 集成 1 项通过。
+  - `cargo test -p blora-server`：137 项通过。
+  - `cargo check -p blora-storage -p blora-runtime -p blora-server` 通过。
+  - 本任务代码文件 `rustfmt --edition 2024 --check` 通过；本任务文件 `git diff --check` 通过。
+- 本轮未执行全 workspace check、CLI/TUI/Web 全量测试或 TUI ignored PTY 测试；并行修改中的 TUI/Web 文件不在本任务提交范围内。

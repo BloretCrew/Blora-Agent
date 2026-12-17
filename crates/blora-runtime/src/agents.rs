@@ -37,15 +37,6 @@ pub(crate) enum AgentMessageRelationship {
     None,
 }
 
-impl AgentMessageRelationship {
-    fn team_id(&self) -> Option<&blora_types::TeamId> {
-        match self {
-            Self::Team(team_id) => Some(team_id),
-            _ => None,
-        }
-    }
-}
-
 pub(crate) fn format_agent_message_text(
     sender_session: &SessionId,
     text: impl AsRef<str>,
@@ -1534,6 +1525,34 @@ impl Runtime {
         options: &RunOptions,
         _cancel: &CancelToken,
     ) -> Result<blora_storage::InboxItem> {
+        self.send_structured_agent_message_with_team(
+            sender_session,
+            target_agent,
+            key,
+            kind,
+            correlation_id,
+            text,
+            delivery,
+            options,
+            _cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_structured_agent_message_with_team(
+        &self,
+        sender_session: &SessionId,
+        target_agent: &AgentId,
+        key: &str,
+        kind: &str,
+        correlation_id: Option<&str>,
+        text: &str,
+        delivery: &str,
+        options: &RunOptions,
+        _cancel: &CancelToken,
+        explicit_team: Option<&blora_types::TeamId>,
+    ) -> Result<blora_storage::InboxItem> {
         if kind.is_empty()
             || kind.len() > 64
             || kind.chars().any(|character| character.is_control())
@@ -1599,24 +1618,57 @@ impl Runtime {
                 ));
             }
         }
-        let relationship = self.agent_message_authorization(sender_session, &target)?;
-        if relationship == AgentMessageRelationship::None {
+        let team = if let Some(team_id) = explicit_team {
             let target_workspace = self.session_workspace_path(&target.child_session_id)?;
             if !same_workspace(&sender_workspace, &target_workspace) {
                 return Err(BloraError::Policy(
                     "agent messages require the same workspace".to_owned(),
                 ));
             }
-            if sender_session == &target.child_session_id {
+            let team = self
+                .store
+                .get_team(team_id)?
+                .ok_or_else(|| BloraError::Policy(format!("unknown team: {team_id}")))?;
+            if !same_workspace(&sender_workspace, &team.workspace_path) {
                 return Err(BloraError::Policy(
-                    "an agent cannot send a message to itself".to_owned(),
+                    "team broadcast requires a leader session in the team's workspace".to_owned(),
                 ));
             }
-            return Err(BloraError::Policy(
-                "sender and target are not linked subagents or members of the same team".to_owned(),
-            ));
-        }
-        let team = relationship.team_id().cloned();
+            let sender_is_owner =
+                sender_agent.is_none() && team.owner_session_id.as_ref() == Some(sender_session);
+            let sender_is_active_agent = match sender_agent.as_ref() {
+                Some(sender) => self.store.agent_is_active_in_team(team_id, &sender.id)?,
+                None => false,
+            };
+            if (!sender_is_owner && !sender_is_active_agent)
+                || !self.store.agent_is_active_in_team(team_id, &target.id)?
+            {
+                return Err(BloraError::Policy(
+                    "team messages require the sender and target to be active team members or the team owner".to_owned(),
+                ));
+            }
+            Some(team_id.clone())
+        } else {
+            let relationship =
+                self.ordinary_agent_message_authorization(sender_session, &target)?;
+            if relationship == AgentMessageRelationship::None {
+                let target_workspace = self.session_workspace_path(&target.child_session_id)?;
+                if !same_workspace(&sender_workspace, &target_workspace) {
+                    return Err(BloraError::Policy(
+                        "agent messages require the same workspace".to_owned(),
+                    ));
+                }
+                if sender_session == &target.child_session_id {
+                    return Err(BloraError::Policy(
+                        "an agent cannot send a message to itself".to_owned(),
+                    ));
+                }
+                return Err(BloraError::Policy(
+                    "ordinary agent messages require a parent-child or same-parent sibling relationship; use team broadcast or explicit team messaging for team members".to_owned(),
+                ));
+            }
+            None
+        };
         if matches!(
             target.status.as_str(),
             "failed" | "cancelled" | "interrupted" | "archived"
@@ -1805,6 +1857,35 @@ impl Runtime {
         Ok(AgentMessageRelationship::None)
     }
 
+    fn ordinary_agent_message_authorization(
+        &self,
+        sender_session: &SessionId,
+        target: &blora_storage::AgentRecord,
+    ) -> Result<AgentMessageRelationship> {
+        let Some(sender_workspace) = self.session_workspace_path(sender_session).ok() else {
+            return Ok(AgentMessageRelationship::None);
+        };
+        let target_workspace = self.session_workspace_path(&target.child_session_id)?;
+        if !same_workspace(&sender_workspace, &target_workspace) {
+            return Ok(AgentMessageRelationship::None);
+        }
+        if sender_session == &target.child_session_id {
+            return Ok(AgentMessageRelationship::None);
+        }
+        if sender_session == &target.parent_session_id {
+            return Ok(AgentMessageRelationship::ParentChild);
+        }
+        let sender_agent = self.store.agent_for_child_session(sender_session)?;
+        if let Some(sender_agent) = sender_agent.as_ref() {
+            if sender_agent.id != target.id
+                && sender_agent.parent_session_id == target.parent_session_id
+            {
+                return Ok(AgentMessageRelationship::Sibling);
+            }
+        }
+        Ok(AgentMessageRelationship::None)
+    }
+
     pub(crate) fn shared_active_team(
         &self,
         workspace: &str,
@@ -1866,11 +1947,50 @@ impl Runtime {
                 }
             }
         }
+        let target = self.store.get_agent(agent_id)?;
+        let workspace = self.session_workspace_path(&target.child_session_id)?;
+        let workspace_teams = self
+            .store
+            .team_agent_ids(&canonical_workspace(&workspace))?;
+        for (team_id, member) in workspace_teams {
+            if member != *agent_id || !self.store.agent_is_active_in_team(&team_id, agent_id)? {
+                continue;
+            }
+            let Some(team) = self.store.get_team(&team_id)? else {
+                continue;
+            };
+            if team
+                .owner_session_id
+                .as_ref()
+                .is_some_and(|owner| sessions.contains(owner))
+            {
+                team_ids.push(team_id);
+            }
+        }
         visible_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         visible_sessions.dedup();
         team_ids.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         team_ids.dedup();
         Ok((visible_sessions, team_ids))
+    }
+
+    fn agent_session_visibility_scope(
+        &self,
+        agent_id: &AgentId,
+        session_id: &SessionId,
+    ) -> Result<(Vec<SessionId>, Vec<blora_types::TeamId>)> {
+        let Some((visible_session, _)) =
+            self.agent_message_visible_for_sender_session(agent_id, session_id)?
+        else {
+            return self.agent_message_visibility_scope(agent_id, std::slice::from_ref(session_id));
+        };
+        let target = self.store.get_agent(agent_id)?;
+        let sessions = [
+            visible_session,
+            target.parent_session_id,
+            target.child_session_id,
+        ];
+        self.agent_message_visibility_scope(agent_id, &sessions)
     }
 
     pub fn agent_messages(
@@ -1918,20 +2038,25 @@ impl Runtime {
                 active_teams.push(team.clone());
             }
         }
-        if let (Some(team_id), Some(sender_session), Some(sender_agent)) = (
+        if let (Some(team_id), Some(_sender_session), Some(sender_agent)) = (
             message.message_team_id.as_ref(),
             message.sender_session_id.as_ref(),
             message.sender_agent_id.as_ref(),
         ) {
-            let relationship = self.agent_message_authorization(sender_session, &agent)?;
             let sender_still_active = self.store.agent_is_active_in_team(team_id, sender_agent)?;
             let target_still_active = self.store.agent_is_active_in_team(team_id, agent_id)?;
-            if !active_teams.contains(team_id)
-                || !sender_still_active
-                || !target_still_active
-                || matches!(relationship, AgentMessageRelationship::None)
-                || relationship.team_id() != Some(team_id)
-            {
+            if !active_teams.contains(team_id) || !sender_still_active || !target_still_active {
+                return Ok(false);
+            }
+        } else if let (Some(team_id), Some(sender_session)) = (
+            message.message_team_id.as_ref(),
+            message.sender_session_id.as_ref(),
+        ) {
+            let team = self.store.get_team(team_id)?;
+            let sender_is_owner = message.sender_agent_id.is_none()
+                && team.and_then(|team| team.owner_session_id).as_ref() == Some(sender_session);
+            let target_still_active = self.store.agent_is_active_in_team(team_id, agent_id)?;
+            if !active_teams.contains(team_id) || !sender_is_owner || !target_still_active {
                 return Ok(false);
             }
         }
@@ -1967,16 +2092,27 @@ impl Runtime {
                     "response agent does not match the request recipient".to_owned(),
                 ));
             }
-            if let (Some(team_id), Some(sender_session), Some(sender_agent)) = (
+            if let (Some(team_id), Some(_sender_session), Some(sender_agent)) = (
                 message.message_team_id.as_ref(),
                 message.sender_session_id.as_ref(),
                 message.sender_agent_id.as_ref(),
             ) {
-                let relationship = self.agent_message_authorization(sender_session, &agent)?;
-                if relationship.team_id() != Some(team_id)
-                    || !self.store.agent_is_active_in_team(team_id, sender_agent)?
+                if !self.store.agent_is_active_in_team(team_id, sender_agent)?
                     || !self.store.agent_is_active_in_team(team_id, responder)?
                 {
+                    return Err(BloraError::Policy(
+                        "team dispatch ended before the response was accepted".to_owned(),
+                    ));
+                }
+            } else if let (Some(team_id), Some(sender_session), None) = (
+                message.message_team_id.as_ref(),
+                message.sender_session_id.as_ref(),
+                message.sender_agent_id.as_ref(),
+            ) {
+                let team = self.store.get_team(team_id)?;
+                let sender_is_owner =
+                    team.and_then(|team| team.owner_session_id).as_ref() == Some(sender_session);
+                if !sender_is_owner || !self.store.agent_is_active_in_team(team_id, responder)? {
                     return Err(BloraError::Policy(
                         "team dispatch ended before the response was accepted".to_owned(),
                     ));
@@ -2088,21 +2224,10 @@ impl Runtime {
                 "unsupported agent message status".to_owned(),
             ));
         }
-        let Some((visible_session, team)) =
-            self.agent_message_visible_for_sender_session(agent_id, session_id)?
-        else {
+        let (sessions, active_teams) = self.agent_session_visibility_scope(agent_id, session_id)?;
+        if sessions.is_empty() && active_teams.is_empty() {
             return Ok(Vec::new());
-        };
-        let target = self.store.get_agent(agent_id)?;
-        let sessions = [
-            visible_session,
-            target.parent_session_id,
-            target.child_session_id,
-        ];
-        let active_teams = match team.as_ref() {
-            Some(team) => vec![team.clone()],
-            None => Vec::new(),
-        };
+        }
         self.store.list_visible_agent_messages(
             agent_id,
             &sessions,
@@ -3571,17 +3696,34 @@ mod tests {
             .store
             .record_team_task_dispatch(&sender_task, &unrelated_sender)
             .unwrap();
-        runtime
-            .send_agent_message(
+        let team_message = runtime
+            .send_structured_agent_message_with_team(
                 &unrelated_child_session,
                 &child.id,
                 "path-alias",
+                "text",
+                None,
                 "equivalent workspace path",
                 "queue",
                 &RunOptions::default(),
                 &CancelToken::new(),
+                Some(&alias_team),
             )
             .unwrap();
+        assert_eq!(team_message.message_team_id.as_ref(), Some(&alias_team));
+        assert!(
+            runtime
+                .send_agent_message(
+                    &unrelated_child_session,
+                    &child.id,
+                    "ordinary-team-only",
+                    "ordinary unicast requires a direct relationship",
+                    "queue",
+                    &RunOptions::default(),
+                    &CancelToken::new(),
+                )
+                .is_err()
+        );
         runtime
             .store
             .set_team_task_status(&sender_task, "review", None, None, None, None)
@@ -3592,14 +3734,17 @@ mod tests {
             .unwrap();
         assert!(
             runtime
-                .send_agent_message(
+                .send_structured_agent_message_with_team(
                     &unrelated_child_session,
                     &child.id,
                     "inactive-sender",
+                    "text",
+                    None,
                     "must be rejected",
                     "queue",
                     &RunOptions::default(),
                     &CancelToken::new(),
+                    Some(&alias_team),
                 )
                 .is_err()
         );
@@ -3639,27 +3784,54 @@ mod tests {
 
         let options = RunOptions::default();
         let cancel = CancelToken::new();
-        let queued = runtime
+
+        // Ordinary unicast between same-parent siblings remains relationship-scoped
+        // even when both agents are also active team members.
+        let sibling_message = runtime
             .send_agent_message(
                 &sender.child_session_id,
                 &target.id,
-                "team-message-before-revoke",
-                "visible while both dispatches are active",
+                "sibling-message-before-revoke",
+                "sibling relationship does not inherit team scope",
                 "queue",
                 &options,
                 &cancel,
             )
             .unwrap();
-        assert_eq!(queued.message_team_id.as_ref(), Some(&team));
+        assert!(sibling_message.message_team_id.is_none());
         runtime
-            .record_agent_message_delivered(queued.id, &sender.child_session_id, &target.id)
+            .record_agent_message_delivered(
+                sibling_message.id,
+                &sender.child_session_id,
+                &target.id,
+            )
+            .unwrap();
+
+        // Explicit team sends are team-tagged and require both dispatches to stay active.
+        let team_message = runtime
+            .send_structured_agent_message_with_team(
+                &sender.child_session_id,
+                &target.id,
+                "team-message-before-revoke",
+                "text",
+                None,
+                "visible while both dispatches are active",
+                "queue",
+                &options,
+                &cancel,
+                Some(&team),
+            )
+            .unwrap();
+        assert_eq!(team_message.message_team_id.as_ref(), Some(&team));
+        runtime
+            .record_agent_message_delivered(team_message.id, &sender.child_session_id, &target.id)
             .unwrap();
         assert_eq!(
             runtime
                 .agent_messages_for_session(&target.id, &sender.child_session_id, None, 0, 10)
                 .unwrap()
                 .len(),
-            1
+            2
         );
 
         runtime
@@ -3670,23 +3842,38 @@ mod tests {
             .store
             .set_team_task_status(&sender_task, "done", None, None, None, None)
             .unwrap();
+        let visible_after_team_revoke = runtime
+            .agent_messages_for_session(&target.id, &sender.child_session_id, None, 0, 10)
+            .unwrap();
+        assert_eq!(visible_after_team_revoke.len(), 1);
+        assert_eq!(visible_after_team_revoke[0].id, sibling_message.id);
+        assert!(
+            !visible_after_team_revoke
+                .iter()
+                .any(|message| message.id == team_message.id)
+        );
         assert!(
             runtime
-                .visible_agent_messages(
-                    &target.id,
-                    &[],
-                    std::slice::from_ref(&team),
-                    None,
-                    0,
-                    10,
-                    None
-                )
+                .mark_agent_message_read(&target.id, sibling_message.id)
                 .unwrap()
-                .is_empty()
         );
+        assert!(
+            !runtime
+                .mark_agent_message_read(&target.id, team_message.id)
+                .unwrap()
+        );
+        assert_eq!(
+            runtime
+                .get_agent_message(team_message.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "delivered"
+        );
+
         // Sibling authorization is independent of team dispatch. Once the
         // team dispatch ends, a new message is still allowed as a sibling.
-        let sibling_message = runtime
+        let sibling_after_team = runtime
             .send_agent_message(
                 &sender.child_session_id,
                 &target.id,
@@ -3697,7 +3884,7 @@ mod tests {
                 &cancel,
             )
             .unwrap();
-        assert!(sibling_message.message_team_id.is_none());
+        assert!(sibling_after_team.message_team_id.is_none());
         let visible = runtime
             .agent_messages_for_session(&target.id, &sender.child_session_id, None, 0, 10)
             .unwrap();
@@ -3707,7 +3894,12 @@ mod tests {
                 .iter()
                 .any(|message| message.id == sibling_message.id)
         );
-        assert!(visible.iter().any(|message| message.id == queued.id));
+        assert!(
+            visible
+                .iter()
+                .any(|message| message.id == sibling_after_team.id)
+        );
+        assert!(!visible.iter().any(|message| message.id == team_message.id));
 
         // The direct sibling endpoint remains available even when the target's
         // team dispatch ends. Team broadcasts only address active dispatches.
@@ -3737,6 +3929,451 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn terminal_sender_cannot_send_agent_message() {
+        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+        let parent = runtime
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: workspace_path.clone(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let target = insert_message_test_agent(&runtime, &parent, &workspace_path, "running");
+
+        for status in ["completed", "failed"] {
+            let sender = insert_message_test_agent(&runtime, &parent, &workspace_path, status);
+            let error = runtime
+                .send_agent_message(
+                    &sender.child_session_id,
+                    &target.id,
+                    &format!("terminal-sender-{status}"),
+                    "terminal senders cannot send",
+                    "queue",
+                    &RunOptions::default(),
+                    &CancelToken::new(),
+                )
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("only a running agent may send messages"),
+                "{status}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_leader_broadcast_is_team_scoped_and_revoked_after_dispatch() {
+        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+        let owner = runtime
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: workspace_path.clone(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let target = insert_message_test_agent(&runtime, &owner, &workspace_path, "running");
+        let team = blora_types::TeamId::generate();
+        let now = Utc::now();
+        runtime
+            .store
+            .insert_team(&blora_storage::TeamRecord {
+                owner_session_id: Some(owner.clone()),
+                id: team.clone(),
+                workspace_path: workspace_path.clone(),
+                name: "owner leader broadcast".to_owned(),
+                description: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let task = insert_message_test_team_task(&runtime, &team, &target, now);
+
+        let first = runtime
+            .broadcast_team_message(
+                &team,
+                &owner,
+                "owner-broadcast-1",
+                "task",
+                Some("owner-correlation-1"),
+                "first owner instruction",
+                "queue",
+                &RunOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["accepted"], true);
+        let first_id = first[0]["message_id"].as_i64().unwrap();
+        let first_message = runtime.get_agent_message(first_id).unwrap().unwrap();
+        assert_eq!(first_message.sender_session_id.as_ref(), Some(&owner));
+        assert!(first_message.sender_agent_id.is_none());
+        assert_eq!(first_message.message_team_id.as_ref(), Some(&team));
+        assert_eq!(
+            first_message.client_message_id,
+            format!("agent-message:{owner}:owner-broadcast-1:{}", target.id)
+        );
+        let independent_owner = runtime
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: workspace_path.clone(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let owner_managed_team = blora_types::TeamId::generate();
+        runtime
+            .store
+            .insert_team(&blora_storage::TeamRecord {
+                owner_session_id: Some(independent_owner.clone()),
+                id: owner_managed_team.clone(),
+                workspace_path: workspace_path.clone(),
+                name: "owner visibility separation".to_owned(),
+                description: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let owner_managed_target =
+            insert_message_test_agent(&runtime, &owner, &workspace_path, "running");
+        let owner_managed_task = insert_message_test_team_task(
+            &runtime,
+            &owner_managed_team,
+            &owner_managed_target,
+            now,
+        );
+        let owner_message = runtime
+            .broadcast_team_message(
+                &owner_managed_team,
+                &independent_owner,
+                "owner-visibility",
+                "text",
+                None,
+                "owner visibility instruction",
+                "queue",
+                &RunOptions::default(),
+            )
+            .unwrap();
+        let owner_message_id = owner_message[0]["message_id"].as_i64().unwrap();
+        runtime
+            .store
+            .record_agent_message_delivered(owner_message_id)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .agent_messages_for_session(
+                    &owner_managed_target.id,
+                    &independent_owner,
+                    None,
+                    0,
+                    10,
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            runtime
+                .agent_messages_for_session(&owner_managed_target.id, &owner, None, 0, 10,)
+                .unwrap()
+                .is_empty()
+        );
+        runtime
+            .store
+            .set_team_task_status(&owner_managed_task, "review", None, None, None, None)
+            .unwrap();
+        runtime
+            .store
+            .set_team_task_status(&owner_managed_task, "done", None, None, None, None)
+            .unwrap();
+        assert!(
+            runtime
+                .agent_messages_for_session(
+                    &owner_managed_target.id,
+                    &independent_owner,
+                    None,
+                    0,
+                    10,
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        let second = runtime
+            .broadcast_team_message(
+                &team,
+                &owner,
+                "owner-broadcast-2",
+                "task",
+                Some("owner-correlation-2"),
+                "second owner instruction",
+                "queue",
+                &RunOptions::default(),
+            )
+            .unwrap();
+        let second_id = second[0]["message_id"].as_i64().unwrap();
+        runtime
+            .record_agent_message_delivered(first_id, &owner, &target.id)
+            .unwrap();
+        runtime
+            .record_agent_message_delivered(second_id, &owner, &target.id)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .agent_messages_for_session(&target.id, &owner, None, 0, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            runtime
+                .mark_agent_message_read(&target.id, first_id)
+                .unwrap()
+        );
+        let response_error = runtime
+            .respond_to_agent_message(
+                &target.id,
+                second_id,
+                "owner-response",
+                Some("cannot respond to owner leader"),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            response_error
+                .to_string()
+                .contains("correlated responses require an agent sender"),
+            "{response_error}"
+        );
+        assert_eq!(
+            runtime
+                .get_agent_message(second_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "delivered"
+        );
+
+        runtime
+            .store
+            .set_team_task_status(&task, "review", None, None, None, None)
+            .unwrap();
+        runtime
+            .store
+            .set_team_task_status(&task, "done", None, None, None, None)
+            .unwrap();
+        assert!(
+            runtime
+                .agent_messages_for_session(&target.id, &owner, None, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !runtime
+                .mark_agent_message_read(&target.id, second_id)
+                .unwrap()
+        );
+        assert_eq!(
+            runtime
+                .get_agent_message(second_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "delivered"
+        );
+    }
+
+    #[test]
+    fn broadcast_is_idempotent_and_reports_per_recipient_conflicts() {
+        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+        let owner = runtime
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: workspace_path.clone(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let first_agent = insert_message_test_agent(&runtime, &owner, &workspace_path, "running");
+        let second_agent = insert_message_test_agent(&runtime, &owner, &workspace_path, "running");
+        let team = blora_types::TeamId::generate();
+        let now = Utc::now();
+        runtime
+            .store
+            .insert_team(&blora_storage::TeamRecord {
+                owner_session_id: Some(owner.clone()),
+                id: team.clone(),
+                workspace_path: workspace_path.clone(),
+                name: "broadcast idempotency".to_owned(),
+                description: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let first_task = insert_message_test_team_task(&runtime, &team, &first_agent, now);
+        let second_task = insert_message_test_team_task(&runtime, &team, &second_agent, now);
+        let agents = [&first_agent, &second_agent];
+
+        let initial = runtime
+            .broadcast_team_message(
+                &team,
+                &owner,
+                "broadcast-idem",
+                "status",
+                Some("broadcast-correlation"),
+                "initial body",
+                "queue",
+                &RunOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(initial.len(), 2);
+        let initial_ids = initial
+            .iter()
+            .map(|outcome| {
+                assert_eq!(outcome["accepted"], true);
+                outcome["message_id"].as_i64().unwrap()
+            })
+            .collect::<Vec<_>>();
+        for agent in agents {
+            let messages = runtime.agent_messages(&agent.id, None, 0, 10).unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(
+                messages[0].client_message_id,
+                format!("agent-message:{owner}:broadcast-idem:{}", agent.id)
+            );
+            assert_eq!(
+                runtime
+                    .events(&agent.child_session_id)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| event.event_type == "agent.message.queued")
+                    .count(),
+                1
+            );
+        }
+
+        let replay = runtime
+            .broadcast_team_message(
+                &team,
+                &owner,
+                "broadcast-idem",
+                "status",
+                Some("broadcast-correlation"),
+                "initial body",
+                "queue",
+                &RunOptions::default(),
+            )
+            .unwrap();
+        let replay_ids = replay
+            .iter()
+            .map(|outcome| outcome["message_id"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(replay_ids, initial_ids);
+        for agent in agents {
+            assert_eq!(
+                runtime
+                    .agent_messages(&agent.id, None, 0, 10)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        for (kind, correlation_id, body, delivery) in [
+            (
+                "status",
+                Some("broadcast-correlation"),
+                "changed body",
+                "queue",
+            ),
+            (
+                "task",
+                Some("broadcast-correlation"),
+                "initial body",
+                "queue",
+            ),
+            (
+                "status",
+                Some("changed-correlation"),
+                "initial body",
+                "queue",
+            ),
+            (
+                "status",
+                Some("broadcast-correlation"),
+                "initial body",
+                "wake",
+            ),
+        ] {
+            let conflict = runtime
+                .broadcast_team_message(
+                    &team,
+                    &owner,
+                    "broadcast-idem",
+                    kind,
+                    correlation_id,
+                    body,
+                    delivery,
+                    &RunOptions::default(),
+                )
+                .unwrap();
+            assert_eq!(conflict.len(), 2);
+            for outcome in conflict {
+                assert_eq!(outcome["accepted"], false);
+                assert_eq!(outcome["error"], "agent message idempotency key conflict");
+            }
+        }
+        for agent in agents {
+            assert_eq!(
+                runtime
+                    .agent_messages(&agent.id, None, 0, 10)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        let long_key = "k".repeat(255);
+        let too_long = runtime
+            .broadcast_team_message(
+                &team,
+                &owner,
+                &long_key,
+                "status",
+                None,
+                "per recipient key too long",
+                "queue",
+                &RunOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(too_long.len(), 2);
+        for outcome in too_long {
+            assert_eq!(outcome["accepted"], false);
+            assert_eq!(
+                outcome["error"],
+                "per-recipient message key must be 1..=256 bytes"
+            );
+        }
+        for agent in agents {
+            assert_eq!(
+                runtime
+                    .agent_messages(&agent.id, None, 0, 10)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        let _ = (first_task, second_task);
     }
 
     #[test]

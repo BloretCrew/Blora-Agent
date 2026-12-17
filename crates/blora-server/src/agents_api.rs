@@ -1375,10 +1375,31 @@ mod tests {
                     .agent_messages_for_session(&agent.id, &parent, None, 0, 10)
                     .unwrap()
                     .len(),
-                1,
+                0,
                 "parent-child relationship remains independently authorized"
             );
         }
+        let direct = runtime
+            .send_agent_message(
+                &parent,
+                &agents[0].id,
+                "direct-after-broadcast-revoke",
+                "direct parent-child message",
+                "queue",
+                &blora_runtime::RunOptions::default(),
+                &blora_types::CancelToken::new(),
+            )
+            .unwrap();
+        assert!(direct.message_team_id.is_none());
+        assert_eq!(
+            runtime
+                .agent_messages_for_session(&agents[0].id, &parent, None, 0, 10)
+                .unwrap()
+                .iter()
+                .map(|message| message.id)
+                .collect::<Vec<_>>(),
+            vec![direct.id]
+        );
         let revoked = router
             .oneshot(
                 Request::builder()
@@ -1406,6 +1427,200 @@ mod tests {
         )
         .unwrap();
         assert!(revoked["recipients"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn owner_leader_messages_are_listed_for_non_parent_owner_until_dispatch_ends() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let setup_store =
+            std::sync::Arc::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let runtime = std::sync::Arc::new(blora_runtime::Runtime::from_store(
+            setup_store.clone(),
+            blora_runtime::RuntimeConfig::legacy(),
+        ));
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_path = workspace.to_string_lossy().into_owned();
+        let parent = runtime
+            .create_session(blora_storage::CreateSession {
+                title: None,
+                workspace_path: workspace_path.clone(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let owner_session = runtime
+            .create_session(blora_storage::CreateSession {
+                title: None,
+                workspace_path: workspace_path.clone(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let (owner, token) = runtime.create_user("non-parent owner").unwrap();
+        runtime.set_session_user(&parent, &owner.id).unwrap();
+        runtime.set_session_user(&owner_session, &owner.id).unwrap();
+        let now = chrono::Utc::now();
+        let child = runtime
+            .create_session(blora_storage::CreateSession {
+                title: None,
+                workspace_path: workspace_path.clone(),
+                mode: blora_types::Mode::Code,
+                parent_session_id: Some(parent.clone()),
+            })
+            .unwrap();
+        let agent = blora_storage::AgentRecord {
+            id: blora_types::AgentId::generate(),
+            parent_session_id: parent.clone(),
+            child_session_id: child.clone(),
+            role: "worker".to_owned(),
+            depth: 1,
+            status: "running".to_owned(),
+            budget_turns: 1,
+            workspace_read_only: true,
+            summary: None,
+            summary_delivered: false,
+            owner_pid: Some(std::process::id()),
+            cancel_requested: false,
+            created_at: now,
+            updated_at: now,
+        };
+        setup_store.insert_agent(&agent).unwrap();
+        runtime.set_session_user(&child, &owner.id).unwrap();
+        let team_id = blora_types::TeamId::generate();
+        setup_store
+            .insert_team(&blora_storage::TeamRecord {
+                owner_session_id: Some(owner_session.clone()),
+                id: team_id.clone(),
+                workspace_path: workspace_path.clone(),
+                name: "Owner leader".to_owned(),
+                description: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let task_id = blora_types::TeamTaskId::generate();
+        setup_store
+            .insert_team_task(&blora_storage::TeamTaskRecord {
+                attempt: 0,
+                max_attempts: 3,
+                id: task_id.clone(),
+                team_id: team_id.clone(),
+                column_id: None,
+                title: "Keep worker active".to_owned(),
+                description: None,
+                status: "in_progress".to_owned(),
+                priority: 1,
+                assignee_agent_id: None,
+                depends_on_json: None,
+                blocked_reason: None,
+                review_state: None,
+                heartbeat_at: None,
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+                dispatch_agent_id: None,
+            })
+            .unwrap();
+        setup_store
+            .record_team_task_dispatch(&task_id, &agent.id)
+            .unwrap();
+        let mut state = message_test_state(runtime.clone(), workspace);
+        state.require_auth = true;
+        let router = crate::app(state);
+        let broadcast = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/teams/{team_id}/messages"))
+                    .header("host", "127.0.0.1")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sender_session_id": owner_session,
+                            "message": "owner leader update",
+                            "message_id": "owner-leader-broadcast",
+                            "kind": "status"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(broadcast.status(), axum::http::StatusCode::OK);
+        let broadcast: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(broadcast.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let message_id = broadcast["recipients"][0]["message_id"].as_i64().unwrap();
+        runtime
+            .record_agent_message_delivered(message_id, &owner_session, &agent.id)
+            .unwrap();
+
+        let list_messages = |sender_filter: Option<&str>| {
+            let uri = match sender_filter {
+                Some(sender) => format!(
+                    "/api/agents/{}/messages?after=0&limit=10&sender_session_id={sender}",
+                    agent.id
+                ),
+                None => format!("/api/agents/{}/messages?after=0&limit=10", agent.id),
+            };
+            Request::builder()
+                .uri(uri)
+                .header("host", "127.0.0.1")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        for sender_filter in [None, Some(owner_session.as_str())] {
+            let response = router
+                .clone()
+                .oneshot(list_messages(sender_filter))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let response: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(response["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(response["messages"][0]["id"], message_id);
+            assert_eq!(
+                response["messages"][0]["message_team_id"],
+                team_id.to_string()
+            );
+        }
+        setup_store
+            .set_team_task_status(&task_id, "review", None, None, None, None)
+            .unwrap();
+        setup_store
+            .set_team_task_status(&task_id, "done", None, None, None, None)
+            .unwrap();
+        for sender_filter in [None, Some(owner_session.as_str())] {
+            let response = router
+                .clone()
+                .oneshot(list_messages(sender_filter))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let response: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(response["messages"].as_array().unwrap().is_empty());
+        }
     }
 }
 
@@ -1714,6 +1929,29 @@ pub(super) async fn list_agent_messages(
             .into_iter()
             .map(|related| related.child_session_id),
     );
+    let agent_workspace = state
+        .runtime
+        .session_workspace_path(&agent.child_session_id)
+        .map_err(agent_error)?;
+    for (team_id, member) in state
+        .runtime
+        .team_agent_ids(&agent_workspace)
+        .map_err(agent_error)?
+    {
+        if member != agent_id
+            || !state
+                .runtime
+                .agent_is_active_in_team(&team_id, &agent_id)
+                .map_err(agent_error)?
+        {
+            continue;
+        }
+        if let Some(team) = state.runtime.get_team(&team_id).map_err(agent_error)?
+            && let Some(owner_session) = team.owner_session_id
+        {
+            authorized_sessions.push(owner_session);
+        }
+    }
     authorized_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     authorized_sessions.dedup();
     let limit = query.limit.clamp(1, 100);
@@ -1733,16 +1971,6 @@ pub(super) async fn list_agent_messages(
         .runtime
         .agent_message_visibility_scope(&agent_id, &owner_sessions)
         .map_err(agent_error)?;
-    if let Some(sender_session) = sender_session.as_ref()
-        && !visible_sessions.contains(sender_session)
-    {
-        return Ok(Json(json!({
-            "agent_id": agent.id,
-            "messages": [],
-            "next_after": null,
-            "has_more": false
-        })));
-    }
     let mut messages = state
         .runtime
         .visible_agent_messages(

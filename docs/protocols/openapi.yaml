@@ -188,6 +188,13 @@ paths:
   /api/agents/{id}/messages:
     get:
       summary: List visible durable agent messages
+      description: >-
+        Returns messages visible to the authenticated caller after applying the
+        optional sender filter and pagination. Parent-child, same-parent
+        sibling, active team, and accessible owner-leader messages are included;
+        team-tagged messages are revoked when the relevant dispatch ends. An
+        accessible sender outside the visible scope returns an empty page,
+        while an inaccessible sender returns 403.
       parameters:
         - { in: path, name: id, required: true, schema: { type: string } }
         - in: query
@@ -208,6 +215,11 @@ paths:
         "403": { description: Access denied }
     post:
       summary: Send a durable point-to-point agent message
+      description: >-
+        Ordinary unicast accepts only parent-child and same-parent sibling
+        senders. Shared active team membership requires an explicit team send
+        or team broadcast. Idempotent retries require matching text, kind,
+        correlation, wake flag, team, and sender agent.
       parameters:
         - { in: path, name: id, required: true, schema: { type: string } }
       requestBody:
@@ -241,6 +253,9 @@ paths:
   /api/agents/{id}/messages/{message_id}/respond:
     post:
       summary: Record a correlated response for an agent message
+      description: >-
+        Requires an agent sender. Owner leader broadcasts (sender_agent_id null)
+        are not supported for correlated responses.
       parameters:
         - { in: path, name: id, required: true, schema: { type: string } }
         - { in: path, name: message_id, required: true, schema: { type: integer, format: int64 } }
@@ -261,6 +276,12 @@ paths:
   /api/teams/{id}/messages:
     post:
       summary: Broadcast a message to active team dispatches
+      description: >-
+        Broadcasts from the team owner session to active dispatches. Each
+        recipient message is team-tagged with sender_agent_id null. Per-recipient
+        idempotency keys are deterministic and limited to 1..=256 bytes; a
+        conflicting retry is reported on that recipient without requiring other
+        recipients to fail.
       parameters:
         - { in: path, name: id, required: true, schema: { type: string } }
       requestBody:
@@ -425,6 +446,11 @@ paths:
   /api/mcp/servers:
     get:
       summary: Configured MCP servers and aggregate tool count
+      description: >-
+        Includes disabled servers with enabled=false, connected=false, zero
+        counts, empty capability lists, and error=null when the configuration is
+        valid. Disabled servers are not connected and are excluded from tool
+        declarations, catalogs, policy, and server names.
       parameters:
         - { in: query, name: session, schema: { type: string } }
       responses:
@@ -583,6 +609,9 @@ components:
         timestamp: { type: string, format: date-time }
     InboxItem:
       type: object
+      description: >-
+        Durable agent message projection. Owner-leader team messages have
+        sender_agent_id=null and message_team_id set to the team ID.
       required:
         [id, mode, text, attachments, client_message_id, status, wake_requested,
          response_overdue]
@@ -618,6 +647,9 @@ components:
         has_more: { type: boolean }
     SendAgentMessageRequest:
       type: object
+      description: >-
+        Unicast is limited to parent-child and same-parent sibling relationships;
+        use team broadcast or explicit team messaging for team scope.
       required: [message, message_id]
       properties:
         sender_session_id: { type: string }
@@ -661,6 +693,9 @@ components:
         recorded: { type: boolean }
     BroadcastTeamMessageRequest:
       type: object
+      description: >-
+        The caller message_id is combined with the sender session and recipient
+        agent ID into a per-recipient key that must be 1..=256 bytes.
       required: [sender_session_id, message, message_id]
       properties:
         sender_session_id: { type: string }
@@ -824,6 +859,10 @@ components:
         queued: { type: boolean }
     McpServerStatus:
       type: object
+      description: >-
+        Disabled servers remain diagnosable with enabled=false, connected=false,
+        zero counts, empty lists, and error=null unless the configuration itself
+        is invalid.
       required:
         [name, transport, enabled, read_only, connected, tool_count, resource_count,
          prompt_count, tools, resources, prompts]
