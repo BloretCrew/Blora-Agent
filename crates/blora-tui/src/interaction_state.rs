@@ -119,6 +119,13 @@ pub(super) fn apply_escape_fallback(
 
 impl DrawerAnimation {
     pub(super) fn sync_frame(&mut self, sidebar: &mut view::SidebarState, now: Instant) {
+        if self.reduce_motion {
+            sidebar.set_drawer_progress(self.to);
+            if sidebar.drawer() != view::MobileDrawer::None && self.to == 0.0 {
+                apply_drawer_transition(sidebar, self, view::MobileDrawer::None, now);
+            }
+            return;
+        }
         sidebar.set_drawer_progress(self.value(now));
         if sidebar.drawer() != view::MobileDrawer::None && !self.active(now) && self.to == 0.0 {
             apply_drawer_transition(sidebar, self, view::MobileDrawer::None, now);
@@ -1055,7 +1062,11 @@ pub(super) fn apply_drawer_transition(
     now: Instant,
 ) {
     sidebar.set_drawer(drawer);
-    animation.set(f64::from(drawer != view::MobileDrawer::None), now);
+    let target = f64::from(drawer != view::MobileDrawer::None);
+    if animation.reduce_motion {
+        sidebar.set_drawer_progress(target);
+    }
+    animation.set(target, now);
 }
 
 pub(super) fn animate_drawer_close(animation: &mut DrawerAnimation, now: Instant) {
@@ -1422,9 +1433,21 @@ pub(super) struct DrawerAnimation {
     from: f64,
     pub(super) to: f64,
     started: Option<Instant>,
+    reduce_motion: bool,
 }
 
 impl DrawerAnimation {
+    pub(super) fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        if self.reduce_motion == reduce_motion {
+            return;
+        }
+        self.reduce_motion = reduce_motion;
+        if reduce_motion {
+            self.from = self.to;
+            self.started = None;
+        }
+    }
+
     pub(super) fn close_if_unavailable(
         &mut self,
         sidebar: &view::SidebarState,
@@ -1435,11 +1458,20 @@ impl DrawerAnimation {
         if !sidebar.close_unavailable_drawer(width, height) {
             return false;
         }
+        if self.reduce_motion {
+            sidebar.set_drawer_progress(0.0);
+        }
         self.set(0.0, now);
         true
     }
 
     pub(super) fn set(&mut self, target: f64, now: Instant) {
+        if self.reduce_motion {
+            self.from = target;
+            self.to = target;
+            self.started = None;
+            return;
+        }
         if self.to == target {
             return;
         }
@@ -1448,6 +1480,9 @@ impl DrawerAnimation {
         self.started = Some(now);
     }
     pub(super) fn value(&self, now: Instant) -> f64 {
+        if self.reduce_motion {
+            return self.to;
+        }
         let Some(started) = self.started else {
             return self.to;
         };
@@ -1458,9 +1493,11 @@ impl DrawerAnimation {
         self.from + (self.to - self.from) * eased
     }
     pub(super) fn active(&self, now: Instant) -> bool {
-        self.started.is_some_and(|at| {
-            now.saturating_duration_since(at) < DRAWER_ANIMATION_DURATION && self.from != self.to
-        })
+        !self.reduce_motion
+            && self.started.is_some_and(|at| {
+                now.saturating_duration_since(at) < DRAWER_ANIMATION_DURATION
+                    && self.from != self.to
+            })
     }
 }
 
@@ -1602,6 +1639,35 @@ mod drawer_animation_tests {
         );
         assert_eq!(sidebar.drawer(), MobileDrawer::None);
         assert_eq!(animation.to, 0.0);
+    }
+
+    #[test]
+    fn reduce_motion_settles_open_and_close_immediately() {
+        let now = Instant::now();
+        let mut sidebar = SidebarState::default();
+        let mut animation = DrawerAnimation::default();
+        animation.set_reduce_motion(true);
+
+        apply_drawer_transition(&mut sidebar, &mut animation, MobileDrawer::Left, now);
+        assert_eq!(sidebar.drawer(), MobileDrawer::Left);
+        assert_eq!(sidebar.drawer_progress(), 1.0);
+        assert_eq!(animation.to, 1.0);
+        assert!(!animation.active(now));
+
+        animate_drawer_close(&mut animation, now);
+        assert_eq!(animation.to, 0.0);
+        assert!(!animation.active(now));
+        animation.sync_frame(&mut sidebar, now);
+        assert_eq!(sidebar.drawer(), MobileDrawer::None);
+        assert_eq!(sidebar.drawer_progress(), 0.0);
+
+        apply_drawer_transition(&mut sidebar, &mut animation, MobileDrawer::Right, now);
+        assert_eq!(sidebar.drawer(), MobileDrawer::Right);
+        assert_eq!(sidebar.drawer_progress(), 1.0);
+        animation.close_if_unavailable(&sidebar, 124, 18, now);
+        assert_eq!(sidebar.drawer(), MobileDrawer::None);
+        assert_eq!(sidebar.drawer_progress(), 0.0);
+        assert!(!animation.active(now));
     }
 }
 

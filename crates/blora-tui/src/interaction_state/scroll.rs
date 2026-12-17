@@ -25,9 +25,20 @@ pub struct ScrollAnimation {
     from: usize,
     pub to: usize,
     started: Option<Instant>,
+    reduce_motion: bool,
 }
 
 impl ScrollAnimation {
+    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        if self.reduce_motion == reduce_motion {
+            return;
+        }
+        self.reduce_motion = reduce_motion;
+        if reduce_motion {
+            self.from = self.to;
+        }
+    }
+
     pub fn apply(&mut self, current: usize, action: ScrollAction, now: Instant) -> usize {
         let target = match action {
             ScrollAction::Nudge(delta) => current.saturating_add_signed(delta),
@@ -39,12 +50,25 @@ impl ScrollAnimation {
     }
 
     pub fn set_target(&mut self, current: usize, target: usize, now: Instant) {
+        if self.reduce_motion {
+            self.from = target;
+            self.to = target;
+            self.started = Some(now);
+            return;
+        }
         self.from = self.value(current, now);
         self.to = target;
         self.started = Some(now);
     }
 
     pub fn value(&self, fallback: usize, now: Instant) -> usize {
+        if self.reduce_motion {
+            return if self.started.is_some() {
+                self.to
+            } else {
+                fallback
+            };
+        }
         let Some(started) = self.started else {
             return fallback;
         };
@@ -58,10 +82,11 @@ impl ScrollAnimation {
     }
 
     pub fn active(&self, now: Instant) -> bool {
-        self.started.is_some_and(|started| {
-            now.saturating_duration_since(started) < SCROLL_ANIMATION_DURATION
-                && self.from != self.to
-        })
+        !self.reduce_motion
+            && self.started.is_some_and(|started| {
+                now.saturating_duration_since(started) < SCROLL_ANIMATION_DURATION
+                    && self.from != self.to
+            })
     }
 }
 
@@ -121,6 +146,26 @@ mod tests {
             usize::MAX / 4
         );
         assert_eq!(animation.apply(10, ScrollAction::JumpToBottom, now), 0);
+    }
+
+    #[test]
+    fn reduce_motion_snaps_scroll_to_target_without_animating() {
+        let now = Instant::now();
+        let mut animation = ScrollAnimation::default();
+        animation.set_reduce_motion(true);
+        assert_eq!(animation.value(7, now), 7);
+        assert_eq!(animation.apply(5, ScrollAction::Nudge(3), now), 8);
+        assert_eq!(animation.to, 8);
+        assert_eq!(animation.value(0, now), 8);
+        assert!(!animation.active(now));
+
+        animation.set_target(8, 0, now);
+        assert_eq!(animation.value(8, now), 0);
+        assert!(!animation.active(now));
+
+        animation.set_reduce_motion(false);
+        assert_eq!(animation.value(99, now), 0);
+        assert!(!animation.active(now));
     }
 
     #[test]

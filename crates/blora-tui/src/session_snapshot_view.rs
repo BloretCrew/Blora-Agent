@@ -175,17 +175,6 @@ impl SessionDisplaySnapshot {
         (lines, blocks)
     }
 
-    pub(crate) fn transcript_ratatui_lines_with_reveal(
-        &self,
-        width: usize,
-        theme: &Theme,
-        reveal: &mut crate::view::RevealState,
-        reduce_motion: bool,
-    ) -> Vec<Line<'static>> {
-        self.transcript_lines_and_metadata(width, theme, Some((reveal, reduce_motion)))
-            .0
-    }
-
     pub(crate) fn transcript_lines_with_reveal_metadata(
         &self,
         width: usize,

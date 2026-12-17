@@ -32,6 +32,7 @@ pub(crate) struct ContentAnimation {
 }
 
 impl ContentAnimation {
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.area = None;
         self.raw.clear();

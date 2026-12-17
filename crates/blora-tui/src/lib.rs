@@ -585,6 +585,7 @@ fn run_main(
                 &mut git_jobs,
             );
             let animation_now = Instant::now();
+            scroll_animation.set_reduce_motion(reduce_motion);
             let presentation =
                 frame_coordinator::presentation(frame_coordinator::PresentationInput {
                     model_override: &model_override,
@@ -612,6 +613,7 @@ fn run_main(
                 &mut dialog_visuals,
                 &dialog_stack,
                 animation_now,
+                reduce_motion,
             );
             let animating = dialog_visuals.active(animation_now)
                 || scroll_animation.active(animation_now)

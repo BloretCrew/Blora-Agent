@@ -129,6 +129,7 @@ impl TranscriptCache {
         self.rebuilds += 1;
     }
 
+    #[cfg(test)]
     pub(crate) fn render_in(
         &mut self,
         frame: &mut Frame<'_>,
@@ -416,6 +417,7 @@ impl RevealState {
         self.reduced_motion_baseline = false;
     }
 
+    #[cfg(test)]
     pub(crate) fn reset_session(&mut self, session_id: &str) {
         self.reset_at(session_id, Instant::now());
     }
@@ -443,6 +445,7 @@ impl RevealState {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn counts_at(
         &self,
         session_id: &str,
@@ -589,6 +592,7 @@ impl RevealState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reset_and_advance(
         &mut self,
         session_id: &str,
@@ -613,6 +617,7 @@ impl RevealState {
         session_id: &str,
         blocks: &[AssistantBlock],
         live_started: Option<Instant>,
+        reduce_motion: bool,
     ) {
         if self.session_id != session_id {
             self.reset_at(session_id, live_started.unwrap_or_else(Instant::now));
@@ -620,10 +625,11 @@ impl RevealState {
         self.entries.clear();
         self.seen.clear();
         self.baseline_pending = false;
-        self.reduced_motion_baseline = false;
+        self.reduced_motion_baseline = reduce_motion;
         for block in blocks {
             self.seen.insert(block.key.clone());
-            if block.live
+            if !reduce_motion
+                && block.live
                 && let Some(started) = live_started
                 && block_grapheme_count(block) > 0
             {
@@ -1902,6 +1908,35 @@ mod tests {
         assert!(state.entries.is_empty());
         assert_eq!(
             state.counts("ses", std::slice::from_ref(&block), start, true),
+            vec![None]
+        );
+    }
+
+    #[test]
+    fn reduce_motion_rebase_suppresses_live_reveal_until_motion_returns() {
+        let start = std::time::Instant::now();
+        let mut state = RevealState::new();
+        let mut block = AssistantBlock {
+            start_line: 0,
+            body_start_line: 1,
+            end_line: 2,
+            text: "abcd".to_owned(),
+            key: "live:ses".to_owned(),
+            live: true,
+            body_column: 2,
+        };
+        state.rebase_at("ses", std::slice::from_ref(&block), Some(start), true);
+        assert!(!state.reveal_active(start));
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), start, true),
+            vec![None]
+        );
+
+        let next = start + std::time::Duration::from_millis(24);
+        block.text.push_str("e");
+        state.advance("ses", std::slice::from_ref(&block), next, false);
+        assert_eq!(
+            state.counts("ses", std::slice::from_ref(&block), next, false),
             vec![None]
         );
     }

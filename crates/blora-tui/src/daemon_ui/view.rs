@@ -46,10 +46,6 @@ pub(super) struct DaemonViewState<'a> {
     pub message: &'a str,
 }
 
-pub(super) fn draw_page(frame: &mut ratatui::Frame<'_>, state: &DaemonViewState<'_>) {
-    draw_page_with_content(frame, state, None, false, std::time::Instant::now());
-}
-
 pub(super) fn draw_page_with_content(
     frame: &mut ratatui::Frame<'_>,
     state: &DaemonViewState<'_>,
@@ -254,7 +250,7 @@ mod tests {
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| {
-                draw_page(
+                draw_page_with_content(
                     frame,
                     &DaemonViewState {
                         selected: 0,
@@ -285,19 +281,15 @@ mod tests {
                         prompt: "",
                         message: "empty",
                     },
+                    None,
+                    false,
+                    std::time::Instant::now(),
                 );
             })
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         assert!(buffer.content().iter().any(|cell| cell.symbol() == "e"));
     }
-}
-
-pub(super) fn session_projection_lines(
-    snapshot: &SessionSnapshot,
-    width: usize,
-) -> Vec<Line<'static>> {
-    session_projection_lines_with_state(snapshot, width, None, false).0
 }
 
 pub(super) fn session_projection_transcript(

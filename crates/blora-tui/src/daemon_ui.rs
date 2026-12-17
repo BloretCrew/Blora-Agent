@@ -108,7 +108,7 @@ fn terminal_width(terminal: &Terminal<CrosstermBackend<std::io::Stdout>>) -> usi
 #[cfg(test)]
 mod tests {
     use super::state::pending_input_fields;
-    use super::view::session_projection_lines;
+    use super::view::session_projection_transcript;
     use super::*;
     use serde_json::Value;
 
@@ -170,7 +170,8 @@ mod tests {
                 }
             ]
         }));
-        let lines = session_projection_lines(&snapshot, 80)
+        let (projected, _) = session_projection_transcript(&snapshot, 80);
+        let lines = projected
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();

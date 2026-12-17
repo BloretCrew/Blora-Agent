@@ -18,6 +18,10 @@ pub(super) struct LiveAssistant {
     text: String,
 }
 
+fn text_prefix_compatible(left: &str, right: &str) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
 pub(super) struct EventFeed {
     pub(super) cursor: Option<(String, u64, std::time::Instant)>,
     pub(super) stream: Option<(String, Receiver<EventStreamMessage>)>,
@@ -150,27 +154,24 @@ impl EventFeed {
             self.reveal
                 .advance(&self.session_id, &self.transcript_blocks, now, true);
         }
-        if !self.base_blocks.is_empty() || self.live_assistant.is_some() {
+        if !self.base_lines.is_empty()
+            || !self.base_blocks.is_empty()
+            || self.live_assistant.is_some()
+        {
             self.rebuild_transcript(now);
         }
         true
     }
 
-    /// Merge a refreshed snapshot into an existing streamed transcript. When
-    /// the feed is already showing a transcript, keep the live baseline and
-    /// let subsequent SSE/history events supply new blocks so reveal progress
-    /// is not replaced by a full redraw. When empty, establish the snapshot as
-    /// a baseline (historical messages stay visible).
+    /// Merge a refreshed snapshot into the current transcript. Completed
+    /// assistant blocks that have not arrived through SSE/history yet are
+    /// appended without replacing existing blocks, so reveal progress and
+    /// non-transcript event rows remain intact.
     pub(super) fn merge_snapshot_transcript(&mut self, snapshot: &SessionSnapshot) {
         let session_id = snapshot.id.as_str();
-        if self.session_id == session_id
-            && (!self.base_lines.is_empty() || self.live_assistant.is_some())
-        {
-            return;
-        }
         let (mut lines, mut blocks) =
             super::view::session_projection_transcript(snapshot, self.layout_width.max(16));
-        if let Some(index) = blocks.iter().position(|block| block.live) {
+        let snapshot_live = if let Some(index) = blocks.iter().position(|block| block.live) {
             let live = blocks.remove(index);
             if live.start_line < lines.len() {
                 lines.truncate(live.start_line);
@@ -181,18 +182,100 @@ impl EventFeed {
             {
                 lines.pop();
             }
-            self.live_assistant = (!live.text.is_empty()).then(|| LiveAssistant {
-                key: live.key,
-                text: live.text,
-            });
+            (!live.text.is_empty()).then_some(live)
         } else if let Some(live) = snapshot.live_assistant_text.as_deref()
             && !live.is_empty()
         {
-            self.live_assistant = Some(LiveAssistant {
-                key: format!("live:{session_id}"),
+            Some(AssistantBlock {
+                start_line: 0,
+                body_start_line: 0,
+                end_line: 0,
                 text: live.to_owned(),
-            });
+                key: format!("live:{session_id}"),
+                live: true,
+                body_column: crate::view::assistant_body_column(self.layout_width.max(16)),
+            })
+        } else {
+            None
+        };
+
+        let same_session = self.session_id == session_id
+            && (!self.base_lines.is_empty()
+                || !self.base_blocks.is_empty()
+                || self.live_assistant.is_some());
+        if same_session {
+            if let Some(live) = snapshot_live {
+                match self.live_assistant.as_mut() {
+                    Some(current) if live.text.starts_with(&current.text) => {
+                        current.text = live.text;
+                    }
+                    Some(current) if current.text.starts_with(&live.text) => {}
+                    _ => {
+                        self.live_assistant = Some(LiveAssistant {
+                            key: live.key,
+                            text: live.text,
+                        });
+                    }
+                }
+            }
+
+            let mut existing_index = 0usize;
+            for block in blocks {
+                let found = self.base_blocks[existing_index..]
+                    .iter()
+                    .position(|existing| existing.text == block.text);
+                if let Some(offset) = found {
+                    existing_index += offset + 1;
+                    continue;
+                }
+
+                let live_key = self
+                    .live_assistant
+                    .as_ref()
+                    .filter(|live| text_prefix_compatible(&block.text, &live.text))
+                    .map(|live| live.key.clone());
+                if live_key.is_some() {
+                    self.live_assistant = None;
+                }
+                let mut key = live_key.unwrap_or_else(|| block.key.clone());
+                if self.base_blocks.iter().any(|existing| existing.key == key) {
+                    key = format!("assistant:snapshot:{session_id}:{}", self.base_blocks.len());
+                }
+
+                let start_line = if self.base_lines.is_empty() {
+                    0
+                } else {
+                    self.base_lines.push(Line::default());
+                    self.base_lines.len()
+                };
+                let source_start = block.start_line.min(lines.len());
+                let source_end = block.end_line.min(lines.len()).max(source_start);
+                let rendered = lines[source_start..source_end].to_vec();
+                let body_offset = block.body_start_line.saturating_sub(block.start_line);
+                let rendered_len = rendered.len();
+                self.base_lines.extend(rendered);
+                self.base_blocks.push(AssistantBlock {
+                    start_line,
+                    body_start_line: start_line + body_offset,
+                    end_line: start_line + rendered_len,
+                    text: block.text,
+                    key,
+                    live: false,
+                    body_column: block.body_column,
+                });
+            }
+
+            self.rebuild_transcript(std::time::Instant::now());
+            return;
         }
+
+        if self.session_id != session_id {
+            self.reveal.begin(session_id);
+        }
+        self.live_assistant = snapshot_live.map(|live| LiveAssistant {
+            key: live.key,
+            text: live.text,
+        });
         self.base_lines = lines;
         self.base_blocks = blocks;
         self.session_id = snapshot.id.clone();
@@ -259,12 +342,12 @@ impl EventFeed {
         self.session_id = session_id.to_owned();
         self.last_sequence = Some(cursor);
         self.rebuild_transcript(now);
+        let live_started = (self.live_assistant.is_some() && !self.reduce_motion).then_some(now);
         self.reveal.rebase_at(
             session_id,
             &self.transcript_blocks,
-            self.live_assistant
-                .as_ref()
-                .map(|_| self.cursor.as_ref().map_or(now, |cursor| cursor.2)),
+            live_started,
+            self.reduce_motion,
         );
     }
 
@@ -472,10 +555,12 @@ impl EventFeed {
         }
         // History loaded in one burst is a baseline, not a fresh animation.
         // Only a still-open live assistant keeps its reveal progress.
+        let live_started = (self.live_assistant.is_some() && !self.reduce_motion).then_some(now);
         self.reveal.rebase_at(
             session_id,
             &self.transcript_blocks,
-            (self.live_assistant.is_some()).then_some(now),
+            live_started,
+            self.reduce_motion,
         );
         Ok(update)
     }
@@ -628,10 +713,13 @@ impl EventFeed {
                 }
             }
             if replayed > 0 {
+                let live_started =
+                    (self.live_assistant.is_some() && !self.reduce_motion).then_some(now);
                 self.reveal.rebase_at(
                     &session_id,
                     &self.transcript_blocks,
-                    (self.live_assistant.is_some()).then_some(now),
+                    live_started,
+                    self.reduce_motion,
                 );
             }
             if let Some(error) = replay_error {
@@ -1158,6 +1246,25 @@ mod tests {
         .unwrap()
     }
 
+    fn snapshot_with_transcript(
+        id: &str,
+        transcript: serde_json::Value,
+        live: Option<&str>,
+    ) -> SessionSnapshot {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": "test",
+            "workspace_path": "/workspace",
+            "mode": "code",
+            "status": "active",
+            "last_sequence": 4,
+            "run_status": "idle",
+            "transcript": transcript,
+            "live_assistant_text": live
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn recovery_state_restores_confirmation_only_with_replacement_id() {
         let mut confirmed = RecoveryState::default();
@@ -1357,11 +1464,171 @@ mod tests {
             "ses_history",
             &feed.transcript_blocks,
             (feed.live_assistant.is_some()).then_some(start),
+            false,
         );
         let counts = feed
             .reveal
             .counts("ses_history", &feed.transcript_blocks, start, false);
         assert_eq!(counts, vec![None, Some(0)]);
+    }
+
+    #[test]
+    fn daemon_delta_progress_continues_into_completed_reply() {
+        let start = std::time::Instant::now();
+        let mut feed = EventFeed {
+            session_id: "ses_live".to_owned(),
+            layout_width: 80,
+            ..Default::default()
+        };
+        feed.apply_live_event(
+            1,
+            &serde_json::json!({"type":"assistant.delta","payload":{"text":"hello"}}),
+            start,
+        );
+        let mid = start + std::time::Duration::from_millis(48);
+        feed.apply_live_event(
+            2,
+            &serde_json::json!({"type":"assistant.delta","payload":{"text":" world"}}),
+            mid,
+        );
+        let counts = feed
+            .reveal
+            .counts("ses_live", &feed.transcript_blocks, mid, false);
+        assert_eq!(counts, vec![Some(2)]);
+
+        feed.apply_live_event(
+            3,
+            &serde_json::json!({"type":"assistant.message.completed","payload":{"text":"hello world!"}}),
+            mid + std::time::Duration::from_millis(1),
+        );
+        let counts = feed
+            .reveal
+            .counts("ses_live", &feed.transcript_blocks, mid, false);
+        assert_eq!(counts, vec![Some(2)]);
+        assert_eq!(feed.base_blocks.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_restore_keeps_history_visible_and_live_reply_animating() {
+        let mut feed = EventFeed {
+            layout_width: 80,
+            ..Default::default()
+        };
+        let snapshot = snapshot_with_transcript(
+            "ses_snapshot",
+            serde_json::json!([
+                {"kind":"user.message","text":"question"},
+                {"kind":"assistant.message","text":"historical answer"}
+            ]),
+            Some("snapshot live text"),
+        );
+        let (lines, blocks) = super::super::view::session_projection_transcript(&snapshot, 80);
+        feed.load_snapshot_transcript(lines, blocks, "ses_snapshot", 4, None);
+        let now = std::time::Instant::now();
+        let counts = feed
+            .reveal
+            .counts("ses_snapshot", &feed.transcript_blocks, now, false);
+        assert_eq!(counts[0], None);
+        assert!(matches!(counts[1], Some(0..=1)));
+        assert!(feed.reveal_active(now));
+    }
+
+    #[test]
+    fn snapshot_restore_obeys_reduce_motion_without_reveal_tick() {
+        let mut feed = EventFeed {
+            layout_width: 80,
+            reduce_motion: true,
+            ..Default::default()
+        };
+        let snapshot = snapshot_with_transcript(
+            "ses_reduce",
+            serde_json::json!([
+                {"kind":"assistant.message","text":"historical answer"}
+            ]),
+            Some("snapshot live text"),
+        );
+        let (lines, blocks) = super::super::view::session_projection_transcript(&snapshot, 80);
+        feed.load_snapshot_transcript(lines, blocks, "ses_reduce", 4, None);
+
+        assert!(!feed.reveal_active(std::time::Instant::now()));
+        assert!(
+            feed.lines
+                .iter()
+                .any(|line| line.to_string().contains("historical answer"))
+        );
+        assert!(
+            feed.lines
+                .iter()
+                .any(|line| line.to_string().contains("snapshot live text"))
+        );
+    }
+
+    #[test]
+    fn snapshot_merge_appends_completed_reply_once_and_preserves_live_progress() {
+        let start = std::time::Instant::now();
+        let mut feed = EventFeed {
+            session_id: "ses_merge".to_owned(),
+            layout_width: 80,
+            ..Default::default()
+        };
+        feed.apply_live_event(
+            1,
+            &serde_json::json!({"type":"assistant.delta","payload":{"text":"first "}}),
+            start,
+        );
+        feed.apply_live_event(
+            2,
+            &serde_json::json!({"type":"assistant.delta","payload":{"text":"reply"}}),
+            start + std::time::Duration::from_millis(24),
+        );
+        let snapshot = snapshot_with_transcript(
+            "ses_merge",
+            serde_json::json!([{"kind":"assistant.message","text":"first reply"}]),
+            None,
+        );
+
+        feed.merge_snapshot_transcript(&snapshot);
+        assert!(feed.live_assistant.is_none());
+        assert_eq!(feed.base_blocks.len(), 1);
+        assert_eq!(
+            feed.lines
+                .iter()
+                .filter(|line| line.to_string().contains("first reply"))
+                .count(),
+            1
+        );
+        let counts = feed
+            .reveal
+            .counts("ses_merge", &feed.transcript_blocks, start, false);
+        assert!(matches!(counts[0], Some(0..=1)));
+
+        feed.merge_snapshot_transcript(&snapshot);
+        assert_eq!(feed.base_blocks.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_merge_does_not_rewind_longer_live_text_and_clears_on_session_switch() {
+        let mut feed = EventFeed {
+            session_id: "ses_merge".to_owned(),
+            layout_width: 80,
+            ..Default::default()
+        };
+        feed.apply_live_event(
+            1,
+            &serde_json::json!({"type":"assistant.delta","payload":{"text":"hello world"}}),
+            std::time::Instant::now(),
+        );
+        let stale = snapshot_with_transcript("ses_merge", serde_json::json!([]), Some("hello"));
+        feed.merge_snapshot_transcript(&stale);
+        assert_eq!(
+            feed.live_assistant.as_ref().map(|live| live.text.as_str()),
+            Some("hello world")
+        );
+
+        let switched = snapshot_with_transcript("ses_other", serde_json::json!([]), None);
+        feed.merge_snapshot_transcript(&switched);
+        assert_eq!(feed.session_id, "ses_other");
+        assert!(feed.live_assistant.is_none());
     }
 
     #[test]

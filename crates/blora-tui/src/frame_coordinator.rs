@@ -13,9 +13,11 @@ pub(super) fn sync_frame_animations(
     dialogs: &mut crate::dialogs::DialogVisuals,
     stack: &crate::dialogs::DialogStack,
     now: std::time::Instant,
+    reduce_motion: bool,
 ) {
+    drawer.set_reduce_motion(reduce_motion);
     drawer.sync_frame(sidebar, now);
-    dialogs.sync(stack.as_slice(), now);
+    dialogs.sync_with_reduce_motion(stack.as_slice(), now, reduce_motion);
 }
 
 #[cfg(test)]
@@ -38,13 +40,27 @@ mod animation_sync_tests {
         stack.activate(crate::dialogs::DialogId::Settings);
         let mut visuals = crate::dialogs::DialogVisuals::default();
 
-        sync_frame_animations(&mut sidebar, &mut drawer, &mut visuals, &stack, start);
+        sync_frame_animations(
+            &mut sidebar,
+            &mut drawer,
+            &mut visuals,
+            &stack,
+            start,
+            false,
+        );
         assert_eq!(sidebar.drawer_progress(), 0.0);
         assert_eq!(visuals.layers.len(), 1);
         assert_eq!(visuals.layers[0].id, crate::dialogs::DialogId::Settings);
 
         let frame = start + crate::interaction_state::DRAWER_ANIMATION_DURATION;
-        sync_frame_animations(&mut sidebar, &mut drawer, &mut visuals, &stack, frame);
+        sync_frame_animations(
+            &mut sidebar,
+            &mut drawer,
+            &mut visuals,
+            &stack,
+            frame,
+            false,
+        );
         assert_eq!(sidebar.drawer_progress(), 1.0);
 
         stack = crate::dialogs::DialogStack::default();
@@ -54,6 +70,7 @@ mod animation_sync_tests {
             &mut visuals,
             &stack,
             frame + crate::dialogs::TRANSITION_DURATION,
+            false,
         );
         assert_eq!(visuals.layers.len(), 1);
         sync_frame_animations(
@@ -62,8 +79,33 @@ mod animation_sync_tests {
             &mut visuals,
             &stack,
             frame + crate::dialogs::TRANSITION_DURATION * 2,
+            false,
         );
         assert!(visuals.layers.is_empty());
+    }
+
+    #[test]
+    fn reduce_motion_frame_sync_settles_drawer_and_dialogs_immediately() {
+        let start = std::time::Instant::now();
+        let mut sidebar = crate::view::SidebarState::default();
+        let mut drawer = DrawerAnimation::default();
+        apply_drawer_transition(
+            &mut sidebar,
+            &mut drawer,
+            crate::view::MobileDrawer::Left,
+            start,
+        );
+        let mut stack = crate::dialogs::DialogStack::default();
+        stack.activate(crate::dialogs::DialogId::Settings);
+        let mut visuals = crate::dialogs::DialogVisuals::default();
+        visuals.sync(&[crate::dialogs::DialogId::Settings], start);
+
+        sync_frame_animations(&mut sidebar, &mut drawer, &mut visuals, &stack, start, true);
+        assert_eq!(sidebar.drawer_progress(), 1.0);
+        assert_eq!(visuals.layers.len(), 1);
+        assert_eq!(visuals.layers[0].weight(start), 1.0);
+        assert!(!drawer.active(start));
+        assert!(!visuals.active(start));
     }
 }
 
@@ -168,6 +210,7 @@ pub(super) fn sync_right_panel_frame(
         now,
         projection,
     } = input;
+    drawer_animation.set_reduce_motion(reduce_motion);
     // The panel lives inside the Liquid window when the desktop is shown.
     let panel_area = crate::view::workspace_area(terminal);
     if let Some(runtime) = runtime {

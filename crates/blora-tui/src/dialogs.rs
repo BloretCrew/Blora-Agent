@@ -233,6 +233,41 @@ pub struct DialogVisuals {
 
 impl DialogVisuals {
     pub fn sync(&mut self, live: &[DialogId], now: std::time::Instant) {
+        self.sync_with_reduce_motion(live, now, false);
+    }
+
+    pub fn sync_with_reduce_motion(
+        &mut self,
+        live: &[DialogId],
+        now: std::time::Instant,
+        reduce_motion: bool,
+    ) {
+        if reduce_motion {
+            self.layers.retain(|layer| live.contains(&layer.id));
+            for layer in &mut self.layers {
+                layer.from = 1.0;
+                layer.target = 1.0;
+                layer.started = now;
+            }
+            for id in live {
+                if !self.layers.iter().any(|layer| layer.id == *id) {
+                    self.layers.push(VisualDialog {
+                        id: *id,
+                        from: 1.0,
+                        target: 1.0,
+                        started: now,
+                        layer: None,
+                        theme: None,
+                    });
+                }
+            }
+            for (index, id) in live.iter().enumerate() {
+                if let Some(other) = self.layers.iter().position(|layer| layer.id == *id) {
+                    self.layers.swap(index, other);
+                }
+            }
+            return;
+        }
         for layer in &mut self.layers {
             layer.retarget(if live.contains(&layer.id) { 1.0 } else { 0.0 }, now);
         }
@@ -512,6 +547,35 @@ mod tests {
         assert_eq!(visuals.layers[1].id, Settings);
         visuals.clear();
         assert!(visuals.layers.is_empty());
+    }
+
+    #[test]
+    fn reduce_motion_settles_live_layers_and_drops_closing_layers_immediately() {
+        use super::*;
+        use std::time::Instant;
+        let now = Instant::now();
+        let mut visuals = DialogVisuals::default();
+        visuals.sync(&[Settings, Provider], now);
+        visuals.layers[0].layer = Some(ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(
+            0, 0, 2, 2,
+        )));
+
+        visuals.sync_with_reduce_motion(&[Settings], now, true);
+        assert_eq!(visuals.layers.len(), 1);
+        assert_eq!(visuals.layers[0].id, Settings);
+        assert_eq!(visuals.layers[0].weight(now), 1.0);
+        assert!(visuals.layers[0].layer.is_some());
+        assert!(!visuals.active(now));
+        assert!(!visuals.closing_barrier());
+
+        visuals.sync_with_reduce_motion(&[], now, true);
+        assert!(visuals.layers.is_empty());
+        assert!(!visuals.active(now));
+
+        visuals.sync_with_reduce_motion(&[Theme], now, true);
+        assert_eq!(visuals.layers.len(), 1);
+        assert_eq!(visuals.layers[0].weight(now), 1.0);
+        assert!(!visuals.active(now));
     }
 
     #[test]
