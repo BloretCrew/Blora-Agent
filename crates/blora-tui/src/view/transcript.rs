@@ -95,21 +95,27 @@ impl TranscriptCache {
         user_label: &str,
         theme: &Theme,
     ) {
-        let key = TranscriptCacheKey {
-            session_id: session_id.to_owned(),
-            sequence: projection.last_sequence,
-            live: projection.live_assistant().unwrap_or("").to_owned(),
-            width,
-            search: search.unwrap_or("").to_owned(),
-            hide_tools,
-            message_roles,
-            show_reasoning: show_reasoning(),
-            user_message_tint: crate::settings::user_message_tint(),
-            markdown_block_spacing: crate::settings::markdown_block_spacing(),
-            user_label: user_label.to_owned(),
-            theme: *theme,
-        };
-        if self.key.as_ref() == Some(&key) {
+        let sequence = projection.last_sequence;
+        let live = projection.live_assistant().unwrap_or("");
+        let search_text = search.unwrap_or("");
+        let show_reasoning = show_reasoning();
+        let user_message_tint = crate::settings::user_message_tint();
+        let markdown_block_spacing = crate::settings::markdown_block_spacing();
+        let hit = self.key.as_ref().is_some_and(|key| {
+            key.session_id == session_id
+                && key.sequence == sequence
+                && key.live == live
+                && key.width == width
+                && key.search == search_text
+                && key.hide_tools == hide_tools
+                && key.message_roles == message_roles
+                && key.show_reasoning == show_reasoning
+                && key.user_message_tint == user_message_tint
+                && key.markdown_block_spacing == markdown_block_spacing
+                && key.user_label == user_label
+                && key.theme == *theme
+        });
+        if hit {
             return;
         }
         let rendered = transcript_lines(
@@ -125,7 +131,20 @@ impl TranscriptCache {
         self.marks = rendered.marks;
         self.live_visible = rendered.live_visible;
         self.assistant_blocks = rendered.assistant_blocks;
-        self.key = Some(key);
+        self.key = Some(TranscriptCacheKey {
+            session_id: session_id.to_owned(),
+            sequence,
+            live: live.to_owned(),
+            width,
+            search: search_text.to_owned(),
+            hide_tools,
+            message_roles,
+            show_reasoning,
+            user_message_tint,
+            markdown_block_spacing,
+            user_label: user_label.to_owned(),
+            theme: *theme,
+        });
         self.rebuilds += 1;
     }
 
@@ -152,7 +171,7 @@ impl TranscriptCache {
         let session_id = model
             .projection
             .and_then(|projection| projection.session.as_ref())
-            .map(|session| session.id.to_string())
+            .map(|session| session.id.as_str())
             .unwrap_or_default();
         if let Some(projection) = model.projection {
             self.ensure(
@@ -196,31 +215,36 @@ impl TranscriptCache {
                 reveal_now,
                 reduce_motion,
             );
-            let counts = self.reveal.counts(
-                &session_id,
-                &self.assistant_blocks,
-                reveal_now,
-                reduce_motion,
-            );
-            for (block_index, count) in counts.into_iter().enumerate() {
-                let Some(block) = self.assistant_blocks.get(block_index) else {
-                    break;
-                };
-                if let Some(visible_limit) = count {
-                    let visible_start = block.body_start_line.max(start_row);
-                    let visible_end = block.end_line.min(start_row + inner.height as usize);
-                    let mut remaining = visible_limit;
-                    if visible_start > block.body_start_line {
-                        let hidden_end = visible_start.min(self.lines.len());
-                        for line in &self.lines[block.body_start_line..hidden_end] {
-                            remaining = remaining
-                                .saturating_sub(line_visible_graphemes(line, block.body_column));
+            if self.reveal.reveal_active(reveal_now) {
+                let counts = self.reveal.counts(
+                    &session_id,
+                    &self.assistant_blocks,
+                    reveal_now,
+                    reduce_motion,
+                );
+                for (block_index, count) in counts.into_iter().enumerate() {
+                    let Some(block) = self.assistant_blocks.get(block_index) else {
+                        break;
+                    };
+                    if let Some(visible_limit) = count {
+                        let visible_start = block.body_start_line.max(start_row);
+                        let visible_end = block.end_line.min(start_row + inner.height as usize);
+                        let mut remaining = visible_limit;
+                        if visible_start > block.body_start_line {
+                            let hidden_end = visible_start.min(self.lines.len());
+                            for line in &self.lines[block.body_start_line..hidden_end] {
+                                remaining = remaining.saturating_sub(line_visible_graphemes(
+                                    line,
+                                    block.body_column,
+                                ));
+                            }
                         }
-                    }
-                    for line_index in visible_start..visible_end {
-                        if let Some(line) = visible.get_mut(line_index - start_row) {
-                            let consumed = conceal_line_consume(line, block.body_column, remaining);
-                            remaining = remaining.saturating_sub(consumed);
+                        for line_index in visible_start..visible_end {
+                            if let Some(line) = visible.get_mut(line_index - start_row) {
+                                let consumed =
+                                    conceal_line_consume(line, block.body_column, remaining);
+                                remaining = remaining.saturating_sub(consumed);
+                            }
                         }
                     }
                 }

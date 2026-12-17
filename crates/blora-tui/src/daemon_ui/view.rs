@@ -10,7 +10,6 @@ use super::sessions::ViewerSessionRow;
 use super::state::show_transcript;
 use super::usage_view::{UsageViewState, daemon_usage_lines};
 use crate::daemon_client::SessionSnapshot;
-use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
@@ -53,10 +52,22 @@ pub(super) fn draw_page_with_content(
     reduce_motion: bool,
     now: std::time::Instant,
 ) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(5), Constraint::Length(3)])
-        .split(frame.area());
+    let area = frame.area();
+    let input_height = area.height.min(3);
+    let chunks = [
+        ratatui::layout::Rect::new(
+            area.x,
+            area.y,
+            area.width,
+            area.height.saturating_sub(input_height),
+        ),
+        ratatui::layout::Rect::new(
+            area.x,
+            area.bottom().saturating_sub(input_height),
+            area.width,
+            input_height,
+        ),
+    ];
     let show_transcript = show_transcript(
         state.lease_open,
         state.mode_picker.is_some(),
@@ -173,27 +184,40 @@ pub(super) fn draw_page_with_content(
         selected_session_archived,
     });
     if show_transcript {
-        let inner = Block::default()
-            .title(title)
-            .borders(Borders::ALL)
-            .inner(chunks[0]);
+        let inner = ratatui::layout::Rect::new(
+            chunks[0].x.saturating_add(1),
+            chunks[0].y.saturating_add(1),
+            chunks[0].width.saturating_sub(2),
+            chunks[0].height.saturating_sub(2),
+        );
         frame.render_widget(
             Block::default().title(title).borders(Borders::ALL),
             chunks[0],
         );
         let theme = crate::theme::Theme::current();
         if let Some(reveal) = state.transcript_reveal {
-            let lines = reveal_render_lines(
-                state.transcript_lines,
-                &state.transcript_blocks,
-                reveal,
-                state.transcript_session,
-                inner.width as usize,
-                &theme,
-                now,
-                reduce_motion,
-            );
-            crate::conversation::render_readonly_lines(frame, inner, &lines, 0, None, &theme);
+            if reveal.reveal_active_for(state.transcript_session, now) {
+                let lines = reveal_render_lines(
+                    state.transcript_lines,
+                    &state.transcript_blocks,
+                    reveal,
+                    state.transcript_session,
+                    inner.width as usize,
+                    &theme,
+                    now,
+                    reduce_motion,
+                );
+                crate::conversation::render_readonly_lines(frame, inner, &lines, 0, None, &theme);
+            } else {
+                crate::conversation::render_readonly_lines(
+                    frame,
+                    inner,
+                    state.transcript_lines,
+                    0,
+                    None,
+                    &theme,
+                );
+            }
         } else {
             crate::conversation::render_readonly_lines(
                 frame,
@@ -309,7 +333,7 @@ fn reveal_render_lines(
     now: std::time::Instant,
     reduce_motion: bool,
 ) -> Vec<Line<'static>> {
-    if blocks.is_empty() || reduce_motion {
+    if blocks.is_empty() || reduce_motion || !reveal.reveal_active_for(session_id, now) {
         return lines.to_vec();
     }
     let mut source = lines.to_vec();

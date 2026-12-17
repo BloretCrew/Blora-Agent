@@ -17,8 +17,35 @@ pub(crate) struct SessionMentions {
     range: Option<Range<usize>>,
     selected: usize,
     signature: String,
+    synced_input: String,
+    synced_cursor: usize,
+    synced_owner: Option<SessionId>,
+    synced_sessions: Vec<MentionSession>,
+    synced: bool,
     dismissed: Option<String>,
     hits: RefCell<Vec<(Rect, usize)>>,
+}
+
+struct MentionSession {
+    id: SessionId,
+    title: Option<String>,
+    workspace_path: String,
+}
+
+impl MentionSession {
+    fn matches(&self, session: &SessionSummary) -> bool {
+        self.id == session.id
+            && self.title == session.title
+            && self.workspace_path == session.workspace_path
+    }
+
+    fn from_summary(session: &SessionSummary) -> Self {
+        Self {
+            id: session.id.clone(),
+            title: session.title.clone(),
+            workspace_path: session.workspace_path.clone(),
+        }
+    }
 }
 
 fn query(input: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
@@ -99,14 +126,39 @@ impl SessionMentions {
         sessions: &[SessionSummary],
     ) {
         self.hits.borrow_mut().clear();
+        if self.synced
+            && self.synced_cursor == cursor
+            && self.synced_input == input
+            && self.synced_owner.as_ref() == owner
+            && self.synced_sessions.len() == sessions.len()
+            && self
+                .synced_sessions
+                .iter()
+                .zip(sessions)
+                .all(|(cached, session)| cached.matches(session))
+        {
+            return;
+        }
+        let lookup_changed = self.synced_cursor != cursor
+            || self.synced_input != input
+            || self.synced_owner.as_ref() != owner;
         self.range = None;
         self.rows.clear();
-        let signature = format!("{owner:?}:{cursor}:{input}");
-        if signature != self.signature {
+        if lookup_changed {
             self.selected = 0;
             self.dismissed = None;
-            self.signature = signature;
         }
+        if lookup_changed {
+            self.signature = format!("{owner:?}:{cursor}:{input}");
+        }
+        self.synced_input.clear();
+        self.synced_input.push_str(input);
+        self.synced_cursor = cursor;
+        self.synced_owner = owner.cloned();
+        self.synced_sessions.clear();
+        self.synced_sessions
+            .extend(sessions.iter().map(MentionSession::from_summary));
+        self.synced = true;
         if self.dismissed.as_ref() == Some(&self.signature) {
             return;
         }
@@ -132,7 +184,9 @@ impl SessionMentions {
                     .then(|| (s.id.clone(), label))
             })
             .collect();
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        if !lookup_changed {
+            self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        }
     }
 
     pub(crate) fn height(&self) -> u16 {
@@ -383,5 +437,31 @@ mod tests {
         assert_eq!(side.selected, 0);
         assert_eq!(main.rows[0].0, sessions[1].id);
         assert_eq!(side.rows[0].0, sessions[0].id);
+    }
+
+    #[test]
+    fn cached_sessions_refresh_metadata_changes_of_equal_length() {
+        let mut sessions = vec![session("ses_first", "Alpha", "/alpha")];
+        let mut mentions = SessionMentions::default();
+
+        mentions.sync("@beta", "@beta".len(), None, &sessions);
+        assert!(mentions.rows.is_empty());
+        sessions[0].title = Some("Beta".into());
+        mentions.sync("@beta", "@beta".len(), None, &sessions);
+        assert_eq!(mentions.rows.len(), 1);
+
+        sessions[0].title = Some("Other".into());
+        mentions.sync("@project", "@project".len(), None, &sessions);
+        assert!(mentions.rows.is_empty());
+        sessions[0].workspace_path = "/project".into();
+        mentions.sync("@project", "@project".len(), None, &sessions);
+        assert_eq!(mentions.rows.len(), 1);
+
+        sessions[0].workspace_path = "/other".into();
+        mentions.sync("@ses_second", "@ses_second".len(), None, &sessions);
+        assert!(mentions.rows.is_empty());
+        sessions[0].id = SessionId::parse("ses_second").unwrap();
+        mentions.sync("@ses_second", "@ses_second".len(), None, &sessions);
+        assert_eq!(mentions.rows.len(), 1);
     }
 }

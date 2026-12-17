@@ -100,6 +100,11 @@ impl RightPanel {
             state.rows.clear();
             return;
         }
+        // Idle frames rarely have an active drag; avoid rebuilding the full
+        // visible cell snapshot unless a selection is in progress.
+        if state.selection.is_none() && !state.selecting {
+            return;
+        }
         let buffer = frame.buffer_mut();
         let mut rows = Vec::with_capacity(body.height as usize);
         for y in body.y..body.bottom() {

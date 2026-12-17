@@ -95,12 +95,12 @@ pub(in crate::right_panel) fn render(
         Paragraph::new(header).style(theme.fg(theme.text_dim)),
         Rect::new(body.x, body.y, body.width, 3.min(body.height)),
     );
-    let (lines, _) = super::draft_lines(
+    let line_count = crate::conversation::draft_line_count(
         &chat.draft,
         chat.cursor,
         body.width.saturating_sub(3).max(1) as usize,
     );
-    let height = (lines.len() as u16)
+    let height = (line_count as u16)
         .clamp(1, 5)
         .min(body.height.saturating_sub(6).max(1));
     let draft = Rect::new(
@@ -109,34 +109,38 @@ pub(in crate::right_panel) fn render(
         body.width,
         height,
     );
-    let mut slash_hits = crate::slash::matches(&chat.draft);
-    slash_hits.retain(|command| {
-        matches!(
-            command.name,
-            "id" | "status"
-                | "context"
-                | "compact"
-                | "checkpoint"
-                | "cancel"
-                | "resume"
-                | "archive"
-                | "usage"
-                | "approvals"
-                | "steer"
-                | "mode"
-                | "yes"
-                | "no"
-                | "auto"
-                | "plan"
-                | "permissions"
-                | "permission"
-                | "policy"
-                | "settings"
-        )
-    });
-    let _ = &mut slash_hits;
     let slash_open =
         crate::slash::is_open(&chat.draft) && !chat.slash_dismissed && chat.paste_preview.is_none();
+    let slash_hits = if slash_open {
+        let mut hits = crate::slash::matches(&chat.draft);
+        hits.retain(|command| {
+            matches!(
+                command.name,
+                "id" | "status"
+                    | "context"
+                    | "compact"
+                    | "checkpoint"
+                    | "cancel"
+                    | "resume"
+                    | "archive"
+                    | "usage"
+                    | "approvals"
+                    | "steer"
+                    | "mode"
+                    | "yes"
+                    | "no"
+                    | "auto"
+                    | "plan"
+                    | "permissions"
+                    | "permission"
+                    | "policy"
+                    | "settings"
+            )
+        });
+        hits
+    } else {
+        Vec::new()
+    };
     let slash_height = if slash_open {
         (slash_hits.len().clamp(1, crate::slash::MAX_VISIBLE))
             .min(draft.y.saturating_sub(body.y + 3) as usize) as u16
@@ -229,7 +233,7 @@ pub(in crate::right_panel) fn render(
     let mut cache = chat.cache.borrow_mut();
     cache.ensure(
         &chat.projection,
-        &chat.id.to_string(),
+        chat.id.as_str(),
         None,
         model.hide_tools,
         model.message_roles,

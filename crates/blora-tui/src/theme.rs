@@ -13,7 +13,7 @@
 // The palette literals are written as `0xRRGG_BB` to mirror the token files.
 #![allow(clippy::unusual_byte_groupings, clippy::mistyped_literal_suffixes)]
 
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 use ratatui::style::{Color, Modifier, Style};
 
@@ -292,54 +292,76 @@ impl ThemePref {
 struct ThemeState {
     palette: Palette,
     scheme: Scheme,
+    pref: Option<(Palette, Scheme)>,
+    resolved: Option<Theme>,
 }
 
-static STATE: Mutex<Option<ThemeState>> = Mutex::new(None);
+impl ThemeState {
+    const fn new() -> Self {
+        Self {
+            palette: Palette::Mineral,
+            scheme: Scheme::Auto,
+            pref: None,
+            resolved: None,
+        }
+    }
+}
+
+static STATE: RwLock<ThemeState> = RwLock::new(ThemeState::new());
 
 pub fn set_pref(pref: ThemePref) {
-    if let Ok(mut slot) = STATE.lock() {
-        *slot = Some(ThemeState {
-            palette: pref.palette,
-            scheme: pref.scheme,
-        });
+    if let Ok(mut state) = STATE.write() {
+        state.pref = Some((pref.palette, pref.scheme));
+        state.palette = pref.palette;
+        state.scheme = pref.scheme;
+        state.resolved = None;
     }
 }
 
 #[must_use]
 pub fn palette() -> Palette {
-    if let Ok(slot) = STATE.lock() {
-        if let Some(state) = *slot {
+    if let Ok(state) = STATE.read() {
+        if state.pref.is_some() {
             return state.palette;
         }
     }
-    std::env::var("BLORA_THEME")
+    let palette = std::env::var("BLORA_THEME")
         .ok()
         .and_then(|value| Palette::parse(value.split('-').next().unwrap_or(&value)))
-        .unwrap_or(Palette::Mineral)
+        .unwrap_or(Palette::Mineral);
+    if let Ok(mut state) = STATE.write() {
+        state.palette = palette;
+    }
+    palette
 }
 
 #[must_use]
 pub fn scheme() -> Scheme {
-    if let Ok(slot) = STATE.lock() {
-        if let Some(state) = *slot {
+    if let Ok(state) = STATE.read() {
+        if state.pref.is_some() {
             return state.scheme;
         }
     }
-    if let Some(scheme) = std::env::var("BLORA_COLOR_SCHEME")
+    let scheme = if let Some(scheme) = std::env::var("BLORA_COLOR_SCHEME")
         .ok()
         .and_then(|value| Scheme::parse(&value))
     {
-        return scheme;
+        scheme
+    } else {
+        std::env::var("BLORA_THEME")
+            .ok()
+            .and_then(|value| {
+                value
+                    .split_once('-')
+                    .and_then(|(_, scheme)| Scheme::parse(scheme))
+                    .or_else(|| Scheme::parse(&value))
+            })
+            .unwrap_or(Scheme::Auto)
+    };
+    if let Ok(mut state) = STATE.write() {
+        state.scheme = scheme;
     }
-    std::env::var("BLORA_THEME")
-        .ok()
-        .and_then(|value| {
-            value
-                .split_once('-')
-                .and_then(|(_, scheme)| Scheme::parse(scheme))
-                .or_else(|| Scheme::parse(&value))
-        })
-        .unwrap_or(Scheme::Auto)
+    scheme
 }
 
 /// Semantic colors for the TUI, mapped from Blora Design tokens.
@@ -678,6 +700,19 @@ impl Theme {
 
     #[must_use]
     pub fn current() -> Self {
+        if let Ok(state) = STATE.read()
+            && let Some(theme) = state.resolved
+        {
+            return theme;
+        }
+        let theme = Self::resolve_current();
+        if let Ok(mut state) = STATE.write() {
+            state.resolved = Some(theme);
+        }
+        theme
+    }
+
+    fn resolve_current() -> Self {
         if std::env::var_os("NO_COLOR").is_some() {
             return Self::plain();
         }

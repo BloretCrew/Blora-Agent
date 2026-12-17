@@ -109,7 +109,10 @@ pub(super) fn render(
     active: super::Tab,
     theme: &crate::theme::Theme,
 ) -> RenderResult {
-    let content = build(model, state.id_is_expanded(), body.width as usize, theme);
+    let expanded_id = state.id_is_expanded();
+    let show_bars = crate::settings::info_panel_bars();
+    let line_count =
+        state.cached_content(model, expanded_id, body.width as usize, theme, show_bars);
     let action_height = body.height.min(1);
     let content_area = ratatui::layout::Rect::new(
         body.x,
@@ -117,18 +120,13 @@ pub(super) fn render(
         body.width,
         body.height.saturating_sub(action_height),
     );
-    let offset = state.set_content_height(content.lines.len(), content_area.height as usize);
-    frame.render_widget(
-        ratatui::widgets::Paragraph::new(content.lines.clone())
-            .scroll((offset.min(u16::MAX as usize) as u16, 0)),
-        content_area,
-    );
+    let offset = state.set_content_height(line_count, content_area.height as usize);
+    let visible_end = offset
+        .saturating_add(content_area.height as usize)
+        .min(line_count);
+    state.render_visible_lines(frame, content_area, offset, visible_end);
     let mut hits = Vec::new();
-    for logical in offset
-        ..offset
-            .saturating_add(content_area.height as usize)
-            .min(content.lines.len())
-    {
+    for logical in offset..visible_end {
         hits.insert(
             0,
             (
@@ -142,25 +140,11 @@ pub(super) fn render(
             ),
         );
     }
-    if crate::settings::info_panel_bars() {
-        for (logical, percent) in content.gauge_rows {
-            if logical >= offset && logical - offset < content_area.height as usize {
-                frame.render_widget(
-                    ratatui::widgets::Gauge::default()
-                        .ratio(percent as f64 / 100.0)
-                        .gauge_style(theme.fg(theme.sage).bg(theme.hairline))
-                        .style(theme.base()),
-                    ratatui::layout::Rect::new(
-                        content_area.x,
-                        content_area.y + (logical - offset) as u16,
-                        content_area.width,
-                        1,
-                    ),
-                );
-            }
-        }
+    if show_bars {
+        state.render_visible_gauges(frame, content_area, offset, theme);
     }
-    for row in content.id_rows.0..content.id_rows.1 {
+    let (id_start, id_end) = state.id_rows();
+    for row in id_start..id_end {
         if row >= offset && row - offset < content_area.height as usize {
             hits.insert(
                 0,
@@ -193,6 +177,22 @@ pub(super) fn build(
     expanded_id: bool,
     width: usize,
     theme: &crate::theme::Theme,
+) -> Lines {
+    build_with_bars(
+        model,
+        expanded_id,
+        width,
+        theme,
+        crate::settings::info_panel_bars(),
+    )
+}
+
+fn build_with_bars(
+    model: &crate::view::FrameModel<'_>,
+    expanded_id: bool,
+    width: usize,
+    theme: &crate::theme::Theme,
+    show_bars: bool,
 ) -> Lines {
     let unknown = crate::i18n::tr("right.unknown", "未知");
     let session = model.sessions.get(model.index);
@@ -362,7 +362,7 @@ pub(super) fn build(
             ],
         },
     ];
-    build_lines(sections, width, &usage, theme)
+    build_lines_with_bars(sections, width, &usage, theme, show_bars)
 }
 
 pub(super) fn build_lines(
@@ -371,11 +371,26 @@ pub(super) fn build_lines(
     usage: &UsageMetrics,
     theme: &crate::theme::Theme,
 ) -> Lines {
+    build_lines_with_bars(
+        sections,
+        width,
+        usage,
+        theme,
+        crate::settings::info_panel_bars(),
+    )
+}
+
+fn build_lines_with_bars(
+    sections: Vec<FieldSection>,
+    width: usize,
+    usage: &UsageMetrics,
+    theme: &crate::theme::Theme,
+    show_bars: bool,
+) -> Lines {
     let context_percent = usage.context_percent;
     let cache_percent = usage.cache_percent;
     let mut lines = Vec::new();
     let mut id_rows = (0, 0);
-    let show_bars = crate::settings::info_panel_bars();
     let mut gauge_rows = Vec::new();
     for (section_index, section) in sections.into_iter().enumerate() {
         if section_index > 0 {
@@ -474,11 +489,37 @@ pub(super) fn build_lines(
     }
 }
 
+struct InfoCache {
+    session_id: Option<String>,
+    title: String,
+    workspace: String,
+    provider_override: String,
+    provider: Option<String>,
+    model_override: String,
+    model: Option<String>,
+    external_model: Option<String>,
+    harness: blora_types::HarnessKind,
+    projection_sequence: Option<u64>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    run_count: usize,
+    has_projection: bool,
+    running: bool,
+    permission_mode: blora_policy::PermissionMode,
+    expanded_id: bool,
+    width: usize,
+    theme: crate::theme::Theme,
+    show_bars: bool,
+    content: Lines,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     scroll: std::cell::Cell<usize>,
     max_scroll: std::cell::Cell<usize>,
     expanded_id: std::cell::Cell<bool>,
+    cache: std::cell::RefCell<Option<InfoCache>>,
 }
 
 impl State {
@@ -509,6 +550,179 @@ impl State {
 
     pub(super) fn id_is_expanded(&self) -> bool {
         self.expanded_id.get()
+    }
+
+    fn cached_content(
+        &self,
+        model: &crate::view::FrameModel<'_>,
+        expanded_id: bool,
+        width: usize,
+        theme: &crate::theme::Theme,
+        show_bars: bool,
+    ) -> usize {
+        let session = model.sessions.get(model.index);
+        let projection = model.projection;
+        let harness = projection
+            .map(|projection| projection.harness)
+            .unwrap_or_default();
+        let external = harness != blora_types::HarnessKind::Blora;
+        let title = projection
+            .and_then(|projection| projection.session.as_ref())
+            .and_then(|session| session.title.as_deref())
+            .or_else(|| session.and_then(|session| session.title.as_deref()))
+            .map(str::trim)
+            .filter(|title| !title.is_empty() && *title != "tui")
+            .unwrap_or("");
+        let session_id = session.map(|session| session.id.as_str());
+        let workspace = model.workspace.to_string_lossy();
+        let provider = if external {
+            None
+        } else if !model.provider.is_empty() {
+            Some(model.provider)
+        } else {
+            projection.and_then(|projection| projection.provider.as_deref())
+        };
+        let model_name = if external {
+            projection.and_then(|projection| projection.external_model.as_deref())
+        } else if !model.model.is_empty() {
+            Some(model.model)
+        } else {
+            projection.and_then(|projection| projection.model.as_deref())
+        };
+        let projection_sequence = projection.map(|projection| projection.last_sequence);
+        let input_tokens = projection.map_or(0, |projection| projection.input_tokens);
+        let output_tokens = projection.map_or(0, |projection| projection.output_tokens);
+        let cached_tokens = projection.map_or(0, |projection| projection.cached_tokens);
+        let run_count = projection.map_or(0, |projection| projection.runs.len());
+        let has_projection = projection.is_some();
+
+        let mut cache = self.cache.borrow_mut();
+        let hit = cache.as_ref().is_some_and(|cached| {
+            cached.session_id.as_deref() == session_id
+                && cached.title == title
+                && cached.workspace == workspace
+                && cached.provider_override == model.provider
+                && cached.provider.as_deref() == provider
+                && cached.model_override == model.model
+                && cached.model.as_deref() == model_name
+                && cached.external_model.as_deref()
+                    == projection.and_then(|projection| projection.external_model.as_deref())
+                && cached.harness == harness
+                && cached.projection_sequence == projection_sequence
+                && cached.input_tokens == input_tokens
+                && cached.output_tokens == output_tokens
+                && cached.cached_tokens == cached_tokens
+                && cached.run_count == run_count
+                && cached.has_projection == has_projection
+                && cached.running == model.running
+                && cached.permission_mode == model.permission_mode
+                && cached.expanded_id == expanded_id
+                && cached.width == width
+                && cached.theme == *theme
+                && cached.show_bars == show_bars
+        });
+        if hit {
+            return cache.as_ref().expect("cache hit").content.lines.len();
+        }
+
+        let content = build_with_bars(model, expanded_id, width, theme, show_bars);
+        *cache = Some(InfoCache {
+            session_id: session_id.map(str::to_owned),
+            title: title.to_owned(),
+            workspace: workspace.into_owned(),
+            provider_override: model.provider.to_owned(),
+            provider: provider.map(str::to_owned),
+            model_override: model.model.to_owned(),
+            model: model_name.map(str::to_owned),
+            external_model: projection
+                .and_then(|projection| projection.external_model.as_deref())
+                .map(str::to_owned),
+            harness,
+            projection_sequence,
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+            run_count,
+            has_projection,
+            running: model.running,
+            permission_mode: model.permission_mode,
+            expanded_id,
+            width,
+            theme: *theme,
+            show_bars,
+            content,
+        });
+        cache.as_ref().expect("cache populated").content.lines.len()
+    }
+
+    fn render_visible_lines(
+        &self,
+        frame: &mut ratatui::Frame<'_>,
+        area: ratatui::layout::Rect,
+        offset: usize,
+        visible_end: usize,
+    ) {
+        let cache = self.cache.borrow();
+        let Some(cached) = cache.as_ref() else {
+            return;
+        };
+        struct LineSlice<'a> {
+            lines: &'a [ratatui::text::Line<'static>],
+        }
+        impl ratatui::widgets::Widget for LineSlice<'_> {
+            fn render(self, area: ratatui::layout::Rect, buffer: &mut ratatui::buffer::Buffer) {
+                for (row, line) in self.lines.iter().enumerate() {
+                    if row >= area.height as usize {
+                        break;
+                    }
+                    let row_area =
+                        ratatui::layout::Rect::new(area.x, area.y + row as u16, area.width, 1);
+                    ratatui::widgets::Paragraph::new(line.clone()).render(row_area, buffer);
+                }
+            }
+        }
+        frame.render_widget(
+            LineSlice {
+                lines: &cached.content.lines[offset..visible_end],
+            },
+            area,
+        );
+    }
+
+    fn render_visible_gauges(
+        &self,
+        frame: &mut ratatui::Frame<'_>,
+        area: ratatui::layout::Rect,
+        offset: usize,
+        theme: &crate::theme::Theme,
+    ) {
+        let cache = self.cache.borrow();
+        let Some(cached) = cache.as_ref() else {
+            return;
+        };
+        for &(logical, percent) in &cached.content.gauge_rows {
+            if logical >= offset && logical - offset < area.height as usize {
+                frame.render_widget(
+                    ratatui::widgets::Gauge::default()
+                        .ratio(percent as f64 / 100.0)
+                        .gauge_style(theme.fg(theme.sage).bg(theme.hairline))
+                        .style(theme.base()),
+                    ratatui::layout::Rect::new(
+                        area.x,
+                        area.y + (logical - offset) as u16,
+                        area.width,
+                        1,
+                    ),
+                );
+            }
+        }
+    }
+
+    fn id_rows(&self) -> (usize, usize) {
+        self.cache
+            .borrow()
+            .as_ref()
+            .map_or((0, 0), |cached| cached.content.id_rows)
     }
 }
 

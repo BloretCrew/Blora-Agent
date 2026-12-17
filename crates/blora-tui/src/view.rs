@@ -6,12 +6,12 @@
 mod composer;
 mod content_animation;
 mod context_dialog;
-pub(crate) use composer::visible_input;
 pub(super) use composer::{
     context_usage_line, render_composer, render_hints, render_status, split_dialog_rows,
     split_n_rows,
 };
 pub use composer::{fmt_tokens, wrap_text};
+pub(crate) use composer::{visible_input, visible_input_slice};
 mod add_provider_dialog;
 mod animated;
 mod dialog_context;

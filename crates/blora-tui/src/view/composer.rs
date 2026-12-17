@@ -367,12 +367,17 @@ pub fn render_hints(
 }
 
 pub fn visible_input(input: &str, width: usize) -> (String, u16) {
+    let (slice, col) = visible_input_slice(input, width);
+    (slice.to_owned(), col)
+}
+
+pub(crate) fn visible_input_slice(input: &str, width: usize) -> (&str, u16) {
     if width == 0 {
-        return (String::new(), 0);
+        return ("", 0);
     }
     let full = input.width();
     if full <= width {
-        return (input.to_owned(), u16::try_from(full).unwrap_or(0));
+        return (input, u16::try_from(full).unwrap_or(0));
     }
     let mut acc = 0usize;
     let mut start = input.len();
@@ -385,10 +390,7 @@ pub fn visible_input(input: &str, width: usize) -> (String, u16) {
         start = idx;
     }
     let slice = &input[start..];
-    (
-        slice.to_owned(),
-        u16::try_from(slice.width().min(width)).unwrap_or(0),
-    )
+    (slice, u16::try_from(slice.width().min(width)).unwrap_or(0))
 }
 
 #[must_use]

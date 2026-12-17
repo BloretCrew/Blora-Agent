@@ -62,19 +62,19 @@ pub fn paint_drop_shadow(
     .intersection(buffer.area);
     let bottom_shadow =
         Rect::new(rect.x.saturating_add(2), rect.bottom(), rect.width, 1).intersection(buffer.area);
+    let default_bg = if theme.bg == Color::Reset {
+        Color::Rgb(24, 24, 28)
+    } else {
+        theme.bg
+    };
+    let darken = |c: u8| (f64::from(c) * (0.62 + 0.38 * retain)).round() as u8;
     let shade = |buf: &mut ratatui::buffer::Buffer, area: Rect| {
         for y in area.y..area.bottom() {
             for x in area.x..area.right() {
                 let Some(cell) = buf.cell_mut((x, y)) else {
                     continue;
                 };
-                let default_bg = if theme.bg == Color::Reset {
-                    Color::Rgb(24, 24, 28)
-                } else {
-                    theme.bg
-                };
                 let bg = color_rgb(cell.bg, default_bg);
-                let darken = |c: u8| (f64::from(c) * (0.62 + 0.38 * retain)).round() as u8;
                 cell.bg = Color::Rgb(darken(bg.0), darken(bg.1), darken(bg.2));
             }
         }
@@ -89,6 +89,9 @@ pub fn paint_drop_shadow(
 }
 
 pub fn retheme_layer(buffer: &mut ratatui::buffer::Buffer, old: Theme, new: Theme) {
+    if old == new {
+        return;
+    }
     let before = old.colors();
     let after = new.colors();
     for cell in &mut buffer.content {
@@ -189,6 +192,18 @@ pub fn blend_region(buffer: &mut ratatui::buffer::Buffer, area: Rect, retain: f6
     if retain == 1.0 {
         return;
     }
+    let default_fg = if theme.text == Color::Reset {
+        Color::Rgb(32, 32, 32)
+    } else {
+        theme.text
+    };
+    let default_bg = if theme.bg == Color::Reset {
+        Color::Rgb(250, 250, 250)
+    } else {
+        theme.bg
+    };
+    let blend =
+        |f: u8, b: u8| (f64::from(b) + (f64::from(f) - f64::from(b)) * retain).round() as u8;
     for y in area.y..area.bottom() {
         for x in area.x..area.right() {
             let Some(cell) = buffer.cell_mut((x, y)) else {
@@ -200,21 +215,8 @@ pub fn blend_region(buffer: &mut ratatui::buffer::Buffer, area: Rect, retain: f6
                 cell.bg = fg;
                 cell.modifier.remove(Modifier::REVERSED);
             }
-            let default_fg = if theme.text == Color::Reset {
-                Color::Rgb(32, 32, 32)
-            } else {
-                theme.text
-            };
-            let default_bg = if theme.bg == Color::Reset {
-                Color::Rgb(250, 250, 250)
-            } else {
-                theme.bg
-            };
             let fg = color_rgb(cell.fg, default_fg);
             let bg = color_rgb(cell.bg, default_bg);
-            let blend = |f: u8, b: u8| {
-                (f64::from(b) + (f64::from(f) - f64::from(b)) * retain).round() as u8
-            };
             cell.fg = Color::Rgb(blend(fg.0, bg.0), blend(fg.1, bg.1), blend(fg.2, bg.2));
             cell.modifier.remove(
                 Modifier::BOLD | Modifier::DIM | Modifier::SLOW_BLINK | Modifier::RAPID_BLINK,

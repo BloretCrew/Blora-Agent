@@ -12,7 +12,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 use unicode_width::UnicodeWidthChar;
-use view::{highlight_selection, transcript_window};
+use view::highlight_selection;
 
 pub(crate) fn tool_details_for_indices(
     projection: &blora_session::SessionProjection,
@@ -85,7 +85,22 @@ pub(crate) fn render_readonly_lines(
     selection: Option<crate::selection::Selection>,
     theme: &Theme,
 ) {
-    let visible = transcript_window(lines, None, area.height as usize, scroll);
+    let height = area.height as usize;
+    if height == 0 || lines.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Vec::<Line<'static>>::new()).style(theme.base()),
+            area,
+        );
+        return;
+    }
+    let max_scroll = lines.len().saturating_sub(height);
+    let from_bottom = scroll.min(max_scroll);
+    let start = lines
+        .len()
+        .saturating_sub(height)
+        .saturating_sub(from_bottom);
+    let end = (start + height).min(lines.len());
+    let visible = lines[start..end].to_vec();
     let visible = highlight_selection(visible, area, selection, theme);
     frame.render_widget(Paragraph::new(visible).style(theme.base()), area);
 }
@@ -96,7 +111,7 @@ pub(crate) fn render_composer(
     model: &FrameModel<'_>,
     theme: &Theme,
 ) -> u16 {
-    render_editor(frame, prompt, model, theme, None).1
+    render_composer_impl(frame, prompt, model, theme, None).1
 }
 
 pub(crate) fn render_editor(
@@ -106,23 +121,137 @@ pub(crate) fn render_editor(
     theme: &Theme,
     cursor: Option<usize>,
 ) -> (u16, u16) {
+    render_composer_impl(frame, prompt, model, theme, cursor)
+}
+
+struct EditorSlice<'a> {
+    input: &'a str,
+    width: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+    offset: usize,
+    trailing_empty: bool,
+}
+
+impl<'a> EditorSlice<'a> {
+    fn new(input: &'a str, cursor: Option<usize>, width: usize, height: usize) -> Self {
+        let width = width.max(1);
+        let mut col = 0usize;
+        let mut row = 0usize;
+        let mut cursor_row = 0usize;
+        let mut cursor_col = 0usize;
+
+        for (byte, ch) in input.char_indices() {
+            let ch_width = ch.width().unwrap_or(0).min(width);
+            if ch != '\n' && col + ch_width > width {
+                row += 1;
+                col = 0;
+            }
+            if cursor == Some(byte) {
+                cursor_col = col;
+                cursor_row = row;
+            }
+            if ch == '\n' {
+                row += 1;
+                col = 0;
+            } else {
+                col += ch_width;
+            }
+        }
+
+        let trailing_empty = input.is_empty()
+            || input.ends_with('\n')
+            || (cursor == Some(input.len()) && col == width);
+        let (cursor_row, cursor_col) = match cursor {
+            Some(cursor) if cursor == input.len() => {
+                if col == width {
+                    row += 1;
+                    col = 0;
+                }
+                (row, col)
+            }
+            Some(_) => (cursor_row, cursor_col),
+            None => (0, 0),
+        };
+        let offset = cursor_row.saturating_sub(height.saturating_sub(1));
+        Self {
+            input,
+            width,
+            cursor_row,
+            cursor_col,
+            offset,
+            trailing_empty,
+        }
+    }
+
+    fn lines(&self) -> EditorLines<'a> {
+        EditorLines {
+            input: self.input,
+            width: self.width,
+            next_start: 0,
+            trailing_empty: self.trailing_empty,
+            yielded_trailing_empty: false,
+        }
+    }
+}
+
+struct EditorLines<'a> {
+    input: &'a str,
+    width: usize,
+    next_start: usize,
+    trailing_empty: bool,
+    yielded_trailing_empty: bool,
+}
+
+impl<'a> Iterator for EditorLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next_start >= self.input.len() {
+            if self.next_start == self.input.len()
+                && !self.yielded_trailing_empty
+                && self.trailing_empty
+            {
+                self.yielded_trailing_empty = true;
+                self.next_start = self.input.len() + 1;
+                return Some("");
+            }
+            self.next_start = self.input.len() + 1;
+            return None;
+        }
+
+        let start = self.next_start;
+        let mut col = 0usize;
+        let mut end = self.input.len();
+        let mut next_start = self.input.len();
+        for (relative, ch) in self.input[start..].char_indices() {
+            let offset = start + relative;
+            let ch_width = ch.width().unwrap_or(0).min(self.width);
+            if ch == '\n' {
+                end = offset;
+                next_start = offset + 1;
+                break;
+            }
+            if col + ch_width > self.width {
+                end = offset;
+                next_start = offset;
+                break;
+            }
+            col += ch_width;
+        }
+        self.next_start = next_start;
+        Some(&self.input[start..end])
+    }
+}
+
+fn render_composer_impl(
+    frame: &mut Frame<'_>,
+    prompt: Rect,
+    model: &FrameModel<'_>,
+    theme: &Theme,
+    cursor: Option<usize>,
+) -> (u16, u16) {
     let available = prompt.width.saturating_sub(3) as usize;
-    let (visible, cursor_row, cursor_col) = if let Some(cursor) = cursor {
-        let (lines, (row, col)) = draft_lines(model.input, cursor, available.max(1));
-        let offset = row.saturating_sub(prompt.height.saturating_sub(1) as usize);
-        (
-            lines
-                .into_iter()
-                .skip(offset)
-                .take(prompt.height as usize)
-                .collect::<Vec<_>>(),
-            (row - offset) as u16,
-            col as u16,
-        )
-    } else {
-        let (line, col) = view::visible_input(model.input, available);
-        (vec![line], 0, col)
-    };
     let imagine = model
         .projection
         .and_then(|p| p.session.as_ref())
@@ -137,23 +266,47 @@ pub(crate) fn render_editor(
     } else {
         theme.rose_bold()
     };
-    let lines = visible
-        .into_iter()
-        .enumerate()
-        .map(|(row, text)| {
-            Line::from(vec![
-                Span::styled(if row == 0 { "❯ " } else { "  " }, prompt_style),
-                if empty {
-                    Span::styled(
-                        view::composer_placeholder(imagine, model.running, available),
-                        theme.mute().bg(theme.bg_raised),
-                    )
-                } else {
-                    Span::styled(text, theme.base().bg(theme.bg_raised))
-                },
-            ])
-        })
-        .collect::<Vec<_>>();
+    let (lines, cursor_row, cursor_col) = if let Some(cursor) = cursor {
+        let slice = EditorSlice::new(model.input, Some(cursor), available, prompt.height as usize);
+        let lines = slice
+            .lines()
+            .skip(slice.offset)
+            .take(prompt.height as usize)
+            .enumerate()
+            .map(|(row, text)| {
+                Line::from(vec![
+                    Span::styled(if row == 0 { "❯ " } else { "  " }, prompt_style),
+                    if empty {
+                        Span::styled(
+                            view::composer_placeholder(imagine, model.running, available),
+                            theme.mute().bg(theme.bg_raised),
+                        )
+                    } else {
+                        Span::styled(text, theme.base().bg(theme.bg_raised))
+                    },
+                ])
+            })
+            .collect::<Vec<_>>();
+        (
+            lines,
+            (slice.cursor_row - slice.offset) as u16,
+            slice.cursor_col as u16,
+        )
+    } else {
+        let (text, col) = view::visible_input_slice(model.input, available);
+        let line = Line::from(vec![
+            Span::styled("❯ ", prompt_style),
+            if empty {
+                Span::styled(
+                    view::composer_placeholder(imagine, model.running, available),
+                    theme.mute().bg(theme.bg_raised),
+                )
+            } else {
+                Span::styled(text, theme.base().bg(theme.bg_raised))
+            },
+        ]);
+        (vec![line], 0, col)
+    };
     frame.render_widget(
         Paragraph::new(lines).style(theme.base().bg(theme.bg_raised)),
         prompt,
@@ -609,6 +762,30 @@ pub(crate) fn draft_lines(
     (lines, position)
 }
 
+/// Return the number of wrapped editor rows without allocating their text.
+pub(crate) fn draft_line_count(text: &str, cursor: usize, width: usize) -> usize {
+    let width = width.max(1);
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0).min(width);
+        if c != '\n' && col + w > width {
+            rows += 1;
+            col = 0;
+        }
+        if c == '\n' {
+            rows += 1;
+            col = 0;
+        } else {
+            col += w;
+        }
+    }
+    if cursor == text.len() && col == width {
+        rows += 1;
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,6 +1236,49 @@ mod tests {
         history.browse(&mut input, false);
         assert_eq!(input, "中a\n");
         assert!(!history.browsing());
+    }
+
+    #[test]
+    fn editor_lines_match_draft_wrapping_cursor_and_scrolling() {
+        fn check(input: &str, cursor: usize, width: usize, height: usize) {
+            let (all_lines, (cursor_row, cursor_col)) = draft_lines(input, cursor, width);
+            let offset = cursor_row.saturating_sub(height.saturating_sub(1));
+            let expected_lines = all_lines
+                .iter()
+                .skip(offset)
+                .take(height)
+                .cloned()
+                .collect::<Vec<_>>();
+            let expected_cursor = (cursor_row - offset, cursor_col);
+
+            let slice = EditorSlice::new(input, Some(cursor), width, height);
+            assert_eq!(slice.lines().count(), all_lines.len(), "{input:?}");
+            let lines = slice
+                .lines()
+                .skip(slice.offset)
+                .take(height)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(lines, expected_lines, "{input:?}");
+            assert_eq!(
+                (slice.cursor_row - slice.offset, slice.cursor_col),
+                expected_cursor,
+                "{input:?}"
+            );
+        }
+
+        for (input, cursor, width, height) in [
+            ("", 0, 4, 3),
+            ("a\n", 2, 4, 3),
+            ("abcd", 4, 4, 3),
+            ("abcd", 3, 3, 3),
+            ("verylongtext", 12, 4, 2),
+            ("中文a\n你", "中文a\n你".len(), 4, 3),
+            ("你a", "你".len(), 4, 3),
+            ("1\n2\n3\n4\n5\n", 10, 5, 2),
+        ] {
+            check(input, cursor, width, height);
+        }
     }
 
     #[test]

@@ -233,11 +233,22 @@ fn parse_align(cell: &str) -> Align {
 }
 
 fn visible_cell_width(text: &str) -> usize {
-    let mut plain = text.to_owned();
-    for marker in ["**", "__", "~~", "`"] {
-        plain = plain.replace(marker, "");
+    let mut width = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' => {}
+            '`' => {}
+            '_' if chars.peek() == Some(&'_') => {
+                chars.next();
+            }
+            '~' if chars.peek() == Some(&'~') => {
+                chars.next();
+            }
+            _ => width += ch.width().unwrap_or(0),
+        }
     }
-    plain.replace('*', "").width().max(1)
+    width.max(1)
 }
 
 fn fit_columns(natural: &[usize], usable: usize) -> Vec<usize> {
@@ -544,64 +555,77 @@ fn render_inlines(
     theme: &Theme,
 ) -> Vec<Span<'static>> {
     let mut out = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '`' {
-            if let Some(end) = find_closing(&chars, i + 1, '`') {
-                let inner: String = chars[i + 1..end].iter().collect();
-                out.extend(highlight(inner, theme.fg(theme.amber), needle, theme));
-                i = end + 1;
+    let mut rest = text;
+    let mut prev = None;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('`') {
+            if let Some(end) = find_ascii(after, '`') {
+                let (inner, next) = after.split_at(end);
+                out.extend(highlight(
+                    inner.to_owned(),
+                    theme.fg(theme.amber),
+                    needle,
+                    theme,
+                ));
+                rest = &next[1..];
+                prev = Some('`');
                 continue;
             }
         }
-        if take_delim(&chars, i, "**") || take_delim(&chars, i, "__") {
-            let delim = if take_delim(&chars, i, "**") {
-                "**"
-            } else {
-                "__"
-            };
-            if let Some(end) = find_delim(&chars, i + 2, delim) {
-                let inner: String = chars[i + 2..end].iter().collect();
+        let bold_delim = if rest.starts_with("**") {
+            Some("**")
+        } else if rest.starts_with("__") {
+            Some("__")
+        } else {
+            None
+        };
+        if let Some(delim) = bold_delim {
+            let after = &rest[2..];
+            if let Some(end) = after.find(delim) {
+                let (inner, next) = after.split_at(end);
                 out.extend(highlight(
-                    inner,
+                    inner.to_owned(),
                     base.add_modifier(Modifier::BOLD),
                     needle,
                     theme,
                 ));
-                i = end + delim.len();
+                rest = &next[2..];
+                prev = delim.chars().last();
                 continue;
             }
         }
-        if take_delim(&chars, i, "~~") {
-            if let Some(end) = find_delim(&chars, i + 2, "~~") {
-                let inner: String = chars[i + 2..end].iter().collect();
+        if let Some(after) = rest.strip_prefix("~~") {
+            if let Some(end) = after.find("~~") {
+                let (inner, next) = after.split_at(end);
                 out.extend(highlight(
-                    inner,
+                    inner.to_owned(),
                     base.add_modifier(Modifier::CROSSED_OUT),
                     needle,
                     theme,
                 ));
-                i = end + 2;
+                rest = &next[2..];
+                prev = Some('~');
                 continue;
             }
         }
-        if chars[i] == '*' || (chars[i] == '_' && italic_ok(&chars, i)) {
-            let mark = chars[i];
-            if let Some(end) = find_char(&chars, i + 1, mark) {
-                let inner: String = chars[i + 1..end].iter().collect();
+        if rest.starts_with('*') || (rest.starts_with('_') && italic_ok(prev)) {
+            let mark = rest.as_bytes()[0] as char;
+            let after = &rest[1..];
+            if let Some(end) = find_ascii_nonempty(after, mark) {
+                let (inner, next) = after.split_at(end);
                 out.extend(highlight(
-                    inner,
+                    inner.to_owned(),
                     base.add_modifier(Modifier::ITALIC),
                     needle,
                     theme,
                 ));
-                i = end + 1;
+                rest = &next[1..];
+                prev = Some(mark);
                 continue;
             }
         }
-        if chars[i] == '[' {
-            if let Some((label, href, next)) = parse_link(&chars, i) {
+        if rest.starts_with('[') {
+            if let Some((label, href, next)) = parse_link(rest) {
                 out.extend(highlight(
                     label,
                     theme.fg(theme.sage).add_modifier(Modifier::UNDERLINED),
@@ -611,69 +635,47 @@ fn render_inlines(
                 if !href.is_empty() {
                     out.push(Span::styled(format!(" ({href})"), theme.mute()));
                 }
-                i = next;
+                rest = next;
+                prev = Some(')');
                 continue;
             }
         }
-        let start = i;
-        i += 1;
-        while i < chars.len()
-            && chars[i] != '`'
-            && chars[i] != '*'
-            && chars[i] != '_'
-            && chars[i] != '~'
-            && chars[i] != '['
-        {
-            i += 1;
-        }
-        let chunk: String = chars[start..i].iter().collect();
-        out.extend(highlight(chunk, base, needle, theme));
+        let first_end = rest.chars().next().map_or(0, char::len_utf8);
+        let end = rest[first_end..]
+            .char_indices()
+            .find(|(_, ch)| matches!(ch, '`' | '*' | '_' | '~' | '['))
+            .map_or(rest.len(), |(index, _)| first_end + index);
+        let chunk = &rest[..end];
+        out.extend(highlight(chunk.to_owned(), base, needle, theme));
+        prev = chunk.chars().last().or(prev);
+        rest = &rest[end..];
     }
     out
 }
 
-fn italic_ok(chars: &[char], i: usize) -> bool {
-    let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
+fn italic_ok(prev: Option<char>) -> bool {
     !prev.is_some_and(|ch| ch.is_ascii_alphanumeric())
 }
 
-fn take_delim(chars: &[char], i: usize, delim: &str) -> bool {
-    let d: Vec<char> = delim.chars().collect();
-    chars.get(i..i + d.len()) == Some(d.as_slice())
+fn find_ascii(text: &str, mark: char) -> Option<usize> {
+    text.find(mark)
 }
 
-fn find_delim(chars: &[char], start: usize, delim: &str) -> Option<usize> {
-    let d: Vec<char> = delim.chars().collect();
-    let mut i = start;
-    while i + d.len() <= chars.len() {
-        if chars[i..i + d.len()] == d[..] {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+fn find_ascii_nonempty(text: &str, mark: char) -> Option<usize> {
+    find_ascii(text, mark).filter(|end| *end > 0)
 }
 
-fn find_closing(chars: &[char], start: usize, mark: char) -> Option<usize> {
-    chars[start..]
-        .iter()
-        .position(|ch| *ch == mark)
-        .map(|p| start + p)
-}
-
-fn find_char(chars: &[char], start: usize, mark: char) -> Option<usize> {
-    find_closing(chars, start, mark).filter(|end| *end > start)
-}
-
-fn parse_link(chars: &[char], i: usize) -> Option<(String, String, usize)> {
-    let close = find_char(chars, i + 1, ']')?;
-    if chars.get(close + 1).copied() != Some('(') {
+fn parse_link(text: &str) -> Option<(String, String, &str)> {
+    let after_bracket = text.strip_prefix('[')?;
+    let close = find_ascii_nonempty(after_bracket, ']')?;
+    let (label, rest) = after_bracket.split_at(close);
+    let after_open = rest.strip_prefix("](")?;
+    let end = find_ascii_nonempty(after_open, ')')?;
+    let (href, next) = after_open.split_at(end);
+    if label.is_empty() || href.is_empty() {
         return None;
     }
-    let end = find_char(chars, close + 2, ')')?;
-    let label: String = chars[i + 1..close].iter().collect();
-    let href: String = chars[close + 2..end].iter().collect();
-    Some((label, href, end + 1))
+    Some((label.to_owned(), href.to_owned(), &next[1..]))
 }
 
 fn highlight(
@@ -685,6 +687,9 @@ fn highlight(
     let Some(needle) = needle.filter(|item| !item.is_empty()) else {
         return vec![Span::styled(text, style)];
     };
+    if find_ascii_lowercase(&text, needle).is_none() {
+        return vec![Span::styled(text, style)];
+    }
     let lower = text.to_ascii_lowercase();
     let mut spans = Vec::new();
     let mut rest = text.as_str();
@@ -708,27 +713,53 @@ fn highlight(
     spans
 }
 
+fn find_ascii_lowercase(haystack: &str, needle: &str) -> Option<usize> {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let end = haystack.len().checked_sub(needle.len())?;
+    let first = needle[0].to_ascii_lowercase();
+    let mut start = 0;
+    while start <= end {
+        if haystack[start].to_ascii_lowercase() == first
+            && haystack[start..start + needle.len()]
+                .iter()
+                .zip(needle)
+                .all(|(&left, &right)| left.to_ascii_lowercase() == right)
+        {
+            return Some(start);
+        }
+        start += 1;
+    }
+    None
+}
+
 fn wrap_spans(spans: Vec<Span<'static>>, width: usize, _theme: &Theme) -> Vec<Vec<Span<'static>>> {
     let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
     let mut w = 0usize;
     for span in spans {
         let style = span.style;
+        let mut run = String::new();
         for ch in span.content.chars() {
             let cw = ch.width().unwrap_or(0);
             if w + cw > width && w > 0 {
+                let line = lines.last_mut().expect("line");
+                if !run.is_empty() {
+                    line.push(Span::styled(std::mem::take(&mut run), style));
+                }
                 lines.push(Vec::new());
                 w = 0;
             }
-            let line = lines.last_mut().expect("line");
-            if let Some(last) = line.last_mut() {
-                if last.style == style {
-                    last.content.to_mut().push(ch);
-                    w += cw;
-                    continue;
-                }
-            }
-            line.push(Span::styled(ch.to_string(), style));
+            run.push(ch);
             w += cw;
+        }
+        if !run.is_empty() {
+            lines
+                .last_mut()
+                .expect("line")
+                .push(Span::styled(run, style));
         }
     }
     lines

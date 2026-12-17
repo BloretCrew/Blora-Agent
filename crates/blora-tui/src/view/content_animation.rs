@@ -29,6 +29,8 @@ pub(crate) struct ContentAnimation {
     area: Option<Rect>,
     raw: Vec<Cell>,
     transitions: HashMap<usize, CellTransition>,
+    target_heads: Vec<Option<usize>>,
+    old_heads: Vec<Option<usize>>,
 }
 
 impl ContentAnimation {
@@ -37,6 +39,8 @@ impl ContentAnimation {
         self.area = None;
         self.raw.clear();
         self.transitions.clear();
+        self.target_heads.clear();
+        self.old_heads.clear();
     }
 
     /// Blend a freshly rendered frame against the last raw render. A first
@@ -60,7 +64,7 @@ impl ContentAnimation {
     ) {
         if reduce_motion {
             self.area = Some(area);
-            self.raw = buffer.content.clone();
+            self.raw.clone_from(&buffer.content);
             self.transitions.clear();
             return;
         }
@@ -71,61 +75,75 @@ impl ContentAnimation {
         let cells = buffer.content.len();
         if self.area != Some(area) || self.raw.len() != cells {
             self.area = Some(area);
-            self.raw = buffer.content.clone();
+            self.raw.clone_from(&buffer.content);
             self.transitions.clear();
             return;
         }
-
-        let next_raw = buffer.content.clone();
-        let old_raw = &self.raw;
+        if self.transitions.is_empty() && self.raw == buffer.content {
+            return;
+        }
         let width = area.width as usize;
-        let target_heads = wide_continuation_heads(&next_raw, width);
-        let old_heads = wide_continuation_heads(old_raw, width);
-        let theme = Theme::current();
-        let mut next_transitions = HashMap::with_capacity(self.transitions.len());
+        fill_wide_continuation_heads(&buffer.content, width, &mut self.target_heads);
+        fill_wide_continuation_heads(&self.raw, width, &mut self.old_heads);
+        let mut theme = None;
 
         for index in 0..cells {
-            let target = &next_raw[index];
-            let old = &old_raw[index];
-            if target_heads[index].is_some() {
+            if self.target_heads[index].is_some() {
                 // A wide glyph's continuation cell is never independently
                 // interpolated; it follows the head and stays blank.
-                buffer.content[index] = target.clone();
+                self.transitions.remove(&index);
+                if self.raw[index] != buffer.content[index] {
+                    self.raw[index].clone_from(&buffer.content[index]);
+                }
                 continue;
             }
 
-            let existing = self.transitions.get(&index);
-            let currently_visible = existing
-                .map(|transition| sample_transition(transition, now, &theme))
-                .unwrap_or_else(|| old.clone());
-            if old == target {
-                if let Some(transition) = existing {
+            if self.raw[index] == buffer.content[index] {
+                if let Some(transition) = self.transitions.get(&index) {
                     if now.saturating_duration_since(transition.started)
                         < crate::dialogs::TRANSITION_DURATION
                     {
-                        buffer.content[index] = currently_visible;
-                        next_transitions.insert(index, transition.clone());
+                        let theme = theme.get_or_insert_with(Theme::current);
+                        buffer.content[index] = sample_transition(transition, now, theme);
                     } else {
                         buffer.content[index] = transition.target.clone();
+                        self.transitions.remove(&index);
                     }
                 }
                 continue;
             }
-            if spinner_step(old, target) && old_heads[index].is_none() {
-                buffer.content[index] = target.clone();
+
+            let target = buffer.content[index].clone();
+            let old = std::mem::replace(&mut self.raw[index], target.clone());
+            if self.target_heads[index].is_some() {
+                buffer.content[index] = target;
+                self.transitions.remove(&index);
+                continue;
+            }
+            if spinner_step(&old, &target) && self.old_heads[index].is_none() {
+                buffer.content[index] = target;
+                self.transitions.remove(&index);
                 continue;
             }
 
-            if existing.is_some_and(|transition| {
+            if self.transitions.get(&index).is_some_and(|transition| {
                 now.saturating_duration_since(transition.started)
                     >= crate::dialogs::TRANSITION_DURATION
             }) {
-                buffer.content[index] = target.clone();
+                buffer.content[index] = target;
+                self.transitions.remove(&index);
                 continue;
             }
 
-            if currently_visible == *target {
-                buffer.content[index] = target.clone();
+            let theme = theme.get_or_insert_with(Theme::current);
+            let currently_visible = self
+                .transitions
+                .get(&index)
+                .map(|transition| sample_transition(transition, now, theme))
+                .unwrap_or_else(|| old.clone());
+            if currently_visible == target {
+                buffer.content[index] = target;
+                self.transitions.remove(&index);
                 continue;
             }
 
@@ -134,13 +152,13 @@ impl ContentAnimation {
                 target: target.clone(),
                 started: now,
             };
-            buffer.content[index] = sample_transition(&transition, now, &theme);
-            next_transitions.insert(index, transition);
+            buffer.content[index] = sample_transition(&transition, now, theme);
+            self.transitions.insert(index, transition);
         }
 
         // Mirror the head's background onto wide-glyph continuation cells so
         // a fading glyph never shows a seam between its two cells.
-        for (index, head) in target_heads.iter().enumerate() {
+        for (index, head) in self.target_heads.iter().enumerate() {
             if let Some(head) = head {
                 buffer.content[index].set_symbol(" ");
                 buffer.content[index].fg = Color::Reset;
@@ -148,9 +166,6 @@ impl ContentAnimation {
                 buffer.content[index].modifier = Modifier::empty();
             }
         }
-
-        self.raw = next_raw;
-        self.transitions = next_transitions;
     }
 
     pub(crate) fn active(&self, now: Instant) -> bool {
@@ -253,10 +268,11 @@ fn spinner_step(old: &Cell, new: &Cell) -> bool {
     is_spinner(old_symbol) && is_spinner(new_symbol)
 }
 
-fn wide_continuation_heads(cells: &[Cell], width: usize) -> Vec<Option<usize>> {
-    let mut heads = vec![None; cells.len()];
+fn fill_wide_continuation_heads(cells: &[Cell], width: usize, heads: &mut Vec<Option<usize>>) {
+    heads.clear();
+    heads.resize(cells.len(), None);
     if width == 0 {
-        return heads;
+        return;
     }
     for row_start in (0..cells.len()).step_by(width) {
         let row_end = (row_start + width).min(cells.len());
@@ -273,7 +289,6 @@ fn wide_continuation_heads(cells: &[Cell], width: usize) -> Vec<Option<usize>> {
             }
         }
     }
-    heads
 }
 
 fn blend_modifiers(from: Modifier, to: Modifier, alpha: f64) -> Modifier {
