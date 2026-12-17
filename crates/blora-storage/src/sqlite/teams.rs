@@ -99,7 +99,12 @@ impl SqliteStore {
                     assignee_agent_id, depends_on_json, blocked_reason, review_state,
                     heartbeat_at, created_at, updated_at, completed_at,
                     dispatch_agent_id, attempt, max_attempts
-             FROM team_tasks WHERE dispatch_agent_id=?1 ORDER BY updated_at DESC LIMIT 1",
+             FROM team_tasks
+             WHERE dispatch_agent_id=?1
+                OR (assignee_agent_id=?1 AND dispatch_agent_id IS NULL)
+             ORDER BY CASE WHEN dispatch_agent_id=?1 THEN 0 ELSE 1 END,
+                      updated_at DESC
+             LIMIT 1",
             [agent.as_str()],
             team_records::team_task_row,
         )
@@ -435,7 +440,7 @@ impl SqliteStore {
         status: &str,
         event: NewEvent,
     ) -> Result<Option<EventEnvelope>> {
-        if !matches!(status, "review" | "failed" | "cancelled") {
+        if !matches!(status, "review" | "failed" | "cancelled" | "interrupted") {
             return Err(BloraError::storage("invalid team dispatch terminal status"));
         }
         let mut conn = self.lock();
@@ -444,7 +449,7 @@ impl SqliteStore {
             .map_err(BloraError::storage)?;
         let task_id: Option<String> = tx
             .query_row(
-                "SELECT id FROM team_tasks WHERE dispatch_agent_id=?1 AND status='in_progress'",
+                "SELECT id FROM team_tasks WHERE dispatch_agent_id=?1 AND status IN ('in_progress','review')",
                 [agent.as_str()],
                 |row| row.get(0),
             )
@@ -454,24 +459,22 @@ impl SqliteStore {
             tx.commit().map_err(BloraError::storage)?;
             return Ok(None);
         };
-        if let Some(current_status) = tx
+        let current_status: String = tx
             .query_row(
                 "SELECT status FROM team_tasks WHERE id=?1",
                 [&task_id],
-                |row| row.get::<_, String>(0),
+                |row| row.get(0),
             )
-            .optional()
-            .map_err(BloraError::storage)?
-        {
-            Self::validate_team_task_transition(&current_status, status)?;
-        }
+            .map_err(BloraError::storage)?;
+        Self::validate_team_task_transition(&current_status, status)?;
         let changed = tx
             .execute(
                 "UPDATE team_tasks SET status=?2, updated_at=?3,
                     completed_at=CASE WHEN ?2 IN ('done','cancelled') THEN ?3 ELSE NULL END,
+                    blocked_reason=CASE WHEN ?2='interrupted' THEN 'worker interrupted' ELSE blocked_reason END,
                     dispatch_agent_id=CASE WHEN ?2='review' THEN dispatch_agent_id ELSE NULL END
-                 WHERE id=?1 AND status='in_progress' AND dispatch_agent_id=?4",
-                params![task_id, status, Utc::now().to_rfc3339(), agent.as_str()],
+                 WHERE id=?1 AND status=?4 AND dispatch_agent_id=?5",
+                params![task_id, status, Utc::now().to_rfc3339(), current_status, agent.as_str()],
             )
             .map_err(BloraError::storage)?;
         if changed != 1 {
@@ -2355,5 +2358,238 @@ mod tests {
             .set_team_task_status(&task, "done", None, None, None, None)
             .unwrap();
         assert!(store.team_agent_ids("/tmp").unwrap().is_empty());
+    }
+
+    #[test]
+    fn team_task_lookup_prefers_active_dispatch_and_falls_back_to_assignee() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let team = blora_types::TeamId::generate();
+        let agent = AgentId::generate();
+        store
+            .insert_team(&TeamRecord {
+                owner_session_id: None,
+                id: team.clone(),
+                workspace_path: "/tmp".to_owned(),
+                name: "lookup".to_owned(),
+                description: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let historical = blora_types::TeamTaskId::generate();
+        store
+            .insert_team_task(&TeamTaskRecord {
+                dispatch_agent_id: None,
+                attempt: 1,
+                max_attempts: 3,
+                id: historical.clone(),
+                team_id: team.clone(),
+                column_id: None,
+                title: "historical".to_owned(),
+                description: None,
+                status: "interrupted".to_owned(),
+                priority: 0,
+                assignee_agent_id: Some(agent.clone()),
+                depends_on_json: None,
+                blocked_reason: Some("worker interrupted".to_owned()),
+                review_state: None,
+                heartbeat_at: None,
+                created_at: now,
+                updated_at: now + chrono::Duration::seconds(1),
+                completed_at: None,
+            })
+            .unwrap();
+        let active = blora_types::TeamTaskId::generate();
+        store
+            .insert_team_task(&TeamTaskRecord {
+                dispatch_agent_id: Some(agent.clone()),
+                attempt: 1,
+                max_attempts: 3,
+                id: active.clone(),
+                team_id: team,
+                column_id: None,
+                title: "active".to_owned(),
+                description: None,
+                status: "in_progress".to_owned(),
+                priority: 0,
+                assignee_agent_id: Some(agent.clone()),
+                depends_on_json: None,
+                blocked_reason: None,
+                review_state: None,
+                heartbeat_at: None,
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_team_task_for_agent(&agent).unwrap().unwrap().id,
+            active
+        );
+        store
+            .set_team_task_status(&active, "review", None, None, None, None)
+            .unwrap();
+        store
+            .set_team_task_status(&active, "done", None, None, None, None)
+            .unwrap();
+        let fallback = store.get_team_task_for_agent(&agent).unwrap().unwrap();
+        assert_eq!(fallback.id, historical);
+        assert_eq!(fallback.status, "interrupted");
+        assert_eq!(fallback.assignee_agent_id, Some(agent));
+    }
+
+    #[test]
+    fn interrupted_completion_atomically_updates_agent_task_and_events() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let parent = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: "/tmp".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let child = store
+            .create_session(CreateSession {
+                title: None,
+                workspace_path: "/tmp".to_owned(),
+                mode: Mode::Code,
+                parent_session_id: Some(parent.clone()),
+            })
+            .unwrap();
+        let team = blora_types::TeamId::generate();
+        store
+            .insert_team(&TeamRecord {
+                owner_session_id: Some(parent.clone()),
+                id: team.clone(),
+                workspace_path: "/tmp".to_owned(),
+                name: "interrupted completion".to_owned(),
+                description: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let agent = AgentId::generate();
+        store
+            .insert_agent(&crate::AgentRecord {
+                id: agent.clone(),
+                parent_session_id: parent.clone(),
+                child_session_id: child.clone(),
+                role: "worker".to_owned(),
+                depth: 1,
+                status: "running".to_owned(),
+                budget_turns: 1,
+                workspace_read_only: false,
+                summary: None,
+                summary_delivered: false,
+                owner_pid: None,
+                cancel_requested: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let task = blora_types::TeamTaskId::generate();
+        store
+            .insert_team_task(&TeamTaskRecord {
+                dispatch_agent_id: None,
+                attempt: 0,
+                max_attempts: 3,
+                id: task.clone(),
+                team_id: team,
+                column_id: None,
+                title: "interrupted task".to_owned(),
+                description: None,
+                status: "ready".to_owned(),
+                priority: 0,
+                assignee_agent_id: None,
+                depends_on_json: None,
+                blocked_reason: None,
+                review_state: None,
+                heartbeat_at: None,
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+            })
+            .unwrap();
+        assert!(store.claim_team_task(&task, None, None).unwrap());
+        store.record_team_task_dispatch(&task, &agent).unwrap();
+        let agent_payload = KnownPayload::SubagentFailed(blora_events::SubagentFailed {
+            agent_id: agent.clone(),
+            error: "interrupted".to_owned(),
+            status: Some("interrupted".to_owned()),
+        });
+        let team_payload = |status: &str| {
+            NewEvent::new(
+                parent.clone(),
+                KnownPayload::TeamTaskUpdated(TeamTaskUpdated {
+                    task_id: task.clone(),
+                    status: status.to_owned(),
+                    action: "worker_finished".to_owned(),
+                    agent_id: Some(agent.clone()),
+                    agent_session_id: Some(child.clone()),
+                    attempt: Some(1),
+                    occurred_at: Some(now.to_rfc3339()),
+                    result_summary: Some("interrupted".to_owned()),
+                }),
+            )
+        };
+        let (agent_event, team_event) = store
+            .finish_agent_and_team_task_with_events(
+                &agent,
+                "interrupted",
+                Some("interrupted"),
+                NewEvent::new(parent.clone(), agent_payload.clone()),
+                Some("interrupted"),
+                Some(team_payload("interrupted")),
+                None,
+                Utc::now(),
+                Some(now),
+            )
+            .unwrap();
+        assert!(agent_event.is_some());
+        assert!(team_event.is_some());
+        let finished_agent = store.get_agent(&agent).unwrap();
+        assert_eq!(finished_agent.status, "interrupted");
+        let finished_task = store.get_team_task(&task).unwrap().unwrap();
+        assert_eq!(finished_task.status, "interrupted");
+        assert_eq!(finished_task.dispatch_agent_id, None);
+        assert_eq!(finished_task.assignee_agent_id, Some(agent.clone()));
+        assert_eq!(
+            finished_task.blocked_reason.as_deref(),
+            Some("worker interrupted")
+        );
+        let event_count = store
+            .load_events(&parent)
+            .unwrap()
+            .iter()
+            .filter(|event| event.event_type == "team.task.updated")
+            .count();
+        assert_eq!(event_count, 1);
+        let (again_agent, again_team) = store
+            .finish_agent_and_team_task_with_events(
+                &agent,
+                "interrupted",
+                Some("interrupted"),
+                NewEvent::new(parent.clone(), agent_payload),
+                Some("interrupted"),
+                Some(team_payload("interrupted")),
+                None,
+                Utc::now(),
+                None,
+            )
+            .unwrap();
+        assert!(again_agent.is_none());
+        assert!(again_team.is_none());
+        assert_eq!(
+            store
+                .load_events(&parent)
+                .unwrap()
+                .iter()
+                .filter(|event| event.event_type == "team.task.updated")
+                .count(),
+            1
+        );
     }
 }

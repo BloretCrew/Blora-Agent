@@ -422,7 +422,7 @@ mod tests {
                     status: "in_progress".to_owned(),
                     priority: 1,
                     assignee_agent_id: Some(agent_id.clone()),
-                    dispatch_agent_id: Some(agent_id),
+                    dispatch_agent_id: Some(agent_id.clone()),
                     depends_on_json: None,
                     blocked_reason: None,
                     review_state: None,
@@ -527,6 +527,7 @@ mod tests {
         let workspace_path = workspace.to_string_lossy().into_owned();
         let session;
         let child;
+        let agent_id;
         let team;
         let task;
         let created = chrono::Utc::now() - chrono::Duration::minutes(20);
@@ -551,7 +552,7 @@ mod tests {
                     parent_session_id: Some(session.clone()),
                 })
                 .unwrap();
-            let agent_id = blora_types::AgentId::generate();
+            agent_id = blora_types::AgentId::generate();
             store
                 .insert_agent(&blora_storage::AgentRecord {
                     id: agent_id.clone(),
@@ -593,7 +594,7 @@ mod tests {
                     status: "in_progress".to_owned(),
                     priority: 1,
                     assignee_agent_id: Some(agent_id.clone()),
-                    dispatch_agent_id: Some(agent_id),
+                    dispatch_agent_id: Some(agent_id.clone()),
                     depends_on_json: None,
                     blocked_reason: None,
                     review_state: None,
@@ -665,10 +666,29 @@ mod tests {
             .into_iter()
             .filter(|event| {
                 event.event_type == "team.task.updated"
-                    && event.payload["action"] == "stale_dispatch_recovered"
+                    && event.payload["action"] == "worker_finished"
+                    && event.payload["status"] == "interrupted"
+                    && event.payload["task_id"] == serde_json::json!(task.as_str())
             })
             .count();
         assert_eq!(recovery_events, 1);
+        assert_eq!(store.get_agent(&agent_id).unwrap().status, "interrupted");
+        assert_eq!(
+            store
+                .get_team_task(&task)
+                .unwrap()
+                .unwrap()
+                .dispatch_agent_id,
+            None
+        );
+        assert_eq!(
+            store
+                .get_team_task(&task)
+                .unwrap()
+                .unwrap()
+                .assignee_agent_id,
+            Some(agent_id.clone())
+        );
 
         let retry_url = format!("http://{address}/api/teams/{team}/tasks/{task}/retry");
         let retry_body = tokio::task::spawn_blocking(move || {
@@ -683,6 +703,317 @@ mod tests {
         let retry: serde_json::Value = serde_json::from_str(&retry_body).unwrap();
         assert_eq!(retry["queued"], true);
         assert_eq!(store.get_team_task(&task).unwrap().unwrap().status, "ready");
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_workers_recover_crashed_task_without_touching_review_task() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("parallel-recovery.db");
+        let workspace = directory.path().join("parallel-recovery-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_path = workspace.to_string_lossy().into_owned();
+        let session;
+        let team;
+        let completed_child;
+        let crashed_child;
+        let completed_agent;
+        let crashed_agent;
+        let review_task;
+        let crashed_task;
+        {
+            let store = blora_storage::SqliteStore::open(&database).unwrap();
+            let runtime = test_runtime(blora_storage::SqliteStore::open(&database).unwrap());
+            let (owner, _) = runtime.create_user("parallel recovery owner").unwrap();
+            session = runtime
+                .create_session(blora_storage::CreateSession {
+                    title: None,
+                    workspace_path: workspace_path.clone(),
+                    mode: blora_types::Mode::Code,
+                    parent_session_id: None,
+                })
+                .unwrap();
+            runtime.set_session_user(&session, &owner.id).unwrap();
+            completed_child = runtime
+                .create_session(blora_storage::CreateSession {
+                    title: None,
+                    workspace_path: workspace_path.clone(),
+                    mode: blora_types::Mode::Code,
+                    parent_session_id: Some(session.clone()),
+                })
+                .unwrap();
+            crashed_child = runtime
+                .create_session(blora_storage::CreateSession {
+                    title: None,
+                    workspace_path: workspace_path.clone(),
+                    mode: blora_types::Mode::Code,
+                    parent_session_id: Some(session.clone()),
+                })
+                .unwrap();
+            let now = chrono::Utc::now();
+            let stale = now - chrono::Duration::minutes(20);
+            completed_agent = blora_types::AgentId::generate();
+            crashed_agent = blora_types::AgentId::generate();
+            store
+                .insert_agent(&blora_storage::AgentRecord {
+                    id: completed_agent.clone(),
+                    parent_session_id: session.clone(),
+                    child_session_id: completed_child.clone(),
+                    role: "worker".to_owned(),
+                    depth: 1,
+                    status: "completed".to_owned(),
+                    budget_turns: 4,
+                    workspace_read_only: false,
+                    summary: Some("finished normally".to_owned()),
+                    summary_delivered: true,
+                    owner_pid: None,
+                    cancel_requested: false,
+                    created_at: stale,
+                    updated_at: now,
+                })
+                .unwrap();
+            store
+                .insert_agent(&blora_storage::AgentRecord {
+                    id: crashed_agent.clone(),
+                    parent_session_id: session.clone(),
+                    child_session_id: crashed_child.clone(),
+                    role: "worker".to_owned(),
+                    depth: 1,
+                    status: "running".to_owned(),
+                    budget_turns: 4,
+                    workspace_read_only: false,
+                    summary: None,
+                    summary_delivered: false,
+                    owner_pid: None,
+                    cancel_requested: false,
+                    created_at: stale,
+                    updated_at: stale,
+                })
+                .unwrap();
+            team = blora_types::TeamId::generate();
+            store
+                .insert_team(&blora_storage::TeamRecord {
+                    owner_session_id: Some(session.clone()),
+                    id: team.clone(),
+                    workspace_path: workspace_path.clone(),
+                    name: "parallel recovery".to_owned(),
+                    description: None,
+                    created_at: stale,
+                    updated_at: stale,
+                })
+                .unwrap();
+            review_task = blora_types::TeamTaskId::generate();
+            store
+                .insert_team_task(&blora_storage::TeamTaskRecord {
+                    id: review_task.clone(),
+                    team_id: team.clone(),
+                    column_id: None,
+                    title: "completed worker".to_owned(),
+                    description: None,
+                    status: "review".to_owned(),
+                    priority: 2,
+                    assignee_agent_id: Some(completed_agent.clone()),
+                    dispatch_agent_id: Some(completed_agent.clone()),
+                    depends_on_json: None,
+                    blocked_reason: None,
+                    review_state: None,
+                    heartbeat_at: None,
+                    created_at: stale,
+                    updated_at: now,
+                    completed_at: None,
+                    attempt: 1,
+                    max_attempts: 3,
+                })
+                .unwrap();
+            crashed_task = blora_types::TeamTaskId::generate();
+            store
+                .insert_team_task(&blora_storage::TeamTaskRecord {
+                    id: crashed_task.clone(),
+                    team_id: team.clone(),
+                    column_id: None,
+                    title: "crashed worker".to_owned(),
+                    description: None,
+                    status: "in_progress".to_owned(),
+                    priority: 1,
+                    assignee_agent_id: Some(crashed_agent.clone()),
+                    dispatch_agent_id: Some(crashed_agent.clone()),
+                    depends_on_json: None,
+                    blocked_reason: None,
+                    review_state: None,
+                    heartbeat_at: None,
+                    created_at: stale,
+                    updated_at: stale,
+                    completed_at: None,
+                    attempt: 1,
+                    max_attempts: 3,
+                })
+                .unwrap();
+        }
+
+        let rerun_runtime = Arc::new(test_runtime(
+            blora_storage::SqliteStore::open(&database).unwrap(),
+        ));
+        let (owner, owner_token) = rerun_runtime.create_user("parallel operator").unwrap();
+        let (_, other_token) = rerun_runtime.create_user("parallel outsider").unwrap();
+        rerun_runtime.set_session_user(&session, &owner.id).unwrap();
+        rerun_runtime
+            .set_session_user(&completed_child, &owner.id)
+            .unwrap();
+        rerun_runtime
+            .set_session_user(&crashed_child, &owner.id)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_runtime = rerun_runtime.clone();
+        let server_workspace = workspace.clone();
+        let connector_home = Some(directory.path().join("connector-home"));
+        let server = tokio::spawn(async move {
+            crate::server_runtime::serve_with_listener_and_control(
+                server_runtime,
+                listener,
+                server_workspace,
+                true,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                None,
+                None,
+                connector_home,
+            )
+            .await
+        });
+
+        let request = |method: &'static str, path: String, token: String| async move {
+            tokio::task::spawn_blocking(move || {
+                let url = format!("http://{address}{path}");
+                let mut request = if method == "GET" {
+                    ureq::get(&url)
+                } else {
+                    ureq::post(&url)
+                };
+                request = request.set("Authorization", &format!("Bearer {token}"));
+                let response = match request.call() {
+                    Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+                    Err(error) => panic!("{error}"),
+                };
+                (response.status(), response.into_string().unwrap())
+            })
+            .await
+            .unwrap()
+        };
+
+        let (status, board_body) = request(
+            "GET",
+            format!("/api/teams/{team}/board"),
+            owner_token.clone(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let board: serde_json::Value = serde_json::from_str(&board_body).unwrap();
+        let tasks = board["tasks"].as_array().unwrap();
+        let review = tasks
+            .iter()
+            .find(|task| task["id"] == review_task.to_string())
+            .unwrap();
+        let crashed = tasks
+            .iter()
+            .find(|task| task["id"] == crashed_task.to_string())
+            .unwrap();
+        assert_eq!(review["status"], "review");
+        assert_eq!(crashed["status"], "interrupted");
+
+        let (status, roster_body) = request(
+            "GET",
+            format!("/api/sessions/{session}/agents"),
+            owner_token.clone(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let roster: serde_json::Value = serde_json::from_str(&roster_body).unwrap();
+        let agents = roster["agents"].as_array().unwrap();
+        let completed = agents
+            .iter()
+            .find(|agent| agent["agent_id"] == completed_agent.to_string())
+            .unwrap();
+        let crashed_roster = agents
+            .iter()
+            .find(|agent| agent["agent_id"] == crashed_agent.to_string())
+            .unwrap();
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(completed["team_dispatches"][0]["status"], "review");
+        assert_eq!(crashed_roster["status"], "interrupted");
+        assert_eq!(
+            crashed_roster["team_dispatches"][0]["status"],
+            "interrupted"
+        );
+
+        let (status, _) = request(
+            "GET",
+            format!("/api/teams/{team}/board"),
+            other_token.clone(),
+        )
+        .await;
+        assert_eq!(status, 403);
+        let (status, _) = request(
+            "POST",
+            format!("/api/teams/{team}/tasks/{crashed_task}/retry"),
+            other_token,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        let (status, retry_body) = request(
+            "POST",
+            format!("/api/teams/{team}/tasks/{crashed_task}/retry"),
+            owner_token.clone(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let retry: serde_json::Value = serde_json::from_str(&retry_body).unwrap();
+        assert_eq!(retry["queued"], true);
+
+        let store = blora_storage::SqliteStore::open(&database).unwrap();
+        let crashed = store.get_team_task(&crashed_task).unwrap().unwrap();
+        assert_eq!(crashed.status, "ready");
+        assert_eq!(crashed.attempt, 1);
+        assert_eq!(crashed.dispatch_agent_id, None);
+        let review = store.get_team_task(&review_task).unwrap().unwrap();
+        assert_eq!(review.status, "review");
+        assert_eq!(review.dispatch_agent_id, Some(completed_agent.clone()));
+        assert_eq!(
+            store.get_agent(&completed_agent).unwrap().status,
+            "completed"
+        );
+        assert_eq!(
+            store.get_agent(&crashed_agent).unwrap().status,
+            "interrupted"
+        );
+        assert_eq!(rerun_runtime.reconcile_stale_agents().unwrap(), 0);
+        assert!(
+            rerun_runtime
+                .reconcile_stale_team_dispatches(chrono::Duration::seconds(300))
+                .unwrap()
+                .is_empty()
+        );
+        let recovery_events = store
+            .load_events(&session)
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event.event_type == "team.task.updated"
+                    && event.payload["task_id"] == serde_json::json!(crashed_task.as_str())
+                    && event.payload["action"] == "worker_finished"
+                    && event.payload["status"] == "interrupted"
+            })
+            .count();
+        assert_eq!(recovery_events, 1);
 
         let _ = shutdown_tx.send(());
         tokio::time::timeout(std::time::Duration::from_secs(5), server)

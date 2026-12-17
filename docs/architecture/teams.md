@@ -58,7 +58,9 @@
 
 如果后台 worker 启动失败或 dispatch event 写入失败，事务回滚会把任务恢复为 `ready`、恢复到 Ready 列、回滚本次 `attempt` 并清空 `dispatch_agent_id`。新建的 Agent 会被取消或终止，不产生 dispatch event；worker 线程会被 join。
 
-worker 完成映射：`completed` → `review`，`cancelled` → `cancelled`，其他失败 → `failed`。`review` 保留 dispatch provenance（`dispatch_agent_id`），其他终态清空。`finish_agent_and_team_task_with_events` 在单个 SQLite 事务内更新 Agent 终态、follow-up ledger/事件、Agent terminal event 以及 team task terminal projection/event。
+worker 完成映射：`completed` → `review`，`cancelled` → `cancelled`，`interrupted` → `interrupted`，其他失败 → `failed`。`review` 保留 dispatch provenance（`dispatch_agent_id`），其他终态清空；`interrupted` 同时设置 `blocked_reason='worker interrupted'` 并保留 `assignee_agent_id`。`finish_agent_and_team_task_with_events` 在单个 SQLite 事务内更新 Agent 终态、follow-up ledger/事件、Agent terminal event 以及 team task terminal projection/event。daemon 启动或 pump 时的 `reconcile_stale_agents` 会复用这一路径，将失主或崩溃的 Agent 与仍在 `in_progress`/`review` 的关联 task 原子收敛到终态，再通知两个 canonical event。
+
+Agent roster 的 team dispatch 投影优先返回当前由该 Agent 持有 `dispatch_agent_id` 的 active task；若 dispatch 已因终态或失败恢复而清空，则回退到 `assignee_agent_id` 相同且 `dispatch_agent_id IS NULL` 的最近任务，使已结束 worker 仍能在 roster 中展示其任务状态。
 
 ## Stale dispatch 恢复
 

@@ -4374,6 +4374,101 @@ mod tests {
     }
 
     #[test]
+    fn stale_agent_reconciliation_atomically_interrupts_team_dispatch() {
+        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+        let parent = runtime
+            .create_session(CreateSession {
+                title: Some("parent".into()),
+                workspace_path: workspace_path.clone(),
+                mode: Mode::Code,
+                parent_session_id: None,
+            })
+            .unwrap();
+        let child = runtime
+            .create_session(CreateSession {
+                title: Some("child".into()),
+                workspace_path: workspace_path.clone(),
+                mode: Mode::Code,
+                parent_session_id: Some(parent.clone()),
+            })
+            .unwrap();
+        let id = AgentId::generate();
+        let now = Utc::now();
+        runtime
+            .store
+            .insert_agent(&AgentRecord {
+                id: id.clone(),
+                parent_session_id: parent.clone(),
+                child_session_id: child.clone(),
+                role: "worker".into(),
+                depth: 1,
+                status: "running".into(),
+                budget_turns: SUBAGENT_TURNS,
+                workspace_read_only: false,
+                summary: None,
+                summary_delivered: false,
+                owner_pid: None,
+                cancel_requested: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let team = blora_types::TeamId::generate();
+        runtime
+            .store
+            .insert_team(&blora_storage::TeamRecord {
+                owner_session_id: Some(parent.clone()),
+                id: team.clone(),
+                workspace_path: workspace_path.clone(),
+                name: "crash recovery".to_owned(),
+                description: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let agent_record = runtime.get_subagent(&id).unwrap();
+        let task_id = insert_message_test_team_task(&runtime, &team, &agent_record, now);
+
+        assert_eq!(runtime.reconcile_stale_agents().unwrap(), 1);
+        let agent = runtime.get_subagent(&id).unwrap();
+        assert_eq!(agent.status, "interrupted");
+        let task = runtime.store.get_team_task(&task_id).unwrap().unwrap();
+        assert_eq!(task.status, "interrupted");
+        assert_eq!(task.dispatch_agent_id, None);
+        assert_eq!(task.assignee_agent_id, Some(id.clone()));
+        assert_eq!(task.blocked_reason.as_deref(), Some("worker interrupted"));
+        let details = runtime.list_subagent_details(&parent, None, false).unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].team_dispatches.len(), 1);
+        assert_eq!(details[0].team_dispatches[0].task_id, task_id);
+        assert_eq!(details[0].team_dispatches[0].status, "interrupted");
+        let team_events = runtime
+            .events(&parent)
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event.event_type == "team.task.updated"
+                    && event.payload["action"] == "worker_finished"
+                    && event.payload["status"] == "interrupted"
+                    && event.payload["task_id"] == serde_json::json!(task_id.as_str())
+            })
+            .count();
+        assert_eq!(team_events, 1);
+        assert_eq!(runtime.reconcile_stale_agents().unwrap(), 0);
+        assert_eq!(
+            runtime
+                .events(&parent)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.event_type == "team.task.updated")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn crash_before_resumed_run_starts_does_not_reuse_old_completion() {
         let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
         crate::test_support::install(

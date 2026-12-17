@@ -247,7 +247,7 @@ mod tests {
         let mut owner_state = crate::tests::message_test_state(runtime.clone(), workspace);
         owner_state.require_auth = true;
         let response = list_agents(
-            State(owner_state),
+            State(owner_state.clone()),
             HeaderMap::from_iter([(
                 "authorization".parse().unwrap(),
                 format!("Bearer {token}").parse().unwrap(),
@@ -275,6 +275,32 @@ mod tests {
                 .iter()
                 .any(|op| op == "cancel")
         );
+        store
+            .set_team_task_status(&task_id, "review", None, None, None, None)
+            .unwrap();
+        store
+            .set_team_task_status(&task_id, "done", None, None, None, None)
+            .unwrap();
+        let settled_response = list_agents(
+            State(owner_state),
+            HeaderMap::from_iter([(
+                "authorization".parse().unwrap(),
+                format!("Bearer {token}").parse().unwrap(),
+            )]),
+            Path(parent.to_string()),
+            Query(AgentListQuery {
+                status: None,
+                include_descendants: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let settled = &settled_response.0["agents"][0];
+        assert_eq!(
+            settled["team_dispatches"][0]["task_id"],
+            task_id.to_string()
+        );
+        assert_eq!(settled["team_dispatches"][0]["status"], "done");
 
         let mut other_state =
             crate::tests::message_test_state(runtime, directory.path().join("workspace"));

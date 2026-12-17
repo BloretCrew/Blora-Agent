@@ -16,5 +16,10 @@ SQLite 是第一版唯一存储。
 
 Subagent terminal completion and an active team-task dispatch completion commit
 their Agent/team-task projections and canonical events in one SQLite transaction.
-If either event cannot be appended, both projections roll back. Stale team
-dispatches remain recoverable through interrupted-task reconciliation.
+If either event cannot be appended, both projections roll back. Startup and
+periodic stale-agent reconciliation use the same transaction for crashed
+workers: the Agent becomes `interrupted` and its active team task becomes
+`interrupted` with `blocked_reason='worker interrupted'`, while clearing
+`dispatch_agent_id` and retaining `assignee_agent_id` for roster lookup. Stale
+team dispatches without a running Agent remain recoverable through interrupted-task
+reconciliation and its `stale_dispatch_recovered` event.

@@ -815,7 +815,9 @@ impl SqliteStore {
                 "team status and event must be supplied together",
             ));
         }
-        if team_status.is_some_and(|status| !matches!(status, "review" | "failed" | "cancelled")) {
+        if team_status.is_some_and(|status| {
+            !matches!(status, "review" | "failed" | "cancelled" | "interrupted")
+        }) {
             return Err(BloraError::storage("invalid team dispatch terminal status"));
         }
         let mut conn = self.lock();
@@ -892,33 +894,25 @@ impl SqliteStore {
         let agent_envelope = self.append_in_transaction(&tx, agent_event)?;
 
         let team_envelope = if let (Some(status), Some(event)) = (team_status, team_event) {
-            let task_id: Option<String> = tx
+            let task: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT id FROM team_tasks WHERE dispatch_agent_id=?1 AND status='in_progress'",
+                    "SELECT id, status FROM team_tasks
+                     WHERE dispatch_agent_id=?1 AND status IN ('in_progress','review')",
                     [id.as_str()],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(BloraError::storage)?;
-            if let Some(task_id) = task_id {
-                if let Some(current_status) = tx
-                    .query_row(
-                        "SELECT status FROM team_tasks WHERE id=?1",
-                        [&task_id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()
-                    .map_err(BloraError::storage)?
-                {
-                    Self::validate_team_task_transition(&current_status, status)?;
-                }
+            if let Some((task_id, current_status)) = task {
+                Self::validate_team_task_transition(&current_status, status)?;
                 let updated = tx
                     .execute(
                         "UPDATE team_tasks SET status=?2, updated_at=?3,
                             completed_at=CASE WHEN ?2 IN ('done','cancelled') THEN ?3 ELSE NULL END,
+                            blocked_reason=CASE WHEN ?2='interrupted' THEN 'worker interrupted' ELSE blocked_reason END,
                             dispatch_agent_id=CASE WHEN ?2='review' THEN dispatch_agent_id ELSE NULL END
-                         WHERE id=?1 AND status='in_progress' AND dispatch_agent_id=?4",
-                        params![task_id, status, now.to_rfc3339(), id.as_str()],
+                         WHERE id=?1 AND status=?5 AND dispatch_agent_id=?4",
+                        params![task_id, status, now.to_rfc3339(), id.as_str(), current_status],
                     )
                     .map_err(BloraError::storage)?;
                 if updated == 1 {

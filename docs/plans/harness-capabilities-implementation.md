@@ -39,14 +39,14 @@
 3. 明确 ack 与生命周期。发送成功表示持久入队；queued、delivered、read、responded、failed 是不同状态。Agent 响应引用 correlation ID。重复消息按 message ID 幂等，响应超时可见，取消/终止时 pending 消息按事件收敛。
 4. 增加有界广播和 follow-up task API。广播只允许 team leader 面向当前 active team 成员，返回逐收件人的接受/拒绝结果；follow-up task 面向既有 Agent transcript，保留原有默认预算和权限边界。首版不做任意用户间跨工作区通信。HTTP follow-up 已创建持久 task ledger，使用 owner session + request key 唯一约束，同 key 同输入返回同 task/run，不同输入冲突。
 5. 用 canonical events 表达消息入队、投递、读取、响应、拒绝、任务创建/认领/完成和 Agent idle/terminal 通知。SQLite inbox、Agent/Team 查询表均为投影，须可由 event 重建或有明确的事务审计边界。Follow-up 创建 event 与 task/Agent admission 同事务提交，task 终态投影与 Agent/team terminal 提交同事务完成。daemon/SDK 启动时按 child run 的 canonical terminal event 修复 ledger，缺少 terminal event 时标记 interrupted，不自动重放 worker。
-6. 验收：多 Agent 并行的集成测试覆盖 leader/member 双向消息、广播、structured request-response、重复投递、sender/recipient 结束、权限撤销和 owner 隔离。当前 Server response 路由 fixture 含两个 active sibling Agent，覆盖结构化请求及 response、重复 response 幂等、拒绝状态、反向 task_result 消息和 correlation；broadcast route fixture 覆盖两个 active recipient 与逐收件人结果；Runtime/Storage 覆盖 dispatch 撤权、terminal target、权限可见性和事务拒绝。尚缺多个 worker 同时执行期间发生崩溃/结束与 UI 状态联动的端到端场景。
+6. 验收：多 Agent 并行的集成测试覆盖 leader/member 双向消息、广播、structured request-response、重复投递、sender/recipient 结束、权限撤销和 owner 隔离。当前 Server response 路由 fixture 含两个 active sibling Agent，覆盖结构化请求及 response、重复 response 幂等、拒绝状态、反向 task_result 消息和 correlation；broadcast route fixture 覆盖两个 active recipient 与逐收件人结果；Runtime/Storage 覆盖 dispatch 撤权、terminal target、权限可见性和事务拒绝。新增 Server listener 级并行 worker 恢复回归，覆盖一个 worker 完成并停留 `review`、另一个 worker 崩溃时的 Agent/team task 原子 `interrupted` 状态、board/roster 一致性、非 owner 拒绝、owner retry 且 attempt 不变，以及重复恢复不产生重复事件。跨 CLI/TUI/Web 的完整 UI E2E 仍未系统覆盖。
 
 ## P3：任务协调与用户可操作性
 
 1. 把 team task 状态机定义为 `backlog → ready → in_progress → review → done`，附带 blocked、failed、cancelled 终态/分支。claim 使用事务 compare-and-set，单任务不可重复派发。支持依赖、重试上限、取消与 stale dispatch 回收。
 2. task dispatch 事件记录 task ID、Agent ID、run/session、attempt、时间与结果摘要。Agent 状态转变更新 task 投影且幂等。daemon restart 后依 canonical state 恢复 board，不自动重放有副作用的 worker。Agent terminal 与 team task terminal event 已事务原子提交。
 3. CLI/TUI/Web 复用同一 roster、inbox、task API。提供未读数、运行/等待/失败状态、取消与重新派发入口。UI 只使用已发布的 `@bloret-crew/blora-design` 包。当前 CLI 提供 Runtime-backed Agent message/list/follow-up，新增 `blora agent team-board <session> [list|<team-id> move|cancel|retry ...]` 通过 authenticated DaemonClient 使用 owner-scoped Team API；Web 提供 inbox、read receipt、unread count、活动摘要和 Team board task 操作，TUI 提供 `/agent-inbox` list/read/respond（支持显式 response idempotency key）及 `/team-board`（别名 `/teams`）任务操作。
-4. 验收：并发 claim 不超卖，worker crash 可标为 interrupted 并人工恢复，所有界面展示一致，API 跨用户隔离测试通过。当前存储层已有 claim CAS、dispatch event 原子提交和 stale recovery。Web message inbox、活动 feed 和 Team board 控件矩阵有定向测试；TUI agent-inbox 与 team-board 有命令及任务状态提示测试；Server Team task API owner isolation 与 cancel/retry 状态矩阵测试通过，矩阵覆盖 in_progress/interrupted cancel、interrupted/failed/cancelled retry、done 拒绝两类操作及 attempt 达上限拒绝 retry，并检查 API 布尔结果和 SQLite 最终状态。该验证尚未覆盖并行 worker crash、恢复后的人工操作及跨界面端到端会话。
+4. 验收：并发 claim 不超卖，worker crash 可标为 interrupted 并人工恢复，所有界面展示一致，API 跨用户隔离测试通过。当前存储层已有 claim CAS、dispatch event 原子提交和 stale recovery。Web message inbox、活动 feed 和 Team board 控件矩阵有定向测试；TUI agent-inbox 与 team-board 有命令及任务状态提示测试；Server Team task API owner isolation 与 cancel/retry 状态矩阵测试通过，矩阵覆盖 in_progress/interrupted cancel、interrupted/failed/cancelled retry、done 拒绝两类操作及 attempt 达上限拒绝 retry，并检查 API 布尔结果和 SQLite 最终状态。新增 Storage/Runtime/Server 回归覆盖并行 worker 崩溃与 review task 共存、stale agent 恢复原子中断 Agent 与 dispatch task、roster 回退展示 assignee 任务、owner retry 幂等且 attempt 不变。该验证仍为 Storage/Runtime/Server 路径，不包含跨 CLI/TUI/Web 完整 E2E。
 
 ## P4：性能与扩展边界
 
@@ -102,17 +102,16 @@
 ## 最终验收记录（2026-12-17）
 
 - 已完成实现与文档复核：Team task 状态机、claim CAS、dispatch provenance/rollback、worker completion、stale recovery 与事件事务；Agent roster、活动分页、消息权限/投递/响应/广播、follow-up ledger、CLI/TUI/Web/API 接入；自定义 MCP 配置优先级、schema/诊断脱敏、stdio/HTTP/SSE 生命周期、effects/策略、metrics 与连接恢复。
+- 并行 worker 恢复补齐：`reconcile_stale_agents` 收购失主/崩溃 Agent 时复用 `finish_agent_and_team_task_with_events`，在同一 SQLite 事务中把 Agent 与仍由当前 `dispatch_agent_id` 持有的 `in_progress`/`review` task 收敛为 `interrupted`，清空 dispatch provenance 并保留 `assignee_agent_id`，提交后分别通知 Agent 与 team task canonical event。`team_task_completion_event` 仅处理当前 Agent 持有的 active dispatch，`get_team_task_for_agent` 在 dispatch 清空后按 assignee 回退读取最近任务，避免历史 assignee 或已重派任务被误更新，并让 board/roster 保持一致。
 - 文档已同步 `docs/architecture/teams.md`、`docs/architecture/agent-messages.md`、`docs/architecture/mcp.md`、`docs/protocols/local-api.md` 与 `docs/protocols/openapi.yaml`。PyYAML 解析通过，OpenAPI 当前包含 39 个 path 与 37 个 schema。
 - 补充 TUI 历史重放回归：`load_snapshot_transcript` 在快照仅有 `live_assistant_text`、没有 live block 时恢复 live assistant；`sync` 在 SSE 断开后历史页重复返回当前游标事件时不会重复写入 transcript。两项定向测试通过，`daemon_ui::recovery::tests` 共 21 项通过。
 - 本轮实际验收结果：
-  - `cargo fmt --all` 与 `cargo fmt --all -- --check` 通过。
-  - `cargo check --workspace` 通过，保留既有 Runtime unused assignment 与 TUI dead-code warnings。
-  - `cargo test -p blora-storage`：单元 75 项、store contract 集成 2 项通过。
-  - `cargo test -p blora-runtime`：单元 262 项、`tool_services` 集成 5 项、`web_defaults` 集成 1 项通过；测试目标保留既有 unused `recorder` warning。
-  - `cargo test -p blora-server`：135 项通过。
-  - `cargo test -p blora-tools`：14 项通过。
-  - `cargo test -p blora-cli`：单元 63 项、`daemon_background` 集成 6 项通过。
-  - `cargo test -p blora-tui --lib`：907 passed、1 ignored。
-  - `node --test web/*.test.js`：22 项通过。
-  - `git diff --check` 通过。
-- 未完成边界：权限记忆的独立评审尚未批准；durable worker 跨重启 at-least-once 仍待 ADR 批准；多 Agent 并行 worker crash、恢复与跨 CLI/TUI/Web 完整 E2E 尚未系统验收；TUI 默认 ignored PTY 测试未运行。
+  - `cargo fmt -p blora-storage -p blora-runtime -p blora-server` 通过；本任务 9 个实现/测试/架构文件 `rustfmt --check` 通过。`cargo fmt --all -- --check` 因工作区中并行修改的 TUI 文件未格式化而失败，本任务未改动这些文件。
+  - `cargo check --workspace` 被并行修改中的 TUI 编译错误阻断：`crates/blora-tui/src/main_daemon.rs:2189` 引用了已不存在的 `self.client` 字段；`blora-storage`、`blora-runtime`、`blora-server` 自身检查通过。
+  - `cargo test -p blora-storage`：单元 77 项、store contract 集成 2 项通过；新增 lookup 回退与 interrupted 原子提交测试通过。
+  - `cargo test -p blora-runtime`：单元 263 项、`tool_services` 集成 5 项、`web_defaults` 集成 1 项通过；新增 `stale_agent_reconciliation_atomically_interrupts_team_dispatch` 通过。测试目标保留既有 unused `recorder` warning。
+  - `cargo test -p blora-server`：136 项通过；新增 `parallel_workers_recover_crashed_task_without_touching_review_task` 通过，`server_startup_recovers_stale_dispatch_through_listener_path` 经原子恢复路径验证 `worker_finished`/`interrupted` 事件及 Agent/dispatch/assignee 状态。
+  - `cargo test -p blora-cli` 与 `cargo test -p blora-tui --lib` 被上述 TUI 编译错误阻断，未得到结果。
+  - `node --test web/*.test.js`：21/22 通过；`permissions.test.js` 因并行修改中的 Web 权限默认值和 `/auto off` 语义变更而失败（期望 `default`，实际 `auto`），本任务未改动 Web 文件。
+  - 本任务相关 9 个文件 `git diff --check` 通过。
+- 未完成边界：权限记忆的独立评审尚未批准；durable worker 跨重启 at-least-once 仍待 ADR 批准；多 Agent 并行 worker crash/恢复已由 Storage/Runtime/Server 回归覆盖，但跨 CLI/TUI/Web 完整 UI E2E 尚未系统验收；TUI 默认 ignored PTY 测试因当前 TUI 编译阻断未运行。

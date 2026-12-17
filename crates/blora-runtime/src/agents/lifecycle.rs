@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-use blora_events::{KnownPayload, SubagentCompleted, SubagentFailed};
+use blora_events::{KnownPayload, NewEvent, SubagentCompleted, SubagentFailed};
 use blora_storage::AgentRecord;
 use blora_types::{AgentId, BloraError, CancelToken, Result, RunId};
 use chrono::Utc;
@@ -393,7 +393,38 @@ impl Runtime {
                     status: Some(status.to_owned()),
                 })
             };
-            if self.store.finish_agent_with_event(
+            let team_completion = self.team_task_completion_event(
+                &agent.id,
+                &agent.child_session_id,
+                status,
+                &summary,
+            )?;
+            let team_status = team_completion
+                .as_ref()
+                .map(|(team_status, _)| team_status.clone());
+            let team_event = team_completion.map(|(_, event)| event);
+            if team_status.is_some() {
+                let (agent_event, team_event) = self.store.finish_agent_and_team_task_with_events(
+                    &agent.id,
+                    status,
+                    Some(&summary),
+                    NewEvent::new(agent.parent_session_id.clone(), payload),
+                    team_status.as_deref(),
+                    team_event,
+                    None,
+                    Utc::now(),
+                    Some(agent.updated_at),
+                )?;
+                if agent_event.is_some() {
+                    count += 1;
+                }
+                if let Some(event) = agent_event.as_ref() {
+                    self.notify(event);
+                }
+                if let Some(event) = team_event.as_ref() {
+                    self.notify(event);
+                }
+            } else if self.store.finish_agent_with_event(
                 &agent.id,
                 status,
                 Some(&summary),

@@ -23,9 +23,17 @@ impl Runtime {
         let status = match agent_status {
             "completed" => "review",
             "cancelled" => "cancelled",
+            "interrupted" => "interrupted",
             _ => "failed",
         };
-        let Some(task) = self.store.get_team_task_for_agent(agent_id)? else {
+        let Some(task) = self
+            .store
+            .get_team_task_for_agent(agent_id)?
+            .filter(|task| {
+                matches!(task.status.as_str(), "in_progress" | "review")
+                    && task.dispatch_agent_id.as_ref() == Some(agent_id)
+            })
+        else {
             return Ok(None);
         };
         let parent_session = self.store.get_agent(agent_id)?.parent_session_id;
