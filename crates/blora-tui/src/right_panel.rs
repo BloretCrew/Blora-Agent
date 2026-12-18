@@ -23,6 +23,7 @@ use format::format_tokens;
 mod info;
 mod layout;
 mod lifecycle;
+mod mcp_config;
 mod mouse_events;
 mod panel_selection;
 mod quick_open;

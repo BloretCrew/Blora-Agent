@@ -589,8 +589,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     cmd(
         "mcp",
         &["mcps"],
-        "",
-        "Show configured MCP servers and status",
+        "[refresh]",
+        "Open the MCP server manager",
         "plugins",
     ),
     cmd(
@@ -1083,6 +1083,14 @@ mod tests {
         assert_eq!(resolve("theme").map(|cmd| cmd.name), Some("theme"));
         assert_eq!(resolve("appearance").map(|cmd| cmd.name), Some("theme"));
         assert!(matches("/th").iter().any(|cmd| cmd.name == "theme"));
+    }
+
+    #[test]
+    fn mcp_command_and_alias_are_discoverable() {
+        assert_eq!(resolve("mcp").map(|cmd| cmd.name), Some("mcp"));
+        assert_eq!(resolve("mcps").map(|cmd| cmd.name), Some("mcp"));
+        assert!(matches("/mc").iter().any(|cmd| cmd.name == "mcp"));
+        assert!(help_text("mcp").contains("Open the MCP server manager"));
     }
 
     #[test]

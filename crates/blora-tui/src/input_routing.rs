@@ -270,6 +270,7 @@ pub(super) fn dispatch_context_pointer<B: usage_backend::UsageActivityBackend + 
 pub(super) struct WheelDialogs<'a> {
     pub session: Option<&'a mut view::SessionPicker>,
     pub context: Option<&'a mut view::ContextDialog>,
+    pub mcp: Option<&'a mut view::McpDialog>,
     pub harness: Option<&'a mut view::HarnessDialog>,
     pub permission: Option<&'a mut view::PermissionDialog>,
     pub git: Option<&'a mut view::GitDialog>,
@@ -340,6 +341,11 @@ impl WheelDialogs<'_> {
             DialogId::Context => {
                 if let Some(dialog) = self.context.filter(|dialog| !dialog.minimized) {
                     shift(&mut dialog.scroll);
+                }
+            }
+            DialogId::Mcp => {
+                if let Some(dialog) = self.mcp.filter(|dialog| !dialog.minimized) {
+                    dialog.scroll_detail(!up, 3);
                 }
             }
             DialogId::Harness => {
@@ -414,6 +420,7 @@ pub(super) fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>)
             | (Some(DialogId::Mode), Some(Hit::ModeRow(_)))
             | (Some(DialogId::Permission), Some(Hit::PermissionRow(_)))
             | (Some(DialogId::Harness), Some(Hit::HarnessRow(_)))
+            | (Some(DialogId::Mcp), Some(Hit::McpServerRow(_)))
             | (
                 Some(DialogId::Git),
                 Some(
@@ -1317,6 +1324,7 @@ mod tests {
         let mut add_provider = None;
         let mut provider = None;
         let mut context = None;
+        let mut mcp = None;
         let mut passport = None;
         let mut browser = false;
         let mut cancel = CancelToken::new();
@@ -1343,6 +1351,7 @@ mod tests {
                 &mut add_provider,
                 &mut provider,
                 &mut context,
+                &mut mcp,
                 &mut passport,
                 &mut browser,
                 None,

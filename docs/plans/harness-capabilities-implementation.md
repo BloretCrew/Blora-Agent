@@ -134,3 +134,12 @@
   - `cargo check -p blora-storage -p blora-runtime -p blora-server` 通过。
   - 本任务代码文件 `rustfmt --edition 2024 --check` 通过；本任务文件 `git diff --check` 通过。
 - 本轮未执行全 workspace check、CLI/TUI/Web 全量测试或 TUI ignored PTY 测试；并行修改中的 TUI/Web 文件不在本任务提交范围内。
+
+## 实施进展（2026-12-19）
+
+- 新增 TUI MCP 管理器对话框（`DialogId::Mcp`），支持服务器列表与详情、启用/连接/只读状态、工具/资源/Prompt、错误、stdio 诊断、指标，以及普通、紧凑、最小化、全屏布局。支持方向键、Home/End、PageUp/PageDown、鼠标行点击与滚轮、窗口交通灯控件。
+- 新增 `/mcp`、`/mcps` 与 `/mcp [refresh]`：打开管理器并请求刷新，非法参数返回 `usage: /mcp [refresh]`。daemon slash 分发改为先解析规范命令名，使 `mcps`、`q`、`exit`、`teams`、`yolo` 等别名进入对应分支；未知命令仍保留原始命令名。
+- 本地刷新在后台线程查询 Runtime 状态与指标并经 `WakeSender` 唤醒事件循环；daemon 刷新通过 `Command::McpStatus` 查询 `/api/mcp/servers` 与 `/api/mcp/metrics`，metrics 失败时保留服务器列表。
+- `e` 可打开已存在的 `.blora/mcp.json`：本地复用 `RightPanel::open_local_mcp_config`，daemon 复用 `Command::Open`；两条路径拒绝符号链接、非普通文件/目录和无效 UTF-8，且不自动创建缺失路径。
+- 回归测试新增 MCP 对话框渲染与状态解析、键盘/鼠标路由、slash 命令及别名、对话框 outcome、daemon slash 规范名解析、本地配置打开与路径安全覆盖。
+- 本轮实际验证：`cargo check -p blora-tui` 通过；`cargo test -p blora-tui --lib` 全量 946 项通过、1 项 ignored、0 项失败，其中 MCP 相关定向测试包括 `mcp` 23 项、`slash` 43 项、`right_panel::mcp_config` 8 项、`daemon_slash_aliases_resolve_to_canonical_names` 1 项与 `mcp_dialog_actions` 6 项；本次改动文件 `rustfmt --edition 2024 --check` 与 `git diff --check` 通过。未执行 ignored PTY 测试或全 workspace 测试。

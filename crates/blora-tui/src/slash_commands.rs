@@ -667,66 +667,10 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             }
         }
         "skills" => panel("skills", list_skills(workspace)),
-        "mcp" => {
-            let servers = match daemon {
-                Some(daemon) => daemon
-                    .mcp_servers(session_id.as_str())
-                    .map(|value| {
-                        value["servers"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|server| {
-                                format!(
-                                    "{} [{}] {} tools/resources/prompts={}/{}/{} read_only={}",
-                                    server["name"].as_str().unwrap_or_default(),
-                                    if server["connected"].as_bool().unwrap_or(false) {
-                                        "connected"
-                                    } else if server["error"].is_string() {
-                                        "error"
-                                    } else {
-                                        "disconnected"
-                                    },
-                                    server["transport"].as_str().unwrap_or_default(),
-                                    server["tool_count"].as_u64().unwrap_or(0),
-                                    server["resource_count"].as_u64().unwrap_or(0),
-                                    server["prompt_count"].as_u64().unwrap_or(0),
-                                    server["read_only"].as_bool().unwrap_or(false),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_else(|error| vec![error.to_string()]),
-                None => runtime
-                    .mcp_server_statuses(workspace)
-                    .into_iter()
-                    .map(|server| {
-                        format!(
-                            "{} [{}] {} tools/resources/prompts={}/{}/{} read_only={}",
-                            server.name,
-                            if server.connected {
-                                "connected"
-                            } else if server.error.is_some() {
-                                "error"
-                            } else {
-                                "disconnected"
-                            },
-                            server.transport,
-                            server.tool_count,
-                            server.resource_count,
-                            server.prompt_count,
-                            server.read_only,
-                        )
-                    })
-                    .collect(),
-            };
-            if servers.is_empty() {
-                SlashOutcome::Status("no MCP servers configured".to_owned())
-            } else {
-                panel("mcp", servers.join("\n"))
-            }
-        }
+        "mcp" => match args {
+            "" | "refresh" => SlashOutcome::McpDialog { refresh: true },
+            _ => SlashOutcome::Status("usage: /mcp [refresh]".to_owned()),
+        },
         "goals" => match runtime.list_goals(session_id) {
             Ok(rows) if rows.is_empty() => SlashOutcome::Status("no goals".to_owned()),
             Ok(rows) => panel(
@@ -943,5 +887,73 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         }
         "quit" => SlashOutcome::Quit,
         other => SlashOutcome::Status(format!("unhandled /{other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mcp_outcome(command: &str) -> SlashOutcome {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut reduce_motion = false;
+        let mut message_roles = true;
+        let mut permission = PermissionMode::Auto;
+        let mut confirmation = PermissionMode::Auto;
+        let mut panel = crate::right_panel::RightPanel::default();
+        let mut sessions = Vec::new();
+        let mut index = 0;
+        let mut search = None;
+        let mut hide_tools = false;
+        let mut model = String::new();
+        let mut provider = String::new();
+        let session_id = SessionId::generate();
+        let main_permission = permission;
+        slash(SlashContext {
+            runtime: &runtime,
+            daemon: None,
+            approval_backend: &runtime,
+            session_usage_backend: &runtime,
+            display_preferences: &runtime,
+            reduce_motion: &mut reduce_motion,
+            message_roles: &mut message_roles,
+            command,
+            session_id: &session_id,
+            permission_mode: &mut permission,
+            main_permission,
+            main_permission_owner: true,
+            permission_panel: &mut panel,
+            permission_confirmation: &mut confirmation,
+            sessions: &mut sessions,
+            index: &mut index,
+            workspace: Path::new("."),
+            cancel: &CancelToken::new(),
+            search: &mut search,
+            hide_tools: &mut hide_tools,
+            model: &mut model,
+            provider: &mut provider,
+        })
+    }
+
+    #[test]
+    fn mcp_command_and_alias_request_manager_refresh() {
+        for command in ["/mcp", "/mcps", "/mcp refresh", "/mcps refresh"] {
+            assert!(
+                matches!(
+                    mcp_outcome(command),
+                    SlashOutcome::McpDialog { refresh: true }
+                ),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_command_rejects_unknown_arguments() {
+        assert!(matches!(
+            mcp_outcome("/mcp invalid"),
+            SlashOutcome::Status(message) if message == "usage: /mcp [refresh]"
+        ));
     }
 }

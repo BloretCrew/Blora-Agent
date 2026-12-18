@@ -844,6 +844,7 @@ mod tests {
             connect_dialog: None,
             context_dialog: None,
             harness_dialog: None,
+            mcp_dialog: None,
             permission_dialog: None,
             settings_dialog: None,
             tool_dialog: None,

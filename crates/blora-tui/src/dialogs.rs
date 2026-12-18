@@ -19,6 +19,7 @@ pub enum DialogId {
     Settings,
     Permission,
     Harness,
+    Mcp,
     Onboarding,
     Question,
 }
@@ -39,6 +40,7 @@ pub(crate) struct DialogPresence {
     pub provider: bool,
     pub context: bool,
     pub harness: bool,
+    pub mcp: bool,
     pub permission: bool,
     pub settings: bool,
     pub onboarding: bool,
@@ -65,6 +67,7 @@ impl DialogPresence {
             || self.tool_detail
             || self.git
             || self.passport
+            || self.mcp
     }
 
     pub(crate) fn blocks_transcript_selection_with_question(self) -> bool {
@@ -88,6 +91,7 @@ pub(crate) fn live_dialogs(presence: DialogPresence) -> Vec<DialogId> {
         (presence.provider, DialogId::Provider),
         (presence.context, DialogId::Context),
         (presence.harness, DialogId::Harness),
+        (presence.mcp, DialogId::Mcp),
         (presence.permission, DialogId::Permission),
         (presence.settings, DialogId::Settings),
         (presence.onboarding, DialogId::Onboarding),
@@ -146,6 +150,7 @@ pub(crate) fn retain_after_session_change(live: &mut Vec<DialogId>) {
                 | DialogId::ToolDetail
                 | DialogId::Context
                 | DialogId::Harness
+                | DialogId::Mcp
         )
     });
 }
@@ -333,6 +338,7 @@ mod tests {
                 provider: true,
                 context: true,
                 harness: true,
+                mcp: false,
                 permission: true,
                 settings: true,
                 onboarding: true,

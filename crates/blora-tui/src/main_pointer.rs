@@ -66,6 +66,7 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub session_picker: &'a mut Option<session_picker::SessionPicker>,
     pub mode_menu: &'a mut Option<view::ModeMenu>,
     pub context_dialog: &'a mut Option<view::ContextDialog>,
+    pub mcp_dialog: &'a mut Option<view::McpDialog>,
     pub settings_dialog: &'a mut Option<view::SettingsDialog>,
     pub onboarding: &'a mut Option<crate::onboarding::Onboarding>,
     pub theme_dialog: &'a mut Option<view::ThemeDialog>,
@@ -112,6 +113,18 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         top_dialog,
         context.hit.as_ref(),
     ) {
+        return PointerOutcome::Consumed;
+    }
+    if top_dialog == Some(crate::dialogs::DialogId::Mcp)
+        && let Some(view::Hit::McpServerRow(index)) = context.hit.as_ref()
+    {
+        if let Some(dialog) = context
+            .mcp_dialog
+            .as_mut()
+            .filter(|dialog| !dialog.minimized)
+        {
+            dialog.select_index(*index);
+        }
         return PointerOutcome::Consumed;
     }
 
@@ -221,6 +234,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.add_provider_dialog,
         context.provider_dialog,
         context.context_dialog,
+        context.mcp_dialog,
         context.passport_dialog,
         context.passport_browser_opened,
         context.passport_url,

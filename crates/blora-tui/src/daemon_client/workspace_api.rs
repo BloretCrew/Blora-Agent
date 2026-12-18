@@ -10,6 +10,13 @@ impl DaemonClient {
         ))
     }
 
+    pub fn mcp_metrics(&self, session_id: &str) -> Result<Value, DaemonClientError> {
+        self.get_json(&format!(
+            "/api/mcp/metrics?session={}",
+            encode_query_component(session_id)
+        ))
+    }
+
     pub fn workspace_snapshot(&self, session_id: &str) -> Result<Value, DaemonClientError> {
         self.get_json(&format!(
             "/api/workspace?session={}",

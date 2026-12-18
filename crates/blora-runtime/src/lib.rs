@@ -20,7 +20,7 @@ mod input;
 mod market;
 mod mcp;
 mod run_options;
-pub use mcp::McpManager;
+pub use mcp::{McpManager, McpMetricsSnapshot, McpServerStatus};
 mod memory;
 mod onboarding;
 mod plugins;

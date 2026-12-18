@@ -88,6 +88,14 @@ MCP 工具默认不直接进入声明。模型调用 `tool_search`（可按 `sou
 
 指标不包含消息正文、工具参数或凭据。认证 daemon 无 session 时拒绝请求；带 session 时校验 ownership；未认证本地模式省略 session 时使用启动 workspace。
 
+## TUI MCP 管理器
+
+TUI 的 `/mcp` 与 `/mcps` 别名都解析到规范命令 `mcp`，`/mcp refresh` 及别名形式会请求刷新。管理器分别适配本地 Runtime 与 daemon 两个后端：
+
+- 本地后端在后台 `blora-mcp-refresh` 线程调用 `Runtime::mcp_server_statuses` 与 `Runtime::mcp_metrics`，完成后通过 `WakeSender` 唤醒事件循环并更新对话框。刷新期间切换会话或关闭对话框会丢弃旧结果；等待中的再次刷新会在当前任务完成后补发。
+- daemon 后端派发 `Command::McpStatus(session)`，由工作线程查询 `GET /api/mcp/servers?session=...` 和 `GET /api/mcp/metrics?session=...`。服务器列表请求失败时对话框显示错误；metrics 请求失败时保留服务器列表，只将指标标记为空或不可用。
+- 在管理器按 `e` 打开 `.blora/mcp.json`。本地后端经 `RightPanel::open_local_mcp_config` 打开右侧文件面板并进入编辑器，daemon 后端经 `Command::Open` 调用 session-scoped workspace file API。两条路径都要求 `.blora` 是工作区内的普通目录、`.blora/mcp.json` 是普通文件，拒绝符号链接与无效 UTF-8，且不自动创建缺失的目录或文件。
+
 ## 当前边界
 
 连接前服务身份审批和跨运行授权记忆仍按 [permission memory protocol](../architecture/permission-memory-protocol.md) 单独评审，当前没有实现。SSE session expiry 后的通知丢失观察仍属于待完成的运维边界。

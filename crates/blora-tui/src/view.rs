@@ -31,6 +31,7 @@ mod modal_layer;
 mod modal_stack;
 mod mode_dialog;
 pub(super) use context_dialog::render_context_dialog;
+mod mcp_dialog;
 pub(super) use geometry::dialog_outer;
 use geometry::{ellipsize, inset, pad_right};
 pub(super) use header::render_header;
@@ -43,6 +44,8 @@ pub(super) use layers::{
     retheme_layer, snapshot_region,
 };
 use layout_helpers::{catalog_window_offset, paint_prompt_block};
+pub(super) use mcp_dialog::render_mcp_dialog;
+pub use mcp_dialog::{MCP_CONFIG_PATH, McpDialog, McpMetricsView, McpServerView};
 pub use mode_dialog::{MODE_OPTIONS, ModeMenu, ModeOption};
 pub(super) use transcript::render_transcript;
 mod overlay;
@@ -351,6 +354,7 @@ mod tests {
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
+            mcp_dialog: None,
             permission_dialog: None,
             tool_dialog: None,
             tool_detail_dialog: None,
@@ -499,6 +503,7 @@ mod tests {
                 context_dialog: None,
                 settings_dialog: None,
                 harness_dialog: None,
+                mcp_dialog: None,
                 permission_dialog: None,
                 tool_dialog: None,
                 tool_detail_dialog: None,
@@ -585,6 +590,7 @@ mod tests {
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
+            mcp_dialog: None,
             permission_dialog: None,
             tool_dialog: None,
             tool_detail_dialog: None,
@@ -717,6 +723,7 @@ mod tests {
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
+            mcp_dialog: None,
             permission_dialog: None,
             tool_dialog: None,
             tool_detail_dialog: None,
@@ -1391,6 +1398,7 @@ mod tests {
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
+            mcp_dialog: None,
             permission_dialog: None,
             tool_dialog: None,
             tool_detail_dialog: None,
@@ -1662,6 +1670,7 @@ mod tests {
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
+            mcp_dialog: None,
             permission_dialog: None,
             tool_dialog: None,
             tool_detail_dialog: None,
@@ -3566,6 +3575,7 @@ mod tests {
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
+            mcp_dialog: None,
             permission_dialog: None,
             tool_dialog: None,
             tool_detail_dialog: None,
@@ -4046,6 +4056,7 @@ mod dialog_layer_tests {
             context_dialog: None,
             settings_dialog: Some(&settings),
             harness_dialog: None,
+            mcp_dialog: None,
             permission_dialog: None,
             tool_dialog: None,
             tool_detail_dialog: None,

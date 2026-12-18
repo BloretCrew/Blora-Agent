@@ -166,6 +166,7 @@ pub(super) struct KeyboardModalPresence<'a> {
     pub connect_dialog: &'a mut Option<view::ConnectDialog>,
     pub provider_dialog: &'a mut Option<view::ProviderDialog>,
     pub context_dialog: &'a mut Option<view::ContextDialog>,
+    pub mcp_dialog: &'a mut Option<view::McpDialog>,
     pub settings_dialog: &'a mut Option<view::SettingsDialog>,
     pub question_dialog: &'a mut Option<question::QuestionForm>,
     pub harness_dialog: &'a mut Option<view::HarnessDialog>,
@@ -212,6 +213,21 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         context.values.foreground_running,
         context.values.status,
     ) {
+        return KeyboardOutcome::Consumed;
+    }
+    if let Some(dialog) = context
+        .modal_presence
+        .mcp_dialog
+        .as_mut()
+        .filter(|_| top_dialog == Some(DialogId::Mcp))
+    {
+        match crate::mcp_dialog_actions::handle_key(dialog, key.code) {
+            crate::mcp_dialog_actions::McpKeyOutcome::Close => {
+                *context.modal_presence.mcp_dialog = None;
+            }
+            crate::mcp_dialog_actions::McpKeyOutcome::Consumed
+            | crate::mcp_dialog_actions::McpKeyOutcome::Ignored => {}
+        }
         return KeyboardOutcome::Consumed;
     }
     if traffic_controls::dispatch_permission_picker(
@@ -281,6 +297,11 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         context: context
             .modal_presence
             .context_dialog
+            .as_mut()
+            .map(|dialog| &mut dialog.minimized),
+        mcp: context
+            .modal_presence
+            .mcp_dialog
             .as_mut()
             .map(|dialog| &mut dialog.minimized),
         settings: context

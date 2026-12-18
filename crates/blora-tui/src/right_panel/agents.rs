@@ -1181,6 +1181,7 @@ mod tests {
             context_dialog: None,
             settings_dialog: None,
             harness_dialog: None,
+            mcp_dialog: None,
             permission_dialog: None,
             tool_dialog: None,
             tool_detail_dialog: None,

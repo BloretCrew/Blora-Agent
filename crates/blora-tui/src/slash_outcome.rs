@@ -116,6 +116,10 @@ pub(super) enum SlashOutcome {
     AgentsPanel {
         show_all: bool,
     },
+    /// Open the MCP server manager and request a status refresh.
+    McpDialog {
+        refresh: bool,
+    },
     LoggedOut(String),
     Quit,
 }
@@ -178,6 +182,7 @@ pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>)
         passport_needs_login,
         onboarding,
         right_panel,
+        mcp_dialog,
     } = context;
     match outcome {
         SlashOutcome::Quit => {
@@ -241,6 +246,16 @@ pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>)
             *status = i18n::tr("right.agents", "子代理");
             false
         }
+        SlashOutcome::McpDialog { refresh } => {
+            dialog_stack.activate(DialogId::Mcp);
+            let dialog = mcp_dialog.get_or_insert_with(view::McpDialog::new);
+            if refresh {
+                dialog.refresh_requested = true;
+                dialog.begin_refresh();
+            }
+            *status = i18n::tr("mcp.title", "MCP 管理器");
+            false
+        }
         SlashOutcome::LoggedOut(text) => {
             *notice = None;
             *status = text;
@@ -271,6 +286,7 @@ pub(super) struct SlashApplyContext<'a> {
     pub passport_username: &'a mut String,
     pub passport_needs_login: &'a mut bool,
     pub onboarding: &'a mut Option<onboarding::Onboarding>,
+    pub mcp_dialog: &'a mut Option<view::McpDialog>,
 }
 
 pub(super) fn passport_display_name(user: &blora_storage::UserRecord) -> Option<String> {
@@ -413,6 +429,7 @@ mod harness_command_tests {
         let mut passport_username = "you".to_owned();
         let mut passport_needs_login = true;
         let mut onboarding = None;
+        let mut mcp_dialog = None;
         assert!(matches!(
             commit(
                 SlashOutcome::Status("done".to_owned()),
@@ -434,6 +451,7 @@ mod harness_command_tests {
                     passport_username: &mut passport_username,
                     passport_needs_login: &mut passport_needs_login,
                     onboarding: &mut onboarding,
+                    mcp_dialog: &mut mcp_dialog,
                 },
                 || panic!("non-quit outcome must not run leave guard"),
             ),
@@ -441,6 +459,58 @@ mod harness_command_tests {
         ));
         assert_eq!(status, "done");
         assert!(!cancel.is_cancelled());
+    }
+
+    #[test]
+    fn mcp_dialog_outcome_opens_manager_and_requests_refresh() {
+        let mut right_panel = super::right_panel::RightPanel::default();
+        let cancel = CancelToken::new();
+        let mut dialog_stack = DialogStack::default();
+        let mut settings_dialog = None;
+        let mut notice = None;
+        let mut status = String::new();
+        let mut provider_dialog = None;
+        let mut theme_dialog = None;
+        let mut connect_dialog = None;
+        let mut passport_user_token = None;
+        let mut passport_username = "you".to_owned();
+        let mut passport_needs_login = true;
+        let mut onboarding = None;
+        let mut mcp_dialog = None;
+
+        assert!(matches!(
+            commit(
+                SlashOutcome::McpDialog { refresh: true },
+                &foreground_run::SubmitSource::Keyboard,
+                SlashApplyContext {
+                    right_panel: &mut right_panel,
+                    dialog_stack: &mut dialog_stack,
+                    settings_dialog: &mut settings_dialog,
+                    cancel: &cancel,
+                    notice: &mut notice,
+                    status: &mut status,
+                    provider_dialog: &mut provider_dialog,
+                    provider_override: "",
+                    model_override: "",
+                    logged_in: false,
+                    theme_dialog: &mut theme_dialog,
+                    connect_dialog: &mut connect_dialog,
+                    passport_user_token: &mut passport_user_token,
+                    passport_username: &mut passport_username,
+                    passport_needs_login: &mut passport_needs_login,
+                    onboarding: &mut onboarding,
+                    mcp_dialog: &mut mcp_dialog,
+                },
+                || panic!("MCP dialog must not run leave guard"),
+            ),
+            CommitResult::Applied(false)
+        ));
+
+        assert_eq!(dialog_stack.top(), Some(DialogId::Mcp));
+        let dialog = mcp_dialog.as_ref().expect("MCP dialog");
+        assert!(dialog.refresh_requested);
+        assert!(dialog.loading);
+        assert_eq!(status, "MCP 管理器");
     }
 
     #[test]

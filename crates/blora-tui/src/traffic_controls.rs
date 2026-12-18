@@ -231,6 +231,7 @@ pub(super) struct MinimizedWindows<'a> {
     pub theme: Option<&'a mut bool>,
     pub provider: Option<&'a mut bool>,
     pub context: Option<&'a mut bool>,
+    pub mcp: Option<&'a mut bool>,
     pub settings: Option<&'a mut bool>,
     pub question: Option<&'a mut bool>,
 }
@@ -250,6 +251,7 @@ impl MinimizedWindows<'_> {
             Some(DialogId::Connect) => None,
             Some(DialogId::Provider) => self.provider,
             Some(DialogId::Context) => self.context,
+            Some(DialogId::Mcp) => self.mcp,
             Some(DialogId::Settings) => self.settings,
             Some(DialogId::Question) => self.question,
             _ => None,
@@ -589,6 +591,7 @@ pub(super) fn handle_traffic_light(
     add_provider_dialog: &mut Option<view::AddProviderDialog>,
     provider_dialog: &mut Option<view::ProviderDialog>,
     context_dialog: &mut Option<view::ContextDialog>,
+    mcp_dialog: &mut Option<view::McpDialog>,
     passport_dialog: &mut Option<view::PassportDialog>,
     passport_browser_opened: &mut bool,
     passport_url: Option<&str>,
@@ -641,6 +644,7 @@ pub(super) fn handle_traffic_light(
         Some(DialogId::AddProvider) => control!(add_provider_dialog),
         Some(DialogId::Provider) => control!(provider_dialog),
         Some(DialogId::Context) => control!(context_dialog),
+        Some(DialogId::Mcp) => control!(mcp_dialog),
         Some(DialogId::Settings) => control!(settings_dialog),
         Some(DialogId::Theme) => {
             if matches!(hit, Some(view::Hit::TrafficClose)) {
@@ -694,6 +698,7 @@ mod tests {
         let mut add_provider = None;
         let mut provider = None;
         let mut context = None;
+        let mut mcp = None;
         let mut passport = None;
         let mut browser = false;
         let mut cancel = CancelToken::new();
@@ -715,6 +720,7 @@ mod tests {
                 &mut add_provider,
                 &mut provider,
                 &mut context,
+                &mut mcp,
                 &mut passport,
                 &mut browser,
                 None,

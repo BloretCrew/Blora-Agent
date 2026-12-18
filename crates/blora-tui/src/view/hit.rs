@@ -48,6 +48,8 @@ pub enum Hit {
     PermissionRow(usize),
     Harness,
     HarnessRow(usize),
+    /// A selectable MCP server row inside the MCP manager dialog.
+    McpServerRow(usize),
     ContextUsage,
     ContextTab(usize),
     ContextRange(usize),

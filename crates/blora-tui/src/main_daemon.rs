@@ -10,6 +10,7 @@ use blora_types::{Mode, SessionId};
 
 use crate::approval_backend::{ApprovalBackend, ApprovalSummary};
 use crate::daemon_client::{ClientLease, DaemonClient, DaemonClientError, EventStreamMessage};
+use crate::event_pump::WakeSender;
 use crate::main_daemon_git as git;
 use crate::session_lifecycle::open_mode_menu as mode_menu;
 use crate::session_picker::SessionPickerBackend;
@@ -41,6 +42,7 @@ pub(crate) enum Command {
     ),
     Mode(SessionId, Mode),
     Harness(SessionId, blora_types::HarnessKind),
+    McpStatus(SessionId),
     Approval(SessionId, String, bool),
     Answer(SessionId, String, Option<String>),
     Exit(&'static str),
@@ -95,10 +97,16 @@ pub(crate) enum Reply {
     Usage(SessionId, blora_storage::UsageActivity),
     GitPanel(SessionId, Box<Result<git::Response, String>>),
     GitIndicator(SessionId, Option<crate::view::GitStatusInfo>),
+    McpStatus(SessionId, Result<McpPayload, String>),
     DaemonStatus(Box<Result<crate::daemon_client::DaemonRuntimeStatus, String>>),
     ShadowPreferences(Box<Result<crate::daemon_client::TuiPreferences, String>>),
     DaemonRestarted(Result<(), String>),
     DaemonStopped(Result<(), String>),
+}
+
+pub(crate) struct McpPayload {
+    pub servers: serde_json::Value,
+    pub metrics: Option<serde_json::Value>,
 }
 
 struct Attached {
@@ -121,7 +129,7 @@ pub(crate) struct MainDaemon {
 }
 
 impl MainDaemon {
-    pub fn spawn(client: DaemonClient) -> Self {
+    pub fn spawn(client: DaemonClient, wake: WakeSender) -> Self {
         let client_handle = client.clone();
         let (commands, cmd_rx) = mpsc::sync_channel(16);
         let (reply_tx, replies) = mpsc::sync_channel(16);
@@ -129,6 +137,7 @@ impl MainDaemon {
             let mut worker = Worker {
                 client,
                 tx: reply_tx,
+                wake,
                 attached: None,
                 pending_attach: None,
                 last_view: None,
@@ -196,6 +205,7 @@ impl MainDaemon {
 struct Worker {
     client: DaemonClient,
     tx: SyncSender<Reply>,
+    wake: WakeSender,
     attached: Option<Attached>,
     /// Session to re-attach after the lease was lost (daemon restart, sleep).
     pending_attach: Option<SessionId>,
@@ -217,7 +227,11 @@ struct Worker {
 
 impl Worker {
     fn send(&self, reply: Reply) -> bool {
-        self.tx.send(reply).is_ok()
+        if self.tx.send(reply).is_err() {
+            return false;
+        }
+        self.wake.notify();
+        true
     }
 
     fn events_changed(&mut self) -> bool {
@@ -682,6 +696,20 @@ impl Worker {
                         .set_session_harness_at(id.as_str(), harness.as_str(), Some(sequence))
                         .map_err(text)?;
                 }
+                Command::McpStatus(id) => {
+                    let active = self.active(&id).map(|_| ());
+                    let result = active.and_then(|_| {
+                        self.client
+                            .mcp_servers(id.as_str())
+                            .map(|servers| {
+                                let metrics = self.client.mcp_metrics(id.as_str()).ok();
+                                McpPayload { servers, metrics }
+                            })
+                            .map_err(text)
+                    });
+                    self.send(Reply::McpStatus(id, result));
+                    return Ok(());
+                }
                 Command::Approval(id, approval, allow) => {
                     if self.active(&id)?.interrupted {
                         return Err("中断会话不能处理历史审批".into());
@@ -788,7 +816,13 @@ impl Worker {
                     let body = self
                         .client
                         .editable_workspace_file(id.as_str(), &path)
-                        .map_err(text)?;
+                        .map_err(|error| {
+                            if path == crate::view::MCP_CONFIG_PATH {
+                                format!("无法打开 {path}：{}", text(error))
+                            } else {
+                                text(error)
+                            }
+                        })?;
                     if body["path"] != path {
                         return Err("daemon returned a different file".into());
                     }
@@ -1451,6 +1485,7 @@ pub(crate) struct DrainResult {
 pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
     pub top_dialog: Option<crate::dialogs::DialogId>,
     pub dialog_stack: &'a mut crate::dialogs::DialogStack,
+    pub mcp_dialog: &'a mut Option<crate::view::McpDialog>,
     pub settings_dialog: &'a mut Option<crate::view::SettingsDialog>,
     pub provider_dialog: &'a mut Option<crate::view::ProviderDialog>,
     pub add_dialog: &'a mut Option<crate::view::AddProviderDialog>,
@@ -1643,6 +1678,7 @@ impl Ui {
         status: &mut String,
         notice: &mut Option<String>,
         settings_dialog: &mut Option<crate::view::SettingsDialog>,
+        mcp_dialog: &mut Option<crate::view::McpDialog>,
         right: &mut crate::right_panel::RightPanel,
         sidebar: &mut crate::view::SidebarState,
         context: &mut Option<crate::view::ContextDialog>,
@@ -1678,6 +1714,7 @@ impl Ui {
                             *git_dialog = None;
                             *git_status = None;
                             *context = None;
+                            *mcp_dialog = None;
                             let agents_open = right.agents_focused();
                             right.cancel_daemon_chat(Some(&daemon.client));
                             *right = crate::right_panel::RightPanel::default();
@@ -1842,6 +1879,34 @@ impl Ui {
                         *git_status = info;
                     }
                 }
+                Ok(Reply::McpStatus(id, result)) => {
+                    if self.active.as_ref() == Some(&id) && !self.switching {
+                        if let Some(dialog) = mcp_dialog.as_mut() {
+                            match result {
+                                Ok(payload) => {
+                                    let servers = payload
+                                        .servers
+                                        .get("servers")
+                                        .and_then(serde_json::Value::as_array)
+                                        .map(|items| {
+                                            items
+                                                .iter()
+                                                .map(crate::view::McpServerView::from_daemon_json)
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default();
+                                    let metrics = payload
+                                        .metrics
+                                        .as_ref()
+                                        .map(crate::view::McpMetricsView::from_daemon_json);
+                                    dialog.finish_refresh(servers, metrics);
+                                }
+                                Err(error) => dialog.finish_refresh_error(error),
+                            }
+                            changed = true;
+                        }
+                    }
+                }
                 Ok(Reply::Usage(id, activity)) => {
                     changed = true;
                     if self.active.as_ref() == Some(&id) {
@@ -1883,8 +1948,15 @@ impl Ui {
                             sidebar.set_drawer(crate::view::MobileDrawer::Right);
                             *status =
                                 format!("编辑 {path} · Ctrl+S 保存 · Ctrl+Tab 切换 · Esc 返回");
+                            if path == crate::view::MCP_CONFIG_PATH {
+                                *mcp_dialog = None;
+                            }
                         } else {
-                            *status = "已达到打开文件数量上限".into();
+                            *status = if path == crate::view::MCP_CONFIG_PATH {
+                                format!("无法打开 {path}：已达到打开文件数量上限")
+                            } else {
+                                "已达到打开文件数量上限".into()
+                            };
                         }
                     }
                 }
@@ -1962,6 +2034,61 @@ impl Ui {
             Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
         };
         if self.exiting {
+            return;
+        }
+        let quit = crate::global_quit(&event);
+        if !quit
+            && !self.confirm_exit
+            && !self.switching
+            && question.is_none()
+            && let Some(close) = crate::mcp_dialog_actions::handle_event(
+                dialogs.top_dialog,
+                &event,
+                hits,
+                dialogs.mcp_dialog,
+            )
+        {
+            if close {
+                *dialogs.mcp_dialog = None;
+                return;
+            }
+            let active = self.active.clone();
+            let mut refresh_error = None;
+            let mut open_error = None;
+            if let Some(dialog) = dialogs.mcp_dialog.as_mut() {
+                if dialog.refresh_requested {
+                    dialog.refresh_requested = false;
+                    dialog.begin_refresh();
+                    match active.clone() {
+                        Some(id) => {
+                            if let Err(error) = self.dispatch(daemon, Command::McpStatus(id)) {
+                                refresh_error = Some(error);
+                            }
+                        }
+                        None => refresh_error = Some("当前没有活动会话".into()),
+                    }
+                }
+                if dialog.open_config_requested {
+                    dialog.open_config_requested = false;
+                    match active.clone() {
+                        Some(id) => {
+                            if let Err(error) = self.dispatch(
+                                daemon,
+                                Command::Open(id, crate::view::MCP_CONFIG_PATH.to_owned()),
+                            ) {
+                                open_error = Some(error);
+                            }
+                        }
+                        None => *status = "当前没有活动会话".into(),
+                    }
+                }
+                if let Some(error) = refresh_error {
+                    dialog.finish_refresh_error(error);
+                }
+            }
+            if let Some(error) = open_error {
+                *status = error;
+            }
             return;
         }
         if question.is_none()
@@ -3193,7 +3320,8 @@ impl Ui {
                     } else {
                         input.clear();
                     }
-                    let (name, args) = crate::split_slash(&command);
+                    let (raw_name, args) = crate::split_slash(&command);
+                    let name = canonical_slash_name(raw_name);
                     let main_owner = dialogs.main_permission_owner;
                     let previous_side_permission = right.side_permission(*permission);
                     let command_permission = if main_owner {
@@ -3522,6 +3650,27 @@ impl Ui {
                                 Some(crate::view::HarnessDialog::new(current));
                             None
                         }
+                        "mcp" => match args {
+                            "" | "refresh" => {
+                                if let Some(id) = id.clone() {
+                                    *status = crate::i18n::tr("mcp.title", "MCP 管理器");
+                                    dialogs.dialog_stack.activate(crate::dialogs::DialogId::Mcp);
+                                    let dialog = dialogs
+                                        .mcp_dialog
+                                        .get_or_insert_with(crate::view::McpDialog::new);
+                                    dialog.refresh_requested = false;
+                                    dialog.begin_refresh();
+                                    Some(Command::McpStatus(id))
+                                } else {
+                                    *status = "当前没有活动会话".into();
+                                    None
+                                }
+                            }
+                            _ => {
+                                *status = "usage: /mcp [refresh]".into();
+                                None
+                            }
+                        },
                         "harness" => match blora_types::HarnessKind::all()
                             .into_iter()
                             .find(|harness| harness.as_str() == args)
@@ -3543,7 +3692,7 @@ impl Ui {
                         "recovery" => id.clone().map(Command::Review),
                         _ => id
                             .clone()
-                            .map(|id| Command::Query(id, name.to_owned(), args.to_owned())),
+                            .map(|id| Command::Query(id, raw_name.to_owned(), args.to_owned())),
                     }
                 }
                 (Some(KeyCode::Enter), _)
@@ -3637,6 +3786,10 @@ fn hits_for_event(
 
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+fn canonical_slash_name(raw: &str) -> &str {
+    crate::slash::resolve(raw).map_or(raw, |spec| spec.name)
 }
 
 fn restart_daemon(client: &DaemonClient, workspace: &std::path::Path) -> Result<(), String> {
@@ -3920,5 +4073,18 @@ mod tool_event_tests {
     fn summary_hit_is_not_a_tool_detail_row() {
         let hits = summary_hits();
         assert_eq!(hits.hit(3, 0), Some(Hit::ToolSummary(vec![0])));
+    }
+
+    #[test]
+    fn daemon_slash_aliases_resolve_to_canonical_names() {
+        assert_eq!(canonical_slash_name("mcp"), "mcp");
+        assert_eq!(canonical_slash_name("mcps"), "mcp");
+        assert_eq!(canonical_slash_name("MCPS"), "mcp");
+        assert_eq!(canonical_slash_name("q"), "quit");
+        assert_eq!(canonical_slash_name("exit"), "quit");
+        assert_eq!(canonical_slash_name("teams"), "team-board");
+        assert_eq!(canonical_slash_name("yolo"), "yes");
+        assert_eq!(canonical_slash_name("interject"), "steer");
+        assert_eq!(canonical_slash_name("unknown"), "unknown");
     }
 }

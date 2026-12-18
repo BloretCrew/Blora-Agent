@@ -617,6 +617,25 @@ impl Files {
         self.activate_document(index);
         true
     }
+    pub(super) fn open_ready_document(&mut self, path: PathBuf, editor: Editor) -> bool {
+        if self.activate_path(&path) {
+            return true;
+        }
+        if self.documents.len() >= 64 {
+            return false;
+        }
+        self.capture_active_document();
+        self.cancel();
+        self.active_document = None;
+        self.preview_path = Some(path.clone());
+        self.preview = None;
+        self.editor = Some(editor);
+        self.scroll = 0;
+        self.horizontal = 0;
+        self.message.clear();
+        self.register_active_document(path);
+        true
+    }
     pub(super) fn request_close_document(&mut self, path: PathBuf) {
         if let Some(index) = self
             .documents

@@ -175,6 +175,14 @@ Git 窗口默认打开“操作”页。单击文件行选中并查看差异，�
 
 扩展：`/plugins` `/marketplace` `/install` `/uninstall` `/skills` `/mcp` `/hooks` `/init`
 
+### MCP 管理器
+
+输入 `/mcp` 或 `/mcps` 打开 MCP 管理器，`/mcp refresh` / `/mcps refresh` 打开并刷新状态。管理器展示已配置服务器的名称、状态、传输方式、启用/连接/只读状态、工具/资源/Prompt 数量与列表、错误、stdio 诊断，以及调用/失败、工具结果/JSON-RPC/传输失败、耗时、SSE 重连/消息/丢弃/会话过期等指标。
+
+使用 `↑` / `↓` 选择服务器，`Home` / `End` 跳转首尾，`PageUp` / `PageDown` 或鼠标滚轮滚动详情；鼠标单击服务器行可选中。`r` 刷新状态与指标，`e` 编辑 `.blora/mcp.json`，`Esc` 关闭。窗口支持关闭、最小化、全屏和鼠标操作；最小化后按 `Enter` 恢复，期间不接收键盘或粘贴输入。
+
+`e` 只打开已存在的 `.blora/mcp.json`，不会自动创建 `.blora` 目录或配置文件。本地后端在右侧文件面板打开并进入编辑器；daemon 后端通过工作区文件编辑接口打开。`.blora` 与 `.blora/mcp.json` 必须是工作区内的普通目录和普通文件，拒绝符号链接、无效 UTF-8、非文本或超限文件。保存后返回管理器按 `r` 刷新。
+
 仓库：`/git` `/diff` `/log` `/files` `/read` `/artifacts`
 
 系统：`/help` `/keymap` `/doctor` `/users` `/web` `/usage`

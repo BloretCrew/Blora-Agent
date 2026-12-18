@@ -5,9 +5,9 @@
 
 use super::{
     AddProviderDialog, ConnectDialog, ContextDialog, FolderPicker, GitDialog, GitStatusInfo,
-    HarnessDialog, MobileDrawer, ModeMenu, PassportDialog, PermissionDialog, ProjectPicker,
-    ProviderDialog, SessionPicker, SettingsDialog, SidebarState, ThemeDialog, ToolDetailDialog,
-    ToolDialog,
+    HarnessDialog, McpDialog, MobileDrawer, ModeMenu, PassportDialog, PermissionDialog,
+    ProjectPicker, ProviderDialog, SessionPicker, SettingsDialog, SidebarState, ThemeDialog,
+    ToolDetailDialog, ToolDialog,
 };
 use crate::dialogs::DialogId;
 use crate::selection::Selection;
@@ -41,6 +41,7 @@ pub struct FrameModel<'a> {
     pub connect_dialog: Option<&'a ConnectDialog>,
     pub context_dialog: Option<&'a ContextDialog>,
     pub harness_dialog: Option<&'a HarnessDialog>,
+    pub mcp_dialog: Option<&'a McpDialog>,
     pub permission_dialog: Option<&'a PermissionDialog>,
     pub settings_dialog: Option<&'a SettingsDialog>,
     pub tool_dialog: Option<&'a ToolDialog>,

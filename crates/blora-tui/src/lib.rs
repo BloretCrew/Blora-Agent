@@ -18,6 +18,7 @@ mod daemon_projection;
 pub mod daemon_ui;
 mod dialogs;
 pub mod display_preferences;
+mod event_pump;
 mod event_routing;
 mod foreground_run;
 mod frame_coordinator;
@@ -38,6 +39,7 @@ mod main_daemon;
 mod main_daemon_git;
 mod main_keyboard;
 mod main_pointer;
+mod mcp_dialog_actions;
 mod traffic_controls;
 pub(crate) use interaction_state::TOOL_SUMMARY_DOUBLE_CLICK;
 pub(crate) use interaction_state::global_quit;
@@ -102,9 +104,7 @@ use blora_runtime::{CancelToken, RunOptions, Runtime};
 use blora_storage::CreateTask;
 use blora_types::{AgentId, Mode, Result, SessionId, TaskId};
 use crossterm::cursor::Hide;
-use crossterm::event::{
-    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
-};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use crossterm::execute;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -127,7 +127,12 @@ fn run_main(
 ) -> Result<()> {
     let _ = i18n::init();
     let mut daemon_ui = main_daemon::Ui::default();
-    let daemon = client.as_ref().cloned().map(main_daemon::MainDaemon::spawn);
+    let event_pump = event_pump::EventPump::new();
+    let background_wake_sender = event_pump.wake_sender();
+    let daemon = client
+        .as_ref()
+        .cloned()
+        .map(|client| main_daemon::MainDaemon::spawn(client, background_wake_sender.clone()));
     let passport_url: Option<String> = None;
     let mut passport_browser_opened = false;
     // Legacy dialog chrome remains available to the shared dialog helpers.
@@ -141,6 +146,7 @@ fn run_main(
     let mut connect_dialog: Option<view::ConnectDialog> = None;
     let mut settings_dialog: Option<view::SettingsDialog> = None;
     let mut harness_dialog: Option<view::HarnessDialog> = None;
+    let mut mcp_dialog: Option<view::McpDialog> = None;
     let mut permission_dialog: Option<view::PermissionDialog> = None;
     let mut context_dialog: Option<view::ContextDialog> = None;
     let mut tool_dialog: Option<view::ToolDialog> = None;
@@ -210,6 +216,7 @@ fn run_main(
     }
     let (_terminal_session, mut stdout) =
         TerminalSession::enter().map_err(blora_types::BloraError::exec)?;
+    event_pump.start_terminal_reader();
     if std::env::var_os("NO_COLOR").is_none() {
         let _ = write!(stdout, "{}", theme::Theme::current().terminal_osc());
         let _ = stdout.flush();
@@ -263,6 +270,7 @@ fn run_main(
     let mut last_workspace: Option<String> = None;
     let mut workspace_sync_pending = true;
     let mut dialog_session: Option<SessionId> = None;
+    let mut mcp_session: Option<SessionId> = None;
     let mut pointer: Option<(u16, u16)> = None;
     let mut transcript_selection = TranscriptSelection::default();
     let mut divider_drag = interaction_state::DividerDrag::default();
@@ -279,6 +287,7 @@ fn run_main(
         let mut foreground = ForegroundRun::default();
         let mut side_jobs = side_jobs::SideJobs::default();
         let mut git_frame = git_status::GitFrameCoordinator::new();
+        let mut mcp_refresh = mcp_dialog_actions::LocalMcpRefresh::default();
         let mut needs_redraw = true;
         if let Some(daemon) = &daemon {
             let _ = daemon_ui.dispatch(daemon, main_daemon::Command::LoadSettings);
@@ -306,6 +315,7 @@ fn run_main(
                     &mut status,
                     &mut notice,
                     &mut settings_dialog,
+                    &mut mcp_dialog,
                     &mut right_panel,
                     &mut sidebar,
                     &mut context_dialog,
@@ -395,6 +405,7 @@ fn run_main(
                 provider: provider_dialog.is_some(),
                 context: context_dialog.is_some(),
                 harness: harness_dialog.is_some(),
+                mcp: mcp_dialog.is_some(),
                 permission: permission_dialog.is_some(),
                 settings: settings_dialog.is_some(),
                 onboarding: onboarding.is_some(),
@@ -445,6 +456,74 @@ fn run_main(
                 needs_redraw = true;
             }
             let session_id = sessions.get(index).map(|item| item.id.clone());
+            if mcp_session.as_ref() != session_id.as_ref() {
+                mcp_session = session_id.clone();
+                mcp_dialog = None;
+                mcp_refresh.reset();
+            }
+            if mcp_dialog.is_none() {
+                mcp_refresh.reset();
+            }
+            if let Some(dialog) = mcp_dialog.as_mut() {
+                if dialog.refresh_requested {
+                    if mcp_refresh.waiting() {
+                        mcp_refresh.request_pending(dialog);
+                    } else if let Some(runtime) = runtime {
+                        mcp_refresh.start(
+                            dialog,
+                            runtime,
+                            session_id.clone(),
+                            &active_workspace,
+                            &background_wake_sender,
+                        );
+                    } else if let Some(daemon) = &daemon {
+                        dialog.refresh_requested = false;
+                        dialog.begin_refresh();
+                        if let Some(id) = session_id.clone()
+                            && let Err(error) =
+                                daemon_ui.dispatch(daemon, main_daemon::Command::McpStatus(id))
+                        {
+                            dialog.finish_refresh_error(error);
+                        }
+                    } else {
+                        dialog.refresh_requested = false;
+                        dialog.finish_refresh_error("未连接到执行端".into());
+                    }
+                }
+                if dialog.open_config_requested {
+                    dialog.open_config_requested = false;
+                    if runtime.is_some() {
+                        match right_panel.open_local_mcp_config(&active_workspace) {
+                            Ok(()) => {
+                                status = format!("编辑 {} · Ctrl+S 保存", view::MCP_CONFIG_PATH);
+                                mcp_dialog = None;
+                                mcp_refresh.reset();
+                            }
+                            Err(error) => status = error,
+                        }
+                    } else if let Some(daemon) = &daemon {
+                        if let Some(id) = session_id.clone() {
+                            if let Err(error) = daemon_ui.dispatch(
+                                daemon,
+                                main_daemon::Command::Open(id, view::MCP_CONFIG_PATH.to_owned()),
+                            ) {
+                                status = error;
+                            }
+                        } else {
+                            status = "当前没有活动会话".into();
+                        }
+                    }
+                }
+            }
+            if mcp_refresh.poll(
+                &mut mcp_dialog,
+                session_id.as_ref(),
+                &active_workspace,
+                runtime,
+                &background_wake_sender,
+            ) {
+                needs_redraw = true;
+            }
             if let Some(dialog) = settings_dialog.as_mut() {
                 let changed = dialog.web_session != session_id;
                 if changed {
@@ -682,6 +761,7 @@ fn run_main(
                                 connect_dialog: connect_dialog.as_ref(),
                                 settings_dialog: settings_dialog.as_ref(),
                                 harness_dialog: harness_dialog.as_ref(),
+                                mcp_dialog: mcp_dialog.as_ref(),
                                 permission_dialog: permission_dialog.as_ref(),
                                 context_dialog: context_dialog.as_ref(),
                                 tool_dialog: tool_dialog.as_ref(),
@@ -769,23 +849,60 @@ fn run_main(
                     .as_ref()
                     .is_some_and(|picker| picker.searching),
             });
-            if event::poll(wait).map_err(blora_types::BloraError::exec)? {
-                let mut event = event::read().map_err(blora_types::BloraError::exec)?;
-                while matches!(
-                    event,
-                    Event::Mouse(crossterm::event::MouseEvent {
-                        kind: MouseEventKind::Moved,
-                        ..
-                    }) | Event::Resize(_, _)
-                ) && event::poll(Duration::ZERO).map_err(blora_types::BloraError::exec)?
-                {
-                    event = event::read().map_err(blora_types::BloraError::exec)?;
+            let wake = match event_pump.recv_timeout(wait) {
+                Ok(wake) => wake,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(blora_types::BloraError::exec("terminal event loop closed"));
                 }
+            };
+            match wake {
+                event_pump::Wake::Background => {
+                    needs_redraw = true;
+                    continue;
+                }
+                event_pump::Wake::Terminal(_) => {}
+            }
+            let mut event = match wake {
+                event_pump::Wake::Terminal(event) => event,
+                _ => unreachable!("non-terminal wakes continue above"),
+            };
+            while matches!(
+                event,
+                Event::Mouse(crossterm::event::MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    ..
+                })
+            ) {
+                match event_pump.try_recv() {
+                    Ok(event_pump::Wake::Terminal(next)) => event = next,
+                    Ok(event_pump::Wake::Background) => {}
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            {
                 needs_redraw = true;
                 if let Event::Mouse(mouse) = &event {
                     pointer = Some((mouse.column, mouse.row));
                 }
                 let top_dialog = dialog_stack.top();
+                if runtime.is_some()
+                    && !crate::global_quit(&event)
+                    && question_dialog.is_none()
+                    && let Some(close) = crate::mcp_dialog_actions::handle_event(
+                        top_dialog,
+                        &event,
+                        &hits,
+                        &mut mcp_dialog,
+                    )
+                {
+                    if close {
+                        mcp_dialog = None;
+                        mcp_refresh.reset();
+                    }
+                    continue;
+                }
                 use interaction_state::Divider;
                 let divider_action = divider_drag.route_with_selection(
                     &event,
@@ -916,6 +1033,7 @@ fn run_main(
                                 confirmed_permission: &mut confirmed_permission,
                                 main_permission_owner: main_owner,
                                 dialog_stack: &mut dialog_stack,
+                                mcp_dialog: &mut mcp_dialog,
                                 settings_dialog: &mut settings_dialog,
                                 provider_dialog: &mut provider_dialog,
                                 add_dialog: &mut add_provider_dialog,
@@ -1127,6 +1245,7 @@ fn run_main(
                                 provider_dialog: &mut provider_dialog,
                                 context_dialog: &mut context_dialog,
                                 settings_dialog: &mut settings_dialog,
+                                mcp_dialog: &mut mcp_dialog,
                                 question_dialog: &mut question_dialog,
                                 harness_dialog: &mut harness_dialog,
                                 permission_dialog: &mut permission_dialog,
@@ -1179,6 +1298,7 @@ fn run_main(
                                     WheelDialogs {
                                         session: session_picker.as_mut(),
                                         context: context_dialog.as_mut(),
+                                        mcp: mcp_dialog.as_mut(),
                                         harness: harness_dialog.as_mut(),
                                         permission: permission_dialog.as_mut(),
                                         git: git_dialog.as_mut(),
@@ -1338,6 +1458,7 @@ fn run_main(
                                     session_picker: &mut session_picker,
                                     mode_menu: &mut mode_menu,
                                     context_dialog: &mut context_dialog,
+                                    mcp_dialog: &mut mcp_dialog,
                                     settings_dialog: &mut settings_dialog,
                                     onboarding: &mut onboarding,
                                     theme_dialog: &mut theme_dialog,
@@ -1473,6 +1594,7 @@ fn run_main(
                                     passport_username: &mut passport_username,
                                     passport_needs_login: &mut passport_needs_login,
                                     onboarding: &mut onboarding,
+                                    mcp_dialog: &mut mcp_dialog,
                                 },
                                 || guard_allowed,
                             ) {

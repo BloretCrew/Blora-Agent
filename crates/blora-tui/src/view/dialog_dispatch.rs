@@ -6,7 +6,7 @@
 use super::{
     FrameModel, HitMap, ModeMenu, render_add_provider_dialog, render_connect_dialog,
     render_context_dialog, render_folder_picker, render_git_dialog, render_harness_dialog,
-    render_passport_dialog, render_permission_dialog, render_project_picker,
+    render_mcp_dialog, render_passport_dialog, render_permission_dialog, render_project_picker,
     render_provider_dialog, render_question_dialog, render_session_picker, render_settings_dialog,
     render_theme_dialog, render_tool_detail_dialog, render_tool_dialog,
 };
@@ -71,6 +71,11 @@ pub(super) fn render_dialog(
         return model
             .harness_dialog
             .map(|dialog| render_harness_dialog(frame, area, model, dialog, theme));
+    }
+    if id == DialogId::Mcp {
+        return model
+            .mcp_dialog
+            .map(|dialog| render_mcp_dialog(frame, area, dialog, model.pointer, theme));
     }
     if id == DialogId::Permission {
         return model

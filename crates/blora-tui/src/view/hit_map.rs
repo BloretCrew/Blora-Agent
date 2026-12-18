@@ -89,6 +89,8 @@ pub struct HitMap {
     pub theme_tabs: Vec<(Rect, usize)>,
     pub harness: Option<Rect>,
     pub harness_rows: Vec<(Rect, usize)>,
+    /// MCP server rows inside the MCP manager dialog.
+    pub mcp_rows: Vec<(Rect, usize)>,
     pub permission_rows: Vec<(Rect, usize)>,
     pub settings_rows: Vec<(Rect, usize)>,
     pub settings_tabs: Vec<(Rect, usize)>,
@@ -314,6 +316,11 @@ impl HitMap {
         for (rect, idx) in &self.harness_rows {
             if contains(*rect, col, row) {
                 return Some(Hit::HarnessRow(*idx));
+            }
+        }
+        for (rect, idx) in &self.mcp_rows {
+            if contains(*rect, col, row) {
+                return Some(Hit::McpServerRow(*idx));
             }
         }
         for (rect, idx) in &self.permission_rows {
