@@ -30,7 +30,7 @@ blora github install \
 
 工作流权限是 `contents: write`、`issues: write`、`pull-requests: write`，OIDC 模式另加 `id-token: write`。checkout 使用 `persist-credentials: false`。Action 和 `blora github run` 会准备 `GH_TOKEN`、`GITHUB_TOKEN` 和 `GIT_ASKPASS`，代理自己执行的 `git push` 与 `gh` 用这套凭证。编排器代为推送时，token 只出现在当次 git 命令的 `http.extraheader` 里，不写入 `.git/config`。
 
-`blora github doctor --repository owner/name` 会解析认证来源，调用 GitHub API 确认仓库可读，并在 `GITHUB_ACTOR` 存在时检查协作者权限。当前仍没有 checksum、fork 写权限、OIDC 端点和 workflow permissions 的完整诊断。
+`blora github doctor --repository owner/name` 会解析认证来源，调用 GitHub API 确认仓库可读，并在 `GITHUB_ACTOR` 存在时检查协作者权限。当前仍没有 fork 写权限、OIDC 端点和 workflow permissions 的完整诊断。
 
 触发者必须通过协作者权限接口被判定为 `write` 或 `admin`。`schedule` 没有触发者，跳过这步。
 
@@ -55,4 +55,4 @@ GITHUB_RUN_ID=dummy \
 
 没有托管 GitHub App，也没有公开的会话分享页。fork 上的推送失败会写进评论，作业失败。图片附件保存为本地文件，`read_file` 只返回类型和尺寸。`yolo` 会跳过确认，包括危险命令，因此需要保留人工审批边界时不要使用该模式。提交时排除 `.blora/`、`.env`、`.env.local` 和 `.env.*.local`。
 
-Action 定义在仓库的 `github/action.yml`。发布物还没准备好时，先把 `blora` 放进 PATH。
+Action 定义在仓库的 `github/action.yml`。它按 Release 的平台资产下载，并强制校验 Release 的 `SHA256SUMS.txt` 或显式传入的 `checksum`；如果指定 `version` 且 PATH 中已有 `blora`，版本不一致时会改为下载指定版本。发布物还没准备好时，先把同版本的 `blora` 放进 PATH。

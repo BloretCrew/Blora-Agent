@@ -1,6 +1,6 @@
 # Blora Agent 与 opencode 的 GitHub 能力对比
 
-日期：2026-12-18
+日期：2026-12-19
 
 ## 结论摘要
 
@@ -29,7 +29,7 @@ opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 
 | 附件处理 | 下载 `github.com/user-attachments` 附件到本地并改写为路径；当前文档说明模型不能直接看图片像素 | `crates/blora-github/src/attach.rs:12-35`，`github/README.md:101` |
 | 提交与推送 | 自动提交模型留下的脏改动并排除 `.blora/`、`.env`、`.env.local`、`.env.*.local`；拒绝推送默认分支；push 使用一次性 `http.extraheader` | `crates/blora-github/src/run/preserve.rs:12-50` |
 | 提交身份 | 固定为 `Blora Agent <blora-agent@users.noreply.github.com>`，非 schedule 事件可把触发者写入 `Co-authored-by` | `crates/blora-github/src/git.rs:171-214` |
-| Action 安装与可观测性 | 按 `blora-${version}-${platform}.tar.gz` 下载并解压；评论末尾附 Actions run 链接，会话 JSON 作为 artifact 上传并保留 14 天 | `github/action.yml:52-138`，`crates/blora-github/src/run/execute.rs:107-112` |
+| Action 安装与可观测性 | 按平台选择 `tar.gz` 或 Windows `.zip`，校验 Release 的 `SHA256SUMS.txt` 或显式 `checksum`，PATH 已有 `blora` 且指定 `version` 时校验版本；评论末尾附 Actions run 链接，会话 JSON 作为 artifact 上传并保留 14 天 | `github/action.yml`、`.github/workflows/release.yml`、`scripts/test-github-action-install.sh` |
 | 错误处理 | GitHub 异常和模型失败会脱敏后写回评论，推送失败会包含 diff stat | `crates/blora-github/src/run/execute.rs:48-62`，`crates/blora-github/src/run/preserve.rs:46-49` |
 
 `cargo test -p blora-github --lib --no-fail-fast --offline` 在本轮核对时 41 个测试全部通过。
@@ -50,11 +50,11 @@ Issue 评论和 `issues` 事件现在会先查找同一仓库、同一目标分�
 
 如果产品目标是“CI 中即使 `yolo` 也禁止 force push 和递归删除”，需要在策略层增加硬限制，不能只靠文档。
 
-### 3. GitHub Action 自动下载逻辑已修复
+### 3. GitHub Action 自动下载、平台选择和校验已落地
 
-`.github/workflows/release.yml` 发布的是归档文件，例如 `blora-${version}-linux-x86_64.tar.gz`、`blora-${version}-macos-x86_64.tar.gz`、`blora-${version}-macos-aarch64.tar.gz`。`github/action.yml` 现在按同一平台命名下载 tar.gz 并解压 `blora`，同时支持 `version` 输入。
+`.github/workflows/release.yml` 发布的是归档文件，例如 `blora-${version}-linux-x86_64.tar.gz`、`blora-${version}-macos-x86_64.tar.gz`、`blora-${version}-macos-aarch64.tar.gz` 和 `blora-${version}-windows-x86_64.zip`，并为各归档生成 SHA-256，最终汇总为 Release 资产 `SHA256SUMS.txt`。`github/action.yml` 按同一平台命名下载并解压，支持 `version`、`checksum` 输入，未显式提供 checksum 时从 `SHA256SUMS.txt` 读取并强制校验；PATH 中已有 `blora` 且指定 `version` 时，只有版本一致才直接复用，否则下载指定版本。Windows 优先使用 `unzip`，不可用时回退到 PowerShell `Expand-Archive`。
 
-尚未完成的是 Windows 资产下载（当前 Action 仅支持 Linux/macOS）、checksum 校验，以及 `blora` 已预装时与指定 `version` 的版本一致性检查。
+安装脚本的本地契约和下载测试在 `scripts/test-github-action-install.sh`，由 `.github/workflows/ci.yml` 的 `action` job 执行。当前仍以 Release 资产存在为前提：如果历史 Release 没有 `SHA256SUMS.txt`，调用方需要显式传入 `checksum`。
 
 ### 4. 仍需补齐的缺失或未闭环部分
 
@@ -128,7 +128,7 @@ Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，
 
 标准主链路已经落地：默认 `permission: auto` 下，模型修改当前非默认分支后，由编排器自动提交、推送，并在同仓库场景创建或更新 PR；Action 也能按 Release 归档下载 `blora` 并上传 session artifact。当前只剩下面这些收尾项：
 
-1. `github/action.yml` 增加 Windows 归档下载；下载后校验 checksum，或在 PATH 已有 `blora` 且指定 `version` 时验证版本一致。
+1. `github/action.yml` 已支持 Windows 归档下载、checksum 校验，以及 PATH 已有 `blora` 且指定 `version` 时的版本一致性检查；发布前补一次真实 Windows runner 端到端验证。
 2. 为并发运行增加仓库级幂等保护，避免两个 Issue 评论运行在“查 PR—建分支—建 PR”窗口内同时创建重复 PR；同时为 `schedule`、`workflow_dispatch` 定义稳定的幂等键。
 3. 把推送、建 PR、评论三个阶段分别报告；建 PR 成功后即使评论发布失败，也要在标准输出和 job summary 中保留 PR URL。
 4. 为 PR 评论和 review comment 流程补 fork PR 写权限错误提示和回归测试，明确 `GITHUB_TOKEN`、PAT、GitHub App token 的差异。
@@ -209,7 +209,7 @@ Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，
 1. `blora-github` 单元测试覆盖事件解析、工作流渲染、Action 资产选择、分支准备、自动提交、PR 幂等、评论去重和凭据脱敏。
 2. 使用本地假 GitHub HTTP 服务完成集成测试，覆盖分页、限流重试、5xx、权限不足、fork PR 和 GitHub Enterprise。
 3. 在真实 GitHub 测试仓库里运行 Linux runner 的端到端测试，至少覆盖 Issue 修复自动开 PR、PR 评论更新 head、无权限触发者被拒绝和 fork PR 认证失败。
-4. 发布前验证 Release 资产命名和 Action 下载逻辑一致。建议为归档生成校验和，并在 Action 下载后验证 checksum。
+4. 发布前验证 Release 资产命名和 Action 下载逻辑一致。Release 现在会生成 SHA-256 并汇总 `SHA256SUMS.txt`，Action 下载后会强制校验 checksum。
 5. 每次修改 GitHub 主链路后运行 `cargo test -p blora-github --lib --no-fail-fast`。修改策略、运行时、CLI 或工具时，同时运行对应 crate 测试和 `cargo test --workspace`。
 
 ### 建议实施顺序

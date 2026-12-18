@@ -17,6 +17,10 @@ inputs:
     description: 下载的 Blora 版本 tag，留空跟随最新 Release。
     required: false
     default: ""
+  checksum:
+    description: 可选的归档 SHA-256；留空时从 Release 的 SHA256SUMS.txt 读取。
+    required: false
+    default: ""
   permission:
     description: auto、acceptEdits、default、plan 或 bypassPermissions
     required: false
@@ -63,50 +67,107 @@ runs:
   steps:
     - name: Install Blora
       shell: bash
+      env:
+        BLORA_VERSION_INPUT: ${{ inputs.version }}
+        BLORA_CHECKSUM_INPUT: ${{ inputs.checksum }}
       run: |
         set -euo pipefail
-        if command -v blora >/dev/null 2>&1; then
-          echo "使用 PATH 中的 blora: $(command -v blora)"
-          exit 0
-        fi
-        os="$(uname -s)"
-        arch="$(uname -m)"
-        case "${os}-${arch}" in
-          Linux-x86_64) platform=linux-x86_64 ;;
-          Linux-aarch64|Linux-arm64) platform=linux-aarch64 ;;
-          Darwin-x86_64) platform=macos-x86_64 ;;
-          Darwin-arm64) platform=macos-aarch64 ;;
+        current_os="$(uname -s)"
+        current_arch="$(uname -m)"
+        case "${current_os}-${current_arch}" in
+          Linux-x86_64) platform=linux-x86_64; archive_ext=tar.gz; binary=blora ;;
+          Linux-aarch64|Linux-arm64) platform=linux-aarch64; archive_ext=tar.gz; binary=blora ;;
+          Darwin-x86_64) platform=macos-x86_64; archive_ext=tar.gz; binary=blora ;;
+          Darwin-arm64) platform=macos-aarch64; archive_ext=tar.gz; binary=blora ;;
+          MINGW64_NT-*-x86_64|MSYS_NT-*-x86_64|CYGWIN_NT-*-x86_64) platform=windows-x86_64; archive_ext=zip; binary=blora.exe ;;
           *)
-            echo "没有找到 blora，也不能在 ${os}-${arch} 上自动下载。" >&2
+            echo "没有找到 blora，也不能在 ${current_os}-${current_arch} 上自动下载。" >&2
             echo "请先发布 release，或在上一步把 blora 加入 PATH。" >&2
             exit 1
             ;;
         esac
-        requested="${{ inputs.version }}"
+        if command -v blora >/dev/null 2>&1; then
+          installed_version="$(blora --version 2>/dev/null | sed -n 's/.* \([^ ]*\)$/\1/p' | head -n 1)"
+          requested="${BLORA_VERSION_INPUT:-}"
+          requested_version="${requested#v}"
+          if [ -z "${requested_version}" ] || [ "${installed_version}" = "${requested_version}" ]; then
+            echo "使用 PATH 中的 blora: $(command -v blora)"
+            exit 0
+          fi
+          echo "PATH 中的 blora 版本是 ${installed_version:-unknown}，需要 ${requested_version}，将下载指定版本。"
+        fi
+        requested="${BLORA_VERSION_INPUT:-}"
         if [ -n "${requested}" ]; then
           version="${requested#v}"
           base_url="https://github.com/bloret-crew/blora-agent/releases/download/${requested}"
         else
-          version="$(curl -fsSL https://api.github.com/repos/bloret-crew/blora-agent/releases/latest | sed -n 's/.*"tag_name":[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1)"
-          if [ -z "${version}" ]; then
+          release_tag="$(curl -fsSL 'https://api.github.com/repos/bloret-crew/blora-agent/releases?per_page=1' | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+          version="${release_tag#v}"
+          if [ -z "${release_tag}" ] || [ -z "${version}" ]; then
             echo "无法解析最新 Blora Release 版本。" >&2
             exit 1
           fi
-          base_url="https://github.com/bloret-crew/blora-agent/releases/latest/download"
+          base_url="https://github.com/bloret-crew/blora-agent/releases/download/${release_tag}"
         fi
-        asset="blora-${version}-${platform}.tar.gz"
+        asset="blora-${version}-${platform}.${archive_ext}"
         url="${base_url}/${asset}"
-        dest="${HOME}/.blora/bin"
+        if [ -n "${RUNNER_TEMP:-}" ]; then
+          dest="${RUNNER_TEMP}/blora-${version}-${platform}"
+        else
+          dest="${HOME}/.blora/bin"
+        fi
         mkdir -p "${dest}"
         echo "下载 ${url}"
-        archive="$(mktemp)"
-        trap 'rm -f "${archive}"' EXIT
+        archive="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/${asset}"
+        checksum_file="${archive}.sha256"
+        trap 'rm -f "${archive}" "${checksum_file}"' EXIT
         if ! curl -fsSL "${url}" -o "${archive}"; then
           echo "下载失败。请发布名为 ${asset} 的 Release 资产，或在上一步把 blora 加入 PATH。" >&2
           exit 1
         fi
-        tar -xzf "${archive}" -C "${dest}" blora
-        chmod +x "${dest}/blora"
+        expected="${BLORA_CHECKSUM_INPUT:-}"
+        if [ -z "${expected}" ]; then
+          checksum_url="${base_url}/SHA256SUMS.txt"
+          if curl -fsSL "${checksum_url}" -o "${checksum_file}"; then
+            expected="$(awk -v asset="${asset}" '$2 == asset { print $1; exit }' "${checksum_file}")"
+          fi
+        fi
+        if [ -z "${expected}" ]; then
+          echo "无法取得 ${asset} 的 SHA-256 校验值，请通过 checksum 输入提供，或发布包含 SHA256SUMS.txt 的 Release。" >&2
+          exit 1
+        fi
+        expected="$(printf '%s' "${expected}" | tr 'A-F' 'a-f')"
+        if ! printf '%s' "${expected}" | grep -Eq '^[0-9a-f]{64}$'; then
+          echo "SHA-256 校验值格式无效：${expected}" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual="$(sha256sum "${archive}" | awk '{print $1}')"
+        else
+          actual="$(shasum -a 256 "${archive}" | awk '{print $1}')"
+        fi
+        actual="$(printf '%s' "${actual}" | tr 'A-F' 'a-f')"
+        if [ "${actual}" != "${expected}" ]; then
+          echo "SHA-256 校验失败：期望 ${expected}，实际 ${actual}" >&2
+          exit 1
+        fi
+        if [ "${archive_ext}" = "zip" ]; then
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q -o "${archive}" -d "${dest}"
+          elif command -v powershell.exe >/dev/null 2>&1; then
+            powershell.exe -NoProfile -NonInteractive -Command \
+              "Expand-Archive -LiteralPath '${archive}' -DestinationPath '${dest}' -Force"
+          elif command -v pwsh >/dev/null 2>&1; then
+            pwsh -NoProfile -NonInteractive -Command \
+              "Expand-Archive -LiteralPath '${archive}' -DestinationPath '${dest}' -Force"
+          else
+            echo "无法解压 Windows 归档：未找到 unzip 或 PowerShell。" >&2
+            exit 1
+          fi
+        else
+          tar -xzf "${archive}" -C "${dest}" "${binary}"
+        fi
+        chmod +x "${dest}/${binary}"
         echo "${dest}" >> "${GITHUB_PATH}"
 
     - name: Run Blora Agent

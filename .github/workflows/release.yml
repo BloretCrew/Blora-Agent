@@ -65,6 +65,24 @@ jobs:
           New-Item -ItemType Directory -Force package | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "package/${{ matrix.binary }}"
           Compress-Archive -Path "package/${{ matrix.binary }}" -DestinationPath "blora-$version-${{ matrix.name }}.zip" -Force
+      - name: Generate checksum (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          asset="blora-${version}-${{ matrix.name }}.tar.gz"
+          test -n "${asset}"
+          sha256sum "${asset}" > "${asset}.sha256"
+      - name: Generate checksum (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $asset = "blora-$version-${{ matrix.name }}.zip"
+          $digest = (Get-FileHash -Algorithm SHA256 -Path $asset).Hash.ToLowerInvariant()
+          $line = "$digest  $asset`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$asset.sha256"), $line, [System.Text.Encoding]::ASCII)
       - uses: actions/upload-artifact@v4
         with:
           name: blora-${{ matrix.name }}
@@ -80,6 +98,19 @@ jobs:
           path: assets
           pattern: blora-*
           merge-multiple: true
+      - name: Collect release checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          checksums=(assets/*.sha256)
+          if [ "${#checksums[@]}" -eq 0 ]; then
+            echo "没有找到 Release 校验文件。" >&2
+            exit 1
+          fi
+          cat "${checksums[@]}" > assets/SHA256SUMS.txt
+          rm -f assets/*.sha256
+          test -s assets/SHA256SUMS.txt
       - name: Publish prerelease assets
         env:
           GH_TOKEN: ${{ github.token }}

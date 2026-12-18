@@ -118,6 +118,8 @@ GITHUB_RUN_ID=dummy GITHUB_TOKEN=... \
 
 非 dry-run 时，`blora github run` 会先按显式 token、GitHub App、Actions OIDC、`GITHUB_TOKEN` 的顺序解析凭证，再把它注入模型子进程的 `GH_TOKEN`、`GITHUB_TOKEN` 和 `GIT_ASKPASS`。token 不会写进 `.git/config`，也不会打印到日志。
 
+Action 会按 runner 平台下载 Release 归档：Linux/macOS 使用 `.tar.gz`，Windows 使用 `.zip`，并从 Release 的 `SHA256SUMS.txt` 读取 SHA-256 后校验；也可以通过 `checksum` 输入显式指定。若 PATH 中已有 `blora` 且设置了 `version`，版本不一致时会下载指定的 Release 版本。
+
 ## 限制
 
 - 支持 `GITHUB_TOKEN`、`BLORA_GITHUB_TOKEN`、GitHub App 私钥和 Actions OIDC token exchange。仓库内没有托管交换服务，OIDC 模式需要自行部署 `/exchange_github_app_token`。
@@ -126,4 +128,4 @@ GITHUB_RUN_ID=dummy GITHUB_TOKEN=... \
 - 不会把改动推送到仓库的默认分支。
 - 图片附件会保存成文件。当前模型输入看不到像素，`read_file` 只描述类型和尺寸。
 - `yolo`/`bypassPermissions` 会跳过确认，包括危险命令。CI 默认使用 `auto`，不要在没有独立隔离时改用 `yolo`。
-- 在发布对应平台的 release 资产之前，action 需要 PATH 里已经有 `blora`。
+- Release 需要包含对应平台资产和 `SHA256SUMS.txt`；如果历史 Release 没有校验文件，需要在 Action 输入中显式提供 `checksum`。

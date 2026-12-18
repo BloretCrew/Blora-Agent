@@ -72,6 +72,19 @@ jobs:
           version=$(node -p 'require("./node_modules/@bloret-crew/blora-agent-sdk/package.json").version')
           test "$(./node_modules/.bin/blora-connector --version)" = "$version"
 
+  action:
+    name: GitHub Action installer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python3 -m pip install pyyaml
+      - name: Test GitHub Action install logic
+        run: bash scripts/test-github-action-install.sh
+
   policy:
     name: Licenses & sources
     runs-on: ubuntu-latest
