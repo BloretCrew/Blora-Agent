@@ -709,6 +709,14 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+        let doctor =
+            Cli::try_parse_from(["blora", "github", "doctor", "--repository", "acme/app"]).unwrap();
+        match doctor.command {
+            Some(Commands::Github {
+                command: GithubCommands::Doctor { repository },
+            }) => assert_eq!(repository.as_deref(), Some("acme/app")),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 
 use blora_github::{
-    AgentDriver, AgentRequest, AgentResponse, CommandRepo, Config, DEFAULT_MENTIONS, Status,
-    UreqHttp, WorkflowOptions, execute, install_instructions, install_workflow,
+    AgentDriver, AgentRequest, AgentResponse, AuthConfig, CommandRepo, Config, DEFAULT_MENTIONS,
+    Status, UreqHttp, WorkflowOptions, execute, install_instructions, install_workflow,
+    resolve_token, resolve_token_with_details,
 };
 use blora_runtime::{CancelToken, PermissionMode, RunOptions, Runtime};
 use blora_session::TranscriptItem;
@@ -44,6 +45,12 @@ pub(crate) enum GithubCommands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Show the resolved GitHub auth source and workflow presence.
+    Doctor {
+        /// Repository in owner/name form. Defaults to GITHUB_REPOSITORY.
+        #[arg(long)]
+        repository: Option<String>,
+    },
 }
 
 pub(super) fn dispatch(
@@ -70,6 +77,7 @@ pub(super) fn dispatch(
             let runtime = Runtime::new(super::open_store(home)?);
             run(&runtime, event, token, dry_run, workspace)
         }
+        GithubCommands::Doctor { repository } => doctor(home, workspace, repository),
     }
 }
 use blora_storage::CreateSession;
@@ -120,9 +128,7 @@ pub fn run(
         .transpose()
         .map_err(|_| "BLORA_GITHUB_MAX_TURNS 必须是正整数".to_string())?
         .unwrap_or(24);
-    let token = token
-        .or_else(|| env_nonempty("BLORA_GITHUB_TOKEN"))
-        .or_else(|| env_nonempty("GITHUB_TOKEN"));
+    let token = token.or_else(|| env_nonempty("BLORA_GITHUB_TOKEN"));
     let attachment_dir = std::env::var_os("RUNNER_TEMP")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -151,6 +157,15 @@ pub fn run(
     config.workspace = workspace.clone();
     config.now = chrono::Utc::now();
 
+    if config.token.is_none() && !config.dry_run {
+        let auth = AuthConfig::from_env();
+        if let Some(repository) = config.repository.as_deref() {
+            let resolved = resolve_token_with_details(&auth, &UreqHttp, repository)?;
+            config.token = Some(resolved.token);
+            config.api_base = resolved.api_base;
+        }
+    }
+
     let report = execute(
         &config,
         &UreqHttp,
@@ -168,6 +183,36 @@ pub fn run(
             Ok(())
         }
     }
+}
+
+pub fn doctor(
+    _home: Option<&Path>,
+    workspace: Option<PathBuf>,
+    repository: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let repository = repository
+        .or_else(|| env_nonempty("GITHUB_REPOSITORY"))
+        .ok_or("需要 --repository owner/name，或设置 GITHUB_REPOSITORY。")?;
+    let auth = AuthConfig::from_env();
+    let resolved = resolve_token(&auth, &UreqHttp, &repository)?;
+    let workspace = workspace.unwrap_or(std::env::current_dir()?);
+    let workflow = workspace.join(".github/workflows/blora.yml");
+    println!("GitHub repository: {repository}");
+    println!("Authentication: {}", resolved.source.label());
+    println!("API base: {}", resolved.api_base);
+    println!(
+        "Workflow: {}",
+        if workflow.exists() {
+            format!("found ({})", workflow.display())
+        } else {
+            format!(
+                "missing ({}); run `blora github install`",
+                workflow.display()
+            )
+        }
+    );
+    println!("Token: present");
+    Ok(())
 }
 
 fn blora_github_mentions(raw: &str) -> Vec<String> {

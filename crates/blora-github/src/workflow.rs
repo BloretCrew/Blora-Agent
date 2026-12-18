@@ -138,7 +138,7 @@ pub fn install_workflow(workspace: &Path, opts: &WorkflowOptions, force: bool) -
 #[must_use]
 pub fn install_instructions(path: &Path) -> String {
     format!(
-        "已写入 {}\n\n下一步：\n1. 提交并推送 .github/workflows/blora.yml\n2. 在仓库的 Actions secrets 里添加 BLORA_API_KEY。需要指定供应商时，重新运行 install 并加上 --provider 与 --model，或在仓库变量里设置 BLORA_PROVIDER 和 BLORA_MODEL。\n3. 用有写权限的账号在 Issue 或 Pull Request 里评论。例如：/blora 总结这个问题，或 @blora 修好登录失败。\n\n触发词默认是 /blora、/ba 和 @blora。评论里的要求决定 Blora 只回复，还是改代码、推送、打开 Pull Request。工作流不会自动开 PR。",
+        "已写入 {}\n\n下一步：\n1. 提交并推送 .github/workflows/blora.yml\n2. 在仓库的 Actions secrets 里添加 BLORA_API_KEY。需要指定供应商时，重新运行 install 并加上 --provider 与 --model，或在仓库变量里设置 BLORA_PROVIDER 和 BLORA_MODEL。\n3. 用有写权限的账号在 Issue 或 Pull Request 里评论。例如：/blora 总结这个问题，或 @blora 修好登录失败。\n\n触发词默认是 /blora、/ba 和 @blora。评论里的要求决定 Blora 只回复，还是改代码并自动创建或更新 Pull Request。",
         path.display()
     )
 }

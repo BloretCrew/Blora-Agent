@@ -17,7 +17,18 @@ pub struct HttpRequest<'a> {
 
 pub struct HttpResponse {
     pub status: u16,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 pub trait Http {
@@ -49,12 +60,25 @@ impl Http for UreqHttp {
                 .map_err(|err| GithubError::new(format!("访问 GitHub 失败：{err}")))?
         };
         let status = response.status();
+        let headers = response
+            .headers_names()
+            .into_iter()
+            .filter_map(|name| {
+                response
+                    .header(&name)
+                    .map(|value| (name, value.to_string()))
+            })
+            .collect();
         let mut body = Vec::new();
         response
             .into_reader()
             .take(8 * 1024 * 1024)
             .read_to_end(&mut body)
             .map_err(|err| GithubError::new(format!("读取 GitHub 响应失败：{err}")))?;
-        Ok(HttpResponse { status, body })
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
     }
 }

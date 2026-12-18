@@ -115,11 +115,17 @@ fn work<H: Http, R: Repo, A: AgentDriver>(
         response.text
     };
     let after = repo.snapshot()?;
-    let (note, pushed) = preserve_edits(
-        repo, agent, config, &baseline, &after, &prepared, &loaded, event, &reply,
+    let (note, pushed, pr_number) = preserve_edits(
+        api, repo, agent, config, &baseline, &after, &prepared, &loaded, event, &reply,
     )?;
-    let comment =
-        prompt::assemble_comment(&reply, &note, &event.owner, &event.repo, &config.run_id);
+    let comment = prompt::assemble_comment_with_pr(
+        &reply,
+        &note,
+        &event.owner,
+        &event.repo,
+        &config.run_id,
+        pr_number,
+    );
     let comment = prompt::redact(&comment, token);
     publish(api, event, token, &comment);
     if event.is_repo_automation() {

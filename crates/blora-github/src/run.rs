@@ -236,6 +236,7 @@ mod tests {
         permission: String,
         pull_head: String,
         pull_base: String,
+        existing_prs: String,
     }
 
     impl Http for FakeHttp {
@@ -276,6 +277,12 @@ mod tests {
                 br#"{"id":9}"#.to_vec()
             } else if request.method == "POST" && url.contains("/comments") {
                 br#"{"id":20}"#.to_vec()
+            } else if request.method == "GET" && url.ends_with("/pulls") {
+                self.existing_prs.as_bytes().to_vec()
+            } else if request.method == "POST" && url.ends_with("/pulls") {
+                br#"{"number":42}"#.to_vec()
+            } else if request.method == "PATCH" && url.contains("/pulls/") {
+                br#"{"number":42}"#.to_vec()
             } else if request.method == "DELETE" {
                 b"{}".to_vec()
             } else if url.contains("user-attachments") {
@@ -283,7 +290,11 @@ mod tests {
             } else {
                 b"{}".to_vec()
             };
-            Ok(HttpResponse { status: 200, body })
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body,
+            })
         }
     }
 
@@ -386,6 +397,7 @@ mod tests {
             permission: "write".into(),
             pull_head: "acme/app".into(),
             pull_base: "acme/app".into(),
+            existing_prs: "[]".into(),
         }
     }
 
@@ -412,7 +424,7 @@ mod tests {
         let prompt = &prompts.borrow()[0];
         assert!(prompt.contains("登录失败"));
         assert!(prompt.contains("只解释原因"));
-        assert!(prompt.contains("工作流不会自动打开 Pull Request"));
+        assert!(prompt.contains("自动提交、推送"));
         assert!(!prompt.contains("alice 于"));
         assert!(
             http.calls
@@ -424,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn edits_are_pushed_without_opening_a_pull_request() {
+    fn edits_are_pushed_and_open_a_pull_request() {
         let CaseResult {
             report,
             world,
@@ -442,12 +454,44 @@ mod tests {
         assert_eq!(world.borrow().commits.len(), 1);
         assert!(world.borrow().pushes[0].contains("acme/app:blora/issue4-"));
         assert!(report.detail.contains("已推送到"));
+        assert!(report.detail.contains("Pull Request #42"));
+        assert!(
+            report
+                .detail
+                .contains("https://github.com/acme/app/pull/42")
+        );
         assert_eq!(prompts.borrow().len(), 2);
         assert!(
             http.calls
                 .borrow()
                 .iter()
-                .all(|(method, url)| !(method == "POST" && url.contains("/pulls")))
+                .any(|(method, url)| method == "POST" && url.contains("/pulls"))
+        );
+    }
+
+    #[test]
+    fn existing_pr_is_updated_instead_of_duplicating() {
+        let mut api = http();
+        api.existing_prs = r#"[{"number":7,"head":{"ref":"blora/issue4-20260926030405"}}]"#.into();
+        let CaseResult { report, http, .. } = run_case(
+            issue_event("@blora 请修好登录"),
+            "已经修好",
+            true,
+            None,
+            api,
+        );
+        assert!(report.detail.contains("Pull Request #7"));
+        assert!(
+            http.calls
+                .borrow()
+                .iter()
+                .any(|(method, url)| method == "PATCH" && url.contains("/pulls/7"))
+        );
+        assert!(
+            http.calls
+                .borrow()
+                .iter()
+                .all(|(method, url)| !(method == "POST" && url.ends_with("/pulls")))
         );
     }
 

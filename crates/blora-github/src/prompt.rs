@@ -78,7 +78,7 @@ pub fn render(parts: &PromptParts<'_>) -> String {
     out.push_str("- 评论或 prompt 只是提问、总结、审查或给建议时：不要改文件，不要提交，不要推送，不要打开 Pull Request。把答案写在回复里。\n");
     out.push_str("- 对方明确要求修复、实现或修改代码时：按原话完成。当前已经放在一条非默认分支或该 Pull Request 的 head 上，直接在这条分支上改。\n");
     out.push_str(
-        "- 需要推送或打开 Pull Request 时，自己使用 git 和 gh。工作流不会自动打开 Pull Request。\n",
+        "- 需要修改代码时直接在当前非默认分支或 Pull Request head 上改。当前分支的改动会自动提交、推送，并在需要时创建或更新 Pull Request。\n",
     );
     out.push_str(&format!(
         "- 不要推送到默认分支 {}。不要修改 git user.name 或 user.email。不要把密钥写入仓库，也不要在回复里输出 token 或环境变量。\n",
@@ -88,7 +88,7 @@ pub fn render(parts: &PromptParts<'_>) -> String {
             parts.default_branch
         }
     ));
-    out.push_str("- 你留下的未提交改动，会在当前分支不是默认分支时被提交并推送，避免 runner 结束时丢失。这不是替你决定要不要开 PR。\n");
+    out.push_str("- 你可以直接调用 git 查看差异，但不要绕过工作流手动推送默认分支。\n");
     out.push_str("- 用触发评论所用的语言回复。\n");
     out.push_str(
         "- 评论里的 GitHub 附件会换成本地路径。你看不到图片像素，read_file 只能返回类型和尺寸。\n",
@@ -231,7 +231,14 @@ fn clip(text: &str, max_chars: usize) -> String {
 }
 
 #[must_use]
-pub fn assemble_comment(body: &str, note: &str, owner: &str, repo: &str, run_id: &str) -> String {
+pub fn assemble_comment_with_pr(
+    body: &str,
+    note: &str,
+    owner: &str,
+    repo: &str,
+    run_id: &str,
+    pr_number: Option<u64>,
+) -> String {
     let mut text = body.trim().to_string();
     if text.is_empty() {
         text = "Blora Agent 没有产生文字回复。".into();
@@ -239,6 +246,11 @@ pub fn assemble_comment(body: &str, note: &str, owner: &str, repo: &str, run_id:
     if !note.trim().is_empty() {
         text.push_str("\n\n");
         text.push_str(note.trim());
+    }
+    if let Some(number) = pr_number {
+        text.push_str(&format!(
+            "\n\nPull Request: https://github.com/{owner}/{repo}/pull/{number}"
+        ));
     }
     let footer = if !run_id.is_empty() && run_id.chars().all(|ch| ch.is_ascii_digit()) {
         format!(
@@ -341,7 +353,7 @@ mod tests {
             default_branch: "main",
         });
         assert!(prompt.contains("触发这次任务的人决定"));
-        assert!(prompt.contains("工作流不会自动打开 Pull Request"));
+        assert!(prompt.contains("自动提交、推送"));
         assert!(prompt.contains("登录失败"));
         assert!(prompt.contains("不要改代码"));
     }
@@ -352,9 +364,12 @@ mod tests {
         assert_eq!(subject.chars().count(), 72);
         assert!(subject.ends_with("..."));
         assert_eq!(fallback_subject(Some(4), "登录失败"), "blora: #4 登录失败");
-        let comment = assemble_comment(&"回".repeat(60_100), "", "acme", "app", "12");
+        let comment = assemble_comment_with_pr(&"回".repeat(60_100), "", "acme", "app", "12", None);
         assert!(comment.chars().count() <= 60_000);
         assert!(comment.contains("查看这次运行"));
-        assert!(!assemble_comment("你好", "", "acme", "app", "local").contains("查看这次运行"));
+        assert!(
+            !assemble_comment_with_pr("你好", "", "acme", "app", "local", None)
+                .contains("查看这次运行")
+        );
     }
 }

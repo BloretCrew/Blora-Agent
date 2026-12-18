@@ -13,6 +13,10 @@ inputs:
     description: 模型名称。留空则沿用 BLORA_MODEL。
     required: false
     default: ""
+  version:
+    description: 下载的 Blora 版本 tag，留空跟随最新 Release。
+    required: false
+    default: ""
   permission:
     description: auto、acceptEdits、default、plan 或 bypassPermissions
     required: false
@@ -48,25 +52,40 @@ runs:
         os="$(uname -s)"
         arch="$(uname -m)"
         case "${os}-${arch}" in
-          Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
-          Linux-aarch64|Linux-arm64) target=aarch64-unknown-linux-gnu ;;
-          Darwin-x86_64) target=x86_64-apple-darwin ;;
-          Darwin-arm64) target=aarch64-apple-darwin ;;
+          Linux-x86_64) platform=linux-x86_64 ;;
+          Linux-aarch64|Linux-arm64) platform=linux-aarch64 ;;
+          Darwin-x86_64) platform=macos-x86_64 ;;
+          Darwin-arm64) platform=macos-aarch64 ;;
           *)
             echo "没有找到 blora，也不能在 ${os}-${arch} 上自动下载。" >&2
             echo "请先发布 release，或在上一步把 blora 加入 PATH。" >&2
             exit 1
             ;;
         esac
-        asset="blora-${target}"
-        url="https://github.com/bloret-crew/blora-agent/releases/latest/download/${asset}"
+        requested="${{ inputs.version }}"
+        if [ -n "${requested}" ]; then
+          version="${requested#v}"
+          base_url="https://github.com/bloret-crew/blora-agent/releases/download/${requested}"
+        else
+          version="$(curl -fsSL https://api.github.com/repos/bloret-crew/blora-agent/releases/latest | sed -n 's/.*"tag_name":[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1)"
+          if [ -z "${version}" ]; then
+            echo "无法解析最新 Blora Release 版本。" >&2
+            exit 1
+          fi
+          base_url="https://github.com/bloret-crew/blora-agent/releases/latest/download"
+        fi
+        asset="blora-${version}-${platform}.tar.gz"
+        url="${base_url}/${asset}"
         dest="${HOME}/.blora/bin"
         mkdir -p "${dest}"
         echo "下载 ${url}"
-        if ! curl -fsSL "${url}" -o "${dest}/blora"; then
+        archive="$(mktemp)"
+        trap 'rm -f "${archive}"' EXIT
+        if ! curl -fsSL "${url}" -o "${archive}"; then
           echo "下载失败。请发布名为 ${asset} 的 Release 资产，或在上一步把 blora 加入 PATH。" >&2
           exit 1
         fi
+        tar -xzf "${archive}" -C "${dest}" blora
         chmod +x "${dest}/blora"
         echo "${dest}" >> "${GITHUB_PATH}"
 
@@ -108,3 +127,12 @@ runs:
           export BLORA_MODEL="${INPUT_MODEL}"
         fi
         blora github run
+
+    - name: Upload Blora session
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: blora-session-${{ github.run_id }}
+        path: ${{ runner.temp }}/blora-session.json
+        if-no-files-found: ignore
+        retention-days: 14

@@ -1,12 +1,12 @@
 # Blora Agent 与 opencode 的 GitHub 能力对比
 
-日期：2026-12-17
+日期：2026-12-18
 
 ## 结论摘要
 
-Blora Agent 当前实现的是一个可运行的 GitHub Actions 评论代理基础版。它已经覆盖事件解析、触发词匹配、协作者权限校验、Issue/PR 上下文加载、分支准备、模型执行、工作流结果评论、eyes reaction、遗留改动自动提交推送和附件下载等主链路。
+Blora Agent 当前实现的是一个可运行的 GitHub Actions 评论代理，并已把标准提交、推送和同仓库 Pull Request 创建收敛到编排器。它覆盖事件解析、触发词匹配、协作者权限校验、Issue/PR 上下文加载、分支准备、模型执行、工作流结果评论、eyes reaction、遗留改动自动提交推送、Pull Request 创建或更新、附件下载、基础分页和限流重试。Action 也已按 Release 归档格式下载二进制，并上传会话 artifact。
 
-它还没有达到“完整 GitHub 平台集成”的程度。主要缺口是没有 GitHub App/OIDC 托管令牌交换、没有自动创建 PR 或 Issue 的产品能力、没有事件 watch、没有标签/checks/Actions API/搜索/分页封装，并且 Action 默认的 `permission: auto` 与非交互执行会阻断模型自行执行 `git commit`、`git push` 和 `gh pr create`。此外，Action 的自动下载 URL 尚未匹配仓库当前的 release 归档格式。
+它还没有达到“完整 GitHub 平台集成”的程度。认证模块已经具备 GitHub App JWT、installation token 查询、Actions OIDC 校验和 token 解析原语，但 Action 输入、生成的工作流、CLI 的凭证注入与 API 校验尚未接完；仓库里也没有与 opencode 对应的 `/exchange_github_app_token` 服务。除此之外，Issue/PR 操作面仍不完整，尚未提供原生 GitHub 工具，缺少跨运行去重、机器人防循环和持续事件 watch。
 
 opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 GitHub App 安装引导、OIDC 换取 App token、自动开 PR、Continue 修改 PR 等。但当前 `materials/opencode` 源码快照（2.4.3）中能找到的是 V1 legacy 服务的 OIDC token exchange 及其测试、Console event watch、GitHub Copilot provider 和仓库维护工具；`anomalyco/opencode/github@latest` 的 Action 与 `opencode github` CLI 实现不在该快照内。因此对比时应把 opencode 的“文档声明能力”和“源码确认能力”分开。
 
@@ -18,49 +18,53 @@ opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 
 | 默认工作流 | 订阅 `issue_comment` 和 `pull_request_review_comment`，默认触发词 `/blora,/ba,@blora`，默认 `permission: auto`，权限为 `contents/issues/pull-requests: write` | `crates/blora-github/src/workflow.rs:78-116` |
 | 事件解析 | 支持 `issue_comment`、`pull_request_review_comment`、`issues`、`pull_request`、`schedule`、`workflow_dispatch`；未知事件报错 | `crates/blora-github/src/event.rs:126-139` |
 | 触发规则 | 评论触发词大小写不敏感并按词边界匹配；只有触发词时只做总结或行内审查，不主动改文件；`issues`、`schedule`、`workflow_dispatch` 必须有 `prompt`；单独的 `pull_request` 无 `prompt` 时默认审查 | `crates/blora-github/src/mention.rs:29-68`，`crates/blora-github/src/prompt.rs:17-61` |
-| GitHub API 读取 | 查询协作者权限、仓库默认分支、Issue 及评论、PR 及文件/评论/review comments/reviews | `crates/blora-github/src/api.rs:30-106` |
-| GitHub 写操作（编排器） | 对触发对象添加和删除 `eyes` reaction，发布 Issue/PR 评论 | `crates/blora-github/src/api.rs:107-137`，`crates/blora-github/src/run/notifications.rs:35-72` |
+| GitHub API 读取 | 查询协作者权限、仓库默认分支、Issue 及评论、PR 及文件/评论/review comments/reviews；Issue/PR 列表支持 `Link` 分页并拒绝跨 origin 链接 | `crates/blora-github/src/api.rs:30-238` |
+| GitHub 写操作（编排器） | 对触发对象添加和删除 `eyes` reaction，发布 Issue/PR 评论；同仓库改动自动创建 Pull Request，已存在同分支 PR 时更新标题和正文 | `crates/blora-github/src/api.rs:107-190`，`crates/blora-github/src/run/preserve.rs:24-110` |
+| HTTP 传输 | 保留响应头，支持 429、限流 403、5xx 重试和 `Retry-After`/`x-ratelimit-reset` 等待；当前等待仍为阻塞式 `thread::sleep` | `crates/blora-github/src/http.rs:18-84`，`crates/blora-github/src/api.rs:269-374` |
+| 认证原语 | 已有 GitHub App RS256 JWT、installation token 查询、OIDC JWT/JWKS 校验、trust policy、token 解析优先级 | `crates/blora-github/src/auth.rs` |
 | 协作权限 | 通过 collaborators permission API 校验 `write` 或 `admin`；`schedule` 没有触发者时跳过，其余没有 actor 的事件失败 | `crates/blora-github/src/run/notifications.rs:12-29` |
 | 分支准备 | Issue、schedule、dispatch 创建 `blora/...` 非默认分支；同仓库 PR 检出 head 分支；fork PR 创建本地 `blora/pr...` 分支并指向 fork remote | `crates/blora-github/src/run/branch.rs:18-67` |
 | 上下文组装 | 将 Issue/PR 标题、正文、评论、文件、reviews 和行内评论的文件/行号/`diff_hunk` 拼进提示词 | `crates/blora-github/src/prompt.rs:73-131`，`crates/blora-github/src/prompt.rs:134-220`，`crates/blora-github/src/event.rs:255-265` |
 | 附件处理 | 下载 `github.com/user-attachments` 附件到本地并改写为路径；当前文档说明模型不能直接看图片像素 | `crates/blora-github/src/attach.rs:12-35`，`github/README.md:101` |
 | 提交与推送 | 自动提交模型留下的脏改动并排除 `.blora/`、`.env`、`.env.local`、`.env.*.local`；拒绝推送默认分支；push 使用一次性 `http.extraheader` | `crates/blora-github/src/run/preserve.rs:12-50` |
 | 提交身份 | 固定为 `Blora Agent <blora-agent@users.noreply.github.com>`，非 schedule 事件可把触发者写入 `Co-authored-by` | `crates/blora-github/src/git.rs:171-214` |
-| 可观测性 | 评论末尾附 Actions run 链接；会话导出到 `$RUNNER_TEMP/blora-session.json`，但 Action 没有上传 artifact 的步骤 | `crates/blora-github/src/run/execute.rs:107-112`，`github/action.yml:73-110` |
+| Action 安装与可观测性 | 按 `blora-${version}-${platform}.tar.gz` 下载并解压；评论末尾附 Actions run 链接，会话 JSON 作为 artifact 上传并保留 14 天 | `github/action.yml:52-138`，`crates/blora-github/src/run/execute.rs:107-112` |
 | 错误处理 | GitHub 异常和模型失败会脱敏后写回评论，推送失败会包含 diff stat | `crates/blora-github/src/run/execute.rs:48-62`，`crates/blora-github/src/run/preserve.rs:46-49` |
 
-`cargo test -p blora-github --lib --no-fail-fast` 在本轮核对时 25 个测试全部通过。
+`cargo test -p blora-github --lib --no-fail-fast --offline` 在本轮核对时 34 个测试全部通过。
 
 ## Blora Agent 已确认的缺口和文档偏差
 
-### 1. 默认 `permission: auto` 与非交互执行冲突
+### 1. 标准 PR 主链路已收敛，但跨运行幂等仍缺失
 
-`github/action.yml:16-19` 将 Action 的默认权限设为 `auto`。`crates/blora-cli/src/github.rs:204-223` 会以 `interactive: false`、`can_ask: false` 启动运行时。
+`crates/blora-github/src/prompt.rs` 已改为由编排器自动提交、推送并创建或更新 Pull Request，默认 `permission: auto` 下不再要求模型自己执行 `git commit`、`git push` 和 `gh pr create`。`preserve_edits` 会在非默认分支上提交并推送，同仓库场景下创建或更新 PR。
 
-在 `auto` 模式下，`crates/blora-policy/src/rules.rs:489-507` 把 `git commit`、`git push` 以及 `gh pr create`/`gh issue create` 归为需要人工确认的命令，`crates/blora-policy/src/rules.rs:587-605` 也把 `git push` 列为高影响命令。`crates/blora-policy/src/lib.rs:503-530` 对高影响命令和需要人工确认的命令返回 `Ask`。运行时的非交互路径在无法询问用户时返回 `AwaitingApproval`，见 `crates/blora-runtime/src/coordinator/auto_review.rs:433-438`、`519-521`。
+但这个闭环尚不具备跨运行幂等：Issue/schedule/dispatch 每次都生成带时间戳的 `blora/...` 新分支，因此同一 Issue 的第二次修复请求不会匹配前一次 PR，仍会创建新分支和新 PR。当前只在同一次运行内或同分支已存在 PR 时才更新原 PR。
 
-结果是，模型按提示词自行执行 `git commit`、`git push` 或 `gh pr create` 时，默认配置下可能直接以“需要人工批准”失败。要让模型在 GitHub Actions 中独立完成提交、推送和开 PR，通常需要显式设置 `permission: bypassPermissions`，或通过未来增加的权限规则配置放行这些命令。编排器自身的遗留改动提交/推送由 `CommandRepo` 直接执行，不经过模型 shell 策略，因此这两条路径的行为要区分看待。
+要让重复请求复用同一分支/PR，需要把 Issue 编号映射持久化，或在创建 PR 前按 Issue 标记、已有 Blora 分支和 PR 列表搜索后复用目标分支。否则每次评论都新增 PR。
 
-### 2. `yolo`/`bypassPermissions` 行为与文档矛盾
+### 2. `yolo`/`bypassPermissions` 文档已修正
 
-`github/README.md:102` 和 `docs/operations/github.md:40` 声称危险命令在 `yolo` 下仍然会失败，但 `crates/blora-policy/src/lib.rs:541-545` 对 `Dangerous` 在 `Yolo` 下返回 `Decision::Allow`，测试在 `crates/blora-policy/src/lib.rs:1395-1400` 也明确断言 `rm -rf x` 和 `git push --force` 被允许。
+`github/README.md` 和 `docs/operations/github.md` 已说明：`yolo`/`bypassPermissions` 会跳过确认，包括危险命令。当前策略仍按 `Dangerous` 在 `Yolo` 下允许执行，因此需要保留审批边界时不能使用 `yolo`。
 
-当前文档已经过期。如果继续保持这一安全预期，需要修改执行策略并增加硬限制；如果以现有策略为准，则应修正文档。
+如果产品目标是“CI 中即使 `yolo` 也禁止 force push 和递归删除”，需要在策略层增加硬限制，不能只靠文档。
 
-### 3. GitHub Action 自动下载逻辑与 Release 资产不匹配
+### 3. GitHub Action 自动下载逻辑已修复
 
-`.github/workflows/release.yml:51-67` 发布的是归档文件，例如 `blora-${version}-linux-x86_64.tar.gz`、`blora-${version}-macos-x86_64.tar.gz`、`blora-${version}-macos-aarch64.tar.gz` 和 `blora-${version}-windows-x86_64.zip`。`npm/blora-agent/bin/install.js:21-31` 使用相同的平台归档命名规则并负责解压。
+`.github/workflows/release.yml` 发布的是归档文件，例如 `blora-${version}-linux-x86_64.tar.gz`、`blora-${version}-macos-x86_64.tar.gz`、`blora-${version}-macos-aarch64.tar.gz`。`github/action.yml` 现在按同一平台命名下载 tar.gz 并解压 `blora`，同时支持 `version` 输入。
 
-`github/action.yml:61-71` 则直接查找名为 `blora-x86_64-unknown-linux-gnu` 的单个文件并执行 `curl -o .../blora`，没有把 tar.gz/zip 解压为可执行文件。使用当前 Release 产物时，若 PATH 中没有预装的 `blora`，Action 的自动下载步骤会失败。因此现阶段 Action 实际上依赖 PATH 中已有的 `blora`，除非另行发布未归档的裸二进制资产。
+尚未完成的是 Windows 资产下载（当前 Action 仅支持 Linux/macOS）、checksum 校验，以及 `blora` 已预装时与指定 `version` 的版本一致性检查。
 
-### 4. 其他缺失或未闭环部分
+### 4. 仍需补齐的缺失或未闭环部分
 
-- 没有 GitHub App 安装、应用权限管理或 Actions OIDC token exchange 服务。
-- 没有自动创建 PR、Issue、标签、checks/status、Actions API、Search API 和分页处理。`crates/blora-github/src/api.rs` 仅封装当前事件上下文和评论所需的接口。
+- 认证原语尚未接到 Action、生成工作流和完整运行链路：`github/action.yml` 没有 App ID、App 私钥、OIDC exchange URL、audience、`use_github_token` 输入；`workflow.rs` 不生成 `id-token: write`；App/OIDC 模式在 `blora github run` 解析出 token 后，也没有同步 `GH_TOKEN`/git askpass，模型调用 `gh` 时仍可能未认证。
+- 没有仓库内的 GitHub App token exchange 服务。现有 `server/routes/github-actions-oidc.js` 是 CrewRouter 网关 token 交换，不是 `/exchange_github_app_token`，不返回 GitHub App installation token。
+- `blora github doctor` 目前只解析 token 并检查本地 workflow 文件是否存在，没有调用 GitHub API 验证仓库读取、App installation、fork 写权限、OIDC endpoint 和工作流权限。
+- `GithubApi` 只覆盖当前上下文和基础 PR 操作；没有 Issue 创建/更新/关闭、标签、指派、review、review comment、draft、Checks、Commit Statuses、Actions Runs/Workflows、Search、Contents、Releases 封装。
 - 没有 GitHub 专用工具集。`crates/blora-tools/src/lib.rs:203-207` 只有通用 git 工具 `git_status`、`git_diff`、`git_log`、`git_branch`、`git_worktree`；模型需要通过 shell 自行调用 `git`/`gh`。
+- 没有运行去重和机器人防循环：未使用 `GITHUB_RUN_ID`、delivery ID、comment ID 持久化已处理记录，也不忽略 Blora 自身或配置的 bot 评论；失败重试可能重复评论。
 - 没有类似 opencode Console event watch 的主动唤醒机制，也不能在 job 结束后继续跟踪 PR/Issue/commit/Actions run 的新事件。
-- 会话 JSON 虽然导出到 `$RUNNER_TEMP/blora-session.json`，但 `github/action.yml` 没有 `actions/upload-artifact` 步骤，runner 清理后不会保留。
-- `github/README.md` 未在安装步骤明确提示：无人工交互的 Action 若需要模型自行提交、推送和开 PR，通常要设置 `permission: bypassPermissions`。
+- HTTP 重试层已支持基础 429/403/5xx 和 `Link` 分页，但仍使用不可取消的 `thread::sleep`，没有可控时钟、取消 token、结构化 4xx 错误分类，也未验证所有端点的分页行为。
 - 仓库内的 `.github/workflows/opencode.yml` 是仓库自身维护流程，引用外部 Action，不是 Blora 产品实现的 GitHub 功能，不能算作 Blora 能力。
 
 ## opencode 源码快照中的 GitHub 能力
@@ -97,23 +101,23 @@ opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 
 
 | 维度 | Blora Agent | opencode（当前材料） |
 | --- | --- | --- |
-| 认证 | Action 直接使用 `GITHUB_TOKEN` 或 `BLORA_GITHUB_TOKEN`；没有 App/OIDC 托管交换 | `services/legacy` 确认存在 OIDC 换 GitHub App installation token；v1 文档声明 `use_github_token` 回退 |
+| 认证 | 已有 App JWT、installation token、OIDC 校验和解析原语；Action 与 CLI 尚未完成接线，也没有服务端交换端点 | `services/legacy` 确认存在 OIDC 换 GitHub App installation token；v1 文档声明 `use_github_token` 回退 |
 | 安装体验 | `blora github install` 只写工作流，不安装 App、不配置 secrets | v1 文档称 `opencode github install` 引导 App/workflow/secrets；当前快照未找到 CLI 实现 |
 | 产品 Action 源码 | `github/action.yml` 和 `crates/blora-github` 均在仓库内 | 当前快照未找到 `anomalyco/opencode/github@latest` Action 源码 |
 | 事件与触发 | 支持六类事件；评论需命中触发词；`schedule`/`workflow_dispatch`/`issues` 需 `prompt` | v1 文档支持六类事件和 `/opencode`/`/oc`；另有 Console event watch 可在会话中主动监听 GitHub 变化 |
-| 自动创建 PR/Issue | 工作流不自动创建 PR；模型需自行调用 `gh pr create`，且默认 `auto` 会被策略阻断 | v1 文档称会自动建分支并开 PR；源码中另有 `report` skill 的 `gh issue create` 用法规约 |
-| GitHub API 操作面 | 读取 Issue/PR 上下文、协作者权限、默认分支，发布评论和 eyes reaction；缺标签、checks、Actions、搜索和分页 | 当前源码确认的通用 API 能力主要是 OIDC exchange；PR 搜索是项目专属工具；没有看到通用完整 GitHub REST 封装 |
+| 自动创建 PR/Issue | 同仓库改动已自动提交、推送并创建或更新 PR；跨运行 Issue 幂等和自动创建 Issue 仍缺失 | v1 文档称会自动建分支并开 PR；源码中另有 `report` skill 的 `gh issue create` 用法规约 |
+| GitHub API 操作面 | 读取 Issue/PR 上下文、协作者权限、默认分支，发布评论和 eyes reaction，支持基础分页、限流重试和 PR 更新；缺 Issue 生命周期、标签、checks、Actions、搜索 | 当前源码确认的通用 API 能力主要是 OIDC exchange；PR 搜索是项目专属工具；没有看到通用完整 GitHub REST 封装 |
 | 行内审查 | 支持 `pull_request_review_comment`，将文件、行号和 `diff_hunk` 加入提示词 | v1 文档声明支持同一事件；当前快照可从 `review` 命令看到 `gh pr view`/`gh pr diff` 审查流程 |
-| 权限 | 协作者必须 `write` 或 `admin`；`schedule` 跳过；默认 `auto` 与非交互操作冲突 | 文档主要依赖 GitHub App 权限和 workflow `permissions`；当前源码未见同等协作者检查逻辑 |
+| 权限 | 协作者必须 `write` 或 `admin`；`schedule` 跳过；标准提交和 PR 流程已由编排器执行，不再依赖模型在 `auto` 下自行运行 `git push` | 文档主要依赖 GitHub App 权限和 workflow `permissions`；当前源码未见同等协作者检查逻辑 |
 | 附件/图片 | 下载 user-attachments 并改写为本地路径，当前模型不能读取图片像素 | 当前快照未找到 GitHub Action 附件处理实现；通用产品具备图片输入能力 |
-| 持续观察/唤醒 | 单次 Actions job，结束后不能继续跟踪事件；session 导出但未上传 artifact | 源码确认 Console watch 可跟踪 PR、Issue、commit、Actions run、workflow job 并唤醒 session |
+| 持续观察/唤醒 | 单次 Actions job，结束后不能继续跟踪事件；session 已上传 artifact | 源码确认 Console watch 可跟踪 PR、Issue、commit、Actions run、workflow job 并唤醒 session |
 | 周边 GitHub 能力 | 只有通用 git 工具，无 GitHub Copilot provider，无 PR 搜索工具 | 有 GitHub Copilot provider、项目专属 PR 搜索、review/report 技能，以及仓库自身 triage workflows |
 
 ## 最终判断
 
-Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，适合在 Issue/PR 评论中让模型读取上下文、回复、修改当前分支，并在非默认分支上保存改动。它的实现重点是一次 GitHub Actions 事件处理，尚未覆盖持续事件观察、GitHub App 托管认证、原生 PR/Issue 管理和完整 GitHub API 操作面。
+Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，适合在 Issue/PR 评论中让模型读取上下文、回复、修改当前分支，并在非默认分支上自动提交、推送、创建或更新 PR。它的实现重点仍是一次 GitHub Actions 事件处理，尚未覆盖持续事件观察、GitHub App 托管认证接线、Issue/PR 完整生命周期、跨运行去重和完整 GitHub API 操作面。
 
-与 opencode 对比时，Blora 当前明确少于 opencode v1 文档目标的是 App/OIDC 安装体验、自动创建 PR、事件 watch 和更丰富的 GitHub 操作能力；另一方面，当前 opencode 快照并没有提供 Action/CLI 源码作为直接对照，因此不能据此断言 opencode 当前版本已经把文档中的所有能力完整实现。
+与 opencode 对比时，Blora 当前明确少于 opencode v1 文档目标的是 App/OIDC 安装体验、服务端 token exchange、跨运行 PR 幂等、事件 watch 和更丰富的 GitHub 操作能力；另一方面，当前 opencode 快照并没有提供 Action/CLI 源码作为直接对照，因此不能据此断言 opencode 当前版本已经把文档中的所有能力完整实现。
 
 ## 完整实现路线图
 
@@ -121,39 +125,35 @@ Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，
 
 ### P0：让默认 Action 形成无人值守闭环
 
-这是当前最优先的工作。默认工作流在 `permission: auto` 下仍会阻断模型自行执行的 `git commit`、`git push` 和 `gh pr create`，所以当前产品还不能稳定完成“评论要求修复，代理改代码，然后创建 PR”的主流程。
+标准主链路已经落地：默认 `permission: auto` 下，模型修改当前非默认分支后，由编排器自动提交、推送，并在同仓库场景创建或更新 PR；Action 也能按 Release 归档下载 `blora` 并上传 session artifact。当前只剩下面这些收尾项：
 
-建议把 GitHub 自动化中的提交、推送和建 PR 收敛到编排器，模型只负责修改文件并回复结果。这样既能保留 `auto` 权限模式对任意 `git push` 的限制，也能让默认分支保护、路径排除和幂等逻辑由可信代码控制。具体工作包括：
+1. 把 Issue 修复的幂等键补齐：按 Issue 编号和仓库复用已有 Blora 分支/PR，避免每次评论都生成新的时间戳分支并重复开 PR。
+2. `github/action.yml` 增加 Windows 归档下载；下载后校验 checksum，或在 PATH 已有 `blora` 且指定 `version` 时验证版本一致。
+3. 建 PR 成功后即使评论发布失败，也要在 job summary 和标准输出中暴露 PR URL；把推送、建 PR、评论三个阶段分开报告。
+4. 为 PR 评论和 review comment 流程补 fork PR 写权限错误提示和回归测试，明确 `GITHUB_TOKEN`、PAT、GitHub App token 的差异。
+5. 如果产品要求“CI 中即使 `yolo` 也禁止 force push 和递归删除”，在策略层增加独立硬限制；否则保持当前文档说明。
 
-1. 扩展 `BloraGitHub::Repo` 和运行状态，让编排器记录基线、当前分支、是否有改动、是否已推送，以及目标仓库和分支。
-2. 在 Issue、`schedule`、`workflow_dispatch` 产生改动时，自动提交非默认分支，通过 GitHub API 创建 Pull Request。已存在同分支 PR 时更新 PR，避免重复创建。
-3. 在 PR 评论和 review comment 流程中继续修改当前 PR 的 head 分支。同仓库 PR 直接推送。fork PR 只有认证 token 具备 fork 写权限时才推送，否则返回明确的可操作错误。
-4. 调整提示词，默认不再要求模型自己执行 `git` 和 `gh` 完成标准 PR 流程。保留“仅解释、总结、审查”时不提交也不开 PR 的规则。
-5. 修复 `github/action.yml` 的安装逻辑。发布资产当前命名为 `blora-${version}-${platform}.tar.gz`，Action 需要解析 release tag、下载正确归档、解压到临时目录并加入 `GITHUB_PATH`。安装失败信息要包含期望资产名和仓库地址。
-6. 在 Action 中增加 `actions/upload-artifact`，会话 JSON 使用固定 artifact 名和合理保留期。artifact 中不得包含 token、环境变量或完整私有请求头。
-7. 修正文档中 `yolo` 仍会拒绝危险命令的错误描述。要么保持策略与文档一致，要么把“GitHub 自动化使用的命令白名单”做成独立能力，避免通过 `bypassPermissions` 解决主链路问题。
-
-验收标准：默认 `permission: auto` 的 Issue 评论要求修复后能成功提交非默认分支、推送并创建 PR，评论中包含 PR 链接。默认分支、force push、递归删除和受保护路径仍然失败或被拒绝。Action 在没有预装 `blora` 的 Linux runner 上能自动安装并运行。
+验收标准：同一 Issue 连续两次修复请求复用同一 PR；默认分支仍被拒绝；Linux/macOS runner 在无预装 `blora` 时能安装并运行；评论失败时 PR URL 仍可在 job summary 查到。
 
 ### P1：补齐认证和安装体验
 
-当前只支持 `BLORA_GITHUB_TOKEN` 或 `GITHUB_TOKEN`，没有 GitHub App 安装与令牌交换。为了支持 fork PR、跨仓库操作和更细粒度权限，需要增加认证层：
+`crates/blora-github/src/auth.rs` 已提供 GitHub App RS256 JWT、installation token 查询、Actions OIDC JWT/JWKS 校验、trust policy 和解析优先级。剩余工作是把认证真正接入产品运行链路：
 
-1. 新建 `blora-github` 认证模块，封装 GitHub App 的 RS256 JWT 生成、installation 查询和 installation access token 请求。JWT 使用短过期时间，installation token 按仓库缓存并在过期前刷新。
-2. 实现 GitHub Actions OIDC 客户端。Action 请求 `id-token: write`，向可配置的交换端点提交 OIDC JWT，换取当前仓库的 GitHub App installation token。交换服务必须校验 issuer、audience、签名 JWKS、`repository`、`repository_id`、`ref` 和 `workflow_ref` 白名单，并做重放保护和限流。
-3. 定义认证优先级：显式 `BLORA_GITHUB_TOKEN`、App installation token、OIDC exchange、`GITHUB_TOKEN`。记录实际采用的认证来源，但日志只显示来源名称。
-4. 增加 `blora github doctor`，检查 token 类型与过期时间、App 是否安装、仓库权限、fork 写权限、OIDC endpoint 可达性和工作流 `permissions`。
-5. 扩展 `blora github install`，可选生成 GitHub App 模式的工作流，包含 `id-token: write` 和所需最小权限。Secret 与变量保持显式，不把私钥写入仓库或 workflow 文件。
-6. 统一实现凭据脱敏，覆盖 API 错误、git 错误、会话导出、artifact 和评论内容。测试中注入唯一 token 字符串并断言所有输出都不包含它。
+1. 扩展 `github/action.yml` 输入和环境变量，接入 App ID、App 私钥、OIDC exchange URL、audience、`use_github_token`；私钥只通过 secret/env 注入。
+2. 扩展 `workflow.rs` 和 `blora github install`，可选生成 App/OIDC 模式工作流，按需添加 `id-token: write`、最小权限和认证环境变量。
+3. 修复 `blora github run` 的认证结果注入：解析出的 token 需要同步到 `GH_TOKEN` 和 git askpass，不能只写入 `Config.token`；记录认证来源但不打印凭据。
+4. 实现仓库侧 GitHub App token exchange 端点（例如 `POST /exchange_github_app_token`），包含 OIDC/JWKS 校验、repository/repository_id/ref/workflow_ref 白名单、`jti` 重放保护、限流、installation 查询、installation access token 返回、未安装 App 的 404 安装链接和异常 502。
+5. 完善 `blora github doctor`：真实调用 GitHub API 检查 token 类型与过期时间、仓库读权限、App installation、fork 写权限、OIDC endpoint 可达性、workflow 文件及 `permissions`。
+6. 为 App installation token 增加按仓库缓存和过期前刷新；统一凭据脱敏覆盖 API 错误、git 错误、会话导出、artifact 和评论内容。
 
 验收标准：App 模式能在同仓库和 fork PR 上完成读取、评论、推送和建 PR。未安装 App 时 `doctor` 给出安装链接和缺失权限。token 不会出现在 git 配置、日志、评论和会话 artifact 中。
 
 ### P2：补齐 PR 和 Issue 生命周期
 
-当前 API 只能读取上下文、加 reaction 和发评论。完整生命周期还需要：
+当前 API 已能读取上下文、加 reaction、发评论、创建/更新 PR，并支持基础链接分页。完整生命周期还需要：
 
-1. 扩展 `GithubApi`，加入 Issue 和 PR 的创建、查询、更新、关闭、重新打开、评论、标签、指派、review、review comment 和 draft 状态操作。
-2. 实现自动 PR 的幂等策略。优先按 head 分支和 base 分支查找已存在 PR。分支已存在时更新现有 PR 的标题、正文和提交，避免因为重复评论创建多个 PR。
+1. 扩展 `GithubApi`：Issue 创建/更新/关闭/重开、评论、标签、指派、milestone；PR 关闭/重开、draft、review、review comment；Branches、Checks、Commit Statuses、Actions Runs/Workflows、Search、Repository Contents 和 Releases。
+2. 实现跨运行 PR 幂等：按仓库和 Issue 编号复用已有 Blora 分支/PR，或通过 PR 列表和稳定标记匹配；创建前检查 base 分支、head 分支和已有 PR 状态。
 3. 增加运行去重。解析并记录 `GITHUB_RUN_ID`、delivery ID、comment ID 和 PR 编号，持久化已处理记录，至少在仓库 scope 内阻止重复执行和机器人自触发。
 4. 补充机器人循环保护。忽略 Blora 自身账号和配置的 bot 账号评论，限制同一评论的重复 reaction，并在失败重试时避免重复发布完整错误评论。
 5. 规范失败路径。推送失败、建 PR 失败和评论失败要分别报告，保留本地 diff 摘要。建 PR 成功后即使评论发布失败，也要在 job summary 和标准输出中暴露 PR URL。
@@ -162,12 +162,12 @@ Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，
 
 ### P3：补齐 GitHub HTTP 层和完整 API 封装
 
-`GithubApi` 当前缺少响应头、分页、限流和重试，无法支撑大规模 Issue、PR、files、checks 和 Actions 数据。需要先完善传输层，再扩展端点：
+`GithubApi` 已保留响应头，支持基础 `Link` 分页、429/限流 403/5xx 重试和 PR 更新；仍未达到完整传输层：
 
-1. 扩展 `HttpResponse`，保留状态码、关键响应头和 body，至少包括 `Link`、`X-RateLimit-*`、`Retry-After`、`X-GitHub-Request-Id`。
-2. 实现统一请求器，支持 Link 分页、事件分页参数、429 和限流 403 的等待、5xx 指数退避、超时、最大重试次数和取消。测试使用可控时钟，避免真实等待。
+1. 为事件分页、检查项分页、搜索分页和 Actions 分页补统一分页器，确认 `Link` 跨主机拒绝和 `X-GitHub-Request-Id` 可追踪。
+2. 抽取可注入的 sleeper/clock 与取消 token，替换阻塞式 `thread::sleep`；测试覆盖 429、限流 403、5xx 指数退避、超时、最大重试次数和不重试普通 403。
 3. 对 4xx 做结构化错误分类，区分认证失败、权限不足、资源不存在、校验失败、限流和次要速率限制。对外错误不包含原始响应中的敏感内容。
-4. 增加完整端点封装，包括 Issues、Pull Requests、Reviews、Labels、Assignees、Milestones、Branches、Checks、Commit Statuses、Actions Runs 与 Workflows、Search、Repository Contents 和 Releases。
+4. 扩展 `GithubApi` 到 Issues、Pull Requests、Reviews、Labels、Assignees、Milestones、Branches、Checks、Commit Statuses、Actions Runs/Workflows、Search、Repository Contents 和 Releases。
 5. 支持 GitHub Enterprise API 主机和 Git 主机配置，所有 URL 由统一配置派生，禁止把用户输入直接拼进主机地址。
 6. 增加 GitHub 专用内置工具，用单个 `github` 工具承载查询和执行动作，在读操作和写操作上明确分类。工具服务通过配置注入 token 和 API base，工具执行不打印 token。
 7. 为工具补充 `catalog`、`mode_policy`、`registry`、`text_dispatch`、`outcome_dispatch` 和权限规则测试。写操作在 `auto` 下进入审批，在 GitHub 自动化场景中由编排器或显式 allow 规则授权。
@@ -214,4 +214,4 @@ Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，
 
 ### 建议实施顺序
 
-先完成 P0，确保默认配置可以稳定完成评论修复和开 PR。随后完成 P1，解决 fork PR 和跨仓库权限。P2 与 P3 可并行推进，P2 依赖 P3 的 HTTP 重试和 API 封装完成基础部分。P4 需要单独的服务部署和队列设计，适合在主链路稳定后实施。P5 根据产品优先级逐项安排。
+先完成 P0 的跨运行幂等和失败路径收尾，确保默认配置能稳定完成评论修复和 PR 生命周期。随后完成 P1，解决 App/OIDC 安装体验、托管交换和 fork PR 权限。P2 与 P3 可并行推进，P2 依赖 P3 的 HTTP 重试和 API 封装完成基础部分。P4 需要单独的服务部署和队列设计，适合在主链路稳定后实施。P5 根据产品优先级逐项安排。

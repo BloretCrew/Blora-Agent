@@ -2,7 +2,7 @@
 
 仓库协作者在 Issue 或 Pull Request 里写下 `/blora`、`/ba` 或 `@blora` 后，GitHub Actions 会在这个仓库的 runner 上启动 Blora Agent。
 
-评论里的原话决定它做什么。只要求解释或审查时，它回复评论，不改文件。明确要求修复或修改时，它改代码；需要推送或打开 Pull Request 时，由它自己用 `git` 和 `gh` 完成。工作流不会因为事件类型自动开 PR。没提交的改动会在当前分支不是默认分支时被提交并推送，避免 runner 结束时丢掉。
+评论里的原话决定它做什么。只要求解释或审查时，它回复评论，不改文件。明确要求修复或修改时，它改代码；当前分支的改动会在非默认分支自动提交、推送，并在同仓库的 Issue 修复场景创建或更新 Pull Request。
 
 ## 安装
 
@@ -99,5 +99,5 @@ GITHUB_RUN_ID=dummy GITHUB_TOKEN=... \
 - `GITHUB_TOKEN` 通常推不回 fork。需要改 fork 上的 PR 时，换成对那个 fork 有写权限的 token。
 - 不会把改动推送到仓库的默认分支。
 - 图片附件会保存成文件。当前模型输入看不到像素，`read_file` 只描述类型和尺寸。
-- 危险命令（例如 `git push --force`、`rm -rf`）在 `yolo` 下仍会失败，CI 里不会等待人工批准。
+- `yolo`/`bypassPermissions` 会跳过确认，包括危险命令。CI 默认使用 `auto`，不要在没有独立隔离时改用 `yolo`。
 - 在发布对应平台的 release 资产之前，action 需要 PATH 里已经有 `blora`。

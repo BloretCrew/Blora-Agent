@@ -2,7 +2,7 @@
 
 协作者在 Issue 或 Pull Request 评论里写 `/blora`、`/ba` 或 `@blora`，Actions 会在该仓库的 runner 上运行 Blora Agent。触发词按词边界匹配，大小写不敏感，所以 `foo/blora` 和 `a@blora.com` 不会触发。
 
-评论内容决定结果。解释、总结和审查只回复评论。对方明确要求修改时，代理改当前分支；需要推送或打开 Pull Request 时，由代理自己调用 `git` 和 `gh`。工作流不按事件类型自动开 PR。代理留下的未提交改动，会在当前分支不是默认分支时被提交并推送。
+评论内容决定结果。解释、总结和审查只回复评论。对方明确要求修改时，代理改当前分支；工作流会在非默认分支自动提交、推送，并在同仓库的 Issue 修复场景创建或更新 Pull Request。
 
 ## 接入
 
@@ -37,6 +37,6 @@ GITHUB_RUN_ID=dummy \
 
 ## 限制
 
-没有托管 GitHub App，也没有公开的会话分享页。fork 上的推送失败会写进评论，作业失败。图片附件保存为本地文件，`read_file` 只返回类型和尺寸。`yolo` 仍会拒绝危险命令。提交时排除 `.blora/`、`.env`、`.env.local` 和 `.env.*.local`。
+没有托管 GitHub App，也没有公开的会话分享页。fork 上的推送失败会写进评论，作业失败。图片附件保存为本地文件，`read_file` 只返回类型和尺寸。`yolo` 会跳过确认，包括危险命令，因此需要保留人工审批边界时不要使用该模式。提交时排除 `.blora/`、`.env`、`.env.local` 和 `.env.*.local`。
 
 Action 定义在仓库的 `github/action.yml`。发布物还没准备好时，先把 `blora` 放进 PATH。

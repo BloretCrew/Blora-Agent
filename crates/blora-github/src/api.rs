@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use crate::context::{
@@ -13,7 +15,13 @@ pub struct GithubApi<'a, H> {
     http: &'a H,
     token: String,
     base: String,
+    retry_base: Duration,
 }
+
+const MAX_PAGES: usize = 20;
+const MAX_RETRIES: usize = 3;
+const BASE_RETRY_DELAY: Duration = Duration::from_millis(250);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 impl<'a, H: Http> GithubApi<'a, H> {
     pub fn new(http: &'a H, token: impl Into<String>, base: impl Into<String>) -> Self {
@@ -22,7 +30,15 @@ impl<'a, H: Http> GithubApi<'a, H> {
             http,
             token: token.into(),
             base,
+            retry_base: BASE_RETRY_DELAY,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_retry_base(mut self, delay: Duration) -> Self {
+        self.retry_base = delay;
+        self
     }
 
     pub fn permission(&self, owner: &str, repo: &str, user: &str) -> Result<String> {
@@ -49,16 +65,9 @@ impl<'a, H: Http> GithubApi<'a, H> {
     }
 
     pub fn load_issue(&self, owner: &str, repo: &str, number: u64) -> Result<IssueContext> {
-        let issue = self.get_json(&format!(
-            "/repos/{}/{}/issues/{number}",
-            seg(owner),
-            seg(repo)
-        ))?;
-        let comments = self.get_json(&format!(
-            "/repos/{}/{}/issues/{number}/comments?per_page=100",
-            seg(owner),
-            seg(repo)
-        ))?;
+        let root = format!("/repos/{}/{}", seg(owner), seg(repo));
+        let issue = self.get_json(&format!("{root}/issues/{number}"))?;
+        let comments = self.get_all(&format!("{root}/issues/{number}/comments?per_page=100"))?;
         Ok(IssueContext {
             number,
             title: text(&issue, "title"),
@@ -73,11 +82,11 @@ impl<'a, H: Http> GithubApi<'a, H> {
     pub fn load_pull(&self, owner: &str, repo: &str, number: u64) -> Result<PullContext> {
         let root = format!("/repos/{}/{}", seg(owner), seg(repo));
         let pull = self.get_json(&format!("{root}/pulls/{number}"))?;
-        let files = self.get_json(&format!("{root}/pulls/{number}/files?per_page=100"))?;
-        let comments = self.get_json(&format!("{root}/issues/{number}/comments?per_page=100"))?;
+        let files = self.get_all(&format!("{root}/pulls/{number}/files?per_page=100"))?;
+        let comments = self.get_all(&format!("{root}/issues/{number}/comments?per_page=100"))?;
         let review_comments =
-            self.get_json(&format!("{root}/pulls/{number}/comments?per_page=100"))?;
-        let reviews = self.get_json(&format!("{root}/pulls/{number}/reviews?per_page=100"))?;
+            self.get_all(&format!("{root}/pulls/{number}/comments?per_page=100"))?;
+        let reviews = self.get_all(&format!("{root}/pulls/{number}/reviews?per_page=100"))?;
         let base = pull.get("base");
         let head = pull.get("head");
         Ok(PullContext {
@@ -136,9 +145,96 @@ impl<'a, H: Http> GithubApi<'a, H> {
         Ok(())
     }
 
+    pub fn create_pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        title: &str,
+        head: &str,
+        base: &str,
+        body: &str,
+    ) -> Result<u64> {
+        let value = self.post_json(
+            &format!("/repos/{}/{}/pulls", seg(owner), seg(repo)),
+            &json!({"title": title, "head": head, "base": base, "body": body}),
+        )?;
+        value
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| GithubError::new("GitHub 没有返回 Pull Request 编号"))
+    }
+
+    pub fn update_pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        title: &str,
+        body: &str,
+    ) -> Result<()> {
+        self.patch_json(
+            &format!("/repos/{}/{}/pulls/{number}", seg(owner), seg(repo)),
+            &json!({"title": title, "body": body}),
+        )?;
+        Ok(())
+    }
+
+    pub fn find_pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        head: &str,
+        base: &str,
+    ) -> Result<Option<u64>> {
+        let encoded = format!("{}:{}", query(owner), query(head));
+        let path = format!(
+            "/repos/{}/{}/pulls?state=open&head={encoded}&base={}&per_page=100",
+            seg(owner),
+            seg(repo),
+            query(base)
+        );
+        let value = self.get_json(&path)?;
+        Ok(value
+            .as_array()
+            .and_then(|pulls| {
+                pulls.iter().find(|pull| {
+                    pull.get("head")
+                        .and_then(|head| head.get("ref"))
+                        .and_then(Value::as_str)
+                        == Some(head)
+                })
+            })
+            .and_then(|pull| pull.get("number").and_then(Value::as_u64)))
+    }
+
     fn get_json(&self, path: &str) -> Result<Value> {
         let bytes = self.request("GET", path, None)?;
         parse_json(&bytes)
+    }
+
+    fn get_all(&self, path: &str) -> Result<Value> {
+        let mut items = Vec::new();
+        let mut next = Some(path.to_string());
+        let mut pages = 0;
+        while let Some(current) = next.take() {
+            pages += 1;
+            if pages > MAX_PAGES {
+                return Err(GithubError::new(format!(
+                    "GitHub 分页超过 {MAX_PAGES} 页：{path}"
+                )));
+            }
+            let response = self.request_with_headers("GET", &current, None)?;
+            let page = parse_json(&response.body)?;
+            let values = page
+                .as_array()
+                .ok_or_else(|| GithubError::new("GitHub 列表响应不是数组"))?;
+            items.extend(values.iter().cloned());
+            let Some(link) = response.header("link") else {
+                break;
+            };
+            next = next_link(link, &self.base);
+        }
+        Ok(Value::Array(items))
     }
 
     fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
@@ -151,29 +247,130 @@ impl<'a, H: Http> GithubApi<'a, H> {
         parse_json(&response)
     }
 
+    fn patch_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let bytes = serde_json::to_vec(body)
+            .map_err(|err| GithubError::new(format!("无法编码 GitHub 请求：{err}")))?;
+        let response = self.request("PATCH", path, Some(bytes))?;
+        if response.is_empty() {
+            return Ok(Value::Null);
+        }
+        parse_json(&response)
+    }
+
     fn delete(&self, path: &str) -> Result<()> {
         self.request("DELETE", path, None)?;
         Ok(())
     }
 
     fn request(&self, method: &str, path: &str, body: Option<Vec<u8>>) -> Result<Vec<u8>> {
-        let url = format!("{}{path}", self.base);
-        let response = self.http.send(&HttpRequest {
-            method,
-            url: &url,
-            token: &self.token,
-            body: body.as_deref(),
-        })?;
-        if !(200..300).contains(&response.status) {
-            let text = String::from_utf8_lossy(&response.body);
-            let snippet: String = text.chars().take(300).collect();
-            return Err(GithubError::new(format!(
-                "GitHub API {method} {path} 返回 {}：{snippet}",
-                response.status
-            )));
-        }
-        Ok(response.body)
+        Ok(self.request_with_headers(method, path, body)?.body)
     }
+
+    fn request_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<crate::http::HttpResponse> {
+        let url = if path.starts_with("http://") || path.starts_with("https://") {
+            same_origin_url(path, &self.base)
+                .ok_or_else(|| GithubError::new("GitHub 分页目标不在当前 API origin。"))?
+        } else {
+            format!("{}{path}", self.base)
+        };
+        let mut attempt = 0;
+        loop {
+            let response = self.http.send(&HttpRequest {
+                method,
+                url: &url,
+                token: &self.token,
+                body: body.as_deref(),
+            })?;
+            if (200..300).contains(&response.status) {
+                return Ok(response);
+            }
+            if response.status == 403 && !rate_limited(&response) {
+                return Err(github_http_error(method, path, &response));
+            }
+            let limited = rate_limited(&response);
+            if attempt < MAX_RETRIES && (retryable(response.status) || limited) {
+                attempt += 1;
+                let delay = retry_delay(&response, attempt, self.retry_base).min(MAX_RETRY_DELAY);
+                std::thread::sleep(delay);
+                continue;
+            }
+            return Err(github_http_error(method, path, &response));
+        }
+    }
+}
+
+fn github_http_error(
+    method: &str,
+    path: &str,
+    response: &crate::http::HttpResponse,
+) -> GithubError {
+    let text = String::from_utf8_lossy(&response.body);
+    let snippet: String = text.chars().take(300).collect();
+    GithubError::new(format!(
+        "GitHub API {method} {path} 返回 {}：{snippet}",
+        response.status
+    ))
+}
+
+fn retryable(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
+}
+
+fn rate_limited(response: &crate::http::HttpResponse) -> bool {
+    response.status == 429
+        || response.header("x-ratelimit-remaining") == Some("0")
+        || response.header("retry-after").is_some()
+}
+
+fn retry_delay(response: &crate::http::HttpResponse, attempt: usize, base: Duration) -> Duration {
+    if let Some(seconds) = response
+        .header("retry-after")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
+    if let Some(reset) = response
+        .header("x-ratelimit-reset")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        if reset > now {
+            return Duration::from_secs(reset - now);
+        }
+    }
+    let shift = u32::try_from(attempt.saturating_sub(1).min(8)).unwrap_or(0);
+    base.saturating_mul(1u32 << shift)
+}
+
+fn next_link(link: &str, base: &str) -> Option<String> {
+    for part in link.split(',') {
+        let mut sections = part.trim().split(';');
+        let target = sections.next()?.trim();
+        if sections.any(|section| section.trim().eq_ignore_ascii_case("rel=\"next\"")) {
+            let target = target.strip_prefix('<')?.strip_suffix('>')?;
+            return same_origin_url(target, base);
+        }
+    }
+    None
+}
+
+fn same_origin_url(target: &str, base: &str) -> Option<String> {
+    let target = url::Url::parse(target).ok()?;
+    let base = url::Url::parse(base).ok()?;
+    if target.scheme() != base.scheme()
+        || target.host_str() != base.host_str()
+        || target.port_or_known_default() != base.port_or_known_default()
+    {
+        return None;
+    }
+    Some(target.to_string())
 }
 
 fn reaction_path(owner: &str, repo: &str, site: &ReactionSite) -> String {
@@ -183,6 +380,18 @@ fn reaction_path(owner: &str, repo: &str, site: &ReactionSite) -> String {
         ReactionSite::ReviewComment { id } => format!("{root}/pulls/comments/{id}/reactions"),
         ReactionSite::Issue { number } => format!("{root}/issues/{number}/reactions"),
     }
+}
+
+fn query(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn parse_json(bytes: &[u8]) -> Result<Value> {
@@ -301,6 +510,7 @@ mod tests {
     use super::*;
     use crate::http::{HttpRequest, HttpResponse};
     use std::cell::RefCell;
+    use std::collections::VecDeque;
 
     struct FakeHttp {
         calls: RefCell<Vec<String>>,
@@ -318,8 +528,48 @@ mod tests {
             };
             Ok(HttpResponse {
                 status: 200,
+                headers: Vec::new(),
                 body: body.as_bytes().to_vec(),
             })
+        }
+    }
+
+    struct SequenceHttp {
+        responses: RefCell<VecDeque<HttpResponse>>,
+        calls: RefCell<Vec<(String, String, Option<Vec<u8>>)>>,
+    }
+
+    impl SequenceHttp {
+        fn new(responses: Vec<HttpResponse>) -> Self {
+            Self {
+                responses: RefCell::new(responses.into()),
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Http for SequenceHttp {
+        fn send(&self, request: &HttpRequest<'_>) -> Result<HttpResponse> {
+            self.calls.borrow_mut().push((
+                request.method.to_string(),
+                request.url.to_string(),
+                request.body.map(ToOwned::to_owned),
+            ));
+            self.responses
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| GithubError::new("没有预置 HTTP 响应"))
+        }
+    }
+
+    fn response(status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+            body: body.as_bytes().to_vec(),
         }
     }
 
@@ -335,5 +585,87 @@ mod tests {
         let permission = api.permission("acme", "app", "alice").unwrap();
         assert_eq!(permission, "write");
         let _ = api;
+    }
+
+    #[test]
+    fn retries_rate_limits_and_server_errors_and_follows_same_origin_links() {
+        let http = SequenceHttp::new(vec![
+            response(429, &[("retry-after", "0")], "{}"),
+            response(500, &[], "{}"),
+            response(
+                200,
+                &[(
+                    "link",
+                    r#"<https://api.github.test/repos/acme/app/issues/4/comments?per_page=100&page=2>; rel="next""#,
+                )],
+                r#"[{"id":1}]"#,
+            ),
+            response(200, &[], r#"[{"id":2}]"#),
+        ]);
+        let api = GithubApi::new(&http, "token", "https://api.github.test")
+            .with_retry_base(Duration::ZERO);
+        let comments = api
+            .get_all("/repos/acme/app/issues/4/comments?per_page=100")
+            .unwrap();
+        assert_eq!(comments.as_array().unwrap().len(), 2);
+        let calls = http.calls.borrow();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].0, "GET");
+        assert_eq!(calls[1].1, calls[0].1);
+        assert_eq!(calls[2].1, calls[0].1);
+        assert!(calls[3].1.contains("page=2"));
+    }
+
+    #[test]
+    fn ignores_cross_origin_pagination_links() {
+        let base = "https://api.github.test";
+        assert!(
+            next_link(
+                r#"<https://evil.example/repos/acme/app/issues?page=2>; rel="next""#,
+                base
+            )
+            .is_none()
+        );
+        assert_eq!(
+            next_link(
+                r#"<https://api.github.test/repos/acme/app/issues?page=2>; rel="next""#,
+                base
+            )
+            .as_deref(),
+            Some("https://api.github.test/repos/acme/app/issues?page=2")
+        );
+    }
+
+    #[test]
+    fn finds_the_exact_head_branch_and_encodes_slashes() {
+        let http = SequenceHttp::new(vec![response(
+            200,
+            &[],
+            r#"[{"number":1,"head":{"ref":"feature"}},{"number":2,"head":{"ref":"feature/x"}}]"#,
+        )]);
+        let api = GithubApi::new(&http, "token", "https://api.github.test");
+        assert_eq!(
+            api.find_pull_request("acme", "app", "feature/x", "main")
+                .unwrap(),
+            Some(2)
+        );
+        let calls = http.calls.borrow();
+        assert!(calls[0].1.contains("head=acme:feature%2Fx"));
+        assert!(calls[0].1.contains("base=main"));
+    }
+
+    #[test]
+    fn updates_pull_request_with_patch() {
+        let http = SequenceHttp::new(vec![response(200, &[], r#"{"number":7}"#)]);
+        let api = GithubApi::new(&http, "token", "https://api.github.test");
+        api.update_pull_request("acme", "app", 7, "新标题", "新正文")
+            .unwrap();
+        let calls = http.calls.borrow();
+        assert_eq!(calls[0].0, "PATCH");
+        assert!(calls[0].1.ends_with("/repos/acme/app/pulls/7"));
+        let body = calls[0].2.as_deref().unwrap();
+        let body: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(body["title"], "新标题");
+        assert_eq!(body["body"], "新正文");
     }
 }

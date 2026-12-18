@@ -372,11 +372,14 @@ dependencies = [
 name = "blora-github"
 version = "27.0.0-beta.5"
 dependencies = [
+ "base64",
  "chrono",
  "regex",
+ "ring",
  "serde_json",
  "tempfile",
  "ureq",
+ "url",
 ]
 
 [[package]]
