@@ -3,6 +3,7 @@
 
 //! Bounded shell child-process execution with timeout and cancellation.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::process::{ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -28,6 +29,7 @@ pub(super) fn run(
     command: &str,
     timeout: Option<Duration>,
     cancel: Option<&CancelToken>,
+    env_overrides: &BTreeMap<String, String>,
 ) -> Result<(String, bool)> {
     let timeout = timeout.unwrap_or(DEFAULT_TIMEOUT);
     if command.trim().is_empty() {
@@ -37,6 +39,9 @@ pub(super) fn run(
         return Err(BloraError::Cancelled);
     }
     let mut command_builder = isolation.shell_command(workspace, command)?;
+    for (key, value) in env_overrides {
+        command_builder.env(key, value);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

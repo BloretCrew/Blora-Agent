@@ -680,6 +680,7 @@ impl Runtime {
                 let granted = LocalBackend::new(backend.policy().granting(&grant_summary))
                     .with_process_session(session_id)
                     .with_isolation(backend.isolation())
+                    .with_env_overrides(self.config.child_env.clone())
                     .with_pty_enabled(self.config.tool_services.pty_enabled);
                 execute(&granted)
             }
@@ -717,6 +718,7 @@ impl Runtime {
                         let granted = LocalBackend::new(backend.policy().granting(&grant_summary))
                             .with_process_session(session_id)
                             .with_isolation(backend.isolation())
+                            .with_env_overrides(self.config.child_env.clone())
                             .with_pty_enabled(self.config.tool_services.pty_enabled);
                         execute(&granted)
                     }

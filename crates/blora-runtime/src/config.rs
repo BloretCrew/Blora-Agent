@@ -330,6 +330,9 @@ pub struct RuntimeConfig {
     pub default_model: Option<String>,
     pub home: HomeMode,
     pub network: Option<bool>,
+    /// Environment variables passed to child processes spawned by the runtime.
+    /// Secrets stay in memory and are never written to workspace files.
+    pub child_env: std::collections::BTreeMap<String, String>,
     pub isolation: Isolation,
     pub hooks_dir: Option<PathBuf>,
     pub plugins_dir: Option<PathBuf>,
@@ -388,6 +391,7 @@ impl RuntimeConfig {
             default_model: None,
             home: HomeMode::EnvironmentDefault,
             network: None,
+            child_env: std::collections::BTreeMap::new(),
             isolation: Isolation::from_env(),
             hooks_dir: None,
             plugins_dir: None,
@@ -430,6 +434,7 @@ impl RuntimeConfig {
             default_model: None,
             home: HomeMode::Disabled,
             network: Some(false),
+            child_env: std::collections::BTreeMap::new(),
             isolation: Isolation::Local,
             hooks_dir: None,
             plugins_dir: None,

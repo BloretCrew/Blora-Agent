@@ -12,9 +12,25 @@ blora github install
 
 命令把 `.github/workflows/blora.yml` 写到当前工作区。文件已存在时需要 `--force`。`--provider` 和 `--model` 会写进工作流；省略时沿用 runner 上的 `BLORA_PROVIDER` 和 `BLORA_MODEL`。
 
-仓库 Actions secrets 至少要有 `BLORA_API_KEY`。推送和评论使用 `GITHUB_TOKEN`。需要访问 fork 或更高权限时，另加 secret `BLORA_GITHUB_TOKEN`。
+仓库 Actions secrets 至少要有 `BLORA_API_KEY`。默认工作流沿用 `GITHUB_TOKEN`，需要访问 fork 或更高权限时另加 secret `BLORA_GITHUB_TOKEN`。也可以生成 App 或 OIDC 模式工作流：
 
-工作流权限是 `contents: write`、`issues: write`、`pull-requests: write`。checkout 使用 `persist-credentials: false`。Action 在启动前准备 `GH_TOKEN` 和 `GIT_ASKPASS`，代理自己执行的 `git push` 与 `gh` 用这套凭证。编排器代为推送时，token 只出现在当次 git 命令的 `http.extraheader` 里，不写入 `.git/config`。
+```bash
+# 显式使用调用方的 GITHUB_TOKEN
+blora github install --use-github-token
+
+# GitHub App 私钥由仓库 secret 注入
+blora github install --app-id 123456 --app-private-key-secret BLORA_APP_PRIVATE_KEY
+
+# GitHub Actions OIDC 交换短时 installation token
+blora github install \
+  --use-oidc \
+  --oidc-exchange-url https://blora.example.com/exchange_github_app_token \
+  --oidc-audience blora-agent
+```
+
+工作流权限是 `contents: write`、`issues: write`、`pull-requests: write`，OIDC 模式另加 `id-token: write`。checkout 使用 `persist-credentials: false`。Action 和 `blora github run` 会准备 `GH_TOKEN`、`GITHUB_TOKEN` 和 `GIT_ASKPASS`，代理自己执行的 `git push` 与 `gh` 用这套凭证。编排器代为推送时，token 只出现在当次 git 命令的 `http.extraheader` 里，不写入 `.git/config`。
+
+`blora github doctor --repository owner/name` 会解析认证来源，调用 GitHub API 确认仓库可读，并在 `GITHUB_ACTOR` 存在时检查协作者权限。当前仍没有 checksum、fork 写权限、OIDC 端点和 workflow permissions 的完整诊断。
 
 触发者必须通过协作者权限接口被判定为 `write` 或 `admin`。`schedule` 没有触发者，跳过这步。
 

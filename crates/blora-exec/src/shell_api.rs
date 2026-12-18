@@ -88,6 +88,7 @@ impl LocalBackend {
                     &prepared,
                     timeout,
                     cancel,
+                    self.env_overrides(),
                 )?;
                 Ok(ShellOutput { text, success })
             }
@@ -113,6 +114,7 @@ impl LocalBackend {
                     &prepared,
                     None,
                     cancel,
+                    self.env_overrides(),
                 )?;
                 Ok(ShellOutput { text, success })
             }

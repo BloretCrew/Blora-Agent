@@ -6,7 +6,7 @@
 
 Blora Agent 当前实现的是一个可运行的 GitHub Actions 评论代理，并已把标准提交、推送和同仓库 Pull Request 创建收敛到编排器。它覆盖事件解析、触发词匹配、协作者权限校验、Issue/PR 上下文加载、分支准备、模型执行、工作流结果评论、eyes reaction、遗留改动自动提交推送、Pull Request 创建或更新、附件下载、基础分页和限流重试。Action 也已按 Release 归档格式下载二进制，并上传会话 artifact。
 
-它还没有达到“完整 GitHub 平台集成”的程度。Issue 修复已能跨运行复用已有 Blora 分支和 PR，评论运行具备基于标记的去重和机器人评论过滤。认证模块已经具备 GitHub App JWT、installation token 查询、Actions OIDC 校验和 token 解析原语，但 Action 输入、生成的工作流、CLI 的凭证注入与 API 校验尚未接完；仓库里也没有与 opencode 对应的 `/exchange_github_app_token` 服务。除此之外，Issue/PR 操作面仍不完整，尚未提供原生 GitHub 工具，缺少并发运行级去重和持续事件 watch。
+它还没有达到“完整 GitHub 平台集成”的程度。Issue 修复已能跨运行复用已有 Blora 分支和 PR，评论运行具备基于标记的去重和机器人评论过滤。认证模块已有 GitHub App JWT、installation token 查询、Actions OIDC 校验和 token 解析原语；Action 输入、工作流生成、CLI 子进程凭证注入和 `doctor` 基础 API 校验已接通。仓库里仍没有与 opencode 对应的 `/exchange_github_app_token` 服务。除此之外，Issue/PR 操作面仍不完整，尚未提供原生 GitHub 工具，缺少并发运行级去重、完整凭据脱敏和持续事件 watch。
 
 opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 GitHub App 安装引导、OIDC 换取 App token、自动开 PR、Continue 修改 PR 等。但当前 `materials/opencode` 源码快照（2.4.3）中能找到的是 V1 legacy 服务的 OIDC token exchange 及其测试、Console event watch、GitHub Copilot provider 和仓库维护工具；`anomalyco/opencode/github@latest` 的 Action 与 `opencode github` CLI 实现不在该快照内。因此对比时应把 opencode 的“文档声明能力”和“源码确认能力”分开。
 
@@ -14,14 +14,15 @@ opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 
 
 | 能力 | 当前状态 | 源码依据 |
 | --- | --- | --- |
-| CLI 安装 | `blora github install` 生成 `.github/workflows/blora.yml`，支持 `--force`、`--provider`、`--model`、`--permission`、`--mentions` | `crates/blora-cli/src/github.rs:17-39`，`crates/blora-github/src/workflow.rs:121-135` |
-| 默认工作流 | 订阅 `issue_comment` 和 `pull_request_review_comment`，默认触发词 `/blora,/ba,@blora`，默认 `permission: auto`，权限为 `contents/issues/pull-requests: write` | `crates/blora-github/src/workflow.rs:78-116` |
+| CLI 安装 | `blora github install` 生成 `.github/workflows/blora.yml`，支持 `--force`、`--provider`、`--model`、`--permission`、`--mentions`，以及 `--use-oidc`、`--oidc-exchange-url`、`--oidc-audience`、`--use-github-token`、`--app-id`、`--app-private-key-secret` | `crates/blora-cli/src/github.rs`，`crates/blora-github/src/workflow.rs` |
+| 默认工作流 | 订阅 `issue_comment` 和 `pull_request_review_comment`，默认触发词 `/blora,/ba,@blora`，默认 `permission: auto`，默认权限为 `contents/issues/pull-requests: write`；OIDC 模式按需增加 `id-token: write` | `crates/blora-github/src/workflow.rs` |
 | 事件解析 | 支持 `issue_comment`、`pull_request_review_comment`、`issues`、`pull_request`、`schedule`、`workflow_dispatch`；未知事件报错 | `crates/blora-github/src/event.rs:126-139` |
 | 触发规则 | 评论触发词大小写不敏感并按词边界匹配；只有触发词时只做总结或行内审查，不主动改文件；`issues`、`schedule`、`workflow_dispatch` 必须有 `prompt`；单独的 `pull_request` 无 `prompt` 时默认审查 | `crates/blora-github/src/mention.rs:29-68`，`crates/blora-github/src/prompt.rs:17-61` |
 | GitHub API 读取 | 查询协作者权限、仓库默认分支、Issue 及评论、PR 及文件/评论/review comments/reviews；Issue/PR 列表支持 `Link` 分页并拒绝跨 origin 链接 | `crates/blora-github/src/api.rs:30-238` |
 | GitHub 写操作（编排器） | 对触发对象添加和删除 `eyes` reaction，发布 Issue/PR 评论；同仓库改动自动创建 Pull Request，已存在同分支 PR 时更新标题和正文 | `crates/blora-github/src/api.rs:107-190`，`crates/blora-github/src/run/preserve.rs:24-110` |
 | HTTP 传输 | 保留响应头，支持 429、限流 403、5xx 重试和 `Retry-After`/`x-ratelimit-reset` 等待；当前等待仍为阻塞式 `thread::sleep` | `crates/blora-github/src/http.rs:18-84`，`crates/blora-github/src/api.rs:269-374` |
-| 认证原语 | 已有 GitHub App RS256 JWT、installation token 查询、OIDC JWT/JWKS 校验、trust policy、token 解析优先级 | `crates/blora-github/src/auth.rs` |
+| 认证链路 | 已有 GitHub App RS256 JWT、installation token 查询、OIDC JWT/JWKS 校验、trust policy 和解析优先级；Action 支持 App、OIDC 与 `use_github_token` 输入；`run` 会把解析出的 token 注入模型子进程的 `GH_TOKEN`、`GITHUB_TOKEN` 和 `GIT_ASKPASS`，且不修改父进程环境 | `crates/blora-github/src/auth.rs`，`crates/blora-cli/src/github.rs`，`crates/blora-exec/src/lib.rs`，`github/action.yml` |
+| 诊断 | `blora github doctor` 检查认证来源、API 主机、仓库读权限、可选 `GITHUB_ACTOR` 权限和本地 workflow 文件 | `crates/blora-cli/src/github.rs`，`crates/blora-github/src/api.rs` |
 | 协作权限 | 通过 collaborators permission API 校验 `write` 或 `admin`；`schedule` 没有触发者时跳过，其余没有 actor 的事件失败 | `crates/blora-github/src/run/notifications.rs:12-29` |
 | 分支准备 | Issue、schedule、dispatch 创建 `blora/...` 非默认分支；同仓库 PR 检出 head 分支；fork PR 创建本地 `blora/pr...` 分支并指向 fork remote | `crates/blora-github/src/run/branch.rs:18-67` |
 | 上下文组装 | 将 Issue/PR 标题、正文、评论、文件、reviews 和行内评论的文件/行号/`diff_hunk` 拼进提示词 | `crates/blora-github/src/prompt.rs:73-131`，`crates/blora-github/src/prompt.rs:134-220`，`crates/blora-github/src/event.rs:255-265` |
@@ -31,7 +32,7 @@ opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 
 | Action 安装与可观测性 | 按 `blora-${version}-${platform}.tar.gz` 下载并解压；评论末尾附 Actions run 链接，会话 JSON 作为 artifact 上传并保留 14 天 | `github/action.yml:52-138`，`crates/blora-github/src/run/execute.rs:107-112` |
 | 错误处理 | GitHub 异常和模型失败会脱敏后写回评论，推送失败会包含 diff stat | `crates/blora-github/src/run/execute.rs:48-62`，`crates/blora-github/src/run/preserve.rs:46-49` |
 
-`cargo test -p blora-github --lib --no-fail-fast --offline` 在本轮核对时 39 个测试全部通过。
+`cargo test -p blora-github --lib --no-fail-fast --offline` 在本轮核对时 41 个测试全部通过。
 
 ## Blora Agent 已确认的缺口和文档偏差
 
@@ -57,10 +58,10 @@ Issue 评论和 `issues` 事件现在会先查找同一仓库、同一目标分�
 
 ### 4. 仍需补齐的缺失或未闭环部分
 
-- 认证原语尚未接到 Action、生成工作流和完整运行链路：`github/action.yml` 没有 App ID、App 私钥、OIDC exchange URL、audience、`use_github_token` 输入；`workflow.rs` 不生成 `id-token: write`；App/OIDC 模式在 `blora github run` 解析出 token 后，也没有同步 `GH_TOKEN`/git askpass，模型调用 `gh` 时仍可能未认证。
+- 认证链路已接入 Action、工作流生成、`blora github run` 子进程环境和 `doctor` 基础检查，但尚未支持 GitHub App installation token 的本地缓存与过期前刷新；`doctor` 也没有检查 token 类型和有效期、fork 写权限、OIDC endpoint、workflow `permissions` 或缺失的 App 权限。
 - 没有仓库内的 GitHub App token exchange 服务。现有 `server/routes/github-actions-oidc.js` 是 CrewRouter 网关 token 交换，不是 `/exchange_github_app_token`，不返回 GitHub App installation token。
-- `blora github doctor` 目前只解析 token 并检查本地 workflow 文件是否存在，没有调用 GitHub API 验证仓库读取、App installation、fork 写权限、OIDC endpoint 和工作流权限。
-- `GithubApi` 只覆盖当前上下文和基础 PR 操作；没有 Issue 创建/更新/关闭、标签、指派、review、review comment、draft、Checks、Commit Statuses、Actions Runs/Workflows、Search、Contents、Releases 封装。
+- `blora github doctor` 现在会验证仓库读取和可选触发者权限，但仍未覆盖 fork 写权限、App installation、OIDC endpoint 与工作流权限，也没有给出可直接执行的修复建议。
+- `GithubApi` 只覆盖当前上下文、基础 PR 操作和 `doctor` 仓库查询；没有 Issue 创建/更新/关闭、标签、指派、review、review comment、draft、Checks、Commit Statuses、Actions Runs/Workflows、Search、Contents、Releases 封装。
 - 没有 GitHub 专用工具集。`crates/blora-tools/src/lib.rs:203-207` 只有通用 git 工具 `git_status`、`git_diff`、`git_log`、`git_branch`、`git_worktree`；模型需要通过 shell 自行调用 `git`/`gh`。
 - 运行去重和机器人防循环只完成了基础版本：评论标记保存在回复正文中，下次运行通过扫描评论判断是否重复，默认忽略 `blora-agent[bot]` 并支持 `BLORA_IGNORE_BOTS`。并发运行仍可能同时通过检查，评论发布失败后的重试没有可靠的持久化 claim，标记扫描也依赖评论可见性。
 - 没有类似 opencode Console event watch 的主动唤醒机制，也不能在 job 结束后继续跟踪 PR/Issue/commit/Actions run 的新事件。
@@ -101,7 +102,7 @@ Issue 评论和 `issues` 事件现在会先查找同一仓库、同一目标分�
 
 | 维度 | Blora Agent | opencode（当前材料） |
 | --- | --- | --- |
-| 认证 | 已有 App JWT、installation token、OIDC 校验和解析原语；Action 与 CLI 尚未完成接线，也没有服务端交换端点 | `services/legacy` 确认存在 OIDC 换 GitHub App installation token；v1 文档声明 `use_github_token` 回退 |
+| 认证 | 已有 App JWT、installation token、OIDC 校验和解析原语；Action、工作流、CLI 子进程凭证和 `doctor` 基础校验已接通，仍缺仓库内服务端交换端点与 token 缓存刷新 | `services/legacy` 确认存在 OIDC 换 GitHub App installation token；v1 文档声明 `use_github_token` 回退 |
 | 安装体验 | `blora github install` 只写工作流，不安装 App、不配置 secrets | v1 文档称 `opencode github install` 引导 App/workflow/secrets；当前快照未找到 CLI 实现 |
 | 产品 Action 源码 | `github/action.yml` 和 `crates/blora-github` 均在仓库内 | 当前快照未找到 `anomalyco/opencode/github@latest` Action 源码 |
 | 事件与触发 | 支持六类事件；评论需命中触发词；`schedule`/`workflow_dispatch`/`issues` 需 `prompt` | v1 文档支持六类事件和 `/opencode`/`/oc`；另有 Console event watch 可在会话中主动监听 GitHub 变化 |

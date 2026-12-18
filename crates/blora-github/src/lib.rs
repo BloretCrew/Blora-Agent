@@ -20,6 +20,7 @@ mod prompt;
 mod run;
 mod workflow;
 
+pub use api::GithubApi;
 pub use auth::{
     AuthConfig, AuthSource, OidcTrustPolicy, ResolvedToken, TokenProvider, create_github_app_jwt,
     create_github_app_jwt_with_key, exchange_github_app_token, github_actions_oidc_token,

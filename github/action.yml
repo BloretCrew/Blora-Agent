@@ -37,6 +37,26 @@ inputs:
     description: 墙钟上限，写入 BLORA_MAX_WALL_SECS
     required: false
     default: "1500"
+  app_id:
+    description: GitHub App ID。用于直接生成 installation token。
+    required: false
+    default: ""
+  app_private_key:
+    description: GitHub App 私钥。只应通过 secret 传入。
+    required: false
+    default: ""
+  oidc_exchange_url:
+    description: GitHub Actions OIDC 换取 App installation token 的端点。
+    required: false
+    default: ""
+  oidc_audience:
+    description: GitHub Actions OIDC audience。
+    required: false
+    default: "blora-agent"
+  use_github_token:
+    description: 直接使用调用方的 GITHUB_TOKEN，不交换 App token。
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -99,9 +119,32 @@ runs:
         PROMPT: ${{ inputs.prompt }}
         BLORA_GITHUB_MAX_TURNS: ${{ inputs.max_turns }}
         BLORA_MAX_WALL_SECS: ${{ inputs.wall_seconds }}
+        BLORA_GITHUB_APP_ID: ${{ inputs.app_id }}
+        BLORA_GITHUB_APP_PRIVATE_KEY: ${{ inputs.app_private_key }}
+        BLORA_GITHUB_OIDC_EXCHANGE_URL: ${{ inputs.oidc_exchange_url }}
+        BLORA_GITHUB_OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
+        BLORA_GITHUB_USE_GITHUB_TOKEN: ${{ inputs.use_github_token }}
+        GITHUB_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
-        token="${BLORA_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
+        token="${BLORA_GITHUB_TOKEN:-}"
+        use_github_token=0
+        if [ "${BLORA_GITHUB_USE_GITHUB_TOKEN:-false}" = "true" ] \
+          || [ "${BLORA_GITHUB_USE_GITHUB_TOKEN:-false}" = "1" ]; then
+          use_github_token=1
+        fi
+        uses_exchange=0
+        if [ -n "${BLORA_GITHUB_APP_ID:-}" ] && [ -n "${BLORA_GITHUB_APP_PRIVATE_KEY:-}" ]; then
+          uses_exchange=1
+        fi
+        if [ -n "${BLORA_GITHUB_OIDC_EXCHANGE_URL:-}" ]; then
+          uses_exchange=1
+        fi
+        if [ -z "${token}" ] && [ -n "${GITHUB_TOKEN:-}" ]; then
+          if [ "${use_github_token}" = "1" ] || [ "${uses_exchange}" = "0" ]; then
+            token="${GITHUB_TOKEN}"
+          fi
+        fi
         if [ -z "${GH_TOKEN:-}" ] && [ -n "${token}" ]; then
           export GH_TOKEN="${token}"
         fi
@@ -119,6 +162,9 @@ runs:
           export BLORA_GIT_TOKEN_FILE="${dir}/blora-git-token"
           export GIT_ASKPASS="${dir}/blora-git-askpass.sh"
           export GIT_TERMINAL_PROMPT=0
+        fi
+        if [ "${use_github_token}" = "0" ] && [ "${uses_exchange}" = "1" ]; then
+          unset GITHUB_TOKEN
         fi
         if [ -n "${INPUT_PROVIDER}" ]; then
           export BLORA_PROVIDER="${INPUT_PROVIDER}"

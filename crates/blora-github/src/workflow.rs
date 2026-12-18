@@ -13,6 +13,14 @@ pub struct WorkflowOptions {
     pub permission: String,
     pub mentions: Vec<String>,
     pub action_ref: String,
+    /// Generate an Actions OIDC workflow that exchanges a short-lived
+    /// GitHub OIDC assertion for an installation token.
+    pub use_oidc: bool,
+    pub oidc_exchange_url: String,
+    pub oidc_audience: String,
+    pub use_github_token: bool,
+    pub app_id: String,
+    pub app_private_key_secret: String,
 }
 
 impl Default for WorkflowOptions {
@@ -23,6 +31,12 @@ impl Default for WorkflowOptions {
             permission: "auto".into(),
             mentions: mention::parse_mention_list(DEFAULT_MENTIONS),
             action_ref: "main".into(),
+            use_oidc: false,
+            oidc_exchange_url: String::new(),
+            oidc_audience: "blora-agent".into(),
+            use_github_token: false,
+            app_id: String::new(),
+            app_private_key_secret: String::new(),
         }
     }
 }
@@ -74,6 +88,50 @@ pub fn render_workflow(opts: &WorkflowOptions) -> String {
             yaml_quote(opts.model.trim())
         ));
     }
+    let mut permissions =
+        String::from("      contents: write\n      issues: write\n      pull-requests: write");
+    if opts.use_oidc && !opts.use_github_token {
+        permissions.push_str("\n      id-token: write");
+    }
+    let uses_exchange = !opts.use_github_token
+        && (!opts.app_id.trim().is_empty()
+            || !opts.app_private_key_secret.trim().is_empty()
+            || opts.use_oidc);
+    let mut action_env = String::new();
+    if opts.use_github_token || !uses_exchange {
+        action_env.push_str("\n          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}");
+    }
+    if !opts.use_github_token {
+        if !opts.app_id.trim().is_empty() {
+            extra_env.push_str(&format!(
+                "\n          BLORA_GITHUB_APP_ID: \"{}\"",
+                yaml_quote(opts.app_id.trim())
+            ));
+        }
+        let private_key_secret = opts.app_private_key_secret.trim();
+        if !private_key_secret.is_empty() {
+            extra_env.push_str(&format!(
+                "\n          BLORA_GITHUB_APP_PRIVATE_KEY: ${{{{ secrets.{private_key_secret} }}}}"
+            ));
+        }
+    }
+    if opts.use_oidc && !opts.use_github_token {
+        if !opts.oidc_exchange_url.trim().is_empty() {
+            extra_env.push_str(&format!(
+                "\n          BLORA_GITHUB_OIDC_EXCHANGE_URL: \"{}\"",
+                yaml_quote(opts.oidc_exchange_url.trim())
+            ));
+        }
+        if !opts.oidc_audience.trim().is_empty() {
+            extra_env.push_str(&format!(
+                "\n          BLORA_GITHUB_OIDC_AUDIENCE: \"{}\"",
+                yaml_quote(opts.oidc_audience.trim())
+            ));
+        }
+    }
+    if opts.use_github_token {
+        extra_env.push_str("\n          BLORA_GITHUB_USE_GITHUB_TOKEN: \"1\"");
+    }
     format!(
         r#"name: blora
 
@@ -94,9 +152,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: write
-      issues: write
-      pull-requests: write
+{permissions}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -107,9 +163,8 @@ jobs:
       - name: Run Blora Agent
         uses: bloret-crew/blora-agent/github@{action_ref}
         env:
-          GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
           BLORA_API_KEY: ${{{{ secrets.BLORA_API_KEY }}}}
-          BLORA_NETWORK: "1"{extra_env}
+          BLORA_NETWORK: "1"{action_env}{extra_env}
         with:
           mentions: "{mention_quoted}"
           permission: {permission}
@@ -204,5 +259,41 @@ mod tests {
         let message = install_instructions(&path);
         assert!(message.contains("BLORA_API_KEY"));
         assert!(message.contains("@blora"));
+    }
+
+    #[test]
+    fn oidc_workflow_requests_id_token_without_exposing_github_token() {
+        let opts = WorkflowOptions {
+            use_oidc: true,
+            oidc_exchange_url: "https://blora.example.com/exchange_github_app_token".into(),
+            oidc_audience: "blora-agent".into(),
+            ..WorkflowOptions::default()
+        };
+        let yaml = render_workflow(&opts);
+        assert!(yaml.contains("id-token: write"));
+        assert!(yaml.contains("BLORA_GITHUB_OIDC_EXCHANGE_URL"));
+        assert!(yaml.contains("BLORA_GITHUB_OIDC_AUDIENCE"));
+        assert!(!yaml.contains("GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}"));
+        let github_token = render_workflow(&WorkflowOptions {
+            use_github_token: true,
+            ..WorkflowOptions::default()
+        });
+        assert!(github_token.contains("GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}"));
+        assert!(github_token.contains("BLORA_GITHUB_USE_GITHUB_TOKEN"));
+        assert!(!github_token.contains("id-token: write"));
+    }
+
+    #[test]
+    fn app_workflow_reads_private_key_from_a_secret() {
+        let yaml = render_workflow(&WorkflowOptions {
+            app_id: "12345".into(),
+            app_private_key_secret: "BLORA_APP_PRIVATE_KEY".into(),
+            ..WorkflowOptions::default()
+        });
+        assert!(yaml.contains("BLORA_GITHUB_APP_ID: \"12345\""));
+        assert!(
+            yaml.contains("BLORA_GITHUB_APP_PRIVATE_KEY: ${{ secrets.BLORA_APP_PRIVATE_KEY }}")
+        );
+        assert!(!yaml.contains("GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}"));
     }
 }

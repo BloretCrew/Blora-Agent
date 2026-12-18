@@ -11,6 +11,7 @@ mod connect_commands;
 mod daemon;
 mod daemon_commands;
 mod daemon_session_commands;
+mod desktop_commands;
 mod github;
 mod memory_commands;
 mod output;
@@ -682,12 +683,20 @@ mod tests {
                         force,
                         provider,
                         permission,
+                        use_oidc,
+                        use_github_token,
+                        app_id,
+                        app_private_key_secret,
                         ..
                     },
             }) => {
                 assert_eq!(permission, "auto");
                 assert!(force);
                 assert_eq!(provider.as_deref(), Some("openai"));
+                assert!(!use_oidc);
+                assert!(!use_github_token);
+                assert!(app_id.is_none());
+                assert!(app_private_key_secret.is_none());
             }
             other => panic!("unexpected {other:?}"),
         }

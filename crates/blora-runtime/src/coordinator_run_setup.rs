@@ -171,6 +171,7 @@ impl Runtime {
         let backend = LocalBackend::new(policy)
             .with_process_session(session_id)
             .with_isolation(self.config.isolation)
+            .with_env_overrides(self.config.child_env.clone())
             .with_pty_enabled(self.config.tool_services.pty_enabled);
         let requested_provider = if options.provider.trim().is_empty() {
             projection.provider.clone().unwrap_or_default()

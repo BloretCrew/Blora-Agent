@@ -24,6 +24,29 @@ blora github install
 blora github install --provider openai --model gpt-4o-mini
 ```
 
+认证默认使用 GitHub Actions 自动提供的 `GITHUB_TOKEN`。直接沿用调用方 token 时可以显式写入工作流：
+
+```bash
+blora github install --use-github-token
+```
+
+使用 GitHub App 私钥直连时，把私钥放进仓库 secret，再生成对应工作流：
+
+```bash
+blora github install \
+  --app-id 123456 \
+  --app-private-key-secret BLORA_APP_PRIVATE_KEY
+```
+
+使用 Actions OIDC 交换短时 installation token 时，需要先部署 token exchange 服务：
+
+```bash
+blora github install \
+  --use-oidc \
+  --oidc-exchange-url https://blora.example.com/exchange_github_app_token \
+  --oidc-audience blora-agent
+```
+
 ## 评论示例
 
 解释一个 Issue，不改代码：
@@ -93,9 +116,12 @@ GITHUB_RUN_ID=dummy GITHUB_TOKEN=... \
 
 `--dry-run` 只打印将要送给模型的提示词。
 
+非 dry-run 时，`blora github run` 会先按显式 token、GitHub App、Actions OIDC、`GITHUB_TOKEN` 的顺序解析凭证，再把它注入模型子进程的 `GH_TOKEN`、`GITHUB_TOKEN` 和 `GIT_ASKPASS`。token 不会写进 `.git/config`，也不会打印到日志。
+
 ## 限制
 
-- 认证用 `GITHUB_TOKEN`，或 secret `BLORA_GITHUB_TOKEN`（PAT 或 GitHub App token）。没有托管的令牌交换服务。
+- 支持 `GITHUB_TOKEN`、`BLORA_GITHUB_TOKEN`、GitHub App 私钥和 Actions OIDC token exchange。仓库内没有托管交换服务，OIDC 模式需要自行部署 `/exchange_github_app_token`。
+- GitHub App installation token 尚未做跨 job 缓存和过期前刷新，每个 job 会重新解析一次。
 - `GITHUB_TOKEN` 通常推不回 fork。需要改 fork 上的 PR 时，换成对那个 fork 有写权限的 token。
 - 不会把改动推送到仓库的默认分支。
 - 图片附件会保存成文件。当前模型输入看不到像素，`read_file` 只描述类型和尺寸。

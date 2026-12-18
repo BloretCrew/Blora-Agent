@@ -7,10 +7,10 @@ use clap::Subcommand;
 
 use blora_github::{
     AgentDriver, AgentRequest, AgentResponse, AuthConfig, CommandRepo, Config, DEFAULT_MENTIONS,
-    Status, UreqHttp, WorkflowOptions, execute, install_instructions, install_workflow,
+    GithubApi, Status, UreqHttp, WorkflowOptions, execute, install_instructions, install_workflow,
     resolve_token, resolve_token_with_details,
 };
-use blora_runtime::{CancelToken, PermissionMode, RunOptions, Runtime};
+use blora_runtime::{CancelToken, PermissionMode, RunOptions, Runtime, RuntimeConfig};
 use blora_session::TranscriptItem;
 
 #[derive(Debug, Subcommand)]
@@ -32,6 +32,24 @@ pub(crate) enum GithubCommands {
         /// Comma-separated trigger phrases.
         #[arg(long, default_value = blora_github::DEFAULT_MENTIONS)]
         mentions: String,
+        /// Generate a workflow that uses GitHub Actions OIDC token exchange.
+        #[arg(long)]
+        use_oidc: bool,
+        /// OIDC token-exchange endpoint written into the workflow.
+        #[arg(long)]
+        oidc_exchange_url: Option<String>,
+        /// OIDC audience written into the workflow.
+        #[arg(long)]
+        oidc_audience: Option<String>,
+        /// Use the workflow's GITHUB_TOKEN instead of exchanging OIDC.
+        #[arg(long)]
+        use_github_token: bool,
+        /// GitHub App ID written into the workflow through BLORA_GITHUB_APP_ID.
+        #[arg(long)]
+        app_id: Option<String>,
+        /// GitHub App private-key secret name written into the workflow.
+        #[arg(long)]
+        app_private_key_secret: Option<String>,
     },
     /// Handle one GitHub event. Used by the GitHub Action.
     Run {
@@ -65,18 +83,34 @@ pub(super) fn dispatch(
             model,
             permission,
             mentions,
+            use_oidc,
+            oidc_exchange_url,
+            oidc_audience,
+            use_github_token,
+            app_id,
+            app_private_key_secret,
         } => {
             let workspace = workspace.unwrap_or(std::env::current_dir()?);
-            install(&workspace, force, provider, model, permission, mentions)
+            install(
+                &workspace,
+                force,
+                provider,
+                model,
+                permission,
+                mentions,
+                use_oidc,
+                oidc_exchange_url,
+                oidc_audience,
+                use_github_token,
+                app_id,
+                app_private_key_secret,
+            )
         }
         GithubCommands::Run {
             event,
             token,
             dry_run,
-        } => {
-            let runtime = Runtime::new(super::open_store(home)?);
-            run(&runtime, event, token, dry_run, workspace)
-        }
+        } => run(event, token, dry_run, workspace, home),
         GithubCommands::Doctor { repository } => doctor(home, workspace, repository),
     }
 }
@@ -90,6 +124,12 @@ pub fn install(
     model: Option<String>,
     permission: String,
     mentions: String,
+    use_oidc: bool,
+    oidc_exchange_url: Option<String>,
+    oidc_audience: Option<String>,
+    use_github_token: bool,
+    app_id: Option<String>,
+    app_private_key_secret: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     crate::startup::parse_permission(&permission)?;
     let opts = WorkflowOptions {
@@ -98,6 +138,12 @@ pub fn install(
         permission,
         mentions: blora_github_mentions(&mentions),
         action_ref: "main".into(),
+        use_oidc,
+        oidc_exchange_url: oidc_exchange_url.unwrap_or_default(),
+        oidc_audience: oidc_audience.unwrap_or_else(|| "blora-agent".into()),
+        use_github_token,
+        app_id: app_id.unwrap_or_default(),
+        app_private_key_secret: app_private_key_secret.unwrap_or_default(),
     };
     let path = install_workflow(workspace, &opts, force)?;
     println!("{}", install_instructions(&path));
@@ -105,11 +151,11 @@ pub fn install(
 }
 
 pub fn run(
-    runtime: &Runtime,
     event: Option<PathBuf>,
     token: Option<String>,
     dry_run: bool,
     workspace: Option<PathBuf>,
+    home: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let workspace = workspace.unwrap_or(std::env::current_dir()?);
     let event_path = event
@@ -162,8 +208,9 @@ pub fn run(
     config.workspace = workspace.clone();
     config.now = chrono::Utc::now();
 
+    let auth = AuthConfig::from_env();
+    config.api_base = auth.api_base.clone();
     if config.token.is_none() && !config.dry_run {
-        let auth = AuthConfig::from_env();
         if let Some(repository) = config.repository.as_deref() {
             let resolved = resolve_token_with_details(&auth, &UreqHttp, repository)?;
             config.token = Some(resolved.token);
@@ -171,11 +218,16 @@ pub fn run(
         }
     }
 
+    let child_env = credential_env(&config)?;
+    let mut runtime_config = RuntimeConfig::legacy();
+    runtime_config.child_env = child_env;
+    let runtime = Runtime::with_config(super::open_store(home)?, runtime_config);
+
     let report = execute(
         &config,
         &UreqHttp,
         &CommandRepo::new(&workspace),
-        &RuntimeAgent { runtime },
+        &RuntimeAgent { runtime: &runtime },
     )?;
     match report.status {
         Status::Failed => Err(report.detail.into()),
@@ -202,9 +254,32 @@ pub fn doctor(
     let resolved = resolve_token(&auth, &UreqHttp, &repository)?;
     let workspace = workspace.unwrap_or(std::env::current_dir()?);
     let workflow = workspace.join(".github/workflows/blora.yml");
+    let repository_check = match repository.split_once('/') {
+        Some((owner, repo)) if !owner.is_empty() && !repo.is_empty() && !repo.contains('/') => {
+            let api = GithubApi::new(&UreqHttp, &resolved.token, &resolved.api_base);
+            let repository = api.repository(owner, repo)?;
+            let name = repository
+                .get("full_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let actor_check = env_nonempty("GITHUB_ACTOR").map_or_else(
+                || "no GITHUB_ACTOR check".to_owned(),
+                |actor| match api.permission(owner, repo, &actor) {
+                    Ok(permission) if permission == "write" || permission == "admin" => {
+                        format!("{actor}: {permission}")
+                    }
+                    Ok(permission) => format!("{actor}: {permission} (write permission required)"),
+                    Err(error) => format!("{actor}: check unavailable ({error})"),
+                },
+            );
+            format!("readable as {name} ({actor_check})")
+        }
+        _ => "repository name must be owner/name".into(),
+    };
     println!("GitHub repository: {repository}");
     println!("Authentication: {}", resolved.source.label());
     println!("API base: {}", resolved.api_base);
+    println!("Repository check: {repository_check}");
     println!(
         "Workflow: {}",
         if workflow.exists() {
@@ -233,6 +308,44 @@ fn env_nonempty(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+fn credential_env(
+    config: &Config,
+) -> Result<std::collections::BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    let Some(token) = config.token.as_deref().filter(|token| !token.is_empty()) else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let dir = std::env::var_os("RUNNER_TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&dir).map_err(|err| format!("无法创建临时凭证目录：{err}"))?;
+    let token_path = dir.join("blora-git-token");
+    let askpass_path = dir.join("blora-git-askpass.sh");
+    std::fs::write(&token_path, token).map_err(|err| format!("无法写入临时 Git 凭证：{err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("无法保护临时 Git 凭证权限：{err}"))?;
+    }
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  *sername*) printf '%s\\n' x-access-token ;;\n  *) cat \"{}\" ;;\nesac\n",
+        token_path.display()
+    );
+    std::fs::write(&askpass_path, script).map_err(|err| format!("无法写入 Git askpass：{err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&askpass_path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("无法保护 Git askpass 权限：{err}"))?;
+    }
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("GH_TOKEN".into(), token.to_string());
+    env.insert("GITHUB_TOKEN".into(), token.to_string());
+    env.insert("GIT_ASKPASS".into(), askpass_path.display().to_string());
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    Ok(env)
 }
 
 struct RuntimeAgent<'a> {

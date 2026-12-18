@@ -48,6 +48,7 @@ pub struct AuthConfig {
     pub app_private_key: Option<String>,
     pub oidc_exchange_url: Option<String>,
     pub oidc_audience: String,
+    pub use_github_token: bool,
     pub api_base: String,
 }
 
@@ -89,6 +90,13 @@ impl AuthConfig {
             oidc_exchange_url: nonempty(std::env::var("BLORA_GITHUB_OIDC_EXCHANGE_URL").ok()),
             oidc_audience: nonempty(std::env::var("BLORA_GITHUB_OIDC_AUDIENCE").ok())
                 .unwrap_or_else(|| "blora-agent".to_owned()),
+            use_github_token: nonempty(std::env::var("BLORA_GITHUB_USE_GITHUB_TOKEN").ok())
+                .is_some_and(|value| {
+                    matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                }),
             api_base: nonempty(std::env::var("BLORA_GITHUB_API_BASE").ok())
                 .unwrap_or_else(|| "https://api.github.com".to_owned()),
         }
@@ -134,6 +142,18 @@ pub fn resolve_token_with_details<H: Http>(
             source: AuthSource::ExplicitToken,
             api_base: config.api_base.clone(),
         });
+    }
+    if config.use_github_token {
+        if let Some(token) = config.github_token.clone() {
+            return Ok(ResolvedToken {
+                token,
+                source: AuthSource::GithubToken,
+                api_base: config.api_base.clone(),
+            });
+        }
+        return Err(GithubError::new(
+            "BLORA_GITHUB_USE_GITHUB_TOKEN 已启用，但没有 GITHUB_TOKEN。",
+        ));
     }
     let mut last_error = None;
     if let (Some(app_id), Some(private_key)) = (&config.app_id, &config.app_private_key) {
@@ -862,6 +882,21 @@ D5Jggqs2Ses7KNyeUyW+fQhblprCo/TQwTOvqBMOzKOyTIdu1GHm
                 .is_err()
             );
         }
+        let mut explicit = AuthConfig {
+            explicit_token: None,
+            github_token: Some("fallback-token".into()),
+            app_id: None,
+            app_private_key: None,
+            oidc_exchange_url: None,
+            oidc_audience: "blora-agent".into(),
+            use_github_token: true,
+            api_base: "https://api.github.com".into(),
+        };
+        let resolved = resolve_token_with_details(&explicit, &JwksHttp, "acme/app").unwrap();
+        assert_eq!(resolved.source, AuthSource::GithubToken);
+        assert_eq!(resolved.token, "fallback-token");
+        explicit.github_token = None;
+        assert!(resolve_token_with_details(&explicit, &JwksHttp, "acme/app").is_err());
         for (key, value) in [
             ("exp", json!(now - 61)),
             ("iat", json!(now + 61)),

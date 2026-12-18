@@ -4,6 +4,7 @@
 //! Local process and filesystem backend. All paths are resolved through policy.
 
 use blora_policy::Policy;
+use std::collections::BTreeMap;
 mod attachment;
 mod backend;
 mod filesystem;
@@ -44,6 +45,7 @@ pub struct LocalBackend {
     policy: Policy,
     process_session: Option<blora_types::SessionId>,
     isolation: Isolation,
+    env_overrides: BTreeMap<String, String>,
     pub(crate) pty_enabled: bool,
 }
 
@@ -54,6 +56,7 @@ impl LocalBackend {
             policy,
             process_session: None,
             isolation: Isolation::Local,
+            env_overrides: BTreeMap::new(),
             pty_enabled: false,
         }
     }
@@ -74,6 +77,33 @@ impl LocalBackend {
     pub fn with_pty_enabled(mut self, enabled: bool) -> Self {
         self.pty_enabled = enabled;
         self
+    }
+
+    /// Add environment variables for child processes spawned by this backend.
+    /// Values stay in memory and are never written into workspace files.
+    #[must_use]
+    pub fn with_env_overrides(
+        mut self,
+        overrides: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        for (key, value) in overrides {
+            let key = key.into();
+            if !key.is_empty() {
+                self.env_overrides.insert(key, value.into());
+            }
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn env_overrides(&self) -> &BTreeMap<String, String> {
+        &self.env_overrides
+    }
+
+    pub(crate) fn apply_env_overrides(&self, command: &mut std::process::Command) {
+        for (key, value) in &self.env_overrides {
+            command.env(key, value);
+        }
     }
 
     #[must_use]
@@ -139,6 +169,18 @@ mod tests {
             "{log}"
         );
         assert_eq!(log.lines().count(), 1);
+    }
+
+    #[test]
+    fn shell_backend_passes_environment_overrides_without_touching_parent_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(Policy::new(dir.path(), true).unwrap())
+            .with_env_overrides([("BLORA_TEST_CHILD_TOKEN", "secret-value")]);
+        let output = backend
+            .shell("printf '%s' \"$BLORA_TEST_CHILD_TOKEN\"")
+            .unwrap();
+        assert_eq!(output.trim(), "secret-value");
+        assert!(std::env::var_os("BLORA_TEST_CHILD_TOKEN").is_none());
     }
 
     fn repo_git(path: &Path, args: &[&str]) {

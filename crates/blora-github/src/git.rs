@@ -42,6 +42,38 @@ impl CommandRepo {
         Self { cwd: cwd.into() }
     }
 
+    fn scrubbed(text: &str, token: &str) -> String {
+        if token.is_empty() {
+            return text.to_owned();
+        }
+        text.replace(token, "[REDACTED]")
+    }
+
+    fn scrub_output(
+        &self,
+        output: std::process::Output,
+        token: &str,
+        args: &[String],
+    ) -> Result<String> {
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stderr = Self::scrubbed(&stderr, token);
+            return Err(GithubError::new(format!(
+                "git {} 失败：{}",
+                display_args(args),
+                if stderr.is_empty() {
+                    format!("退出码 {}", output.status.code().unwrap_or(1))
+                } else {
+                    stderr
+                }
+            )));
+        }
+        Ok(Self::scrubbed(
+            &String::from_utf8_lossy(&output.stdout),
+            token,
+        ))
+    }
+
     fn exec(&self, args: &[String]) -> Result<String> {
         let output = Command::new("git")
             .arg("-c")
@@ -75,7 +107,14 @@ impl CommandRepo {
         );
         let mut full = vec!["-c".to_string(), header];
         full.extend(args.iter().cloned());
-        self.exec(&full)
+        let output = Command::new("git")
+            .arg("-c")
+            .arg("safe.directory=*")
+            .args(&full)
+            .current_dir(&self.cwd)
+            .output()
+            .map_err(|err| GithubError::new(format!("无法执行 git：{err}")))?;
+        self.scrub_output(output, token, args)
     }
 }
 
@@ -380,6 +419,10 @@ mod tests {
             "acme/app",
             "main"
         ));
+        assert_eq!(
+            CommandRepo::scrubbed("token=ghp_secret", "ghp_secret"),
+            "token=[REDACTED]"
+        );
     }
 
     #[test]

@@ -64,6 +64,12 @@ impl<'a, H: Http> GithubApi<'a, H> {
             .to_string())
     }
 
+    /// Read repository metadata used by `blora github doctor` to verify that
+    /// the resolved credential can see the configured repository.
+    pub fn repository(&self, owner: &str, repo: &str) -> Result<Value> {
+        self.get_json(&format!("/repos/{}/{}", seg(owner), seg(repo)))
+    }
+
     pub fn load_issue(&self, owner: &str, repo: &str, number: u64) -> Result<IssueContext> {
         let root = format!("/repos/{}/{}", seg(owner), seg(repo));
         let issue = self.get_json(&format!("{root}/issues/{number}"))?;

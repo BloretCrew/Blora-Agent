@@ -174,9 +174,10 @@ impl LocalBackend {
         if command.trim().is_empty() {
             return Err(BloraError::Exec("empty command".to_owned()));
         }
-        let command_builder = self
+        let mut command_builder = self
             .isolation()
             .shell_command(self.policy().workspace(), command)?;
+        self.apply_env_overrides(&mut command_builder);
         let log_dir = self.policy().workspace().join(".blora/processes");
         std::fs::create_dir_all(&log_dir).map_err(BloraError::exec)?;
         // PID reuse must not alias earlier jobs or append to another session's log.
