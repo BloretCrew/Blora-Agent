@@ -60,7 +60,12 @@ pub(super) fn preserve_edits<H: Http, R: Repo, A: AgentDriver>(
             None,
         ));
     }
-    if let Err(err) = repo.push(&prepared.remote, &branch, token_of(config)?) {
+    if let Err(err) = repo.push(
+        &config.git_host,
+        &prepared.remote,
+        &branch,
+        token_of(config)?,
+    ) {
         let stat = repo.diff_stat().unwrap_or_default();
         return Err(GithubError::new(format!("改动没有推送：{err}\n\n{stat}")));
     }

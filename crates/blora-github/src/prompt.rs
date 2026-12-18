@@ -342,10 +342,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 #[must_use]
 pub fn redact(text: &str, secret: &str) -> String {
-    if secret.len() < 8 {
-        return text.to_string();
-    }
-    text.replace(secret, "***")
+    crate::error::redact(text, secret)
 }
 
 #[cfg(test)]

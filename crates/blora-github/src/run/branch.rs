@@ -41,6 +41,7 @@ pub(super) fn prepare<H: Http, R: Repo>(
             pull.head_repo.clone()
         };
         let depth = u32::try_from(pull.commits.max(20)).unwrap_or(20);
+        let git_host = config.git_host.as_str();
         if head_repo == base_repo {
             repo.checkout_local(&pull.head_ref, depth, token)?;
             return Ok(PreparedBranch {
@@ -50,7 +51,7 @@ pub(super) fn prepare<H: Http, R: Repo>(
             });
         }
         let local = branch_name("pr", event.number, &config.run_id, config.now);
-        repo.checkout_fork(&head_repo, &pull.head_ref, &local, depth, token)?;
+        repo.checkout_fork(git_host, &head_repo, &pull.head_ref, &local, depth, token)?;
         return Ok(PreparedBranch {
             branch: local,
             remote: head_repo,

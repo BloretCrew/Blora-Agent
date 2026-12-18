@@ -20,6 +20,7 @@ pub trait Repo {
     fn checkout_local(&self, branch: &str, depth: u32, token: &str) -> Result<()>;
     fn checkout_fork(
         &self,
+        git_host: &str,
         fork_full_name: &str,
         remote_branch: &str,
         local_branch: &str,
@@ -28,7 +29,7 @@ pub trait Repo {
     ) -> Result<()>;
     fn snapshot(&self) -> Result<Snapshot>;
     fn commit_changes(&self, message: &str, coauthor: Option<&str>) -> Result<bool>;
-    fn push(&self, full_name: &str, branch: &str, token: &str) -> Result<()>;
+    fn push(&self, git_host: &str, full_name: &str, branch: &str, token: &str) -> Result<()>;
     fn diff_stat(&self) -> Result<String>;
 }
 
@@ -150,6 +151,7 @@ impl Repo for CommandRepo {
 
     fn checkout_fork(
         &self,
+        git_host: &str,
         fork_full_name: &str,
         remote_branch: &str,
         local_branch: &str,
@@ -163,7 +165,10 @@ impl Repo for CommandRepo {
                 "无效的 fork 仓库：{fork_full_name}"
             )));
         }
-        let url = format!("https://github.com/{fork_full_name}.git");
+        let url = format!(
+            "https://{}/{fork_full_name}.git",
+            git_host.trim_end_matches('/')
+        );
         let _ = self.exec(&args(["remote", "remove", "fork"]));
         self.exec(&args_owned(vec![
             "remote".into(),
@@ -252,12 +257,17 @@ impl Repo for CommandRepo {
         Ok(true)
     }
 
-    fn push(&self, full_name: &str, branch: &str, token: &str) -> Result<()> {
+    fn push(&self, git_host: &str, full_name: &str, branch: &str, token: &str) -> Result<()> {
         check_ref(branch)?;
-        if !full_name.contains('/') || full_name.contains(' ') {
+        if git_host.is_empty()
+            || git_host.contains('/')
+            || git_host.contains(' ')
+            || !full_name.contains('/')
+            || full_name.contains(' ')
+        {
             return Err(GithubError::new(format!("无效的仓库名：{full_name}")));
         }
-        let url = format!("https://github.com/{full_name}.git");
+        let url = format!("https://{}/{full_name}.git", git_host.trim_end_matches('/'));
         self.exec_authed(
             token,
             &args_owned(vec!["push".into(), url, format!("HEAD:{branch}")]),

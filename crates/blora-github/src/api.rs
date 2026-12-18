@@ -8,20 +8,22 @@ use serde_json::{Value, json};
 use crate::context::{
     FileChange, IssueContext, Note, PullContext, ReactionSite, ReviewAnchorNote, ReviewSummary,
 };
-use crate::error::{GithubError, Result};
-use crate::http::{Http, HttpRequest};
+use crate::error::{GithubError, Result, redact};
+use crate::http::{Http, HttpRequest, RetryRuntime, SystemRetryRuntime};
 
 pub struct GithubApi<'a, H> {
     http: &'a H,
     token: String,
     base: String,
     retry_base: Duration,
+    retry_runtime: &'a dyn RetryRuntime,
 }
 
 const MAX_PAGES: usize = 20;
 const MAX_RETRIES: usize = 3;
 const BASE_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+const MAX_PAGE_SIZE: usize = 100;
 
 impl<'a, H: Http> GithubApi<'a, H> {
     pub fn new(http: &'a H, token: impl Into<String>, base: impl Into<String>) -> Self {
@@ -31,6 +33,7 @@ impl<'a, H: Http> GithubApi<'a, H> {
             token: token.into(),
             base,
             retry_base: BASE_RETRY_DELAY,
+            retry_runtime: &SystemRetryRuntime,
         }
     }
 
@@ -39,6 +42,338 @@ impl<'a, H: Http> GithubApi<'a, H> {
     pub fn with_retry_base(mut self, delay: Duration) -> Self {
         self.retry_base = delay;
         self
+    }
+
+    #[must_use]
+    pub fn with_retry_runtime(mut self, runtime: &'a dyn RetryRuntime) -> Self {
+        self.retry_runtime = runtime;
+        self
+    }
+
+    pub fn branch(&self, owner: &str, repo: &str, name: &str) -> Result<Value> {
+        self.get_json(&format!(
+            "/repos/{}/{}/branches/{}",
+            seg(owner),
+            seg(repo),
+            seg(name)
+        ))
+    }
+
+    pub fn check_runs(&self, owner: &str, repo: &str, git_ref: &str) -> Result<Value> {
+        self.get_all(&format!(
+            "/repos/{}/{}/commits/{}/check-runs?per_page=100",
+            seg(owner),
+            seg(repo),
+            seg(git_ref)
+        ))
+    }
+
+    pub fn commit_statuses(&self, owner: &str, repo: &str, git_ref: &str) -> Result<Value> {
+        self.get_json(&format!(
+            "/repos/{}/{}/commits/{}/status",
+            seg(owner),
+            seg(repo),
+            seg(git_ref)
+        ))
+    }
+
+    pub fn workflow_runs(&self, owner: &str, repo: &str, workflow: Option<&str>) -> Result<Value> {
+        let root = format!("/repos/{}/{}", seg(owner), seg(repo));
+        let path = if let Some(workflow) = workflow.filter(|value| !value.trim().is_empty()) {
+            format!(
+                "{root}/actions/workflows/{}/runs?per_page=100",
+                seg(workflow)
+            )
+        } else {
+            format!("{root}/actions/runs?per_page=100")
+        };
+        self.get_all(&path)
+    }
+
+    pub fn search_issues(&self, query: &str, limit: usize) -> Result<Value> {
+        let per_page = limit.clamp(1, MAX_PAGE_SIZE);
+        self.get_paged(
+            &format!(
+                "/search/issues?q={}&per_page={per_page}",
+                query_value(query)
+            ),
+            limit,
+        )
+    }
+
+    pub fn search_pull_requests(&self, query: &str, limit: usize) -> Result<Value> {
+        let per_page = limit.clamp(1, MAX_PAGE_SIZE);
+        self.get_paged(
+            &format!(
+                "/search/issues?q={}&per_page={per_page}",
+                query_value(query)
+            ),
+            limit,
+        )
+    }
+
+    pub fn releases(&self, owner: &str, repo: &str, limit: usize) -> Result<Value> {
+        let per_page = limit.clamp(1, MAX_PAGE_SIZE);
+        self.get_paged(
+            &format!(
+                "/repos/{}/{}/releases?per_page={per_page}",
+                seg(owner),
+                seg(repo)
+            ),
+            limit,
+        )
+    }
+
+    pub fn release(&self, owner: &str, repo: &str, tag: &str) -> Result<Value> {
+        self.get_json(&format!(
+            "/repos/{}/{}/releases/tags/{}",
+            seg(owner),
+            seg(repo),
+            seg(tag)
+        ))
+    }
+
+    pub fn contents(
+        &self,
+        owner: &str,
+        repo: &str,
+        path: &str,
+        git_ref: Option<&str>,
+    ) -> Result<Value> {
+        let encoded_path = path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(seg)
+            .collect::<Vec<_>>()
+            .join("/");
+        let suffix = git_ref
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| format!("?ref={}", query(value)))
+            .unwrap_or_default();
+        self.get_json(&format!(
+            "/repos/{}/{}/contents/{encoded_path}{suffix}",
+            seg(owner),
+            seg(repo)
+        ))
+    }
+
+    pub fn create_branch_ref(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        sha: &str,
+    ) -> Result<Value> {
+        self.post_json(
+            &format!("/repos/{}/{}/git/refs", seg(owner), seg(repo)),
+            &json!({"ref": format!("refs/heads/{branch}"), "sha": sha}),
+        )
+    }
+
+    pub fn create_commit_status(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        state: &str,
+        context: &str,
+        description: &str,
+        target_url: Option<&str>,
+    ) -> Result<Value> {
+        let mut payload = json!({
+            "state": state,
+            "context": context,
+            "description": description
+        });
+        if let Some(target_url) = target_url {
+            payload["target_url"] = json!(target_url);
+        }
+        self.post_json(
+            &format!("/repos/{}/{}/statuses/{}", seg(owner), seg(repo), seg(sha)),
+            &payload,
+        )
+    }
+
+    pub fn dispatch_repository(
+        &self,
+        owner: &str,
+        repo: &str,
+        event_type: &str,
+        client_payload: &Value,
+    ) -> Result<()> {
+        self.post_json(
+            &format!("/repos/{}/{}/dispatches", seg(owner), seg(repo)),
+            &json!({"event_type": event_type, "client_payload": client_payload}),
+        )?;
+        Ok(())
+    }
+
+    pub fn issue(&self, owner: &str, repo: &str, number: u64) -> Result<Value> {
+        self.get_json(&format!(
+            "/repos/{}/{}/issues/{number}",
+            seg(owner),
+            seg(repo)
+        ))
+    }
+
+    pub fn pull_request(&self, owner: &str, repo: &str, number: u64) -> Result<Value> {
+        self.get_json(&format!(
+            "/repos/{}/{}/pulls/{number}",
+            seg(owner),
+            seg(repo)
+        ))
+    }
+
+    pub fn create_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<u64> {
+        let value = self.post_json(
+            &format!("/repos/{}/{}/issues", seg(owner), seg(repo)),
+            &json!({"title": title, "body": body, "labels": labels}),
+        )?;
+        value
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| GithubError::new("GitHub 没有返回 Issue 编号"))
+    }
+
+    pub fn update_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<()> {
+        let mut payload = serde_json::Map::new();
+        if let Some(title) = title {
+            payload.insert("title".into(), json!(title));
+        }
+        if let Some(body) = body {
+            payload.insert("body".into(), json!(body));
+        }
+        if let Some(state) = state {
+            payload.insert("state".into(), json!(state));
+        }
+        self.patch_json(
+            &format!("/repos/{}/{}/issues/{number}", seg(owner), seg(repo)),
+            &Value::Object(payload),
+        )?;
+        Ok(())
+    }
+
+    pub fn add_labels(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        labels: &[String],
+    ) -> Result<()> {
+        self.post_json(
+            &format!("/repos/{}/{}/issues/{number}/labels", seg(owner), seg(repo)),
+            &json!({"labels": labels}),
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_label(&self, owner: &str, repo: &str, number: u64, label: &str) -> Result<()> {
+        self.delete(&format!(
+            "/repos/{}/{}/issues/{number}/labels/{}",
+            seg(owner),
+            seg(repo),
+            seg(label)
+        ))
+    }
+
+    pub fn add_assignees(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        assignees: &[String],
+    ) -> Result<()> {
+        self.post_json(
+            &format!(
+                "/repos/{}/{}/issues/{number}/assignees",
+                seg(owner),
+                seg(repo)
+            ),
+            &json!({"assignees": assignees}),
+        )?;
+        Ok(())
+    }
+
+    pub fn set_milestone(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        milestone: Option<u64>,
+    ) -> Result<()> {
+        self.patch_json(
+            &format!("/repos/{}/{}/issues/{number}", seg(owner), seg(repo)),
+            &json!({"milestone": milestone}),
+        )?;
+        Ok(())
+    }
+
+    pub fn update_pull_state(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        state: &str,
+    ) -> Result<()> {
+        self.patch_json(
+            &format!("/repos/{}/{}/pulls/{number}", seg(owner), seg(repo)),
+            &json!({"state": state}),
+        )?;
+        Ok(())
+    }
+
+    pub fn set_pull_draft(&self, owner: &str, repo: &str, number: u64, draft: bool) -> Result<()> {
+        self.patch_json(
+            &format!("/repos/{}/{}/pulls/{number}", seg(owner), seg(repo)),
+            &json!({"draft": draft}),
+        )?;
+        Ok(())
+    }
+
+    pub fn create_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        body: &str,
+        event: &str,
+        comments: Vec<Value>,
+    ) -> Result<Value> {
+        self.post_json(
+            &format!("/repos/{}/{}/pulls/{number}/reviews", seg(owner), seg(repo)),
+            &json!({"body": body, "event": event, "comments": comments}),
+        )
+    }
+
+    pub fn create_review_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        body: &str,
+        commit_id: &str,
+        path: &str,
+        line: u64,
+    ) -> Result<Value> {
+        self.post_json(
+            &format!("/repos/{}/{}/pulls/{number}/comments", seg(owner), seg(repo)),
+            &json!({"body": body, "commit_id": commit_id, "path": path, "line": line, "side": "RIGHT"}),
+        )
     }
 
     pub fn permission(&self, owner: &str, repo: &str, user: &str) -> Result<String> {
@@ -158,6 +493,14 @@ impl<'a, H: Http> GithubApi<'a, H> {
                     .is_some_and(|body| body.contains(needle))
             })
         }))
+    }
+
+    pub fn comments(&self, owner: &str, repo: &str, number: u64) -> Result<Value> {
+        self.get_all(&format!(
+            "/repos/{}/{}/issues/{number}/comments?per_page=100",
+            seg(owner),
+            seg(repo)
+        ))
     }
 
     pub fn comment(&self, owner: &str, repo: &str, number: u64, body: &str) -> Result<()> {
@@ -317,8 +660,40 @@ impl<'a, H: Http> GithubApi<'a, H> {
             let page = parse_json(&response.body)?;
             let values = page
                 .as_array()
+                .or_else(|| page.get("items").and_then(Value::as_array))
                 .ok_or_else(|| GithubError::new("GitHub 列表响应不是数组"))?;
             items.extend(values.iter().cloned());
+            let Some(link) = response.header("link") else {
+                break;
+            };
+            next = next_link(link, &self.base);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn get_paged(&self, path: &str, limit: usize) -> Result<Value> {
+        let limit = limit.clamp(1, MAX_PAGE_SIZE);
+        let mut items = Vec::new();
+        let mut next = Some(path.to_string());
+        let mut pages = 0;
+        while let Some(current) = next.take() {
+            pages += 1;
+            if pages > MAX_PAGES {
+                return Err(GithubError::new(format!(
+                    "GitHub 分页超过 {MAX_PAGES} 页：{path}"
+                )));
+            }
+            let response = self.request_with_headers("GET", &current, None)?;
+            let page = parse_json(&response.body)?;
+            let values = page
+                .as_array()
+                .or_else(|| page.get("items").and_then(Value::as_array))
+                .ok_or_else(|| GithubError::new("GitHub 分页响应没有结果数组"))?;
+            let remaining = limit.saturating_sub(items.len());
+            items.extend(values.iter().take(remaining).cloned());
+            if items.len() >= limit {
+                break;
+            }
             let Some(link) = response.header("link") else {
                 break;
             };
@@ -380,16 +755,24 @@ impl<'a, H: Http> GithubApi<'a, H> {
                 return Ok(response);
             }
             if response.status == 403 && !rate_limited(&response) {
-                return Err(github_http_error(method, path, &response));
+                return Err(github_http_error(method, path, &response).redacted(&self.token));
             }
             let limited = rate_limited(&response);
             if attempt < MAX_RETRIES && (retryable(response.status) || limited) {
                 attempt += 1;
-                let delay = retry_delay(&response, attempt, self.retry_base).min(MAX_RETRY_DELAY);
-                std::thread::sleep(delay);
+                let delay = retry_delay(
+                    &response,
+                    attempt,
+                    self.retry_base,
+                    self.retry_runtime.now_unix(),
+                )
+                .min(MAX_RETRY_DELAY);
+                if let Err(error) = self.retry_runtime.sleep(delay) {
+                    return Err(error.redacted(&self.token));
+                }
                 continue;
             }
-            return Err(github_http_error(method, path, &response));
+            return Err(github_http_error(method, path, &response).redacted(&self.token));
         }
     }
 }
@@ -406,11 +789,13 @@ fn github_http_error(
     response: &crate::http::HttpResponse,
 ) -> GithubError {
     let text = String::from_utf8_lossy(&response.body);
-    let snippet: String = text.chars().take(300).collect();
+    let snippet: String = redact(&text, "").chars().take(300).collect();
     GithubError::new(format!(
         "GitHub API {method} {path} 返回 {}：{snippet}",
         response.status
     ))
+    .with_status(response.status)
+    .with_request_id(response.header("x-github-request-id").map(str::to_owned))
 }
 
 fn retryable(status: u16) -> bool {
@@ -421,9 +806,22 @@ fn rate_limited(response: &crate::http::HttpResponse) -> bool {
     response.status == 429
         || response.header("x-ratelimit-remaining") == Some("0")
         || response.header("retry-after").is_some()
+        || secondary_rate_limited(response)
 }
 
-fn retry_delay(response: &crate::http::HttpResponse, attempt: usize, base: Duration) -> Duration {
+fn secondary_rate_limited(response: &crate::http::HttpResponse) -> bool {
+    response.status == 403
+        && String::from_utf8_lossy(&response.body)
+            .to_ascii_lowercase()
+            .contains("secondary rate limit")
+}
+
+fn retry_delay(
+    response: &crate::http::HttpResponse,
+    attempt: usize,
+    base: Duration,
+    now: u64,
+) -> Duration {
     if let Some(seconds) = response
         .header("retry-after")
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -434,9 +832,6 @@ fn retry_delay(response: &crate::http::HttpResponse, attempt: usize, base: Durat
         .header("x-ratelimit-reset")
         .and_then(|value| value.trim().parse::<u64>().ok())
     {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs());
         if reset > now {
             return Duration::from_secs(reset - now);
         }
@@ -488,6 +883,10 @@ fn query(value: &str) -> String {
         }
     }
     out
+}
+
+fn query_value(value: &str) -> String {
+    query(value)
 }
 
 fn parse_json(bytes: &[u8]) -> Result<Value> {
@@ -782,5 +1181,110 @@ mod tests {
         let body: Value = serde_json::from_slice(body).unwrap();
         assert_eq!(body["title"], "新标题");
         assert_eq!(body["body"], "新正文");
+    }
+
+    #[test]
+    fn retry_runtime_is_injectable_and_errors_hide_credentials() {
+        struct Runtime {
+            now: u64,
+            sleeps: RefCell<Vec<Duration>>,
+        }
+
+        impl RetryRuntime for Runtime {
+            fn now_unix(&self) -> u64 {
+                self.now
+            }
+
+            fn sleep(&self, duration: Duration) -> Result<()> {
+                self.sleeps.borrow_mut().push(duration);
+                Ok(())
+            }
+        }
+
+        let runtime = Runtime {
+            now: 1_000,
+            sleeps: RefCell::new(Vec::new()),
+        };
+        let http = SequenceHttp::new(vec![
+            response(429, &[("retry-after", "7")], "rate limited"),
+            response(200, &[], r#"{"number":7}"#),
+        ]);
+        let api = GithubApi::new(&http, "token-secret-123", "https://api.github.test")
+            .with_retry_base(Duration::ZERO)
+            .with_retry_runtime(&runtime);
+        let result = api.get_json("/repos/acme/app/pulls/7").unwrap();
+        assert_eq!(result["number"], 7);
+        assert_eq!(*runtime.sleeps.borrow(), vec![Duration::from_secs(7)]);
+
+        let failed = GithubApi::new(
+            &SequenceHttp::new(vec![response(401, &[], "token-secret-123 rejected")]),
+            "token-secret-123",
+            "https://api.github.test",
+        )
+        .get_json("/repos/acme/app")
+        .unwrap_err();
+        assert_eq!(failed.kind, crate::error::GithubErrorKind::Authentication);
+        assert!(!failed.message.contains("token-secret-123"));
+    }
+
+    #[test]
+    fn issue_lifecycle_and_review_methods_use_expected_endpoints_and_payloads() {
+        let http = SequenceHttp::new(vec![
+            response(201, &[], r#"{"number":9}"#),
+            response(200, &[], r#"{}"#),
+            response(200, &[], r#"{}"#),
+            response(200, &[], r#"{}"#),
+            response(200, &[], r#"{}"#),
+            response(200, &[], r#"{}"#),
+            response(200, &[], r#"{}"#),
+            response(200, &[], r#"{}"#),
+            response(200, &[], r#"{"id":11}"#),
+            response(200, &[], r#"{"id":12}"#),
+        ]);
+        let api = GithubApi::new(&http, "token", "https://api.github.test");
+        assert_eq!(
+            api.create_issue("acme", "app", "标题", "正文", &["bug".into()])
+                .unwrap(),
+            9
+        );
+        api.update_issue("acme", "app", 9, Some("新标题"), None, Some("closed"))
+            .unwrap();
+        api.add_labels("acme", "app", 9, &["triage".into()])
+            .unwrap();
+        api.remove_label("acme", "app", 9, "triage").unwrap();
+        api.add_assignees("acme", "app", 9, &["alice".into()])
+            .unwrap();
+        api.set_milestone("acme", "app", 9, Some(3)).unwrap();
+        api.update_pull_state("acme", "app", 9, "closed").unwrap();
+        api.set_pull_draft("acme", "app", 9, false).unwrap();
+        let review = api
+            .create_review("acme", "app", 9, "LGTM", "COMMENT", vec![])
+            .unwrap();
+        assert_eq!(review["id"], 11);
+        let comment = api
+            .create_review_comment("acme", "app", 9, "问题", "abc", "src/lib.rs", 4)
+            .unwrap();
+        assert_eq!(comment["id"], 12);
+
+        let calls = http.calls.borrow();
+        assert_eq!(calls.len(), 10);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[1].0, "PATCH");
+        assert_eq!(calls[2].0, "POST");
+        assert_eq!(calls[3].0, "DELETE");
+        assert_eq!(calls[4].0, "POST");
+        assert_eq!(calls[5].0, "PATCH");
+        assert_eq!(calls[6].0, "PATCH");
+        assert_eq!(calls[7].0, "PATCH");
+        assert_eq!(calls[8].0, "POST");
+        assert_eq!(calls[9].0, "POST");
+        let create: Value = serde_json::from_slice(calls[0].2.as_deref().unwrap()).unwrap();
+        assert_eq!(create["title"], "标题");
+        assert_eq!(create["labels"][0], "bug");
+        let review_body: Value = serde_json::from_slice(calls[8].2.as_deref().unwrap()).unwrap();
+        assert_eq!(review_body["event"], "COMMENT");
+        let review_comment: Value = serde_json::from_slice(calls[9].2.as_deref().unwrap()).unwrap();
+        assert_eq!(review_comment["path"], "src/lib.rs");
+        assert_eq!(review_comment["line"], 4);
     }
 }

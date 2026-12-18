@@ -3,6 +3,7 @@
 
 //! GitHub authentication helpers for Actions OIDC and GitHub App tokens.
 
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -11,7 +12,7 @@ use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
 
 use crate::error::{GithubError, Result};
-use crate::http::{Http, HttpRequest};
+use crate::http::{Clock, Http, HttpRequest, SystemClock};
 
 const OIDC_ISSUER: &str = "https://token.actions.githubusercontent.com";
 const OIDC_JWKS_URL: &str = "https://token.actions.githubusercontent.com/.well-known/jwks";
@@ -19,6 +20,7 @@ const MAX_TOKEN_LENGTH: usize = 16_384;
 const MAX_JWKS_LENGTH: usize = 65_536;
 const CLOCK_SKEW_SECS: u64 = 60;
 const MAX_TOKEN_TTL_SECS: u64 = 600;
+const INSTALLATION_TOKEN_REFRESH_MARGIN_SECS: u64 = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthSource {
@@ -50,6 +52,7 @@ pub struct AuthConfig {
     pub oidc_audience: String,
     pub use_github_token: bool,
     pub api_base: String,
+    pub git_host: String,
 }
 
 /// Exact allow-list for OIDC assertions accepted by a token-exchange service.
@@ -99,12 +102,85 @@ impl AuthConfig {
                 }),
             api_base: nonempty(std::env::var("BLORA_GITHUB_API_BASE").ok())
                 .unwrap_or_else(|| "https://api.github.com".to_owned()),
+            git_host: nonempty(std::env::var("BLORA_GITHUB_HOST").ok())
+                .unwrap_or_else(|| "github.com".to_owned()),
         }
     }
 }
 
 pub trait TokenProvider<H: Http> {
     fn token(&self, http: &H, repository: &str) -> Result<(String, AuthSource)>;
+}
+
+#[derive(Default)]
+pub struct TokenCache {
+    entries: Mutex<std::collections::HashMap<String, CachedToken>>,
+}
+
+#[derive(Clone)]
+struct CachedToken {
+    token: String,
+    source: AuthSource,
+    api_base: String,
+    git_host: String,
+    expires_at: Option<u64>,
+}
+
+impl TokenCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn resolve<H: Http>(
+        &self,
+        config: &AuthConfig,
+        http: &H,
+        repository: &str,
+    ) -> Result<ResolvedToken> {
+        let now = SystemClock.now_unix();
+        if let Some(cached) = self.fresh(repository, now) {
+            return Ok(ResolvedToken {
+                token: cached.token,
+                source: cached.source,
+                api_base: cached.api_base,
+                git_host: cached.git_host,
+                expires_at: cached.expires_at,
+            });
+        }
+        let resolved = resolve_token_with_details(config, http, repository)?;
+        self.insert(repository, &resolved);
+        Ok(resolved)
+    }
+
+    fn fresh(&self, repository: &str, now: u64) -> Option<CachedToken> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = entries.get(repository)?;
+        let fresh = cached.expires_at.is_none_or(|expires_at| {
+            expires_at > now.saturating_add(INSTALLATION_TOKEN_REFRESH_MARGIN_SECS)
+        });
+        fresh.then(|| cached.clone())
+    }
+
+    fn insert(&self, repository: &str, resolved: &ResolvedToken) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.insert(
+            repository.to_string(),
+            CachedToken {
+                token: resolved.token.clone(),
+                source: resolved.source.clone(),
+                api_base: resolved.api_base.clone(),
+                git_host: resolved.git_host.clone(),
+                expires_at: resolved.expires_at,
+            },
+        );
+    }
 }
 
 impl<H: Http> TokenProvider<H> for AuthConfig {
@@ -118,6 +194,8 @@ pub struct ResolvedToken {
     pub token: String,
     pub source: AuthSource,
     pub api_base: String,
+    pub git_host: String,
+    pub expires_at: Option<u64>,
 }
 
 pub fn resolve_token<H: Http>(
@@ -141,6 +219,8 @@ pub fn resolve_token_with_details<H: Http>(
             token,
             source: AuthSource::ExplicitToken,
             api_base: config.api_base.clone(),
+            git_host: config.git_host.clone(),
+            expires_at: None,
         });
     }
     if config.use_github_token {
@@ -149,6 +229,8 @@ pub fn resolve_token_with_details<H: Http>(
                 token,
                 source: AuthSource::GithubToken,
                 api_base: config.api_base.clone(),
+                git_host: config.git_host.clone(),
+                expires_at: None,
             });
         }
         return Err(GithubError::new(
@@ -157,13 +239,21 @@ pub fn resolve_token_with_details<H: Http>(
     }
     let mut last_error = None;
     if let (Some(app_id), Some(private_key)) = (&config.app_id, &config.app_private_key) {
-        match github_app_installation_token(http, app_id, private_key, repository, &config.api_base)
-        {
-            Ok(token) => {
+        match github_app_installation_token(
+            http,
+            app_id,
+            private_key,
+            repository,
+            None,
+            &config.api_base,
+        ) {
+            Ok((token, expires_at)) => {
                 return Ok(ResolvedToken {
                     token,
                     source: AuthSource::GithubApp,
                     api_base: config.api_base.clone(),
+                    git_host: config.git_host.clone(),
+                    expires_at: Some(expires_at),
                 });
             }
             Err(error) => last_error = Some(error),
@@ -178,6 +268,8 @@ pub fn resolve_token_with_details<H: Http>(
                     token,
                     source: AuthSource::ActionsOidc,
                     api_base: config.api_base.clone(),
+                    git_host: config.git_host.clone(),
+                    expires_at: None,
                 });
             }
             Err(error) => last_error = Some(error),
@@ -188,6 +280,8 @@ pub fn resolve_token_with_details<H: Http>(
             token,
             source: AuthSource::GithubToken,
             api_base: config.api_base.clone(),
+            git_host: config.git_host.clone(),
+            expires_at: None,
         });
     }
     Err(last_error.unwrap_or_else(|| {
@@ -295,13 +389,14 @@ pub fn create_github_app_jwt_with_key(app_id: &str, private_key: &str, now: u64)
     Ok(format!("{signing_input}.{}", encode(&signature)))
 }
 
-fn github_app_installation_token<H: Http>(
+pub(crate) fn github_app_installation_token<H: Http>(
     http: &H,
     app_id: &str,
     private_key: &str,
     repository: &str,
+    repository_id: Option<u64>,
     api_base: &str,
-) -> Result<String> {
+) -> Result<(String, u64)> {
     let jwt = create_github_app_jwt_with_key(app_id, private_key, now_seconds())?;
     let installation = http.send(&HttpRequest {
         method: "GET",
@@ -313,15 +408,16 @@ fn github_app_installation_token<H: Http>(
         body: None,
     })?;
     if installation.status == 404 {
-        return Err(GithubError::new(format!(
-            "GitHub App 未安装到 {repository}。"
-        )));
+        return Err(
+            GithubError::new(format!("GitHub App 未安装到 {repository}。")).with_status(404),
+        );
     }
     if installation.status != 200 {
         return Err(GithubError::new(format!(
             "查询 GitHub App installation 失败：HTTP {}",
             installation.status
-        )));
+        ))
+        .with_status(installation.status));
     }
     let value: Value = serde_json::from_slice(&installation.body)
         .map_err(|err| GithubError::new(format!("installation 响应无法解析：{err}")))?;
@@ -329,6 +425,9 @@ fn github_app_installation_token<H: Http>(
         .get("id")
         .and_then(Value::as_u64)
         .ok_or_else(|| GithubError::new("GitHub App installation 响应缺少 id。"))?;
+    let payload = repository_id.map_or_else(|| json!({}), |id| json!({"repository_ids": [id]}));
+    let body = serde_json::to_vec(&payload)
+        .map_err(|err| GithubError::new(format!("无法编码 installation token 请求：{err}")))?;
     let token_response = http.send(&HttpRequest {
         method: "POST",
         url: &format!(
@@ -336,22 +435,29 @@ fn github_app_installation_token<H: Http>(
             api_base.trim_end_matches('/')
         ),
         token: &jwt,
-        body: Some(b"{}"),
+        body: Some(&body),
     })?;
-    if token_response.status != 201 {
+    if !(200..300).contains(&token_response.status) {
         return Err(GithubError::new(format!(
             "获取 GitHub App installation token 失败：HTTP {}",
             token_response.status
-        )));
+        ))
+        .with_status(token_response.status));
     }
     let value: Value = serde_json::from_slice(&token_response.body)
         .map_err(|err| GithubError::new(format!("installation token 响应无法解析：{err}")))?;
-    value
+    let token = value
         .get("token")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
         .map(ToOwned::to_owned)
-        .ok_or_else(|| GithubError::new("GitHub App 没有返回 installation token。"))
+        .ok_or_else(|| GithubError::new("GitHub App 没有返回 installation token。"))?;
+    let expires_at = value
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339)
+        .unwrap_or_else(|| now_seconds().saturating_add(3600));
+    Ok((token, expires_at))
 }
 
 pub fn verify_github_actions_oidc(
@@ -685,6 +791,12 @@ fn now_seconds() -> u64 {
         .as_secs()
 }
 
+fn parse_rfc3339(value: &str) -> Option<u64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .and_then(|date| u64::try_from(date.timestamp()).ok())
+}
+
 fn json_error(err: serde_json::Error) -> GithubError {
     GithubError::new(format!("JSON 编码失败：{err}"))
 }
@@ -891,6 +1003,7 @@ D5Jggqs2Ses7KNyeUyW+fQhblprCo/TQwTOvqBMOzKOyTIdu1GHm
             oidc_audience: "blora-agent".into(),
             use_github_token: true,
             api_base: "https://api.github.com".into(),
+            git_host: "github.com".into(),
         };
         let resolved = resolve_token_with_details(&explicit, &JwksHttp, "acme/app").unwrap();
         assert_eq!(resolved.source, AuthSource::GithubToken);
@@ -964,5 +1077,33 @@ D5Jggqs2Ses7KNyeUyW+fQhblprCo/TQwTOvqBMOzKOyTIdu1GHm
     fn parses_pem_and_builds_app_jwt_header() {
         let _ = FakeHttp;
         assert_eq!(encode_component("a b"), "a%20b");
+    }
+
+    #[test]
+    fn token_cache_reuses_fresh_resolutions() {
+        struct CountingHttp;
+
+        impl Http for CountingHttp {
+            fn send(&self, _request: &HttpRequest<'_>) -> Result<crate::http::HttpResponse> {
+                Err(GithubError::new("unexpected network call"))
+            }
+        }
+
+        let config = AuthConfig {
+            explicit_token: Some("explicit-token".into()),
+            github_token: None,
+            app_id: None,
+            app_private_key: None,
+            oidc_exchange_url: None,
+            oidc_audience: "blora-agent".into(),
+            use_github_token: false,
+            api_base: "https://api.github.com".into(),
+            git_host: "github.com".into(),
+        };
+        let cache = TokenCache::new();
+        let first = cache.resolve(&config, &CountingHttp, "acme/app").unwrap();
+        let second = cache.resolve(&config, &CountingHttp, "acme/app").unwrap();
+        assert_eq!(first.token, "explicit-token");
+        assert_eq!(second.token, "explicit-token");
     }
 }

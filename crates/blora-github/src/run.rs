@@ -57,6 +57,7 @@ pub struct Config {
     pub max_turns: u32,
     pub dry_run: bool,
     pub api_base: String,
+    pub git_host: String,
     pub attachment_dir: PathBuf,
     pub session_export_path: Option<PathBuf>,
     pub workspace: PathBuf,
@@ -83,6 +84,7 @@ impl Config {
             max_turns: 24,
             dry_run: false,
             api_base: "https://api.github.com".into(),
+            git_host: "github.com".into(),
             attachment_dir: std::env::temp_dir().join("blora-attachments"),
             session_export_path: None,
             workspace: PathBuf::from("."),
@@ -187,6 +189,7 @@ mod tests {
 
         fn checkout_fork(
             &self,
+            _git_host: &str,
             fork_full_name: &str,
             remote_branch: &str,
             local_branch: &str,
@@ -221,7 +224,7 @@ mod tests {
             Ok(true)
         }
 
-        fn push(&self, full_name: &str, branch: &str, _token: &str) -> Result<()> {
+        fn push(&self, _git_host: &str, full_name: &str, branch: &str, _token: &str) -> Result<()> {
             let mut world = self.world.borrow_mut();
             if world.fail_push {
                 return Err(GithubError::new("推送被拒绝"));

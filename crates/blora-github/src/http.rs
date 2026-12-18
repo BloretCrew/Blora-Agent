@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ureq::OrAnyStatus;
 
@@ -21,6 +21,27 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+/// Time and cancellation hooks for the retry loop. The production value uses
+/// the system clock and a real sleep; tests and interactive callers can inject
+/// a fast, cancellable implementation.
+pub trait RetryRuntime {
+    fn now_unix(&self) -> u64;
+    fn sleep(&self, duration: Duration) -> Result<()>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemRetryRuntime;
+
+impl RetryRuntime for SystemRetryRuntime {
+    fn now_unix(&self) -> u64 {
+        SystemClock.now_unix()
+    }
+
+    fn sleep(&self, duration: Duration) -> Result<()> {
+        SystemClock.sleep(duration)
+    }
+}
+
 impl HttpResponse {
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -28,6 +49,27 @@ impl HttpResponse {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+}
+
+pub trait Clock {
+    fn now_unix(&self) -> u64;
+    fn sleep(&self, duration: Duration) -> Result<()>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_unix(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs())
+    }
+
+    fn sleep(&self, duration: Duration) -> Result<()> {
+        std::thread::sleep(duration);
+        Ok(())
     }
 }
 

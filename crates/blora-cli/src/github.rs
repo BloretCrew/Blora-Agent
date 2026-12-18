@@ -7,8 +7,8 @@ use clap::Subcommand;
 
 use blora_github::{
     AgentDriver, AgentRequest, AgentResponse, AuthConfig, CommandRepo, Config, DEFAULT_MENTIONS,
-    GithubApi, Status, UreqHttp, WorkflowOptions, execute, install_instructions, install_workflow,
-    resolve_token, resolve_token_with_details,
+    GithubApi, Status, TokenCache, UreqHttp, WorkflowOptions, execute, install_instructions,
+    install_workflow,
 };
 use blora_runtime::{CancelToken, PermissionMode, RunOptions, Runtime, RuntimeConfig};
 use blora_session::TranscriptItem;
@@ -210,11 +210,14 @@ pub fn run(
 
     let auth = AuthConfig::from_env();
     config.api_base = auth.api_base.clone();
+    config.git_host = auth.git_host.clone();
     if config.token.is_none() && !config.dry_run {
         if let Some(repository) = config.repository.as_deref() {
-            let resolved = resolve_token_with_details(&auth, &UreqHttp, repository)?;
+            let cache = TokenCache::new();
+            let resolved = cache.resolve(&auth, &UreqHttp, repository)?;
             config.token = Some(resolved.token);
             config.api_base = resolved.api_base;
+            config.git_host = resolved.git_host;
         }
     }
 
@@ -251,9 +254,11 @@ pub fn doctor(
         .or_else(|| env_nonempty("GITHUB_REPOSITORY"))
         .ok_or("需要 --repository owner/name，或设置 GITHUB_REPOSITORY。")?;
     let auth = AuthConfig::from_env();
-    let resolved = resolve_token(&auth, &UreqHttp, &repository)?;
+    let cache = TokenCache::new();
+    let resolved = cache.resolve(&auth, &UreqHttp, &repository)?;
     let workspace = workspace.unwrap_or(std::env::current_dir()?);
     let workflow = workspace.join(".github/workflows/blora.yml");
+    let token_details = describe_token(&resolved.token);
     let repository_check = match repository.split_once('/') {
         Some((owner, repo)) if !owner.is_empty() && !repo.is_empty() && !repo.contains('/') => {
             let api = GithubApi::new(&UreqHttp, &resolved.token, &resolved.api_base);
@@ -279,6 +284,11 @@ pub fn doctor(
     println!("GitHub repository: {repository}");
     println!("Authentication: {}", resolved.source.label());
     println!("API base: {}", resolved.api_base);
+    println!("Git host: {}", resolved.git_host);
+    println!("Token: {token_details}");
+    if let Some(expires_at) = resolved.expires_at {
+        println!("Token expires at: {expires_at}");
+    }
     println!("Repository check: {repository_check}");
     println!(
         "Workflow: {}",
@@ -291,8 +301,21 @@ pub fn doctor(
             )
         }
     );
-    println!("Token: present");
     Ok(())
+}
+
+fn describe_token(token: &str) -> String {
+    if token.starts_with("ghs_") {
+        "present (GitHub App installation token)".into()
+    } else if token.starts_with("ghp_") || token.starts_with("github_pat_") {
+        "present (GitHub personal access token)".into()
+    } else if token.starts_with("gho_") {
+        "present (GitHub OAuth token)".into()
+    } else if token.starts_with("ghu_") {
+        "present (GitHub user-to-server token)".into()
+    } else {
+        "present".into()
+    }
 }
 
 fn blora_github_mentions(raw: &str) -> Vec<String> {
