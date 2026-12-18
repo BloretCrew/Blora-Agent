@@ -85,6 +85,13 @@ where
     .await
     .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())?;
+    let interrupted_recovery_runtime = runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        interrupted_recovery_runtime.recover_interrupted_run_requests()
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let tick_runtime = runtime.clone();
     let pump = tokio::spawn(async move {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-use super::assets::{THINKING_ORBS_ENGINE, THINKING_ORBS_HOST, resolve_vendor};
+use super::assets::resolve_vendor;
 use super::*;
 use std::time::Instant;
 use tower::ServiceExt;
@@ -1332,7 +1332,11 @@ async fn daemon_projection_marks_interrupted_ledger_run_without_rewriting_events
     assert_eq!(answer_status, 409, "{answer_body}");
     assert!(answer_body.contains("interrupted question cannot be answered"));
     let web_json = to_json(&h.state, &session_id).unwrap_or_else(|err| panic!("{}", err.0));
-    assert_eq!(web_json.run_status.as_deref(), Some("completed"));
+    assert_eq!(web_json.run_status.as_deref(), Some("interrupted"));
+    assert_eq!(
+        web_json.interrupted_request_id.as_deref(),
+        Some("recover-req")
+    );
     assert!(h.state.runtime.last_sequence(&session_id).unwrap() > 0);
 
     let (status, _, created) = h
@@ -5096,8 +5100,6 @@ async fn http_serves_css_and_sessions() {
             && rows.iter().all(|row| row.get("transcript").is_none())
     }));
     assert_eq!(contents, "hello");
-    assert!(THINKING_ORBS_ENGINE.contains("resolvePreset"));
-    assert!(THINKING_ORBS_HOST.contains("attachThinkingOrb"));
 }
 
 #[test]

@@ -10,69 +10,89 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
-const APP_JS: &str = include_str!("../../../web/app.js");
-const ONBOARDING_JS: &str = include_str!("../../../web/onboarding.js");
-const IMAGINE_JS: &str = include_str!("../../../web/imagine.js");
-const APP_CSS: &str = include_str!("../../../web/app.css");
-const LIQUID_CSS: &str = include_str!("../../../web/liquid.css");
-const LIQUID_JS: &str = include_str!("../../../web/liquid.js");
-const MOBILE_CSS: &str = include_str!("../../../web/mobile.css");
-const MOBILE_JS: &str = include_str!("../../../web/mobile.js");
-const RIGHT_PANEL_JS: &str = include_str!("../../../web/right-panel.js");
-pub(super) const THINKING_ORBS_ENGINE: &str =
-    include_str!("../../../web/vendor/thinking-orbs.engine.js");
-pub(super) const THINKING_ORBS_HOST: &str = include_str!("../../../web/thinking-orbs-host.js");
+const BLORA_AGENT_JS: &str = include_str!("../../../web/blora-agent.js");
+const BLORA_AGENT_WATCH_JS: &str = include_str!("../../../web/blora-agent-watch.js");
+const BLORA_AGENT_CSS: &str = include_str!("../../../web/blora-agent.css");
+const BLORA_AGENT_WATCH_CSS: &str = include_str!("../../../web/blora-agent-watch.css");
+const BA_RIGHT_PANEL_JS: &str = include_str!("../../../web/ba-right-panel.js");
+const BLORA_LOCAL_ADAPTER_JS: &str = include_str!("../../../web/blora-local-adapter.js");
+const DOM_JS: &str = include_str!("../../../web/dom.js");
+const I18N_JS: &str = include_str!("../../../web/i18n.js");
+const BLORA_DIALOG_JS: &str = include_str!("../../../web/blora-dialog.js");
+const BLORA_FOUNDATION_JS: &str = include_str!("../../../web/blora-foundation.js");
+const BLORA_SELECT_ICONS_JS: &str = include_str!("../../../web/blora-select-icons.js");
+const THEMES_CSS: &str = include_str!("../../../web/themes.css");
+const LIQUID_GLASS_CSS: &str = include_str!("../../../web/liquid-glass.css");
+const VENDOR_MARKED_JS: &str = include_str!("../../../web/vendor/marked.min.js");
+const VENDOR_FLUENT_ICONS_JS: &str = include_str!("../../../web/vendor/fluent-icons.js");
+const VENDOR_FLUENT_ICONS_CSS: &str = include_str!("../../../web/vendor/fluent-icons.css");
 
 pub(super) async fn index(headers: HeaderMap) -> Response {
     static_response(&headers, "text/html; charset=utf-8", INDEX_HTML)
 }
 
-pub(super) async fn web_access_js(headers: HeaderMap) -> Response {
-    js_with_headers(&headers, include_str!("../../../web/web-access.js"))
+pub(super) async fn blora_agent_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BLORA_AGENT_JS)
 }
 
-pub(super) async fn app_js(headers: HeaderMap) -> Response {
-    js_with_headers(&headers, APP_JS)
+pub(super) async fn blora_agent_watch_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BLORA_AGENT_WATCH_JS)
 }
 
-pub(super) async fn onboarding_js(headers: HeaderMap) -> Response {
-    js_with_headers(&headers, ONBOARDING_JS)
+pub(super) async fn blora_agent_css(headers: HeaderMap) -> Response {
+    css_with_headers(&headers, BLORA_AGENT_CSS)
 }
 
-pub(super) async fn imagine_js(headers: HeaderMap) -> Response {
-    js_with_headers(&headers, IMAGINE_JS)
+pub(super) async fn blora_agent_watch_css(headers: HeaderMap) -> Response {
+    css_with_headers(&headers, BLORA_AGENT_WATCH_CSS)
 }
 
-pub(super) async fn app_css(headers: HeaderMap) -> Response {
-    css_with_headers(&headers, APP_CSS)
+pub(super) async fn ba_right_panel_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BA_RIGHT_PANEL_JS)
 }
 
-pub(super) async fn liquid_css(headers: HeaderMap) -> Response {
-    css_with_headers(&headers, LIQUID_CSS)
+pub(super) async fn blora_local_adapter_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BLORA_LOCAL_ADAPTER_JS)
 }
 
-pub(super) async fn liquid_js(headers: HeaderMap) -> Response {
-    js_with_headers(&headers, LIQUID_JS)
+pub(super) async fn dom_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, DOM_JS)
 }
 
-pub(super) async fn mobile_css(headers: HeaderMap) -> Response {
-    css_with_headers(&headers, MOBILE_CSS)
+pub(super) async fn i18n_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, I18N_JS)
 }
 
-pub(super) async fn mobile_js(headers: HeaderMap) -> Response {
-    js_with_headers(&headers, MOBILE_JS)
+pub(super) async fn blora_dialog_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BLORA_DIALOG_JS)
 }
 
-pub(super) async fn right_panel_js(headers: HeaderMap) -> Response {
-    js_with_headers(&headers, RIGHT_PANEL_JS)
+pub(super) async fn blora_foundation_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BLORA_FOUNDATION_JS)
 }
 
-pub(super) async fn thinking_orbs_engine(headers: HeaderMap) -> Response {
-    js_with_headers(&headers, THINKING_ORBS_ENGINE)
+pub(super) async fn blora_select_icons_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BLORA_SELECT_ICONS_JS)
 }
 
-pub(super) async fn thinking_orbs_host(headers: HeaderMap) -> Response {
-    js_with_headers(&headers, THINKING_ORBS_HOST)
+pub(super) async fn themes_css(headers: HeaderMap) -> Response {
+    css_with_headers(&headers, THEMES_CSS)
+}
+
+pub(super) async fn liquid_glass_css(headers: HeaderMap) -> Response {
+    css_with_headers(&headers, LIQUID_GLASS_CSS)
+}
+
+pub(super) async fn vendor_marked_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, VENDOR_MARKED_JS)
+}
+
+pub(super) async fn vendor_fluent_icons_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, VENDOR_FLUENT_ICONS_JS)
+}
+
+pub(super) async fn vendor_fluent_icons_css(headers: HeaderMap) -> Response {
+    css_with_headers(&headers, VENDOR_FLUENT_ICONS_CSS)
 }
 
 pub(super) async fn vendor_asset(headers: HeaderMap, AxumPath(path): AxumPath<String>) -> Response {
@@ -210,15 +230,6 @@ pub(super) fn css_with_headers(request_headers: &HeaderMap, body: &'static str) 
 
 pub(super) fn js_with_headers(request_headers: &HeaderMap, body: &'static str) -> Response {
     static_response(request_headers, "text/javascript; charset=utf-8", body)
-}
-
-pub(crate) fn js(body: &'static str) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/javascript; charset=utf-8"),
-    );
-    (headers, body).into_response()
 }
 
 #[cfg(test)]

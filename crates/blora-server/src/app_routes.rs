@@ -22,22 +22,33 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         )
         .route("/daemon/status", get(daemon_api::status))
         .route("/daemon/stop", post(daemon_api::stop))
-        .route("/", get(assets::index))
-        .route("/app.js", get(assets::app_js))
-        .route("/web-access.js", get(assets::web_access_js))
-        .route("/imagine.js", get(assets::imagine_js))
-        .route("/app.css", get(assets::app_css))
-        .route("/liquid.css", get(assets::liquid_css))
-        .route("/liquid.js", get(assets::liquid_js))
-        .route("/mobile.css", get(assets::mobile_css))
-        .route("/mobile.js", get(assets::mobile_js))
-        .route("/right-panel.js", get(assets::right_panel_js))
-        .route("/thinking-orbs-host.js", get(assets::thinking_orbs_host))
-        .route(
-            "/vendor/thinking-orbs.engine.js",
-            get(assets::thinking_orbs_engine),
-        )
         .route("/vendor/{*path}", get(assets::vendor_asset))
+        .route("/", get(assets::index))
+        .route("/blora-agent.js", get(assets::blora_agent_js))
+        .route("/blora-agent-watch.js", get(assets::blora_agent_watch_js))
+        .route("/blora-agent.css", get(assets::blora_agent_css))
+        .route("/blora-agent-watch.css", get(assets::blora_agent_watch_css))
+        .route("/ba-right-panel.js", get(assets::ba_right_panel_js))
+        .route(
+            "/blora-local-adapter.js",
+            get(assets::blora_local_adapter_js),
+        )
+        .route("/dom.js", get(assets::dom_js))
+        .route("/i18n.js", get(assets::i18n_js))
+        .route("/blora-dialog.js", get(assets::blora_dialog_js))
+        .route("/blora-foundation.js", get(assets::blora_foundation_js))
+        .route("/blora-select-icons.js", get(assets::blora_select_icons_js))
+        .route("/themes.css", get(assets::themes_css))
+        .route("/liquid-glass.css", get(assets::liquid_glass_css))
+        .route("/vendor/marked.min.js", get(assets::vendor_marked_js))
+        .route(
+            "/vendor/fluent-icons.js",
+            get(assets::vendor_fluent_icons_js),
+        )
+        .route(
+            "/vendor/fluent-icons.css",
+            get(assets::vendor_fluent_icons_css),
+        )
         .route("/brand/avatar.jpg", get(assets::favicon))
         .route("/favicon.ico", get(assets::favicon))
         .route("/auth/start", get(auth_api::passport_start))
@@ -51,7 +62,6 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
             "/api/auth/device/cancel",
             post(auth_api::passport_device_cancel),
         )
-        .route("/onboarding.js", get(assets::onboarding_js))
         .route("/auth/callback", get(auth_api::passport_callback))
         .route("/api/auth/me", get(auth_api::auth_me))
         .route("/api/auth/logout", post(auth_api::auth_logout))

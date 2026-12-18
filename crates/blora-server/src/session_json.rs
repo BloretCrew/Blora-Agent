@@ -190,11 +190,12 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
     let session = projection
         .session
         .ok_or_else(|| ApiError("session missing".to_owned()))?;
-    let requests = state
-        .daemon_mode
-        .then(|| state.runtime.list_run_requests(id))
-        .transpose()
-        .map_err(ApiError::from)?;
+    let requests = Some(
+        state
+            .runtime
+            .list_run_requests(id)
+            .map_err(ApiError::from)?,
+    );
     let latest_request = requests.as_ref().and_then(|items| items.last());
     let interrupted_request_id = if let Some(requests) = requests.as_ref() {
         let latest_unassociated = latest_request

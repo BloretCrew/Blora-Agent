@@ -2,23 +2,10 @@
 // Copyright (C) 2026 Blora Agent contributors
 
 use super::*;
-use crate::assets::js;
 use axum::routing::{get, post};
 
 pub(super) fn build() -> Router<AppState> {
     Router::new()
-        .route(
-            "/dialogs.js",
-            get(|| async { js(include_str!("../../../../web/dialogs.js")) }),
-        )
-        .route(
-            "/workbench.js",
-            get(|| async { js(include_str!("../../../../web/workbench.js")) }),
-        )
-        .route(
-            "/commands.js",
-            get(|| async { js(include_str!("../../../../web/commands.js")) }),
-        )
         .merge(workspace::routes())
         .route("/api/harnesses", get(harnesses::harnesses))
         .route(
