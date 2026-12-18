@@ -28,8 +28,19 @@ pub fn execute<H: Http, R: Repo, A: AgentDriver>(
             event_name: config.event_name.clone(),
             repository: config.repository.clone(),
             actor: config.actor.clone(),
+            delivery_id: config.delivery_id.clone(),
         },
     )?;
+    if is_ignored_bot(&event, &config.ignored_bots) {
+        return Ok(report(
+            Status::Skipped,
+            "忽略 Blora 或配置忽略的机器人评论，避免循环触发。",
+            "",
+            None,
+            None,
+            false,
+        ));
+    }
     if event.is_comment() && mention::find_mention(&event.comment_body, &config.mentions).is_none()
     {
         return Ok(report(
@@ -52,6 +63,9 @@ pub fn execute<H: Http, R: Repo, A: AgentDriver>(
         publish(&api, &event, token, &message);
         return Ok(failed(&message));
     }
+    if let Some(message) = duplicate_comment(&api, &event, &config.run_id)? {
+        return Ok(report(Status::Skipped, &message, "", None, None, false));
+    }
     let _eyes = watch_reaction(&api, &event);
     match work(config, http, repo, agent, &api, &event, &trigger, token) {
         Ok(report) => Ok(report),
@@ -61,6 +75,34 @@ pub fn execute<H: Http, R: Repo, A: AgentDriver>(
             Ok(failed(&message))
         }
     }
+}
+
+fn is_ignored_bot(event: &ParsedEvent, ignored: &[String]) -> bool {
+    if !event.is_comment() {
+        return false;
+    }
+    event.comment_author.as_deref().is_some_and(|author| {
+        ignored
+            .iter()
+            .any(|bot| author.eq_ignore_ascii_case(bot.trim()))
+    })
+}
+
+fn duplicate_comment<H: Http>(
+    api: &GithubApi<'_, H>,
+    event: &ParsedEvent,
+    run_id: &str,
+) -> Result<Option<String>> {
+    let Some(number) = event.number else {
+        return Ok(None);
+    };
+    let marker = crate::prompt::dedup_marker(event, run_id);
+    if api.comment_contains(&event.owner, &event.repo, number, &marker)? {
+        return Ok(Some(
+            "这条评论已经处理过（找到 Blora 触发标记），已跳过重复运行。".into(),
+        ));
+    }
+    Ok(None)
 }
 
 fn dry_run<H: Http>(
@@ -126,6 +168,7 @@ fn work<H: Http, R: Repo, A: AgentDriver>(
         &config.run_id,
         pr_number,
     );
+    let comment = prompt::append_dedup_marker(&comment, event, &config.run_id);
     let comment = prompt::redact(&comment, token);
     publish(api, event, token, &comment);
     if event.is_repo_automation() {

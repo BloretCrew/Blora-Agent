@@ -46,6 +46,8 @@ pub struct Config {
     pub repository: Option<String>,
     pub actor: Option<String>,
     pub run_id: String,
+    pub delivery_id: Option<String>,
+    pub ignored_bots: Vec<String>,
     pub token: Option<String>,
     pub mentions: Vec<String>,
     pub prompt_override: Option<String>,
@@ -70,6 +72,8 @@ impl Config {
             repository: None,
             actor: None,
             run_id: "100".into(),
+            delivery_id: None,
+            ignored_bots: vec!["blora-agent[bot]".into()],
             token: Some("token-for-tests".into()),
             mentions: mention::parse_mention_list(DEFAULT_MENTIONS),
             prompt_override: None,
@@ -238,6 +242,7 @@ mod tests {
         pull_base: String,
         existing_prs: String,
         existing_issue_prs: String,
+        repeated_comment_marker: String,
     }
 
     impl Http for FakeHttp {
@@ -253,9 +258,17 @@ mod tests {
             } else if url.ends_with("/repos/acme/app") {
                 br#"{"default_branch":"main"}"#.to_vec()
             } else if url.contains("/issues/4/comments") && request.method == "GET" {
-                r#"[{"id":11,"body":"/blora 只解释","user":{"login":"alice"},"created_at":"2026-09-26"}]"#
-                    .as_bytes()
-                    .to_vec()
+                if self.repeated_comment_marker.is_empty() {
+                    r#"[{"id":11,"body":"/blora 只解释","user":{"login":"alice"},"created_at":"2026-09-26"}]"#
+                        .as_bytes()
+                        .to_vec()
+                } else {
+                    format!(
+                        r#"[{{"id":20,"body":"previous reply {}","user":{{"login":"blora-agent[bot]"}}}}]"#,
+                        self.repeated_comment_marker
+                    )
+                    .into_bytes()
+                }
             } else if url.ends_with("/issues/4") && request.method == "GET" {
                 r#"{"title":"登录失败","body":"无法登录","state":"open","user":{"login":"bob"},"created_at":"2026-09-26"}"#
                     .as_bytes()
@@ -404,6 +417,7 @@ mod tests {
             pull_base: "acme/app".into(),
             existing_prs: "[]".into(),
             existing_issue_prs: "[]".into(),
+            repeated_comment_marker: String::new(),
         }
     }
 
@@ -536,6 +550,66 @@ mod tests {
                 .iter()
                 .all(|(method, url)| !(method == "POST" && url.ends_with("/pulls")))
         );
+    }
+
+    #[test]
+    fn repeated_comment_is_skipped_using_the_dedup_marker() {
+        let mut api = http();
+        api.repeated_comment_marker = "<!-- blora-trigger:comment:11 -->".into();
+        let mut config = Config::new(issue_event("@blora 请修好登录"));
+        config.attachment_dir =
+            std::env::temp_dir().join(format!("blora-attachments-test-{}", std::process::id()));
+        let world = world();
+        let prompts = Rc::new(RefCell::new(Vec::new()));
+        let repo = FakeRepo {
+            world: Rc::clone(&world),
+        };
+        let agent = FakeAgent {
+            world: Rc::clone(&world),
+            text: "不应执行".into(),
+            dirty: false,
+            switch_to: None,
+            prompts: Rc::clone(&prompts),
+        };
+        let report = execute(&config, &api, &repo, &agent).unwrap();
+        assert_eq!(report.status, Status::Skipped);
+        assert!(report.detail.contains("已经处理过"));
+        assert!(prompts.borrow().is_empty());
+    }
+
+    #[test]
+    fn ignored_bot_comment_is_skipped_before_github_calls() {
+        let mut event = issue_event("/blora 修好");
+        event["payload"]["comment"]["user"] = serde_json::json!({"login": "blora-agent[bot]"});
+        let mut config = Config::new(event);
+        config.attachment_dir =
+            std::env::temp_dir().join(format!("blora-attachments-test-{}", std::process::id()));
+        let http = http();
+        let world = world();
+        let prompts = Rc::new(RefCell::new(Vec::new()));
+        let repo = FakeRepo {
+            world: Rc::clone(&world),
+        };
+        let agent = FakeAgent {
+            world: Rc::clone(&world),
+            text: "不应执行".into(),
+            dirty: false,
+            switch_to: None,
+            prompts: Rc::clone(&prompts),
+        };
+        let report = execute(&config, &http, &repo, &agent).unwrap();
+        assert_eq!(report.status, Status::Skipped);
+        assert!(report.detail.contains("忽略"));
+        assert!(http.calls.borrow().is_empty());
+        assert!(prompts.borrow().is_empty());
+    }
+
+    #[test]
+    fn non_blora_bot_can_still_trigger_when_not_ignored() {
+        let mut event = issue_event("/blora 检查依赖");
+        event["payload"]["comment"]["user"] = serde_json::json!({"login": "dependabot[bot]"});
+        let report = run_case(event, "检查完成", false, None, http()).report;
+        assert_eq!(report.status, Status::Completed);
     }
 
     #[test]

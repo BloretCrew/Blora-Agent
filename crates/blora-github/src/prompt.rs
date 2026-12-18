@@ -264,6 +264,43 @@ pub fn assemble_comment_with_pr(
 }
 
 #[must_use]
+pub fn trigger_marker(event: &ParsedEvent, run_id: &str) -> String {
+    let scope = if let Some(comment_id) = event.comment_id {
+        format!("comment:{comment_id}")
+    } else if let Some(number) = event.number {
+        format!("number:{number}")
+    } else {
+        format!("run:{run_id}")
+    };
+    format!("<!-- blora-trigger:{scope} -->")
+}
+
+#[must_use]
+pub fn dedup_marker(event: &ParsedEvent, run_id: &str) -> String {
+    if let Some(delivery) = event
+        .delivery_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|delivery| !delivery.is_empty())
+    {
+        use ring::digest::{SHA256, digest};
+        let digest = digest(&SHA256, delivery.as_bytes());
+        let mut out = String::from("<!-- blora-delivery:");
+        for byte in &digest.as_ref()[..8] {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out.push_str(" -->");
+        return out;
+    }
+    trigger_marker(event, run_id)
+}
+
+#[must_use]
+pub fn append_dedup_marker(comment: &str, event: &ParsedEvent, run_id: &str) -> String {
+    format!("{}\n\n{}", comment.trim_end(), dedup_marker(event, run_id))
+}
+
+#[must_use]
 pub fn one_line(text: &str, max_chars: usize) -> String {
     let line = text
         .lines()

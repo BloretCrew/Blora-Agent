@@ -8,6 +8,8 @@ use crate::event::ParsedEvent;
 use crate::http::Http;
 use crate::prompt;
 
+const MAX_ANNOTATION: usize = 60_000;
+
 pub(super) fn ensure_permission<H: Http>(
     api: &GithubApi<'_, H>,
     event: &ParsedEvent,
@@ -58,7 +60,34 @@ pub(super) fn publish<H: Http>(
             "评论没有发到 GitHub：{}",
             prompt::redact(&err.message, token)
         );
+        append_step_summary(&format!(
+            "Blora 评论发布失败，以下是未能发布的正文：\n\n{body}"
+        ));
+    } else if body.contains("Pull Request:") {
+        append_step_summary(&format!("Blora 本次运行结果：\n\n{body}"));
     }
+}
+
+fn append_step_summary(content: &str) {
+    let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") else {
+        return;
+    };
+    let excerpt: String = content
+        .chars()
+        .rev()
+        .take(MAX_ANNOTATION)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(summary)
+        .and_then(|mut file| {
+            use std::io::Write;
+            writeln!(file, "{excerpt}")
+        });
 }
 
 pub(super) struct Eyes<'a, H: Http> {

@@ -12,6 +12,7 @@ pub struct ParseHint {
     pub event_name: Option<String>,
     pub repository: Option<String>,
     pub actor: Option<String>,
+    pub delivery_id: Option<String>,
 }
 
 /// Normalized GitHub event. The payload is context; it does not choose the outcome.
@@ -24,7 +25,9 @@ pub struct ParsedEvent {
     pub number: Option<u64>,
     pub is_pull_request: bool,
     pub comment_id: Option<u64>,
+    pub comment_author: Option<String>,
     pub comment_body: String,
+    pub delivery_id: Option<String>,
     pub review: Option<ReviewAnchor>,
     pub issue_title: String,
     pub issue_body: String,
@@ -109,6 +112,7 @@ pub fn parse(raw: &Value, hint: &ParseHint) -> Result<ParsedEvent> {
         .unwrap_or("")
         .to_string();
     let comment_id = comment.and_then(|c| json_u64(c.get("id")));
+    let comment_author = login(comment.and_then(|comment| comment.get("user")));
     let review = review_anchor(&name, comment);
     let (number, is_pull_request, issue_title, issue_body) = locate(&name, &payload);
     Ok(ParsedEvent {
@@ -119,7 +123,9 @@ pub fn parse(raw: &Value, hint: &ParseHint) -> Result<ParsedEvent> {
         number,
         is_pull_request,
         comment_id,
+        comment_author,
         comment_body,
+        delivery_id: hint.delivery_id.clone(),
         review,
         issue_title,
         issue_body,

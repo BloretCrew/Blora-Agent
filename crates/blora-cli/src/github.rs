@@ -140,6 +140,11 @@ pub fn run(
     config.repository = env_nonempty("GITHUB_REPOSITORY");
     config.actor = env_nonempty("GITHUB_ACTOR");
     config.run_id = env_nonempty("GITHUB_RUN_ID").unwrap_or_else(|| "local".into());
+    config.delivery_id =
+        env_nonempty("GITHUB_DELIVERY_ID").or_else(|| env_nonempty("GITHUB_EVENT_DELIVERY_ID"));
+    config.ignored_bots = env_nonempty("BLORA_IGNORE_BOTS")
+        .map(|raw| blora_github_mentions(&raw))
+        .unwrap_or_else(|| vec!["blora-agent[bot]".into()]);
     config.token = token;
     config.mentions = blora_github_mentions(
         env_nonempty("MENTIONS")

@@ -133,6 +133,27 @@ impl<'a, H: Http> GithubApi<'a, H> {
         self.delete(&path)
     }
 
+    pub fn comment_contains(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        needle: &str,
+    ) -> Result<bool> {
+        let comments = self.get_all(&format!(
+            "/repos/{}/{}/issues/{number}/comments?per_page=100",
+            seg(owner),
+            seg(repo)
+        ))?;
+        Ok(comments.as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("body")
+                    .and_then(Value::as_str)
+                    .is_some_and(|body| body.contains(needle))
+            })
+        }))
+    }
+
     pub fn comment(&self, owner: &str, repo: &str, number: u64, body: &str) -> Result<()> {
         self.post_json(
             &format!(
