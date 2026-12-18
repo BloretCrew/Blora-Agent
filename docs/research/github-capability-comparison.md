@@ -6,7 +6,7 @@
 
 Blora Agent 当前实现的是一个可运行的 GitHub Actions 评论代理，并已把标准提交、推送和同仓库 Pull Request 创建收敛到编排器。它覆盖事件解析、触发词匹配、协作者权限校验、Issue/PR 上下文加载、分支准备、模型执行、工作流结果评论、eyes reaction、遗留改动自动提交推送、Pull Request 创建或更新、附件下载、基础分页和限流重试。Action 也已按 Release 归档格式下载二进制，并上传会话 artifact。
 
-它还没有达到“完整 GitHub 平台集成”的程度。认证模块已经具备 GitHub App JWT、installation token 查询、Actions OIDC 校验和 token 解析原语，但 Action 输入、生成的工作流、CLI 的凭证注入与 API 校验尚未接完；仓库里也没有与 opencode 对应的 `/exchange_github_app_token` 服务。除此之外，Issue/PR 操作面仍不完整，尚未提供原生 GitHub 工具，缺少跨运行去重、机器人防循环和持续事件 watch。
+它还没有达到“完整 GitHub 平台集成”的程度。Issue 修复已能跨运行复用已有 Blora 分支和 PR，评论运行具备基于标记的去重和机器人评论过滤。认证模块已经具备 GitHub App JWT、installation token 查询、Actions OIDC 校验和 token 解析原语，但 Action 输入、生成的工作流、CLI 的凭证注入与 API 校验尚未接完；仓库里也没有与 opencode 对应的 `/exchange_github_app_token` 服务。除此之外，Issue/PR 操作面仍不完整，尚未提供原生 GitHub 工具，缺少并发运行级去重和持续事件 watch。
 
 opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 GitHub App 安装引导、OIDC 换取 App token、自动开 PR、Continue 修改 PR 等。但当前 `materials/opencode` 源码快照（2.4.3）中能找到的是 V1 legacy 服务的 OIDC token exchange 及其测试、Console event watch、GitHub Copilot provider 和仓库维护工具；`anomalyco/opencode/github@latest` 的 Action 与 `opencode github` CLI 实现不在该快照内。因此对比时应把 opencode 的“文档声明能力”和“源码确认能力”分开。
 
@@ -31,17 +31,17 @@ opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 
 | Action 安装与可观测性 | 按 `blora-${version}-${platform}.tar.gz` 下载并解压；评论末尾附 Actions run 链接，会话 JSON 作为 artifact 上传并保留 14 天 | `github/action.yml:52-138`，`crates/blora-github/src/run/execute.rs:107-112` |
 | 错误处理 | GitHub 异常和模型失败会脱敏后写回评论，推送失败会包含 diff stat | `crates/blora-github/src/run/execute.rs:48-62`，`crates/blora-github/src/run/preserve.rs:46-49` |
 
-`cargo test -p blora-github --lib --no-fail-fast --offline` 在本轮核对时 34 个测试全部通过。
+`cargo test -p blora-github --lib --no-fail-fast --offline` 在本轮核对时 39 个测试全部通过。
 
 ## Blora Agent 已确认的缺口和文档偏差
 
-### 1. 标准 PR 主链路已收敛，但跨运行幂等仍缺失
+### 1. 跨运行 Issue PR 复用已落地，并发幂等仍需加强
 
 `crates/blora-github/src/prompt.rs` 已改为由编排器自动提交、推送并创建或更新 Pull Request，默认 `permission: auto` 下不再要求模型自己执行 `git commit`、`git push` 和 `gh pr create`。`preserve_edits` 会在非默认分支上提交并推送，同仓库场景下创建或更新 PR。
 
-但这个闭环尚不具备跨运行幂等：Issue/schedule/dispatch 每次都生成带时间戳的 `blora/...` 新分支，因此同一 Issue 的第二次修复请求不会匹配前一次 PR，仍会创建新分支和新 PR。当前只在同一次运行内或同分支已存在 PR 时才更新原 PR。
+Issue 评论和 `issues` 事件现在会先查找同一仓库、同一目标分支下 head 分支以 `blora/issue{编号}-` 开头的开放 PR，找到后直接检出该分支并在推送后更新原 PR。PR 查询会核对 `head.repo.full_name`，避免误用 fork 中的同名分支，并支持分页。
 
-要让重复请求复用同一分支/PR，需要把 Issue 编号映射持久化，或在创建 PR 前按 Issue 标记、已有 Blora 分支和 PR 列表搜索后复用目标分支。否则每次评论都新增 PR。
+当前限制是查找和创建 PR 之间没有仓库级锁，两个并发运行仍可能同时创建新分支和 PR。`schedule`、`workflow_dispatch` 也没有稳定的业务幂等键。若要保证严格幂等，仍需持久化运行记录或引入仓库级串行化，并在创建后检查是否出现重复 PR。
 
 ### 2. `yolo`/`bypassPermissions` 文档已修正
 
@@ -62,7 +62,7 @@ opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 
 - `blora github doctor` 目前只解析 token 并检查本地 workflow 文件是否存在，没有调用 GitHub API 验证仓库读取、App installation、fork 写权限、OIDC endpoint 和工作流权限。
 - `GithubApi` 只覆盖当前上下文和基础 PR 操作；没有 Issue 创建/更新/关闭、标签、指派、review、review comment、draft、Checks、Commit Statuses、Actions Runs/Workflows、Search、Contents、Releases 封装。
 - 没有 GitHub 专用工具集。`crates/blora-tools/src/lib.rs:203-207` 只有通用 git 工具 `git_status`、`git_diff`、`git_log`、`git_branch`、`git_worktree`；模型需要通过 shell 自行调用 `git`/`gh`。
-- 没有运行去重和机器人防循环：未使用 `GITHUB_RUN_ID`、delivery ID、comment ID 持久化已处理记录，也不忽略 Blora 自身或配置的 bot 评论；失败重试可能重复评论。
+- 运行去重和机器人防循环只完成了基础版本：评论标记保存在回复正文中，下次运行通过扫描评论判断是否重复，默认忽略 `blora-agent[bot]` 并支持 `BLORA_IGNORE_BOTS`。并发运行仍可能同时通过检查，评论发布失败后的重试没有可靠的持久化 claim，标记扫描也依赖评论可见性。
 - 没有类似 opencode Console event watch 的主动唤醒机制，也不能在 job 结束后继续跟踪 PR/Issue/commit/Actions run 的新事件。
 - HTTP 重试层已支持基础 429/403/5xx 和 `Link` 分页，但仍使用不可取消的 `thread::sleep`，没有可控时钟、取消 token、结构化 4xx 错误分类，也未验证所有端点的分页行为。
 - 仓库内的 `.github/workflows/opencode.yml` 是仓库自身维护流程，引用外部 Action，不是 Blora 产品实现的 GitHub 功能，不能算作 Blora 能力。
@@ -105,7 +105,7 @@ opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 
 | 安装体验 | `blora github install` 只写工作流，不安装 App、不配置 secrets | v1 文档称 `opencode github install` 引导 App/workflow/secrets；当前快照未找到 CLI 实现 |
 | 产品 Action 源码 | `github/action.yml` 和 `crates/blora-github` 均在仓库内 | 当前快照未找到 `anomalyco/opencode/github@latest` Action 源码 |
 | 事件与触发 | 支持六类事件；评论需命中触发词；`schedule`/`workflow_dispatch`/`issues` 需 `prompt` | v1 文档支持六类事件和 `/opencode`/`/oc`；另有 Console event watch 可在会话中主动监听 GitHub 变化 |
-| 自动创建 PR/Issue | 同仓库改动已自动提交、推送并创建或更新 PR；跨运行 Issue 幂等和自动创建 Issue 仍缺失 | v1 文档称会自动建分支并开 PR；源码中另有 `report` skill 的 `gh issue create` 用法规约 |
+| 自动创建 PR/Issue | 同仓库改动已自动提交、推送，按 Issue 编号复用已有 Blora PR，并创建其他新 PR；自动创建 Issue 和严格并发幂等仍缺失 | v1 文档称会自动建分支并开 PR；源码中另有 `report` skill 的 `gh issue create` 用法规约 |
 | GitHub API 操作面 | 读取 Issue/PR 上下文、协作者权限、默认分支，发布评论和 eyes reaction，支持基础分页、限流重试和 PR 更新；缺 Issue 生命周期、标签、checks、Actions、搜索 | 当前源码确认的通用 API 能力主要是 OIDC exchange；PR 搜索是项目专属工具；没有看到通用完整 GitHub REST 封装 |
 | 行内审查 | 支持 `pull_request_review_comment`，将文件、行号和 `diff_hunk` 加入提示词 | v1 文档声明支持同一事件；当前快照可从 `review` 命令看到 `gh pr view`/`gh pr diff` 审查流程 |
 | 权限 | 协作者必须 `write` 或 `admin`；`schedule` 跳过；标准提交和 PR 流程已由编排器执行，不再依赖模型在 `auto` 下自行运行 `git push` | 文档主要依赖 GitHub App 权限和 workflow `permissions`；当前源码未见同等协作者检查逻辑 |
@@ -115,9 +115,9 @@ opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 
 
 ## 最终判断
 
-Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，适合在 Issue/PR 评论中让模型读取上下文、回复、修改当前分支，并在非默认分支上自动提交、推送、创建或更新 PR。它的实现重点仍是一次 GitHub Actions 事件处理，尚未覆盖持续事件观察、GitHub App 托管认证接线、Issue/PR 完整生命周期、跨运行去重和完整 GitHub API 操作面。
+Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，适合在 Issue/PR 评论中让模型读取上下文、回复、修改当前分支，并在非默认分支上自动提交、推送、按 Issue 复用或创建 PR。它已经支持评论级运行去重和机器人过滤，但实现重点仍是一次 GitHub Actions 事件处理，尚未覆盖持续事件观察、GitHub App 托管认证接线、Issue/PR 完整生命周期、并发运行锁和完整 GitHub API 操作面。
 
-与 opencode 对比时，Blora 当前明确少于 opencode v1 文档目标的是 App/OIDC 安装体验、服务端 token exchange、跨运行 PR 幂等、事件 watch 和更丰富的 GitHub 操作能力；另一方面，当前 opencode 快照并没有提供 Action/CLI 源码作为直接对照，因此不能据此断言 opencode 当前版本已经把文档中的所有能力完整实现。
+与 opencode 对比时，Blora 当前明确少于 opencode v1 文档目标的是 App/OIDC 安装体验、服务端 token exchange、事件 watch 和更丰富的 GitHub 操作能力；跨运行 Issue PR 复用已经有基础实现，但严格并发幂等仍不完整。当前 opencode 快照并没有提供 Action/CLI 源码作为直接对照，因此不能据此断言 opencode 当前版本已经把文档中的所有能力完整实现。
 
 ## 完整实现路线图
 
@@ -127,13 +127,13 @@ Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，
 
 标准主链路已经落地：默认 `permission: auto` 下，模型修改当前非默认分支后，由编排器自动提交、推送，并在同仓库场景创建或更新 PR；Action 也能按 Release 归档下载 `blora` 并上传 session artifact。当前只剩下面这些收尾项：
 
-1. 把 Issue 修复的幂等键补齐：按 Issue 编号和仓库复用已有 Blora 分支/PR，避免每次评论都生成新的时间戳分支并重复开 PR。
-2. `github/action.yml` 增加 Windows 归档下载；下载后校验 checksum，或在 PATH 已有 `blora` 且指定 `version` 时验证版本一致。
-3. 建 PR 成功后即使评论发布失败，也要在 job summary 和标准输出中暴露 PR URL；把推送、建 PR、评论三个阶段分开报告。
+1. `github/action.yml` 增加 Windows 归档下载；下载后校验 checksum，或在 PATH 已有 `blora` 且指定 `version` 时验证版本一致。
+2. 为并发运行增加仓库级幂等保护，避免两个 Issue 评论运行在“查 PR—建分支—建 PR”窗口内同时创建重复 PR；同时为 `schedule`、`workflow_dispatch` 定义稳定的幂等键。
+3. 把推送、建 PR、评论三个阶段分别报告；建 PR 成功后即使评论发布失败，也要在标准输出和 job summary 中保留 PR URL。
 4. 为 PR 评论和 review comment 流程补 fork PR 写权限错误提示和回归测试，明确 `GITHUB_TOKEN`、PAT、GitHub App token 的差异。
 5. 如果产品要求“CI 中即使 `yolo` 也禁止 force push 和递归删除”，在策略层增加独立硬限制；否则保持当前文档说明。
 
-验收标准：同一 Issue 连续两次修复请求复用同一 PR；默认分支仍被拒绝；Linux/macOS runner 在无预装 `blora` 时能安装并运行；评论失败时 PR URL 仍可在 job summary 查到。
+验收标准：同一 Issue 连续两次修复请求复用同一 PR，并发请求也不会创建重复 PR；默认分支仍被拒绝；Linux/macOS runner 在无预装 `blora` 时能安装并运行；评论失败时 PR URL 仍可在 job summary 查到。
 
 ### P1：补齐认证和安装体验
 
@@ -150,12 +150,12 @@ Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，
 
 ### P2：补齐 PR 和 Issue 生命周期
 
-当前 API 已能读取上下文、加 reaction、发评论、创建/更新 PR，并支持基础链接分页。完整生命周期还需要：
+当前 API 已能读取上下文、加 reaction、发评论、按 Issue 复用已有 PR、创建/更新 PR，并支持基础链接分页。完整生命周期还需要：
 
 1. 扩展 `GithubApi`：Issue 创建/更新/关闭/重开、评论、标签、指派、milestone；PR 关闭/重开、draft、review、review comment；Branches、Checks、Commit Statuses、Actions Runs/Workflows、Search、Repository Contents 和 Releases。
-2. 实现跨运行 PR 幂等：按仓库和 Issue 编号复用已有 Blora 分支/PR，或通过 PR 列表和稳定标记匹配；创建前检查 base 分支、head 分支和已有 PR 状态。
-3. 增加运行去重。解析并记录 `GITHUB_RUN_ID`、delivery ID、comment ID 和 PR 编号，持久化已处理记录，至少在仓库 scope 内阻止重复执行和机器人自触发。
-4. 补充机器人循环保护。忽略 Blora 自身账号和配置的 bot 账号评论，限制同一评论的重复 reaction，并在失败重试时避免重复发布完整错误评论。
+2. 将 Issue PR 复用扩展为严格并发幂等：在仓库级锁或持久化 claim 下完成分支/PR 检查与创建，处理重复 PR 收敛和 stale head 分支回收。
+3. 将评论标记去重扩展为持久化运行去重：使用 `GITHUB_RUN_ID`、delivery ID、comment ID 和 PR 编号记录已处理状态，覆盖并发、失败重试、评论不可见和 reaction 重复等场景。
+4. 完善机器人防护：支持组织级配置和通配规则，记录被忽略的原因，并验证 Blora 自身评论、已删除评论和 edited 评论不会造成循环或重复唤醒。
 5. 规范失败路径。推送失败、建 PR 失败和评论失败要分别报告，保留本地 diff 摘要。建 PR 成功后即使评论发布失败，也要在 job summary 和标准输出中暴露 PR URL。
 
 验收标准：同一 Issue 连续两次修复请求不会创建重复 PR。PR 评论修改会推到现有 head 分支。fork PR 在 token 不足时有明确的失败原因。机器人自身评论不会再次触发任务。
