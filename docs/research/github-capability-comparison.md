@@ -138,14 +138,13 @@ Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，
 
 ### P1：补齐认证和安装体验
 
-`crates/blora-github/src/auth.rs` 已提供 GitHub App RS256 JWT、installation token 查询、Actions OIDC JWT/JWKS 校验、trust policy 和解析优先级。剩余工作是把认证真正接入产品运行链路：
+`crates/blora-github/src/auth.rs` 已提供 GitHub App RS256 JWT、installation token 查询、Actions OIDC JWT/JWKS 校验、trust policy 和解析优先级。Action 输入、工作流生成、CLI 子进程凭证注入和 `doctor` 基础仓库检查已经接通；剩余工作是：
 
-1. 扩展 `github/action.yml` 输入和环境变量，接入 App ID、App 私钥、OIDC exchange URL、audience、`use_github_token`；私钥只通过 secret/env 注入。
-2. 扩展 `workflow.rs` 和 `blora github install`，可选生成 App/OIDC 模式工作流，按需添加 `id-token: write`、最小权限和认证环境变量。
-3. 修复 `blora github run` 的认证结果注入：解析出的 token 需要同步到 `GH_TOKEN` 和 git askpass，不能只写入 `Config.token`；记录认证来源但不打印凭据。
-4. 实现仓库侧 GitHub App token exchange 端点（例如 `POST /exchange_github_app_token`），包含 OIDC/JWKS 校验、repository/repository_id/ref/workflow_ref 白名单、`jti` 重放保护、限流、installation 查询、installation access token 返回、未安装 App 的 404 安装链接和异常 502。
-5. 完善 `blora github doctor`：真实调用 GitHub API 检查 token 类型与过期时间、仓库读权限、App installation、fork 写权限、OIDC endpoint 可达性、workflow 文件及 `permissions`。
-6. 为 App installation token 增加按仓库缓存和过期前刷新；统一凭据脱敏覆盖 API 错误、git 错误、会话导出、artifact 和评论内容。
+1. 实现仓库侧 GitHub App token exchange 端点（例如 `POST /exchange_github_app_token`），包含 OIDC/JWKS 校验、repository/repository_id/ref/workflow_ref 白名单、`jti` 重放保护、限流、installation 查询、installation access token 返回、未安装 App 的 404 安装链接和异常 502。
+2. 完善 `blora github doctor`：检查 token 类型与过期时间、App installation、fork 写权限、OIDC endpoint 可达性，以及 workflow 文件中的 `permissions` 和认证配置。
+3. 为 App installation token 增加按仓库缓存和过期前刷新，避免同一进程内重复换取短期 token。
+4. 将凭据脱敏扩展到 API 错误、git 错误、会话导出、artifact 和评论内容的全部路径，并增加泄露回归测试。
+5. 为 `blora github install` 增加交互式 App 安装和 secrets 引导，或明确输出需要人工完成的 App 注册与权限配置步骤。
 
 验收标准：App 模式能在同仓库和 fork PR 上完成读取、评论、推送和建 PR。未安装 App 时 `doctor` 给出安装链接和缺失权限。token 不会出现在 git 配置、日志、评论和会话 artifact 中。
 
