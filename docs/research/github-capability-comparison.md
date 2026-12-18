@@ -114,3 +114,104 @@ opencode 的 v1 文档展示了更完整的 GitHub Action 使用方式，包括 
 Blora Agent 的 GitHub 功能已经具备“可运行的评论代理”闭环，适合在 Issue/PR 评论中让模型读取上下文、回复、修改当前分支，并在非默认分支上保存改动。它的实现重点是一次 GitHub Actions 事件处理，尚未覆盖持续事件观察、GitHub App 托管认证、原生 PR/Issue 管理和完整 GitHub API 操作面。
 
 与 opencode 对比时，Blora 当前明确少于 opencode v1 文档目标的是 App/OIDC 安装体验、自动创建 PR、事件 watch 和更丰富的 GitHub 操作能力；另一方面，当前 opencode 快照并没有提供 Action/CLI 源码作为直接对照，因此不能据此断言 opencode 当前版本已经把文档中的所有能力完整实现。
+
+## 完整实现路线图
+
+这里把“完整”定义为达到 opencode v1 文档描述的 GitHub Action 体验，并补齐平台化运行所需的安全性、认证、API、事件监听和可观测性。当前 opencode 快照只确认了 OIDC 交换服务和 Console watch 的实现，Action 与 CLI 以 v1 文档作为产品目标。
+
+### P0：让默认 Action 形成无人值守闭环
+
+这是当前最优先的工作。默认工作流在 `permission: auto` 下仍会阻断模型自行执行的 `git commit`、`git push` 和 `gh pr create`，所以当前产品还不能稳定完成“评论要求修复，代理改代码，然后创建 PR”的主流程。
+
+建议把 GitHub 自动化中的提交、推送和建 PR 收敛到编排器，模型只负责修改文件并回复结果。这样既能保留 `auto` 权限模式对任意 `git push` 的限制，也能让默认分支保护、路径排除和幂等逻辑由可信代码控制。具体工作包括：
+
+1. 扩展 `BloraGitHub::Repo` 和运行状态，让编排器记录基线、当前分支、是否有改动、是否已推送，以及目标仓库和分支。
+2. 在 Issue、`schedule`、`workflow_dispatch` 产生改动时，自动提交非默认分支，通过 GitHub API 创建 Pull Request。已存在同分支 PR 时更新 PR，避免重复创建。
+3. 在 PR 评论和 review comment 流程中继续修改当前 PR 的 head 分支。同仓库 PR 直接推送。fork PR 只有认证 token 具备 fork 写权限时才推送，否则返回明确的可操作错误。
+4. 调整提示词，默认不再要求模型自己执行 `git` 和 `gh` 完成标准 PR 流程。保留“仅解释、总结、审查”时不提交也不开 PR 的规则。
+5. 修复 `github/action.yml` 的安装逻辑。发布资产当前命名为 `blora-${version}-${platform}.tar.gz`，Action 需要解析 release tag、下载正确归档、解压到临时目录并加入 `GITHUB_PATH`。安装失败信息要包含期望资产名和仓库地址。
+6. 在 Action 中增加 `actions/upload-artifact`，会话 JSON 使用固定 artifact 名和合理保留期。artifact 中不得包含 token、环境变量或完整私有请求头。
+7. 修正文档中 `yolo` 仍会拒绝危险命令的错误描述。要么保持策略与文档一致，要么把“GitHub 自动化使用的命令白名单”做成独立能力，避免通过 `bypassPermissions` 解决主链路问题。
+
+验收标准：默认 `permission: auto` 的 Issue 评论要求修复后能成功提交非默认分支、推送并创建 PR，评论中包含 PR 链接。默认分支、force push、递归删除和受保护路径仍然失败或被拒绝。Action 在没有预装 `blora` 的 Linux runner 上能自动安装并运行。
+
+### P1：补齐认证和安装体验
+
+当前只支持 `BLORA_GITHUB_TOKEN` 或 `GITHUB_TOKEN`，没有 GitHub App 安装与令牌交换。为了支持 fork PR、跨仓库操作和更细粒度权限，需要增加认证层：
+
+1. 新建 `blora-github` 认证模块，封装 GitHub App 的 RS256 JWT 生成、installation 查询和 installation access token 请求。JWT 使用短过期时间，installation token 按仓库缓存并在过期前刷新。
+2. 实现 GitHub Actions OIDC 客户端。Action 请求 `id-token: write`，向可配置的交换端点提交 OIDC JWT，换取当前仓库的 GitHub App installation token。交换服务必须校验 issuer、audience、签名 JWKS、`repository`、`repository_id`、`ref` 和 `workflow_ref` 白名单，并做重放保护和限流。
+3. 定义认证优先级：显式 `BLORA_GITHUB_TOKEN`、App installation token、OIDC exchange、`GITHUB_TOKEN`。记录实际采用的认证来源，但日志只显示来源名称。
+4. 增加 `blora github doctor`，检查 token 类型与过期时间、App 是否安装、仓库权限、fork 写权限、OIDC endpoint 可达性和工作流 `permissions`。
+5. 扩展 `blora github install`，可选生成 GitHub App 模式的工作流，包含 `id-token: write` 和所需最小权限。Secret 与变量保持显式，不把私钥写入仓库或 workflow 文件。
+6. 统一实现凭据脱敏，覆盖 API 错误、git 错误、会话导出、artifact 和评论内容。测试中注入唯一 token 字符串并断言所有输出都不包含它。
+
+验收标准：App 模式能在同仓库和 fork PR 上完成读取、评论、推送和建 PR。未安装 App 时 `doctor` 给出安装链接和缺失权限。token 不会出现在 git 配置、日志、评论和会话 artifact 中。
+
+### P2：补齐 PR 和 Issue 生命周期
+
+当前 API 只能读取上下文、加 reaction 和发评论。完整生命周期还需要：
+
+1. 扩展 `GithubApi`，加入 Issue 和 PR 的创建、查询、更新、关闭、重新打开、评论、标签、指派、review、review comment 和 draft 状态操作。
+2. 实现自动 PR 的幂等策略。优先按 head 分支和 base 分支查找已存在 PR。分支已存在时更新现有 PR 的标题、正文和提交，避免因为重复评论创建多个 PR。
+3. 增加运行去重。解析并记录 `GITHUB_RUN_ID`、delivery ID、comment ID 和 PR 编号，持久化已处理记录，至少在仓库 scope 内阻止重复执行和机器人自触发。
+4. 补充机器人循环保护。忽略 Blora 自身账号和配置的 bot 账号评论，限制同一评论的重复 reaction，并在失败重试时避免重复发布完整错误评论。
+5. 规范失败路径。推送失败、建 PR 失败和评论失败要分别报告，保留本地 diff 摘要。建 PR 成功后即使评论发布失败，也要在 job summary 和标准输出中暴露 PR URL。
+
+验收标准：同一 Issue 连续两次修复请求不会创建重复 PR。PR 评论修改会推到现有 head 分支。fork PR 在 token 不足时有明确的失败原因。机器人自身评论不会再次触发任务。
+
+### P3：补齐 GitHub HTTP 层和完整 API 封装
+
+`GithubApi` 当前缺少响应头、分页、限流和重试，无法支撑大规模 Issue、PR、files、checks 和 Actions 数据。需要先完善传输层，再扩展端点：
+
+1. 扩展 `HttpResponse`，保留状态码、关键响应头和 body，至少包括 `Link`、`X-RateLimit-*`、`Retry-After`、`X-GitHub-Request-Id`。
+2. 实现统一请求器，支持 Link 分页、事件分页参数、429 和限流 403 的等待、5xx 指数退避、超时、最大重试次数和取消。测试使用可控时钟，避免真实等待。
+3. 对 4xx 做结构化错误分类，区分认证失败、权限不足、资源不存在、校验失败、限流和次要速率限制。对外错误不包含原始响应中的敏感内容。
+4. 增加完整端点封装，包括 Issues、Pull Requests、Reviews、Labels、Assignees、Milestones、Branches、Checks、Commit Statuses、Actions Runs 与 Workflows、Search、Repository Contents 和 Releases。
+5. 支持 GitHub Enterprise API 主机和 Git 主机配置，所有 URL 由统一配置派生，禁止把用户输入直接拼进主机地址。
+6. 增加 GitHub 专用内置工具，用单个 `github` 工具承载查询和执行动作，在读操作和写操作上明确分类。工具服务通过配置注入 token 和 API base，工具执行不打印 token。
+7. 为工具补充 `catalog`、`mode_policy`、`registry`、`text_dispatch`、`outcome_dispatch` 和权限规则测试。写操作在 `auto` 下进入审批，在 GitHub 自动化场景中由编排器或显式 allow 规则授权。
+
+验收标准：存在超过 100 条评论、文件和 review 的 PR 时上下文完整分页。触发限流和 5xx 时按响应头重试并最终成功。GitHub Enterprise 地址、错误分类和凭据脱敏有测试覆盖。
+
+### P4：补齐持续事件和主动唤醒
+
+当前每个 Actions job 只处理一个事件，job 结束后无法继续观察 PR、Issue、commit、Actions run 或 workflow job。opencode 源码中的 Console watch 可以跟踪这些变化并唤醒 session，Blora 需要提供等价机制。
+
+可选实现路径有两类：
+
+1. 托管 webhook 服务。验证 `X-Hub-Signature-256`，按仓库和事件去重，保存 delivery，使用队列调度 Blora，支持并发组、退避、取消和运行状态查询。
+2. Actions 轮询或 `repository_dispatch`。在没有托管服务时，用定时工作流轮询目标 PR 或 workflow 状态，通过 `repository_dispatch` 启动后续任务。轮询需要保存上次观察位置并做去重。
+
+同时扩展事件解析和上下文：
+
+1. 支持 `push`、`pull_request_review`、`workflow_run`、`check_run`、`workflow_job`、`merge_group`、`repository_dispatch` 和 `issue_comment` 的 edited 事件。
+2. 为每种事件定义是否可读上下文、是否需要触发词、是否允许改代码、默认提示词和权限检查方式。
+3. 增加 `blora github watch` 或等价服务入口，展示已观察对象、最近事件、唤醒原因和失败状态。
+4. 控制成本。watch 必须支持关注窗口、事件合并、settle 延迟、每仓库和每会话频率上限，以及用户显式停止。
+
+验收标准：PR 新提交、review 变化、checks 完成和 workflow run 失败能触发配置好的后续任务，同一事件不会重复唤醒。watch 在会话结束后能明确显示停止状态，超过频率上限时合并事件并记录原因。
+
+### P5：补齐外围能力和差异项
+
+这些能力不属于最小主链路，但属于和 opencode 当前产品面保持接近所需的差异项：
+
+1. 审查模板和 `review` 技能，使用结构化 PR 上下文输出可提交的 review。
+2. Issue 搜索、PR 搜索、release 查询和报告类技能，优先通过 `github` 工具完成，同时保留 `gh` 作为人工调试入口。
+3. 将 GitHub Copilot 作为独立模型 provider 评估。它解决模型调用来源，不替代 Issue/PR 自动化。
+4. 支持仓库自身 triage workflow 模板，覆盖标签、指派、检查、评论和机器人豁免。
+5. 改善附件体验。若模型需要读取图片像素，需要把 GitHub 附件纳入现有的图片输入媒体链路，并限制下载大小和类型。
+
+### 测试和发布门槛
+
+每个阶段的交付都需要补充对应测试，不能只修改实现：
+
+1. `blora-github` 单元测试覆盖事件解析、工作流渲染、Action 资产选择、分支准备、自动提交、PR 幂等、评论去重和凭据脱敏。
+2. 使用本地假 GitHub HTTP 服务完成集成测试，覆盖分页、限流重试、5xx、权限不足、fork PR 和 GitHub Enterprise。
+3. 在真实 GitHub 测试仓库里运行 Linux runner 的端到端测试，至少覆盖 Issue 修复自动开 PR、PR 评论更新 head、无权限触发者被拒绝和 fork PR 认证失败。
+4. 发布前验证 Release 资产命名和 Action 下载逻辑一致。建议为归档生成校验和，并在 Action 下载后验证 checksum。
+5. 每次修改 GitHub 主链路后运行 `cargo test -p blora-github --lib --no-fail-fast`。修改策略、运行时、CLI 或工具时，同时运行对应 crate 测试和 `cargo test --workspace`。
+
+### 建议实施顺序
+
+先完成 P0，确保默认配置可以稳定完成评论修复和开 PR。随后完成 P1，解决 fork PR 和跨仓库权限。P2 与 P3 可并行推进，P2 依赖 P3 的 HTTP 重试和 API 封装完成基础部分。P4 需要单独的服务部署和队列设计，适合在主链路稳定后实施。P5 根据产品优先级逐项安排。
