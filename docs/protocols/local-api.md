@@ -275,7 +275,7 @@ message/commit/sync 在会话运行中拒绝。提交必须非空主题和非空
 
 `GET /api/sessions/:id/tool-details` → `{session_id,tools:[TranscriptItem::Tool]}`。tools 按原 transcript 顺序保留完整字段（Serde 默认外部标记格式 `{Tool:{name,status,event_id,arguments,output,call_id}}`，与 context transcript 的 Tool 项完全一致），未有工具时为空数组，不折叠、不截断。不执行任何工具；鉴权/会话/workspace 规则与 context 一致。
 
-静态资源 `/dialogs.js`、`/workbench.js`、`/commands.js` 使用 Rust `include_str!` 嵌入，与原有 app.js 同样返回 JavaScript MIME。
+页面静态资源由 `crates/blora-server/src/assets.rs` 使用 Rust `include_str!` 嵌入并由 `app_routes.rs` 暴露；JavaScript 与 CSS 分别返回对应 MIME 类型，设计系统资源和页面本地资源通过同一服务提供。
 
 ### 当前边界
 

@@ -31,6 +31,6 @@ TUI 将引导版本记录在当前 `BLORA_HOME` 的 SQLite 数据库中，Web �
 
 登录使用 OAuth 设备授权：显示用户可见的 `user_code` 与 `verification_uri`，打开 Passport 页面批准后保存用户信息。内部 `device_code` 和访问令牌仅在服务端处理。Web 按浏览器隔离授权尝试，支持取消、重试与过期反馈；关闭账号步骤会停止该次授权。
 
-回归脚本：重建 `blora` 后可运行 `python3 scripts/oobe-tui-test.py`；启动隔离的 Web 服务后，安装 Playwright 并运行 `BLORA_TEST_URL=http://127.0.0.1:18787 node scripts/oobe-browser-test.cjs`。浏览器脚本使用本地页面与模拟账号接口，覆盖桌面、移动端、授权错误及周边路由；实际 OAuth 交互由服务器测试中的本地模拟授权服务验证。
+回归脚本：重建 `blora` 后可运行 `python3 scripts/oobe-tui-test.py`。Web 端先运行 `cargo test -p blora-server` 覆盖静态资源和接口；启动隔离的 Web 服务后，可在真实浏览器中检查首次使用流程和授权状态。实际 OAuth 交互由服务器测试中的本地模拟授权服务验证。
 
 App ID 和 App Secret 使用内置应用配置，也可通过 `BLORA_PASSPORT_APP_ID`、`BLORA_PASSPORT_APP_SECRET` 覆盖；另可设置 `BLORA_PASSPORT_URL` 和 `BLORA_PUBLIC_URL`。设备授权遵循 `/oauth/device/code`、`/oauth/token` 和 `/oauth/userinfo`。网关继续执行原有 Bearer token 访问认证，引导完成状态仅控制界面流程。

@@ -23,6 +23,9 @@ const BLORA_FOUNDATION_JS: &str = include_str!("../../../web/blora-foundation.js
 const BLORA_SELECT_ICONS_JS: &str = include_str!("../../../web/blora-select-icons.js");
 const THEMES_CSS: &str = include_str!("../../../web/themes.css");
 const LIQUID_GLASS_CSS: &str = include_str!("../../../web/liquid-glass.css");
+const MODEL_LIBRARY_FILTER_CSS: &str = include_str!("../../../web/model-library-filter.css");
+const MODEL_LIBRARY_FILTER_BAR_JS: &str =
+    include_str!("../../../web/model-library-filter-bar.js");
 const VENDOR_MARKED_JS: &str = include_str!("../../../web/vendor/marked.min.js");
 const VENDOR_FLUENT_ICONS_JS: &str = include_str!("../../../web/vendor/fluent-icons.js");
 const VENDOR_FLUENT_ICONS_CSS: &str = include_str!("../../../web/vendor/fluent-icons.css");
@@ -81,6 +84,14 @@ pub(super) async fn themes_css(headers: HeaderMap) -> Response {
 
 pub(super) async fn liquid_glass_css(headers: HeaderMap) -> Response {
     css_with_headers(&headers, LIQUID_GLASS_CSS)
+}
+
+pub(super) async fn model_library_filter_css(headers: HeaderMap) -> Response {
+    css_with_headers(&headers, MODEL_LIBRARY_FILTER_CSS)
+}
+
+pub(super) async fn model_library_filter_bar_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, MODEL_LIBRARY_FILTER_BAR_JS)
 }
 
 pub(super) async fn vendor_marked_js(headers: HeaderMap) -> Response {

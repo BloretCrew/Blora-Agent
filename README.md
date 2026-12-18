@@ -109,7 +109,7 @@ cargo run -p blora-cli -- run --session ses_… --yes "fix the failing test"
 - 可固定 `backend=duckduckgo|searxng|brave|tavily|exa|hosted|anthropic|responses`。匿名搜索无需 key，仅提供搜索。`anthropic` 和 `responses` 仅使用官方端点和专用 `ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，可能产生额外费用，不使用模型中转凭据。执行端 `BLORA_SEARCH_BACKEND` 优先于工作区；`BLORA_SEARCH_ENDPOINT` 仅用于自配 HTTP 后端。密钥不要填入会话或设置表单。
 - 设置由实际执行进程读取，保存后下一轮刷新工具，撤权后丢弃在途响应，无法追回已发送数据。修改启动环境或升级程序需要在空闲时重启实际 daemon；只重开 TUI 不会更新进程环境。多用户网关不共享个人搜索凭据或开放本地设置。SDK 仍受宿主权限与显式服务配置限制。
 
-离线验收：`cargo build -p blora-cli && python3 -I scripts/web-access-smoke.py`（使用临时 home、本地模拟服务和独立进程）。
+离线验收：运行 `cargo build -p blora-cli && cargo test -p blora-server`（使用本地临时 home 与模拟服务）。
 
 默认 `blora` 与 `blora tui` 按需启动同一数据目录的回环 daemon，并打开主 TUI。退出客户端不等于停服；用 `blora daemon status --json` 检查活动与中断请求，用 `blora daemon stop` 停止空闲服务。旧 Web 和非交互 Runtime 命令不会打开 daemon 正占用的数据库。Web 共享接入、远程网络档位和完整跨平台验收尚未交付。
 

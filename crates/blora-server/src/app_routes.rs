@@ -40,6 +40,14 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         .route("/blora-select-icons.js", get(assets::blora_select_icons_js))
         .route("/themes.css", get(assets::themes_css))
         .route("/liquid-glass.css", get(assets::liquid_glass_css))
+        .route(
+            "/model-library-filter.css",
+            get(assets::model_library_filter_css),
+        )
+        .route(
+            "/model-library-filter-bar.js",
+            get(assets::model_library_filter_bar_js),
+        )
         .route("/vendor/marked.min.js", get(assets::vendor_marked_js))
         .route(
             "/vendor/fluent-icons.js",
