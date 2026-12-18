@@ -237,6 +237,7 @@ mod tests {
         pull_head: String,
         pull_base: String,
         existing_prs: String,
+        existing_issue_prs: String,
     }
 
     impl Http for FakeHttp {
@@ -278,7 +279,11 @@ mod tests {
             } else if request.method == "POST" && url.contains("/comments") {
                 br#"{"id":20}"#.to_vec()
             } else if request.method == "GET" && url.ends_with("/pulls") {
-                self.existing_prs.as_bytes().to_vec()
+                if request.url.contains("state=open&base=main") {
+                    self.existing_issue_prs.as_bytes().to_vec()
+                } else {
+                    self.existing_prs.as_bytes().to_vec()
+                }
             } else if request.method == "POST" && url.ends_with("/pulls") {
                 br#"{"number":42}"#.to_vec()
             } else if request.method == "PATCH" && url.contains("/pulls/") {
@@ -398,6 +403,7 @@ mod tests {
             pull_head: "acme/app".into(),
             pull_base: "acme/app".into(),
             existing_prs: "[]".into(),
+            existing_issue_prs: "[]".into(),
         }
     }
 
@@ -430,7 +436,7 @@ mod tests {
             http.calls
                 .borrow()
                 .iter()
-                .all(|(_, url)| !url.contains("/pulls"))
+                .all(|(method, url)| !(method == "POST" && url.contains("/pulls")))
         );
         assert!(world.borrow().checkouts[0].starts_with("new:blora/issue4-"));
     }
@@ -487,6 +493,43 @@ mod tests {
                 .iter()
                 .any(|(method, url)| method == "PATCH" && url.contains("/pulls/7"))
         );
+        assert!(
+            http.calls
+                .borrow()
+                .iter()
+                .all(|(method, url)| !(method == "POST" && url.ends_with("/pulls")))
+        );
+    }
+
+    #[test]
+    fn issue_comment_reuses_pull_request_from_an_earlier_run() {
+        let mut api = http();
+        api.existing_issue_prs = r#"[{"number":7,"head":{"ref":"blora/issue4-20260101000000","repo":{"full_name":"acme/app"}}}]"#.into();
+        let CaseResult {
+            report,
+            world,
+            http,
+            ..
+        } = run_case(
+            issue_event("@blora 继续修复登录"),
+            "继续修好",
+            true,
+            None,
+            api,
+        );
+        assert_eq!(report.status, Status::Completed);
+        assert!(report.detail.contains("Pull Request #7"));
+        assert_eq!(
+            report.branch.as_deref(),
+            Some("blora/issue4-20260101000000")
+        );
+        assert!(
+            world
+                .borrow()
+                .checkouts
+                .contains(&"local:blora/issue4-20260101000000".into())
+        );
+        assert!(world.borrow().pushes[0].ends_with(":blora/issue4-20260101000000"));
         assert!(
             http.calls
                 .borrow()

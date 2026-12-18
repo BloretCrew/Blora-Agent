@@ -90,7 +90,7 @@ fn work<H: Http, R: Repo, A: AgentDriver>(
     token: &str,
 ) -> Result<Report> {
     let loaded = load_context(api, event)?;
-    let prepared = prepare_branch(repo, event, loaded.pull.as_ref(), config, token)?;
+    let prepared = prepare_branch(api, repo, event, loaded.pull.as_ref(), config, token)?;
     let baseline = repo.snapshot()?;
     let prompt = build_prompt(config, http, event, trigger, &loaded)?;
     let title = session_title(event);

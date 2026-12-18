@@ -64,8 +64,8 @@ pub(super) fn preserve_edits<H: Http, R: Repo, A: AgentDriver>(
         let stat = repo.diff_stat().unwrap_or_default();
         return Err(GithubError::new(format!("改动没有推送：{err}\n\n{stat}")));
     }
-    let pr_number = if let Some(pull) = loaded.pull.as_ref() {
-        Some(pull.number)
+    let pr_number = if let Some(number) = prepared.existing_pr {
+        Some(number)
     } else if prepared.remote == event.full_name() {
         let base = if loaded.default_branch.is_empty() {
             "main"

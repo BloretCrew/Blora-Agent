@@ -3,19 +3,23 @@
 
 use chrono::{DateTime, Utc};
 
+use crate::api::GithubApi;
 use crate::context::PullContext;
 use crate::error::{GithubError, Result};
 use crate::event::ParsedEvent;
 use crate::git::Repo;
+use crate::http::Http;
 
 use super::Config;
 
 pub(super) struct PreparedBranch {
     pub(super) branch: String,
     pub(super) remote: String,
+    pub(super) existing_pr: Option<u64>,
 }
 
-pub(super) fn prepare<R: Repo>(
+pub(super) fn prepare<H: Http, R: Repo>(
+    api: &GithubApi<'_, H>,
     repo: &R,
     event: &ParsedEvent,
     pull: Option<&PullContext>,
@@ -42,6 +46,7 @@ pub(super) fn prepare<R: Repo>(
             return Ok(PreparedBranch {
                 branch: pull.head_ref.clone(),
                 remote: base_repo,
+                existing_pr: Some(pull.number),
             });
         }
         let local = branch_name("pr", event.number, &config.run_id, config.now);
@@ -49,7 +54,23 @@ pub(super) fn prepare<R: Repo>(
         return Ok(PreparedBranch {
             branch: local,
             remote: head_repo,
+            existing_pr: Some(pull.number),
         });
+    }
+    if matches!(event.name.as_str(), "issue_comment" | "issues") && !event.is_pull_request {
+        if let Some(number) = event.number {
+            let base = api.default_branch(&event.owner, &event.repo)?;
+            if let Some(existing) =
+                api.find_issue_pull_request(&event.owner, &event.repo, number, &base)?
+            {
+                repo.checkout_local(&existing.branch, 20, token)?;
+                return Ok(PreparedBranch {
+                    branch: existing.branch,
+                    remote: event.full_name(),
+                    existing_pr: Some(existing.number),
+                });
+            }
+        }
     }
     let kind = if event.name == "schedule" {
         "schedule"
@@ -63,6 +84,7 @@ pub(super) fn prepare<R: Repo>(
     Ok(PreparedBranch {
         branch,
         remote: event.full_name(),
+        existing_pr: None,
     })
 }
 

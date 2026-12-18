@@ -207,6 +207,69 @@ impl<'a, H: Http> GithubApi<'a, H> {
             .and_then(|pull| pull.get("number").and_then(Value::as_u64)))
     }
 
+    /// Returns the open Pull Request linked to a Blora issue branch, if one
+    /// already exists. The lookup is restricted to `owner` and a head prefix
+    /// containing the issue number so a new workflow run can continue an
+    /// earlier PR instead of opening a duplicate.
+    pub fn find_issue_pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        base: &str,
+    ) -> Result<Option<PullRequestRef>> {
+        let mut next = Some(format!(
+            "/repos/{}/{}/pulls?state=open&base={}&per_page=100",
+            seg(owner),
+            seg(repo),
+            query(base)
+        ));
+        let mut pages = 0;
+        while let Some(path) = next.take() {
+            pages += 1;
+            if pages > MAX_PAGES {
+                return Err(GithubError::new("GitHub 分页超过上限。"));
+            }
+            let response = self.request_with_headers("GET", &path, None)?;
+            let value = parse_json(&response.body)?;
+            let pulls = value
+                .as_array()
+                .ok_or_else(|| GithubError::new("GitHub Pull Request 列表不是数组。"))?;
+            let branch_prefix = format!("blora/issue{issue_number}-");
+            if let Some(pull) = pulls.iter().find(|pull| {
+                let head = pull.get("head");
+                let candidate = head
+                    .and_then(|head| head.get("ref"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|head| head.starts_with(&branch_prefix));
+                let repository = format!("{owner}/{repo}");
+                let same_repo = head
+                    .and_then(|head| head.get("repo"))
+                    .and_then(|repo| repo.get("full_name"))
+                    .and_then(Value::as_str);
+                candidate
+                    && same_repo
+                        .is_some_and(|full_name| full_name.eq_ignore_ascii_case(&repository))
+            }) {
+                let number = pull
+                    .get("number")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| GithubError::new("GitHub 没有返回 Pull Request 编号。"))?;
+                let branch = pull
+                    .get("head")
+                    .and_then(|head| head.get("ref"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                return Ok(Some(PullRequestRef { number, branch }));
+            }
+            next = response
+                .header("link")
+                .and_then(|link| next_link(link, &self.base));
+        }
+        Ok(None)
+    }
+
     fn get_json(&self, path: &str) -> Result<Value> {
         let bytes = self.request("GET", path, None)?;
         parse_json(&bytes)
@@ -302,6 +365,12 @@ impl<'a, H: Http> GithubApi<'a, H> {
             return Err(github_http_error(method, path, &response));
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullRequestRef {
+    pub number: u64,
+    pub branch: String,
 }
 
 fn github_http_error(
@@ -651,6 +720,25 @@ mod tests {
         );
         let calls = http.calls.borrow();
         assert!(calls[0].1.contains("head=acme:feature%2Fx"));
+        assert!(calls[0].1.contains("base=main"));
+    }
+
+    #[test]
+    fn finds_an_open_issue_pull_request_and_returns_its_head() {
+        let http = SequenceHttp::new(vec![response(
+            200,
+            &[],
+            r#"[{"number":64,"head":{"ref":"blora/issue7-20261218010101","repo":{"full_name":"acme/app"}}}]"#,
+        )]);
+        let api = GithubApi::new(&http, "token", "https://api.github.test");
+        let found = api
+            .find_issue_pull_request("acme", "app", 7, "main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.number, 64);
+        assert_eq!(found.branch, "blora/issue7-20261218010101");
+        let calls = http.calls.borrow();
+        assert!(calls[0].1.contains("state=open"));
         assert!(calls[0].1.contains("base=main"));
     }
 
