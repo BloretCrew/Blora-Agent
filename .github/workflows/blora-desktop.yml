@@ -67,7 +67,7 @@ jobs:
         include:
           - os: ubuntu-latest
             desktop_os: linux
-          - os: macos-14
+          - os: macos-15
             desktop_os: macos
           - os: windows-latest
             desktop_os: windows
