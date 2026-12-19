@@ -146,7 +146,7 @@ pub(crate) struct Ui {
 impl Ui {
     pub fn dispatch(
         &mut self,
-        commands: &std::sync::mpsc::SyncSender<crate::main_daemon::Command>,
+        commands: &crate::main_daemon::CommandSender,
         id: SessionId,
         request: Request,
         dialog: Option<&mut GitDialog>,

@@ -19,6 +19,11 @@ pub(super) fn routes() -> Router<AppState> {
 #[derive(Deserialize)]
 pub(super) struct EventStreamQuery {
     after: Option<u64>,
+    /// Opt-in canonical envelopes for local clients that project events
+    /// directly. Older clients omit this and keep receiving the compact,
+    /// redacted summary frame only.
+    #[serde(default)]
+    canonical: bool,
 }
 
 pub(super) async fn session_events(
@@ -34,6 +39,7 @@ pub(super) async fn session_events(
     let (tx, rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
     let receiver = runtime.subscribe();
     let shutdown = state.shutdown.as_ref().map(|sender| sender.subscribe());
+    let include_canonical = query.canonical;
     let stream = ReceiverStream::new(rx);
     tokio::task::spawn_blocking(move || {
         let send_frame = |frame| {
@@ -58,14 +64,24 @@ pub(super) async fn session_events(
                 }
             }
         };
-        let make = |sequence: u64, kind: &str, status: Option<&str>, payload: serde_json::Value| {
+        let make = |sequence: u64,
+                    kind: &str,
+                    status: Option<&str>,
+                    payload: serde_json::Value,
+                    canonical: Option<serde_json::Value>| {
+            let mut frame = serde_json::json!({
+                "sequence": sequence,
+                "type": kind,
+                "status": status,
+                "payload": payload,
+            });
+            if let Some(canonical) = canonical
+                && let Some(object) = frame.as_object_mut()
+            {
+                object.insert("canonical".to_owned(), canonical);
+            }
             Event::default()
-                .json_data(serde_json::json!({
-                    "sequence": sequence,
-                    "type": kind,
-                    "status": status,
-                    "payload": payload,
-                }))
+                .json_data(frame)
                 .unwrap_or_else(|_| Event::default())
         };
         let Ok(mut projection) = runtime.show_session(&session_id) else {
@@ -90,6 +106,7 @@ pub(super) async fn session_events(
             "snapshot",
             projection.runs.last().map(|run| run.status.as_str()),
             initial_payload,
+            None,
         )) {
             return;
         }
@@ -100,6 +117,9 @@ pub(super) async fn session_events(
             if event.sequence > projection.last_sequence && projection.apply(&event).is_err() {
                 return false;
             }
+            let canonical = include_canonical
+                .then(|| serde_json::to_value(&event).ok())
+                .flatten();
             let payload = if event.event_type == "tool.output" {
                 serde_json::Value::Null
             } else if event.visibility != blora_types::Visibility::User {
@@ -112,6 +132,7 @@ pub(super) async fn session_events(
                 &event.event_type,
                 projection.runs.last().map(|run| run.status.as_str()),
                 payload,
+                canonical,
             )) {
                 return false;
             }
@@ -152,6 +173,7 @@ pub(super) async fn session_events(
                     "heartbeat",
                     None,
                     serde_json::json!({"latest": cursor}),
+                    None,
                 )) {
                     return;
                 }

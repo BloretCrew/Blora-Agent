@@ -6,6 +6,7 @@
 use crate::daemon_client::{SessionSnapshot, SessionTranscriptDetails};
 use crate::theme::Theme;
 use ratatui::text::Line;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionDisplaySnapshot {
@@ -124,6 +125,7 @@ impl SessionDisplaySnapshot {
                         body_start_line: crate::view::assistant_body_start_line(start_line, true),
                         end_line: lines.len(),
                         text: text.clone(),
+                        grapheme_count: text.graphemes(true).count(),
                         key: format!("assistant:{assistant_index}"),
                         live: false,
                         body_column: crate::view::assistant_body_column(width),
@@ -151,6 +153,7 @@ impl SessionDisplaySnapshot {
                 body_start_line: crate::view::assistant_body_start_line(start_line, true),
                 end_line: lines.len(),
                 text: live.to_owned(),
+                grapheme_count: live.graphemes(true).count(),
                 key: format!("live:{}", self.id),
                 live: true,
                 body_column: crate::view::assistant_body_column(width),
@@ -193,7 +196,7 @@ impl SessionDisplaySnapshot {
     }
 }
 
-fn format_display_item(item: &DisplayTranscriptItem) -> String {
+pub(crate) fn format_display_item(item: &DisplayTranscriptItem) -> String {
     match item {
         DisplayTranscriptItem::User(text) => format!("user: {text}"),
         DisplayTranscriptItem::Assistant(text) => format!("assistant: {text}"),

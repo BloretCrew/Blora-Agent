@@ -4,8 +4,9 @@
 use super::requests::lease_renewal_failure_message;
 use super::sessions::{ExitSessionResult, session_may_exit, submit_exit_decision};
 use super::{ClientLease, DaemonClient, ExitDecision, LeaseRenewal, exit_confirmation_decision};
+use crate::event_pump::{EventPump, Wake};
 use crate::view::ContentAnimation;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::style::{Color, Style};
@@ -61,6 +62,7 @@ pub(super) fn handle_exit_key(
     message: &mut String,
     reduce_motion: bool,
     now: Instant,
+    event_pump: &EventPump,
 ) -> std::result::Result<ExitKeyResult, Box<dyn std::error::Error>> {
     if !is_exit_key(key) {
         return Ok(ExitKeyResult::Ignore);
@@ -76,7 +78,15 @@ pub(super) fn handle_exit_key(
     let active_work = !session_may_exit(client, &session_id);
     let decision = if active_work {
         *message = "正在退出：1 停止工作并退出  2 继续后台工作并退出  3 取消退出".to_owned();
-        confirm_exit(client, lease, terminal, animation, message, reduce_motion)?
+        confirm_exit(
+            client,
+            lease,
+            terminal,
+            animation,
+            message,
+            reduce_motion,
+            event_pump,
+        )?
     } else {
         Some(ExitDecision::Continue)
     };
@@ -145,6 +155,7 @@ pub(super) fn confirm_exit(
     animation: &mut ContentAnimation,
     message: &mut String,
     reduce_motion: bool,
+    event_pump: &EventPump,
 ) -> std::result::Result<Option<ExitDecision>, Box<dyn std::error::Error>> {
     draw_exit_confirmation(terminal, animation, message, reduce_motion, Instant::now())?;
     loop {
@@ -165,14 +176,16 @@ pub(super) fn confirm_exit(
         } else {
             Duration::from_millis(250)
         };
-        if event::poll(delay)?
-            && let Event::Key(choice) = event::read()?
-        {
-            if choice.kind != KeyEventKind::Press {
-                continue;
+        match event_pump.recv_timeout(delay) {
+            Ok(Wake::Terminal(Event::Key(choice))) if choice.kind == KeyEventKind::Press => {
+                if let Some(decision) = exit_confirmation_decision(choice.code) {
+                    return Ok(Some(decision));
+                }
             }
-            if let Some(decision) = exit_confirmation_decision(choice.code) {
-                return Ok(Some(decision));
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("terminal event loop closed".into());
             }
         }
     }

@@ -65,7 +65,6 @@ mod session_lifecycle;
 use session_lifecycle::initialize_sessions;
 pub(crate) use session_lifecycle::{
     commit_visible_session_selection, create_session, refresh_sessions_from,
-    sync_selected_session_frame,
 };
 mod session_mentions;
 mod session_picker;
@@ -158,9 +157,11 @@ fn run_main(
     let mut folder_picker: Option<view::FolderPicker> = None;
     let mut question_dialog: Option<question::QuestionForm> = None;
     let mut session_picker: Option<view::SessionPicker> = None;
-    let session_coordinator = session_picker::PickerCoordinator::new(2);
+    let session_coordinator =
+        session_picker::PickerCoordinator::new_with_wake(2, background_wake_sender.clone());
     let mut provider_jobs = provider_jobs::ProviderJobs::default();
     provider_jobs.attach_daemon(client.clone());
+    provider_jobs.set_wake(background_wake_sender.clone());
     // PassPort user token of the logged-in user; drives the default provider.
     let mut passport_user_token: Option<String> = None;
     let mut passport_username = provider_dialog::fallback_username(workspace);
@@ -209,6 +210,8 @@ fn run_main(
     let (mut sessions, initial_daemon_command) =
         initialize_sessions(picker_backend, runtime, workspace)?;
     let mut index = 0usize;
+    let (presentation_env_model, presentation_env_provider) =
+        frame_coordinator::environment_presentation();
     if let (Some(daemon), Some(command)) = (&daemon, initial_daemon_command) {
         daemon_ui
             .dispatch(daemon, command)
@@ -217,6 +220,9 @@ fn run_main(
     let (_terminal_session, mut stdout) =
         TerminalSession::enter().map_err(blora_types::BloraError::exec)?;
     event_pump.start_terminal_reader();
+    if let Some(runtime) = runtime {
+        event_pump.start_runtime_watcher(runtime);
+    }
     if std::env::var_os("NO_COLOR").is_none() {
         let _ = write!(stdout, "{}", theme::Theme::current().terminal_osc());
         let _ = stdout.flush();
@@ -235,26 +241,42 @@ fn run_main(
     let mut input = String::new();
     let mut input_history = conversation::InputHistory::default();
     let mut paste_preview: Option<String> = None;
-    let mut status = if let Some(warning) = permission_load_warning {
-        warning
+    let startup_warning = if let Some(warning) = permission_load_warning {
+        Some(warning)
     } else if permission_mode == PermissionMode::Yolo {
-        format!(
+        Some(format!(
             "⚠ {} · 跳过操作审批",
             i18n::permission_changed(permission_mode)
-        )
-    } else if daemon.is_some() {
-        "Daemon 主界面 · /sessions 选择 · /new 新建 · /quit 退出".to_owned()
-    } else if passport_needs_login {
-        passport_startup_error
-            .unwrap_or_else(|| "PassPort 未登录或令牌已过期，请执行 /login".to_owned())
+        ))
     } else {
-        String::new()
+        None
+    };
+    let passport_status = passport_needs_login.then(|| {
+        passport_startup_error
+            .clone()
+            .unwrap_or_else(|| "PassPort 未登录或令牌已过期，请执行 /login".to_owned())
+    });
+    let mut status = if daemon.is_some() {
+        if let Some(warning) = startup_warning.as_ref() {
+            daemon_ui.set_permission_startup_warning(warning.clone());
+        }
+        if let Some(error) = passport_status.as_ref() {
+            daemon_ui.set_passport_startup_error(error.clone());
+        }
+        "Daemon 主界面 · /sessions 选择 · /new 新建 · /quit 退出".to_owned()
+    } else {
+        [startup_warning, passport_status]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     let mut scroll = 0usize;
     let mut scroll_animation = ScrollAnimation::default();
     let mut sidebar = view::SidebarState::default();
     let mut drawer_animation = DrawerAnimation::default();
     let mut right_panel = right_panel::RightPanel::default();
+    right_panel.set_chat_wake(background_wake_sender.clone());
     let mut search: Option<String> = None;
     let mut hide_tools = false;
     let mut mentions = session_mentions::SessionMentions::default();
@@ -268,10 +290,20 @@ fn run_main(
     let mut window_title = terminal_session::WindowTitle::default();
     let mut last_routing_session: Option<SessionId> = None;
     let mut last_workspace: Option<String> = None;
+    let mut selected_session_id: Option<SessionId> = None;
+    let mut active_workspace = workspace.to_path_buf();
+    let mut workspace_key = slash_support::workspace_preference_key(&active_workspace);
     let mut workspace_sync_pending = true;
+    let mut sessions_refresh_pending = true;
+    let mut projection_refresh_pending = true;
+    let mut approvals_dirty = true;
+    let mut pending_runtime_wake: Option<event_pump::RuntimeWake> = None;
+    let mut approval_cache_key: Option<approval_backend::ApprovalCacheKey> = None;
+    let mut pending: Vec<approval_backend::ApprovalSummary> = Vec::new();
     let mut dialog_session: Option<SessionId> = None;
     let mut mcp_session: Option<SessionId> = None;
     let mut pointer: Option<(u16, u16)> = None;
+    let mut terminal_size = terminal.size().map_err(blora_types::BloraError::exec)?;
     let mut transcript_selection = TranscriptSelection::default();
     let mut divider_drag = interaction_state::DividerDrag::default();
     let mut tool_summary_click = ToolSummaryClick::default();
@@ -284,9 +316,12 @@ fn run_main(
         let _right_cancel = right_panel.cancel_guard();
         let mut session_job = session_picker::PickerJob::new();
         let mut git_jobs = git_dialog::GitJobs::default();
+        git_jobs.set_wake(background_wake_sender.clone());
         let mut foreground = ForegroundRun::default();
+        foreground.set_wake(background_wake_sender.clone());
         let mut side_jobs = side_jobs::SideJobs::default();
-        let mut git_frame = git_status::GitFrameCoordinator::new();
+        let mut git_frame =
+            git_status::GitFrameCoordinator::new_with_wake(background_wake_sender.clone());
         let mut mcp_refresh = mcp_dialog_actions::LocalMcpRefresh::default();
         let mut needs_redraw = true;
         if let Some(daemon) = &daemon {
@@ -304,7 +339,40 @@ fn run_main(
                 settings_dialog.is_some(),
                 &mut dialog_stack,
             );
-            let main_owner = matches!(right_panel.control_owner, right_panel::ControlOwner::Main);
+            if let Some(wake) = pending_runtime_wake.take() {
+                if wake.sessions_list_dirty {
+                    sessions_refresh_pending = true;
+                }
+                let affects_selected = selected_session_id
+                    .as_ref()
+                    .is_none_or(|session_id| wake.affects_session(session_id));
+                if wake.projection_dirty && affects_selected {
+                    let applied = runtime.is_some()
+                        && !wake.resync_required
+                        && !wake.multiple_sessions
+                        && apply_runtime_wake_directly(
+                            &mut cached,
+                            selected_session_id.as_ref(),
+                            &wake,
+                        );
+                    if applied {
+                        needs_redraw = true;
+                    } else {
+                        projection_refresh_pending = true;
+                    }
+                    if wake.multiple_sessions {
+                        right_panel.mark_chat_projection_dirty();
+                    } else if let Some(session_id) = wake.session_id.as_ref() {
+                        right_panel.mark_chat_projection_dirty_for_session(session_id);
+                    }
+                }
+                if wake.approvals_dirty {
+                    approvals_dirty = true;
+                    approval_cache_key = None;
+                }
+            }
+            let mut sessions_changed = false;
+            let mut drain_resync_required = false;
             if let Some(daemon) = &daemon {
                 let drained = daemon_ui.drain(
                     daemon,
@@ -330,8 +398,19 @@ fn run_main(
                 if drained.changed {
                     needs_redraw = true;
                 }
-            } else {
-                refresh_sessions_from(picker_backend, &mut sessions, &mut index);
+                if drained.sessions_changed {
+                    sessions_changed = true;
+                }
+                drain_resync_required |= drained.projection_resync_required;
+            } else if sessions_refresh_pending {
+                if let Ok(list) = picker_backend.session_summaries() {
+                    sessions_changed = session_lifecycle::apply_session_refresh_if_changed(
+                        &mut sessions,
+                        &mut index,
+                        list,
+                    );
+                }
+                sessions_refresh_pending = false;
             }
             let provider_drain = provider_jobs.drain(
                 scope,
@@ -412,11 +491,20 @@ fn run_main(
                 question: false,
             };
             let mut live_dialogs = dialogs::sync_live_dialogs(dialog_presence, &mut dialog_stack);
-            let active_workspace = sessions
-                .get(index)
-                .map(|session| PathBuf::from(&session.workspace_path))
-                .unwrap_or_else(|| workspace.to_path_buf());
-            let size = terminal.size().map_err(blora_types::BloraError::exec)?;
+            let current_session_id = sessions.get(index).map(|item| &item.id);
+            if selected_session_id.as_ref() != current_session_id {
+                selected_session_id = current_session_id.cloned();
+                active_workspace = sessions
+                    .get(index)
+                    .map(|session| PathBuf::from(&session.workspace_path))
+                    .unwrap_or_else(|| workspace.to_path_buf());
+                let next_workspace_key = slash_support::workspace_preference_key(&active_workspace);
+                if workspace_key != next_workspace_key {
+                    workspace_key = next_workspace_key;
+                    workspace_sync_pending = true;
+                }
+            }
+            let size = terminal_size;
             drawer_animation.close_if_unavailable(
                 &sidebar,
                 size.width,
@@ -449,13 +537,16 @@ fn run_main(
                     permission_mode,
                     &model_override,
                     &provider_override,
-                    passport_user_token.clone(),
+                    passport_user_token.as_deref(),
+                    Some(&background_wake_sender),
+                    Instant::now(),
+                    right_panel.chat.is_some(),
                 );
             }
             if right_panel.take_redraw_request() {
                 needs_redraw = true;
             }
-            let session_id = sessions.get(index).map(|item| item.id.clone());
+            let session_id = selected_session_id.clone();
             if mcp_session.as_ref() != session_id.as_ref() {
                 mcp_session = session_id.clone();
                 mcp_dialog = None;
@@ -515,6 +606,9 @@ fn run_main(
                     }
                 }
             }
+            if let Some(runtime) = runtime {
+                foreground.recheck(scope, runtime, &cancel, &mut status);
+            }
             if mcp_refresh.poll(
                 &mut mcp_dialog,
                 session_id.as_ref(),
@@ -568,23 +662,36 @@ fn run_main(
                 &mut dialog_stack,
                 &mut dialog_visuals,
             );
-            let session_changed = sync_selected_session_frame(
+            let previous_projection_session = cached.as_ref().map(|(id, _)| id);
+            projection_refresh_pending |= drain_resync_required;
+            let refresh_projection = runtime.is_some()
+                && (projection_refresh_pending
+                    || previous_projection_session != session_id.as_ref());
+            let session_frame = session_lifecycle::sync_selected_session_frame_detail(
                 runtime,
                 session_id.as_ref(),
                 &mut cached,
                 &mut last_routing_session,
                 &mut provider_override,
                 &mut model_override,
+                refresh_projection,
             );
+            projection_refresh_pending = false;
             // New sessions in a workspace inherit that workspace's last
             // explicit choice. Sessions that already declare routing keep it.
-            let workspace_key = slash_support::workspace_preference_key(&active_workspace);
             if last_workspace.as_deref() != Some(workspace_key.as_str()) {
                 last_workspace = Some(workspace_key.clone());
                 workspace_sync_pending = true;
             }
-            if session_changed {
+            if session_frame.identity_changed {
                 workspace_sync_pending = true;
+                sessions_changed = true;
+            }
+            if session_frame.projection_changed {
+                needs_redraw = true;
+            }
+            if sessions_changed {
+                sidebar.invalidate_cache();
             }
             if workspace_sync_pending {
                 // Local backends read their own store; daemon backends use the
@@ -638,14 +745,30 @@ fn run_main(
             }
             let approval_backend: Option<&dyn approval_backend::ApprovalBackend> =
                 runtime.map(|runtime| runtime as _);
-            let pending = approval_backend::pending_for_frame(
-                approval_backend,
-                &daemon_ui.approvals,
-                &right_panel,
-                session_id.as_ref(),
-            );
+            if runtime.is_some() {
+                let approval_key =
+                    approval_backend::ApprovalCacheKey::new(&right_panel, session_id.as_ref());
+                if approvals_dirty || approval_cache_key.as_ref() != Some(&approval_key) {
+                    pending = approval_backend::pending_for_frame(
+                        approval_backend,
+                        &[],
+                        &right_panel,
+                        session_id.as_ref(),
+                    );
+                    approval_cache_key = Some(approval_key);
+                    approvals_dirty = false;
+                }
+            } else {
+                pending.clone_from(&daemon_ui.approvals);
+            }
+            // `SessionMentions::sync` has its own input, cursor, owner, and
+            // session-list signature cache, so gray/white-space input is never
+            // rescanned and stale query state cannot survive intermediate
+            // keystrokes such as `@` followed by `f`.
             mentions.sync(&input, input.len(), session_id.as_ref(), &sessions);
-            right_panel.sync_mentions(&sessions);
+            if right_panel.chat.is_some() {
+                right_panel.sync_mentions(&sessions);
+            }
             let slash_hits = slash::matches(&input);
             slash::synchronize_selection(
                 &mut last_slash_token,
@@ -669,6 +792,8 @@ fn run_main(
                 frame_coordinator::presentation(frame_coordinator::PresentationInput {
                     model_override: &model_override,
                     provider_override: &provider_override,
+                    env_model: &presentation_env_model,
+                    env_provider: &presentation_env_provider,
                     passport_token_present: passport_user_token.is_some(),
                     foreground_running: foreground.running(),
                     daemon_running: daemon_ui.running,
@@ -699,9 +824,7 @@ fn run_main(
                 || drawer_animation.active(animation_now)
                 || right_panel.motion_active(animation_now)
                 || content_animation.active(animation_now)
-                || transcript_cache.reveal_active(animation_now)
-                || (presentation.running && !reduce_motion)
-                || (right_panel.chat.as_ref().is_some_and(|chat| chat.running) && !reduce_motion);
+                || transcript_cache.reveal_active(animation_now);
             let active_work = presentation.running
                 || right_panel.chat.as_ref().is_some_and(|chat| chat.running)
                 || git_jobs.actions_pending()
@@ -825,9 +948,6 @@ fn run_main(
                     git_status: &mut git_status,
                 },
             );
-            if let Some(runtime) = runtime {
-                foreground.recheck(scope, runtime, &cancel, &mut status);
-            }
             if finished {
                 // Work can finish after this frame was drawn. Request one more
                 // frame so running indicators and status text stop immediately.
@@ -861,6 +981,10 @@ fn run_main(
                     needs_redraw = true;
                     continue;
                 }
+                event_pump::Wake::Runtime(runtime_wake) => {
+                    event_pump::merge_runtime_wake(&mut pending_runtime_wake, runtime_wake);
+                    continue;
+                }
                 event_pump::Wake::Terminal(_) => {}
             }
             let mut event = match wake {
@@ -877,12 +1001,21 @@ fn run_main(
                 match event_pump.try_recv() {
                     Ok(event_pump::Wake::Terminal(next)) => event = next,
                     Ok(event_pump::Wake::Background) => {}
+                    Ok(event_pump::Wake::Runtime(runtime_wake)) => {
+                        event_pump::merge_runtime_wake(&mut pending_runtime_wake, runtime_wake)
+                    }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                 }
             }
             {
                 needs_redraw = true;
+                if let Event::Resize(width, height) = &event {
+                    terminal_size = ratatui::layout::Size {
+                        width: *width,
+                        height: *height,
+                    };
+                }
                 if let Event::Mouse(mouse) = &event {
                     pointer = Some((mouse.column, mouse.row));
                 }
@@ -931,12 +1064,12 @@ fn run_main(
                         sidebar: &mut sidebar,
                         right_panel: &mut right_panel,
                         screen: || {
-                            terminal
-                                .size()
-                                .map(|size| {
-                                    ratatui::layout::Rect::new(0, 0, size.width, size.height)
-                                })
-                                .map_err(blora_types::BloraError::exec)
+                            Ok(ratatui::layout::Rect::new(
+                                0,
+                                0,
+                                terminal_size.width,
+                                terminal_size.height,
+                            ))
                         },
                     },
                 )
@@ -1001,7 +1134,7 @@ fn run_main(
                                 continue;
                             }
                             if was_capturing
-                                || right_panel.agents_focused()
+                                || right_panel.agents_capture_active()
                                 || key.code == KeyCode::Esc
                             {
                                 continue;
@@ -1031,7 +1164,6 @@ fn run_main(
                             main_daemon::DaemonDialogTargets {
                                 top_dialog,
                                 confirmed_permission: &mut confirmed_permission,
-                                main_permission_owner: main_owner,
                                 dialog_stack: &mut dialog_stack,
                                 mcp_dialog: &mut mcp_dialog,
                                 settings_dialog: &mut settings_dialog,
@@ -1090,6 +1222,7 @@ fn run_main(
                     drawer_animation: &mut drawer_animation,
                     hits: &hits,
                     projection,
+                    approvals_dirty: &mut approvals_dirty,
                 }) {
                     event_routing::EarlyRoute::Consumed => continue,
                     event_routing::EarlyRoute::SelectSession(target) => {
@@ -1159,9 +1292,13 @@ fn run_main(
                         );
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
-                        if let Some(action) =
-                            main_keyboard::global_shortcut(top_dialog, &key, &input, main_owner)
-                        {
+                        let panel_owns_backtab = right_panel.backtab_owned_by_panel();
+                        if let Some(action) = main_keyboard::global_shortcut(
+                            top_dialog,
+                            &key,
+                            &input,
+                            right_panel.dialog_owner_is_main(top_dialog) && !panel_owns_backtab,
+                        ) {
                             match action {
                                 main_keyboard::GlobalShortcut::NewSession => {
                                     if view::is_empty_session(projection, sessions.get(index)) {
@@ -1181,7 +1318,7 @@ fn run_main(
                                     slash::open(&mut input, &mut slash_selected);
                                 }
                                 main_keyboard::GlobalShortcut::NextPermissionMode => {
-                                    if main_owner {
+                                    if right_panel.dialog_owner_is_main(top_dialog) {
                                         let _ =
                                             main_keyboard::apply_global_shortcut_with_preferences(
                                                 action,
@@ -1195,10 +1332,21 @@ fn run_main(
                                     }
                                 }
                                 main_keyboard::GlobalShortcut::ToggleInfoPanel => {
-                                    let (w, h) = crossterm::terminal::size().unwrap_or((124, 24));
-                                    right_panel.toggle_info_in(&sidebar, w, h);
+                                    right_panel.toggle_info_in(
+                                        &sidebar,
+                                        terminal_size.width,
+                                        terminal_size.height,
+                                    );
                                 }
                                 main_keyboard::GlobalShortcut::OpenSessionPicker => {
+                                    if client.is_none() {
+                                        refresh_sessions_from(
+                                            picker_backend,
+                                            &mut sessions,
+                                            &mut index,
+                                        );
+                                        sessions_refresh_pending = false;
+                                    }
                                     dialog_stack.activate(dialogs::DialogId::Session);
                                     session_picker = Some(
                                         session_coordinator.open(&sessions, session_id.as_ref()),
@@ -1244,8 +1392,8 @@ fn run_main(
                                 connect_dialog: &mut connect_dialog,
                                 provider_dialog: &mut provider_dialog,
                                 context_dialog: &mut context_dialog,
-                                settings_dialog: &mut settings_dialog,
                                 mcp_dialog: &mut mcp_dialog,
+                                settings_dialog: &mut settings_dialog,
                                 question_dialog: &mut question_dialog,
                                 harness_dialog: &mut harness_dialog,
                                 permission_dialog: &mut permission_dialog,
@@ -1271,7 +1419,7 @@ fn run_main(
                                 git_file_click: &mut git_file_click,
                                 question_frame: &question_frame,
                                 display_preferences: preferences,
-                                main_permission_owner: main_owner,
+                                approvals_dirty: &mut approvals_dirty,
                             },
                         }) {
                             main_keyboard::KeyboardOutcome::Consumed => {}
@@ -1407,8 +1555,6 @@ fn run_main(
                             }
                             MouseEventKind::Down(MouseButton::Left) => {
                                 let hit = hits.hit(mouse.column, mouse.row);
-                                let pointer_projection =
-                                    cached.as_ref().map(|(_, projection)| projection.clone());
                                 match main_pointer::dispatch(main_pointer::PointerContext {
                                     runtime,
                                     scope,
@@ -1418,8 +1564,8 @@ fn run_main(
                                     workspace: &active_workspace,
                                     sessions: &mut sessions,
                                     index: &mut index,
+                                    sessions_refresh_pending: &mut sessions_refresh_pending,
                                     cached: &mut cached,
-                                    projection: pointer_projection.as_ref(),
                                     session_id: session_id.as_ref(),
                                     sidebar: &mut sidebar,
                                     drawer_animation: &mut drawer_animation,
@@ -1439,8 +1585,8 @@ fn run_main(
                                         model: &mut model_override,
                                         provider: &mut provider_override,
                                         picker_backend,
+                                        local_backend: client.is_none(),
                                     },
-                                    main_permission_owner: main_owner,
                                     permission_mode: &mut permission_mode,
                                     confirmed_permission: &mut confirmed_permission,
                                     display_preferences: preferences,
@@ -1480,6 +1626,7 @@ fn run_main(
                                     slash_hits: &slash_hits,
                                     notice: &mut notice,
                                     status: &mut status,
+                                    approvals_dirty: &mut approvals_dirty,
                                 }) {
                                     main_pointer::PointerOutcome::Consumed => {}
                                     main_pointer::PointerOutcome::Submit(submit) => {
@@ -1511,6 +1658,8 @@ fn run_main(
                         );
                         let Some(command) = command else { continue };
                         if let Some(id) = session_id.as_ref() {
+                            let slash_main_permission_owner =
+                                right_panel.dialog_owner_is_main(top_dialog);
                             let previous_side_permission =
                                 right_panel.side_permission(permission_mode);
                             let mut command_side_mode =
@@ -1526,13 +1675,13 @@ fn run_main(
                                 message_roles: &mut message_roles,
                                 command: &command,
                                 session_id: id,
-                                permission_mode: if main_owner {
+                                permission_mode: if slash_main_permission_owner {
                                     &mut permission_mode
                                 } else {
                                     &mut command_side_mode
                                 },
                                 main_permission: slash_main_permission,
-                                main_permission_owner: main_owner,
+                                main_permission_owner: slash_main_permission_owner,
                                 permission_panel: &mut right_panel,
                                 permission_confirmation: &mut confirmed_permission,
                                 sessions: &mut sessions,
@@ -1560,6 +1709,14 @@ fn run_main(
                                 );
                             }
                             if matches!(outcome, slash_outcome::SlashOutcome::SessionPicker) {
+                                if client.is_none() {
+                                    refresh_sessions_from(
+                                        picker_backend,
+                                        &mut sessions,
+                                        &mut index,
+                                    );
+                                    sessions_refresh_pending = false;
+                                }
                                 dialog_stack.activate(dialogs::DialogId::Session);
                                 session_picker =
                                     Some(session_coordinator.open(&sessions, session_id.as_ref()));
@@ -1716,6 +1873,150 @@ fn legacy_permission(enabled: bool) -> PermissionMode {
     }
 }
 
+/// Apply a merged runtime wake directly to the selected cached projection.
+/// Returns `true` only when every event belongs to the selected session and
+/// forms a contiguous sequence starting at `cached.last_sequence + 1`.
+fn apply_runtime_wake_directly(
+    cached: &mut Option<(SessionId, blora_session::SessionProjection)>,
+    selected_session_id: Option<&SessionId>,
+    wake: &event_pump::RuntimeWake,
+) -> bool {
+    if wake.events.is_empty() {
+        return false;
+    }
+    let Some(selected_session_id) = selected_session_id else {
+        return false;
+    };
+    let current_last_sequence = {
+        let Some((cached_id, projection)) = cached.as_ref() else {
+            return false;
+        };
+        if cached_id != selected_session_id {
+            return false;
+        }
+        projection.last_sequence
+    };
+    let mut expected = current_last_sequence.saturating_add(1);
+    for event in &wake.events {
+        if &event.session_id != selected_session_id || event.sequence != expected {
+            return false;
+        }
+        if event.validate().is_err() || event.decode_payload().is_err() {
+            return false;
+        }
+        expected = expected.saturating_add(1);
+    }
+    let mut valid = true;
+    {
+        let Some((_, projection)) = cached.as_mut() else {
+            return false;
+        };
+        for event in &wake.events {
+            if projection.apply(event).is_err() {
+                // `apply` advances `last_sequence` before decoding. Drop the
+                // partially updated cache and schedule a full refresh instead
+                // of ever exposing or reusing an inconsistent projection.
+                valid = false;
+                break;
+            }
+        }
+    }
+    if !valid {
+        *cached = None;
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod runtime_wake_projection_tests {
+    use super::*;
+    use crate::event_pump::RuntimeWake;
+    use blora_events::{KnownPayload, NewEvent, SessionTitleChanged};
+    use blora_types::SystemClock;
+
+    fn title_event(session: &SessionId, sequence: u64, title: &str) -> blora_events::EventEnvelope {
+        blora_events::EventEnvelope::from_new(
+            NewEvent::new(
+                session.clone(),
+                KnownPayload::SessionTitleChanged(SessionTitleChanged {
+                    title: title.to_owned(),
+                    generated: false,
+                }),
+            ),
+            sequence,
+            &SystemClock,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn runtime_wake_applies_contiguous_events_without_cloning_projection() {
+        let session = SessionId::generate();
+        let projection = sample_projection(&session);
+        let mut cached = Some((session.clone(), projection));
+        let wake = RuntimeWake {
+            session_id: Some(session.clone()),
+            projection_dirty: true,
+            events: vec![title_event(&session, 2, "second")],
+            ..RuntimeWake::default()
+        };
+        assert!(apply_runtime_wake_directly(
+            &mut cached,
+            Some(&session),
+            &wake
+        ));
+        let (_, applied) = cached.unwrap();
+        assert_eq!(applied.last_sequence, 2);
+        assert_eq!(applied.session.unwrap().title.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn runtime_wake_rejects_sequence_gaps_and_wrong_sessions() {
+        let session = SessionId::generate();
+        let other = SessionId::generate();
+        let projection = sample_projection(&session);
+        let mut cached = Some((session.clone(), projection));
+        let gap = RuntimeWake {
+            session_id: Some(session.clone()),
+            events: vec![title_event(&session, 3, "gap")],
+            ..RuntimeWake::default()
+        };
+        assert!(!apply_runtime_wake_directly(
+            &mut cached,
+            Some(&session),
+            &gap
+        ));
+        let wrong = RuntimeWake {
+            session_id: Some(other.clone()),
+            events: vec![title_event(&other, 2, "wrong")],
+            ..RuntimeWake::default()
+        };
+        assert!(!apply_runtime_wake_directly(
+            &mut cached,
+            Some(&session),
+            &wrong
+        ));
+        assert_eq!(cached.as_ref().unwrap().1.last_sequence, 1);
+    }
+
+    fn sample_projection(session: &SessionId) -> blora_session::SessionProjection {
+        let mut projection = blora_session::SessionProjection::new();
+        projection.session = Some(blora_session::SessionRecord {
+            id: session.clone(),
+            title: Some("first".into()),
+            workspace_path: "/tmp".into(),
+            mode: Mode::Code,
+            status: blora_types::SessionStatus::Active,
+            parent_session_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        });
+        projection.last_sequence = 1;
+        projection
+    }
+}
+
 #[cfg(test)]
 mod daemon_projection_update_tests {
     use super::*;
@@ -1766,14 +2067,17 @@ mod daemon_projection_update_tests {
             )
             .unwrap();
         let update = main_daemon::ViewUpdate {
-            sessions: Vec::new(),
+            sessions: None,
             active: session,
             projection: Some(projection),
+            projection_base: None,
+            projection_events: Vec::new(),
             approvals: Vec::new(),
             interrupted: false,
             recovery_blocked: false,
             running: false,
             agent_error: None,
+            sessions_dirty: false,
             workspace_default: None,
         };
         assert_eq!(update.projection.unwrap().subagents[0].id, agent);

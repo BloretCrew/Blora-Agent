@@ -18,12 +18,81 @@ impl RightPanel {
             Event::Key(key)
                 if key.kind == KeyEventKind::Press
                     && key.code == KeyCode::BackTab
+                    && key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::SHIFT)
                     && self.chat_focused() =>
             {
                 Some(Control::Permission)
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn effective_owner(&self) -> ControlOwner {
+        if let Some(chat) = self.chat.as_ref().filter(|_| self.chat_focused()) {
+            return ControlOwner::Side(chat.id.clone());
+        }
+        ControlOwner::Main
+    }
+
+    /// Resolve the target for a stacked control dialog. Once a dialog owns a
+    /// side-chat target, blurring the right panel must not silently redirect
+    /// dialog actions to the main session. A closed side chat still falls back
+    /// to the main session.
+    pub(crate) fn owner_for_dialog(
+        &self,
+        top_dialog: Option<crate::dialogs::DialogId>,
+    ) -> ControlOwner {
+        use crate::dialogs::DialogId;
+        let owned_dialog = matches!(
+            top_dialog,
+            Some(
+                DialogId::Permission | DialogId::Settings | DialogId::Provider | DialogId::Context
+            )
+        );
+        if !owned_dialog {
+            return self.effective_owner();
+        }
+        match &self.control_owner {
+            ControlOwner::Side(id) if self.chat.as_ref().is_some_and(|chat| &chat.id == id) => {
+                ControlOwner::Side(id.clone())
+            }
+            ControlOwner::Main => ControlOwner::Main,
+            _ => self.effective_owner(),
+        }
+    }
+
+    pub(crate) fn dialog_owner_is_main(
+        &self,
+        top_dialog: Option<crate::dialogs::DialogId>,
+    ) -> bool {
+        matches!(self.owner_for_dialog(top_dialog), ControlOwner::Main)
+    }
+
+    pub(crate) fn sync_control_owner(&mut self) {
+        self.control_owner = self.effective_owner();
+    }
+
+    /// Resolve the dialog owner and persist it for widgets rendered after the
+    /// event. Owner-bound dialogs retain their side-chat target even if the
+    /// right panel later blurs; the chat id is validated against the live chat.
+    pub(crate) fn sync_control_owner_for_dialog(
+        &mut self,
+        top_dialog: Option<crate::dialogs::DialogId>,
+    ) -> ControlOwner {
+        self.control_owner = self.owner_for_dialog(top_dialog);
+        self.control_owner.clone()
+    }
+
+    pub(crate) fn open_permission_control(
+        &mut self,
+        main_permission: blora_policy::PermissionMode,
+    ) -> Option<blora_policy::PermissionMode> {
+        let chat = self.chat.as_ref()?;
+        let current = chat.permission(main_permission);
+        self.control_owner = ControlOwner::Side(chat.id.clone());
+        Some(current)
     }
 
     pub fn inherit_controls(
@@ -68,6 +137,14 @@ impl RightPanel {
         }
     }
 
+    pub(crate) fn control_chat_mut(&mut self) -> Option<&mut SideChat> {
+        let id = match &self.control_owner {
+            ControlOwner::Main => return None,
+            ControlOwner::Side(id) => id.clone(),
+        };
+        self.chat.as_mut().filter(|chat| chat.id == id)
+    }
+
     pub fn apply_permission(
         &mut self,
         mode: blora_policy::PermissionMode,
@@ -82,19 +159,6 @@ impl RightPanel {
                     chat.set_permission(mode, *main);
                 }
             }
-        }
-    }
-
-    /// Apply a side-chat permission choice without touching the main mode.
-    pub(crate) fn apply_permission_with_main(
-        &mut self,
-        mode: blora_policy::PermissionMode,
-        main: blora_policy::PermissionMode,
-    ) {
-        if let Some(chat_id) = self.control_chat().map(|chat| chat.id.clone())
-            && let Some(chat) = self.chat.as_mut().filter(|chat| chat.id == chat_id)
-        {
-            chat.set_permission(mode, main);
         }
     }
 
@@ -157,16 +221,16 @@ impl RightPanel {
         let primary = main
             .and_then(|id| backend.pending_approvals(id.as_str()).ok())
             .unwrap_or_default();
+        let side_selected = self.chat_focused() || primary.is_empty();
+        if !side_selected || self.chat.is_none() {
+            return primary;
+        }
         let side = self
             .chat
             .as_ref()
             .and_then(|chat| backend.pending_approvals(chat.id.as_str()).ok())
             .unwrap_or_default();
-        if !side.is_empty() && (self.chat_focused() || primary.is_empty()) {
-            side
-        } else {
-            primary
-        }
+        if !side.is_empty() { side } else { primary }
     }
 }
 
@@ -228,9 +292,9 @@ mod tests {
         assert_eq!(
             panel.control_event(&Event::Key(KeyEvent::new(
                 KeyCode::BackTab,
-                KeyModifiers::SHIFT,
+                KeyModifiers::NONE,
             ))),
-            Some(Control::Permission)
+            None
         );
     }
 

@@ -16,6 +16,7 @@ use super::sessions::{
 use super::state::{InputMode, SessionInputModeAction};
 use super::view::DaemonViewState;
 use crate::daemon_client::{ClientLease, DaemonClient};
+use crate::event_pump::WakeSender;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum EventOutcome {
@@ -110,6 +111,10 @@ impl Coordinator {
         self.redraw = true;
     }
 
+    pub(super) fn set_wake(&mut self, wake: WakeSender) {
+        self.event_feed.set_wake(wake);
+    }
+
     pub(super) fn set_layout(&mut self, width: usize, reduce_motion: bool) {
         if self.event_feed.set_layout(width, reduce_motion) {
             self.redraw = true;
@@ -167,7 +172,7 @@ impl Coordinator {
         &mut self,
         client: &DaemonClient,
         event: Event,
-        width: impl FnOnce() -> usize,
+        width: usize,
     ) -> EventOutcome {
         self.redraw = true;
         let Self {
@@ -295,7 +300,6 @@ impl Coordinator {
                             pending_approval,
                             pending_request: run_monitor,
                         };
-                        let width = width();
                         match select_session(
                             client,
                             &session_id,

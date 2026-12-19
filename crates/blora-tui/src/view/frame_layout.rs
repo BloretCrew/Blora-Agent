@@ -88,16 +88,25 @@ pub(super) fn split_in(
     desktop: Option<(Rect, Rect)>,
 ) -> FrameRegions {
     if let Some((header, hints)) = desktop {
-        let mut constraints = vec![Constraint::Length(1), Constraint::Min(1)];
+        let mut constraints = [Constraint::Length(1); 6];
+        let mut count = 0usize;
+        constraints[count] = Constraint::Length(1);
+        count += 1;
+        constraints[count] = Constraint::Min(1);
+        count += 1;
         if keep_approval {
-            constraints.push(Constraint::Length(1));
+            constraints[count] = Constraint::Length(1);
+            count += 1;
         }
         if extra > 0 {
-            constraints.push(Constraint::Length(extra));
+            constraints[count] = Constraint::Length(extra);
+            count += 1;
         }
-        constraints.push(Constraint::Length(4));
-        constraints.push(Constraint::Length(1));
-        let chunks = Layout::vertical(constraints).split(area);
+        constraints[count] = Constraint::Length(4);
+        count += 1;
+        constraints[count] = Constraint::Length(1);
+        count += 1;
+        let chunks = Layout::vertical(constraints[..count].iter().copied()).split(area);
         let mut index = 2;
         let approval = keep_approval.then(|| {
             index += 1;
@@ -118,30 +127,34 @@ pub(super) fn split_in(
             hints,
         };
     }
-    let mut constraints = vec![Constraint::Length(1)];
+    let mut constraints = [Constraint::Length(1); 8];
+    let mut count = 1usize;
     if !tiny {
-        constraints.push(Constraint::Length(1));
+        constraints[count] = Constraint::Length(1);
+        count += 1;
     }
-    constraints.push(Constraint::Min(1));
+    constraints[count] = Constraint::Min(1);
+    count += 1;
     if keep_approval {
-        constraints.push(Constraint::Length(1));
+        constraints[count] = Constraint::Length(1);
+        count += 1;
     }
     if extra > 0 {
-        constraints.push(Constraint::Length(extra));
+        constraints[count] = Constraint::Length(extra);
+        count += 1;
     }
-    constraints.push(Constraint::Length(if tiny || area.height < 22 {
-        2
-    } else {
-        4
-    }));
+    constraints[count] = Constraint::Length(if tiny || area.height < 22 { 2 } else { 4 });
+    count += 1;
     if !tiny {
-        constraints.push(Constraint::Length(1));
+        constraints[count] = Constraint::Length(1);
+        count += 1;
     }
     if show_hints {
-        constraints.push(Constraint::Length(1));
+        constraints[count] = Constraint::Length(1);
+        count += 1;
     }
 
-    let chunks = Layout::vertical(constraints).split(area);
+    let chunks = Layout::vertical(constraints[..count].iter().copied()).split(area);
     let mut index = 0;
     let header = chunks[index];
     index += 1;

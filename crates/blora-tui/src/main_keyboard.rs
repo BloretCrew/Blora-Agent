@@ -62,13 +62,15 @@ pub(super) fn global_shortcut(
     }
     if main_owner
         && top_dialog.is_none()
-        && input_routing::next_main_permission_mode(top_dialog, key, PermissionMode::Ask).is_some()
+        && key.code == KeyCode::BackTab
+        && key.modifiers.contains(KeyModifiers::SHIFT)
     {
         return Some(GlobalShortcut::NextPermissionMode);
     }
     None
 }
 
+#[cfg(test)]
 pub(super) fn apply_global_shortcut(
     action: GlobalShortcut,
     top_dialog: Option<DialogId>,
@@ -77,30 +79,15 @@ pub(super) fn apply_global_shortcut(
     confirmed_permission: &mut PermissionMode,
     status: &mut String,
 ) -> bool {
-    #[cfg(test)]
-    {
-        apply_global_shortcut_with_preferences(
-            action,
-            top_dialog,
-            key,
-            permission_mode,
-            confirmed_permission,
-            &traffic_controls::NoopPermissionPreferences,
-            status,
-        )
-    }
-    #[cfg(not(test))]
-    {
-        let _ = (
-            action,
-            top_dialog,
-            key,
-            permission_mode,
-            confirmed_permission,
-            status,
-        );
-        false
-    }
+    apply_global_shortcut_with_preferences(
+        action,
+        top_dialog,
+        key,
+        permission_mode,
+        confirmed_permission,
+        &traffic_controls::NoopPermissionPreferences,
+        status,
+    )
 }
 
 pub(super) fn apply_global_shortcut_with_preferences(
@@ -194,7 +181,7 @@ pub(super) struct KeyboardValues<'a, 'scope> {
     pub git_file_click: &'a mut git_dialog::FileClickState,
     pub question_frame: &'a question::FrameSync,
     pub display_preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
-    pub main_permission_owner: bool,
+    pub approvals_dirty: &'a mut bool,
 }
 
 pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutcome {
@@ -230,13 +217,14 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         }
         return KeyboardOutcome::Consumed;
     }
+    let permission_owner_is_main = context.right_panel.dialog_owner_is_main(top_dialog);
     if traffic_controls::dispatch_permission_picker(
         top_dialog,
         traffic_controls::PickerInput::Key(key.code),
         context.modal_presence.permission_dialog,
         context.right_panel,
         context.values.permission_mode,
-        context.values.main_permission_owner,
+        permission_owner_is_main,
         context.values.confirmed_permission,
         Some(context.values.display_preferences),
         context.values.status,
@@ -415,13 +403,17 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
             context.scroll_animation,
             Instant::now(),
         ) => {}
-        code if approval_backend::dispatch_quick_key(
-            context.runtime,
-            top_dialog,
-            code,
-            context.input.is_empty(),
-            context.pending,
-        ) => {}
+        code if {
+            let (consumed, dirty) = approval_backend::dispatch_quick_key_and_dirty(
+                context.runtime,
+                top_dialog,
+                code,
+                context.input.is_empty(),
+                context.pending,
+            );
+            *context.values.approvals_dirty |= dirty;
+            consumed
+        } => {}
         code if theme_dialog::dispatch_key(
             top_dialog,
             code,
@@ -441,7 +433,7 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         code if let Some(action) = settings::InputAction::key(code)
             && {
                 let was_focus = settings::focus_mode();
-                let main_owner = context.values.main_permission_owner;
+                let main_owner = permission_owner_is_main;
                 let previous_permission = if main_owner {
                     *context.values.permission_mode
                 } else {
@@ -467,7 +459,7 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                         provider: context.values.provider,
                     },
                     context.values.status,
-                    context.values.main_permission_owner,
+                    main_owner,
                     context.values.display_preferences,
                 );
                 if handled && settings_permission != previous_permission {
@@ -922,19 +914,31 @@ mod tests {
             Some(GlobalShortcut::OpenSlashMenu)
         );
 
-        let mut permission = PermissionMode::Ask;
-        let mut confirmed_permission = PermissionMode::Ask;
+        let mut permission = PermissionMode::Auto;
+        let mut confirmed_permission = PermissionMode::Auto;
         let mut status = String::new();
-        assert!(apply_global_shortcut(
-            GlobalShortcut::NextPermissionMode,
-            None,
-            &key(KeyCode::BackTab, KeyModifiers::SHIFT),
-            &mut permission,
-            &mut confirmed_permission,
-            &mut status,
-        ));
-        assert_eq!(permission, PermissionMode::Plan);
-        assert!(!status.is_empty());
+        for expected in [
+            PermissionMode::AutoEdit,
+            PermissionMode::Ask,
+            PermissionMode::Plan,
+            PermissionMode::Yolo,
+            PermissionMode::Auto,
+        ] {
+            assert!(apply_global_shortcut(
+                GlobalShortcut::NextPermissionMode,
+                None,
+                &key(KeyCode::BackTab, KeyModifiers::SHIFT),
+                &mut permission,
+                &mut confirmed_permission,
+                &mut status,
+            ));
+            assert_eq!(permission, expected);
+            assert!(!status.is_empty());
+        }
+        assert_eq!(
+            global_shortcut(None, &key(KeyCode::BackTab, KeyModifiers::SHIFT), "", true),
+            Some(GlobalShortcut::NextPermissionMode)
+        );
         assert_eq!(
             global_shortcut(None, &key(KeyCode::BackTab, KeyModifiers::SHIFT), "", false),
             None

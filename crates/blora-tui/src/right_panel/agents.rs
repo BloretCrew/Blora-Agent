@@ -68,7 +68,10 @@ impl State {
     }
 
     fn sync(&mut self, items: &[SubagentView]) {
-        self.visible = visible_items(items, self.show_all).len();
+        self.visible = items
+            .iter()
+            .filter(|item| self.show_all || !is_terminal_status(&item.status))
+            .count();
         self.selected = self.selected.min(self.visible.saturating_sub(1));
         if self
             .expanded

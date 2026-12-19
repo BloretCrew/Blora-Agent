@@ -86,11 +86,10 @@ pub(crate) fn render_readonly_lines(
     theme: &Theme,
 ) {
     let height = area.height as usize;
-    if height == 0 || lines.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Vec::<Line<'static>>::new()).style(theme.base()),
-            area,
-        );
+    let base_style = theme.base();
+    let buf = frame.buffer_mut();
+    buf.set_style(area, base_style);
+    if height == 0 || lines.is_empty() || area.width == 0 {
         return;
     }
     let max_scroll = lines.len().saturating_sub(height);
@@ -100,9 +99,20 @@ pub(crate) fn render_readonly_lines(
         .saturating_sub(height)
         .saturating_sub(from_bottom);
     let end = (start + height).min(lines.len());
-    let visible = lines[start..end].to_vec();
-    let visible = highlight_selection(visible, area, selection, theme);
-    frame.render_widget(Paragraph::new(visible).style(theme.base()), area);
+    if let Some(selection) = selection {
+        let visible = highlight_selection(lines[start..end].to_vec(), area, Some(selection), theme);
+        for (row, line) in visible.iter().enumerate() {
+            let line_area = Rect::new(area.x, area.y + row as u16, area.width, 1);
+            let line_style = base_style.patch(line.style);
+            view::render_line_to_buffer(line, line_area, buf, line_style);
+        }
+        return;
+    }
+    for (row, line) in lines[start..end].iter().enumerate() {
+        let line_area = Rect::new(area.x, area.y + row as u16, area.width, 1);
+        let line_style = base_style.patch(line.style);
+        view::render_line_to_buffer(line, line_area, buf, line_style);
+    }
 }
 
 pub(crate) fn render_composer(

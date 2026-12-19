@@ -175,12 +175,34 @@ pub(super) async fn list_artifacts(
         .into_iter()
         .filter(|row| ensure_session(&state, &headers, &row.session_id).is_ok())
         .map(|row| {
+            let open_path = row
+                .path
+                .as_deref()
+                .and_then(|relative| {
+                    super::workbench::session_workspace(&state, &row.session_id)
+                        .ok()
+                        .map(|workspace| (workspace, relative))
+                })
+                .and_then(|(workspace, relative)| {
+                    if relative == "sqlite:artifacts" {
+                        return None;
+                    }
+                    super::workbench::workspace_file_target(&workspace, relative)
+                        .ok()
+                        .filter(|target| target.is_file())
+                        .map(|target| target.to_string_lossy().into_owned())
+                });
             serde_json::json!({
                 "id": row.id.to_string(), "session_id": row.session_id.to_string(),
                 "kind": row.kind, "path": row.path,
-                "content": row.content.map(|text| if text.len() > 2000 {
-                    format!("{}…", &text[..2000])
-                } else { text }),
+                "content": row.content.map(|text| {
+                    if text.chars().count() > 2000 {
+                        format!("{}…", text.chars().take(2000).collect::<String>())
+                    } else {
+                        text
+                    }
+                }),
+                "open_path": open_path,
                 "created_at": row.created_at.to_rfc3339(),
             })
         })

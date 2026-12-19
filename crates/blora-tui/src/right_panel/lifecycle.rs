@@ -18,6 +18,11 @@ impl CancellationRegistry {
     pub(super) fn guard(&self) -> CancelGuard {
         CancelGuard(self.tokens.clone())
     }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.tokens.lock().unwrap().len()
+    }
 }
 
 impl Drop for CancellationRegistry {
@@ -61,6 +66,7 @@ impl RightPanel {
     ) -> Option<thread::ScopedJoinHandle<'scope, ()>> {
         let request = self.request(permission, model, provider, token)?;
         let sender = self.done_tx.clone();
+        let wake = self.daemon_chat_wake.clone();
         Some(scope.spawn(move || {
             let result = runtime.run(
                 &request.id,
@@ -72,6 +78,9 @@ impl RightPanel {
                 .map(|_| i18n::tr("right.done", "已完成"))
                 .unwrap_or_else(|error| error.to_string());
             let _ = sender.send((request.id, status));
+            if let Some(wake) = wake {
+                wake.notify();
+            }
         }))
     }
 
@@ -89,6 +98,13 @@ impl RightPanel {
     ) -> Option<RunRequest> {
         let chat = self.chat.as_mut()?;
         if chat.running || chat.queue.is_empty() {
+            return None;
+        }
+        let effective_permission = chat.permission(permission);
+        if effective_permission == blora_policy::PermissionMode::Yolo
+            && !chat.is_permission_confirmed(blora_policy::PermissionMode::Yolo)
+        {
+            chat.status = "需先显式确认侧聊全自动权限".to_owned();
             return None;
         }
         let (model, provider) = chat.route.get_or_insert_with(|| {
@@ -117,12 +133,7 @@ impl RightPanel {
             id: chat.id.clone(),
             prompt,
             cancel: chat.cancel.clone(),
-            options: crate::tui_run_options(
-                *chat.permission.get_or_insert(permission),
-                model,
-                provider,
-                token,
-            ),
+            options: crate::tui_run_options(effective_permission, model, provider, token),
         })
     }
 
@@ -131,7 +142,8 @@ impl RightPanel {
             .save_if_due(&self.files, runtime, workspace);
         let drawer_open = self.mobile_drawer.replace(false);
         self.area.set(self.regions(area).1);
-        if self.area.get().is_none() && !drawer_open {
+        let visible = self.area.get().is_some();
+        if !visible && !drawer_open {
             self.focused = false;
         }
         if self.tabs.contains(&Tab::Files) {
@@ -150,18 +162,36 @@ impl RightPanel {
             picker.sync();
         }
         if let Some(terminal) = self.terminal.as_mut() {
-            terminal.poll();
-            if terminal.take_changed() {
-                self.redraw_requested.set(true);
-            }
-            if let Some(area) = self.area.get() {
-                let _ =
-                    terminal.resize(area.width.saturating_sub(1), area.height.saturating_sub(4));
+            if self.active == Tab::Terminal {
+                terminal.poll();
+                if terminal.take_changed() {
+                    self.redraw_requested.set(true);
+                }
+                if let Some(area) = self.area.get() {
+                    let _ = terminal
+                        .resize(area.width.saturating_sub(1), area.height.saturating_sub(4));
+                }
             }
         }
         if let Some(chat) = self.chat.as_mut() {
-            chat.drain_completions(&self.done_rx);
-            let _ = runtime.refresh_projection(&chat.id, &mut chat.projection);
+            if self.active == Tab::Chat {
+                if chat.drain_completions(&self.done_rx) {
+                    self.redraw_requested.set(true);
+                }
+                if self.chat_projection_dirty {
+                    match runtime.refresh_projection(&chat.id, &mut chat.projection) {
+                        Ok(changed) => {
+                            self.chat_projection_dirty = false;
+                            if changed {
+                                self.redraw_requested.set(true);
+                            }
+                        }
+                        Err(_) => {
+                            self.chat_projection_dirty = true;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -219,7 +249,12 @@ impl RightPanel {
             match tab {
                 Tab::Terminal => {
                     self.terminal_workspace = workspace.to_path_buf();
-                    match crate::right_terminal::TerminalPane::spawn(workspace, 34, 13) {
+                    match crate::right_terminal::TerminalPane::spawn_with_wake(
+                        workspace,
+                        34,
+                        13,
+                        self.daemon_chat_wake.clone(),
+                    ) {
                         Ok(pane) => self.terminal = Some(pane),
                         Err(error) => self.terminal_error = error,
                     }
@@ -232,6 +267,7 @@ impl RightPanel {
                 }) {
                     Ok(session) => {
                         self.chat = Some(SideChat::new(session, workspace));
+                        self.chat_projection_dirty = true;
                     }
                     Err(error) => self.chat_error = error.to_string(),
                 },
@@ -266,7 +302,12 @@ impl RightPanel {
         let (cols, rows) = area
             .map(|rect| (rect.width, rect.height.saturating_sub(1)))
             .unwrap_or((34, 13));
-        match crate::right_terminal::TerminalPane::spawn(&self.terminal_workspace, cols, rows) {
+        match crate::right_terminal::TerminalPane::spawn_with_wake(
+            &self.terminal_workspace,
+            cols,
+            rows,
+            self.daemon_chat_wake.clone(),
+        ) {
             Ok(pane) => self.terminal = Some(pane),
             Err(error) => self.terminal_error = error,
         }
@@ -302,6 +343,11 @@ impl RightPanel {
                 if let Some(chat) = self.chat.take() {
                     chat.close();
                 }
+                self.chat_projection_dirty = false;
+                self.daemon_chat_stream = None;
+                self.daemon_chat_dirty_sequence = 0;
+                self.daemon_chat_force_full = false;
+                self.control_owner = ControlOwner::Main;
             }
             _ => {}
         }

@@ -9,6 +9,15 @@ use ratatui::text::Line;
 pub(super) use render::{ChatRenderContext, render as render_chat};
 
 impl SideChat {
+    /// Clear transient slash input state after a command has been executed.
+    pub(in crate::right_panel) fn finish_slash_command(&mut self) {
+        self.draft.clear();
+        self.cursor = 0;
+        self.history.invalidate();
+        self.slash_selected = 0;
+        self.slash_dismissed = false;
+    }
+
     pub(super) fn new(id: SessionId, workspace: &Path) -> Self {
         Self {
             id,
@@ -47,12 +56,15 @@ impl SideChat {
     pub(super) fn drain_completions(
         &mut self,
         receiver: &std::sync::mpsc::Receiver<(SessionId, String)>,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         while let Ok((id, status)) = receiver.try_recv() {
             if id == self.id {
                 self.finish_run(status);
+                changed = true;
             }
         }
+        changed
     }
 
     pub(super) fn close(&self) {
@@ -88,7 +100,14 @@ impl SideChat {
         &self,
         fallback: blora_policy::PermissionMode,
     ) -> blora_policy::PermissionMode {
-        self.permission.unwrap_or(fallback)
+        self.permission
+            .or_else(|| {
+                self.projection
+                    .permission_mode
+                    .as_deref()
+                    .and_then(blora_policy::PermissionMode::parse)
+            })
+            .unwrap_or(fallback)
     }
     pub(crate) fn set_permission(
         &mut self,
@@ -100,24 +119,108 @@ impl SideChat {
             return false;
         }
         self.permission = Some(mode);
-        if mode == blora_policy::PermissionMode::Yolo {
-            self.mark_permission_confirmed(mode);
-        } else {
-            self.confirmed_permission = None;
-        }
+        self.confirmed_permission = None;
         true
     }
-    pub(crate) fn confirmed_permission_mode(
-        &self,
-        fallback: blora_policy::PermissionMode,
-    ) -> blora_policy::PermissionMode {
-        self.confirmed_permission
-            .unwrap_or_else(|| self.permission(fallback))
-    }
-    pub(crate) fn mark_permission_confirmed(&mut self, mode: blora_policy::PermissionMode) {
-        if self.permission(mode) == mode {
-            self.confirmed_permission = Some(mode);
+    /// Explicitly select a side-chat permission mode from a user action. When
+    /// entering full auto, mark the choice as confirmed and return true only
+    /// for the first confirmation of that mode so the caller can emit one
+    /// non-blocking warning.
+    pub(crate) fn select_permission_explicit(
+        &mut self,
+        mode: blora_policy::PermissionMode,
+        main: blora_policy::PermissionMode,
+    ) -> bool {
+        let previous = self.permission(main);
+        let already_confirmed = mode == previous && self.is_permission_confirmed(mode);
+        let changed = mode != previous;
+        self.permission = Some(mode);
+        if changed {
+            self.confirmed_permission = None;
         }
+        if mode == blora_policy::PermissionMode::Yolo && !already_confirmed {
+            self.confirmed_permission = Some(mode);
+            return true;
+        }
+        false
+    }
+    pub(crate) fn is_permission_confirmed(&self, mode: blora_policy::PermissionMode) -> bool {
+        self.confirmed_permission == Some(mode) && self.permission(mode) == mode
+    }
+    pub(in crate::right_panel) fn apply_permission_plan_for_local(
+        &mut self,
+        plan: crate::slash_commands::PermissionCommandPlan,
+        main_permission: blora_policy::PermissionMode,
+    ) {
+        let result = self.permission_plan_result(plan, main_permission);
+        self.finish_permission_plan(result);
+    }
+
+    pub(in crate::right_panel) fn apply_permission_plan_for_daemon(
+        &mut self,
+        plan: crate::slash_commands::PermissionCommandPlan,
+        main_permission: blora_policy::PermissionMode,
+        client: Option<&crate::daemon_client::DaemonClient>,
+    ) {
+        let result = match plan {
+            crate::slash_commands::PermissionCommandPlan::Set(next) => {
+                let Some(client) = client else {
+                    return self.finish_permission_plan(Err(
+                        "侧聊权限切换失败：daemon 客户端不可用".to_owned(),
+                    ));
+                };
+                match client.set_session_permission(
+                    self.id.as_str(),
+                    next,
+                    next == blora_policy::PermissionMode::Yolo,
+                ) {
+                    Ok(_) => {
+                        let entering_yolo = self.select_permission_explicit(next, main_permission);
+                        Ok(self.permission_set_notice(next, entering_yolo))
+                    }
+                    Err(error) => Err(format!("侧聊权限切换失败：{error}")),
+                }
+            }
+            other => self.permission_plan_result(other, main_permission),
+        };
+        self.finish_permission_plan(result);
+    }
+
+    fn permission_plan_result(
+        &mut self,
+        plan: crate::slash_commands::PermissionCommandPlan,
+        main_permission: blora_policy::PermissionMode,
+    ) -> Result<String, String> {
+        let current = self.permission(main_permission);
+        match plan {
+            crate::slash_commands::PermissionCommandPlan::Query => {
+                Ok(crate::slash_commands::permission_summary(current))
+            }
+            crate::slash_commands::PermissionCommandPlan::Message(message) => Ok(message),
+            crate::slash_commands::PermissionCommandPlan::Set(next) => {
+                let entering_yolo = self.select_permission_explicit(next, main_permission);
+                Ok(self.permission_set_notice(next, entering_yolo))
+            }
+        }
+    }
+
+    fn permission_set_notice(
+        &self,
+        next: blora_policy::PermissionMode,
+        entering_yolo: bool,
+    ) -> String {
+        if next == blora_policy::PermissionMode::Yolo && entering_yolo {
+            crate::traffic_controls::bypass_warning(next)
+        } else {
+            crate::i18n::permission_changed(next)
+        }
+    }
+
+    fn finish_permission_plan(&mut self, result: Result<String, String>) {
+        self.slash_notice = Some(match result {
+            Ok(message) | Err(message) => message,
+        });
+        self.finish_slash_command();
     }
     pub(in crate::right_panel) fn run_command(
         &mut self,

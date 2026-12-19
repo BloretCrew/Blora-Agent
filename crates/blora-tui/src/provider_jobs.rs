@@ -24,6 +24,13 @@ pub(super) struct ProviderJobs {
 }
 
 impl ProviderJobs {
+    pub(super) fn set_wake(&mut self, wake: crate::event_pump::WakeSender) {
+        self.catalog.set_wake(wake.clone());
+        self.oauth.set_wake(wake.clone());
+        self.connect.set_wake(wake.clone());
+        self.models.set_wake(wake);
+    }
+
     pub(super) fn attach_daemon(&mut self, daemon: Option<crate::daemon_client::DaemonClient>) {
         self.daemon = daemon;
     }

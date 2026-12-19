@@ -27,7 +27,7 @@
 blora-types      (573 行)   domain：ID(ses_/run_/evt_… 前缀+UUIDv7)、Mode、RunStatus、Error、Clock、SCHEMA_VERSION=1
 blora-events     (1.0k)     Canonical Event Log：EventEnvelope/NewEvent + 59 个强类型 payload struct
 blora-session    (1.6k)     Run 状态机 transition_run（纯函数）+ SessionProjection（事件流折叠出视图）
-blora-policy     (0.9k)     四档权限 + shell 命令分级（只读/改动/危险）
+blora-policy     (0.9k)     五档权限 + shell 命令分级（只读/改动/危险）
 blora-model      (2.3k)     Provider trait + OpenAI/Responses/Anthropic/Gemini/PassPort/Mock adapter
 blora-auth                  PassPort OAuth 设备授权
 blora-catalog               models.dev 目录与已保存供应商
@@ -91,18 +91,19 @@ Run 状态：`queued → running → waiting_approval | waiting_input | waiting_
 
 ## 五、权限与执行
 
-### 四档权限（blora-policy，POLICY_VERSION=3，fail-closed）
+### 五档权限（blora-policy，POLICY_VERSION=7，fail-closed）
 
 | 模式 | 文件写入 | 只读命令 | 改动命令 | 危险命令 | 网络 |
 |---|---|---|---|---|---|
 | `plan` | 仅 `.blora/plan.md` | Allow | Deny | Deny | Deny |
+| `auto`（默认） | 普通工作区 Allow；密钥及受保护路径 Ask | 有限检查 Allow；未分类命令 Ask | 限定范围本地检查交独立审查，其余 Ask | 高影响操作需人工确认，硬性策略拒绝优先 | 网络宿主开关及 Web 域规则判定，未获允许时 Ask |
 | `default` | Ask | Ask | Ask | Ask | `BLORA_NETWORK=1` 时 Ask |
-| `acceptEdits` | Allow（密钥文件仍 Ask） | Allow | Ask | Ask | 同上 |
-| `bypassPermissions` | Allow | Allow | Allow | Allow | `BLORA_NETWORK=1` 时 Allow |
+| `acceptEdits` | 普通工作区 Allow（密钥及受保护路径仍 Ask） | 有限检查 Allow | Ask | Ask | Web 按宿主与域规则；Shell 网络需开启并审批 |
+| `bypassPermissions` | Allow（仍受路径边界与硬性策略约束） | Allow | Allow | Allow（受宿主硬限制约束） | Web 仍受网络开关与域规则；Shell 需 `BLORA_NETWORK=1` |
 
 - shell 命令按 `&&` `||` `;` `|` `&` 换行切段（引号感知），逐段判定只读/改动/危险；任一段危险即整条危险。危险模式：rm -r、sudo、dd、`git push --force`、`git reset --hard`、`| sh`、fork bomb、`> /dev/sd*` 等。
-- 批准一次后 `Policy::granting()` 只把 Ask 变 Allow，Deny 永远是 Deny；Yolo 网络仍是 Deny（需 `BLORA_NETWORK`）。
-- TUI 进入 bypass 需风险提示后显式按 `y`；旧别名 ask/auto-edit/yolo 兼容。
+- 批准一次后 `Policy::granting()` 只把 Ask 变 Allow，Deny 永远是 Deny；Yolo 仍受宿主网络开关与沙盒硬限制约束。
+- `auto` 是未指定模式时的默认值，对用户显示为“自动模式”；`acceptEdits` 显示为“允许编辑”。TUI 显式选择全自动后立即生效并显示一次非阻塞警告；启动恢复到已保存的全自动时也只提示一次。API 的 bypass 请求仍要求 `confirmed: true`；旧别名 `ask`、`auto-edit`、`yolo` 继续兼容。
 
 ### 执行后端（blora-exec，业务代码禁止直接 std::process）
 

@@ -30,23 +30,30 @@ pub(in crate::right_panel) fn render(
     let model = context.model;
     let theme = context.theme;
     let mut result = ChatRenderResult {
-        controls: Vec::new(),
-        hits: Vec::new(),
+        controls: Vec::with_capacity(3),
+        hits: Vec::with_capacity(31),
     };
     let row = Rect::new(body.x, body.bottom().saturating_sub(2), body.width, 1);
-    let route_label = chat
-        .route
-        .as_ref()
-        .map(|(model, provider)| format!("{provider}/{model}"))
-        .unwrap_or_else(|| format!("{}/{}", model.provider, model.model));
-    let permission_label = i18n::permission_name(chat.permission.unwrap_or(model.permission_mode));
+    let route_label = chat.route.as_ref().map(|(model, provider)| {
+        let mut label = String::with_capacity(provider.len() + model.len() + 1);
+        label.push_str(provider);
+        label.push('/');
+        label.push_str(model);
+        label
+    });
+    let permission_label = i18n::permission_name(chat.permission(model.permission_mode));
     let labels = [
         (Control::Permission, permission_label),
         (
             Control::Context,
             i18n::tr("dialog.context_usage", "上下文用量"),
         ),
-        (Control::Provider, route_label),
+        (
+            Control::Provider,
+            route_label
+                .clone()
+                .unwrap_or_else(|| format!("{}/{}", model.provider, model.model)),
+        ),
     ];
     let fixed = [row.width.min(12), row.width.saturating_sub(12).min(8)];
     let mut x = row.x;
@@ -77,11 +84,8 @@ pub(in crate::right_panel) fn render(
         result.controls.push((rect, control));
         x += width;
     }
-    let route = chat
-        .route
-        .as_ref()
-        .map(|(model, provider)| format!("{provider}/{model}"))
-        .unwrap_or_else(|| i18n::tr("right.route_pending", "首次发送时继承配置"));
+    let pending_route = i18n::tr("right.route_pending", "首次发送时继承配置");
+    let route = route_label.as_deref().unwrap_or(&pending_route);
     let header = format!(
         "{}\n{}\n{} · {} {} · {}",
         chat.title(),
@@ -224,12 +228,58 @@ pub(in crate::right_panel) fn render(
         body.width,
         mention_area.y.saturating_sub(body.y + 3),
     );
-    let mut side_model = model.clone();
-    side_model.projection = Some(&chat.projection);
-    side_model.input = &chat.draft;
-    side_model.running = chat.running;
-    side_model.search = None;
-    side_model.text_selection = None;
+    let mut side_model = FrameModel {
+        suppress_cursor: model.suppress_cursor,
+        dialog_stack: model.dialog_stack,
+        workspace: model.workspace,
+        sessions: model.sessions,
+        index: model.index,
+        sidebar: model.sidebar,
+        right_panel: model.right_panel,
+        mobile_drawer: model.mobile_drawer,
+        drawer_progress: model.drawer_progress,
+        projection: Some(&chat.projection),
+        pending: model.pending,
+        input: &chat.draft,
+        paste_preview: model.paste_preview,
+        status: model.status,
+        notice: model.notice,
+        passport_dialog: model.passport_dialog,
+        provider_dialog: model.provider_dialog,
+        add_provider_dialog: model.add_provider_dialog,
+        theme_dialog: model.theme_dialog,
+        connect_dialog: model.connect_dialog,
+        settings_dialog: model.settings_dialog,
+        harness_dialog: model.harness_dialog,
+        mcp_dialog: model.mcp_dialog,
+        permission_dialog: model.permission_dialog,
+        context_dialog: model.context_dialog,
+        tool_dialog: model.tool_dialog,
+        tool_detail_dialog: model.tool_detail_dialog,
+        git_dialog: model.git_dialog,
+        git_status: model.git_status,
+        slash_hits: model.slash_hits,
+        slash_selected: model.slash_selected,
+        mentions: model.mentions,
+        search: None,
+        hide_tools: model.hide_tools,
+        message_roles: model.message_roles,
+        reduce_motion: model.reduce_motion,
+        scroll: 0,
+        permission_mode: model.permission_mode,
+        model: model.model,
+        provider: model.provider,
+        mode_menu: model.mode_menu,
+        project_picker: model.project_picker,
+        folder_picker: model.folder_picker,
+        question_dialog: model.question_dialog,
+        session_picker: model.session_picker,
+        user_label: model.user_label,
+        running: chat.running,
+        tick: model.tick,
+        pointer: model.pointer,
+        text_selection: None,
+    };
     let mut cache = chat.cache.borrow_mut();
     cache.ensure(
         &chat.projection,

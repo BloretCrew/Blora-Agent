@@ -29,6 +29,8 @@ impl RightPanel {
         if body.height == 0 || body.width == 0 {
             return None;
         }
+        let initial_hits = hits.len();
+        let mut ordered_hits = Vec::new();
         let files = &self.files;
         self.explorer_area.set(None);
         if editor_focus && body.width >= 72 && files.preview_path.is_some() {
@@ -111,7 +113,7 @@ impl RightPanel {
                     }),
                     rect,
                 );
-                hits.insert(0, (rect, Action::File(index)));
+                ordered_hits.push((rect, Action::File(index)));
             }
             body.x += explorer.width;
             body.width = body.width.saturating_sub(explorer.width);
@@ -125,7 +127,7 @@ impl RightPanel {
                 for (offset, label, backwards) in [(0, "‹", true), (2, "›", false)] {
                     let rect = Rect::new(body.right() - 4 + offset, tabs_y, 2, 1);
                     frame.render_widget(Paragraph::new(label).style(theme.fg(theme.rose)), rect);
-                    hits.insert(0, (rect, Action::DocumentCycle(backwards)));
+                    ordered_hits.push((rect, Action::DocumentCycle(backwards)));
                 }
             }
             let capacity = (tabs_width / 12).max(1) as usize;
@@ -196,7 +198,7 @@ impl RightPanel {
                     }),
                     rect,
                 );
-                hits.insert(0, (rect, Action::Document(document.path.clone())));
+                ordered_hits.push((rect, Action::Document(document.path.clone())));
                 if width > 1 {
                     let close_hovered = layout::hovered(close_rect, pointer);
                     frame.render_widget(
@@ -212,10 +214,7 @@ impl RightPanel {
                         }),
                         close_rect,
                     );
-                    hits.insert(
-                        0,
-                        (close_rect, Action::CloseDocument(document.path.clone())),
-                    );
+                    ordered_hits.push((close_rect, Action::CloseDocument(document.path.clone())));
                 }
             }
         }
@@ -242,17 +241,14 @@ impl RightPanel {
             .style(theme.fg(theme.rose)),
             back,
         );
-        hits.insert(
-            0,
-            (
-                back,
-                if files.preview_path.is_some() {
-                    Action::Explorer
-                } else {
-                    Action::Back
-                },
-            ),
-        );
+        ordered_hits.push((
+            back,
+            if files.preview_path.is_some() {
+                Action::Explorer
+            } else {
+                Action::Back
+            },
+        ));
         let button = Rect::new(back.right(), top, save_width, 1);
         let editing = files.editor.is_some();
         let button_style = if layout::hovered(button, pointer) {
@@ -272,17 +268,14 @@ impl RightPanel {
             .style(button_style),
             button,
         );
-        hits.insert(
-            0,
-            (
-                button,
-                if editing {
-                    Action::FileSave
-                } else {
-                    Action::Refresh
-                },
-            ),
-        );
+        ordered_hits.push((
+            button,
+            if editing {
+                Action::FileSave
+            } else {
+                Action::Refresh
+            },
+        ));
         let mut content = Rect::new(
             body.x,
             top + 1,
@@ -633,7 +626,7 @@ impl RightPanel {
                     theme.fg(theme.text)
                 };
                 frame.render_widget(Paragraph::new(label).style(style), rect);
-                hits.insert(0, (rect, Action::File(index)));
+                ordered_hits.push((rect, Action::File(index)));
             }
             position = format!(
                 "{} / {}",
@@ -738,8 +731,9 @@ impl RightPanel {
                 .split(row);
                 for ((label, action), area) in labels.into_iter().zip(areas.iter().copied()) {
                     frame.render_widget(Paragraph::new(label).style(theme.fg(theme.rose)), area);
-                    hits.insert(0, (area, action));
+                    ordered_hits.push((area, action));
                 }
+                prepend_file_hits(hits, initial_hits, &ordered_hits);
                 return None;
             }
             for (index, (label, action)) in labels.into_iter().enumerate() {
@@ -748,7 +742,7 @@ impl RightPanel {
                 }
                 let rect = Rect::new(content.x, content.y + index as u16 + 1, content.width, 1);
                 frame.render_widget(Paragraph::new(label).style(theme.fg(theme.rose)), rect);
-                hits.insert(0, (rect, action));
+                ordered_hits.push((rect, action));
             }
             if !files.message.is_empty() && content.height > 7 {
                 frame.render_widget(
@@ -757,6 +751,21 @@ impl RightPanel {
                 );
             }
         }
+        prepend_file_hits(hits, initial_hits, &ordered_hits);
         files.editor.as_ref().map(|_| content)
     }
+}
+
+fn prepend_file_hits(
+    hits: &mut Vec<(Rect, Action)>,
+    initial_hits: usize,
+    ordered_hits: &[(Rect, Action)],
+) {
+    if ordered_hits.is_empty() {
+        return;
+    }
+    let mut merged = Vec::with_capacity(ordered_hits.len() + hits.len() - initial_hits);
+    merged.extend(ordered_hits.iter().rev().cloned());
+    merged.extend(hits.drain(initial_hits..));
+    hits.extend(merged);
 }

@@ -10,6 +10,10 @@ on:
       - 'crates/blora-cli/**'
       - 'crates/blora-server/**'
       - 'web/blora-agent.js'
+      - 'web/index.html'
+      - 'web/blora-agent.css'
+      - 'web/ba-right-panel.js'
+      - 'web/blora-local-adapter.js'
   push:
     branches: [main]
     paths:
@@ -20,6 +24,10 @@ on:
       - 'crates/blora-cli/**'
       - 'crates/blora-server/**'
       - 'web/blora-agent.js'
+      - 'web/index.html'
+      - 'web/blora-agent.css'
+      - 'web/ba-right-panel.js'
+      - 'web/blora-local-adapter.js'
   workflow_dispatch:
 
 permissions:
@@ -43,9 +51,12 @@ jobs:
           toolchain: "1.98.1"
           components: rustfmt
       - name: Check Rust formatting
-        run: cargo fmt --all -- --check
+        run: cargo fmt -p blora-desktop -p blora-cli -p blora-server -p blora-tui -- --check
       - name: Check Web script syntax
-        run: node --check web/blora-agent.js
+        run: |
+          node --check web/blora-agent.js
+          node --check web/ba-right-panel.js
+          node --check web/blora-local-adapter.js
 
   test:
     name: Desktop (${{ matrix.os }})

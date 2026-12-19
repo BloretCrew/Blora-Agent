@@ -73,5 +73,14 @@ pub struct EventPage<E = DaemonEvent> {
 #[derive(Debug)]
 pub enum EventStreamMessage {
     Event(Value),
+    Canonical(blora_events::EventEnvelope),
     Disconnected(String),
+}
+
+/// Decode the optional canonical envelope carried by an SSE frame. Older
+/// servers omit it, so callers fall back to a bounded history replay.
+pub(crate) fn canonical_event_from_frame(value: &Value) -> Option<blora_events::EventEnvelope> {
+    value
+        .get("canonical")
+        .and_then(|value| serde::Deserialize::deserialize(value).ok())
 }

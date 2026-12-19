@@ -73,6 +73,9 @@
               <span class="ba-run-location__label" data-i18n="运行权限">运行权限</span>
               <div id="baPermissionHost"></div>
             </div>
+            <div class="ba-context-panel__actions">
+              <button type="button" class="blora-button" data-variant="outline" data-size="sm" data-ba-open-logs hidden><span data-fluent-icon="document-text-16-regular" data-fluent-size="16" aria-hidden="true"></span><span data-i18n="打开日志">打开日志</span></button>
+            </div>
           </div>
         </div>
         <div id="baRpNotice" role="status" hidden></div>
@@ -143,6 +146,7 @@
                 <option value="">＋</option>
                 <option value="files" data-i18n="文件">文件</option>
                 <option value="terminal">后台进程</option>
+                <option value="artifacts" data-ba-desktop-only hidden>产物</option>
               </select>
               <button id="baRpClose" type="button" aria-label="收起面板" title="Ctrl+I"><span data-fluent-icon="chevron-right-16-regular" data-fluent-size="18" aria-hidden="true"></span></button>
             </div>
@@ -165,6 +169,9 @@
               <div id="baRpProcesses"></div>
               <div class="ba-rp-bar"><span id="baRpStatus"></span><button type="button" id="baRpKill" data-i18n="终止" hidden>终止</button></div>
               <pre id="baRpOutput" tabindex="0" aria-label="后台进程输出"></pre>
+            </section>
+            <section id="baRpArtifacts" role="tabpanel" aria-labelledby="baRpTab-artifacts" hidden>
+              <div id="baRpArtifactList"></div>
             </section>
           </aside>
         </div>

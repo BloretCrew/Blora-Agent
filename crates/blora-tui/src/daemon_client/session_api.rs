@@ -117,9 +117,23 @@ impl DaemonClient {
         model: &str,
         expected_sequence: Option<u64>,
     ) -> Result<Value, DaemonClientError> {
+        self.post_session_routing(session_id, provider, model, expected_sequence)
+    }
+
+    fn post_session_routing(
+        &self,
+        session_id: &str,
+        provider: &str,
+        model: &str,
+        expected_sequence: Option<u64>,
+    ) -> Result<Value, DaemonClientError> {
         self.post_json(
             &format!("/api/sessions/{session_id}/routing"),
-            &serde_json::json!({"provider":provider,"model":model,"expected_sequence":expected_sequence}),
+            &serde_json::json!({
+                "provider": provider,
+                "model": model,
+                "expected_sequence": expected_sequence,
+            }),
         )
     }
 
@@ -147,12 +161,13 @@ impl DaemonClient {
         &self,
         session_id: &str,
         permission: blora_policy::PermissionMode,
+        confirmed: bool,
     ) -> Result<Value, DaemonClientError> {
         self.post_json(
             &format!("/api/sessions/{session_id}/permission"),
             &serde_json::json!({
                 "permission_mode": permission.as_str(),
-                "confirmed": permission == blora_policy::PermissionMode::Yolo,
+                "confirmed": confirmed,
             }),
         )
     }

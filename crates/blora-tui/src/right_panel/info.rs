@@ -32,7 +32,7 @@ pub(super) fn draw_tabs(
             crate::i18n::tr("right.session_title", "侧聊"),
         ),
     ];
-    let mut hits = Vec::new();
+    let mut hits = Vec::with_capacity(tabs.len() * 2);
     for (index, (tab, icon, label)) in tabs.iter().enumerate() {
         let left = row.x + row.width * index as u16 / tabs.len() as u16;
         let right = row.x + row.width * (index as u16 + 1) / tabs.len() as u16;
@@ -57,7 +57,7 @@ pub(super) fn draw_tabs(
                 .style(style),
             rect,
         );
-        hits.insert(0, (rect, super::Action::Tab(*tab)));
+        hits.push((rect, super::Action::Tab(*tab)));
     }
     if body_width < 28 {
         let tight_row = ratatui::layout::Rect::new(row.x, row.y.saturating_sub(1), body_width, 1);
@@ -80,9 +80,10 @@ pub(super) fn draw_tabs(
                 .style(theme.fg(theme.text_dim)),
                 rect,
             );
-            hits.insert(0, (rect, super::Action::Tab(*tab)));
+            hits.push((rect, super::Action::Tab(*tab)));
         }
     }
+    hits.reverse();
     hits
 }
 
@@ -125,49 +126,40 @@ pub(super) fn render(
         .saturating_add(content_area.height as usize)
         .min(line_count);
     state.render_visible_lines(frame, content_area, offset, visible_end);
-    let mut hits = Vec::new();
-    for logical in offset..visible_end {
-        hits.insert(
-            0,
-            (
-                ratatui::layout::Rect::new(
-                    content_area.x,
-                    content_area.y + (logical - offset) as u16,
-                    content_area.width,
-                    1,
-                ),
-                super::Action::Focus,
+    let mut hits = Vec::with_capacity(visible_end.saturating_sub(offset) + 8);
+    for logical in (offset..visible_end).rev() {
+        hits.push((
+            ratatui::layout::Rect::new(
+                content_area.x,
+                content_area.y + (logical - offset) as u16,
+                content_area.width,
+                1,
             ),
-        );
+            super::Action::Focus,
+        ));
     }
     if show_bars {
         state.render_visible_gauges(frame, content_area, offset, theme);
     }
     let (id_start, id_end) = state.id_rows();
-    for row in id_start..id_end {
+    for row in (id_start..id_end).rev() {
         if row >= offset && row - offset < content_area.height as usize {
-            hits.insert(
-                0,
-                (
-                    ratatui::layout::Rect::new(
-                        content_area.x,
-                        content_area.y + (row - offset) as u16,
-                        content_area.width,
-                        1,
-                    ),
-                    super::Action::ExpandId,
+            hits.push((
+                ratatui::layout::Rect::new(
+                    content_area.x,
+                    content_area.y + (row - offset) as u16,
+                    content_area.width,
+                    1,
                 ),
-            );
+                super::Action::ExpandId,
+            ));
         }
     }
     if action_height > 0 {
         let row = ratatui::layout::Rect::new(body.x, content_area.bottom(), body.width, 1);
-        for hit in draw_tabs(frame, row, body.width, active, model.pointer, theme)
-            .into_iter()
-            .rev()
-        {
-            hits.insert(0, hit);
-        }
+        let mut tab_hits = draw_tabs(frame, row, body.width, active, model.pointer, theme);
+        tab_hits.extend(hits);
+        hits = tab_hits;
     }
     RenderResult { hits }
 }

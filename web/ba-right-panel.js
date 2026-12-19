@@ -7,9 +7,21 @@
   const toggleButton = document.getElementById('baRightToggle');
   const resizer = document.getElementById('baRightResizer');
   const body = panel.parentElement;
+  const hasDesktopBridge = () => typeof window !== 'undefined'
+    && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
+  const desktopInvoke = (command, args) => {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    return typeof invoke === 'function' ? invoke(command, args) : null;
+  };
   const panes = { files: $('Files'), terminal: $('Terminal') };
   const names = { files: '文件', terminal: '后台进程' };
   const icons = { files: 'folder-16-regular', terminal: 'code-20-regular' };
+  if (hasDesktopBridge()) {
+    panes.artifacts = $('Artifacts');
+    names.artifacts = '产物';
+    icons.artifacts = 'document-text-16-regular';
+    for (const option of document.querySelectorAll('#baRpAdd option[data-ba-desktop-only]')) option.hidden = false;
+  }
   const enc = encodeURIComponent;
   const tabs = new Set();
   const drafts = new Map(); // Unsaved text never leaves this page or crosses session boundaries.
@@ -132,14 +144,14 @@
       button.tabIndex = tab === active ? 0 : -1;
       $('Tabs').append(button);
     }
-    $('Title').textContent = t({ files: '工作区文件', terminal: '后台进程' }[active]);
+    $('Title').textContent = t({ files: '工作区文件', terminal: '后台进程', artifacts: '产物' }[active]);
   }
   function refresh() {
     if (panel.hidden) return;
     stop();
     for (const pane of Object.values(panes)) pane.hidden = true;
     $('Refresh').disabled = true;
-    const required = { files: 'files.read', terminal: 'processes.read' }[active];
+    const required = { files: 'files.read', terminal: 'processes.read', artifacts: 'files.read' }[active];
     if (required && !supports(required)) return hint(t('连接器版本过旧，请升级本机 Blora 后重试。'));
     if (!session?.threadId || !session.daemonSessionId) return hint(t('请先打开本机会话或发送首条消息。'));
     $('Refresh').disabled = false;
@@ -148,6 +160,9 @@
     if (active === 'files') { editor(); return task(v => list(v, directory)); }
     if (active === 'terminal') {
       return task(processes);
+    }
+    if (active === 'artifacts') {
+      return task(artifacts);
     }
   }
   function open(tab = active) {
@@ -214,7 +229,7 @@
     drafts.delete(key);
     directory = file?.path.split('/').slice(0, -1).join('/') || '';
     process = null;
-    for (const name of ['Entries', 'Filename', 'Path', 'Processes', 'Output', 'Status']) $(name).replaceChildren();
+    for (const name of ['Entries', 'Filename', 'Path', 'Processes', 'Output', 'Status', 'ArtifactList']) $(name).replaceChildren();
     $('Contents').value = '';
     $('Kill').hidden = true;
     if (online && expanded && (context || !body.classList.contains('ba-rp-drawer'))) open();
@@ -369,6 +384,66 @@
     hint(message);
     await processes(v);
   });
+
+  async function artifacts(v) {
+    const response = await fetch(`/api/artifacts?session=${enc(session.daemonSessionId)}`, {
+      credentials: 'same-origin',
+      signal: v.abort.signal,
+    });
+    const result = await response.json().catch(() => ({}));
+    v.abort.signal.throwIfAborted();
+    if (!response.ok) throw new Error(result.error || t('读取产物失败'));
+    const list = $('ArtifactList');
+    list.replaceChildren();
+    const items = Array.isArray(result.artifacts) ? result.artifacts : [];
+    if (!items.length) {
+      const empty = document.createElement('p');
+      empty.className = 'ba-rp-empty';
+      empty.textContent = t('暂无产物');
+      list.append(empty);
+      return;
+    }
+    for (const item of items) {
+      const card = document.createElement('article');
+      card.className = 'ba-rp-artifact';
+      const head = document.createElement('div');
+      head.className = 'ba-rp-artifact__head';
+      const title = document.createElement('strong');
+      title.textContent = item.title || item.path || item.id || t('未命名产物');
+      const kind = document.createElement('span');
+      kind.className = 'ba-rp-artifact__kind';
+      kind.textContent = item.kind || 'artifact';
+      head.append(title, kind);
+      card.append(head);
+      if (item.path) {
+        const path = document.createElement('bdi');
+        path.className = 'ba-rp-artifact__path';
+        path.textContent = item.path;
+        path.title = item.path;
+        card.append(path);
+      }
+      if (item.content) {
+        const preview = document.createElement('pre');
+        preview.className = 'ba-rp-artifact__preview';
+        preview.textContent = item.content;
+        card.append(preview);
+      }
+      if (item.open_path) {
+        const button = row(t('打开'), () => openArtifact(item.open_path));
+        button.className = 'ba-rp-artifact__open';
+        card.append(button);
+      }
+      list.append(card);
+    }
+  }
+
+  async function openArtifact(path) {
+    try {
+      await desktopInvoke('open_artifact', { path });
+    } catch (error) {
+      hint(error?.message || error || t('打开产物失败'));
+    }
+  }
 
   toggleButton.onclick = toggle;
   $('Close').onclick = close;

@@ -35,11 +35,22 @@ impl RightPanel {
                 self.files.paste_clipboard();
                 return true;
             }
-            if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT) {
-                if let Some(editor) = self.files.editor.as_mut() {
+            if (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+                || key.code == KeyCode::BackTab
+            {
+                let editor_focused = self.editor_focused();
+                if let Some(editor) = self.files.editor.as_mut().filter(|_| editor_focused) {
                     editor.indent_lines(true);
+                    return true;
                 }
-                return true;
+                return false;
+            }
+        }
+        if self.files.editor.is_none() {
+            if let Event::Key(key) = event
+                && key.code == KeyCode::BackTab
+            {
+                return false;
             }
         }
         if self.files.editor.is_some() {
@@ -75,7 +86,8 @@ impl RightPanel {
                 _ => {}
             }
         }
-        true
+        self.files.editor.is_some()
+            || !matches!(event, Event::Key(key) if key.code == KeyCode::BackTab)
     }
 
     pub(super) fn file_mouse_drag_event(&mut self, mouse: &MouseEvent) -> bool {
@@ -185,11 +197,15 @@ impl RightPanel {
                     .modifiers
                     .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
         {
-            self.document_picker = Some(DocumentPicker::search(&self.files));
+            let picker =
+                DocumentPicker::search_with_wake(&self.files, self.background_wake.clone());
+            self.document_picker = Some(picker);
             return true;
         }
         if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.document_picker = Some(DocumentPicker::workspace(&self.files));
+            let picker =
+                DocumentPicker::workspace_with_wake(&self.files, self.background_wake.clone());
+            self.document_picker = Some(picker);
             return true;
         }
         false

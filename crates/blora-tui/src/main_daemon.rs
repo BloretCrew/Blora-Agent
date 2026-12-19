@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, Sender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use blora_session::SessionProjection;
@@ -9,21 +11,30 @@ use blora_storage::SessionSummary;
 use blora_types::{Mode, SessionId};
 
 use crate::approval_backend::{ApprovalBackend, ApprovalSummary};
-use crate::daemon_client::{ClientLease, DaemonClient, DaemonClientError, EventStreamMessage};
-use crate::event_pump::WakeSender;
+use crate::daemon_client::{
+    ClientLease, DaemonClient, DaemonClientError, EventStreamMessage, canonical_event_from_frame,
+};
+use crate::event_pump::{RuntimeEventEffect, WakeSender, classify_runtime_event};
 use crate::main_daemon_git as git;
 use crate::session_lifecycle::open_mode_menu as mode_menu;
 use crate::session_picker::SessionPickerBackend;
 
 pub(crate) struct ViewUpdate {
-    pub sessions: Vec<SessionSummary>,
+    pub sessions: Option<Vec<SessionSummary>>,
     pub active: SessionId,
+    /// Full projection for attach, resync, and state refreshes.
     pub projection: Option<SessionProjection>,
+    /// Projection base sequence for a lightweight incremental update.
+    pub projection_base: Option<u64>,
+    pub projection_events: Vec<blora_events::EventEnvelope>,
     pub approvals: Vec<ApprovalSummary>,
     pub interrupted: bool,
     pub recovery_blocked: bool,
     pub running: bool,
     pub agent_error: Option<String>,
+    /// Whether this view carries a fresh session list. `None` means the
+    /// worker only produced a new projection for the same session.
+    pub sessions_dirty: bool,
     /// Remembered provider/model for the active session's workspace, keyed by
     /// workspace; `None` while the daemon has not answered yet.
     pub workspace_default: Option<(String, Option<(String, String)>)>,
@@ -37,6 +48,7 @@ pub(crate) enum Command {
         SessionId,
         String,
         blora_policy::PermissionMode,
+        bool,
         String,
         String,
     ),
@@ -47,7 +59,11 @@ pub(crate) enum Command {
     Answer(SessionId, String, Option<String>),
     Exit(&'static str),
     Query(SessionId, String, String),
-    CrewRoute(SessionId, String, String),
+    CrewRoute {
+        session: SessionId,
+        model: String,
+        workspace: Option<String>,
+    },
     /// Persist an explicit provider/model choice: the active session's routing
     /// (when one is attached) and the workspace default that new sessions inherit.
     CommitRouting {
@@ -124,68 +140,199 @@ struct Attached {
 
 pub(crate) struct MainDaemon {
     pub client: DaemonClient,
-    pub commands: SyncSender<Command>,
+    pub commands: CommandSender,
     pub replies: Receiver<Reply>,
+}
+
+const MAX_PENDING_COMMANDS: usize = 256;
+
+pub(crate) struct CommandSender(Arc<WorkerInbox>);
+
+struct WorkerInbox {
+    state: Mutex<InboxState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct InboxState {
+    commands: VecDeque<Command>,
+    events_ready: bool,
+    closed: bool,
+}
+
+enum InboxWake {
+    Command(Command),
+    EventsReady,
+    Timeout,
+    Closed,
+}
+
+impl WorkerInbox {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(InboxState::default()),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, InboxState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn recv_timeout(&self, wait: Duration) -> InboxWake {
+        let deadline = Instant::now() + wait;
+        let mut state = self.lock();
+        loop {
+            if let Some(command) = state.commands.pop_front() {
+                return InboxWake::Command(command);
+            }
+            if state.events_ready {
+                state.events_ready = false;
+                return InboxWake::EventsReady;
+            }
+            if state.closed {
+                return InboxWake::Closed;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return InboxWake::Timeout;
+            }
+            let (next, result) = self
+                .ready
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|error| error.into_inner());
+            state = next;
+            if result.timed_out()
+                && state.commands.is_empty()
+                && !state.events_ready
+                && !state.closed
+            {
+                return InboxWake::Timeout;
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.ready.notify_all();
+    }
+}
+
+impl CommandSender {
+    pub(crate) fn try_send(&self, command: Command) -> Result<(), TrySendError<Command>> {
+        let mut state = self.0.lock();
+        if state.closed {
+            return Err(TrySendError::Disconnected(command));
+        }
+        if state.commands.len() >= MAX_PENDING_COMMANDS {
+            return Err(TrySendError::Full(command));
+        }
+        state.commands.push_back(command);
+        self.0.ready.notify_one();
+        Ok(())
+    }
+
+    fn notify_events(&self) {
+        let mut state = self.0.lock();
+        if state.closed {
+            return;
+        }
+        state.events_ready = true;
+        self.0.ready.notify_one();
+    }
+}
+
+impl Clone for CommandSender {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
 }
 
 impl MainDaemon {
     pub fn spawn(client: DaemonClient, wake: WakeSender) -> Self {
         let client_handle = client.clone();
-        let (commands, cmd_rx) = mpsc::sync_channel(16);
-        let (reply_tx, replies) = mpsc::sync_channel(16);
+        let inbox = WorkerInbox::new();
+        let (reply_tx, replies) = mpsc::channel();
+        let commands = CommandSender(Arc::clone(&inbox));
         std::thread::spawn(move || {
             let mut worker = Worker {
                 client,
                 tx: reply_tx,
                 wake,
+                inbox: Arc::clone(&inbox),
                 attached: None,
                 pending_attach: None,
                 last_view: None,
                 workspace_default: None,
                 last_error: None,
+                pending_effect: None,
+                full_refresh_requested: false,
+                agents_dirty: false,
+                last_sessions: None,
+                last_event_sequence: 0,
+                last_sent_sequence: 0,
             };
             let mut checked = Instant::now();
+            let mut poll_due = false;
             loop {
-                match cmd_rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(command) => {
-                        if !worker.command(command) {
-                            break;
-                        }
+                let event_summary = worker.events_changed();
+                let had_events = event_summary.changed;
+                if had_events {
+                    checked = Instant::now();
+                    poll_due = false;
+                    if !worker.refresh_after_event(event_summary) {
+                        break;
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                } else if poll_due {
+                    poll_due = false;
+                    checked = Instant::now();
+                    let mode =
+                        if worker.attached.as_ref().is_some_and(|active| {
+                            active.running && active.projection.session.is_some()
+                        }) {
+                            RefreshMode::State
+                        } else {
+                            RefreshMode::Projection
+                        };
+                    if !worker.refresh_for_mode(mode) {
+                        break;
+                    }
                 }
                 let poll_every = if worker.attached.as_ref().is_some_and(|a| a.running) {
                     Duration::from_secs(1)
                 } else {
                     Duration::from_secs(3)
                 };
-                if worker.events_changed() || checked.elapsed() >= poll_every {
-                    checked = Instant::now();
-                    match worker.update() {
-                        Ok(()) => {
-                            if worker.last_error.take().is_some() {
-                                // The daemon is reachable again; surface the
-                                // recovery instead of leaving the last error.
-                                if !worker.send(Reply::Status("daemon 连接已恢复".into())) {
-                                    break;
-                                }
-                            }
+                let wait = poll_every.saturating_sub(checked.elapsed());
+                match inbox.recv_timeout(wait) {
+                    InboxWake::Command(command) => {
+                        if !worker.command(command) {
+                            break;
                         }
-                        Err(error) => {
-                            // A dead daemon fails every poll; report the state
-                            // once instead of overwriting the status line
-                            // with identical errors every second.
-                            if worker.last_error.as_deref() != Some(error.as_str()) {
-                                worker.last_error = Some(error.clone());
-                                if !worker.send(Reply::Status(error)) {
-                                    break;
-                                }
+                        let summary = worker.events_changed();
+                        if summary.changed {
+                            if !worker.refresh_after_event(summary) {
+                                break;
                             }
+                            checked = Instant::now();
                         }
                     }
+                    InboxWake::EventsReady => {
+                        let summary = worker.events_changed();
+                        if summary.changed {
+                            if !worker.refresh_after_event(summary) {
+                                break;
+                            }
+                            checked = Instant::now();
+                        }
+                    }
+                    InboxWake::Timeout => {
+                        poll_due = true;
+                    }
+                    InboxWake::Closed => break,
                 }
             }
+            inbox.close();
             if let Some(attached) = worker.attached {
                 let _ = worker.client.exit_session(
                     attached.id.as_str(),
@@ -204,53 +351,355 @@ impl MainDaemon {
 
 struct Worker {
     client: DaemonClient,
-    tx: SyncSender<Reply>,
+    tx: Sender<Reply>,
     wake: WakeSender,
+    inbox: Arc<WorkerInbox>,
     attached: Option<Attached>,
     /// Session to re-attach after the lease was lost (daemon restart, sleep).
     pending_attach: Option<SessionId>,
-    last_view: Option<(
-        SessionId,
-        u64,
-        bool,
-        bool,
-        usize,
-        usize,
-        Option<String>,
-        Option<(String, Option<(String, String)>)>,
-    )>,
+    last_view: Option<ViewFingerprint>,
     /// Workspace key and the default fetched for it. `None` value means the
     /// daemon has no default (or could not answer) for this workspace.
     workspace_default: Option<(String, Option<(String, String)>)>,
     last_error: Option<String>,
+    pending_effect: Option<RuntimeEventEffect>,
+    full_refresh_requested: bool,
+    agents_dirty: bool,
+    last_sessions: Option<Vec<SessionSummary>>,
+    last_event_sequence: u64,
+    last_sent_sequence: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ViewFingerprint {
+    active: SessionId,
+    last_sequence: u64,
+    running: bool,
+    interrupted: bool,
+    approvals: usize,
+    agent_error: Option<String>,
+    workspace_default: Option<(String, Option<(String, String)>)>,
+    transcript_len: usize,
+    live_assistant_len: usize,
+    runs_len: usize,
+    subagents_len: usize,
+    tasks_len: usize,
+    projection_approvals_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshMode {
+    Projection,
+    State,
+    Full,
+}
+
+struct EventSummary {
+    changed: bool,
+    mode: RefreshMode,
+    projection_base: Option<u64>,
+    projection_events: Vec<blora_events::EventEnvelope>,
+    running: Option<bool>,
+    full_refresh: bool,
+}
+
+fn is_agent_event(kind: &str) -> bool {
+    kind.starts_with("subagent.") || kind.starts_with("agent.")
 }
 
 impl Worker {
     fn send(&self, reply: Reply) -> bool {
-        if self.tx.send(reply).is_err() {
+        let Ok(()) = self.tx.send(reply) else {
             return false;
-        }
+        };
         self.wake.notify();
         true
     }
 
-    fn events_changed(&mut self) -> bool {
-        let Some(active) = &self.attached else {
-            return false;
+    fn events_changed(&mut self) -> EventSummary {
+        let Some(active) = self.attached.as_mut() else {
+            return EventSummary {
+                changed: false,
+                mode: RefreshMode::Projection,
+                projection_base: None,
+                projection_events: Vec::new(),
+                running: None,
+                full_refresh: false,
+            };
         };
         let mut changed = false;
-        for event in active.events.try_iter().take(128) {
-            changed |= match event {
-                EventStreamMessage::Event(item) => {
-                    item["type"] == "resync_required"
-                        || item["sequence"]
-                            .as_u64()
-                            .is_some_and(|sequence| sequence > active.projection.last_sequence)
-                }
-                EventStreamMessage::Disconnected(_) => true,
-            };
+        let mut projection_dirty = false;
+        let mut state_dirty = false;
+        let mut full_refresh = false;
+        let mut projection_base: Option<u64> = None;
+        let mut projection_events = Vec::new();
+        let mut agents_dirty = std::mem::take(&mut self.agents_dirty);
+        let mut running = None;
+        if self.full_refresh_requested {
+            self.full_refresh_requested = false;
+            full_refresh = true;
         }
-        changed
+        if let Some(effect) = self.pending_effect.take() {
+            projection_dirty |=
+                effect.projection_dirty || effect.sessions_list_dirty || effect.approvals_dirty;
+            state_dirty |= effect.sessions_list_dirty || effect.approvals_dirty;
+        }
+        for _ in 0..1024 {
+            let Ok(event) = active.events.try_recv() else {
+                break;
+            };
+            match event {
+                EventStreamMessage::Event(item) => {
+                    let kind = item["type"].as_str().unwrap_or("");
+                    if kind == "resync_required" {
+                        changed = true;
+                        full_refresh = true;
+                        continue;
+                    }
+                    if matches!(kind, "heartbeat" | "snapshot") {
+                        continue;
+                    }
+                    let sequence = item["sequence"].as_u64().unwrap_or(0);
+                    if sequence == 0 {
+                        changed = true;
+                        full_refresh = true;
+                        continue;
+                    }
+                    if sequence <= active.projection.last_sequence
+                        || sequence <= self.last_event_sequence
+                    {
+                        continue;
+                    }
+                    let effect = classify_runtime_event(kind);
+                    changed |= effect.projection_dirty
+                        || effect.sessions_list_dirty
+                        || effect.approvals_dirty;
+                    projection_dirty |= effect.projection_dirty;
+                    state_dirty |= effect.sessions_list_dirty || effect.approvals_dirty;
+                    agents_dirty |= is_agent_event(kind);
+                    if effect.projection_dirty && !full_refresh {
+                        let applied = match canonical_event_from_frame(&item) {
+                            Some(canonical) => Self::apply_canonical_event(
+                                active,
+                                canonical,
+                                &mut projection_base,
+                                &mut projection_events,
+                            ),
+                            None => {
+                                projection_events.clear();
+                                projection_base = None;
+                                full_refresh = true;
+                                false
+                            }
+                        };
+                        if !applied && !full_refresh {
+                            full_refresh = true;
+                        }
+                    }
+                    self.last_event_sequence = self.last_event_sequence.max(sequence);
+                    if !full_refresh && active.projection.session.is_some() {
+                        if kind == "run.started" {
+                            active.running = true;
+                            running = Some(true);
+                        } else if matches!(
+                            kind,
+                            "run.completed" | "run.failed" | "run.cancelled" | "run.interrupted"
+                        ) {
+                            active.running = false;
+                            running = Some(false);
+                        }
+                    }
+                }
+                EventStreamMessage::Canonical(canonical) => {
+                    let kind = canonical.event_type.as_str();
+                    if kind == "resync_required" {
+                        changed = true;
+                        full_refresh = true;
+                        continue;
+                    }
+                    if matches!(kind, "heartbeat" | "snapshot") {
+                        continue;
+                    }
+                    let sequence = canonical.sequence;
+                    if sequence == 0 {
+                        changed = true;
+                        full_refresh = true;
+                        continue;
+                    }
+                    if sequence <= active.projection.last_sequence
+                        || sequence <= self.last_event_sequence
+                    {
+                        continue;
+                    }
+                    let effect = classify_runtime_event(kind);
+                    let is_run_started = kind == "run.started";
+                    let is_run_terminal = matches!(
+                        kind,
+                        "run.completed" | "run.failed" | "run.cancelled" | "run.interrupted"
+                    );
+                    changed |= effect.projection_dirty
+                        || effect.sessions_list_dirty
+                        || effect.approvals_dirty;
+                    projection_dirty |= effect.projection_dirty;
+                    state_dirty |= effect.sessions_list_dirty || effect.approvals_dirty;
+                    agents_dirty |= is_agent_event(kind);
+                    if effect.projection_dirty
+                        && !full_refresh
+                        && !Self::apply_canonical_event(
+                            active,
+                            canonical,
+                            &mut projection_base,
+                            &mut projection_events,
+                        )
+                    {
+                        full_refresh = true;
+                    }
+                    self.last_event_sequence = self.last_event_sequence.max(sequence);
+                    if !full_refresh && active.projection.session.is_some() {
+                        if is_run_started {
+                            active.running = true;
+                            running = Some(true);
+                        } else if is_run_terminal {
+                            active.running = false;
+                            running = Some(false);
+                        }
+                    }
+                }
+                EventStreamMessage::Disconnected(_) => {
+                    changed = true;
+                    full_refresh = true;
+                }
+            }
+        }
+        self.agents_dirty |= agents_dirty;
+        let mode = if full_refresh {
+            RefreshMode::Full
+        } else if state_dirty {
+            RefreshMode::State
+        } else {
+            RefreshMode::Projection
+        };
+        EventSummary {
+            changed: changed || projection_dirty || state_dirty || full_refresh,
+            mode,
+            projection_base,
+            projection_events,
+            running,
+            full_refresh,
+        }
+    }
+
+    fn apply_canonical_event(
+        active: &mut Attached,
+        canonical: blora_events::EventEnvelope,
+        projection_base: &mut Option<u64>,
+        projection_events: &mut Vec<blora_events::EventEnvelope>,
+    ) -> bool {
+        let expected = if let Some(base) = *projection_base {
+            base.saturating_add(projection_events.len() as u64 + 1)
+        } else {
+            active.projection.last_sequence.saturating_add(1)
+        };
+        let applies = canonical.session_id == active.id
+            && canonical.sequence == expected
+            && canonical.sequence == active.projection.last_sequence.saturating_add(1)
+            && active.projection.apply(&canonical).is_ok();
+        if !applies {
+            active.projection = SessionProjection::new();
+            projection_events.clear();
+            *projection_base = None;
+            return false;
+        }
+        if projection_base.is_none() {
+            *projection_base = Some(expected.saturating_sub(1));
+        }
+        projection_events.push(canonical);
+        true
+    }
+
+    fn refresh_after_event(&mut self, event_summary: EventSummary) -> bool {
+        let mode = if event_summary.full_refresh {
+            RefreshMode::Full
+        } else if event_summary.changed {
+            event_summary.mode
+        } else {
+            RefreshMode::Projection
+        };
+        let incremental_sequence = event_summary
+            .projection_events
+            .last()
+            .map_or(self.last_sent_sequence, |event| event.sequence);
+        if !event_summary.projection_events.is_empty() {
+            let Some(active) = self.attached.as_ref() else {
+                return true;
+            };
+            let active_id = active.id.clone();
+            let interrupted = active.interrupted;
+            let running = event_summary.running.unwrap_or(active.running);
+            if self
+                .send_view_incremental(
+                    None,
+                    active_id,
+                    event_summary.projection_base,
+                    event_summary.projection_events,
+                    Vec::new(),
+                    interrupted,
+                    running,
+                    None,
+                    false,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            self.last_sent_sequence = incremental_sequence;
+            if mode == RefreshMode::Projection {
+                return true;
+            }
+        }
+        self.refresh_for_mode(mode)
+    }
+
+    fn refresh_for_mode(&mut self, requested: RefreshMode) -> bool {
+        let full_refresh = requested == RefreshMode::Full
+            || self
+                .attached
+                .as_ref()
+                .is_none_or(|active| active.projection.session.is_none());
+        let mode = if full_refresh {
+            RefreshMode::Full
+        } else if requested == RefreshMode::State {
+            RefreshMode::State
+        } else {
+            RefreshMode::Projection
+        };
+        match self.update_with_mode(mode) {
+            Ok(()) => {
+                if self.last_error.take().is_some() {
+                    // The daemon is reachable again; surface the recovery
+                    // instead of leaving the last error.
+                    return self.send(Reply::Status("daemon 连接已恢复".into()));
+                }
+                true
+            }
+            Err(error) => {
+                if mode != RefreshMode::Full {
+                    self.pending_effect = Some(RuntimeEventEffect {
+                        sessions_list_dirty: true,
+                        approvals_dirty: true,
+                        projection_dirty: true,
+                    });
+                    self.full_refresh_requested = true;
+                }
+                // A dead daemon fails every poll; report the state once instead
+                // of overwriting the status line with identical errors.
+                if self.last_error.as_deref() != Some(error.as_str()) {
+                    self.last_error = Some(error.clone());
+                    return self.send(Reply::Status(error));
+                }
+                true
+            }
+        }
     }
 
     fn select(&mut self, id: SessionId) -> Result<(), String> {
@@ -281,9 +730,14 @@ impl Worker {
                 return Err("daemon did not confirm release of the previous session".into());
             }
         }
-        let events = self
-            .client
-            .subscribe_events(id.to_string(), snapshot.last_sequence);
+        let wake_sender = CommandSender(Arc::clone(&self.inbox));
+        let events = self.client.subscribe_events_with_wake(
+            id.to_string(),
+            snapshot.last_sequence,
+            Some(Box::new(move || {
+                wake_sender.notify_events();
+            })),
+        );
         self.attached = Some(Attached {
             id,
             lease,
@@ -298,6 +752,12 @@ impl Worker {
                 .zip(snapshot.recovery_replacement_request_id),
             events,
         });
+        self.last_event_sequence = 0;
+        self.last_sent_sequence = 0;
+        self.last_view = None;
+        self.pending_effect = None;
+        self.full_refresh_requested = false;
+        self.agents_dirty = false;
         self.update()?;
         if let Some(active) = &self.attached {
             let id = active.id.clone();
@@ -309,7 +769,105 @@ impl Worker {
         Ok(())
     }
 
+    fn sessions_need_update(&self, next: &[SessionSummary]) -> bool {
+        self.last_sessions
+            .as_ref()
+            .is_none_or(|old| crate::session_lifecycle::session_lists_differ(old, next))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_view(
+        &mut self,
+        sessions: Option<Vec<SessionSummary>>,
+        active: SessionId,
+        projection: Option<SessionProjection>,
+        approvals: Vec<ApprovalSummary>,
+        interrupted: bool,
+        running: bool,
+        agent_error: Option<String>,
+        sessions_dirty: bool,
+    ) -> Result<bool, String> {
+        self.send_view_with_delta(
+            sessions,
+            active,
+            projection,
+            None,
+            Vec::new(),
+            approvals,
+            interrupted,
+            running,
+            agent_error,
+            sessions_dirty,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_view_incremental(
+        &mut self,
+        sessions: Option<Vec<SessionSummary>>,
+        active: SessionId,
+        projection_base: Option<u64>,
+        projection_events: Vec<blora_events::EventEnvelope>,
+        approvals: Vec<ApprovalSummary>,
+        interrupted: bool,
+        running: bool,
+        agent_error: Option<String>,
+        sessions_dirty: bool,
+    ) -> Result<bool, String> {
+        self.send_view_with_delta(
+            sessions,
+            active,
+            None,
+            projection_base,
+            projection_events,
+            approvals,
+            interrupted,
+            running,
+            agent_error,
+            sessions_dirty,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_view_with_delta(
+        &mut self,
+        sessions: Option<Vec<SessionSummary>>,
+        active: SessionId,
+        projection: Option<SessionProjection>,
+        projection_base: Option<u64>,
+        projection_events: Vec<blora_events::EventEnvelope>,
+        approvals: Vec<ApprovalSummary>,
+        interrupted: bool,
+        running: bool,
+        agent_error: Option<String>,
+        sessions_dirty: bool,
+    ) -> Result<bool, String> {
+        let update = ViewUpdate {
+            sessions,
+            active,
+            projection,
+            projection_base,
+            projection_events,
+            approvals,
+            interrupted,
+            recovery_blocked: interrupted
+                && self
+                    .attached
+                    .as_ref()
+                    .is_none_or(|active| active.replacement.is_none()),
+            running,
+            agent_error,
+            sessions_dirty,
+            workspace_default: self.workspace_default.clone(),
+        };
+        Ok(self.send(Reply::View(Box::new(update))))
+    }
+
     fn update(&mut self) -> Result<(), String> {
+        self.update_with_mode(RefreshMode::Full)
+    }
+
+    fn update_with_mode(&mut self, mode: RefreshMode) -> Result<(), String> {
         if self.attached.is_none() {
             if let Some(id) = self.pending_attach.take() {
                 if let Err(error) = self.select(id.clone()) {
@@ -345,13 +903,85 @@ impl Worker {
                 }
             }
         }
-        let Some(active) = &mut self.attached else {
+        let Some(active_id) = self.attached.as_ref().map(|active| active.id.clone()) else {
             return Ok(());
         };
-        let sessions = self.client.session_summaries()?;
+        if mode == RefreshMode::Projection {
+            let (last_sequence, target) = {
+                let active = self.attached.as_ref().expect("attached");
+                (
+                    active.projection.last_sequence,
+                    self.last_event_sequence
+                        .max(active.projection.last_sequence),
+                )
+            };
+            if target <= last_sequence {
+                return Ok(());
+            }
+            let events = match self.client.load_canonical_projection_events(
+                &active_id,
+                last_sequence,
+                target,
+            ) {
+                Ok(events) => events,
+                Err(error) => {
+                    self.full_refresh_requested = true;
+                    return Err(error.to_string());
+                }
+            };
+            let active = self.attached.as_mut().expect("attached");
+            for event in &events {
+                if let Err(error) = active.projection.apply(event) {
+                    active.projection = SessionProjection::new();
+                    self.full_refresh_requested = true;
+                    return Err(error.to_string());
+                }
+            }
+            if active.projection.last_sequence != target {
+                active.projection = SessionProjection::new();
+                self.full_refresh_requested = true;
+                return Err("canonical projection did not reach the event target".into());
+            }
+            let (active_id, projection_base, interrupted, running) = (
+                active.id.clone(),
+                last_sequence,
+                active.interrupted,
+                active.running,
+            );
+            let projection_sequence = active.projection.last_sequence;
+            self.send_view_incremental(
+                None,
+                active_id,
+                Some(projection_base),
+                events,
+                Vec::new(),
+                interrupted,
+                running,
+                None,
+                false,
+            )?;
+            self.last_sent_sequence = projection_sequence;
+            return Ok(());
+        }
+        let (sessions, sessions_changed) =
+            if mode == RefreshMode::Full || self.last_sessions.is_none() {
+                let sessions = self.client.session_summaries()?;
+                let changed = self.sessions_need_update(&sessions);
+                self.last_sessions = Some(sessions.clone());
+                (sessions, changed)
+            } else if mode == RefreshMode::State {
+                let fresh = self.client.session_summaries()?;
+                let changed = self.sessions_need_update(&fresh);
+                if changed {
+                    self.last_sessions = Some(fresh.clone());
+                }
+                (fresh, changed)
+            } else {
+                (self.last_sessions.clone().unwrap_or_default(), false)
+            };
         let row = sessions
             .iter()
-            .find(|row| row.id == active.id)
+            .find(|row| row.id == active_id)
             .ok_or("会话已不可访问")?;
         let workspace_key = row.workspace_path.clone();
         if self.workspace_default.as_ref().map(|(key, _)| key.as_str())
@@ -367,6 +997,7 @@ impl Worker {
             self.workspace_default = Some((workspace_key, default));
         }
         let interrupted = row.latest_run_status.as_deref() == Some("interrupted");
+        let active = self.attached.as_mut().expect("attached");
         active.interrupted = interrupted;
         let mut terminal_notice = None;
         if let Some(request) = &active.pending_request {
@@ -406,21 +1037,6 @@ impl Worker {
             } else {
                 ApprovalBackend::pending_approvals(&self.client, active.id.as_str())?
             };
-        if active.projection.session.is_none()
-            || row.last_sequence != active.projection.last_sequence
-        {
-            if row.last_sequence < active.projection.last_sequence {
-                return Err("daemon 会话历史序号回退；请重新附着".into());
-            }
-            if let Err(error) = self.client.advance_canonical_projection(
-                &active.id,
-                row.last_sequence,
-                &mut active.projection,
-            ) {
-                active.projection = SessionProjection::new();
-                return Err(error.to_string());
-            }
-        }
         let running = row.latest_run_status.as_deref().is_some_and(|status| {
             matches!(
                 status,
@@ -434,14 +1050,34 @@ impl Worker {
             )
         });
         active.running = running;
-        let mut projection = active.projection.clone();
+        if active.projection.session.is_none()
+            || row.last_sequence > active.projection.last_sequence
+        {
+            let target = active
+                .projection
+                .last_sequence
+                .max(self.last_event_sequence.max(row.last_sequence));
+            if let Err(error) =
+                self.client
+                    .advance_canonical_projection(&active.id, target, &mut active.projection)
+            {
+                active.projection = SessionProjection::new();
+                return Err(error.to_string());
+            }
+        }
+        let refresh_agents = (mode == RefreshMode::Full || self.agents_dirty)
+            && self
+                .attached
+                .as_ref()
+                .is_some_and(|active| !active.projection.subagents.is_empty());
+        let active = self.attached.as_mut().expect("attached");
         let mut agent_notice = None;
         let mut agent_control_error = None;
-        if !projection.subagents.is_empty() {
+        if refresh_agents {
             match crate::daemon_ui::refresh_agent_details(
                 crate::daemon_ui::AgentDetailsSource::Daemon,
                 self.client.list_agent_details(active.id.as_str()),
-                &mut projection.subagents,
+                &mut active.projection.subagents,
             ) {
                 crate::daemon_ui::AgentDetailsRefresh::Forbidden(error) => {
                     agent_notice = Some(error.clone());
@@ -451,35 +1087,58 @@ impl Worker {
                 | crate::daemon_ui::AgentDetailsRefresh::Updated => {}
             }
         }
-        let fingerprint = (
-            active.id.clone(),
-            row.last_sequence,
+        self.agents_dirty = false;
+        let include_sessions = sessions_changed || mode == RefreshMode::Full;
+        let active_id = active.id.clone();
+        let active_interrupted = active.interrupted;
+        let active_running = active.running;
+        let include_projection = active.projection.last_sequence > self.last_sent_sequence
+            || mode == RefreshMode::Full
+            || refresh_agents
+            || active.projection.session.is_none();
+        let fingerprint = ViewFingerprint {
+            active: active_id.clone(),
+            last_sequence: row.last_sequence,
             running,
-            active.interrupted,
-            approvals.len(),
-            sessions.len(),
-            agent_control_error.clone(),
-            self.workspace_default.clone(),
-        );
-        if self.last_view.as_ref() != Some(&fingerprint)
-            || terminal_notice.is_some()
+            interrupted: active_interrupted,
+            approvals: approvals.len(),
+            agent_error: agent_control_error.clone(),
+            workspace_default: self.workspace_default.clone(),
+            transcript_len: active.projection.transcript.len(),
+            live_assistant_len: active.projection.live_assistant().map_or(0, str::len),
+            runs_len: active.projection.runs.len(),
+            subagents_len: active.projection.subagents.len(),
+            tasks_len: active.projection.tasks.len(),
+            projection_approvals_len: active.projection.approvals.len(),
+        };
+        let force = terminal_notice.is_some()
             || agent_notice.is_some()
-        {
+            || sessions_changed
+            || include_projection && self.last_view.as_ref() != Some(&fingerprint);
+        let projection = include_projection.then(|| active.projection.clone());
+        let projection_sequence = active.projection.last_sequence;
+        if self.last_view.as_ref() != Some(&fingerprint) || force {
+            if projection.is_none() {
+                return Ok(());
+            }
             self.last_view = Some(fingerprint);
-            let update = ViewUpdate {
-                active: active.id.clone(),
-                projection: Some(projection),
+            if !self.send_view(
+                if include_sessions {
+                    Some(sessions)
+                } else {
+                    None
+                },
+                active_id,
+                projection,
                 approvals,
-                interrupted: active.interrupted,
-                recovery_blocked: active.interrupted && active.replacement.is_none(),
-                running,
-                sessions,
-                agent_error: agent_control_error,
-                workspace_default: self.workspace_default.clone(),
-            };
-            if !self.send(Reply::View(Box::new(update))) {
+                active_interrupted,
+                active_running,
+                agent_control_error,
+                sessions_changed,
+            )? {
                 return Err("terminal closed".into());
             }
+            self.last_sent_sequence = projection_sequence;
         }
         if let Some(notice) = terminal_notice {
             self.send(Reply::Status(notice));
@@ -525,7 +1184,11 @@ impl Worker {
                     self.send(Reply::Exited);
                 }
                 Command::Select(id) => self.select(id)?,
-                Command::CrewRoute(id, model_id, workspace) => {
+                Command::CrewRoute {
+                    session: id,
+                    model: model_id,
+                    workspace,
+                } => {
                     let result = (|| -> Result<String, String> {
                         let sequence = self.active(&id)?.projection.last_sequence;
                         let status = crate::provider_dialog::apply_crew_route(&model_id)?;
@@ -535,7 +1198,9 @@ impl Worker {
                             &model_id,
                             Some(sequence),
                         );
-                        if routed.is_ok() {
+                        if routed.is_ok()
+                            && let Some(workspace) = workspace.as_deref()
+                        {
                             // Remember the explicit choice for the workspace's
                             // next new session; routing already succeeded, so a
                             // preferences failure must not fail the switch.
@@ -545,7 +1210,7 @@ impl Worker {
                                 .is_ok()
                             {
                                 self.workspace_default = Some((
-                                    workspace,
+                                    workspace.to_owned(),
                                     Some(("crewrouter".to_owned(), model_id.clone())),
                                 ));
                             }
@@ -621,7 +1286,7 @@ impl Worker {
                         .map_err(text)?;
                     self.select(id)?;
                 }
-                Command::Submit(follow, id, prompt, permission, provider, model) => {
+                Command::Submit(follow, id, prompt, permission, confirmed, provider, model) => {
                     let active = self.active(&id)?;
                     let snapshot = self.client.show_session(id.as_str()).map_err(text)?;
                     if snapshot.id != id.as_str() {
@@ -647,7 +1312,7 @@ impl Worker {
                         let mode = if follow { "follow_up" } else { "steer" };
                         let item = self
                             .client
-                            .submit_input(id.as_str(), &prompt, mode, permission.auto_approve())
+                            .submit_input(id.as_str(), &prompt, mode, confirmed)
                             .map_err(text)?;
                         let message = if follow {
                             format!("已排队 #{} · /queue 查看", item["id"])
@@ -659,10 +1324,9 @@ impl Worker {
                         let request =
                             replacement.unwrap_or_else(|| SessionId::generate().to_string());
                         self.attached.as_mut().unwrap().pending_request = Some(request.clone());
-                        match self
-                            .client
-                            .submit_main_run(&id, &request, &prompt, permission, &provider, &model)
-                        {
+                        match self.client.submit_main_run(
+                            &id, &request, &prompt, permission, confirmed, &provider, &model,
+                        ) {
                             Ok(receipt)
                                 if receipt.session_id == id.as_str()
                                     && receipt.request_id == request
@@ -1480,6 +2144,8 @@ fn apply_connect_outcome(dialogs: &mut DaemonDialogTargets<'_, '_, '_>) {
 pub(crate) struct DrainResult {
     pub exit: bool,
     pub changed: bool,
+    pub sessions_changed: bool,
+    pub projection_resync_required: bool,
 }
 
 pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
@@ -1495,7 +2161,6 @@ pub(crate) struct DaemonDialogTargets<'a, 'scope, 'env> {
     pub connect_dialog: &'a mut Option<crate::view::ConnectDialog>,
     pub permission_dialog: &'a mut Option<crate::view::PermissionDialog>,
     pub confirmed_permission: &'a mut blora_policy::PermissionMode,
-    pub main_permission_owner: bool,
     pub harness_dialog: &'a mut Option<crate::view::HarnessDialog>,
     pub tool_dialog: &'a mut Option<crate::view::ToolDialog>,
     pub tool_detail_dialog: &'a mut Option<crate::view::ToolDetailDialog>,
@@ -1528,11 +2193,16 @@ pub(crate) struct Ui {
     browsing: bool,
     settings_loaded: bool,
     workspace_default: Option<(String, Option<(String, String)>)>,
+    /// One-shot startup warning held until the daemon attaches its first
+    /// active session, whose initial view normally clears the status line.
+    pending_permission_warning: Option<String>,
+    pending_passport_error: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_daemon_permission_change(
     client: Option<&crate::daemon_client::DaemonClient>,
+    active_session: Option<&SessionId>,
     main_owner: bool,
     previous_main: blora_policy::PermissionMode,
     previous_side: Option<blora_policy::PermissionMode>,
@@ -1542,42 +2212,237 @@ fn apply_daemon_permission_change(
     confirmed: &mut blora_policy::PermissionMode,
     preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
     status: &mut String,
-) {
-    if main_owner && selected != previous_main {
+) -> bool {
+    if main_owner {
+        let previous = *permission;
+        if let Some(active_session) = active_session {
+            let Some(client) = client else {
+                *status = "权限切换失败：daemon 客户端不可用".to_owned();
+                return false;
+            };
+            if let Err(error) = client.set_session_permission(
+                active_session.as_str(),
+                selected,
+                selected == blora_policy::PermissionMode::Yolo,
+            ) {
+                *status = format!("权限切换失败：{error}");
+                return false;
+            }
+        }
         *permission = selected;
-        *status = crate::traffic_controls::commit_main_mode(
-            previous_main,
-            selected,
-            confirmed,
-            preferences,
-        );
-    } else if !main_owner {
+        *status =
+            crate::traffic_controls::commit_main_mode(previous, selected, confirmed, preferences);
+        true
+    } else {
         let previous = previous_side.unwrap_or(previous_main);
-        if selected == previous {
-            return;
+        let needs_confirmation = selected == blora_policy::PermissionMode::Yolo
+            && !right
+                .control_chat()
+                .is_some_and(|chat| chat.is_permission_confirmed(selected));
+        if selected == previous && !needs_confirmation {
+            *status = crate::i18n::permission_changed(selected);
+            return false;
         }
         let Some(chat_id) = right.control_chat().map(|chat| chat.id.clone()) else {
             *status = "侧聊会话不可用，权限切换失败".to_owned();
-            return;
+            return false;
         };
         let Some(client) = client else {
             *status = "侧聊权限切换失败：daemon 客户端不可用".to_owned();
-            return;
+            return false;
         };
-        if let Err(error) = client.set_session_permission(chat_id.as_str(), selected) {
-            *status = format!("侧聊权限切换失败：{error}");
-            return;
-        }
-        *status = crate::traffic_controls::commit_daemon_side_mode(
-            previous,
+        if let Err(error) = client.set_session_permission(
+            chat_id.as_str(),
             selected,
-            *permission,
-            right,
-        );
+            selected == blora_policy::PermissionMode::Yolo,
+        ) {
+            *status = format!("侧聊权限切换失败：{error}");
+            return false;
+        }
+        *status = crate::traffic_controls::commit_side_mode(previous, selected, *permission, right);
+        false
+    }
+}
+
+fn apply_daemon_picker_permission(
+    client: &crate::daemon_client::DaemonClient,
+    active_session: Option<&SessionId>,
+    main_owner: bool,
+    input: crate::traffic_controls::PickerInput<'_>,
+    dialog: &mut Option<crate::view::PermissionDialog>,
+    current: blora_policy::PermissionMode,
+    permission: &mut blora_policy::PermissionMode,
+    right: &mut crate::right_panel::RightPanel,
+    confirmed: &mut blora_policy::PermissionMode,
+    preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
+    status: &mut String,
+) -> bool {
+    let crate::traffic_controls::PermissionPickerOutcome::Applied { next, .. } =
+        crate::traffic_controls::handle_permission_picker(input, dialog, current, main_owner)
+    else {
+        return false;
+    };
+    apply_daemon_permission_change(
+        Some(client),
+        active_session,
+        main_owner,
+        *permission,
+        right.side_permission(*permission),
+        next,
+        permission,
+        right,
+        confirmed,
+        preferences,
+        status,
+    )
+}
+
+fn daemon_submit_confirmed(
+    permission: blora_policy::PermissionMode,
+    confirmed: blora_policy::PermissionMode,
+) -> bool {
+    permission == blora_policy::PermissionMode::Yolo
+        && confirmed == blora_policy::PermissionMode::Yolo
+}
+
+fn take_startup_status(
+    permission_warning: &mut Option<String>,
+    passport_error: &mut Option<String>,
+    interrupted: bool,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(warning) = permission_warning.take() {
+        parts.push(warning);
+    }
+    if let Some(error) = passport_error.take() {
+        parts.push(error);
+    }
+    if interrupted {
+        parts.push("中断结果未知；请使用 /recovery 核对历史与外部副作用".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_daemon_routing(
+    daemon: &MainDaemon,
+    right: &mut crate::right_panel::RightPanel,
+    session: Option<SessionId>,
+    workspace: &str,
+    provider: String,
+    model: String,
+    status: &mut String,
+) -> Result<(), String> {
+    let provider = provider.trim().to_owned();
+    let model = model.trim().to_owned();
+    if provider.is_empty() || model.is_empty() {
+        *status = "未能记住模型选择：供应商与模型必须都已选择".to_owned();
+        return Err("未能记住模型选择：供应商与模型必须都已选择".to_owned());
+    }
+    if matches!(right.control_owner, crate::right_panel::ControlOwner::Main) {
+        let _ = daemon.commands.try_send(Command::CommitRouting {
+            session,
+            workspace: workspace.to_owned(),
+            provider,
+            model,
+        });
+        return Ok(());
+    }
+    let Some(chat) = right.control_chat() else {
+        *status = "侧聊会话不可用，模型路由切换失败".to_owned();
+        return Err("侧聊会话不可用，模型路由切换失败".to_owned());
+    };
+    let chat_id = chat.id.clone();
+    if let Err(error) = daemon
+        .client
+        .set_session_routing(chat_id.as_str(), &provider, &model)
+    {
+        *status = format!("侧聊模型路由切换失败：{error}");
+        return Err(error.to_string());
+    }
+    if let Some(chat) = right.chat.as_mut().filter(|chat| chat.id == chat_id) {
+        chat.set_route(model.clone(), provider.clone());
+    }
+    *status = format!("侧聊已切换为 {provider} / {model}");
+    Ok(())
+}
+
+fn dispatch_daemon_crew_route(
+    daemon: &MainDaemon,
+    right: &mut crate::right_panel::RightPanel,
+    session: Option<SessionId>,
+    workspace: &str,
+    model: String,
+    status: &mut String,
+) -> Result<(), String> {
+    if matches!(right.control_owner, crate::right_panel::ControlOwner::Main) {
+        return match session {
+            Some(id) => daemon
+                .commands
+                .try_send(Command::CrewRoute {
+                    session: id,
+                    model,
+                    workspace: Some(workspace.to_owned()),
+                })
+                .map_err(text),
+            None => daemon
+                .commands
+                .try_send(Command::CommitRouting {
+                    session: None,
+                    workspace: workspace.to_owned(),
+                    provider: "crewrouter".to_owned(),
+                    model,
+                })
+                .map_err(text),
+        };
+    }
+    let Some(chat) = right.control_chat() else {
+        *status = "侧聊会话不可用，CrewRouter 路由切换失败".to_owned();
+        return Err("侧聊会话不可用，CrewRouter 路由切换失败".to_owned());
+    };
+    let chat_id = chat.id.clone();
+    let result = (|| -> Result<String, String> {
+        let status = crate::provider_dialog::apply_crew_route(&model)?;
+        daemon
+            .client
+            .set_session_routing(chat_id.as_str(), "crewrouter", &model)
+            .map_err(|error| format!("侧聊 CrewRouter 路由同步失败：{error}"))?;
+        Ok(status)
+    })();
+    match result {
+        Ok(message) => {
+            if let Some(chat) = right.chat.as_mut().filter(|chat| chat.id == chat_id) {
+                chat.set_route(model, "crewrouter".to_owned());
+            }
+            *status = message;
+            Ok(())
+        }
+        Err(error) => {
+            *status = error.clone();
+            Err(error)
+        }
     }
 }
 
 impl Ui {
+    pub(crate) fn set_permission_startup_warning(&mut self, warning: String) {
+        self.pending_permission_warning = Some(warning);
+    }
+
+    pub(crate) fn set_passport_startup_error(&mut self, error: String) {
+        self.pending_passport_error = Some(error);
+    }
+
+    pub(crate) fn clear_permission_startup_warning(&mut self) {
+        self.pending_permission_warning = None;
+    }
+
+    fn apply_permission_result(&mut self, changed: bool, main_owner: bool) {
+        if main_owner && changed {
+            self.clear_permission_startup_warning();
+        }
+    }
+
     /// Cached workspace default from the worker. `None` means the daemon has
     /// not answered for this workspace yet; `Some(None)` means no default.
     pub(crate) fn workspace_default_for(
@@ -1688,6 +2553,8 @@ impl Ui {
         model_override: &mut String,
     ) -> DrainResult {
         let mut changed = false;
+        let mut sessions_changed = false;
+        let mut projection_resync_required = false;
         loop {
             match daemon.replies.try_recv() {
                 Ok(Reply::View(update)) => {
@@ -1696,15 +2563,27 @@ impl Ui {
                         sessions: list,
                         active,
                         projection,
+                        projection_base,
+                        projection_events,
                         approvals,
                         interrupted,
                         recovery_blocked,
                         running,
                         agent_error,
+                        sessions_dirty,
                         workspace_default,
                     } = *update;
                     self.workspace_default = workspace_default;
-                    if let Some(target) = list.iter().position(|row| row.id == active) {
+                    let target = list
+                        .as_ref()
+                        .and_then(|rows| rows.iter().position(|row| row.id == active))
+                        .or_else(|| {
+                            self.active
+                                .as_ref()
+                                .filter(|id| **id == active)
+                                .map(|_| *index)
+                        });
+                    if let Some(target) = target {
                         if self.active.as_ref() != Some(&active) {
                             self.active = Some(active.clone());
                             self.recovery_review = None;
@@ -1725,15 +2604,58 @@ impl Ui {
                             *cached = None;
                             *notice = None;
                             status.clear();
+                            if let Some(startup_status) = take_startup_status(
+                                &mut self.pending_permission_warning,
+                                &mut self.pending_passport_error,
+                                interrupted,
+                            ) {
+                                *status = startup_status;
+                            }
                         }
                         *index = target;
-                        *sessions = list;
+                        if let Some(list) = list {
+                            if sessions_dirty {
+                                sessions_changed = true;
+                            }
+                            *sessions = list;
+                        }
                         if let Some(projection) = projection {
                             *cached = Some((active, projection));
+                        } else if let Some(base) = projection_base {
+                            let applies = cached.as_ref().is_some_and(|(id, current)| {
+                                *id == active && current.last_sequence == base
+                            });
+                            if applies {
+                                if let Some((_, current)) = cached.as_mut() {
+                                    let mut valid = true;
+                                    let mut expected = base.saturating_add(1);
+                                    for event in &projection_events {
+                                        if event.session_id != active
+                                            || event.sequence != expected
+                                            || current.apply(event).is_err()
+                                        {
+                                            valid = false;
+                                            break;
+                                        }
+                                        expected = expected.saturating_add(1);
+                                    }
+                                    if !valid {
+                                        *cached = None;
+                                        projection_resync_required = true;
+                                    }
+                                }
+                            } else if !projection_events.is_empty() {
+                                *cached = None;
+                                projection_resync_required = true;
+                            }
+                            if cached.is_some() {
+                                right.mark_chat_projection_dirty_for_session(&active);
+                            }
                         }
                         right.set_agent_control_error(agent_error);
                         self.approvals = approvals;
-                        if interrupted && !self.interrupted {
+                        if interrupted && !self.interrupted && !status.contains("中断结果未知")
+                        {
                             *status = "中断结果未知；请使用 /recovery 核对历史与外部副作用".into();
                         }
                         self.interrupted = interrupted;
@@ -1856,6 +2778,8 @@ impl Ui {
                             return DrainResult {
                                 exit: true,
                                 changed: true,
+                                sessions_changed,
+                                projection_resync_required,
                             };
                         }
                         Err(error) => {
@@ -1986,18 +2910,24 @@ impl Ui {
                     return DrainResult {
                         exit: true,
                         changed: true,
+                        sessions_changed,
+                        projection_resync_required,
                     };
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     return DrainResult {
                         exit: false,
                         changed,
+                        sessions_changed,
+                        projection_resync_required,
                     };
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     return DrainResult {
                         exit: true,
                         changed: true,
+                        sessions_changed,
+                        projection_resync_required,
                     };
                 }
             }
@@ -2091,48 +3021,6 @@ impl Ui {
             }
             return;
         }
-        if question.is_none()
-            && !right.agents_focused()
-            && !right.editor_focus
-            && !right.chat_focused()
-            && dialogs.top_dialog.is_none()
-            && !self.switching
-            && let Event::Key(key) = &event
-            && key.kind == KeyEventKind::Press
-            && key.code == KeyCode::BackTab
-        {
-            let previous = *permission;
-            let next = previous.cycle();
-            *permission = next;
-            *status = crate::traffic_controls::commit_main_mode(
-                previous,
-                next,
-                dialogs.confirmed_permission,
-                dialogs.display_preferences,
-            );
-            return;
-        }
-        if question.is_none()
-            && !right.agents_focused()
-            && !right.editor_focus
-            && right.chat_focused()
-            && let Event::Key(key) = &event
-            && key.kind == KeyEventKind::Press
-            && key.code == KeyCode::BackTab
-            && key.modifiers.contains(KeyModifiers::SHIFT)
-            && dialogs.top_dialog.is_none()
-            && !self.switching
-        {
-            right.control_owner =
-                crate::right_panel::ControlOwner::Side(right.chat.as_ref().unwrap().id.clone());
-            let current = right.side_permission(*permission).unwrap_or(*permission);
-            *dialogs.permission_dialog = Some(crate::view::PermissionDialog::new(current));
-            dialogs
-                .dialog_stack
-                .activate(crate::dialogs::DialogId::Permission);
-            return;
-        }
-        let quit = crate::global_quit(&event);
         if !quit && !self.confirm_exit && !self.switching && question.is_none() {
             let side_chat = right.chat.as_ref().map(|chat| (&chat.id, &chat.projection));
             if route_tool_event(
@@ -2238,16 +3126,16 @@ impl Ui {
                             let provider = dialogs.provider.clone();
                             let model = dialogs.model.clone();
                             if !provider.trim().is_empty() && !model.trim().is_empty() {
-                                let _ = self.dispatch(
+                                let workspace_key =
+                                    crate::slash_support::workspace_preference_key(workspace);
+                                let _ = commit_daemon_routing(
                                     daemon,
-                                    Command::CommitRouting {
-                                        session: self.active.clone(),
-                                        workspace: crate::slash_support::workspace_preference_key(
-                                            workspace,
-                                        ),
-                                        provider,
-                                        model,
-                                    },
+                                    right,
+                                    self.active.clone(),
+                                    &workspace_key,
+                                    provider,
+                                    model,
+                                    status,
                                 );
                             }
                         }
@@ -2279,16 +3167,16 @@ impl Ui {
                             let provider = dialogs.provider.clone();
                             let model = dialogs.model.clone();
                             if !provider.trim().is_empty() && !model.trim().is_empty() {
-                                let _ = self.dispatch(
+                                let workspace_key =
+                                    crate::slash_support::workspace_preference_key(workspace);
+                                let _ = commit_daemon_routing(
                                     daemon,
-                                    Command::CommitRouting {
-                                        session: self.active.clone(),
-                                        workspace: crate::slash_support::workspace_preference_key(
-                                            workspace,
-                                        ),
-                                        provider,
-                                        model,
-                                    },
+                                    right,
+                                    self.active.clone(),
+                                    &workspace_key,
+                                    provider,
+                                    model,
+                                    status,
                                 );
                             }
                         }
@@ -2346,17 +3234,16 @@ impl Ui {
                                 *dialogs.provider = provider_id.clone();
                                 *dialogs.model = model_id.clone();
                                 *dialogs.provider_dialog = None;
-                                *status = format!("已切换为 {provider_id} / {model_id}");
-                                let _ = self.dispatch(
+                                let workspace_key =
+                                    crate::slash_support::workspace_preference_key(workspace);
+                                let _ = commit_daemon_routing(
                                     daemon,
-                                    Command::CommitRouting {
-                                        session: self.active.clone(),
-                                        workspace: crate::slash_support::workspace_preference_key(
-                                            workspace,
-                                        ),
-                                        provider: provider_id,
-                                        model: model_id,
-                                    },
+                                    right,
+                                    self.active.clone(),
+                                    &workspace_key,
+                                    provider_id,
+                                    model_id,
+                                    status,
                                 );
                             }
                         }
@@ -2408,38 +3295,19 @@ impl Ui {
                                 if let Some(confirmation) = dialog.confirmation.take() {
                                     let model_id = confirmation.model_id;
                                     *dialogs.provider_dialog = None;
-                                    if let Some(id) = self.active.clone() {
+                                    let workspace_key =
+                                        crate::slash_support::workspace_preference_key(workspace);
+                                    if right.dialog_owner_is_main(dialogs.top_dialog) {
                                         *status = "正在更新 CrewRouter 模型路由…".to_owned();
-                                        if let Err(error) = self.dispatch(
-                                            daemon,
-                                            Command::CrewRoute(
-                                                id,
-                                                model_id,
-                                                crate::slash_support::workspace_preference_key(
-                                                    workspace,
-                                                ),
-                                            ),
-                                        ) {
-                                            *status =
-                                                format!("无法提交 CrewRouter 路由切换：{error}");
-                                        }
-                                    } else {
-                                        *dialogs.provider = "crewrouter".to_owned();
-                                        *dialogs.model = model_id.clone();
-                                        *status = "已切换为 CrewRouter".to_owned();
-                                        let _ = self.dispatch(
-                                            daemon,
-                                            Command::CommitRouting {
-                                                session: None,
-                                                workspace:
-                                                    crate::slash_support::workspace_preference_key(
-                                                        workspace,
-                                                    ),
-                                                provider: "crewrouter".to_owned(),
-                                                model: model_id,
-                                            },
-                                        );
                                     }
+                                    let _ = dispatch_daemon_crew_route(
+                                        daemon,
+                                        right,
+                                        self.active.clone(),
+                                        &workspace_key,
+                                        model_id,
+                                        status,
+                                    );
                                 }
                             } else if let Some(option) = dialog.current() {
                                 let provider_id = option.id.clone();
@@ -2451,17 +3319,16 @@ impl Ui {
                                 *dialogs.provider = provider_id.clone();
                                 *dialogs.model = model_id.clone();
                                 *dialogs.provider_dialog = None;
-                                *status = format!("已切换为 {provider_id} / {model_id}");
-                                let _ = self.dispatch(
+                                let workspace_key =
+                                    crate::slash_support::workspace_preference_key(workspace);
+                                let _ = commit_daemon_routing(
                                     daemon,
-                                    Command::CommitRouting {
-                                        session: self.active.clone(),
-                                        workspace: crate::slash_support::workspace_preference_key(
-                                            workspace,
-                                        ),
-                                        provider: provider_id,
-                                        model: model_id,
-                                    },
+                                    right,
+                                    self.active.clone(),
+                                    &workspace_key,
+                                    provider_id,
+                                    model_id,
+                                    status,
                                 );
                             }
                         }
@@ -2514,34 +3381,19 @@ impl Ui {
                             };
                             let model_id = confirmation.model_id;
                             *dialogs.provider_dialog = None;
-                            if let Some(id) = self.active.clone() {
+                            let workspace_key =
+                                crate::slash_support::workspace_preference_key(workspace);
+                            if right.dialog_owner_is_main(dialogs.top_dialog) {
                                 *status = "正在更新 CrewRouter 模型路由…".to_owned();
-                                if let Err(error) = self.dispatch(
-                                    daemon,
-                                    Command::CrewRoute(
-                                        id,
-                                        model_id,
-                                        crate::slash_support::workspace_preference_key(workspace),
-                                    ),
-                                ) {
-                                    *status = format!("无法提交 CrewRouter 路由切换：{error}");
-                                }
-                            } else {
-                                *dialogs.provider = "crewrouter".to_owned();
-                                *dialogs.model = model_id.clone();
-                                *status = "已切换为 CrewRouter".to_owned();
-                                let _ = self.dispatch(
-                                    daemon,
-                                    Command::CommitRouting {
-                                        session: None,
-                                        workspace: crate::slash_support::workspace_preference_key(
-                                            workspace,
-                                        ),
-                                        provider: "crewrouter".to_owned(),
-                                        model: model_id,
-                                    },
-                                );
                             }
+                            let _ = dispatch_daemon_crew_route(
+                                daemon,
+                                right,
+                                self.active.clone(),
+                                &workspace_key,
+                                model_id,
+                                status,
+                            );
                         }
                         Some(crate::provider_dialog::PointerAction::CancelCrew) => {
                             dialog.confirmation = None;
@@ -2558,17 +3410,16 @@ impl Ui {
                                 *dialogs.provider = provider_id.clone();
                                 *dialogs.model = model_id.clone();
                                 *dialogs.provider_dialog = None;
-                                *status = format!("已切换为 {provider_id} / {model_id}");
-                                let _ = self.dispatch(
+                                let workspace_key =
+                                    crate::slash_support::workspace_preference_key(workspace);
+                                let _ = commit_daemon_routing(
                                     daemon,
-                                    Command::CommitRouting {
-                                        session: self.active.clone(),
-                                        workspace: crate::slash_support::workspace_preference_key(
-                                            workspace,
-                                        ),
-                                        provider: provider_id,
-                                        model: model_id,
-                                    },
+                                    right,
+                                    self.active.clone(),
+                                    &workspace_key,
+                                    provider_id,
+                                    model_id,
+                                    status,
                                 );
                             }
                         }
@@ -2580,8 +3431,8 @@ impl Ui {
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Settings)
                 && dialogs.settings_dialog.is_some()
             {
+                let main_owner = right.dialog_owner_is_main(dialogs.top_dialog);
                 let previous_permission = *permission;
-                let main_owner = dialogs.main_permission_owner;
                 let previous_side_permission = right.side_permission(*permission);
                 let mut settings_permission = if main_owner {
                     *permission
@@ -2612,18 +3463,29 @@ impl Ui {
                         status,
                         &mut daemon_action,
                     );
-                    apply_daemon_permission_change(
-                        Some(&daemon.client),
-                        main_owner,
-                        previous_permission,
-                        previous_side_permission,
-                        settings_permission,
-                        permission,
-                        right,
-                        dialogs.confirmed_permission,
-                        dialogs.display_preferences,
-                        status,
-                    );
+                    let previous_effective = if main_owner {
+                        previous_permission
+                    } else {
+                        previous_side_permission.unwrap_or(previous_permission)
+                    };
+                    if settings_permission != previous_effective {
+                        self.apply_permission_result(
+                            apply_daemon_permission_change(
+                                Some(&daemon.client),
+                                self.active.as_ref(),
+                                main_owner,
+                                previous_permission,
+                                previous_side_permission,
+                                settings_permission,
+                                permission,
+                                right,
+                                dialogs.confirmed_permission,
+                                dialogs.display_preferences,
+                                status,
+                            ),
+                            main_owner,
+                        );
+                    }
                     let now_focus = crate::settings::focus_mode();
                     if now_focus != was_focus {
                         sidebar.collapsed = now_focus;
@@ -2654,18 +3516,29 @@ impl Ui {
                         &mut daemon_action,
                     )
                 {
-                    apply_daemon_permission_change(
-                        Some(&daemon.client),
-                        main_owner,
-                        previous_permission,
-                        previous_side_permission,
-                        settings_permission,
-                        permission,
-                        right,
-                        dialogs.confirmed_permission,
-                        dialogs.display_preferences,
-                        status,
-                    );
+                    let previous_effective = if main_owner {
+                        previous_permission
+                    } else {
+                        previous_side_permission.unwrap_or(previous_permission)
+                    };
+                    if settings_permission != previous_effective {
+                        self.apply_permission_result(
+                            apply_daemon_permission_change(
+                                Some(&daemon.client),
+                                self.active.as_ref(),
+                                main_owner,
+                                previous_permission,
+                                previous_side_permission,
+                                settings_permission,
+                                permission,
+                                right,
+                                dialogs.confirmed_permission,
+                                dialogs.display_preferences,
+                                status,
+                            ),
+                            main_owner,
+                        );
+                    }
                     let now_focus = crate::settings::focus_mode();
                     if now_focus != was_focus {
                         sidebar.collapsed = now_focus;
@@ -2689,60 +3562,34 @@ impl Ui {
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Permission)
                 && dialogs.permission_dialog.is_some()
             {
+                let main_owner = right.dialog_owner_is_main(dialogs.top_dialog);
                 let input = match key_for_dialog {
                     Some(code) => crate::traffic_controls::PickerInput::Key(code),
                     None => crate::traffic_controls::PickerInput::Click(hit_for_dialog.as_ref()),
                 };
-                if dialogs.main_permission_owner {
-                    let handled = crate::traffic_controls::dispatch_permission_picker(
-                        dialogs.top_dialog,
-                        input,
-                        dialogs.permission_dialog,
-                        right,
-                        permission,
-                        true,
-                        dialogs.confirmed_permission,
-                        Some(dialogs.display_preferences),
-                        status,
-                    );
-                    if handled || key_for_dialog.is_some() || hit_for_dialog.is_some() {
-                        return;
-                    }
+                let current = if main_owner {
+                    *permission
                 } else {
-                    let current = right.side_permission(*permission).unwrap_or(*permission);
-                    let outcome = crate::traffic_controls::handle_permission_picker(
+                    right.side_permission(*permission).unwrap_or(*permission)
+                };
+                self.apply_permission_result(
+                    apply_daemon_picker_permission(
+                        &daemon.client,
+                        self.active.as_ref(),
+                        main_owner,
                         input,
                         dialogs.permission_dialog,
                         current,
-                        false,
-                    );
-                    if let crate::traffic_controls::PermissionPickerOutcome::Applied {
-                        previous,
-                        next,
-                        ..
-                    } = outcome
-                    {
-                        let mut message = String::new();
-                        apply_daemon_permission_change(
-                            Some(&daemon.client),
-                            false,
-                            *permission,
-                            Some(current),
-                            next,
-                            permission,
-                            right,
-                            dialogs.confirmed_permission,
-                            dialogs.display_preferences,
-                            &mut message,
-                        );
-                        if previous == next {
-                            message = crate::i18n::permission_changed(next);
-                        }
-                        *status = message;
-                    }
-                    if key_for_dialog.is_some() || hit_for_dialog.is_some() {
-                        return;
-                    }
+                        permission,
+                        right,
+                        dialogs.confirmed_permission,
+                        dialogs.display_preferences,
+                        status,
+                    ),
+                    main_owner,
+                );
+                if key_for_dialog.is_some() || hit_for_dialog.is_some() {
+                    return;
                 }
             }
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Theme)
@@ -2930,6 +3777,95 @@ impl Ui {
                 if !right.editor_focus {
                     sidebar.set_drawer(MobileDrawer::None);
                     *status = "已返回会话".into();
+                }
+                return;
+            }
+            let agents_route_consumes = right.agents_focused() && right.agents_capture_active();
+            if !agents_route_consumes
+                && !right.editor_focused()
+                && !right.terminal_focused()
+                && dialogs.top_dialog.is_none()
+                && let Event::Key(key) = &event
+                && key.kind == KeyEventKind::Press
+                && key.code == KeyCode::BackTab
+                && key.modifiers.contains(KeyModifiers::SHIFT)
+            {
+                if right.chat_focused() {
+                    if let Some(current) = right.open_permission_control(*permission) {
+                        *dialogs.permission_dialog =
+                            Some(crate::view::PermissionDialog::new(current));
+                        dialogs
+                            .dialog_stack
+                            .activate(crate::dialogs::DialogId::Permission);
+                    }
+                } else if !right.backtab_owned_by_panel() {
+                    right.control_owner = crate::right_panel::ControlOwner::Main;
+                    let previous = *permission;
+                    let next = previous.cycle();
+                    self.apply_permission_result(
+                        apply_daemon_permission_change(
+                            Some(&daemon.client),
+                            self.active.as_ref(),
+                            true,
+                            previous,
+                            right.side_permission(previous),
+                            next,
+                            permission,
+                            right,
+                            dialogs.confirmed_permission,
+                            dialogs.display_preferences,
+                            status,
+                        ),
+                        true,
+                    );
+                }
+                return;
+            }
+            if let Event::Mouse(mouse) = &event
+                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some(control) = right.control_event(&event)
+                && let Some(chat) = right.chat.as_ref()
+            {
+                right.control_owner = crate::right_panel::ControlOwner::Side(chat.id.clone());
+                let current_permission = chat.permission(*permission);
+                let route = chat
+                    .route()
+                    .map(|(model, provider)| (model.to_owned(), provider.to_owned()));
+                match control {
+                    crate::right_panel::Control::Provider => {
+                        let (model, provider) = route.unwrap_or_else(|| {
+                            (dialogs.model.to_string(), dialogs.provider.to_string())
+                        });
+                        let mut dialog = crate::provider_dialog::open_provider_dialog(
+                            &provider,
+                            &model,
+                            dialogs.logged_in,
+                        );
+                        if dialog.is_crewrouter()
+                            && dialog.current().is_some_and(|option| option.available)
+                        {
+                            dialogs
+                                .provider_jobs
+                                .ensure_library(&mut dialog, dialogs.scope);
+                        }
+                        *dialogs.provider_dialog = Some(dialog);
+                        dialogs
+                            .dialog_stack
+                            .activate(crate::dialogs::DialogId::Provider);
+                    }
+                    crate::right_panel::Control::Permission => {
+                        *dialogs.permission_dialog =
+                            Some(crate::view::PermissionDialog::new(current_permission));
+                        dialogs
+                            .dialog_stack
+                            .activate(crate::dialogs::DialogId::Permission);
+                    }
+                    crate::right_panel::Control::Context => {
+                        *context = Some(crate::input_routing::open_context_dialog(&daemon.client));
+                        dialogs
+                            .dialog_stack
+                            .activate(crate::dialogs::DialogId::Context);
+                    }
                 }
                 return;
             }
@@ -3195,33 +4131,24 @@ impl Ui {
                     .clone()
                     .map(|id| Command::GitPanel(id, git::Request::Open)),
                 (_, Some(Hit::SidebarSettings)) => {
-                    if right.chat_focused()
-                        && let Some(chat) = right.chat.as_ref()
-                    {
-                        right.control_owner =
-                            crate::right_panel::ControlOwner::Side(chat.id.clone());
-                    } else {
-                        right.control_owner = crate::right_panel::ControlOwner::Main;
-                    }
+                    right.control_owner = crate::right_panel::ControlOwner::Main;
                     self.open_settings(daemon, &mut dialogs);
                     None
                 }
                 (_, Some(Hit::ToggleApprove)) => {
+                    right.control_owner = crate::right_panel::ControlOwner::Main;
                     dialogs
                         .dialog_stack
                         .activate(crate::dialogs::DialogId::Permission);
-                    let selected = if dialogs.main_permission_owner {
-                        *permission
-                    } else {
-                        right
-                            .control_chat()
-                            .map(|chat| chat.permission(*permission))
-                            .unwrap_or(*permission)
-                    };
+                    let selected = right
+                        .control_chat()
+                        .map(|chat| chat.permission(*permission))
+                        .unwrap_or(*permission);
                     *dialogs.permission_dialog = Some(crate::view::PermissionDialog::new(selected));
                     None
                 }
                 (_, Some(Hit::ProviderTarget)) => {
+                    right.control_owner = crate::right_panel::ControlOwner::Main;
                     dialogs
                         .dialog_stack
                         .activate(crate::dialogs::DialogId::Provider);
@@ -3322,17 +4249,14 @@ impl Ui {
                     }
                     let (raw_name, args) = crate::split_slash(&command);
                     let name = canonical_slash_name(raw_name);
-                    let main_owner = dialogs.main_permission_owner;
+                    let main_owner = right.dialog_owner_is_main(dialogs.top_dialog);
                     let previous_side_permission = right.side_permission(*permission);
                     let command_permission = if main_owner {
                         *permission
                     } else {
                         previous_side_permission.unwrap_or(*permission)
                     };
-                    if let Some(spec) = crate::slash::resolve(name)
-                        && let Some(plan) =
-                            crate::slash_commands::permission_command_plan(spec.name, args)
-                    {
+                    if let Some(plan) = crate::slash_commands::permission_command_plan(name, args) {
                         match plan {
                             crate::slash_commands::PermissionCommandPlan::Query => {
                                 *notice = Some(crate::slash_commands::permission_summary(
@@ -3343,24 +4267,11 @@ impl Ui {
                                 *status = message;
                             }
                             crate::slash_commands::PermissionCommandPlan::Set(next) => {
-                                let previous = command_permission;
-                                if main_owner {
-                                    *permission = next;
-                                }
-                                let message = if previous == next {
-                                    crate::i18n::permission_changed(next)
-                                } else if main_owner {
-                                    crate::traffic_controls::commit_main_mode(
-                                        previous,
-                                        next,
-                                        dialogs.confirmed_permission,
-                                        dialogs.display_preferences,
-                                    )
-                                } else {
-                                    let mut message = String::new();
+                                self.apply_permission_result(
                                     apply_daemon_permission_change(
                                         Some(&daemon.client),
-                                        false,
+                                        self.active.as_ref(),
+                                        main_owner,
                                         *permission,
                                         previous_side_permission,
                                         next,
@@ -3368,11 +4279,10 @@ impl Ui {
                                         right,
                                         dialogs.confirmed_permission,
                                         dialogs.display_preferences,
-                                        &mut message,
-                                    );
-                                    message
-                                };
-                                *status = message;
+                                        status,
+                                    ),
+                                    main_owner,
+                                );
                             }
                         }
                         return;
@@ -3388,12 +4298,13 @@ impl Ui {
                             }
                         }
                         "settings" if args.is_empty() => {
+                            right.control_owner = crate::right_panel::ControlOwner::Main;
                             self.open_settings(daemon, &mut dialogs);
                             None
                         }
                         "settings" => {
                             let previous_permission = *permission;
-                            let main_owner = dialogs.main_permission_owner;
+                            let main_owner = right.dialog_owner_is_main(dialogs.top_dialog);
                             let previous_side_permission = right.side_permission(*permission);
                             let mut settings_permission = if main_owner {
                                 *permission
@@ -3412,17 +4323,21 @@ impl Ui {
                                 dialogs.provider,
                             );
                             if settings_permission != previous_effective {
-                                apply_daemon_permission_change(
-                                    Some(&daemon.client),
+                                self.apply_permission_result(
+                                    apply_daemon_permission_change(
+                                        Some(&daemon.client),
+                                        self.active.as_ref(),
+                                        main_owner,
+                                        previous_permission,
+                                        previous_side_permission,
+                                        settings_permission,
+                                        permission,
+                                        right,
+                                        dialogs.confirmed_permission,
+                                        dialogs.display_preferences,
+                                        status,
+                                    ),
                                     main_owner,
-                                    previous_permission,
-                                    previous_side_permission,
-                                    settings_permission,
-                                    permission,
-                                    right,
-                                    dialogs.confirmed_permission,
-                                    dialogs.display_preferences,
-                                    status,
                                 );
                                 return;
                             }
@@ -3438,14 +4353,18 @@ impl Ui {
                             if provider.is_empty() || model.is_empty() {
                                 None
                             } else {
-                                Some(Command::CommitRouting {
-                                    session: self.active.clone(),
-                                    workspace: crate::slash_support::workspace_preference_key(
-                                        workspace,
-                                    ),
+                                let workspace_key =
+                                    crate::slash_support::workspace_preference_key(workspace);
+                                let _ = commit_daemon_routing(
+                                    daemon,
+                                    right,
+                                    self.active.clone(),
+                                    &workspace_key,
                                     provider,
                                     model,
-                                })
+                                    status,
+                                );
+                                None
                             }
                         }
                         "theme" => {
@@ -3557,14 +4476,18 @@ impl Ui {
                                 if provider.is_empty() || model.is_empty() {
                                     None
                                 } else {
-                                    Some(Command::CommitRouting {
-                                        session: self.active.clone(),
-                                        workspace: crate::slash_support::workspace_preference_key(
-                                            workspace,
-                                        ),
+                                    let workspace_key =
+                                        crate::slash_support::workspace_preference_key(workspace);
+                                    let _ = commit_daemon_routing(
+                                        daemon,
+                                        right,
+                                        self.active.clone(),
+                                        &workspace_key,
                                         provider,
                                         model,
-                                    })
+                                        status,
+                                    );
+                                    None
                                 }
                             }
                         }
@@ -3709,6 +4632,7 @@ impl Ui {
                                 id,
                                 input.clone(),
                                 *permission,
+                                daemon_submit_confirmed(*permission, *dialogs.confirmed_permission),
                                 dialogs.provider.clone(),
                                 dialogs.model.clone(),
                             )
@@ -4073,6 +4997,155 @@ mod tool_event_tests {
     fn summary_hit_is_not_a_tool_detail_row() {
         let hits = summary_hits();
         assert_eq!(hits.hit(3, 0), Some(Hit::ToolSummary(vec![0])));
+    }
+
+    #[test]
+    fn daemon_submit_only_confirms_yolo_when_the_selected_mode_is_yolo() {
+        use blora_policy::PermissionMode::{Auto, Yolo};
+        assert!(!daemon_submit_confirmed(Auto, Yolo));
+        assert!(!daemon_submit_confirmed(Yolo, Auto));
+        assert!(daemon_submit_confirmed(Yolo, Yolo));
+    }
+
+    #[test]
+    fn startup_warnings_merge_once_and_interrupted_is_preserved() {
+        let mut warning = Some("⚠ 全自动".to_owned());
+        let mut passport = Some("Passport token expired".to_owned());
+        assert_eq!(
+            take_startup_status(&mut warning, &mut passport, false).as_deref(),
+            Some("⚠ 全自动\nPassport token expired")
+        );
+        assert_eq!(
+            take_startup_status(&mut warning, &mut passport, false),
+            None
+        );
+
+        let mut warning = Some("读取偏好失败".to_owned());
+        let mut passport = None;
+        let status = take_startup_status(&mut warning, &mut passport, true).unwrap();
+        assert!(status.contains("读取偏好失败"));
+        assert!(status.contains("中断结果未知"));
+        assert_eq!(warning, None);
+
+        let mut warning = None;
+        let mut passport = None;
+        assert_eq!(
+            take_startup_status(&mut warning, &mut passport, true).as_deref(),
+            Some("中断结果未知；请使用 /recovery 核对历史与外部副作用")
+        );
+        assert_eq!(
+            take_startup_status(&mut warning, &mut passport, false),
+            None
+        );
+    }
+
+    #[test]
+    fn permission_startup_warning_clears_only_after_a_successful_main_change() {
+        let mut ui = Ui::default();
+        ui.set_permission_startup_warning("读取权限偏好失败".to_owned());
+        ui.apply_permission_result(false, true);
+        assert!(ui.pending_permission_warning.is_some());
+        ui.apply_permission_result(true, false);
+        assert!(ui.pending_permission_warning.is_some());
+        ui.apply_permission_result(true, true);
+        assert!(ui.pending_permission_warning.is_none());
+    }
+
+    #[test]
+    fn daemon_permission_change_distinguishes_main_success_and_side_or_failed_changes() {
+        use blora_policy::PermissionMode::{Ask, Auto, Plan, Yolo};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let size = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..size]);
+                paths.push(request.lines().next().unwrap_or("").to_owned());
+                let body = if index == 0 {
+                    r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#
+                } else {
+                    "{}"
+                };
+                write!(
+                    stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+                )
+                .unwrap();
+            }
+            paths
+        });
+        let client = crate::daemon_client::DaemonClient::connect(endpoint).unwrap();
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut panel = crate::right_panel::RightPanel::default();
+        panel.open(
+            crate::right_panel::Tab::Chat,
+            &runtime,
+            std::path::Path::new("/tmp"),
+        );
+        let side_id = panel.chat.as_ref().unwrap().id.clone();
+        panel.control_owner = crate::right_panel::ControlOwner::Side(side_id.clone());
+        let mut permission = Ask;
+        let mut confirmed = Ask;
+        let mut status = String::new();
+        let session = SessionId::generate();
+
+        assert!(apply_daemon_permission_change(
+            Some(&client),
+            Some(&session),
+            true,
+            Ask,
+            None,
+            Plan,
+            &mut permission,
+            &mut panel,
+            &mut confirmed,
+            &runtime,
+            &mut status,
+        ));
+        assert_eq!(permission, Plan);
+
+        assert!(!apply_daemon_permission_change(
+            Some(&client),
+            Some(&session),
+            false,
+            Plan,
+            Some(Plan),
+            Yolo,
+            &mut permission,
+            &mut panel,
+            &mut confirmed,
+            &runtime,
+            &mut status,
+        ));
+        assert_eq!(permission, Plan);
+        assert_eq!(panel.control_chat().unwrap().permission(Plan), Yolo);
+        assert!(!apply_daemon_permission_change(
+            None,
+            Some(&session),
+            true,
+            Plan,
+            None,
+            Auto,
+            &mut permission,
+            &mut panel,
+            &mut confirmed,
+            &runtime,
+            &mut status,
+        ));
+        assert_eq!(permission, Plan);
+
+        let paths = server.join().unwrap();
+        assert!(paths[1].contains(&format!("/api/sessions/{session}/permission")));
+        assert!(paths[2].contains(&format!("/api/sessions/{side_id}/permission")));
     }
 
     #[test]

@@ -854,13 +854,31 @@ pub fn work<B: SessionPickerBackend + ?Sized>(
     epoch: &std::sync::atomic::AtomicU64,
     tx: std::sync::mpsc::SyncSender<Update>,
 ) {
+    work_with_wake(runtime, request, epoch, tx, None);
+}
+
+fn work_with_wake<B: SessionPickerBackend + ?Sized>(
+    runtime: &B,
+    request: Request,
+    epoch: &std::sync::atomic::AtomicU64,
+    tx: std::sync::mpsc::SyncSender<Update>,
+    wake: Option<&crate::event_pump::WakeSender>,
+) {
+    let notify = || {
+        if let Some(wake) = wake {
+            wake.notify();
+        }
+    };
     let send = |mut update| {
         loop {
             if epoch.load(std::sync::atomic::Ordering::Relaxed) != request.generation {
                 return false;
             }
             match tx.try_send(update) {
-                Ok(()) => return true,
+                Ok(()) => {
+                    notify();
+                    return true;
+                }
                 Err(std::sync::mpsc::TrySendError::Full(value)) => {
                     update = value;
                     std::thread::sleep(Duration::from_millis(10));
@@ -922,6 +940,7 @@ pub struct PickerCoordinator {
     epoch: std::sync::atomic::AtomicU64,
     tx: std::sync::mpsc::SyncSender<Update>,
     rx: std::sync::mpsc::Receiver<Update>,
+    wake: Option<crate::event_pump::WakeSender>,
 }
 
 pub(super) struct PickerJob<'scope> {
@@ -952,13 +971,20 @@ impl PickerCoordinator {
         hit: Option<&crate::view::Hit>,
         stack: &mut crate::dialogs::DialogStack,
         picker: &mut Option<SessionPicker>,
-        sessions: &[SessionSummary],
+        sessions: &mut Vec<SessionSummary>,
+        index: &mut usize,
         current: Option<&SessionId>,
+        refresh: impl FnOnce(&mut Vec<SessionSummary>, &mut usize),
     ) -> Option<PointerRoute> {
         match pointer_action(hit)? {
             PointerAction::Open => {
+                refresh(sessions, index);
+                let current = sessions
+                    .get(*index)
+                    .map(|session| session.id.clone())
+                    .or_else(|| current.cloned());
                 stack.activate(crate::dialogs::DialogId::Session);
-                *picker = Some(self.open(sessions, current));
+                *picker = Some(self.open(sessions, current.as_ref()));
                 Some(PointerRoute::Opened)
             }
             PointerAction::Submit(row) => Some(PointerRoute::Submit(row)),
@@ -1055,11 +1081,23 @@ impl PickerCoordinator {
     }
 
     pub fn new(queue_capacity: usize) -> Self {
+        Self::new_inner(queue_capacity, None)
+    }
+
+    pub(crate) fn new_with_wake(
+        queue_capacity: usize,
+        wake: crate::event_pump::WakeSender,
+    ) -> Self {
+        Self::new_inner(queue_capacity, Some(wake))
+    }
+
+    fn new_inner(queue_capacity: usize, wake: Option<crate::event_pump::WakeSender>) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel(queue_capacity.max(1));
         Self {
             epoch: std::sync::atomic::AtomicU64::new(0),
             tx,
             rx,
+            wake,
         }
     }
 
@@ -1139,7 +1177,8 @@ impl PickerCoordinator {
     ) -> std::thread::ScopedJoinHandle<'scope, ()> {
         let epoch = &self.epoch;
         let tx = self.tx.clone();
-        scope.spawn(move || work(backend, request, epoch, tx))
+        let wake = self.wake.clone();
+        scope.spawn(move || work_with_wake(backend, request, epoch, tx, wake.as_ref()))
     }
 }
 
@@ -1249,16 +1288,20 @@ mod coordinator_tests {
     #[test]
     fn coordinator_pointer_route_commits_open_and_returns_row_submission() {
         let coordinator = PickerCoordinator::new(2);
-        let sessions = Vec::new();
+        let mut sessions = Vec::new();
+        let mut index = 0;
         let mut stack = crate::dialogs::DialogStack::default();
         let mut picker = None;
+        let refresh = |_: &mut Vec<SessionSummary>, _: &mut usize| {};
         assert_eq!(
             coordinator.route_pointer(
                 Some(&crate::view::Hit::SessionPicker),
                 &mut stack,
                 &mut picker,
-                &sessions,
+                &mut sessions,
+                &mut index,
                 None,
+                refresh,
             ),
             Some(PointerRoute::Opened)
         );
@@ -1269,8 +1312,10 @@ mod coordinator_tests {
                 Some(&crate::view::Hit::SessionPickerRow(3)),
                 &mut stack,
                 &mut picker,
-                &sessions,
+                &mut sessions,
+                &mut index,
                 None,
+                |_, _| {},
             ),
             Some(PointerRoute::Submit(3))
         );
@@ -1279,8 +1324,10 @@ mod coordinator_tests {
                 Some(&crate::view::Hit::Notice),
                 &mut stack,
                 &mut picker,
-                &sessions,
+                &mut sessions,
+                &mut index,
                 None,
+                |_, _| {},
             ),
             None
         );
@@ -1289,7 +1336,7 @@ mod coordinator_tests {
     #[test]
     fn picker_submit_invalidates_cache_only_when_selection_changes() {
         let coordinator = PickerCoordinator::new(2);
-        let sessions: Vec<_> = (0..2)
+        let mut sessions: Vec<_> = (0..2)
             .map(|_| SessionSummary {
                 id: SessionId::generate(),
                 parent_session_id: None,
@@ -1328,13 +1375,16 @@ mod coordinator_tests {
             .iter()
             .position(|row| row.id == sessions[1].id)
             .unwrap();
+        let current = sessions[0].id.clone();
         assert_eq!(
             coordinator.route_pointer(
                 Some(&crate::view::Hit::SessionPickerRow(row)),
                 &mut crate::dialogs::DialogStack::default(),
                 &mut picker,
-                &sessions,
-                Some(&sessions[0].id),
+                &mut sessions,
+                &mut index,
+                Some(&current),
+                |_, _| {},
             ),
             Some(PointerRoute::Submit(row))
         );

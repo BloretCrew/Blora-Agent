@@ -13,6 +13,8 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize};
 
+use crate::event_pump::WakeSender;
+
 enum Output {
     Bytes(Vec<u8>),
     Error(String),
@@ -39,6 +41,16 @@ impl TerminalPane {
     /// Starts $SHELL (or /bin/sh) interactively in a new controlling PTY.
     #[cfg(unix)]
     pub fn spawn(cwd: &Path, cols: u16, rows: u16) -> Result<Self, String> {
+        Self::spawn_with_wake(cwd, cols, rows, None)
+    }
+
+    #[cfg(unix)]
+    pub fn spawn_with_wake(
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        wake: Option<WakeSender>,
+    ) -> Result<Self, String> {
         use nix::fcntl::{FcntlArg, OFlag, fcntl};
 
         if !cwd.is_dir() {
@@ -97,7 +109,7 @@ impl TerminalPane {
         pane.reader = Some(
             thread::Builder::new()
                 .name("blora-right-terminal".into())
-                .spawn(move || read_output(reader, tx, stop))
+                .spawn(move || read_output(reader, tx, stop, wake))
                 .map_err(|e| format!("start terminal reader: {e}"))?,
         );
         Ok(pane)
@@ -106,6 +118,16 @@ impl TerminalPane {
     #[cfg(not(unix))]
     pub fn spawn(_cwd: &Path, _cols: u16, _rows: u16) -> Result<Self, String> {
         Err("the right terminal currently requires a Unix PTY".into())
+    }
+
+    #[cfg(not(unix))]
+    pub fn spawn_with_wake(
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        _wake: Option<WakeSender>,
+    ) -> Result<Self, String> {
+        Self::spawn(cwd, cols, rows)
     }
 
     /// Drains a bounded amount of output and checks shell status without waiting.
@@ -231,6 +253,11 @@ impl TerminalPane {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        if self.parser.screen().size() == (rows, cols) {
+            return Ok(());
+        }
         let result = self
             .master
             .as_ref()
@@ -388,6 +415,7 @@ fn read_output(
     mut reader: Box<dyn Read + Send>,
     tx: mpsc::SyncSender<Output>,
     stop: Arc<AtomicBool>,
+    wake: Option<WakeSender>,
 ) {
     let mut buffer = [0; 8192];
     loop {
@@ -400,7 +428,7 @@ fn read_output(
                 if stopping {
                     break;
                 }
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(2));
                 continue;
             }
             // Linux PTY masters return EIO when the last slave is closed.
@@ -413,14 +441,19 @@ fn read_output(
         let mut message = message;
         loop {
             match tx.try_send(message) {
-                Ok(()) => break,
+                Ok(()) => {
+                    if let Some(wake) = wake.as_ref() {
+                        wake.notify();
+                    }
+                    break;
+                }
                 Err(mpsc::TrySendError::Disconnected(_)) => return,
                 Err(mpsc::TrySendError::Full(pending)) => {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
                     message = pending;
-                    thread::sleep(Duration::from_millis(5));
+                    thread::sleep(Duration::from_millis(2));
                 }
             }
         }
@@ -560,6 +593,10 @@ mod tests {
         assert_eq!(
             key_to_bytes(key(KeyCode::Char('x'), KeyModifiers::ALT), false),
             b"\x1bx"
+        );
+        assert_eq!(
+            key_to_bytes(key(KeyCode::BackTab, KeyModifiers::SHIFT), false),
+            b"\x1b[Z"
         );
         assert!(
             key_to_bytes(

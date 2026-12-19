@@ -150,6 +150,17 @@
   const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
   const motion = () => !(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
 
+  function hasDesktopBridge() {
+    return typeof window !== 'undefined'
+      && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
+  }
+
+  function desktopInvoke(command, args) {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (typeof invoke !== 'function') return null;
+    return invoke(command, args);
+  }
+
   // Markdown can change the parent of previously streamed text when a delimiter closes.
   // Keep fade deadlines by visible text offset, not by the transient HTML nodes.
   function revealText(body, previous) {
@@ -672,6 +683,11 @@
       });
       document.getElementById('baContextBtn')?.addEventListener('click', () => this.toggleContextPanel());
       document.querySelector('[data-ba-context-close]')?.addEventListener('click', () => this.toggleContextPanel(false));
+      const logsButton = document.querySelector('[data-ba-open-logs]');
+      if (logsButton && hasDesktopBridge()) {
+        logsButton.hidden = false;
+        logsButton.addEventListener('click', () => this.openDesktopLogs());
+      }
       document.addEventListener('click', (event) => {
         const bubbleMenu = document.getElementById('baBubbleMenu');
         if (bubbleMenu && !bubbleMenu.hidden && !event.target.closest('#baBubbleMenu')) {
@@ -1187,9 +1203,42 @@
     },
 
     openWorkspaceDialog() {
-      if (typeof Dialog === 'undefined') return;
       const connector = this.connectorById(this.connectorId);
       if (this.runLocation !== 'local' || !connector?.online) return this.appendError(t('所选连接器当前离线'));
+      if (hasDesktopBridge()) return this.openNativeWorkspaceDialog(connector);
+      if (typeof Dialog === 'undefined') return;
+      this.openBrowserWorkspaceDialog(connector);
+    },
+
+    async openNativeWorkspaceDialog(connector) {
+      let path = null;
+      try {
+        path = await desktopInvoke('select_directory');
+      } catch (error) {
+        this.appendError(error?.message || error || t('选择文件夹失败'));
+        return;
+      }
+      if (!path) return;
+      try {
+        const response = await fetch(`/api/connectors/${encodeURIComponent(connector.id)}/workspaces`, {
+          method: 'POST', credentials: 'same-origin',
+          headers: await this.csrfHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ path }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || t('添加项目失败'));
+        await this.loadWorkspaces();
+        if (data.id) {
+          this.selectedWorkspaceId = data.id;
+          this.renderWorkspaceSelection();
+          try { localStorage.setItem(`baWorkspace:${connector.id}`, data.id); } catch (_) {}
+        }
+      } catch (error) {
+        this.appendError(error?.message || error || t('添加项目失败'));
+      }
+    },
+
+    openBrowserWorkspaceDialog(connector) {
       const modal = Dialog.showModal({
         title: t('添加项目'),
         width: 640,
@@ -1290,6 +1339,14 @@
         }
       });
       load('');
+    },
+
+    async openDesktopLogs() {
+      try {
+        await desktopInvoke('open_logs');
+      } catch (error) {
+        this.appendError(error?.message || error || t('打开日志失败'));
+      }
     },
 
     renderModeSwitch() {

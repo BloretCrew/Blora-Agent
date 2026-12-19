@@ -197,17 +197,17 @@ pub(super) fn draw_page_with_content(
         let theme = crate::theme::Theme::current();
         if let Some(reveal) = state.transcript_reveal {
             if reveal.reveal_active_for(state.transcript_session, now) {
-                let lines = reveal_render_lines(
+                render_reveal_window(
+                    frame,
+                    inner,
                     state.transcript_lines,
                     &state.transcript_blocks,
                     reveal,
                     state.transcript_session,
-                    inner.width as usize,
                     &theme,
                     now,
                     reduce_motion,
                 );
-                crate::conversation::render_readonly_lines(frame, inner, &lines, 0, None, &theme);
             } else {
                 crate::conversation::render_readonly_lines(
                     frame,
@@ -353,6 +353,62 @@ fn reveal_render_lines(
     source
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_reveal_window(
+    frame: &mut ratatui::Frame<'_>,
+    area: ratatui::layout::Rect,
+    lines: &[Line<'static>],
+    blocks: &[crate::view::AssistantBlock],
+    reveal: &crate::view::RevealState,
+    session_id: &str,
+    theme: &crate::theme::Theme,
+    now: std::time::Instant,
+    reduce_motion: bool,
+) {
+    let height = area.height as usize;
+    let base_style = theme.base();
+    let buffer = frame.buffer_mut();
+    buffer.set_style(area, base_style);
+    if height == 0 || lines.is_empty() || area.width == 0 {
+        return;
+    }
+    let (start, end) = crate::view::window_bounds(lines.len(), height, 0);
+    let mut visible = lines[start..end].to_vec();
+    if !reduce_motion && reveal.reveal_active_for(session_id, now) {
+        for block in blocks
+            .iter()
+            .filter(|block| block.body_start_line < end && block.end_line > start)
+        {
+            let Some(mut remaining) = reveal.visible_count_for(block, now) else {
+                continue;
+            };
+            let block_start = block.body_start_line;
+            let block_end = block.end_line.min(lines.len());
+            let visible_start = block_start.max(start);
+            if visible_start > block_start {
+                for line in &lines[block_start..visible_start] {
+                    remaining = remaining.saturating_sub(crate::view::line_visible_graphemes(
+                        line,
+                        block.body_column,
+                    ));
+                }
+            }
+            let row_start = visible_start - start;
+            let row_end = block_end.min(end) - start;
+            for line in &mut visible[row_start..row_end] {
+                let consumed =
+                    crate::view::conceal_line_consume(line, block.body_column, remaining);
+                remaining = remaining.saturating_sub(consumed);
+            }
+        }
+    }
+    for (row, line) in visible.iter().enumerate() {
+        let line_area = ratatui::layout::Rect::new(area.x, area.y + row as u16, area.width, 1);
+        let line_style = base_style.patch(line.style);
+        crate::view::render_line_to_buffer(line, line_area, buffer, line_style);
+    }
+}
+
 pub(super) fn session_projection_lines_with_state(
     snapshot: &SessionSnapshot,
     width: usize,
@@ -374,32 +430,31 @@ pub(super) fn session_projection_lines_with_state(
 }
 
 pub(super) fn event_display_line(sequence: u64, event: &Value) -> String {
-    let kind = event["type"].as_str().unwrap_or("event");
+    event_display_line_fields(
+        sequence,
+        event["type"].as_str().unwrap_or("event"),
+        &event["payload"],
+    )
+}
+
+pub(super) fn event_display_line_fields(sequence: u64, kind: &str, payload: &Value) -> String {
     if kind == "run.recovery.acknowledged" {
         return format!(
             "[{sequence}] 用户声明已检查 history={} tools={} workspace={} external_systems={}；request {} → {}（side_effects_verified={}；该声明不证明副作用安全）",
-            event["payload"]["history_reviewed"]
+            payload["history_reviewed"].as_bool().unwrap_or(false),
+            payload["tool_evidence_reviewed"].as_bool().unwrap_or(false),
+            payload["workspace_reviewed"].as_bool().unwrap_or(false),
+            payload["external_systems_reviewed"]
                 .as_bool()
                 .unwrap_or(false),
-            event["payload"]["tool_evidence_reviewed"]
-                .as_bool()
-                .unwrap_or(false),
-            event["payload"]["workspace_reviewed"]
-                .as_bool()
-                .unwrap_or(false),
-            event["payload"]["external_systems_reviewed"]
-                .as_bool()
-                .unwrap_or(false),
-            event["payload"]["request_id"].as_str().unwrap_or("unknown"),
-            event["payload"]["replacement_request_id"]
+            payload["request_id"].as_str().unwrap_or("unknown"),
+            payload["replacement_request_id"]
                 .as_str()
                 .unwrap_or("unknown"),
-            event["payload"]["side_effects_verified"]
-                .as_bool()
-                .unwrap_or(false)
+            payload["side_effects_verified"].as_bool().unwrap_or(false)
         );
     }
-    let summary = event["payload"]["text"].as_str().unwrap_or("");
+    let summary = payload["text"].as_str().unwrap_or("");
     if summary.is_empty() {
         format!("[{sequence}] {kind}")
     } else {
@@ -416,10 +471,18 @@ pub(super) enum TranscriptEventKind {
 }
 
 pub(super) fn transcript_event_kind(event: &Value) -> TranscriptEventKind {
-    match event["type"].as_str() {
-        Some("user.input") => TranscriptEventKind::User,
-        Some("assistant.delta") => TranscriptEventKind::AssistantDelta,
-        Some("assistant.message.completed") => TranscriptEventKind::AssistantCompleted,
+    transcript_event_kind_for(event_kind(event))
+}
+
+pub(super) fn event_kind(event: &Value) -> &str {
+    event["type"].as_str().unwrap_or("event")
+}
+
+pub(super) fn transcript_event_kind_for(kind: &str) -> TranscriptEventKind {
+    match kind {
+        "user.input" => TranscriptEventKind::User,
+        "assistant.delta" => TranscriptEventKind::AssistantDelta,
+        "assistant.message.completed" => TranscriptEventKind::AssistantCompleted,
         _ => TranscriptEventKind::Other,
     }
 }
@@ -432,6 +495,17 @@ pub(super) fn event_role_block_lines(
     theme: &crate::theme::Theme,
 ) -> Vec<Line<'static>> {
     crate::view::role_block_lines(role, accent, text, width, None, true, theme)
+}
+
+pub(super) fn event_role_block_lines_incremental(
+    role: &str,
+    accent: ratatui::style::Color,
+    text: &str,
+    width: usize,
+    theme: &crate::theme::Theme,
+    state: &mut crate::markdown::RenderState,
+) -> Vec<Line<'static>> {
+    crate::view::role_block_lines_incremental(role, accent, text, width, None, true, theme, state)
 }
 
 pub(super) fn append_display_event(lines: &mut Vec<Line<'static>>, sequence: u64, event: &Value) {

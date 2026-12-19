@@ -297,25 +297,40 @@ pub(crate) fn refresh_selected_projection(
     runtime: Option<&Runtime>,
     selected_session: Option<&SessionId>,
     cached: &mut Option<(SessionId, blora_session::SessionProjection)>,
-) {
+) -> bool {
     let Some(session_id) = selected_session else {
-        *cached = None;
-        return;
+        return cached.take().is_some();
     };
     let Some(runtime) = runtime else {
         if cached.as_ref().is_some_and(|(id, _)| id != session_id) {
             *cached = None;
+            return true;
         }
-        return;
+        return false;
     };
+    let mut changed = false;
     if cached.as_ref().map(|(cached_id, _)| cached_id) != Some(session_id) {
         *cached = Some((session_id.clone(), blora_session::SessionProjection::new()));
+        changed = true;
     }
-    if let Some((_, projection)) = cached.as_mut()
-        && runtime.refresh_projection(session_id, projection).is_err()
-    {
-        *cached = None;
+    if let Some((_, projection)) = cached.as_mut() {
+        match runtime.refresh_projection(session_id, projection) {
+            Ok(updated) => changed |= updated,
+            Err(_) => {
+                *cached = None;
+                changed = true;
+            }
+        }
     }
+    changed
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SelectedSessionFrame {
+    /// The selected session id changed or is no longer selected.
+    pub identity_changed: bool,
+    /// The projection content differs from the cached projection.
+    pub projection_changed: bool,
 }
 
 pub(crate) fn sync_session_routing_overrides(
@@ -412,15 +427,57 @@ pub(crate) fn sync_selected_session_frame(
     provider_override: &mut String,
     model_override: &mut String,
 ) -> bool {
-    refresh_selected_projection(runtime, selected_session, cached);
+    let previous_id = previous_routing_session.clone();
+    let frame = sync_selected_session_frame_detail(
+        runtime,
+        selected_session,
+        cached,
+        previous_routing_session,
+        provider_override,
+        model_override,
+        true,
+    );
+    frame.identity_changed || frame.projection_changed || previous_id != *previous_routing_session
+}
+
+pub(crate) fn sync_selected_session_frame_detail(
+    runtime: Option<&Runtime>,
+    selected_session: Option<&SessionId>,
+    cached: &mut Option<(SessionId, blora_session::SessionProjection)>,
+    previous_routing_session: &mut Option<SessionId>,
+    provider_override: &mut String,
+    model_override: &mut String,
+    refresh_projection: bool,
+) -> SelectedSessionFrame {
+    let previous_id = previous_routing_session.clone();
+    let projection_changed = if refresh_projection {
+        refresh_selected_projection(runtime, selected_session, cached)
+    } else {
+        let selected_matches = match (selected_session, cached.as_ref()) {
+            (None, None) => true,
+            (Some(selected), Some((cached_id, _))) => cached_id == selected,
+            _ => false,
+        };
+        if !selected_matches {
+            *cached = None;
+            true
+        } else {
+            false
+        }
+    };
     let projection = cached.as_ref().map(|(_, projection)| projection);
-    sync_session_routing_overrides(
+    let routing_changed = sync_session_routing_overrides(
         previous_routing_session,
         selected_session,
         projection,
         provider_override,
         model_override,
-    )
+    );
+    let identity_changed = previous_id != *previous_routing_session;
+    SelectedSessionFrame {
+        identity_changed,
+        projection_changed: projection_changed || routing_changed,
+    }
 }
 
 pub(crate) fn apply_session_refresh(
@@ -437,6 +494,36 @@ pub(crate) fn apply_session_refresh(
     } else {
         *selected = (*selected).min(current.len().saturating_sub(1));
     }
+}
+
+pub(crate) fn apply_session_refresh_if_changed(
+    current: &mut Vec<SessionSummary>,
+    selected: &mut usize,
+    refreshed: Vec<SessionSummary>,
+) -> bool {
+    if !session_lists_differ(current, &refreshed) {
+        return false;
+    }
+    apply_session_refresh(current, selected, refreshed);
+    true
+}
+
+pub(crate) fn session_lists_differ(
+    current: &[SessionSummary],
+    refreshed: &[SessionSummary],
+) -> bool {
+    current.len() != refreshed.len()
+        || current.iter().zip(refreshed).any(|(left, right)| {
+            left.id != right.id
+                || left.parent_session_id != right.parent_session_id
+                || left.title != right.title
+                || left.workspace_path != right.workspace_path
+                || left.mode != right.mode
+                || left.status != right.status
+                || left.updated_at != right.updated_at
+                || left.last_sequence != right.last_sequence
+                || left.latest_run_status != right.latest_run_status
+        })
 }
 
 pub(crate) fn reset_session_scoped_state(

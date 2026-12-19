@@ -5,12 +5,14 @@
 
 use super::SessionSnapshot;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonEvent, EventStreamMessage};
+use crate::event_pump::WakeSender;
 use crate::theme::Theme;
 use crate::view::AssistantBlock;
 use crossterm::event::KeyCode;
 use ratatui::text::Line;
 use serde_json::Value;
 use std::sync::mpsc::{self, Receiver};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Default)]
 pub(super) struct LiveAssistant {
@@ -20,6 +22,56 @@ pub(super) struct LiveAssistant {
 
 fn text_prefix_compatible(left: &str, right: &str) -> bool {
     left.starts_with(right) || right.starts_with(left)
+}
+
+#[derive(Debug, Default)]
+pub(super) struct RenderedBlock {
+    text: String,
+    grapheme_count: usize,
+    key: String,
+}
+
+#[derive(Debug)]
+pub(super) enum BaseSegment {
+    Raw(Vec<Line<'static>>),
+    User(String),
+    Assistant(String),
+    RenderedAssistant(RenderedBlock),
+}
+
+impl BaseSegment {
+    fn push_raw_lines(segments: &mut Vec<Self>, lines: impl IntoIterator<Item = Line<'static>>) {
+        let mut lines = lines.into_iter().peekable();
+        if lines.peek().is_none() {
+            return;
+        }
+        match segments.last_mut() {
+            Some(Self::Raw(existing)) => existing.extend(lines),
+            _ => segments.push(Self::Raw(lines.collect())),
+        }
+    }
+
+    fn push_raw_line(segments: &mut Vec<Self>, line: Line<'static>) {
+        Self::push_raw_lines(segments, std::iter::once(line));
+    }
+
+    fn push_snapshot_raw(segments: &mut Vec<Self>, line: Line<'static>) {
+        if !segments.is_empty() {
+            let ends_with_blank = match segments.last() {
+                Some(Self::Raw(lines)) => lines.last().is_some_and(|line| {
+                    line.spans
+                        .iter()
+                        .all(|span| span.content.chars().all(char::is_whitespace))
+                }),
+                Some(Self::User(_) | Self::Assistant(_) | Self::RenderedAssistant(_)) => false,
+                None => true,
+            };
+            if !ends_with_blank {
+                Self::push_raw_line(segments, Line::default());
+            }
+        }
+        Self::push_raw_line(segments, line);
+    }
 }
 
 pub(super) struct EventFeed {
@@ -33,8 +85,14 @@ pub(super) struct EventFeed {
     pub(super) base_lines: Vec<Line<'static>>,
     pub(super) base_blocks: Vec<AssistantBlock>,
     pub(super) live_assistant: Option<LiveAssistant>,
+    /// Completed event rows, split around assistant blocks. This keeps event
+    /// history reflowable when the terminal width changes.
+    pub(super) base_segments: Vec<BaseSegment>,
+    pub(super) live_render_state: crate::markdown::RenderState,
     pub(super) layout_width: usize,
     pub(super) reduce_motion: bool,
+    pub(super) wake: Option<WakeSender>,
+    pub(super) needs_reflow: bool,
 }
 
 impl Default for EventFeed {
@@ -50,8 +108,12 @@ impl Default for EventFeed {
             base_lines: Vec::new(),
             base_blocks: Vec::new(),
             live_assistant: None,
+            base_segments: Vec::new(),
+            live_render_state: crate::markdown::RenderState::default(),
             layout_width: 80,
             reduce_motion: false,
+            wake: None,
+            needs_reflow: true,
         }
     }
 }
@@ -62,6 +124,10 @@ pub(super) struct FeedUpdate {
 }
 
 impl EventFeed {
+    pub(super) fn set_wake(&mut self, wake: WakeSender) {
+        self.wake = Some(wake);
+    }
+
     pub(super) fn apply_update(update: FeedUpdate, message: &mut String, redraw: &mut bool) {
         if let Some(next_message) = update.message {
             *redraw |= update.redraw || *message != next_message;
@@ -103,43 +169,161 @@ impl EventFeed {
         self.base_lines.clear();
         self.base_blocks.clear();
         self.live_assistant = None;
+        self.base_segments.clear();
+        self.live_render_state = crate::markdown::RenderState::default();
+        self.needs_reflow = true;
     }
 
     fn rebuild_transcript(&mut self, now: std::time::Instant) {
+        if self.needs_reflow {
+            self.reflow_base();
+        }
         let width = self.layout_width.max(16);
         let theme = Theme::current();
-        let mut lines = self.base_lines.clone();
-        let mut blocks = self.base_blocks.clone();
+        self.lines.truncate(self.base_lines.len());
+        self.transcript_blocks.truncate(self.base_blocks.len());
         if let Some(live) = self
             .live_assistant
             .as_ref()
             .filter(|live| !live.text.is_empty())
         {
-            if !lines.is_empty() {
-                lines.push(Line::default());
+            if !self.lines.is_empty() {
+                self.lines.push(Line::default());
             }
-            let start_line = lines.len();
-            lines.extend(super::view::event_role_block_lines(
-                "Blora", theme.sage, &live.text, width, &theme,
-            ));
-            blocks.push(AssistantBlock {
+            let start_line = self.lines.len();
+            self.lines
+                .extend(super::view::event_role_block_lines_incremental(
+                    "Blora",
+                    theme.sage,
+                    &live.text,
+                    width,
+                    &theme,
+                    &mut self.live_render_state,
+                ));
+            self.transcript_blocks.push(AssistantBlock {
                 start_line,
                 body_start_line: crate::view::assistant_body_start_line(start_line, true),
-                end_line: lines.len(),
+                end_line: self.lines.len(),
                 text: live.text.clone(),
+                grapheme_count: live.text.graphemes(true).count(),
                 key: live.key.clone(),
                 live: true,
                 body_column: crate::view::assistant_body_column(width),
             });
         }
-        self.lines = lines;
-        self.transcript_blocks = blocks;
         self.reveal.advance(
             &self.session_id,
             &self.transcript_blocks,
             now,
             self.reduce_motion,
         );
+    }
+
+    fn begin_base_append(&mut self) {
+        self.lines.truncate(self.base_lines.len());
+        self.transcript_blocks.truncate(self.base_blocks.len());
+    }
+
+    fn extend_base_lines(&mut self, rendered: Vec<Line<'static>>) {
+        self.begin_base_append();
+        self.base_lines.extend(rendered.iter().cloned());
+        self.lines.extend(rendered);
+    }
+
+    fn push_base_line(&mut self, line: Line<'static>) {
+        self.begin_base_append();
+        self.base_lines.push(line.clone());
+        self.lines.push(line);
+    }
+
+    fn reflow_base(&mut self) {
+        let width = self.layout_width.max(16);
+        let theme = Theme::current();
+        self.base_lines.clear();
+        self.base_blocks.clear();
+        for index in 0..self.base_segments.len() {
+            match &self.base_segments[index] {
+                BaseSegment::Raw(lines) => {
+                    let lines = lines.clone();
+                    self.base_lines.extend(lines);
+                }
+                BaseSegment::User(text) => {
+                    let text = text.clone();
+                    self.push_base_separator();
+                    self.base_lines.extend(super::view::event_role_block_lines(
+                        "you", theme.rose, &text, width, &theme,
+                    ));
+                }
+                BaseSegment::Assistant(text) => {
+                    let text = text.clone();
+                    self.push_base_separator();
+                    let start_line = self.base_lines.len();
+                    self.base_lines.extend(super::view::event_role_block_lines(
+                        "Blora", theme.sage, &text, width, &theme,
+                    ));
+                    self.base_blocks.push(AssistantBlock {
+                        start_line,
+                        body_start_line: crate::view::assistant_body_start_line(start_line, true),
+                        end_line: self.base_lines.len(),
+                        grapheme_count: text.graphemes(true).count(),
+                        text,
+                        key: format!("assistant:snapshot:{}:{index}", self.session_id),
+                        live: false,
+                        body_column: crate::view::assistant_body_column(width),
+                    });
+                }
+                BaseSegment::RenderedAssistant(block) => {
+                    let block = RenderedBlock {
+                        text: block.text.clone(),
+                        grapheme_count: block.grapheme_count,
+                        key: block.key.clone(),
+                    };
+                    self.push_base_separator();
+                    let start_line = self.base_lines.len();
+                    self.base_lines.extend(super::view::event_role_block_lines(
+                        "Blora",
+                        theme.sage,
+                        &block.text,
+                        width,
+                        &theme,
+                    ));
+                    self.base_blocks.push(AssistantBlock {
+                        start_line,
+                        body_start_line: crate::view::assistant_body_start_line(start_line, true),
+                        end_line: self.base_lines.len(),
+                        text: block.text,
+                        grapheme_count: block.grapheme_count,
+                        key: block.key,
+                        live: false,
+                        body_column: crate::view::assistant_body_column(width),
+                    });
+                }
+            }
+        }
+        self.lines.clone_from(&self.base_lines);
+        self.transcript_blocks.clone_from(&self.base_blocks);
+        self.needs_reflow = false;
+    }
+
+    fn push_base_separator(&mut self) {
+        let ends_with_blank = self.base_lines.last().is_some_and(|line| {
+            line.spans
+                .iter()
+                .all(|span| span.content.chars().all(char::is_whitespace))
+        });
+        if !self.base_lines.is_empty() && !ends_with_blank {
+            self.base_lines.push(Line::default());
+        }
+    }
+
+    fn has_base_segment_text(&self, text: &str) -> bool {
+        self.base_segments.iter().any(|segment| match segment {
+            BaseSegment::Assistant(existing)
+            | BaseSegment::RenderedAssistant(RenderedBlock { text: existing, .. }) => {
+                existing == text
+            }
+            BaseSegment::Raw(_) | BaseSegment::User(_) => false,
+        })
     }
 
     pub(super) fn set_layout(&mut self, width: usize, reduce_motion: bool) -> bool {
@@ -150,11 +334,13 @@ impl EventFeed {
         let now = std::time::Instant::now();
         self.layout_width = width;
         self.reduce_motion = reduce_motion;
+        self.needs_reflow = true;
         if reduce_motion {
             self.reveal
                 .advance(&self.session_id, &self.transcript_blocks, now, true);
         }
-        if !self.base_lines.is_empty()
+        if !self.base_segments.is_empty()
+            || !self.base_lines.is_empty()
             || !self.base_blocks.is_empty()
             || self.live_assistant.is_some()
         {
@@ -169,117 +355,101 @@ impl EventFeed {
     /// non-transcript event rows remain intact.
     pub(super) fn merge_snapshot_transcript(&mut self, snapshot: &SessionSnapshot) {
         let session_id = snapshot.id.as_str();
-        let (mut lines, mut blocks) =
-            super::view::session_projection_transcript(snapshot, self.layout_width.max(16));
-        let snapshot_live = if let Some(index) = blocks.iter().position(|block| block.live) {
-            let live = blocks.remove(index);
-            if live.start_line < lines.len() {
-                lines.truncate(live.start_line);
+        let display = crate::session_snapshot_view::SessionDisplaySnapshot::from_daemon(snapshot);
+        let same_session = self.session_id == session_id && self.has_snapshot_base();
+        if !same_session {
+            if self.session_id != session_id {
+                self.reveal.begin(session_id);
             }
-            if lines
-                .last()
-                .is_some_and(|line| line.to_string().trim().is_empty())
-            {
-                lines.pop();
-            }
-            (!live.text.is_empty()).then_some(live)
-        } else if let Some(live) = snapshot.live_assistant_text.as_deref()
-            && !live.is_empty()
-        {
-            Some(AssistantBlock {
-                start_line: 0,
-                body_start_line: 0,
-                end_line: 0,
-                text: live.to_owned(),
-                key: format!("live:{session_id}"),
-                live: true,
-                body_column: crate::view::assistant_body_column(self.layout_width.max(16)),
-            })
+            self.session_id = snapshot.id.clone();
+            self.live_assistant = None;
+            self.base_segments = Self::snapshot_segments(&display);
         } else {
-            None
-        };
-
-        let same_session = self.session_id == session_id
-            && (!self.base_lines.is_empty()
-                || !self.base_blocks.is_empty()
-                || self.live_assistant.is_some());
-        if same_session {
-            if let Some(live) = snapshot_live {
-                match self.live_assistant.as_mut() {
-                    Some(current) if live.text.starts_with(&current.text) => {
-                        current.text = live.text;
+            self.merge_snapshot_live(display.live_assistant.as_deref(), session_id);
+            for item in display.transcript {
+                if let crate::session_snapshot_view::DisplayTranscriptItem::Assistant(text) = item {
+                    if self.has_base_segment_text(&text) {
+                        continue;
                     }
-                    Some(current) if current.text.starts_with(&live.text) => {}
-                    _ => {
-                        self.live_assistant = Some(LiveAssistant {
-                            key: live.key,
-                            text: live.text,
-                        });
+                    let live_key = self
+                        .live_assistant
+                        .as_ref()
+                        .filter(|live| text_prefix_compatible(&text, &live.text))
+                        .map(|live| live.key.clone());
+                    if live_key.is_some() {
+                        self.live_assistant = None;
                     }
+                    self.base_segments
+                        .push(BaseSegment::RenderedAssistant(RenderedBlock {
+                            grapheme_count: text.graphemes(true).count(),
+                            text,
+                            key: live_key.unwrap_or_else(|| {
+                                format!(
+                                    "assistant:snapshot:{session_id}:{}",
+                                    self.base_segments.len()
+                                )
+                            }),
+                        }));
                 }
             }
+        }
+        self.merge_snapshot_live(display.live_assistant.as_deref(), session_id);
+        // Keep the reflow deferred until `rebuild_transcript` has refreshed
+        // `base_lines`, so an incremental render never reads a stale base.
+        self.needs_reflow = true;
+        self.rebuild_transcript(std::time::Instant::now());
+    }
 
-            let mut existing_index = 0usize;
-            for block in blocks {
-                let found = self.base_blocks[existing_index..]
-                    .iter()
-                    .position(|existing| existing.text == block.text);
-                if let Some(offset) = found {
-                    existing_index += offset + 1;
-                    continue;
-                }
+    fn has_snapshot_base(&self) -> bool {
+        !self.base_segments.is_empty() || self.live_assistant.is_some()
+    }
 
-                let live_key = self
-                    .live_assistant
-                    .as_ref()
-                    .filter(|live| text_prefix_compatible(&block.text, &live.text))
-                    .map(|live| live.key.clone());
-                if live_key.is_some() {
-                    self.live_assistant = None;
+    fn snapshot_segments(
+        display: &crate::session_snapshot_view::SessionDisplaySnapshot,
+    ) -> Vec<BaseSegment> {
+        let theme = Theme::current();
+        let mut segments = Vec::with_capacity(display.transcript.len());
+        for item in &display.transcript {
+            match item {
+                crate::session_snapshot_view::DisplayTranscriptItem::User(text) => {
+                    segments.push(BaseSegment::User(text.clone()));
                 }
-                let mut key = live_key.unwrap_or_else(|| block.key.clone());
-                if self.base_blocks.iter().any(|existing| existing.key == key) {
-                    key = format!("assistant:snapshot:{session_id}:{}", self.base_blocks.len());
+                crate::session_snapshot_view::DisplayTranscriptItem::Assistant(text) => {
+                    segments.push(BaseSegment::Assistant(text.clone()));
                 }
+                other => {
+                    let summary = crate::session_snapshot_view::format_display_item(other);
+                    BaseSegment::push_snapshot_raw(
+                        &mut segments,
+                        Line::from(ratatui::text::Span::styled(summary, theme.dim())),
+                    );
+                }
+            }
+        }
+        segments
+    }
 
-                let start_line = if self.base_lines.is_empty() {
-                    0
-                } else {
-                    self.base_lines.push(Line::default());
-                    self.base_lines.len()
-                };
-                let source_start = block.start_line.min(lines.len());
-                let source_end = block.end_line.min(lines.len()).max(source_start);
-                let rendered = lines[source_start..source_end].to_vec();
-                let body_offset = block.body_start_line.saturating_sub(block.start_line);
-                let rendered_len = rendered.len();
-                self.base_lines.extend(rendered);
-                self.base_blocks.push(AssistantBlock {
-                    start_line,
-                    body_start_line: start_line + body_offset,
-                    end_line: start_line + rendered_len,
-                    text: block.text,
-                    key,
-                    live: false,
-                    body_column: block.body_column,
+    fn merge_snapshot_live(&mut self, live: Option<&str>, session_id: &str) {
+        let Some(live) = live.filter(|text| !text.is_empty()) else {
+            return;
+        };
+        if !live.starts_with(
+            self.live_assistant
+                .as_ref()
+                .map_or("", |live| live.text.as_str()),
+        ) {
+            self.live_render_state = crate::markdown::RenderState::default();
+        }
+        match self.live_assistant.as_mut() {
+            Some(current) if live.starts_with(&current.text) => current.text = live.to_owned(),
+            Some(current) if current.text.starts_with(live) => {}
+            _ => {
+                self.live_assistant = Some(LiveAssistant {
+                    key: format!("live:{session_id}"),
+                    text: live.to_owned(),
                 });
             }
-
-            self.rebuild_transcript(std::time::Instant::now());
-            return;
         }
-
-        if self.session_id != session_id {
-            self.reveal.begin(session_id);
-        }
-        self.live_assistant = snapshot_live.map(|live| LiveAssistant {
-            key: live.key,
-            text: live.text,
-        });
-        self.base_lines = lines;
-        self.base_blocks = blocks;
-        self.session_id = snapshot.id.clone();
-        self.rebuild_transcript(std::time::Instant::now());
     }
 
     pub(super) fn subscribe(&mut self, client: &DaemonClient, session_id: String, cursor: u64) {
@@ -292,8 +462,22 @@ impl EventFeed {
         self.cursor = Some((session_id.clone(), cursor, std::time::Instant::now()));
         self.stream = Some((
             session_id.clone(),
-            client.subscribe_events(session_id, cursor),
+            self.subscribe_stream(client, session_id, cursor),
         ));
+    }
+
+    fn subscribe_stream(
+        &self,
+        client: &DaemonClient,
+        session_id: String,
+        cursor: u64,
+    ) -> Receiver<EventStreamMessage> {
+        let wake = self.wake.clone();
+        client.subscribe_events_with_wake(
+            session_id,
+            cursor,
+            wake.map(|wake| Box::new(move || wake.notify()) as Box<dyn Fn() + Send + 'static>),
+        )
     }
 
     pub(super) fn load_snapshot_transcript(
@@ -305,15 +489,17 @@ impl EventFeed {
         live_assistant_text: Option<&str>,
     ) {
         let now = std::time::Instant::now();
+        self.base_segments.clear();
         if let Some(index) = blocks.iter().position(|block| block.live) {
             let live = blocks.remove(index);
             if live.start_line < lines.len() {
                 lines.truncate(live.start_line);
             }
-            if lines
-                .last()
-                .is_some_and(|line| line.to_string().trim().is_empty())
-            {
+            if lines.last().is_some_and(|line| {
+                line.spans
+                    .iter()
+                    .all(|span| span.content.chars().all(char::is_whitespace))
+            }) {
                 lines.pop();
             }
             if live.text.is_empty() {
@@ -337,10 +523,14 @@ impl EventFeed {
         if self.session_id != session_id {
             self.reveal.begin(session_id);
         }
+        self.base_segments = Self::segments_from_loaded(&lines, &blocks);
         self.base_lines = lines;
         self.base_blocks = blocks;
         self.session_id = session_id.to_owned();
         self.last_sequence = Some(cursor);
+        self.needs_reflow = false;
+        self.lines.clone_from(&self.base_lines);
+        self.transcript_blocks.clone_from(&self.base_blocks);
         self.rebuild_transcript(now);
         let live_started = (self.live_assistant.is_some() && !self.reduce_motion).then_some(now);
         self.reveal.rebase_at(
@@ -351,20 +541,87 @@ impl EventFeed {
         );
     }
 
+    pub(super) fn load_snapshot(&mut self, snapshot: &SessionSnapshot, cursor: u64) {
+        let now = std::time::Instant::now();
+        let session_id = snapshot.id.as_str();
+        let display = crate::session_snapshot_view::SessionDisplaySnapshot::from_daemon(snapshot);
+        if self.session_id != session_id {
+            self.reveal.begin(session_id);
+            self.live_assistant = None;
+            self.live_render_state = crate::markdown::RenderState::default();
+        }
+        self.session_id = snapshot.id.clone();
+        self.base_segments = Self::snapshot_segments(&display);
+        self.merge_snapshot_live(display.live_assistant.as_deref(), session_id);
+        self.last_sequence = Some(cursor);
+        self.needs_reflow = true;
+        self.rebuild_transcript(now);
+        let live_started = (self.live_assistant.is_some() && !self.reduce_motion).then_some(now);
+        self.reveal.rebase_at(
+            session_id,
+            &self.transcript_blocks,
+            live_started,
+            self.reduce_motion,
+        );
+    }
+
+    fn segments_from_loaded(
+        lines: &[Line<'static>],
+        blocks: &[AssistantBlock],
+    ) -> Vec<BaseSegment> {
+        let mut segments = Vec::new();
+        let mut cursor = 0usize;
+        for (index, block) in blocks.iter().enumerate() {
+            let start = block.start_line.min(lines.len());
+            if cursor < start {
+                for line in &lines[cursor..start] {
+                    BaseSegment::push_raw_line(&mut segments, line.clone());
+                }
+            }
+            segments.push(BaseSegment::RenderedAssistant(RenderedBlock {
+                text: block.text.clone(),
+                grapheme_count: block.grapheme_count,
+                key: block.key.clone(),
+            }));
+            cursor = block.end_line.min(lines.len()).max(start);
+            if index + 1 < blocks.len() {
+                let next_start = blocks[index + 1].start_line.min(lines.len());
+                if cursor < next_start {
+                    for line in &lines[cursor..next_start] {
+                        BaseSegment::push_raw_line(&mut segments, line.clone());
+                    }
+                }
+            }
+        }
+        let start = cursor.min(lines.len());
+        for line in &lines[start..] {
+            BaseSegment::push_raw_line(&mut segments, line.clone());
+        }
+        segments
+    }
+
     pub(super) fn apply_live_event(
         &mut self,
         sequence: u64,
         event: &Value,
         now: std::time::Instant,
     ) {
-        match super::view::transcript_event_kind(event) {
+        if self.apply_live_event_fields(sequence, super::view::event_kind(event), &event["payload"])
+        {
+            self.rebuild_transcript(now);
+        }
+    }
+
+    fn apply_live_event_fields(&mut self, sequence: u64, kind: &str, payload: &Value) -> bool {
+        match super::view::transcript_event_kind_for(kind) {
             super::view::TranscriptEventKind::User => {
                 let theme = Theme::current();
-                let text = event["payload"]["text"].as_str().unwrap_or("");
+                let text = payload["text"].as_str().unwrap_or("");
+                self.base_segments.push(BaseSegment::User(text.to_owned()));
                 if !self.base_lines.is_empty() {
-                    self.base_lines.push(Line::default());
+                    self.push_base_line(Line::default());
                 }
-                self.base_lines.extend(super::view::event_role_block_lines(
+                self.extend_base_lines(super::view::event_role_block_lines(
                     "you",
                     theme.rose,
                     text,
@@ -376,9 +633,9 @@ impl EventFeed {
                 self.live_assistant = None;
             }
             super::view::TranscriptEventKind::AssistantDelta => {
-                let delta = event["payload"]["text"].as_str().unwrap_or("");
+                let delta = payload["text"].as_str().unwrap_or("");
                 if delta.is_empty() {
-                    return;
+                    return false;
                 }
                 let live = self.live_assistant.get_or_insert_with(|| LiveAssistant {
                     key: format!("live:daemon:{sequence}"),
@@ -387,7 +644,7 @@ impl EventFeed {
                 live.text.push_str(delta);
             }
             super::view::TranscriptEventKind::AssistantCompleted => {
-                let completed = event["payload"]["text"].as_str().unwrap_or("");
+                let completed = payload["text"].as_str().unwrap_or("");
                 let live = self.live_assistant.take();
                 let key = live
                     .as_ref()
@@ -401,33 +658,56 @@ impl EventFeed {
                     completed.to_owned()
                 };
                 if text.is_empty() {
-                    return;
+                    return false;
                 }
                 let theme = Theme::current();
                 let width = self.layout_width.max(16);
+                self.base_segments
+                    .push(BaseSegment::RenderedAssistant(RenderedBlock {
+                        grapheme_count: text.graphemes(true).count(),
+                        text: text.clone(),
+                        key: key.clone(),
+                    }));
                 if !self.base_lines.is_empty() {
-                    self.base_lines.push(Line::default());
+                    self.push_base_line(Line::default());
                 }
                 let start_line = self.base_lines.len();
-                let rendered =
-                    super::view::event_role_block_lines("Blora", theme.sage, &text, width, &theme);
+                let rendered = super::view::event_role_block_lines_incremental(
+                    "Blora",
+                    theme.sage,
+                    &text,
+                    width,
+                    &theme,
+                    &mut self.live_render_state,
+                );
                 let end_line = start_line + rendered.len();
-                self.base_lines.extend(rendered);
-                self.base_blocks.push(AssistantBlock {
+                self.extend_base_lines(rendered);
+                let block = AssistantBlock {
                     start_line,
                     body_start_line: crate::view::assistant_body_start_line(start_line, true),
                     end_line,
+                    grapheme_count: text.graphemes(true).count(),
                     text,
                     key,
                     live: false,
                     body_column: crate::view::assistant_body_column(width),
-                });
+                };
+                self.base_blocks.push(block.clone());
+                self.transcript_blocks.push(block);
             }
             super::view::TranscriptEventKind::Other => {
-                super::view::append_display_event(&mut self.base_lines, sequence, event);
+                let line = super::view::event_display_line_fields(sequence, kind, payload);
+                let line = Line::raw(line);
+                if let Some(BaseSegment::Raw(lines)) = self.base_segments.last_mut() {
+                    lines.push(line.clone());
+                } else {
+                    self.base_segments
+                        .push(BaseSegment::Raw(vec![line.clone()]));
+                }
+                self.push_base_line(line);
             }
         }
-        self.rebuild_transcript(now);
+        true
     }
 
     pub(super) fn apply_history_events(
@@ -437,14 +717,15 @@ impl EventFeed {
         now: std::time::Instant,
     ) -> usize {
         let mut loaded = 0;
+        let mut changed = false;
         for event in events.iter().filter(|event| event.sequence > after) {
-            let value = serde_json::json!({
-                "type": event.event_type,
-                "payload": event.payload,
-            });
-            self.apply_live_event(event.sequence, &value, now);
+            changed |=
+                self.apply_live_event_fields(event.sequence, &event.event_type, &event.payload);
             self.last_sequence = Some(event.sequence);
             loaded += 1;
+        }
+        if changed {
+            self.rebuild_transcript(now);
         }
         loaded
     }
@@ -474,19 +755,23 @@ impl EventFeed {
     ) -> std::result::Result<usize, (usize, u64)> {
         let mut replayed = 0;
         let mut next_cursor = *cursor;
+        let mut changed = false;
         for event in events.iter().filter(|event| event.sequence > *cursor) {
             if next_cursor.checked_add(1) != Some(event.sequence) {
+                if changed {
+                    self.rebuild_transcript(now);
+                }
                 *cursor = next_cursor;
                 return Err((replayed, event.sequence));
             }
-            let value = serde_json::json!({
-                "type": event.event_type,
-                "payload": event.payload,
-            });
-            self.apply_live_event(event.sequence, &value, now);
+            changed |=
+                self.apply_live_event_fields(event.sequence, &event.event_type, &event.payload);
             self.last_sequence = Some(event.sequence);
             next_cursor = event.sequence;
             replayed += 1;
+        }
+        if changed {
+            self.rebuild_transcript(now);
         }
         *cursor = next_cursor;
         Ok(replayed)
@@ -527,6 +812,7 @@ impl EventFeed {
             }
             self.base_lines.clear();
             self.base_blocks.clear();
+            self.live_render_state = crate::markdown::RenderState::default();
             self.live_assistant = None;
             self.lines.clear();
             self.transcript_blocks.clear();
@@ -540,16 +826,39 @@ impl EventFeed {
             complete: false,
         };
         let mut cursor_value = self.cursor.as_ref().map_or(0, |cursor| cursor.1);
+        let mut loaded = 0;
+        let mut changed = false;
+        let mut gap = false;
         loop {
             let page = client.event_page(session_id, cursor_value, 200)?;
-            let (loaded, gap) = self.apply_history_page(&mut cursor_value, &page.events, now);
-            update.loaded += loaded;
-            update.gap |= gap;
+            gap |= page
+                .events
+                .iter()
+                .find(|event| event.sequence > cursor_value)
+                .is_some_and(|event| event.sequence != cursor_value.saturating_add(1));
+            for event in &page.events {
+                if event.sequence <= cursor_value {
+                    continue;
+                }
+                changed |=
+                    self.apply_live_event_fields(event.sequence, &event.event_type, &event.payload);
+                loaded += 1;
+                self.last_sequence = Some(event.sequence);
+                cursor_value = event.sequence;
+            }
+            if page.next_after > cursor_value {
+                cursor_value = page.next_after;
+            }
             if !page.has_more || page.next_after == page.after {
                 update.complete = true;
                 break;
             }
         }
+        if changed {
+            self.rebuild_transcript(now);
+        }
+        update.loaded = loaded;
+        update.gap = gap;
         if let Some(cursor) = self.cursor.as_mut() {
             cursor.1 = cursor_value;
         }
@@ -622,7 +931,7 @@ impl EventFeed {
         {
             self.stream = Some((
                 session_id.clone(),
-                client.subscribe_events(session_id.clone(), cursor_value),
+                self.subscribe_stream(client, session_id.clone(), cursor_value),
             ));
         }
         let mut update = FeedUpdate {
@@ -657,6 +966,30 @@ impl EventFeed {
                             live_events.push((sequence, item));
                         }
                     }
+                    Ok(EventStreamMessage::Canonical(event)) => {
+                        let kind = event.event_type.as_str();
+                        if kind == "resync_required" {
+                            needs_replay = true;
+                            break;
+                        }
+                        if matches!(kind, "heartbeat" | "snapshot") {
+                            continue;
+                        }
+                        let sequence = event.sequence;
+                        if sequence > cursor_value.saturating_add(1) {
+                            needs_replay = true;
+                            break;
+                        }
+                        if sequence > cursor_value {
+                            update.redraw = true;
+                            cursor_value = sequence;
+                            self.last_sequence = Some(sequence);
+                            update.message =
+                                Some(format!("daemon 新事件：{kind}，cursor={sequence}"));
+                            live_events
+                                .push((sequence, serde_json::to_value(&event).unwrap_or_default()));
+                        }
+                    }
                     Ok(EventStreamMessage::Disconnected(error)) => {
                         update.redraw = true;
                         update.message = Some(format!("SSE 断开，正在按 cursor 重连：{error}"));
@@ -672,29 +1005,45 @@ impl EventFeed {
             }
         }
         let now = std::time::Instant::now();
+        let mut changed = false;
         for (sequence, item) in live_events {
-            self.apply_live_event(sequence, &item, now);
+            changed |= self.apply_live_event_fields(
+                sequence,
+                super::view::event_kind(&item),
+                &item["payload"],
+            );
+        }
+        if changed {
+            self.rebuild_transcript(now);
         }
         if needs_replay || self.stream.is_none() {
             self.stream = None;
             let mut replayed = 0usize;
             let mut replay_error = None;
+            let mut replay_changed = false;
             'replay: loop {
                 match client.event_page(&session_id, cursor_value, 200) {
                     Ok(page) => {
                         let page_after = cursor_value;
-                        match self.apply_contiguous_history_page(
-                            &mut cursor_value,
-                            &page.events,
-                            now,
-                        ) {
-                            Ok(count) => replayed += count,
-                            Err((count, sequence)) => {
-                                replayed += count;
-                                replay_error =
-                                    Some(format!("历史序号不连续：{cursor_value} → {sequence}"));
+                        for event in &page.events {
+                            if event.sequence <= cursor_value {
+                                continue;
+                            }
+                            if cursor_value.checked_add(1) != Some(event.sequence) {
+                                replay_error = Some(format!(
+                                    "历史序号不连续：{cursor_value} → {}",
+                                    event.sequence
+                                ));
                                 break 'replay;
                             }
+                            replay_changed |= self.apply_live_event_fields(
+                                event.sequence,
+                                &event.event_type,
+                                &event.payload,
+                            );
+                            self.last_sequence = Some(event.sequence);
+                            cursor_value = event.sequence;
+                            replayed += 1;
                         }
                         if page.next_after != cursor_value
                             || (page.has_more && cursor_value == page_after)
@@ -711,6 +1060,10 @@ impl EventFeed {
                         break;
                     }
                 }
+            }
+            changed |= replay_changed;
+            if changed {
+                self.rebuild_transcript(now);
             }
             if replayed > 0 {
                 let live_started =
@@ -736,7 +1089,7 @@ impl EventFeed {
                 }
                 self.stream = Some((
                     session_id.clone(),
-                    client.subscribe_events(session_id.clone(), cursor_value),
+                    self.subscribe_stream(client, session_id.clone(), cursor_value),
                 ));
             }
         }
@@ -1687,7 +2040,8 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let request = read_request(&mut stream);
             assert!(
-                request.starts_with("GET /api/sessions/ses_sync/events?after=2 HTTP/1.1"),
+                request
+                    .starts_with("GET /api/sessions/ses_sync/events?after=2&canonical=1 HTTP/1.1"),
                 "{request}"
             );
             let event = "data: {\"sequence\":3,\"type\":\"assistant.message.completed\",\"payload\":{\"text\":\"event 3\"}}\n\n";

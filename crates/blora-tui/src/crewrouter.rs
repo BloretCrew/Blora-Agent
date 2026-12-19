@@ -22,6 +22,7 @@ pub(super) struct ModelLoads {
     models_generation: u64,
     loading_library: bool,
     loading_models: bool,
+    wake: Option<crate::event_pump::WakeSender>,
 }
 
 impl Default for ModelLoads {
@@ -33,11 +34,16 @@ impl Default for ModelLoads {
             models_generation: 0,
             loading_library: false,
             loading_models: false,
+            wake: None,
         }
     }
 }
 
 impl ModelLoads {
+    pub(super) fn set_wake(&mut self, wake: crate::event_pump::WakeSender) {
+        self.wake = Some(wake);
+    }
+
     pub(super) fn loading(&self) -> bool {
         self.loading_library || self.loading_models
     }
@@ -52,6 +58,7 @@ impl ModelLoads {
             connection,
             &mut self.library_generation,
             &self.library.0,
+            self.wake.as_ref(),
             scope,
         );
     }
@@ -89,6 +96,7 @@ impl ModelLoads {
                 team,
                 provider,
                 &self.models.0,
+                self.wake.as_ref(),
                 scope,
             );
         }
@@ -127,9 +135,11 @@ fn start_provider_models_load<'scope>(
     team_index: usize,
     provider_index: usize,
     sender: &Sender<ModelsResult>,
+    wake: Option<&crate::event_pump::WakeSender>,
     scope: &'scope Scope<'scope, '_>,
 ) {
     let sender = sender.clone();
+    let wake = wake.cloned();
     scope.spawn(move || {
         let result = snapshot
             .ok_or_else(|| blora_types::BloraError::Other("Team directory missing".into()))
@@ -147,6 +157,9 @@ fn start_provider_models_load<'scope>(
                     .map_err(|error| blora_types::BloraError::provider(error.to_string()))
             });
         let _ = sender.send((generation, team_index, provider_index, result));
+        if let Some(wake) = wake {
+            wake.notify();
+        }
     });
 }
 
@@ -154,16 +167,21 @@ fn start_model_library_load<'scope>(
     connection: blora_crewrouter::Connection,
     generation: &mut u64,
     sender: &Sender<LibraryResult>,
+    wake: Option<&crate::event_pump::WakeSender>,
     scope: &'scope Scope<'scope, '_>,
 ) {
     *generation = generation.wrapping_add(1);
     let current = *generation;
     let sender = sender.clone();
+    let wake = wake.cloned();
     scope.spawn(move || {
         let result = blora_crewrouter::Client::new(connection)
             .model_library_tree()
             .map_err(|error| blora_types::BloraError::provider(error.to_string()));
         let _ = sender.send((current, result));
+        if let Some(wake) = wake {
+            wake.notify();
+        }
     });
 }
 

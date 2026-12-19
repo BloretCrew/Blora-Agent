@@ -18,6 +18,7 @@ pub(super) fn workspace_key(root: &Path) -> String {
         .into_owned()
 }
 
+use crate::event_pump::WakeSender;
 use crate::theme::Theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use document::Document;
@@ -33,7 +34,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -100,21 +101,35 @@ pub(super) struct Editor {
     bracket: RefCell<Option<BracketCache>>,
     viewport_rows: Cell<usize>,
     last_processed: Cell<usize>,
+    wake: Arc<Mutex<Option<WakeSender>>>,
 }
 
 impl Editor {
     pub(super) fn new(path: &Path, bytes: Vec<u8>, metadata: fs::Metadata) -> Result<Self, String> {
+        Self::new_with_wake(path, bytes, metadata, None)
+    }
+
+    pub(super) fn new_with_wake(
+        path: &Path,
+        bytes: Vec<u8>,
+        metadata: fs::Metadata,
+        wake: Option<WakeSender>,
+    ) -> Result<Self, String> {
         let text = String::from_utf8(bytes.clone()).map_err(|error| error.to_string())?;
         let disk = DiskState {
             canonical: path.canonicalize().map_err(|error| error.to_string())?,
             original: bytes,
             metadata,
         };
-        Ok(Self::from_source(path, text, Some(disk)))
+        Ok(Self::from_source_with_wake(path, text, Some(disk), wake))
     }
 
     pub(super) fn from_daemon(path: &Path, text: String) -> Self {
-        Self::from_source(path, text, None)
+        Self::from_source_with_wake(path, text, None, None)
+    }
+
+    pub(super) fn set_wake(&self, wake: WakeSender) {
+        *self.wake.lock().unwrap() = Some(wake);
     }
 
     pub(super) fn mark_daemon_saved(&mut self, text: &str) {
@@ -124,6 +139,15 @@ impl Editor {
     }
 
     fn from_source(path: &Path, text: String, disk: Option<DiskState>) -> Self {
+        Self::from_source_with_wake(path, text, disk, None)
+    }
+
+    fn from_source_with_wake(
+        path: &Path,
+        text: String,
+        disk: Option<DiskState>,
+        wake: Option<WakeSender>,
+    ) -> Self {
         let language = highlight::language(path, &text);
         let doc = Document::new(text, language == "Python");
         let highlight = HighlightCache::new(path, doc.text(), Theme::current().is_dark());
@@ -138,6 +162,7 @@ impl Editor {
             bracket: RefCell::new(None),
             viewport_rows: Cell::new(10),
             last_processed: Cell::new(0),
+            wake: Arc::new(Mutex::new(wake)),
         };
         editor.start_warm();
         editor
@@ -154,6 +179,7 @@ impl Editor {
         let version = self.doc.version();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let wake = self.wake.clone();
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("blora-editor-warm".into())
@@ -162,7 +188,15 @@ impl Editor {
                     if worker_stop.load(Ordering::Relaxed) {
                         return false;
                     }
-                    tx.send((chunk, done)).is_ok()
+                    if tx.send((chunk, done)).is_err() {
+                        return false;
+                    }
+                    if let Ok(wake) = wake.lock()
+                        && let Some(wake) = wake.as_ref()
+                    {
+                        wake.notify();
+                    }
+                    true
                 });
             });
         if spawned.is_ok() {
@@ -476,6 +510,7 @@ impl Editor {
             bracket: RefCell::new(None),
             viewport_rows: Cell::new(self.viewport_rows.get()),
             last_processed: Cell::new(self.last_processed.get()),
+            wake: self.wake.clone(),
         };
         clone.start_warm();
         clone

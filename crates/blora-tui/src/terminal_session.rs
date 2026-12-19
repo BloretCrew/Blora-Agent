@@ -18,6 +18,10 @@ pub(super) struct TerminalSession {
 #[derive(Default)]
 pub(super) struct WindowTitle {
     previous: String,
+    rendered_label: String,
+    rendered_mode: String,
+    rendered_running: bool,
+    rendered_tick: u64,
 }
 
 impl WindowTitle {
@@ -64,10 +68,26 @@ impl WindowTitle {
         mode: &str,
         label: &str,
     ) -> Option<String> {
+        // Spinner frames are cosmetic; throttle OSC title writes instead of
+        // emitting one terminal title update for every UI frame.
+        let normalized_tick = if running { tick - tick % 8 } else { 0 };
+        if self.rendered_running == running
+            && self.rendered_label == label
+            && self.rendered_mode == mode
+            && self.rendered_tick == normalized_tick
+        {
+            return None;
+        }
         let title = crate::view::window_title(running, tick, mode, label);
         if title == self.previous {
             return None;
         }
+        self.rendered_running = running;
+        self.rendered_tick = normalized_tick;
+        self.rendered_label.clear();
+        self.rendered_label.push_str(label);
+        self.rendered_mode.clear();
+        self.rendered_mode.push_str(mode);
         self.previous.clone_from(&title);
         Some(title)
     }

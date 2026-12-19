@@ -54,6 +54,43 @@ impl DaemonClient {
         }
         Ok(())
     }
+
+    /// Read canonical events strictly after `after` through `through`.
+    /// This lets callers incrementally advance an existing projection without
+    /// replaying the full session history on every streaming update.
+    pub(crate) fn load_canonical_projection_events(
+        &self,
+        session_id: &SessionId,
+        after: u64,
+        through: u64,
+    ) -> Result<Vec<EventEnvelope>, DaemonClientError> {
+        if after > through {
+            return Err(invalid_history("daemon session history sequence regressed"));
+        }
+        if after == through {
+            return Ok(Vec::new());
+        }
+        let mut events = Vec::with_capacity((through - after).min(PAGE_SIZE as u64) as usize);
+        let mut cursor = after;
+        while cursor < through {
+            let limit = (through - cursor).min(PAGE_SIZE as u64) as usize;
+            let page = self.canonical_event_page(session_id, cursor, limit)?;
+            validate_page(session_id, &page, cursor, limit)?;
+            let page_end = page
+                .events
+                .last()
+                .map(|event| event.sequence)
+                .unwrap_or(cursor);
+            events.extend(page.events);
+            cursor = page_end;
+            if cursor < through && !page.has_more {
+                return Err(invalid_history(
+                    "history ended before the requested watermark",
+                ));
+            }
+        }
+        Ok(events)
+    }
 }
 
 fn validate_page(

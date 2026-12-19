@@ -96,10 +96,13 @@ pub(super) use theme_dialog::{ThemeDialog, ThemeOption, render_theme_dialog};
 pub(super) use tool_dialog::{render_tool_detail_dialog, render_tool_dialog};
 #[cfg(test)]
 use transcript::transcript_lines;
+#[cfg(test)]
+use transcript::transcript_window;
 pub(crate) use transcript::{
     AssistantBlock, RevealState, TranscriptCache, assistant_body_column, assistant_body_start_line,
     composer_placeholder, conceal_line_consume, highlight_selection, is_error_summary,
-    plain_transcript_lines, role_block_lines, toggle_reasoning, transcript_window,
+    line_visible_graphemes, plain_transcript_lines, render_line_to_buffer, role_block_lines,
+    role_block_lines_incremental, toggle_reasoning, window_bounds,
 };
 use transcript::{highlight_spans, workspace_status};
 #[cfg(test)]

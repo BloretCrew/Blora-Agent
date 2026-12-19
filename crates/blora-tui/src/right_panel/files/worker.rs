@@ -5,6 +5,7 @@
 
 use super::FileEntry;
 use super::editor::Editor;
+use crate::event_pump::WakeSender;
 use crate::i18n;
 use blora_runtime::CancelToken;
 use std::fs;
@@ -41,8 +42,17 @@ pub(in crate::right_panel) struct FileWork {
 pub(in crate::right_panel) struct FileWorker {
     pub(in crate::right_panel) work: std::sync::Mutex<FileWork>,
     pub(in crate::right_panel) ready: std::sync::Condvar,
+    pub(in crate::right_panel) wake: std::sync::Mutex<Option<WakeSender>>,
 }
 impl FileWorker {
+    pub(in crate::right_panel) fn set_wake(&self, wake: WakeSender) {
+        *self.wake.lock().unwrap() = Some(wake);
+    }
+
+    pub(in crate::right_panel) fn current_wake(&self) -> Option<WakeSender> {
+        self.wake.lock().ok().and_then(|wake| wake.clone())
+    }
+
     pub(in crate::right_panel) fn submit(&self, request: FileRequest) {
         let mut work = self.work.lock().unwrap();
         work.pending = Some(request);
@@ -90,6 +100,7 @@ impl FileWorker {
                 &request.path,
                 request.preview,
                 &request.cancel,
+                self.current_wake(),
             );
             let mut work = self.work.lock().unwrap();
             if !work.stop && !request.cancel.is_cancelled() {
@@ -97,6 +108,12 @@ impl FileWorker {
                     generation: request.generation,
                     result,
                 });
+                drop(work);
+                if let Ok(wake) = self.wake.lock()
+                    && let Some(wake) = wake.as_ref()
+                {
+                    wake.notify();
+                }
             }
         }
     }
@@ -107,7 +124,7 @@ pub(in crate::right_panel) fn read_file_data(
     path: &Path,
     preview: bool,
 ) -> Result<FileData, String> {
-    match read_file_data_cancelled(root, path, preview, &CancelToken::new())? {
+    match read_file_data_cancelled(root, path, preview, &CancelToken::new(), None)? {
         FileData::Document { reason, .. }
             if reason == i18n::tr("right.file_binary", "只读 · 二进制文件") =>
         {
@@ -148,6 +165,7 @@ pub(in crate::right_panel) fn read_file_data_cancelled(
     path: &Path,
     preview: bool,
     cancel: &CancelToken,
+    wake: Option<WakeSender>,
 ) -> Result<FileData, String> {
     file_cancelled(cancel)?;
     let root = root.canonicalize().map_err(|e| file_read_error(root, e))?;
@@ -207,7 +225,12 @@ pub(in crate::right_panel) fn read_file_data_cancelled(
                 .collect();
         }
         let editor = if reason.is_empty() {
-            Some(Editor::new(requested_path, bytes, metadata)?)
+            Some(Editor::new_with_wake(
+                requested_path,
+                bytes,
+                metadata,
+                wake,
+            )?)
         } else {
             None
         };
@@ -237,16 +260,31 @@ pub(in crate::right_panel) fn read_file_data_cancelled(
             };
             file_cancelled(cancel)?;
             let entry = entry.map_err(|e| file_read_error(&path, e))?;
-            let canonical = match entry.path().canonicalize() {
-                Ok(p) if p.starts_with(&root) => p,
-                _ => continue,
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let directory = if kind.is_symlink() {
+                let canonical = match entry.path().canonicalize() {
+                    Ok(p) if p.starts_with(&root) => p,
+                    _ => continue,
+                };
+                if canonical.is_dir() {
+                    true
+                } else if canonical.is_file() {
+                    false
+                } else {
+                    continue;
+                }
+            } else if kind.is_dir() {
+                true
+            } else if kind.is_file() {
+                false
+            } else {
+                continue;
             };
             file_cancelled(cancel)?;
-            if !canonical.is_dir() && !canonical.is_file() {
-                continue;
-            }
             entries.push(FileEntry {
-                directory: canonical.is_dir(),
+                directory,
                 path: entry.path(),
             });
         }

@@ -81,6 +81,10 @@ impl Drop for Files {
     }
 }
 impl Files {
+    fn background_wake(&self) -> Option<crate::event_pump::WakeSender> {
+        self.worker.current_wake()
+    }
+
     pub(super) fn workspace_state(&self) -> String {
         let documents: Vec<_> = self
             .documents
@@ -395,7 +399,14 @@ impl Files {
                     reason,
                 }) => {
                     self.preview = Some(preview);
-                    self.editor = editor;
+                    if let Some(editor) = editor {
+                        if let Some(wake) = self.background_wake() {
+                            editor.set_wake(wake);
+                        }
+                        self.editor = Some(editor);
+                    } else {
+                        self.editor = None;
+                    }
                     if let Some((row, column, scroll, horizontal)) = self.restore_position.take() {
                         if let Some(editor) = &mut self.editor {
                             editor.goto_line(row + 1);
@@ -554,8 +565,13 @@ impl Files {
         let Some(index) = self.active_document else {
             return;
         };
+        let wake = self.background_wake();
+        let snapshot = self.editor.as_ref().map(Editor::clone_state);
+        if let (Some(wake), Some(editor)) = (wake, snapshot.as_ref()) {
+            editor.set_wake(wake);
+        }
         if let Some(document) = self.documents.get_mut(index) {
-            document.editor = self.editor.as_ref().map(Editor::clone_state);
+            document.editor = snapshot;
             document.preview = self.preview.clone().unwrap_or_default();
             document.reason = self.message.clone();
             document.scroll = self.scroll;
@@ -594,10 +610,16 @@ impl Files {
             self.active_document = Some(index);
             self.capture_active_document();
         } else {
+            let editor = self.editor.as_ref().map(Editor::clone_state);
+            if let Some(wake) = self.background_wake() {
+                if let Some(editor) = editor.as_ref() {
+                    editor.set_wake(wake.clone());
+                }
+            }
             self.documents.push(OpenDocument {
                 path: path.clone(),
                 root: self.root.clone(),
-                editor: self.editor.as_ref().map(Editor::clone_state),
+                editor,
                 preview: self.preview.clone().unwrap_or_default(),
                 reason: self.message.clone(),
                 scroll: self.scroll,
@@ -629,12 +651,28 @@ impl Files {
         self.active_document = None;
         self.preview_path = Some(path.clone());
         self.preview = None;
+        if let Some(wake) = self.background_wake() {
+            editor.set_wake(wake);
+        }
         self.editor = Some(editor);
         self.scroll = 0;
         self.horizontal = 0;
         self.message.clear();
         self.register_active_document(path);
         true
+    }
+    pub(super) fn set_editor_wake(&self) {
+        let Some(wake) = self.background_wake() else {
+            return;
+        };
+        if let Some(editor) = self.editor.as_ref() {
+            editor.set_wake(wake.clone());
+        }
+        for document in &self.documents {
+            if let Some(editor) = document.editor.as_ref() {
+                editor.set_wake(wake.clone());
+            }
+        }
     }
     pub(super) fn request_close_document(&mut self, path: PathBuf) {
         if let Some(index) = self
@@ -898,7 +936,7 @@ mod editor_tests {
         let root = tempfile::tempdir().unwrap();
         let missing_path = root.path().join("missing");
         let error =
-            read_file_data_cancelled(root.path(), &missing_path, false, &CancelToken::new())
+            read_file_data_cancelled(root.path(), &missing_path, false, &CancelToken::new(), None)
                 .err()
                 .unwrap();
         assert!(error.contains(&missing_path.display().to_string()));
@@ -1066,7 +1104,7 @@ mod editor_tests {
             preview,
             editor,
             reason,
-        } = read_file_data_cancelled(root.path(), &path, true, &CancelToken::new()).unwrap()
+        } = read_file_data_cancelled(root.path(), &path, true, &CancelToken::new(), None).unwrap()
         else {
             panic!("expected document")
         };
@@ -1233,7 +1271,8 @@ mod editor_tests {
             preview,
             editor,
             reason,
-        } = read_file_data_cancelled(root.path(), &second, true, &CancelToken::new()).unwrap()
+        } = read_file_data_cancelled(root.path(), &second, true, &CancelToken::new(), None)
+            .unwrap()
         else {
             panic!("expected document")
         };

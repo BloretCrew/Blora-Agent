@@ -59,6 +59,7 @@ pub(super) struct CatalogLoad {
     sender: Sender<CatalogResult>,
     receiver: Receiver<CatalogResult>,
     loading: bool,
+    wake: Option<crate::event_pump::WakeSender>,
 }
 
 impl Default for CatalogLoad {
@@ -68,11 +69,16 @@ impl Default for CatalogLoad {
             sender,
             receiver,
             loading: false,
+            wake: None,
         }
     }
 }
 
 impl CatalogLoad {
+    pub(super) fn set_wake(&mut self, wake: crate::event_pump::WakeSender) {
+        self.wake = Some(wake);
+    }
+
     pub(super) fn open<'scope>(
         &mut self,
         scope: &'scope std::thread::Scope<'scope, '_>,
@@ -82,12 +88,16 @@ impl CatalogLoad {
         if !self.loading {
             self.loading = true;
             let sender = self.sender.clone();
+            let wake = self.wake.clone();
             scope.spawn(move || {
                 let (catalog, error) = match blora_catalog::fetch_catalog() {
                     Ok(catalog) => (catalog, None),
                     Err(error) => (Vec::new(), Some(error.to_string())),
                 };
                 let _ = sender.send((catalog, error));
+                if let Some(wake) = wake {
+                    wake.notify();
+                }
             });
         }
         dialog
@@ -150,6 +160,7 @@ pub(super) struct OAuthPoll {
     receiver: Receiver<OAuthResult>,
     generation: usize,
     active: bool,
+    wake: Option<crate::event_pump::WakeSender>,
 }
 
 impl Default for OAuthPoll {
@@ -160,11 +171,16 @@ impl Default for OAuthPoll {
             receiver,
             generation: 0,
             active: false,
+            wake: None,
         }
     }
 }
 
 impl OAuthPoll {
+    pub(super) fn set_wake(&mut self, wake: crate::event_pump::WakeSender) {
+        self.wake = Some(wake);
+    }
+
     pub(super) fn loading(&self) -> bool {
         self.active
     }
@@ -198,12 +214,19 @@ impl OAuthPoll {
         self.active = true;
         let current = self.generation;
         let sender = self.sender.clone();
+        let wake = self.wake.clone();
         scope.spawn(move || {
+            let notify = || {
+                if let Some(wake) = wake.as_ref() {
+                    wake.notify();
+                }
+            };
             let device = match blora_crewrouter::request_device_code(&base) {
                 Ok(device) => device,
                 Err(error) => {
                     let _ =
                         sender.send((current, OAuthUpdate::DeviceCodeFailed(error.to_string())));
+                    notify();
                     return;
                 }
             };
@@ -211,6 +234,7 @@ impl OAuthPoll {
                 return;
             }
             let _ = sender.send((current, OAuthUpdate::DeviceCode(device.clone())));
+            notify();
             let update = match blora_crewrouter::poll_until_authorized(&base, &device, &cancel) {
                 Ok(credential) => {
                     let connector = enroll_after_authorization(&base, &credential);
@@ -222,6 +246,7 @@ impl OAuthPoll {
                 Err(error) => OAuthUpdate::Failed(error.to_string()),
             };
             let _ = sender.send((current, update));
+            notify();
         });
     }
 
@@ -354,6 +379,7 @@ pub(super) struct ConnectPoll {
     receiver: Receiver<ConnectJobResult>,
     generation: usize,
     active: bool,
+    wake: Option<crate::event_pump::WakeSender>,
 }
 
 impl Default for ConnectPoll {
@@ -364,11 +390,16 @@ impl Default for ConnectPoll {
             receiver,
             generation: 0,
             active: false,
+            wake: None,
         }
     }
 }
 
 impl ConnectPoll {
+    pub(super) fn set_wake(&mut self, wake: crate::event_pump::WakeSender) {
+        self.wake = Some(wake);
+    }
+
     pub(super) fn loading(&self) -> bool {
         self.active
     }
@@ -395,9 +426,13 @@ impl ConnectPoll {
         self.active = true;
         let current = self.generation;
         let sender = self.sender.clone();
+        let wake = self.wake.clone();
         scope.spawn(move || {
             let result = crewrouter::connect(&base, &api_key);
             let _ = sender.send((current, base, result));
+            if let Some(wake) = wake {
+                wake.notify();
+            }
         });
     }
 

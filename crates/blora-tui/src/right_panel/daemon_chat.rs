@@ -4,7 +4,40 @@
 //! Side panel tools backed by the daemon instead of a local runtime.
 
 use super::*;
-use crate::daemon_client::{DaemonClient, DaemonClientError};
+use crate::daemon_client::{DaemonClient, EventStreamMessage};
+use crate::event_pump::WakeSender;
+use blora_session::SessionProjection;
+use std::time::Duration;
+
+const DAEMON_CHAT_SSE_POLL: Duration = Duration::from_secs(10);
+const DAEMON_CHAT_RUNNING_FALLBACK: Duration = Duration::from_millis(250);
+
+pub(crate) struct DaemonChatResult {
+    generation: u64,
+    session_id: SessionId,
+    /// Full projection used only to recover from a missing/invalid baseline.
+    projection: Option<SessionProjection>,
+    /// Sequence of the projection the incremental events apply to.
+    projection_base: Option<u64>,
+    projection_events: Vec<blora_events::EventEnvelope>,
+    /// Whether this result fetched and synchronized the session projection.
+    /// A run-status-only poll leaves projection state untouched.
+    projection_synced: bool,
+    snapshot: Option<crate::daemon_client::SessionSnapshot>,
+    request_id: Option<String>,
+    run_status: Option<crate::daemon_client::RunRequestStatus>,
+    run_status_not_found: bool,
+    run_status_error: Option<String>,
+    fatal_error: Option<String>,
+    /// `show_session` failed. Preserve the previous projection/status, but
+    /// still apply a completed run status when one was returned.
+    snapshot_error: Option<String>,
+    /// `show_session` succeeded, but canonical projection advancement failed.
+    /// Keep syncing run status instead of treating this as a fatal run error.
+    projection_error: Option<String>,
+    waiting_approval: bool,
+    finished_status: Option<String>,
+}
 
 impl RightPanel {
     pub(crate) fn open_daemon_terminal(&mut self, workspace: &Path) {
@@ -12,7 +45,12 @@ impl RightPanel {
         if !self.tabs.contains(&Tab::Terminal) {
             self.tabs.push(Tab::Terminal);
             self.terminal_workspace = workspace.to_path_buf();
-            match crate::right_terminal::TerminalPane::spawn(workspace, 34, 13) {
+            match crate::right_terminal::TerminalPane::spawn_with_wake(
+                workspace,
+                34,
+                13,
+                self.daemon_chat_wake.clone(),
+            ) {
                 Ok(pane) => self.terminal = Some(pane),
                 Err(error) => self.terminal_error = error,
             }
@@ -48,9 +86,15 @@ impl RightPanel {
             self.tabs.push(Tab::Chat);
         }
         self.chat = Some(SideChat::new(id, workspace));
+        self.chat_projection_dirty = true;
         self.chat_error.clear();
         self.daemon_chat_request = None;
         self.daemon_chat_synced = None;
+        self.daemon_chat_stream = None;
+        self.daemon_chat_dirty_sequence = 0;
+        self.daemon_chat_force_full = true;
+        self.daemon_chat_generation = self.daemon_chat_generation.wrapping_add(1);
+        self.daemon_chat_job = None;
         self.activate_daemon_chat();
         Ok(())
     }
@@ -75,6 +119,12 @@ impl RightPanel {
                 .start_page(self.reduce_motion, std::time::Instant::now());
         }
         self.chat = None;
+        self.daemon_chat_stream = None;
+        self.daemon_chat_dirty_sequence = 0;
+        self.daemon_chat_force_full = false;
+        self.chat_projection_dirty = false;
+        self.daemon_chat_generation = self.daemon_chat_generation.wrapping_add(1);
+        self.daemon_chat_job = None;
         self.chat_error = error;
         self.active = Tab::Chat;
         self.focused = true;
@@ -234,47 +284,7 @@ impl RightPanel {
                 let Some(chat) = self.chat.as_mut() else {
                     return false;
                 };
-                if let (Some(client), Event::Key(key)) = (client, event)
-                    && key.kind == KeyEventKind::Press
-                    && key.code == KeyCode::Enter
-                    && chat.draft.starts_with('/')
-                {
-                    let (name, args) = crate::split_slash(&chat.draft);
-                    if let Some(plan) = crate::slash_commands::permission_command_plan(name, args) {
-                        let current = chat.permission(main_permission);
-                        match plan {
-                            crate::slash_commands::PermissionCommandPlan::Query => {
-                                chat.slash_notice =
-                                    Some(crate::slash_commands::permission_summary(current));
-                            }
-                            crate::slash_commands::PermissionCommandPlan::Message(message) => {
-                                chat.slash_notice = Some(message);
-                            }
-                            crate::slash_commands::PermissionCommandPlan::Set(target) => {
-                                if let Err(error) =
-                                    client.set_session_permission(chat.id.as_str(), target)
-                                {
-                                    chat.slash_notice = Some(format!("侧聊权限切换失败：{error}"));
-                                } else {
-                                    chat.set_permission(target, main_permission);
-                                    chat.slash_notice = Some(
-                                        if target == blora_policy::PermissionMode::Yolo
-                                            && current != blora_policy::PermissionMode::Yolo
-                                        {
-                                            crate::traffic_controls::bypass_warning(target)
-                                        } else {
-                                            crate::i18n::permission_changed(target)
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        chat.draft.clear();
-                        chat.cursor = 0;
-                        return true;
-                    }
-                }
-                chat::handle_event(chat, event, None, main_permission)
+                chat::handle_event(chat, event, None, client, main_permission)
             }
             _ => false,
         }
@@ -286,124 +296,377 @@ impl RightPanel {
         permission: blora_policy::PermissionMode,
         model: &str,
         provider: &str,
-        token: Option<String>,
+        token: Option<&str>,
+        wake: Option<&WakeSender>,
+        now: std::time::Instant,
+        sync_chat: bool,
     ) {
+        if let Some(wake) = wake
+            && self.daemon_chat_wake.is_none()
+        {
+            self.set_chat_wake(wake.clone());
+        }
         if let Some(terminal) = self.terminal.as_mut() {
-            terminal.poll();
-            if terminal.take_changed() {
-                self.redraw_requested.set(true);
-            }
-            if let Some(area) = self.area.get() {
-                let _ =
-                    terminal.resize(area.width.saturating_sub(1), area.height.saturating_sub(4));
+            if self.active == Tab::Terminal {
+                terminal.poll();
+                if terminal.take_changed() {
+                    self.redraw_requested.set(true);
+                }
+                if let Some(area) = self.area.get() {
+                    let _ = terminal
+                        .resize(area.width.saturating_sub(1), area.height.saturating_sub(4));
+                }
             }
         }
+        self.drain_daemon_chat_job();
+        if !sync_chat {
+            return;
+        }
+        self.sync_daemon_chat_sse(client);
         let Some(chat) = self.chat.as_ref() else {
             return;
         };
-        let interval = if chat.running {
-            std::time::Duration::from_millis(100)
+        let interval = if self.chat_projection_dirty {
+            Duration::ZERO
+        } else if chat.running {
+            DAEMON_CHAT_RUNNING_FALLBACK
         } else {
-            std::time::Duration::from_millis(500)
+            DAEMON_CHAT_SSE_POLL
         };
-        let now = std::time::Instant::now();
         if self
             .daemon_chat_synced
             .is_some_and(|last| now.duration_since(last) < interval)
+            || self.daemon_chat_job.is_some()
         {
+            return;
+        }
+        if !self.chat_projection_dirty && self.daemon_chat_request.is_none() && !chat.running {
             return;
         }
         self.daemon_chat_synced = Some(now);
 
+        let last_sequence = self
+            .chat
+            .as_ref()
+            .map(|chat| chat.projection.last_sequence)
+            .unwrap_or_default();
+        let force_full = self.daemon_chat_force_full;
+        let sync_projection = self.chat_projection_dirty || force_full;
+
         if !chat.running && !chat.queue.is_empty() {
-            if let Some(request) = self.request(permission, model, provider, token) {
-                let route = self.chat.as_ref().and_then(|chat| chat.route.clone());
-                if let Some((model, provider)) = route
-                    && (!model.is_empty() || !provider.is_empty())
-                {
-                    let _ = client.set_session_routing(
-                        request.id.as_str(),
-                        provider.as_str(),
-                        model.as_str(),
-                    );
+            let effective_permission = chat.permission(permission);
+            if effective_permission == blora_policy::PermissionMode::Yolo
+                && !chat.is_permission_confirmed(blora_policy::PermissionMode::Yolo)
+            {
+                if let Some(chat) = self.chat.as_mut() {
+                    chat.status = "需先显式确认侧聊全自动权限".to_owned();
                 }
+                return;
+            }
+            if let Some(request) =
+                self.request(permission, model, provider, token.map(str::to_owned))
+            {
+                let route = self.chat.as_ref().and_then(|chat| chat.route.clone());
                 let request_id = SessionId::generate().to_string();
                 let run_permission = request.options.permission.unwrap_or(permission);
-                if run_permission == blora_policy::PermissionMode::Yolo
-                    && self.chat.as_ref().is_some_and(|chat| {
-                        chat.confirmed_permission_mode(permission) != run_permission
-                    })
-                {
-                    if let Some(chat) = self.chat.as_mut() {
-                        chat.finish_run("无法向 daemon 显式确认侧聊全自动权限".to_owned());
+                let confirmed = run_permission == blora_policy::PermissionMode::Yolo
+                    && self
+                        .chat
+                        .as_ref()
+                        .is_some_and(|chat| chat.is_permission_confirmed(run_permission));
+                let generation = self.daemon_chat_generation;
+                let chat_id = request.id.clone();
+                let run_provider = provider.to_owned();
+                let run_model = model.to_owned();
+                let client = client.clone();
+                let wake = self.daemon_chat_wake.clone();
+                let (tx, rx) = mpsc::channel();
+                self.daemon_chat_request = Some(request_id.clone());
+                self.daemon_chat_job = Some(rx);
+                thread::spawn(move || {
+                    let result = run_daemon_chat_request(
+                        &client,
+                        generation,
+                        chat_id,
+                        route,
+                        request,
+                        request_id,
+                        run_permission,
+                        confirmed,
+                        last_sequence,
+                        &run_provider,
+                        &run_model,
+                    );
+                    let _ = tx.send(result);
+                    if let Some(wake) = wake {
+                        wake.notify();
                     }
-                    return;
-                }
-                match client.submit_main_run(
-                    &request.id,
-                    &request_id,
-                    &request.prompt,
-                    run_permission,
-                    provider,
-                    model,
-                ) {
-                    Ok(_) => {
-                        self.daemon_chat_request = Some(request_id);
-                        if let Some(chat) = self.chat.as_mut() {
-                            chat.mark_permission_confirmed(run_permission);
-                        }
-                    }
-                    Err(error) => {
-                        if let Some(chat) = self.chat.as_mut() {
-                            chat.finish_run(format!("发送侧聊失败：{error}"));
-                        }
-                        return;
-                    }
-                }
+                });
+                return;
             }
         }
 
-        let Some(chat) = self.chat.as_mut() else {
+        if let Some(request_id) = self.daemon_chat_request.clone() {
+            let Some(chat) = self.chat.as_ref() else {
+                return;
+            };
+            let generation = self.daemon_chat_generation;
+            let chat_id = chat.id.clone();
+            let client = client.clone();
+            let wake = self.daemon_chat_wake.clone();
+            let (tx, rx) = mpsc::channel();
+            self.daemon_chat_job = Some(rx);
+            thread::spawn(move || {
+                let result = run_daemon_chat_poll(
+                    &client,
+                    generation,
+                    chat_id,
+                    request_id,
+                    last_sequence,
+                    force_full,
+                    sync_projection,
+                );
+                let _ = tx.send(result);
+                if let Some(wake) = wake {
+                    wake.notify();
+                }
+            });
+            return;
+        }
+
+        let Some(chat) = self.chat.as_ref() else {
             return;
         };
-        let snapshot = match client.show_session(chat.id.as_str()) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                chat.status = format!("侧聊同步失败：{error}");
+        let generation = self.daemon_chat_generation;
+        let chat_id = chat.id.clone();
+        let client = client.clone();
+        let wake = self.daemon_chat_wake.clone();
+        let (tx, rx) = mpsc::channel();
+        self.daemon_chat_job = Some(rx);
+        thread::spawn(move || {
+            let result =
+                run_daemon_chat_snapshot(&client, generation, chat_id, last_sequence, force_full);
+            let _ = tx.send(result);
+            if let Some(wake) = wake {
+                wake.notify();
+            }
+        });
+    }
+
+    fn drain_daemon_chat_job(&mut self) {
+        let Some(receiver) = self.daemon_chat_job.as_ref() else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.daemon_chat_job = None;
                 return;
             }
         };
-        if snapshot.last_sequence > chat.projection.last_sequence
-            && let Err(error) = client.advance_canonical_projection(
-                &chat.id,
-                snapshot.last_sequence,
-                &mut chat.projection,
-            )
-        {
-            chat.status = format!("侧聊同步失败：{error}");
+        self.daemon_chat_job = None;
+        if result.generation != self.daemon_chat_generation {
+            return;
         }
-        if let Some(request_id) = self.daemon_chat_request.clone() {
-            match client.run_status(chat.id.as_str(), &request_id) {
-                Ok(status) if run_is_terminal(&status.status) => {
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+        if chat.id != result.session_id {
+            return;
+        }
+        if let Some(error) = result.fatal_error {
+            if result.request_id.is_some() {
+                self.daemon_chat_request = None;
+            }
+            chat.finish_run(error);
+            self.redraw_requested.set(true);
+            return;
+        }
+        if let Some(error) = &result.snapshot_error {
+            chat.status = format!("侧聊同步失败：{error}");
+            self.daemon_chat_force_full = true;
+            self.chat_projection_dirty = true;
+        } else if let Some(error) = &result.projection_error {
+            chat.status = format!("侧聊同步失败：{error}");
+            self.daemon_chat_force_full = true;
+            self.chat_projection_dirty = true;
+        }
+        if result.projection_synced {
+            let mut projection_applied = false;
+            if let Some(next) = result.projection {
+                if next.last_sequence >= chat.projection.last_sequence {
+                    chat.projection = next;
+                }
+                projection_applied = true;
+            } else if let Some(base) = result.projection_base {
+                match apply_projection_delta(chat, base, &result.projection_events) {
+                    Ok(()) => projection_applied = true,
+                    Err(error) => {
+                        chat.status = format!("侧聊投影增量失败：{error}");
+                        chat.projection = SessionProjection::new();
+                    }
+                }
+            } else if result.snapshot_error.is_none() && result.projection_error.is_none() {
+                // `show_session` and the local projection already agree on the
+                // sequence; there is nothing new to apply.
+                projection_applied = true;
+            }
+            if projection_applied {
+                self.daemon_chat_force_full = false;
+                if chat.projection.last_sequence >= self.daemon_chat_dirty_sequence {
+                    self.chat_projection_dirty = false;
+                }
+            } else {
+                self.daemon_chat_force_full = true;
+                self.chat_projection_dirty = true;
+            }
+        }
+        if let Some(request_id) = result
+            .request_id
+            .or_else(|| self.daemon_chat_request.clone())
+        {
+            if let Some(status) = result.run_status {
+                if run_is_terminal(&status.status) {
                     self.daemon_chat_request = None;
                     chat.finish_run(run_status_text(&status.status));
-                }
-                Ok(status) if status.status == "waiting_approval" => {
+                } else if status.status == "waiting_approval" {
+                    self.daemon_chat_request = Some(request_id);
                     chat.status = "等待审批…（daemon 侧聊暂不支持审批）".to_owned();
+                } else {
+                    self.daemon_chat_request = Some(request_id);
                 }
-                Ok(_) => {}
-                Err(DaemonClientError::Http { status: 404, .. }) => {}
-                Err(error) => {
-                    self.daemon_chat_request = None;
-                    chat.finish_run(format!("侧聊状态获取失败：{error}"));
-                }
+            } else if result.run_status_not_found {
+                self.daemon_chat_request = Some(request_id);
+            } else if let Some(status_error) = result.run_status_error {
+                self.daemon_chat_request = None;
+                chat.finish_run(format!("侧聊状态获取失败：{status_error}"));
             }
-        } else if let Some(status) = snapshot.run_status.as_deref() {
-            if status == "waiting_approval" {
+        } else if let Some(status) = result
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.run_status.as_deref())
+        {
+            if result.waiting_approval || status == "waiting_approval" {
                 chat.status = "等待审批…（daemon 侧聊暂不支持审批）".to_owned();
             } else if chat.running && run_is_terminal(status) {
                 chat.finish_run(run_status_text(status));
             }
+        }
+        if let Some(status) = result.finished_status {
+            chat.finish_run(status);
+        }
+        self.redraw_requested.set(true);
+    }
+
+    fn sync_daemon_chat_sse(&mut self, client: &DaemonClient) {
+        let Some(chat) = self.chat.as_ref() else {
+            self.daemon_chat_stream = None;
+            return;
+        };
+        let session_id = chat.id.clone();
+        let needs_subscribe = self
+            .daemon_chat_stream
+            .as_ref()
+            .is_none_or(|(stream_session, _)| stream_session != &session_id);
+        let stream = if needs_subscribe {
+            // `/events?after=` is an exclusive cursor and replays every event
+            // whose sequence is greater than the supplied value.
+            let start = chat.projection.last_sequence;
+            let wake = self.daemon_chat_wake.clone();
+            client.subscribe_events_with_wake(
+                session_id.to_string(),
+                start,
+                wake.map(|wake| Box::new(move || wake.notify()) as Box<dyn Fn() + Send + 'static>),
+            )
+        } else {
+            let Some((_, stream)) = self.daemon_chat_stream.take() else {
+                return;
+            };
+            stream
+        };
+        if self.daemon_chat_stream.is_none() {
+            self.daemon_chat_stream = Some((session_id.clone(), stream));
+        }
+        let Some((_, receiver)) = self.daemon_chat_stream.take() else {
+            return;
+        };
+        let mut resync = false;
+        let mut disconnected = false;
+        for message in receiver.try_iter() {
+            match message {
+                EventStreamMessage::Canonical(event) => {
+                    let kind = event.event_type.as_str();
+                    if kind == "resync_required" {
+                        resync = true;
+                        break;
+                    }
+                    if matches!(kind, "heartbeat" | "snapshot") {
+                        continue;
+                    }
+                    let Some(chat) = self.chat.as_mut() else {
+                        break;
+                    };
+                    if chat.id != event.session_id {
+                        resync = true;
+                        break;
+                    }
+                    let sequence = event.sequence;
+                    if sequence <= chat.projection.last_sequence {
+                        continue;
+                    }
+                    if sequence != chat.projection.last_sequence.saturating_add(1)
+                        || chat.projection.apply(&event).is_err()
+                    {
+                        chat.projection = SessionProjection::new();
+                        resync = true;
+                        break;
+                    }
+                    self.daemon_chat_dirty_sequence = self.daemon_chat_dirty_sequence.max(sequence);
+                    if kind == "run.started" {
+                        chat.running = true;
+                    } else if let Some(status) = run_event_status(kind) {
+                        self.daemon_chat_request = None;
+                        chat.finish_run(run_status_text(status));
+                    }
+                    if chat.projection.last_sequence >= self.daemon_chat_dirty_sequence {
+                        self.chat_projection_dirty = false;
+                    }
+                    self.redraw_requested.set(true);
+                }
+                EventStreamMessage::Event(value) => {
+                    let kind = value["type"].as_str().unwrap_or("");
+                    if kind == "resync_required" {
+                        resync = true;
+                        break;
+                    }
+                    if matches!(kind, "heartbeat" | "snapshot") {
+                        continue;
+                    }
+                    if let Some(sequence) = value["sequence"].as_u64() {
+                        self.daemon_chat_dirty_sequence =
+                            self.daemon_chat_dirty_sequence.max(sequence);
+                        if self
+                            .chat
+                            .as_ref()
+                            .is_some_and(|chat| chat.projection.last_sequence < sequence)
+                        {
+                            self.chat_projection_dirty = true;
+                        }
+                    }
+                }
+                EventStreamMessage::Disconnected(_) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if resync || disconnected {
+            self.daemon_chat_force_full = true;
+            self.chat_projection_dirty = true;
+            self.daemon_chat_stream = None;
+        } else {
+            self.daemon_chat_stream = Some((session_id, receiver));
         }
     }
 
@@ -413,9 +676,20 @@ impl RightPanel {
         };
         chat.cancel.cancel();
         chat.queue.clear();
-        if self.daemon_chat_request.take().is_some() {
+        self.daemon_chat_generation = self.daemon_chat_generation.wrapping_add(1);
+        self.daemon_chat_job = None;
+        self.daemon_chat_stream = None;
+        self.daemon_chat_dirty_sequence = 0;
+        self.daemon_chat_force_full = false;
+        self.chat_projection_dirty = false;
+        let request = self.daemon_chat_request.take();
+        if request.is_some() {
             if let Some(client) = client {
-                let _ = client.cancel_session(chat.id.as_str());
+                let client = client.clone();
+                let session_id = chat.id.clone();
+                thread::spawn(move || {
+                    let _ = client.cancel_session(session_id.as_str());
+                });
             }
             chat.finish_run("已取消".to_owned());
         }
@@ -433,5 +707,248 @@ fn run_status_text(status: &str) -> String {
         "cancelled" => "已取消".to_owned(),
         "interrupted" => "已中断".to_owned(),
         other => other.to_owned(),
+    }
+}
+
+fn run_event_status(kind: &str) -> Option<&'static str> {
+    match kind {
+        "run.completed" => Some("succeeded"),
+        "run.failed" => Some("failed"),
+        "run.cancelled" => Some("cancelled"),
+        "run.interrupted" => Some("interrupted"),
+        _ => None,
+    }
+}
+
+fn apply_projection_delta(
+    chat: &mut SideChat,
+    base: u64,
+    events: &[blora_events::EventEnvelope],
+) -> Result<(), String> {
+    let current = chat.projection.last_sequence;
+    if base > current {
+        return Err(format!("投影基线 {base} 超过当前序号 {current}"));
+    }
+    let mut expected = base.saturating_add(1);
+    for event in events {
+        if event.session_id != chat.id || event.sequence != expected {
+            return Err("投影增量序号不连续".to_owned());
+        }
+        expected = expected.saturating_add(1);
+    }
+    for event in events {
+        if event.sequence <= current {
+            continue;
+        }
+        chat.projection
+            .apply(event)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_daemon_chat_request(
+    client: &DaemonClient,
+    generation: u64,
+    session_id: SessionId,
+    route: Option<(String, String)>,
+    request: lifecycle::RunRequest,
+    request_id: String,
+    run_permission: blora_policy::PermissionMode,
+    confirmed: bool,
+    last_sequence: u64,
+    provider: &str,
+    model: &str,
+) -> DaemonChatResult {
+    let mut error = None;
+    if let Some((model, provider)) = route
+        && (!model.is_empty() || !provider.is_empty())
+    {
+        let _ = client.set_session_routing(request.id.as_str(), provider.as_str(), model.as_str());
+    }
+    if error.is_none()
+        && let Err(submit_error) = client.submit_main_run(
+            &request.id,
+            &request_id,
+            &request.prompt,
+            run_permission,
+            confirmed,
+            provider,
+            model,
+        )
+    {
+        error = Some(format!("发送侧聊失败：{submit_error}"));
+    }
+    let snapshot_sync = if error.is_none() {
+        sync_daemon_snapshot(client, &session_id, last_sequence, false)
+    } else {
+        SnapshotSync::default()
+    };
+    DaemonChatResult {
+        generation,
+        session_id,
+        projection: snapshot_sync.projection,
+        projection_base: snapshot_sync.projection_base,
+        projection_events: snapshot_sync.projection_events,
+        projection_synced: error.is_none(),
+        snapshot: snapshot_sync.snapshot,
+        request_id: error.is_none().then_some(request_id),
+        run_status: None,
+        run_status_not_found: false,
+        run_status_error: None,
+        fatal_error: error,
+        snapshot_error: snapshot_sync.snapshot_error,
+        projection_error: snapshot_sync.projection_error,
+        waiting_approval: false,
+        finished_status: None,
+    }
+}
+
+fn run_daemon_chat_poll(
+    client: &DaemonClient,
+    generation: u64,
+    session_id: SessionId,
+    request_id: String,
+    last_sequence: u64,
+    force_full: bool,
+    sync_projection: bool,
+) -> DaemonChatResult {
+    let snapshot_sync = if sync_projection {
+        sync_daemon_snapshot(client, &session_id, last_sequence, force_full)
+    } else {
+        SnapshotSync::default()
+    };
+    let (run_status, run_status_not_found, run_status_error) =
+        match client.run_status(session_id.as_str(), &request_id) {
+            Ok(status) => (Some(status), false, None),
+            Err(crate::daemon_client::DaemonClientError::Http { status: 404, .. }) => {
+                (None, true, None)
+            }
+            Err(error) => (None, false, Some(error.to_string())),
+        };
+    let waiting_approval = run_status
+        .as_ref()
+        .is_some_and(|status| status.status == "waiting_approval");
+    DaemonChatResult {
+        generation,
+        session_id,
+        projection: snapshot_sync.projection,
+        projection_base: snapshot_sync.projection_base,
+        projection_events: snapshot_sync.projection_events,
+        projection_synced: sync_projection,
+        snapshot: snapshot_sync.snapshot,
+        request_id: None,
+        run_status,
+        run_status_not_found,
+        run_status_error,
+        fatal_error: None,
+        snapshot_error: snapshot_sync.snapshot_error,
+        projection_error: snapshot_sync.projection_error,
+        waiting_approval,
+        finished_status: None,
+    }
+}
+
+fn run_daemon_chat_snapshot(
+    client: &DaemonClient,
+    generation: u64,
+    session_id: SessionId,
+    last_sequence: u64,
+    force_full: bool,
+) -> DaemonChatResult {
+    let snapshot_sync = sync_daemon_snapshot(client, &session_id, last_sequence, force_full);
+    DaemonChatResult {
+        generation,
+        session_id,
+        projection: snapshot_sync.projection,
+        projection_base: snapshot_sync.projection_base,
+        projection_events: snapshot_sync.projection_events,
+        projection_synced: true,
+        snapshot: snapshot_sync.snapshot,
+        request_id: None,
+        run_status: None,
+        run_status_not_found: false,
+        run_status_error: None,
+        fatal_error: None,
+        snapshot_error: snapshot_sync.snapshot_error,
+        projection_error: snapshot_sync.projection_error,
+        waiting_approval: false,
+        finished_status: None,
+    }
+}
+
+#[derive(Default)]
+struct SnapshotSync {
+    snapshot: Option<crate::daemon_client::SessionSnapshot>,
+    snapshot_error: Option<String>,
+    projection_error: Option<String>,
+    projection: Option<SessionProjection>,
+    projection_base: Option<u64>,
+    projection_events: Vec<blora_events::EventEnvelope>,
+}
+
+fn sync_daemon_snapshot(
+    client: &DaemonClient,
+    session_id: &SessionId,
+    last_sequence: u64,
+    force_full: bool,
+) -> SnapshotSync {
+    let snapshot = match client.show_session(session_id.as_str()) {
+        Ok(snapshot) => snapshot,
+        Err(snapshot_error) => {
+            return SnapshotSync {
+                snapshot_error: Some(snapshot_error.to_string()),
+                ..SnapshotSync::default()
+            };
+        }
+    };
+    if force_full || last_sequence == 0 {
+        let projection = match client.load_canonical_projection(session_id, snapshot.last_sequence)
+        {
+            Ok(projection) => projection,
+            Err(error) => {
+                return SnapshotSync {
+                    snapshot: Some(snapshot),
+                    projection_error: Some(error.to_string()),
+                    ..SnapshotSync::default()
+                };
+            }
+        };
+        return SnapshotSync {
+            snapshot: Some(snapshot),
+            projection: Some(projection),
+            ..SnapshotSync::default()
+        };
+    }
+    if snapshot.last_sequence < last_sequence {
+        return SnapshotSync {
+            snapshot: Some(snapshot),
+            projection_error: Some("daemon session history sequence regressed".to_owned()),
+            ..SnapshotSync::default()
+        };
+    }
+    if snapshot.last_sequence > last_sequence {
+        return match client.load_canonical_projection_events(
+            session_id,
+            last_sequence,
+            snapshot.last_sequence,
+        ) {
+            Ok(projection_events) => SnapshotSync {
+                snapshot: Some(snapshot),
+                projection_base: Some(last_sequence),
+                projection_events,
+                ..SnapshotSync::default()
+            },
+            Err(error) => SnapshotSync {
+                snapshot: Some(snapshot),
+                projection_error: Some(error.to_string()),
+                ..SnapshotSync::default()
+            },
+        };
+    }
+    SnapshotSync {
+        snapshot: Some(snapshot),
+        ..SnapshotSync::default()
     }
 }

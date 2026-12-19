@@ -8,6 +8,7 @@ pub(in crate::right_panel) fn handle_event(
     chat: &mut SideChat,
     event: &Event,
     runtime: Option<&Runtime>,
+    client: Option<&crate::daemon_client::DaemonClient>,
     main_permission: blora_policy::PermissionMode,
 ) -> bool {
     if let Event::Key(key) = event
@@ -76,13 +77,14 @@ pub(in crate::right_panel) fn handle_event(
                     chat.draft = crate::slash::complete(command);
                     chat.cursor = chat.draft.len();
                     chat.slash_selected = 0;
+                    chat.history.invalidate();
                 } else {
                     match runtime {
                         Some(runtime) => {
                             if let Some(plan) =
                                 crate::slash_commands::permission_command_plan(command.name, "")
                             {
-                                apply_permission_plan(chat, plan, main_permission);
+                                chat.apply_permission_plan_for_local(plan, main_permission);
                             } else {
                                 chat.run_command(
                                     runtime,
@@ -91,11 +93,25 @@ pub(in crate::right_panel) fn handle_event(
                                 );
                             }
                         }
-                        None => daemon_command_notice(chat),
+                        None => {
+                            if let Some(plan) =
+                                crate::slash_commands::permission_command_plan(command.name, "")
+                            {
+                                chat.apply_permission_plan_for_daemon(
+                                    plan,
+                                    main_permission,
+                                    client,
+                                );
+                            } else {
+                                daemon_command_notice(chat);
+                                chat.finish_slash_command();
+                            }
+                        }
                     }
                 }
             } else {
                 chat.slash_notice = Some("没有匹配的侧聊命令".to_owned());
+                chat.finish_slash_command();
             }
         }
         Event::Key(key) if key.code == KeyCode::Enter && chat.draft.starts_with('/') => {
@@ -104,15 +120,20 @@ pub(in crate::right_panel) fn handle_event(
                 Some(runtime) => {
                     let (name, args) = crate::split_slash(&command);
                     if let Some(plan) = crate::slash_commands::permission_command_plan(name, args) {
-                        apply_permission_plan(chat, plan, main_permission);
-                        chat.draft.clear();
-                        chat.cursor = 0;
-                        chat.history.invalidate();
+                        chat.apply_permission_plan_for_local(plan, main_permission);
                     } else {
                         chat.run_command(runtime, &command, main_permission);
                     }
                 }
-                None => daemon_command_notice(chat),
+                None => {
+                    let (name, args) = crate::split_slash(&command);
+                    if let Some(plan) = crate::slash_commands::permission_command_plan(name, args) {
+                        chat.apply_permission_plan_for_daemon(plan, main_permission, client);
+                    } else {
+                        daemon_command_notice(chat);
+                        chat.finish_slash_command();
+                    }
+                }
             }
         }
         Event::Key(key)
@@ -126,30 +147,6 @@ pub(in crate::right_panel) fn handle_event(
         _ => {}
     }
     true
-}
-
-fn apply_permission_plan(
-    chat: &mut SideChat,
-    plan: crate::slash_commands::PermissionCommandPlan,
-    main_permission: blora_policy::PermissionMode,
-) {
-    let current = chat.permission(main_permission);
-    chat.slash_notice = Some(match plan {
-        crate::slash_commands::PermissionCommandPlan::Query => {
-            crate::slash_commands::permission_summary(current)
-        }
-        crate::slash_commands::PermissionCommandPlan::Message(message) => message,
-        crate::slash_commands::PermissionCommandPlan::Set(next) => {
-            chat.set_permission(next, main_permission);
-            if next == blora_policy::PermissionMode::Yolo
-                && current != blora_policy::PermissionMode::Yolo
-            {
-                crate::traffic_controls::bypass_warning(next)
-            } else {
-                crate::i18n::permission_changed(next)
-            }
-        }
-    });
 }
 
 fn paste_clipboard(chat: &mut SideChat) {

@@ -7,6 +7,59 @@ use super::*;
 use ratatui::widgets::Paragraph;
 use std::path::Path;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SidebarCacheKey {
+    sessions: usize,
+    active_index: usize,
+    hide_empty: bool,
+    revision: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SidebarCache {
+    key: Option<SidebarCacheKey>,
+    projects: Vec<(String, String)>,
+    indices: Vec<usize>,
+    sessions_snapshot: Vec<SidebarSessionSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SidebarSessionSnapshot {
+    id: blora_types::SessionId,
+    workspace_path: String,
+    title: Option<String>,
+    last_sequence: u64,
+    latest_run_status: Option<String>,
+}
+
+fn sessions_match_cache(cache: &SidebarCache, sessions: &[SessionSummary]) -> bool {
+    cache.sessions_snapshot.len() == sessions.len()
+        && cache
+            .sessions_snapshot
+            .iter()
+            .zip(sessions)
+            .all(|(cached, session)| {
+                cached.id == session.id
+                    && cached.workspace_path == session.workspace_path
+                    && cached.title == session.title
+                    && cached.last_sequence == session.last_sequence
+                    && cached.latest_run_status == session.latest_run_status
+            })
+}
+
+fn capture_sessions(sessions: &[SessionSummary]) -> Vec<SidebarSessionSnapshot> {
+    sessions
+        .iter()
+        .map(|session| SidebarSessionSnapshot {
+            id: session.id.clone(),
+            workspace_path: session.workspace_path.clone(),
+            title: session.title.clone(),
+            last_sequence: session.last_sequence,
+            latest_run_status: session.latest_run_status.clone(),
+        })
+        .collect()
+}
+
 #[derive(Debug, Default)]
 pub struct SidebarState {
     pub projects: usize,
@@ -21,6 +74,9 @@ pub struct SidebarState {
     pub(super) notice_body: std::cell::RefCell<String>,
     drawer: std::cell::Cell<MobileDrawer>,
     drawer_progress: std::cell::Cell<f64>,
+    cache: std::cell::RefCell<SidebarCache>,
+    fallback_title: std::cell::RefCell<Option<(blora_types::SessionId, u64, Option<String>)>>,
+    cache_revision: std::cell::Cell<u64>,
 }
 
 impl Clone for SidebarState {
@@ -38,11 +94,75 @@ impl Clone for SidebarState {
             notice_body: self.notice_body.clone(),
             drawer: std::cell::Cell::new(self.drawer.get()),
             drawer_progress: std::cell::Cell::new(self.drawer_progress.get()),
+            cache: std::cell::RefCell::new(self.cache.borrow().clone()),
+            fallback_title: self.fallback_title.clone(),
+            cache_revision: self.cache_revision.clone(),
         }
     }
 }
 
 impl SidebarState {
+    fn sidebar_key(&self, sessions: &[SessionSummary], index: usize) -> SidebarCacheKey {
+        SidebarCacheKey {
+            sessions: sessions.len(),
+            active_index: index,
+            hide_empty: crate::settings::hide_empty_sessions(),
+            revision: self.cache_revision.get(),
+        }
+    }
+
+    fn project_entries(sessions: &[SessionSummary]) -> Vec<(String, String)> {
+        let mut entries = Vec::new();
+        for project in crate::project_paths(sessions) {
+            let name = Path::new(&project)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| project.clone());
+            entries.push((project, name));
+        }
+        entries
+    }
+
+    fn render_lists(
+        &self,
+        sessions: &[SessionSummary],
+        index: usize,
+        active_workspace: &Path,
+    ) -> std::cell::Ref<'_, SidebarCache> {
+        let key = self.sidebar_key(sessions, index);
+        let cache_matches = {
+            let cache = self.cache.borrow();
+            cache.key.as_ref() == Some(&key) && sessions_match_cache(&cache, sessions)
+        };
+        if !cache_matches {
+            let projects = Self::project_entries(sessions);
+            let indices = sidebar_session_indices(sessions, active_workspace, index);
+            let mut cache = self.cache.borrow_mut();
+            cache.projects = projects;
+            cache.indices = indices;
+            cache.key = Some(key);
+            cache.sessions_snapshot = capture_sessions(sessions);
+        }
+        self.cache.borrow()
+    }
+
+    fn sync_cache(&mut self, sessions: &[SessionSummary], index: usize, active_workspace: &Path) {
+        let key = self.sidebar_key(sessions, index);
+        let cache = self.cache.get_mut();
+        if cache.key.as_ref() != Some(&key) || !sessions_match_cache(cache, sessions) {
+            cache.projects = Self::project_entries(sessions);
+            cache.indices = sidebar_session_indices(sessions, active_workspace, index);
+            cache.key = Some(key);
+            cache.sessions_snapshot = capture_sessions(sessions);
+        }
+    }
+
+    pub(crate) fn invalidate_cache(&self) {
+        self.cache_revision
+            .set(self.cache_revision.get().wrapping_add(1));
+    }
+
     pub(crate) fn clear_notice(&self) {
         self.notice_body.borrow_mut().clear();
         self.notice_scroll.set(0);
@@ -198,11 +318,13 @@ impl SidebarState {
         let active = sessions.get(index).map(|session| session.id.to_string());
         let path = active_workspace.display().to_string();
         let (project_height, session_height) = sidebar_list_heights(height);
-        let projects = crate::project_paths(sessions);
-        let indices = sidebar_session_indices(sessions, active_workspace, index);
+        self.sync_cache(sessions, index, active_workspace);
+        let cache = self.cache.borrow();
+        let projects = &cache.projects;
+        let indices = &cache.indices;
         if self.workspace.as_ref() != Some(&path) {
             self.sessions = 0;
-            if let Some(position) = projects.iter().position(|project| project == &path) {
+            if let Some(position) = projects.iter().position(|(project, _)| project == &path) {
                 reveal_sidebar_row(&mut self.projects, position, project_height);
             }
         }
@@ -307,7 +429,8 @@ fn sidebar_row(
     } else {
         theme.fg(theme.text).bg(fill)
     };
-    let text = ellipsize(&sanitize_title(text), area.width.saturating_sub(3) as usize);
+    let safe = sanitize_title(text);
+    let text = ellipsize(&safe, area.width.saturating_sub(3) as usize);
     let marker = if selected && model.running && matches!(hit, Some(Hit::SidebarSession(_))) {
         Span::styled(
             format!("{} ", spinner(model.tick)),
@@ -397,8 +520,11 @@ pub fn render_sidebar(
         .get(model.index)
         .map(|session| Path::new(&session.workspace_path))
         .unwrap_or(model.workspace);
-    let projects = crate::project_paths(model.sessions);
-    let indices = sidebar_session_indices(model.sessions, active_workspace, model.index);
+    let cache = model
+        .sidebar
+        .render_lists(model.sessions, model.index, active_workspace);
+    let projects = &cache.projects;
+    let indices = &cache.indices;
     let (project_height, session_height) = sidebar_list_heights(area.height);
     hits.sidebar_projects = Some(Rect::new(
         area.x,
@@ -437,22 +563,17 @@ pub fn render_sidebar(
         theme,
         hits,
     );
-    for (visible, (index, path)) in projects
+    for (visible, (index, (path, name))) in projects
         .iter()
         .enumerate()
         .skip(model.sidebar.projects.min(hits.sidebar_project_max))
         .take(project_height)
         .enumerate()
     {
-        let name = Path::new(path)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| path.clone());
         sidebar_row(
             frame,
             row(7 + visible as u16),
-            &name,
+            name,
             Some(Hit::ProjectPickerRow(index)),
             Path::new(path) == active_workspace,
             model,
@@ -506,6 +627,28 @@ pub fn render_sidebar(
                 .projection
                 .filter(|_| *index == model.index)
                 .and_then(|projection| {
+                    let session_id = projection
+                        .session
+                        .as_ref()
+                        .map(|session| session.id.clone());
+                    if let Some(session_id) = session_id.as_ref() {
+                        let mut cached = model.sidebar.fallback_title.borrow_mut();
+                        if let Some((cached_id, sequence, title)) = cached.as_ref()
+                            && cached_id == session_id
+                            && *sequence == projection.last_sequence
+                        {
+                            return title.clone();
+                        }
+                        let title = projection.transcript.iter().find_map(|item| match item {
+                            blora_session::TranscriptItem::User { text, .. } => {
+                                fallback_title_from_text(text)
+                            }
+                            _ => None,
+                        });
+                        *cached =
+                            Some((session_id.clone(), projection.last_sequence, title.clone()));
+                        return title;
+                    }
                     projection.transcript.iter().find_map(|item| match item {
                         blora_session::TranscriptItem::User { text, .. } => {
                             fallback_title_from_text(text)

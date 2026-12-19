@@ -170,7 +170,7 @@ impl SessionMode {
         client: &DaemonClient,
         session_id: Option<&str>,
         key: KeyCode,
-        width: impl FnOnce() -> usize,
+        width: usize,
         feed: &mut EventFeed,
     ) -> Option<String> {
         let selected = self.picker?;
@@ -188,7 +188,7 @@ impl SessionMode {
                 session_id?,
                 options[index].mode,
                 options[index].title,
-                width(),
+                width,
                 &mut self.current,
                 feed,
             );
@@ -306,7 +306,7 @@ pub(super) fn change_session_mode(
     session_id: &str,
     mode: blora_types::Mode,
     title: &str,
-    width: usize,
+    _width: usize,
     session_mode: &mut Option<String>,
     event_feed: &mut super::recovery::EventFeed,
 ) -> ModeChangeResult {
@@ -319,15 +319,8 @@ pub(super) fn change_session_mode(
         Ok(snapshot) => {
             let sequence = snapshot.last_sequence;
             *session_mode = Some(snapshot.mode.clone());
-            let (lines, blocks) = super::view::session_projection_transcript(&snapshot, width);
             event_feed.subscribe(client, session_id.to_owned(), sequence);
-            event_feed.load_snapshot_transcript(
-                lines,
-                blocks,
-                session_id,
-                sequence,
-                snapshot.live_assistant_text.as_deref(),
-            );
+            event_feed.load_snapshot(&snapshot, sequence);
             ModeChangeResult::Updated(format!("session mode 已切换为 {title}。"))
         }
         Err(error) => {
@@ -361,22 +354,15 @@ pub(super) fn apply_session_snapshot(
     client: &DaemonClient,
     session_id: &str,
     snapshot: &super::SessionSnapshot,
-    width: usize,
+    _width: usize,
     session_mode: &mut Option<String>,
     event_feed: &mut super::recovery::EventFeed,
     recovery: &mut super::recovery::RecoveryState,
 ) -> u64 {
     let cursor = snapshot.last_sequence;
     *session_mode = Some(snapshot.mode.clone());
-    let (lines, blocks) = super::view::session_projection_transcript(snapshot, width);
     event_feed.subscribe(client, session_id.to_owned(), cursor);
-    event_feed.load_snapshot_transcript(
-        lines,
-        blocks,
-        session_id,
-        cursor,
-        snapshot.live_assistant_text.as_deref(),
-    );
+    event_feed.load_snapshot(snapshot, cursor);
     recovery.restore_snapshot(snapshot);
     cursor
 }
@@ -392,7 +378,7 @@ pub(super) enum RefreshCurrentResult {
 pub(super) fn refresh_current_session(
     client: &DaemonClient,
     session_id: &str,
-    width: usize,
+    _width: usize,
     session_mode: &mut Option<String>,
     event_feed: &mut super::recovery::EventFeed,
 ) -> RefreshCurrentResult {
@@ -400,15 +386,8 @@ pub(super) fn refresh_current_session(
         Ok(snapshot) => {
             let cursor = snapshot.last_sequence;
             *session_mode = Some(snapshot.mode.clone());
-            let (lines, blocks) = super::view::session_projection_transcript(&snapshot, width);
             event_feed.subscribe(client, session_id.to_owned(), cursor);
-            event_feed.load_snapshot_transcript(
-                lines,
-                blocks,
-                session_id,
-                cursor,
-                snapshot.live_assistant_text.as_deref(),
-            );
+            event_feed.load_snapshot(&snapshot, cursor);
             RefreshCurrentResult::Refreshed { snapshot, cursor }
         }
         Err(error) => RefreshCurrentResult::Failed(error.to_string()),

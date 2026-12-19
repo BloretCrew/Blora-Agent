@@ -5,6 +5,7 @@
 
 use super::*;
 use blora_session::{SessionProjection, TranscriptItem};
+use ratatui::buffer::Buffer;
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -36,11 +37,34 @@ fn show_reasoning() -> bool {
     SHOW_REASONING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn line_is_blank(line: &Line<'static>) -> bool {
+    line.spans
+        .iter()
+        .all(|span| span.content.chars().all(char::is_whitespace))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TranscriptCacheKey {
     session_id: String,
     sequence: u64,
-    live: String,
+    width: usize,
+    search: String,
+    hide_tools: bool,
+    message_roles: bool,
+    show_reasoning: bool,
+    user_message_tint: bool,
+    markdown_block_spacing: bool,
+    user_label: String,
+    theme: Theme,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BaseCacheKey {
+    session_id: String,
+    transcript_len: usize,
+    transcript_head: u64,
+    transcript_tail: u64,
+    last_sequence: u64,
     width: usize,
     search: String,
     hide_tools: bool,
@@ -66,10 +90,110 @@ pub(super) struct RenderedTranscript {
     pub(super) assistant_blocks: Vec<AssistantBlock>,
 }
 
+fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut hasher);
+    match item {
+        TranscriptItem::User { text, event_id, .. } => {
+            1u8.hash(&mut hasher);
+            text.hash(&mut hasher);
+            event_id.hash(&mut hasher);
+        }
+        TranscriptItem::Assistant { text, event_id } => {
+            2u8.hash(&mut hasher);
+            text.hash(&mut hasher);
+            event_id.hash(&mut hasher);
+        }
+        TranscriptItem::Tool {
+            name,
+            status,
+            event_id,
+            arguments,
+            output,
+            call_id,
+            ..
+        } => {
+            3u8.hash(&mut hasher);
+            name.hash(&mut hasher);
+            status.hash(&mut hasher);
+            event_id.hash(&mut hasher);
+            arguments.hash(&mut hasher);
+            output.hash(&mut hasher);
+            call_id.hash(&mut hasher);
+        }
+        TranscriptItem::System { summary, event_id } => {
+            4u8.hash(&mut hasher);
+            summary.hash(&mut hasher);
+            event_id.hash(&mut hasher);
+        }
+        TranscriptItem::Routing {
+            from_provider,
+            to_provider,
+            from_model,
+            to_model,
+            event_id,
+            ..
+        } => {
+            5u8.hash(&mut hasher);
+            from_provider.hash(&mut hasher);
+            to_provider.hash(&mut hasher);
+            from_model.hash(&mut hasher);
+            to_model.hash(&mut hasher);
+            event_id.hash(&mut hasher);
+        }
+        TranscriptItem::Reasoning { text, event_id } => {
+            6u8.hash(&mut hasher);
+            text.hash(&mut hasher);
+            event_id.hash(&mut hasher);
+        }
+        TranscriptItem::Question {
+            request_id,
+            question,
+            options,
+            answer,
+            status,
+            event_id,
+            ..
+        } => {
+            7u8.hash(&mut hasher);
+            request_id.hash(&mut hasher);
+            question.hash(&mut hasher);
+            options.hash(&mut hasher);
+            answer.hash(&mut hasher);
+            status.hash(&mut hasher);
+            event_id.hash(&mut hasher);
+        }
+        TranscriptItem::Ui { event_id, .. } => {
+            8u8.hash(&mut hasher);
+            event_id.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn transcript_fingerprints(projection: &SessionProjection) -> (u64, u64) {
+    let head = projection.transcript.first().map_or(0, |item| {
+        transcript_item_fingerprint(item, 0x6a09_e667_f3bc_c909)
+    });
+    let tail = projection.transcript.last().map_or(0, |item| {
+        transcript_item_fingerprint(item, 0xbb67_ae85_84ca_a73b)
+    });
+    (head, tail)
+}
+
 /// Cached transcript layout. `tick` repaints only the trailing spinner.
 #[derive(Default)]
 pub(crate) struct TranscriptCache {
-    key: Option<TranscriptCacheKey>,
+    key: Option<Box<TranscriptCacheKey>>,
+    base_key: Option<BaseCacheKey>,
+    base_lines: Vec<Line<'static>>,
+    base_marks: Vec<ToolSummaryMark>,
+    base_blocks: Vec<AssistantBlock>,
+    live_render_state: crate::markdown::RenderState,
+    live_text: String,
+    live_key: String,
+    last_sequence: u64,
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) marks: Vec<ToolSummaryMark>,
     pub(crate) live_visible: bool,
@@ -101,20 +225,58 @@ impl TranscriptCache {
         let show_reasoning = show_reasoning();
         let user_message_tint = crate::settings::user_message_tint();
         let markdown_block_spacing = crate::settings::markdown_block_spacing();
-        let hit = self.key.as_ref().is_some_and(|key| {
-            key.session_id == session_id
-                && key.sequence == sequence
-                && key.live == live
-                && key.width == width
-                && key.search == search_text
-                && key.hide_tools == hide_tools
-                && key.message_roles == message_roles
-                && key.show_reasoning == show_reasoning
-                && key.user_message_tint == user_message_tint
-                && key.markdown_block_spacing == markdown_block_spacing
-                && key.user_label == user_label
-                && key.theme == *theme
+        let key_changed = self.key.as_deref().is_some_and(|key| {
+            key.session_id != session_id
+                || key.width != width
+                || key.search != search_text
+                || key.hide_tools != hide_tools
+                || key.message_roles != message_roles
+                || key.show_reasoning != show_reasoning
+                || key.user_message_tint != user_message_tint
+                || key.markdown_block_spacing != markdown_block_spacing
+                || key.user_label != user_label
+                || key.theme != *theme
         });
+        let transcript_len = projection.transcript.len();
+        let (transcript_head, transcript_tail) = transcript_fingerprints(projection);
+        let base_changed = self.base_key.as_ref().is_none_or(|key| {
+            key.session_id != session_id
+                || key.transcript_len != transcript_len
+                || key.transcript_head != transcript_head
+                || key.transcript_tail != transcript_tail
+                || key.last_sequence > sequence
+                || key.width != width
+                || key.search != search_text
+                || key.hide_tools != hide_tools
+                || key.message_roles != message_roles
+                || key.show_reasoning != show_reasoning
+                || key.user_message_tint != user_message_tint
+                || key.markdown_block_spacing != markdown_block_spacing
+                || key.user_label != user_label
+                || key.theme != *theme
+        });
+        let live_key = format!("live:{session_id}");
+        let only_streaming_delta = !key_changed
+            && !base_changed
+            && self.live_key == live_key
+            && self.live_text != live
+            && (sequence == self.last_sequence || live.starts_with(&self.live_text));
+        if only_streaming_delta {
+            self.rebuild_live_tail(live, &live_key, width, message_roles, search, theme);
+            if let Some(key) = self.key.as_mut() {
+                key.sequence = sequence;
+            }
+            self.last_sequence = sequence;
+            self.rebuilds += 1;
+            return;
+        }
+        let hit = self
+            .key
+            .as_deref()
+            .is_some_and(|key| key.sequence == sequence)
+            && !key_changed
+            && !base_changed
+            && self.live_text == live;
         if hit {
             return;
         }
@@ -127,14 +289,45 @@ impl TranscriptCache {
             user_label,
             theme,
         );
-        self.lines = rendered.lines;
-        self.marks = rendered.marks;
-        self.live_visible = rendered.live_visible;
-        self.assistant_blocks = rendered.assistant_blocks;
-        self.key = Some(TranscriptCacheKey {
+        let live_visible = rendered.live_visible;
+        let mut lines = rendered.lines;
+        let mut marks = rendered.marks;
+        let mut blocks = rendered.assistant_blocks;
+        if let Some(last) = blocks.last()
+            && last.live
+        {
+            lines.truncate(last.start_line);
+            if lines.last().is_some_and(line_is_blank) {
+                lines.pop();
+            }
+            let live_text = last.text.clone();
+            let live_key = last.key.clone();
+            blocks.pop();
+            self.live_text = live_text;
+            self.live_key = live_key;
+        } else {
+            self.live_text.clear();
+            self.live_key.clear();
+        }
+        self.base_lines = std::mem::take(&mut lines);
+        self.base_marks = std::mem::take(&mut marks);
+        self.base_blocks = std::mem::take(&mut blocks);
+        self.live_render_state = crate::markdown::RenderState::default();
+        self.lines.clone_from(&self.base_lines);
+        self.marks.clone_from(&self.base_marks);
+        self.assistant_blocks.clone_from(&self.base_blocks);
+        if !self.live_text.is_empty() {
+            let live = self.live_text.clone();
+            let live_key = self.live_key.clone();
+            self.rebuild_live_tail(&live, &live_key, width, message_roles, search, theme);
+        }
+        self.live_visible = live_visible;
+        self.base_key = Some(BaseCacheKey {
             session_id: session_id.to_owned(),
-            sequence,
-            live: live.to_owned(),
+            transcript_len,
+            transcript_head,
+            transcript_tail,
+            last_sequence: sequence,
             width,
             search: search_text.to_owned(),
             hide_tools,
@@ -145,7 +338,81 @@ impl TranscriptCache {
             user_label: user_label.to_owned(),
             theme: *theme,
         });
+        self.last_sequence = sequence;
+        self.key = Some(Box::new(TranscriptCacheKey {
+            session_id: session_id.to_owned(),
+            sequence,
+            width,
+            search: search_text.to_owned(),
+            hide_tools,
+            message_roles,
+            show_reasoning,
+            user_message_tint,
+            markdown_block_spacing,
+            user_label: user_label.to_owned(),
+            theme: *theme,
+        }));
         self.rebuilds += 1;
+    }
+
+    fn rebuild_live_tail(
+        &mut self,
+        live: &str,
+        live_key: &str,
+        width: usize,
+        message_roles: bool,
+        search: Option<&str>,
+        theme: &Theme,
+    ) {
+        self.lines.truncate(self.base_lines.len());
+        self.marks.truncate(self.base_marks.len());
+        self.assistant_blocks.truncate(self.base_blocks.len());
+        if !live.starts_with(&self.live_text) {
+            self.live_render_state = crate::markdown::RenderState::default();
+        }
+        self.live_text.clear();
+        self.live_key.clear();
+        if live.is_empty() {
+            self.live_visible = false;
+            return;
+        }
+        let needle = search.map(str::to_lowercase);
+        let show = needle
+            .as_deref()
+            .is_none_or(|needle| live.to_lowercase().contains(needle));
+        self.live_visible = show;
+        if !show {
+            self.live_key.push_str(live_key);
+            self.live_text.push_str(live);
+            return;
+        }
+        if !self.lines.is_empty() {
+            self.lines.push(Line::default());
+        }
+        let start_line = self.lines.len();
+        push_block_incremental(
+            &mut self.lines,
+            &mut self.live_render_state,
+            "blora",
+            theme.sage,
+            live,
+            width,
+            needle.as_deref(),
+            message_roles,
+            theme,
+        );
+        self.assistant_blocks.push(AssistantBlock {
+            start_line,
+            body_start_line: assistant_body_start_line(start_line, message_roles),
+            end_line: self.lines.len(),
+            text: live.to_owned(),
+            grapheme_count: live.graphemes(true).count(),
+            key: live_key.to_owned(),
+            live: true,
+            body_column: assistant_body_column(width),
+        });
+        self.live_key.push_str(live_key);
+        self.live_text.push_str(live);
     }
 
     #[cfg(test)]
@@ -192,16 +459,6 @@ impl TranscriptCache {
         } else {
             0
         };
-        let mut visible = if show_cached {
-            transcript_window(
-                &self.lines,
-                spinner.then(|| spinner_line(model.tick, theme)),
-                inner.height as usize,
-                model.scroll,
-            )
-        } else {
-            welcome_lines(inner.width as usize, inner.height as usize, theme)
-        };
         let start_row = if show_cached {
             window_start(line_count, inner.height as usize, model.scroll)
         } else {
@@ -215,6 +472,32 @@ impl TranscriptCache {
                 reveal_now,
                 reduce_motion,
             );
+            if model.text_selection.is_none() && !self.reveal.reveal_active(reveal_now) {
+                render_cached_transcript(
+                    frame,
+                    inner,
+                    &self.lines,
+                    spinner.then_some(model.tick),
+                    line_count,
+                    model.scroll,
+                    theme,
+                );
+                render_transcript_scrollbar(frame, inner, line_count, model.scroll, theme);
+                return tool_summary_hit_rows(&self.marks, line_count, inner, model.scroll);
+            }
+        }
+        let mut visible = if show_cached {
+            transcript_window(
+                &self.lines,
+                spinner.then(|| spinner_line(model.tick, theme)),
+                inner.height as usize,
+                model.scroll,
+            )
+        } else {
+            welcome_lines(inner.width as usize, inner.height as usize, theme)
+        };
+        if show_cached {
+            let reveal_now = Instant::now();
             if self.reveal.reveal_active(reveal_now) {
                 let counts = self.reveal.counts(
                     &session_id,
@@ -263,6 +546,130 @@ impl TranscriptCache {
     pub(crate) fn reveal_active(&self, now: Instant) -> bool {
         let _ = now;
         self.reveal.reveal_active(now)
+    }
+}
+
+/// Fast path for the common transcript frame: render cached lines straight
+/// into the buffer without cloning the visible window.
+fn render_cached_transcript(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    lines: &[Line<'static>],
+    spinner_tick: Option<u64>,
+    total: usize,
+    scroll: usize,
+    theme: &Theme,
+) {
+    let height = inner.height as usize;
+    let start = window_start(total, height, scroll);
+    let theme_style = theme.base();
+    let buf = frame.buffer_mut();
+    buf.set_style(inner, theme_style);
+    if height == 0 || total == 0 {
+        return;
+    }
+    let visible_end = (start + height).min(lines.len());
+    for (row, line) in lines[start..visible_end].iter().enumerate() {
+        let area = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
+        render_cached_line(area, buf, line, theme_style);
+    }
+    let shown_lines = visible_end.saturating_sub(start);
+    if let Some(tick) = spinner_tick
+        && shown_lines < height
+        && start + shown_lines < total
+    {
+        render_cached_spinner(
+            Rect::new(inner.x, inner.y + shown_lines as u16, inner.width, 1),
+            buf,
+            tick,
+            theme,
+        );
+    }
+}
+
+fn render_cached_line(area: Rect, buf: &mut Buffer, line: &Line<'static>, base_style: Style) {
+    let line_style = base_style.patch(line.style);
+    render_line_to_buffer(line, area, buf, line_style);
+}
+
+/// Render one left-aligned line with the same truncation and style behavior
+/// as `Paragraph::new(line).style(base)` without cloning spans or lines.
+pub(crate) fn render_line_to_buffer(
+    line: &Line<'_>,
+    area: Rect,
+    buf: &mut Buffer,
+    base_style: Style,
+) {
+    let area = area.intersection(buf.area);
+    if area.is_empty() || area.height == 0 {
+        return;
+    }
+    let max_width = area.width as usize;
+    let mut x = area.x;
+    let limit = area.right();
+    for span in &line.spans {
+        let style = base_style.patch(span.style);
+        x = render_span_graphemes(&span.content, x, area.y, limit, max_width, buf, style);
+        if x >= limit {
+            break;
+        }
+    }
+}
+
+fn render_span_graphemes(
+    content: &str,
+    mut x: u16,
+    y: u16,
+    limit: u16,
+    max_width: usize,
+    buf: &mut Buffer,
+    style: Style,
+) -> u16 {
+    for grapheme in content.graphemes(true) {
+        if grapheme == "\n" {
+            continue;
+        }
+        let width = grapheme.width();
+        if width == 0 {
+            continue;
+        }
+        if width > max_width {
+            continue;
+        }
+        let next_x = x.saturating_add(width as u16);
+        if next_x > limit {
+            break;
+        }
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_symbol(grapheme).set_style(style);
+        }
+        x = next_x;
+    }
+    x
+}
+
+fn render_cached_spinner(area: Rect, buf: &mut Buffer, tick: u64, theme: &Theme) {
+    let area = area.intersection(buf.area);
+    if area.is_empty() {
+        return;
+    }
+    let style = theme.base();
+    buf.set_style(area, style);
+    if area.width >= 2 {
+        let mute = style.patch(theme.mute());
+        for x in area.x..area.x + 2 {
+            if let Some(cell) = buf.cell_mut((x, area.y)) {
+                cell.set_symbol(" ").set_style(mute);
+            }
+        }
+    }
+    if area.width >= 3 {
+        let mut symbol = [0u8; 4];
+        let symbol = spinner(tick).encode_utf8(&mut symbol);
+        if let Some(cell) = buf.cell_mut((area.x + 2, area.y)) {
+            cell.set_symbol(symbol)
+                .set_style(style.patch(theme.rose_bold()));
+        }
     }
 }
 
@@ -328,17 +735,15 @@ fn render_transcript_scrollbar(
         theme.fg(theme.text_dim)
     };
     let track_style = theme.fg(theme.hairline);
+    let buffer = frame.buffer_mut();
     for row in 0..height {
+        let y = area.y + row as u16;
         let is_thumb = row >= thumb_start && row < thumb_start + thumb_len;
-        let (glyph, style) = if is_thumb {
-            ("┃", thumb_style)
-        } else {
-            ("│", track_style)
-        };
-        frame.render_widget(
-            Paragraph::new(glyph).style(style),
-            Rect::new(bar_x, area.y + row as u16, 1, 1),
-        );
+        let style = if is_thumb { thumb_style } else { track_style };
+        if let Some(cell) = buffer.cell_mut((bar_x, y)) {
+            cell.set_symbol(if is_thumb { "┃" } else { "│" });
+            cell.set_style(style);
+        }
     }
     if clamped_scroll > 0 && area.width >= 20 {
         let badge = format!(" ↓ {clamped_scroll}L ");
@@ -377,6 +782,15 @@ struct RevealEntry {
 impl RevealEntry {
     fn new(started: Instant, visible_base: usize, block: &AssistantBlock) -> Self {
         let total = block_grapheme_count(block);
+        Self::from_count(started, visible_base, total, block)
+    }
+
+    fn from_count(
+        started: Instant,
+        visible_base: usize,
+        total: usize,
+        block: &AssistantBlock,
+    ) -> Self {
         Self {
             started,
             visible_base: visible_base.min(total),
@@ -401,6 +815,13 @@ pub(crate) struct RevealState {
     seen: HashSet<String>,
     baseline_pending: bool,
     reduced_motion_baseline: bool,
+    blocks_len: usize,
+    first_block_key: String,
+    first_block_live: bool,
+    last_block_key: String,
+    last_block_text_len: usize,
+    last_block_live: bool,
+    last_block_empty: bool,
 }
 
 impl Default for RevealState {
@@ -411,6 +832,13 @@ impl Default for RevealState {
             seen: HashSet::new(),
             baseline_pending: false,
             reduced_motion_baseline: false,
+            blocks_len: 0,
+            first_block_key: String::new(),
+            first_block_live: false,
+            last_block_key: String::new(),
+            last_block_text_len: 0,
+            last_block_live: false,
+            last_block_empty: true,
         }
     }
 }
@@ -439,6 +867,13 @@ impl RevealState {
         self.session_id = session_id.to_owned();
         self.baseline_pending = true;
         self.reduced_motion_baseline = false;
+        self.blocks_len = 0;
+        self.first_block_key.clear();
+        self.first_block_live = false;
+        self.last_block_key.clear();
+        self.last_block_text_len = 0;
+        self.last_block_live = false;
+        self.last_block_empty = true;
     }
 
     #[cfg(test)]
@@ -465,7 +900,7 @@ impl RevealState {
         }
         blocks
             .iter()
-            .map(|block| self.visible_count(block, now))
+            .map(|block| self.visible_count_for(block, now))
             .collect()
     }
 
@@ -490,12 +925,12 @@ impl RevealState {
         if self.session_id != session_id {
             self.reset_at(session_id, now);
         }
+        let snapshot = block_snapshot(blocks);
         if reduce_motion {
             self.entries.clear();
-            self.seen
-                .extend(blocks.iter().map(|block| block.key.clone()));
             self.baseline_pending = false;
             self.reduced_motion_baseline = true;
+            self.record_snapshot(&snapshot);
             return;
         }
         if self.reduced_motion_baseline {
@@ -506,30 +941,55 @@ impl RevealState {
             for block in blocks.iter().filter(|block| block.live) {
                 let total = block_grapheme_count(block);
                 if total > 0 {
-                    self.entries
-                        .insert(block.key.clone(), RevealEntry::new(now, total, block));
+                    self.entries.insert(
+                        block.key.clone(),
+                        RevealEntry::from_count(now, total, total, block),
+                    );
                 }
             }
             self.baseline_pending = false;
+            self.record_snapshot(&snapshot);
             return;
         }
         if self.baseline_pending {
             self.baseline_pending = false;
             self.seed_baseline(blocks, now);
+            self.record_snapshot(&snapshot);
             return;
         }
 
-        let active_live_keys: HashSet<&str> = blocks
-            .iter()
-            .filter(|block| block.live)
-            .map(|block| block.key.as_str())
-            .collect();
+        if !snapshot.changed(self) {
+            return;
+        }
+
+        let last_changed_index = if snapshot.changed_prefix(self) || blocks.len() < self.blocks_len
+        {
+            0
+        } else if blocks.len() > self.blocks_len {
+            self.blocks_len
+        } else {
+            blocks.len().saturating_sub(1)
+        };
+        let needs_lookup = blocks[last_changed_index..].iter().any(|block| {
+            !block.live && !self.entries.contains_key(&block.key) && !self.seen.contains(&block.key)
+        });
+        let active_live_keys: HashSet<&str> = if needs_lookup {
+            blocks
+                .iter()
+                .filter(|block| block.live)
+                .map(|block| block.key.as_str())
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
         // Completed blocks keep reveal progress from a matching live block, even
         // when the completion event assigns a new stable key.
-        for block in blocks.iter().filter(|block| !block.live) {
-            let total = block_grapheme_count(block);
-            if total == 0 {
+        for block in blocks[last_changed_index..]
+            .iter()
+            .filter(|block| !block.live)
+        {
+            if block.text.is_empty() {
                 self.entries.remove(&block.key);
                 self.seen.insert(block.key.clone());
                 continue;
@@ -563,40 +1023,50 @@ impl RevealState {
             }
         }
 
-        for block in blocks.iter().filter(|block| block.live) {
-            let total = block_grapheme_count(block);
-            if total == 0 {
+        for block in blocks[last_changed_index..]
+            .iter()
+            .filter(|block| block.live)
+        {
+            if block.text.is_empty() {
                 self.seen.insert(block.key.clone());
                 self.entries
-                    .insert(block.key.clone(), RevealEntry::new(now, 0, block));
+                    .insert(block.key.clone(), RevealEntry::from_count(now, 0, 0, block));
                 continue;
             }
             if self.seen.insert(block.key.clone()) {
-                self.entries
-                    .entry(block.key.clone())
-                    .or_insert_with(|| RevealEntry::new(now, 0, block));
-                if let Some(entry) = self.entries.get_mut(&block.key) {
-                    update_entry(entry, block, now, true);
+                match self.entries.entry(block.key.clone()) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(RevealEntry::new(now, 0, block));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        update_entry(slot.get_mut(), block, now, true);
+                    }
                 }
             } else {
                 // A previously seen live block may have been fully revealed
                 // and dropped from `entries`; recreate it at the current
                 // visible prefix so subsequent deltas continue smoothly.
-                let mut entry = self
-                    .entries
-                    .remove(&block.key)
-                    .unwrap_or_else(|| RevealEntry::new(now, total.saturating_sub(1), block));
+                let mut entry = self.entries.remove(&block.key).unwrap_or_else(|| {
+                    let total = block.text.graphemes(true).count();
+                    RevealEntry::from_count(now, total.saturating_sub(1), total, block)
+                });
                 update_entry(&mut entry, block, now, true);
                 self.entries.insert(block.key.clone(), entry);
             }
         }
 
         self.entries.retain(|key, entry| {
-            let Some(block) = blocks.iter().find(|block| &block.key == key) else {
+            if entry.live {
+                return blocks.iter().any(|block| block.live && &block.key == key);
+            }
+            if blocks
+                .iter()
+                .rev()
+                .find(|block| &block.key == key)
+                .is_none()
+            {
+                self.seen.remove(key);
                 return false;
-            };
-            if block.live {
-                return true;
             }
             if entry.target(now) >= entry.total {
                 self.seen.insert(key.clone());
@@ -604,12 +1074,25 @@ impl RevealState {
             }
             true
         });
+        self.record_snapshot(&snapshot);
+    }
+
+    fn record_snapshot(&mut self, snapshot: &BlockSnapshot) {
+        self.blocks_len = snapshot.len;
+        self.first_block_key.clear();
+        self.first_block_key.push_str(snapshot.first_key);
+        self.first_block_live = snapshot.first_live;
+        self.last_block_key.clear();
+        self.last_block_key.push_str(snapshot.last_key);
+        self.last_block_text_len = snapshot.last_text_len;
+        self.last_block_live = snapshot.last_live;
+        self.last_block_empty = snapshot.last_empty;
     }
 
     fn seed_baseline(&mut self, blocks: &[AssistantBlock], now: Instant) {
         for block in blocks {
             self.seen.insert(block.key.clone());
-            if block.live && block_grapheme_count(block) > 0 {
+            if block.live && !block.text.is_empty() {
                 self.entries
                     .insert(block.key.clone(), RevealEntry::new(now, 0, block));
             }
@@ -650,33 +1133,35 @@ impl RevealState {
         self.seen.clear();
         self.baseline_pending = false;
         self.reduced_motion_baseline = reduce_motion;
+        let snapshot = block_snapshot(blocks);
         for block in blocks {
             self.seen.insert(block.key.clone());
             if !reduce_motion
                 && block.live
                 && let Some(started) = live_started
-                && block_grapheme_count(block) > 0
+                && !block.text.is_empty()
             {
                 self.entries
                     .insert(block.key.clone(), RevealEntry::new(started, 0, block));
             }
         }
+        self.record_snapshot(&snapshot);
     }
 
     pub(crate) fn reveal_active_for(&self, session_id: &str, now: Instant) -> bool {
         self.session_id == session_id && self.reveal_active(now)
     }
 
-    fn visible_count(&self, block: &AssistantBlock, now: Instant) -> Option<usize> {
-        let total = block_grapheme_count(block);
-        if total == 0 {
+    pub(crate) fn visible_count_for(&self, block: &AssistantBlock, now: Instant) -> Option<usize> {
+        let Some(entry) = self.entries.get(&block.key) else {
+            return (block.live && !block.text.is_empty() && !self.seen.contains(&block.key))
+                .then_some(0);
+        };
+        if entry.total == 0 {
             return None;
         }
-        let Some(entry) = self.entries.get(&block.key) else {
-            return (block.live && !self.seen.contains(&block.key)).then_some(0);
-        };
-        let visible = entry.target(now).min(total);
-        (visible < total).then_some(visible)
+        let visible = entry.target(now).min(entry.total);
+        (visible < entry.total).then_some(visible)
     }
 
     #[cfg(test)]
@@ -695,14 +1180,12 @@ impl RevealState {
 }
 
 fn update_entry(entry: &mut RevealEntry, block: &AssistantBlock, now: Instant, live: bool) {
-    let total = block_grapheme_count(block);
     if block.text == entry.text {
-        entry.total = total;
         entry.live = live;
-        entry.visible_base = entry.visible_base.min(total);
         return;
     }
     if block.text.starts_with(&entry.text) {
+        let total = entry.total + block.text[entry.text.len()..].graphemes(true).count();
         let was_caught_up = entry.target(now) >= entry.total;
         if was_caught_up {
             entry.started = now;
@@ -713,11 +1196,14 @@ fn update_entry(entry: &mut RevealEntry, block: &AssistantBlock, now: Instant, l
         entry.live = live;
         entry.visible_base = entry.visible_base.min(total);
     } else if entry.text.starts_with(&block.text) {
+        let total = entry.text[block.text.len()..].graphemes(true).count();
+        let total = entry.total.saturating_sub(total);
         entry.text.clone_from(&block.text);
         entry.total = total;
         entry.live = live;
         entry.visible_base = entry.visible_base.min(total);
     } else {
+        let total = block.text.graphemes(true).count();
         entry.started = now;
         entry.visible_base = 0;
         entry.total = total;
@@ -727,22 +1213,86 @@ fn update_entry(entry: &mut RevealEntry, block: &AssistantBlock, now: Instant, l
 }
 
 fn block_grapheme_count(block: &AssistantBlock) -> usize {
-    block.text.graphemes(true).count()
+    block.grapheme_count
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BlockSnapshot<'a> {
+    len: usize,
+    first_key: &'a str,
+    first_live: bool,
+    last_key: &'a str,
+    last_live: bool,
+    last_empty: bool,
+    last_text_len: usize,
+}
+
+impl BlockSnapshot<'_> {
+    fn changed(&self, state: &RevealState) -> bool {
+        state.blocks_len != self.len
+            || state.first_block_key != self.first_key
+            || state.first_block_live != self.first_live
+            || state.last_block_key != self.last_key
+            || state.last_block_live != self.last_live
+            || state.last_block_text_len != self.last_text_len
+            || state.last_block_empty != self.last_empty
+    }
+
+    fn changed_prefix(&self, state: &RevealState) -> bool {
+        state.first_block_key != self.first_key || state.first_block_live != self.first_live
+    }
+}
+
+fn block_snapshot(blocks: &[AssistantBlock]) -> BlockSnapshot<'_> {
+    let first = blocks.first();
+    let last = blocks.last();
+    BlockSnapshot {
+        len: blocks.len(),
+        first_key: first.map_or("", |block| block.key.as_str()),
+        first_live: first.is_some_and(|block| block.live),
+        last_key: last.map_or("", |block| block.key.as_str()),
+        last_live: last.is_some_and(|block| block.live),
+        last_empty: last.is_none_or(|block| block.text.is_empty()),
+        last_text_len: last.map_or(0, |block| block.text.len()),
+    }
 }
 
 fn text_prefix_compatible(left: &str, right: &str) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
-fn body_span(line: &Line<'static>) -> String {
-    line.spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect()
+fn scan_body_graphemes(
+    line: &Line<'static>,
+    body_column: usize,
+    visit: impl FnMut(&str, usize),
+) -> usize {
+    if line.spans.len() == 1 {
+        return scan_body_graphemes_str(&line.spans[0].content, body_column, visit);
+    }
+    let capacity: usize = line.spans.iter().map(|span| span.content.len()).sum();
+    let mut joined = String::with_capacity(capacity);
+    for span in &line.spans {
+        joined.push_str(&span.content);
+    }
+    scan_body_graphemes_str(&joined, body_column, visit)
 }
 
-fn count_body_graphemes(units: &[(String, usize)]) -> usize {
-    units.iter().filter(|(_, width)| *width > 0).count()
+fn scan_body_graphemes_str(
+    text: &str,
+    body_column: usize,
+    mut visit: impl FnMut(&str, usize),
+) -> usize {
+    let mut column = 0usize;
+    let mut body_count = 0usize;
+    for grapheme in text.graphemes(true) {
+        let width = grapheme.width();
+        if column >= body_column || column + width > body_column {
+            visit(grapheme, width);
+            body_count += usize::from(width > 0);
+        }
+        column += width;
+    }
+    body_count
 }
 
 #[derive(Clone, Debug)]
@@ -754,14 +1304,20 @@ pub(crate) struct AssistantBlock {
     pub(crate) key: String,
     pub(crate) live: bool,
     pub(crate) body_column: usize,
+    pub(crate) grapheme_count: usize,
 }
 
 fn conceal_line(line: &mut Line<'static>, body_column: usize, visible: &mut usize) {
     let mut column = 0usize;
-    let mut rebuilt = Vec::new();
-    for span in &line.spans {
-        let mut next = String::new();
-        for grapheme in span.content.graphemes(true) {
+    for span in &mut line.spans {
+        let span_width = span.width();
+        if column <= body_column && column.saturating_add(span_width) <= body_column {
+            column = column.saturating_add(span_width);
+            continue;
+        }
+        let old = std::mem::replace(&mut span.content, std::borrow::Cow::Borrowed(""));
+        let mut next = String::with_capacity(old.len());
+        for grapheme in old.graphemes(true) {
             let width = grapheme.width();
             if column >= body_column {
                 if width == 0 {
@@ -772,7 +1328,9 @@ fn conceal_line(line: &mut Line<'static>, body_column: usize, visible: &mut usiz
                     next.push_str(grapheme);
                     *visible -= 1;
                 } else {
-                    next.push_str(&" ".repeat(width));
+                    for _ in 0..width {
+                        next.push(' ');
+                    }
                 }
             } else if column + width <= body_column {
                 next.push_str(grapheme);
@@ -785,14 +1343,15 @@ fn conceal_line(line: &mut Line<'static>, body_column: usize, visible: &mut usiz
                     next.push_str(grapheme);
                     *visible -= 1;
                 } else {
-                    next.push_str(&" ".repeat(width));
+                    for _ in 0..width {
+                        next.push(' ');
+                    }
                 }
             }
             column += width;
         }
-        rebuilt.push(Span::styled(next, span.style));
+        span.content = std::borrow::Cow::Owned(next);
     }
-    line.spans = rebuilt;
 }
 
 pub(crate) fn conceal_line_consume(
@@ -801,28 +1360,17 @@ pub(crate) fn conceal_line_consume(
     visible_graphemes: usize,
 ) -> usize {
     let available = line_body_grapheme_count(line, body_column);
-    let consumed = available.min(visible_graphemes);
+    if visible_graphemes >= available {
+        return available;
+    }
+    let consumed = visible_graphemes;
     let mut remaining = visible_graphemes;
     conceal_line(line, body_column, &mut remaining);
     consumed
 }
 
-fn line_body_units(line: &Line<'static>, body_column: usize) -> Vec<(String, usize)> {
-    let text = body_span(line);
-    let mut column = 0usize;
-    let mut units = Vec::new();
-    for grapheme in text.graphemes(true) {
-        let width = grapheme.width();
-        if column >= body_column || column + width > body_column {
-            units.push((grapheme.to_owned(), width));
-        }
-        column += width;
-    }
-    units
-}
-
 fn line_body_grapheme_count(line: &Line<'static>, body_column: usize) -> usize {
-    count_body_graphemes(&line_body_units(line, body_column))
+    scan_body_graphemes(line, body_column, |_, _| {})
 }
 
 pub(crate) fn line_visible_graphemes(line: &Line<'static>, body_column: usize) -> usize {
@@ -1284,6 +1832,7 @@ pub(super) fn transcript_lines(
                     body_start_line: assistant_body_start_line(start_line, message_roles),
                     end_line: out.len(),
                     text: text.clone(),
+                    grapheme_count: text.graphemes(true).count(),
                     key: format!("assistant:{event_id}"),
                     live: false,
                     body_column: assistant_body_column(width),
@@ -1367,11 +1916,12 @@ pub(super) fn transcript_lines(
             }
             TranscriptItem::Ui { document, event_id } => {
                 let start_line = out.len();
+                let text = blora_ui_protocol::plain_text(document);
                 push_block(
                     &mut out,
                     "Blora",
                     theme.sage,
-                    &blora_ui_protocol::plain_text(document),
+                    &text,
                     width,
                     needle.as_deref(),
                     message_roles,
@@ -1381,7 +1931,8 @@ pub(super) fn transcript_lines(
                     start_line,
                     body_start_line: assistant_body_start_line(start_line, message_roles),
                     end_line: out.len(),
-                    text: blora_ui_protocol::plain_text(document),
+                    grapheme_count: text.graphemes(true).count(),
+                    text,
                     key: format!("ui:{event_id}"),
                     live: false,
                     body_column: assistant_body_column(width),
@@ -1450,6 +2001,7 @@ pub(super) fn transcript_lines(
                 body_start_line: assistant_body_start_line(start_line, message_roles),
                 end_line: out.len(),
                 text: live.to_owned(),
+                grapheme_count: live.graphemes(true).count(),
                 key: format!("live:{session_key}"),
                 live: true,
                 body_column: assistant_body_column(width),
@@ -1632,6 +2184,11 @@ pub(crate) fn transcript_window(
     visible
 }
 
+pub(crate) fn window_bounds(total: usize, height: usize, scroll: usize) -> (usize, usize) {
+    let start = window_start(total, height, scroll);
+    (start, (start + height).min(total))
+}
+
 /// Plain text for rendered transcript rows, in the exact wrapped shape the
 /// screen shows. Drag-selection copy builds its rows from these lines so a
 /// wrapped `run failed: …` request error copies in full.
@@ -1670,6 +2227,29 @@ fn push_block(
     ));
 }
 
+fn push_block_incremental(
+    out: &mut Vec<Line<'static>>,
+    state: &mut crate::markdown::RenderState,
+    role: &str,
+    accent: ratatui::style::Color,
+    text: &str,
+    width: usize,
+    needle: Option<&str>,
+    message_roles: bool,
+    theme: &Theme,
+) {
+    out.extend(role_block_lines_with_state(
+        role,
+        accent,
+        text,
+        width,
+        needle,
+        message_roles,
+        theme,
+        Some(state),
+    ));
+}
+
 /// Column where a tool-summary chip's text starts (after `▐✓ `).
 pub(super) const TOOL_SUMMARY_TEXT_OFFSET: u16 = 3;
 
@@ -1687,7 +2267,35 @@ pub(crate) fn role_block_lines(
     message_roles: bool,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
+    role_block_lines_with_state(
+        role,
+        accent,
+        text,
+        width,
+        needle,
+        message_roles,
+        theme,
+        None,
+    )
+}
+
+fn role_block_lines_with_state(
+    role: &str,
+    accent: ratatui::style::Color,
+    text: &str,
+    width: usize,
+    needle: Option<&str>,
+    message_roles: bool,
+    theme: &Theme,
+    mut state: Option<&mut crate::markdown::RenderState>,
+) -> Vec<Line<'static>> {
     let user = accent == theme.rose;
+    let mut render_markdown = |text: &str, width: usize| {
+        state.as_deref_mut().map_or_else(
+            || crate::markdown::render(text, width, needle, theme),
+            |state| crate::markdown::render_incremental(text, width, needle, theme, state),
+        )
+    };
     if user {
         let tint = crate::settings::user_message_tint();
         let bg = tint.then(|| theme.user_message_bg());
@@ -1722,12 +2330,12 @@ pub(crate) fn role_block_lines(
                 ),
             ]));
             if width < 16 {
-                let rendered = crate::markdown::render(text, width.max(8), needle, theme);
+                let rendered = render_markdown(text, width.max(8));
                 lines.extend(rendered.into_iter().map(|l| finish_line(l.spans)));
                 return lines;
             }
             let body_width = width.saturating_sub(4).max(8);
-            let rendered = crate::markdown::render(text, body_width, needle, theme);
+            let rendered = render_markdown(text, body_width);
             let rail = theme.fg(theme.accent);
             for line in rendered {
                 let mut spans = vec![Span::styled("│ ", rail)];
@@ -1738,7 +2346,7 @@ pub(crate) fn role_block_lines(
         }
 
         let body_width = width.saturating_sub(2).max(8);
-        let rendered = crate::markdown::render(text, body_width, needle, theme);
+        let rendered = render_markdown(text, body_width);
         let prompt_style = theme.fg(theme.accent).add_modifier(Modifier::BOLD);
         for (idx, line) in rendered.into_iter().enumerate() {
             let mut spans = Vec::new();
@@ -1771,12 +2379,12 @@ pub(crate) fn role_block_lines(
         ]));
     }
     if width < 16 {
-        let rendered = crate::markdown::render(text, width.max(8), needle, theme);
+        let rendered = render_markdown(text, width.max(8));
         lines.extend(rendered);
         return lines;
     }
     let body_width = width.saturating_sub(4).max(8);
-    let rendered = crate::markdown::render(text, body_width, needle, theme);
+    let rendered = render_markdown(text, body_width);
     let rail = theme.fg(theme.hairline);
     for line in rendered {
         let mut spans = vec![Span::styled("│ ", rail)];
@@ -1784,6 +2392,28 @@ pub(crate) fn role_block_lines(
         lines.push(Line::from(spans));
     }
     lines
+}
+
+pub(crate) fn role_block_lines_incremental(
+    role: &str,
+    accent: ratatui::style::Color,
+    text: &str,
+    width: usize,
+    needle: Option<&str>,
+    message_roles: bool,
+    theme: &Theme,
+    state: &mut crate::markdown::RenderState,
+) -> Vec<Line<'static>> {
+    role_block_lines_with_state(
+        role,
+        accent,
+        text,
+        width,
+        needle,
+        message_roles,
+        theme,
+        Some(state),
+    )
 }
 
 /// Body column used by `role_block_lines` for an assistant block.
@@ -1893,6 +2523,7 @@ mod tests {
             body_start_line: 1,
             end_line: 2,
             text: "abcd".to_owned(),
+            grapheme_count: 4,
             key: "live:ses".to_owned(),
             live: true,
             body_column: 2,
@@ -1923,6 +2554,7 @@ mod tests {
             body_start_line: 1,
             end_line: 2,
             text: "abcd".to_owned(),
+            grapheme_count: 4,
             key: "live:ses".to_owned(),
             live: true,
             body_column: 2,
@@ -1945,6 +2577,7 @@ mod tests {
             body_start_line: 1,
             end_line: 2,
             text: "abcd".to_owned(),
+            grapheme_count: 4,
             key: "live:ses".to_owned(),
             live: true,
             body_column: 2,
@@ -1975,6 +2608,7 @@ mod tests {
             body_start_line: 1,
             end_line: 2,
             text: "abcd".to_owned(),
+            grapheme_count: 4,
             key: "live:ses".to_owned(),
             live: true,
             body_column: 2,
@@ -2011,6 +2645,7 @@ mod tests {
             body_start_line: 1,
             end_line: 2,
             text: "hello".to_owned(),
+            grapheme_count: 5,
             key: "live:daemon:1".to_owned(),
             live: true,
             body_column: 2,
@@ -2039,6 +2674,7 @@ mod tests {
             body_start_line: 1,
             end_line: 2,
             text: "abcd".to_owned(),
+            grapheme_count: 4,
             key: "live:ses".to_owned(),
             live: true,
             body_column: 2,
@@ -2069,6 +2705,7 @@ mod tests {
             body_start_line: 1,
             end_line: 2,
             text: "abcd".to_owned(),
+            grapheme_count: 4,
             key: "live:ses".to_owned(),
             live: true,
             body_column: 2,
@@ -2093,6 +2730,7 @@ mod tests {
             body_start_line: 1,
             end_line: 2,
             text: "history".to_owned(),
+            grapheme_count: 7,
             key: "assistant:history".to_owned(),
             live: false,
             body_column: 2,

@@ -906,7 +906,7 @@ pub(super) fn apply_settings(
         );
     }
     let Some((key, value)) = args.split_once('=') else {
-        return SlashOutcome::Status("用法：/settings [theme=珊瑚|scheme=dark|permission=default|auto-approve=on|hide-tools=on|message-roles=off|reduce-motion=on|provider=名称|model=名称]".to_owned());
+        return SlashOutcome::Status("用法：/settings [theme=珊瑚|scheme=dark|permission=auto|auto-approve=on|hide-tools=on|message-roles=off|reduce-motion=on|provider=名称|model=名称]".to_owned());
     };
     let key = key.trim().to_ascii_lowercase();
     let value = value.trim();

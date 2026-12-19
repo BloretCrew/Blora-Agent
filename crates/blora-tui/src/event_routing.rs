@@ -38,6 +38,7 @@ pub(super) struct EarlyRouteContext<'a> {
     pub drawer_animation: &'a mut interaction_state::DrawerAnimation,
     pub hits: &'a view::HitMap,
     pub projection: Option<&'a blora_session::SessionProjection>,
+    pub approvals_dirty: &'a mut bool,
 }
 
 pub(super) fn dispatch_early(context: EarlyRouteContext<'_>) -> EarlyRoute {
@@ -91,7 +92,7 @@ pub(super) fn dispatch_early(context: EarlyRouteContext<'_>) -> EarlyRoute {
         return EarlyRoute::Consumed;
     }
 
-    if input_routing::resolve_quick_approval(
+    let (approval_consumed, approval_dirty) = input_routing::resolve_quick_approval_with_dirty(
         context.runtime,
         context.event,
         context.routing.top_dialog,
@@ -99,7 +100,9 @@ pub(super) fn dispatch_early(context: EarlyRouteContext<'_>) -> EarlyRoute {
         context.pending,
         context.right_panel,
         context.input,
-    ) {
+    );
+    *context.approvals_dirty |= approval_dirty;
+    if approval_consumed {
         return EarlyRoute::Consumed;
     }
 
@@ -254,6 +257,7 @@ mod tests {
             drawer_animation: &mut interaction_state::DrawerAnimation::default(),
             hits: &view::HitMap::default(),
             projection: None,
+            approvals_dirty: &mut false,
         });
         assert!(matches!(routed, EarlyRoute::Consumed));
         assert!(input.is_empty());

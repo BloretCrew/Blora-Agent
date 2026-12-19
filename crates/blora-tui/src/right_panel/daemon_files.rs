@@ -25,7 +25,7 @@ impl RightPanel {
             self.tabs.push(Tab::Files);
         }
         self.active = Tab::Files;
-        self.editor_focus = true;
+        self.editor_focus = false;
         self.focused = true;
         true
     }
@@ -123,6 +123,9 @@ impl RightPanel {
         }
         if key.code == KeyCode::F(6) && self.files.preview_path.is_some() {
             return Some(File::Browse(self.files.directory.clone()));
+        }
+        if key.code == KeyCode::BackTab {
+            return None;
         }
         if self.files.preview_path.is_some() {
             return None;

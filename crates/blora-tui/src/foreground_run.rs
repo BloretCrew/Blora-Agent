@@ -8,6 +8,7 @@ use std::thread;
 pub(super) struct ForegroundRun<'scope> {
     retry: Option<(SessionId, blora_runtime::RunOptions)>,
     job: Option<thread::ScopedJoinHandle<'scope, Result<RunId>>>,
+    wake: Option<crate::event_pump::WakeSender>,
 }
 
 pub(super) enum SubmitSource {
@@ -76,6 +77,10 @@ pub(super) fn commit_submit_outcome(
 }
 
 impl<'scope> ForegroundRun<'scope> {
+    pub(super) fn set_wake(&mut self, wake: crate::event_pump::WakeSender) {
+        self.wake = Some(wake);
+    }
+
     pub(super) fn running(&self) -> bool {
         self.job.is_some()
     }
@@ -114,14 +119,21 @@ impl<'scope> ForegroundRun<'scope> {
         }
         self.retry = Some((session.clone(), options.clone()));
         let cancel = cancel.clone();
+        let wake = self.wake.clone();
         self.job = Some(scope.spawn(move || {
-            runtime.run_pending_inputs(&session, &cancel, &options)?;
-            runtime
-                .show_session(&session)?
-                .runs
-                .last()
-                .map(|run| run.id.clone())
-                .ok_or_else(|| blora_types::BloraError::Other("队列为空".into()))
+            let result = (|| {
+                runtime.run_pending_inputs(&session, &cancel, &options)?;
+                runtime
+                    .show_session(&session)?
+                    .runs
+                    .last()
+                    .map(|run| run.id.clone())
+                    .ok_or_else(|| blora_types::BloraError::Other("队列为空".into()))
+            })();
+            if let Some(wake) = wake {
+                wake.notify();
+            }
+            result
         }));
         *status = "正在处理排队消息".into();
     }
@@ -196,10 +208,14 @@ impl<'scope> ForegroundRun<'scope> {
                 self.wake(session, options.clone());
                 let cancel = cancel.clone();
                 let session = session.clone();
-                self.job =
-                    Some(scope.spawn(move || {
-                        runtime.run_foreground(&session, &prompt, &cancel, &options)
-                    }));
+                let wake = self.wake.clone();
+                self.job = Some(scope.spawn(move || {
+                    let result = runtime.run_foreground(&session, &prompt, &cancel, &options);
+                    if let Some(wake) = wake {
+                        wake.notify();
+                    }
+                    result
+                }));
                 SubmitOutcome::Started
             }
             MainInputSubmitAction::Ignore | MainInputSubmitAction::MissingSession => {
@@ -300,6 +316,7 @@ mod tests {
                     let _ = receiver.recv();
                     Ok(RunId::generate())
                 })),
+                wake: None,
             };
             let mut cancel = CancelToken::new();
             let mut status = "running…".to_owned();

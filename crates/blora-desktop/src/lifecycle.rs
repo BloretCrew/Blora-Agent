@@ -904,18 +904,22 @@ fn ensure_no_foreign_launcher(bin_dir: &Path) -> Result<(), InstallError> {
     } else {
         bin_dir.join(BIN_NAME)
     };
-    if !target.exists() {
-        return Ok(());
+    let metadata = match fs::symlink_metadata(&target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(InstallError::UnknownLauncher);
     }
-    match fs::read(&target) {
-        Ok(bytes)
-            if bytes
-                .windows(b"blora launcher v1".len())
-                .any(|window| window == b"blora launcher v1") =>
-        {
-            Ok(())
-        }
-        _ => Err(InstallError::UnknownLauncher),
+    let bytes = fs::read(&target)?;
+    if bytes
+        .windows(b"blora launcher v1".len())
+        .any(|window| window == b"blora launcher v1")
+    {
+        Ok(())
+    } else {
+        Err(InstallError::UnknownLauncher)
     }
 }
 
@@ -1053,6 +1057,10 @@ mod tests {
             self.calls.borrow().iter().any(|(program, args)| {
                 program.contains(needle) || args.iter().any(|arg| arg.contains(needle))
             })
+        }
+
+        fn clear(&self) {
+            self.calls.borrow_mut().clear();
         }
     }
 
@@ -1192,6 +1200,62 @@ mod tests {
         }
     }
 
+    fn service_path(paths: &InstallPaths) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        return service::systemd_path(&paths.user_home);
+        #[cfg(target_os = "macos")]
+        return service::launch_agent_path(&paths.user_home);
+        #[cfg(target_os = "windows")]
+        return service::windows_task_path(&paths.user_home);
+        #[allow(unreachable_code)]
+        unreachable!("unsupported test platform")
+    }
+
+    fn expected_service_definition(paths: &InstallPaths, version: &str) -> String {
+        let executable = installed_blora(&paths.install_root, version);
+        #[cfg(target_os = "linux")]
+        return service::systemd_user_unit(&executable, &paths.home);
+        #[cfg(target_os = "macos")]
+        return service::launch_agent(&executable, &paths.home);
+        #[cfg(target_os = "windows")]
+        return service::windows_login_task(&executable, &paths.home);
+        #[allow(unreachable_code)]
+        unreachable!("unsupported test platform")
+    }
+
+    fn install_failure() -> &'static str {
+        #[cfg(target_os = "linux")]
+        return "enable";
+        #[cfg(target_os = "macos")]
+        return "bootstrap";
+        #[cfg(target_os = "windows")]
+        return "/Create";
+        #[allow(unreachable_code)]
+        unreachable!("unsupported test platform")
+    }
+
+    fn start_failure() -> &'static str {
+        #[cfg(target_os = "linux")]
+        return "start";
+        #[cfg(target_os = "macos")]
+        return "kickstart";
+        #[cfg(target_os = "windows")]
+        return "/Run";
+        #[allow(unreachable_code)]
+        unreachable!("unsupported test platform")
+    }
+
+    fn start_command() -> &'static str {
+        #[cfg(target_os = "linux")]
+        return "start";
+        #[cfg(target_os = "macos")]
+        return "kickstart";
+        #[cfg(target_os = "windows")]
+        return "/Run";
+        #[allow(unreachable_code)]
+        unreachable!("unsupported test platform")
+    }
+
     #[test]
     fn install_stages_launchers_registers_service_and_commits() {
         let (_root, paths, source, runner, daemon) = fixture("v1");
@@ -1205,14 +1269,18 @@ mod tests {
                 .join(if is_windows() { "blora.cmd" } else { "blora" })
                 .is_file()
         );
-        assert!(runner.contains("enable"));
+        assert!(runner.contains(install_failure()));
+        assert_eq!(
+            fs::read_to_string(service_path(&paths)).unwrap(),
+            expected_service_definition(&paths, "v1")
+        );
         assert!(!paths.install_root.join(TRANSACTION).exists());
     }
 
     #[test]
     fn failed_install_removes_service_launcher_and_release_but_keeps_data() {
         let (_root, paths, source, runner, daemon) = fixture("v1");
-        runner.fail.borrow_mut().replace("enable".into());
+        runner.fail.borrow_mut().replace(install_failure().into());
         assert!(install(&source, &paths, &runner, &daemon, options()).is_err());
         assert!(!paths.install_root.exists());
         assert!(
@@ -1230,9 +1298,13 @@ mod tests {
         install(&source1, &paths, &runner, &daemon, options()).unwrap();
         let source2 = source1.parent().unwrap().join("source-v2");
         write_release(&source2, "v2");
-        runner.fail.borrow_mut().replace("start".into());
+        runner.fail.borrow_mut().replace(start_failure().into());
         assert!(update(&source2, &paths, &runner, &daemon, options()).is_err());
         assert_eq!(install::current(&paths.install_root).unwrap(), "v1");
+        assert_eq!(
+            fs::read_to_string(service_path(&paths)).unwrap(),
+            expected_service_definition(&paths, "v1")
+        );
         assert_eq!(
             fs::read(paths.home.join("state.sqlite")).unwrap(),
             b"old-state"
@@ -1249,7 +1321,27 @@ mod tests {
         write_release(&source2, "v2");
         update(&source2, &paths, &runner, &daemon, options()).unwrap();
         assert_eq!(install::current(&paths.install_root).unwrap(), "v2");
+        assert_eq!(
+            fs::read_to_string(service_path(&paths)).unwrap(),
+            expected_service_definition(&paths, "v2")
+        );
         assert!(!paths.install_root.join(TRANSACTION).exists());
+    }
+
+    #[test]
+    fn update_with_stopped_service_only_rewrites_service_definition() {
+        let (_root, paths, source1, runner, daemon) = fixture("v1");
+        install(&source1, &paths, &runner, &daemon, options()).unwrap();
+        *daemon.running.borrow_mut() = false;
+        let source2 = source1.parent().unwrap().join("source-v2");
+        write_release(&source2, "v2");
+        runner.clear();
+        update(&source2, &paths, &runner, &daemon, options()).unwrap();
+        assert_eq!(
+            fs::read_to_string(service_path(&paths)).unwrap(),
+            expected_service_definition(&paths, "v2")
+        );
+        assert!(!runner.contains(start_command()));
     }
 
     #[test]
@@ -1300,6 +1392,28 @@ mod tests {
         let version = rollback(&paths, &runner, &daemon, options()).unwrap();
         assert_eq!(version, "v1");
         assert_eq!(install::current(&paths.install_root).unwrap(), "v1");
+        assert_eq!(
+            fs::read_to_string(service_path(&paths)).unwrap(),
+            expected_service_definition(&paths, "v1")
+        );
+    }
+
+    #[test]
+    fn owned_launcher_is_accepted_and_tampered_launcher_is_rejected() {
+        let (_root, paths, source, _runner, _daemon) = fixture("v1");
+        install::stage(&paths.install_root, "v1", &source).unwrap();
+        install::activate(&paths.install_root, "v1").unwrap();
+        install::activate_launcher(&paths.install_root).unwrap();
+        install_launcher(&paths.install_root, &paths.bin_dir, BIN_NAME, is_windows()).unwrap();
+        assert!(ensure_no_foreign_launcher(&paths.bin_dir).is_ok());
+        let launcher = paths
+            .bin_dir
+            .join(if is_windows() { "blora.cmd" } else { "blora" });
+        fs::write(&launcher, b"#!/bin/sh\necho foreign\n").unwrap();
+        assert!(matches!(
+            ensure_no_foreign_launcher(&paths.bin_dir),
+            Err(InstallError::UnknownLauncher)
+        ));
     }
 
     #[test]

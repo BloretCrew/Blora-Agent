@@ -484,7 +484,12 @@ pub(super) fn next_main_permission_mode(
     key: &crossterm::event::KeyEvent,
     current: blora_policy::PermissionMode,
 ) -> Option<blora_policy::PermissionMode> {
-    (top_dialog.is_none() && key.code == KeyCode::BackTab).then(|| current.cycle())
+    (top_dialog.is_none()
+        && key.code == KeyCode::BackTab
+        && key
+            .modifiers
+            .contains(crossterm::event::KeyModifiers::SHIFT))
+    .then(|| current.cycle())
 }
 
 pub(super) fn resolve_quick_approval(
@@ -496,6 +501,27 @@ pub(super) fn resolve_quick_approval(
     right_panel: &right_panel::RightPanel,
     input: &str,
 ) -> bool {
+    resolve_quick_approval_with_dirty(
+        backend,
+        event,
+        top_dialog,
+        dialog_active,
+        pending,
+        right_panel,
+        input,
+    )
+    .0
+}
+
+pub(super) fn resolve_quick_approval_with_dirty(
+    backend: &dyn approval_backend::ApprovalBackend,
+    event: &Event,
+    top_dialog: Option<DialogId>,
+    dialog_active: bool,
+    pending: &[approval_backend::ApprovalSummary],
+    right_panel: &right_panel::RightPanel,
+    input: &str,
+) -> (bool, bool) {
     if top_dialog.is_some()
         || dialog_active
         || pending.is_empty()
@@ -505,20 +531,20 @@ pub(super) fn resolve_quick_approval(
             right_panel.focused || !input.is_empty()
         })
     {
-        return false;
+        return (false, false);
     }
     let Event::Key(key) = event else {
-        return false;
+        return (false, false);
     };
     if !key.modifiers.is_empty() || !matches!(key.code, KeyCode::Char('y' | 'n')) {
-        return false;
+        return (false, false);
     }
     let _ = approval_backend::ApprovalBackend::resolve_approval(
         backend,
         pending[0].id.as_str(),
         key.code == KeyCode::Char('y'),
     );
-    true
+    (true, true)
 }
 
 pub(super) fn quick_approval_action(key: KeyCode, input_empty: bool) -> Option<bool> {
@@ -1007,9 +1033,9 @@ mod tests {
         let key = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
         use blora_policy::PermissionMode::{Ask, Auto, AutoEdit, Plan, Yolo};
         for (current, expected) in [
-            (Ask, Plan),
             (Auto, AutoEdit),
             (AutoEdit, Ask),
+            (Ask, Plan),
             (Plan, Yolo),
             (Yolo, Auto),
         ] {
@@ -1029,6 +1055,11 @@ mod tests {
         let other = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
         assert_eq!(
             next_main_permission_mode(None, &other, blora_policy::PermissionMode::Ask),
+            None
+        );
+        let plain = KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(
+            next_main_permission_mode(None, &plain, blora_policy::PermissionMode::Ask),
             None
         );
     }

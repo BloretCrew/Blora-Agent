@@ -31,6 +31,7 @@ pub(crate) struct ContentAnimation {
     transitions: HashMap<usize, CellTransition>,
     target_heads: Vec<Option<usize>>,
     old_heads: Vec<Option<usize>>,
+    reduced_motion_baseline: bool,
 }
 
 impl ContentAnimation {
@@ -41,6 +42,7 @@ impl ContentAnimation {
         self.transitions.clear();
         self.target_heads.clear();
         self.old_heads.clear();
+        self.reduced_motion_baseline = false;
     }
 
     /// Blend a freshly rendered frame against the last raw render. A first
@@ -63,9 +65,22 @@ impl ContentAnimation {
         reduce_motion: bool,
     ) {
         if reduce_motion {
+            if self.area != Some(area)
+                || !self.reduced_motion_baseline
+                || self.raw.len() != buffer.content.len()
+            {
+                self.area = Some(area);
+                self.raw.clone_from(&buffer.content);
+                self.transitions.clear();
+                self.reduced_motion_baseline = true;
+            }
+            return;
+        }
+        if self.reduced_motion_baseline {
             self.area = Some(area);
             self.raw.clone_from(&buffer.content);
             self.transitions.clear();
+            self.reduced_motion_baseline = false;
             return;
         }
         self.advance(buffer, area, now);

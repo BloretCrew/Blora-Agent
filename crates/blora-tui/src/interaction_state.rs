@@ -163,7 +163,7 @@ mod frame_timing_tests {
     }
 
     #[test]
-    fn every_background_owner_keeps_polling_responsive() {
+    fn every_background_owner_keeps_low_frequency_polling() {
         let states = [
             EventPollState {
                 chat_running: true,

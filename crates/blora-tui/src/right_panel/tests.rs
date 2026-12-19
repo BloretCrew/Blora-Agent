@@ -541,6 +541,241 @@ fn request_permissions_login_queue_and_completion_are_session_scoped() {
     assert!(next.cancel.is_cancelled());
 }
 #[test]
+fn side_chat_inherited_yolo_requires_explicit_confirmation_before_dequeue() {
+    use blora_policy::PermissionMode::{Auto, Yolo};
+    let runtime = runtime();
+    let mut panel = RightPanel::default();
+    panel.open(Tab::Chat, &runtime, Path::new("/tmp"));
+    let chat = panel.chat.as_mut().unwrap();
+    chat.queue.push_back("blocked".into());
+    assert!(chat.set_permission(Yolo, Auto));
+    assert!(panel.request(Auto, "model", "scripted", None).is_none());
+    let chat = panel.chat.as_ref().unwrap();
+    assert_eq!(chat.queue.front().map(String::as_str), Some("blocked"));
+    assert!(!chat.running);
+    assert_eq!(chat.status, "需先显式确认侧聊全自动权限");
+    assert_eq!(panel.cancellations.len(), 0);
+
+    let chat = panel.chat.as_mut().unwrap();
+    assert!(chat.select_permission_explicit(Yolo, Auto));
+    assert!(chat.is_permission_confirmed(Yolo));
+    let request = panel.request(Auto, "model", "scripted", None).unwrap();
+    assert_eq!(request.prompt, "blocked");
+    assert_eq!(request.options.permission, Some(Yolo));
+}
+
+#[test]
+fn explicit_side_yolo_confirms_once_without_touching_main_or_preferences() {
+    use blora_policy::PermissionMode::{Auto, Yolo};
+    let runtime = runtime();
+    let mut panel = RightPanel::default();
+    panel.open(Tab::Chat, &runtime, Path::new("/tmp"));
+    panel.chat.as_mut().unwrap().set_permission(Yolo, Auto);
+    let side_id = panel.chat.as_ref().unwrap().id.clone();
+    panel.control_owner = ControlOwner::Side(side_id);
+    let mut stored = Vec::new();
+    struct RecordingPreferences(std::cell::RefCell<Vec<blora_policy::PermissionMode>>);
+    impl crate::display_preferences::DisplayPreferencesBackend for RecordingPreferences {
+        fn reduce_motion(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn set_reduce_motion(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn message_roles(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn set_message_roles(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_permission_mode(&self, mode: blora_policy::PermissionMode) -> Result<(), String> {
+            self.0.borrow_mut().push(mode);
+            Ok(())
+        }
+    }
+    let preferences = RecordingPreferences(std::cell::RefCell::new(stored));
+    let first = crate::traffic_controls::commit_side_mode(Yolo, Yolo, Auto, &mut panel);
+    assert!(first.contains("⚠"));
+    assert!(panel.chat.as_ref().unwrap().is_permission_confirmed(Yolo));
+    assert!(preferences.0.borrow().is_empty());
+    let second = crate::traffic_controls::commit_side_mode(Yolo, Yolo, Auto, &mut panel);
+    assert!(!second.contains("⚠"));
+    assert!(preferences.0.borrow().is_empty());
+    stored = preferences.0.borrow().clone();
+    assert!(stored.is_empty());
+}
+
+#[test]
+fn dialog_owner_stays_bound_until_its_target_disappears() {
+    use blora_policy::PermissionMode::{Ask, Yolo};
+
+    let runtime = runtime();
+    let mut panel = RightPanel::default();
+    panel.open(Tab::Chat, &runtime, Path::new("/tmp"));
+    let side_id = panel.chat.as_ref().unwrap().id.clone();
+    panel.focused = true;
+    panel.control_owner = ControlOwner::Main;
+
+    assert_eq!(
+        panel.sync_control_owner_for_dialog(Some(crate::dialogs::DialogId::Settings)),
+        ControlOwner::Main
+    );
+    assert_eq!(panel.control_owner, ControlOwner::Main);
+
+    panel.control_owner = ControlOwner::Side(side_id.clone());
+    panel.focused = false;
+    assert_eq!(
+        panel.sync_control_owner_for_dialog(Some(crate::dialogs::DialogId::Permission)),
+        ControlOwner::Side(side_id.clone())
+    );
+    assert_eq!(panel.control_owner, ControlOwner::Side(side_id.clone()));
+
+    panel.control_owner = ControlOwner::Side(SessionId::generate());
+    panel.focused = true;
+    assert_eq!(
+        panel.sync_control_owner_for_dialog(Some(crate::dialogs::DialogId::Permission)),
+        ControlOwner::Side(side_id.clone())
+    );
+    panel.close(Tab::Chat);
+    assert_eq!(panel.control_owner, ControlOwner::Main);
+    assert_eq!(
+        panel.sync_control_owner_for_dialog(Some(crate::dialogs::DialogId::Permission)),
+        ControlOwner::Main
+    );
+
+    panel.chat = Some(SideChat::new(side_id, Path::new("/tmp")));
+    panel.control_owner = ControlOwner::Main;
+    let mut main = Ask;
+    panel.apply_permission(Yolo, &mut main);
+    assert_eq!(main, Yolo);
+    assert_eq!(panel.chat.as_ref().unwrap().permission(Ask), Ask);
+}
+
+#[test]
+fn backtab_is_owned_only_by_chat_editor_or_terminal() {
+    use blora_session::SubagentView;
+    use blora_types::{AgentId, SessionId};
+
+    let agent = || SubagentView {
+        id: AgentId::generate(),
+        role: "worker".to_owned(),
+        child_session_id: Some(SessionId::generate()),
+        status: "running".to_owned(),
+        summary: None,
+        depth: 1,
+        spawned_at: None,
+        duration_ms: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        turns: 0,
+        progress: None,
+    };
+    let mut panel = RightPanel::default();
+    panel.focused = true;
+    panel.active = Tab::Info;
+    assert!(!panel.backtab_owned_by_panel());
+    let backtab = Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    panel.area.set(Some(Rect::new(0, 0, 80, 24)));
+    assert!(!panel.event(&backtab, &runtime(), Path::new("/tmp")));
+
+    panel.open(Tab::Files, &runtime(), Path::new("/tmp"));
+    panel.focused = true;
+    panel.area.set(Some(Rect::new(0, 0, 80, 24)));
+    assert!(!panel.backtab_owned_by_panel());
+    assert!(!panel.event(&backtab, &runtime(), Path::new("/tmp")));
+    panel.files.editor = Some(crate::right_panel::editor::Editor::from_daemon(
+        Path::new("backtab.rs"),
+        "    line".to_owned(),
+    ));
+    assert!(panel.backtab_owned_by_panel());
+    panel.focused = true;
+    assert!(panel.event(&backtab, &runtime(), Path::new("/tmp")));
+    assert_eq!(
+        panel.files.editor.as_ref().unwrap().text().lines().next(),
+        Some("line")
+    );
+
+    panel.active = Tab::Agents;
+    panel.focused = true;
+    assert!(!panel.backtab_owned_by_panel());
+    assert!(!panel.agents_capture_active());
+    let agent = agent();
+    panel.sync_agents(std::slice::from_ref(&agent));
+    panel.agents_key_route(
+        KeyCode::Char('x'),
+        std::slice::from_ref(&agent),
+        AgentControl::Inert,
+        None,
+    );
+    assert!(panel.agents_capture_active());
+    assert!(!panel.backtab_owned_by_panel());
+    let _ = panel.agents_key_route(
+        KeyCode::BackTab,
+        std::slice::from_ref(&agent),
+        AgentControl::Inert,
+        None,
+    );
+    assert!(panel.agents_capture_active());
+
+    panel.active = Tab::Chat;
+    panel.chat = Some(SideChat::new(SessionId::generate(), Path::new("/tmp")));
+    assert!(panel.backtab_owned_by_panel());
+}
+
+#[test]
+fn main_yolo_repeat_choice_rewrites_preferences_without_rewarning_and_retries_failure() {
+    use blora_policy::PermissionMode::Yolo;
+    use std::cell::RefCell;
+    struct FlakyPreferences {
+        writes: RefCell<Vec<blora_policy::PermissionMode>>,
+        failures: RefCell<usize>,
+    }
+    impl crate::display_preferences::DisplayPreferencesBackend for FlakyPreferences {
+        fn reduce_motion(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn set_reduce_motion(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn message_roles(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn set_message_roles(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_permission_mode(&self, mode: blora_policy::PermissionMode) -> Result<(), String> {
+            self.writes.borrow_mut().push(mode);
+            if *self.failures.borrow() > 0 {
+                *self.failures.borrow_mut() -= 1;
+                Err("disk full".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let preferences = FlakyPreferences {
+        writes: RefCell::new(Vec::new()),
+        failures: RefCell::new(0),
+    };
+    let mut confirmed = Yolo;
+    let status =
+        crate::traffic_controls::commit_main_mode(Yolo, Yolo, &mut confirmed, &preferences);
+    assert!(!status.contains("⚠"));
+    assert!(!status.contains("保存失败"));
+    assert_eq!(preferences.writes.borrow().as_slice(), &[Yolo]);
+
+    *preferences.failures.borrow_mut() = 1;
+    let failed =
+        crate::traffic_controls::commit_main_mode(Yolo, Yolo, &mut confirmed, &preferences);
+    assert!(!failed.contains("⚠"));
+    assert!(failed.contains("保存失败"));
+    let retried =
+        crate::traffic_controls::commit_main_mode(Yolo, Yolo, &mut confirmed, &preferences);
+    assert!(!retried.contains("⚠"));
+    assert!(!retried.contains("保存失败"));
+    assert_eq!(preferences.writes.borrow().len(), 3);
+}
+#[test]
 fn guard_cancels_side_without_touching_main_token() {
     let runtime = runtime();
     let mut panel = RightPanel::default();
@@ -742,6 +977,7 @@ fn file_cancel_prevents_enumeration_and_preview_io() {
             Path::new("/missing-file"),
             preview,
             &cancel,
+            None,
         );
         assert!(matches!(result, Err(error) if error == "file request cancelled"));
     }

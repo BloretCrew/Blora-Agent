@@ -22,14 +22,15 @@ checks.
 
 ## Packaging requirements
 
-Desktop packages contain one signed version of the Tauri shell, daemon, web
-assets, update helper, and `blora` launcher. Package managers and installers
-register the current-user service (LaunchAgent, user systemd unit, or login
-task), tray autostart, and command path. Updates use immutable version
-directories behind stable entry points. The installer must not replace an
-unmanaged `blora` command without reporting the conflict.
+Current release automation builds an unsigned portable archive for each target
+containing the Tauri shell, the `blora` CLI, and a `blora-release.json` manifest
+with per-file SHA-256 digests. The release workflow also publishes SHA-256
+checksum files. These archives are not signed installers, do not include an
+update helper, and do not perform system installation.
 
-These packaging steps require platform signing identities and a packaged
-Blora binary. Builds must include the released daemon and `blora`, and must
-exercise service installation, update rollback, and uninstall on each target
-OS before publishing.
+The desktop lifecycle code can install or update from a verified release
+directory, register the current-user service (LaunchAgent, user systemd unit,
+or login task), maintain immutable version directories behind stable entry
+points, and roll back after failures. Producing signed installers, notarization,
+or a packaged update helper would require a separate packaging pipeline and
+platform signing identities.

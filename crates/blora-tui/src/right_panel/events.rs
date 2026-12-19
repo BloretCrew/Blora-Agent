@@ -88,23 +88,24 @@ impl RightPanel {
                 }
             }
         }
-        match self.active {
+        let handled = match self.active {
             Tab::Terminal => {
                 self.terminal_event(event);
+                true
             }
-            Tab::Files => {
-                self.files_event(event);
-            }
+            Tab::Files => self.files_event(event),
             Tab::Chat => {
                 if let Some(chat) = self.chat.as_mut()
-                    && chat::handle_event(chat, event, Some(runtime), main_permission)
+                    && chat::handle_event(chat, event, Some(runtime), None, main_permission)
                 {
-                    return true;
+                    true
+                } else {
+                    false
                 }
             }
-            Tab::Agents => {}
-            _ => {}
-        }
-        true
+            Tab::Agents => false,
+            _ => false,
+        };
+        handled
     }
 }

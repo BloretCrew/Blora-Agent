@@ -688,10 +688,18 @@ pub fn matches(input: &str) -> Vec<&'static SlashCommand> {
     let Some(token) = command_token(input) else {
         return Vec::new();
     };
-    let token = token.to_ascii_lowercase();
     if token.is_empty() {
         return COMMANDS.iter().collect();
     }
+    if token.eq_ignore_ascii_case("id") {
+        return vec![
+            COMMANDS
+                .iter()
+                .find(|command| command.name == "id")
+                .expect("id command"),
+        ];
+    }
+    let token = token.to_ascii_lowercase();
     let mut out: Vec<(&SlashCommand, u8)> = COMMANDS
         .iter()
         .filter_map(|cmd| rank(cmd, &token).map(|score| (cmd, score)))

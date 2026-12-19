@@ -28,6 +28,26 @@ pub(super) fn pending_for_frame(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ApprovalCacheKey {
+    main_session: Option<blora_types::SessionId>,
+    side_session: Option<blora_types::SessionId>,
+    side_selected: bool,
+}
+
+impl ApprovalCacheKey {
+    pub(super) fn new(
+        panel: &crate::right_panel::RightPanel,
+        session: Option<&blora_types::SessionId>,
+    ) -> Self {
+        Self {
+            main_session: session.cloned(),
+            side_session: panel.chat.as_ref().map(|chat| chat.id.clone()),
+            side_selected: panel.chat_focused(),
+        }
+    }
+}
+
 pub(super) fn resolve_pointer(
     backend: &dyn ApprovalBackend,
     hit: Option<&crate::view::Hit>,
@@ -48,6 +68,15 @@ pub(super) fn resolve_pointer(
     true
 }
 
+pub(super) fn resolve_pointer_and_dirty(
+    backend: &dyn ApprovalBackend,
+    hit: Option<&crate::view::Hit>,
+    pending: &[ApprovalSummary],
+) -> (bool, bool) {
+    let consumed = resolve_pointer(backend, hit, pending);
+    (consumed, consumed && !pending.is_empty())
+}
+
 pub(super) fn dispatch_quick_key(
     backend: &dyn ApprovalBackend,
     top: Option<crate::dialogs::DialogId>,
@@ -63,6 +92,17 @@ pub(super) fn dispatch_quick_key(
     };
     let _ = backend.resolve_approval(pending[0].id.as_str(), allow);
     true
+}
+
+pub(super) fn dispatch_quick_key_and_dirty(
+    backend: &dyn ApprovalBackend,
+    top: Option<crate::dialogs::DialogId>,
+    key: crossterm::event::KeyCode,
+    input_empty: bool,
+    pending: &[ApprovalSummary],
+) -> (bool, bool) {
+    let consumed = dispatch_quick_key(backend, top, key, input_empty, pending);
+    (consumed, consumed && !pending.is_empty())
 }
 
 impl ApprovalBackend for blora_runtime::Runtime {

@@ -16,6 +16,72 @@ pub(super) fn score_lowered(path: &Path, query: &str) -> Option<usize> {
     if query.is_empty() {
         return Some(0);
     }
+    if let Some(score) = score_ascii_lowered(path, query) {
+        return score;
+    }
+    score_unicode_lowered(path, query)
+}
+
+fn score_ascii_lowered(path: &Path, query: &str) -> Option<Option<usize>> {
+    let Some(path) = path.to_str() else {
+        return None;
+    };
+    let path_bytes = path.as_bytes();
+    let query_bytes = query.as_bytes();
+    if !path_bytes.is_ascii() || !query_bytes.is_ascii() {
+        return None;
+    }
+    let lower = |byte: u8| byte.to_ascii_lowercase();
+    let equals = |a: u8, b: u8| lower(a) == lower(b);
+    let starts_with = |text: &[u8], prefix: &[u8]| {
+        text.len() >= prefix.len()
+            && text
+                .iter()
+                .zip(prefix)
+                .all(|(left, right)| equals(*left, *right))
+    };
+    let find = |text: &[u8], needle: &[u8]| -> Option<usize> {
+        text.windows(needle.len())
+            .position(|window| window.iter().zip(needle).all(|(a, b)| equals(*a, *b)))
+    };
+    let name_start = path_bytes
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .map_or(0, |index| index + 1);
+    let name = &path_bytes[name_start..];
+    if name.len() == query_bytes.len() && starts_with(name, query_bytes) {
+        return Some(Some(0));
+    }
+    if starts_with(name, query_bytes) {
+        return Some(Some(10 + name.len() - query_bytes.len()));
+    }
+    if let Some(at) = find(name, query_bytes) {
+        return Some(Some(100 + at + name.len()));
+    }
+    if let Some(at) = find(path_bytes, query_bytes) {
+        return Some(Some(300 + at + path_bytes.len()));
+    }
+    let mut query_index = 0usize;
+    let mut penalty = 1000usize;
+    let mut last = None;
+    let mut boundary = true;
+    for (index, &byte) in path_bytes.iter().enumerate() {
+        if query_index < query_bytes.len() && equals(byte, query_bytes[query_index]) {
+            query_index += 1;
+            penalty += if boundary { 0 } else { 12 };
+            penalty += last.map_or(index, |previous| index - previous - 1);
+            last = Some(index);
+            if query_index == query_bytes.len() {
+                let remaining = path_bytes.len().saturating_sub(index + 1);
+                return Some(Some(penalty + index + 1 + remaining));
+            }
+        }
+        boundary = matches!(byte, b'/' | b'_' | b'-' | b'.' | b' ');
+    }
+    Some(None)
+}
+
+fn score_unicode_lowered(path: &Path, query: &str) -> Option<usize> {
     let path = path.to_string_lossy().to_lowercase();
     let name = path.rsplit('/').next().unwrap_or(&path);
     if name == query {
@@ -116,7 +182,7 @@ pub(super) fn search_options(
     paths.extend(drafts.keys().cloned());
     paths.sort();
     paths.dedup();
-    let canonical_root = root.canonicalize().unwrap_or_default();
+    let canonical_root = root.canonicalize().ok();
     let mut results = Vec::new();
     let mut budget = 32 * 1024 * 1024usize;
     for path in paths {
@@ -126,12 +192,51 @@ pub(super) fn search_options(
         }
         let text = if let Some(draft) = drafts.get(&path) {
             draft.clone()
+        } else if canonical_root
+            .as_ref()
+            .is_some_and(|canonical_root| path.starts_with(canonical_root))
+        {
+            // Paths returned by `scan_report` are already canonical regular
+            // files below the canonicalized workspace root. Avoid a redundant
+            // `canonicalize` syscall for every candidate during content search.
+            let Ok(metadata) = fs::metadata(&path) else {
+                report.skipped += 1;
+                continue;
+            };
+            if !metadata.is_file() || metadata.len() > 65536 || metadata.len() as usize > budget {
+                report.skipped += 1;
+                if metadata.len() as usize > budget {
+                    report.limited = true;
+                }
+                continue;
+            }
+            budget -= metadata.len() as usize;
+            let Ok(file) = fs::File::open(&path) else {
+                report.skipped += 1;
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if file.take(65537).read_to_end(&mut bytes).is_err()
+                || bytes.len() > 65536
+                || bytes.contains(&0)
+            {
+                report.skipped += 1;
+                continue;
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
+                report.skipped += 1;
+                continue;
+            };
+            text
         } else {
             let Ok(canonical) = path.canonicalize() else {
                 report.skipped += 1;
                 continue;
             };
-            if !canonical.starts_with(&canonical_root) {
+            if !canonical_root
+                .as_ref()
+                .is_some_and(|canonical_root| canonical.starts_with(canonical_root))
+            {
                 report.skipped += 1;
                 continue;
             }
@@ -200,15 +305,10 @@ fn scan_report(root: &Path, cancel: &CancelToken) -> (Vec<PathBuf>, bool) {
     let Ok(root) = root.canonicalize() else {
         return (vec![], true);
     };
-    let git_root = root.clone();
-    let use_git = git_output(
-        std::process::Command::new("git")
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .current_dir(&root),
-        cancel,
-    )
-    .is_some_and(|output| output.starts_with(b"true"));
-    let mut pending = vec![(root, 0)];
+    if let Some((paths, incomplete)) = git_scan(&root, cancel) {
+        return (paths, incomplete);
+    }
+    let mut pending = vec![(root.clone(), 0)];
     let mut paths = Vec::new();
     let mut visited = 0;
     let mut incomplete = false;
@@ -223,25 +323,11 @@ fn scan_report(root: &Path, cancel: &CancelToken) -> (Vec<PathBuf>, bool) {
         };
         let remaining = 50000usize.saturating_sub(visited);
         let entries: Vec<_> = entries.flatten().take(remaining + 1).collect();
-        let ignored = if use_git {
-            match git_ignored(&git_root, &entries, cancel) {
-                Some(ignored) => ignored,
-                None => {
-                    incomplete = true;
-                    continue;
-                }
-            }
-        } else {
-            Default::default()
-        };
         for entry in entries {
             visited += 1;
             if cancel.is_cancelled() || visited > 50000 {
                 incomplete = true;
                 break;
-            }
-            if ignored.contains(&entry.path()) {
-                continue;
             }
             let Ok(kind) = entry.file_type() else {
                 incomplete = true;
@@ -266,55 +352,71 @@ fn scan_report(root: &Path, cancel: &CancelToken) -> (Vec<PathBuf>, bool) {
     (paths, incomplete)
 }
 
-// Let Git interpret nested rules, negation, and escaped paths. A file-backed
-// input avoids pipe deadlocks when a directory has many ignored entries.
-fn git_ignored(
-    root: &Path,
-    entries: &[fs::DirEntry],
-    cancel: &CancelToken,
-) -> Option<std::collections::HashSet<PathBuf>> {
-    use std::io::{Seek, Write};
-    let mut ignored = std::collections::HashSet::new();
-    let Ok(mut input) = tempfile::tempfile() else {
-        return None;
-    };
-    for entry in entries {
-        let path = entry.path();
-        let relative = path.strip_prefix(root).unwrap_or(&path);
-        if input
-            .write_all(relative.as_os_str().as_encoded_bytes())
-            .is_err()
-            || input.write_all(&[0]).is_err()
-        {
-            return None;
-        }
-    }
-    if input.rewind().is_err() {
-        return None;
-    }
-    let Some(output) = git_output(
+fn git_scan(root: &Path, cancel: &CancelToken) -> Option<(Vec<PathBuf>, bool)> {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = git_output(
         std::process::Command::new("git")
-            .args(["check-ignore", "--no-index", "-z", "--stdin"])
-            .current_dir(root)
-            .stdin(input),
+            .args([
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+            ])
+            .current_dir(root),
         cancel,
-    ) else {
-        return None;
-    };
-    let names: std::collections::HashSet<_> = output
+    )?;
+    let mut paths = Vec::new();
+    let mut incomplete = false;
+    for relative in output
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
-        .collect();
-    for entry in entries {
-        if entry
-            .path()
-            .strip_prefix(root)
-            .is_ok_and(|relative| names.contains(relative.as_os_str().as_encoded_bytes()))
+    {
+        if cancel.is_cancelled() {
+            return Some((Vec::new(), true));
+        }
+        if paths.len() >= 50000 {
+            incomplete = true;
+            break;
+        }
+        #[cfg(unix)]
+        let relative = {
+            use std::ffi::OsStr;
+            let relative = OsStr::from_bytes(relative);
+            std::path::PathBuf::from(relative)
+        };
+        #[cfg(not(unix))]
+        let relative = std::path::PathBuf::from(String::from_utf8_lossy(relative).into_owned());
+        let relative = relative.as_path();
+        if relative
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+            || relative
+                .components()
+                .any(|component| matches!(component.as_os_str().to_str(), Some(".git")))
+            || relative.components().count() > 32
         {
-            ignored.insert(entry.path());
+            continue;
+        }
+        if relative.components().any(|component| {
+            matches!(
+                component.as_os_str().to_str(),
+                Some("node_modules" | "target")
+            )
+        }) {
+            continue;
+        }
+        let path = root.join(relative);
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_file()) {
+            paths.push(path);
         }
     }
-    Some(ignored)
+    paths.sort();
+    Some((paths, incomplete))
 }
 
 fn git_output(command: &mut std::process::Command, cancel: &CancelToken) -> Option<Vec<u8>> {

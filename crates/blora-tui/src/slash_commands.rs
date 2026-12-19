@@ -86,14 +86,22 @@ pub(super) fn permission_command_plan(name: &str, args: &str) -> Option<Permissi
                 }
             }
         }
-        "no" => Some(PermissionCommandPlan::Set(PermissionMode::Auto)),
+        "no" => {
+            if args.is_empty() {
+                Some(PermissionCommandPlan::Set(PermissionMode::Auto))
+            } else {
+                Some(PermissionCommandPlan::Message("用法：/no".to_owned()))
+            }
+        }
         "auto" => {
             if args.is_empty() {
                 Some(PermissionCommandPlan::Set(PermissionMode::Auto))
             } else {
                 match settings::parse_setting_bool(args) {
                     Some(_) => Some(PermissionCommandPlan::Set(PermissionMode::Auto)),
-                    None => Some(invalid_boolean()),
+                    None => Some(PermissionCommandPlan::Message(
+                        "用法：/auto [on|off]".to_owned(),
+                    )),
                 }
             }
         }
@@ -173,7 +181,7 @@ pub(super) struct SlashContext<'a> {
 pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
     let SlashContext {
         runtime,
-        daemon,
+        daemon: _,
         approval_backend,
         session_usage_backend,
         display_preferences,
@@ -207,9 +215,6 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
             PermissionCommandPlan::Message(message) => SlashOutcome::Status(message),
             PermissionCommandPlan::Set(next) => {
                 let previous = *permission_mode;
-                if next == previous {
-                    return SlashOutcome::Status(i18n::permission_changed(next));
-                }
                 *permission_mode = next;
                 let status = if main_permission_owner {
                     crate::traffic_controls::commit_main_mode(
@@ -955,5 +960,83 @@ mod tests {
             mcp_outcome("/mcp invalid"),
             SlashOutcome::Status(message) if message == "usage: /mcp [refresh]"
         ));
+    }
+
+    #[test]
+    fn side_permission_commands_only_change_the_side_chat_and_never_persist() {
+        use blora_policy::PermissionMode::{Ask, Auto, Plan, Yolo};
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct RecordingPreferences(RefCell<Vec<PermissionMode>>);
+
+        impl crate::display_preferences::DisplayPreferencesBackend for RecordingPreferences {
+            fn reduce_motion(&self) -> std::result::Result<bool, String> {
+                Ok(false)
+            }
+            fn set_reduce_motion(&self, _: bool) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn message_roles(&self) -> std::result::Result<bool, String> {
+                Ok(true)
+            }
+            fn set_message_roles(&self, _: bool) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn set_permission_mode(&self, mode: PermissionMode) -> std::result::Result<(), String> {
+                self.0.borrow_mut().push(mode);
+                Ok(())
+            }
+        }
+
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let main = Ask;
+        for (command, expected) in [
+            ("/yes", Yolo),
+            ("/no", Auto),
+            ("/auto", Auto),
+            ("/plan", Plan),
+        ] {
+            let preferences = RecordingPreferences::default();
+            let mut panel = crate::right_panel::RightPanel::default();
+            panel.open(crate::right_panel::Tab::Chat, &runtime, Path::new("/tmp"));
+            let side_id = panel.chat.as_ref().unwrap().id.clone();
+            panel.control_owner = crate::right_panel::ControlOwner::Side(side_id);
+            let mut permission = main;
+            let mut confirmation = main;
+            let outcome = slash(SlashContext {
+                runtime: &runtime,
+                daemon: None,
+                approval_backend: &runtime,
+                session_usage_backend: &runtime,
+                display_preferences: &preferences,
+                reduce_motion: &mut false,
+                message_roles: &mut true,
+                command,
+                session_id: &SessionId::generate(),
+                permission_mode: &mut permission,
+                main_permission: main,
+                main_permission_owner: false,
+                permission_panel: &mut panel,
+                permission_confirmation: &mut confirmation,
+                sessions: &mut Vec::new(),
+                index: &mut 0,
+                workspace: Path::new("/tmp"),
+                cancel: &CancelToken::new(),
+                search: &mut None,
+                hide_tools: &mut false,
+                model: &mut String::new(),
+                provider: &mut String::new(),
+            });
+            assert!(matches!(outcome, SlashOutcome::Status(_)), "{command}");
+            assert_eq!(permission, expected, "{command}");
+            assert_eq!(
+                panel.control_chat().unwrap().permission(main),
+                expected,
+                "{command}"
+            );
+            assert!(preferences.0.borrow().is_empty(), "{command}");
+        }
     }
 }

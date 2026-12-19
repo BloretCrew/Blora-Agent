@@ -35,6 +35,7 @@ pub use dto::{
 #[cfg(test)]
 use events_api::{EventDelivery, deliver_event};
 use transport::encode_query_component;
+pub(crate) use types::canonical_event_from_frame;
 pub use types::{
     DaemonEvent, EventPage, EventStreamMessage, SessionSnapshot, SessionToolCall,
     SessionTranscriptDetails, SessionTranscriptItem,
@@ -1165,11 +1166,11 @@ mod tests {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             for (expected_path, response) in [
                 (
-                    "/api/sessions/ses_stream/events?after=3",
+                    "/api/sessions/ses_stream/events?after=3&canonical=1",
                     "data: {\"sequence\":4,\"type\":\"user.message\",\"payload\":{}}\n\n",
                 ),
                 (
-                    "/api/sessions/ses_stream/events?after=4",
+                    "/api/sessions/ses_stream/events?after=4&canonical=1",
                     "data: {\"sequence\":5,\"type\":\"heartbeat\",\"payload\":{}}\n\n",
                 ),
             ] {
@@ -1199,6 +1200,7 @@ mod tests {
                 EventStreamMessage::Event(value) => {
                     received.push(value["sequence"].as_u64().unwrap())
                 }
+                EventStreamMessage::Canonical(event) => received.push(event.sequence),
                 EventStreamMessage::Disconnected(_) => {}
             }
         }
@@ -1216,14 +1218,14 @@ mod tests {
             serde_json::json!({"sequence":10,"type":"user.input"}),
         ] {
             assert!(matches!(
-                deliver_event(&sender, value, &mut cursor),
+                deliver_event(&sender, value, None, &mut cursor),
                 EventDelivery::Delivered
             ));
             assert_eq!(cursor, 7);
         }
         let reset = serde_json::json!({"sequence":3,"type":"snapshot","payload":{"cursor_reset":true,"after":3}});
         assert!(matches!(
-            deliver_event(&sender, reset, &mut cursor),
+            deliver_event(&sender, reset, None, &mut cursor),
             EventDelivery::Delivered
         ));
         assert_eq!(cursor, 3);
@@ -1237,6 +1239,7 @@ mod tests {
             deliver_event(
                 &sender,
                 serde_json::json!({"sequence":8,"type":"event"}),
+                None,
                 &mut cursor,
             ),
             EventDelivery::Delivered
@@ -1246,6 +1249,7 @@ mod tests {
             deliver_event(
                 &sender,
                 serde_json::json!({"sequence":9,"type":"event"}),
+                None,
                 &mut cursor,
             ),
             EventDelivery::Backpressure
@@ -1663,7 +1667,7 @@ mod tests {
                 health(None),
                 health(Some("token-b")),
                 StubExpectation {
-                    path_prefix: "/api/sessions/ses_stream/events?after=3",
+                    path_prefix: "/api/sessions/ses_stream/events?after=3&canonical=1",
                     bearer: Some("token-b"),
                     status: 200,
                     content_type: "text/event-stream",
@@ -1678,6 +1682,7 @@ mod tests {
         while sequence.is_none() {
             match receiver.recv_timeout(Duration::from_secs(5)).unwrap() {
                 EventStreamMessage::Event(value) => sequence = value["sequence"].as_u64(),
+                EventStreamMessage::Canonical(event) => sequence = Some(event.sequence),
                 EventStreamMessage::Disconnected(_) => {}
             }
         }

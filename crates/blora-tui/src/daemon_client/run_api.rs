@@ -23,6 +23,7 @@ impl DaemonClient {
         request_id: &str,
         prompt: &str,
         permission: blora_policy::PermissionMode,
+        confirmed: bool,
         provider: &str,
         model: &str,
     ) -> Result<RunReceipt, DaemonClientError> {
@@ -32,7 +33,7 @@ impl DaemonClient {
                 "request_id": request_id,
                 "prompt": prompt,
                 "permission_mode": permission.as_str(),
-                "confirmed": permission == blora_policy::PermissionMode::Yolo,
+                "confirmed": confirmed,
                 "provider": (!provider.is_empty()).then_some(provider),
                 "model": (!model.is_empty()).then_some(model),
             }),

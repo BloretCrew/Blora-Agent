@@ -140,15 +140,9 @@ impl SideChat {
                         Some(crate::slash_commands::PermissionCommandPlan::Message(message)) => {
                             message
                         }
-                        Some(crate::slash_commands::PermissionCommandPlan::Set(next)) => {
-                            self.set_permission(next, main_permission);
-                            if next == blora_policy::PermissionMode::Yolo
-                                && current != blora_policy::PermissionMode::Yolo
-                            {
-                                crate::traffic_controls::bypass_warning(next)
-                            } else {
-                                crate::i18n::permission_changed(next)
-                            }
+                        Some(plan @ crate::slash_commands::PermissionCommandPlan::Set(_)) => {
+                            self.apply_permission_plan_for_local(plan, main_permission);
+                            return;
                         }
                         None => crate::slash_commands::PERMISSION_USAGE.to_owned(),
                     }
@@ -156,10 +150,6 @@ impl SideChat {
                 _ => unreachable!("side chat command allowlist must match implementation"),
             }
         });
-        self.draft.clear();
-        self.cursor = 0;
-        self.history.invalidate();
-        self.slash_selected = 0;
-        self.slash_dismissed = false;
+        self.finish_slash_command();
     }
 }

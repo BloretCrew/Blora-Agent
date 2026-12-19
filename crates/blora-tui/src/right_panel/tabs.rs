@@ -28,7 +28,8 @@ pub(super) fn draw(
     } else {
         layout::tabs(inner, tabs.len())
     };
-    let mut hits = Vec::new();
+    let mut hits = Vec::with_capacity(tabs.len() * 2);
+    let mut close_hits = Vec::new();
     for (tab, rect) in tabs.iter().zip(rects) {
         let selected = *tab == active;
         let hovered = layout::hovered(rect, pointer);
@@ -72,9 +73,12 @@ pub(super) fn draw(
         if *tab != Tab::Info && rect.width >= 2 && (mobile || selected || hovered) {
             let close = Rect::new(rect.right().saturating_sub(1), rect.y, 1, 1);
             frame.render_widget(Paragraph::new("×").style(style), close);
-            hits.insert(0, (close, Action::Close(*tab)));
+            close_hits.push((close, Action::Close(*tab)));
         }
     }
+    close_hits.reverse();
+    close_hits.append(&mut hits);
+    hits = close_hits;
     hits
 }
 

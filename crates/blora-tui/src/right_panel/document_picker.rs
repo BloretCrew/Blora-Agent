@@ -4,9 +4,39 @@
 //! Workspace quick-open and content-search overlay.
 
 use super::{Action, CancelToken, Files, KeyCode, PathBuf, Receiver, Theme, mpsc, thread};
+use crate::event_pump::WakeSender;
 use ratatui::{Frame, layout::Rect, style::Modifier, widgets::Paragraph};
+use std::cell::RefCell;
+use std::path::Path;
 
-#[derive(Default)]
+struct MatchCache {
+    query: String,
+    root: PathBuf,
+    documents_len: usize,
+    documents_fingerprint: u64,
+    paths_version: u64,
+    paths_fingerprint: u64,
+    content_mode: bool,
+    results_version: u64,
+    results_fingerprint: u64,
+    indices: Vec<usize>,
+}
+
+fn path_list_fingerprint<'a>(paths: impl Iterator<Item = &'a Path>) -> (usize, u64) {
+    let mut len = 0usize;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for path in paths {
+        len += 1;
+        for byte in path.to_string_lossy().as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    (len, hash)
+}
+
 pub(super) struct DocumentPicker {
     pub(super) query: String,
     pub(super) query_cursor: usize,
@@ -22,18 +52,51 @@ pub(super) struct DocumentPicker {
     pub(super) searched: bool,
     cancel: CancelToken,
     pub(super) root: PathBuf,
+    wake: Option<WakeSender>,
+    paths_version: u64,
+    results_version: u64,
+    match_cache: RefCell<Option<MatchCache>>,
+}
+
+impl Default for DocumentPicker {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            query_cursor: 0,
+            search_options: Default::default(),
+            selected: 0,
+            paths: Vec::new(),
+            pending: None,
+            content_mode: false,
+            results: Vec::new(),
+            search_pending: None,
+            summary: String::new(),
+            search_error: None,
+            searched: false,
+            cancel: CancelToken::new(),
+            root: PathBuf::new(),
+            wake: None,
+            paths_version: 0,
+            results_version: 0,
+            match_cache: RefCell::new(None),
+        }
+    }
 }
 impl DocumentPicker {
+    pub(super) fn set_wake(&mut self, wake: Option<WakeSender>) {
+        self.wake = wake;
+    }
+
     pub(super) fn open_document(&self, files: &mut Files, index: usize) {
         let line = if self.content_mode {
             self.results.get(index).map(|result| result.line)
         } else {
             None
         };
-        let Some(path) = self.path(files, index) else {
+        let Some(path) = self.path_ref(files, index) else {
             return;
         };
-        files.open_search_result(path, line);
+        files.open_search_result(path.to_path_buf(), line);
     }
 
     pub(super) fn toggle_option_at(&mut self, option: u8) {
@@ -111,9 +174,14 @@ impl DocumentPicker {
         self.edited();
     }
     pub(super) fn search(files: &Files) -> Self {
+        Self::search_with_wake(files, None)
+    }
+
+    pub(super) fn search_with_wake(files: &Files, wake: Option<WakeSender>) -> Self {
         let mut picker = Self::default();
         picker.root = files.root.clone();
         picker.content_mode = true;
+        picker.wake = wake.clone();
         picker
     }
     pub(super) fn search_running(&self) -> bool {
@@ -127,6 +195,7 @@ impl DocumentPicker {
         self.search_error = None;
         self.selected = 0;
         self.searched = true;
+        self.match_cache.get_mut().take();
         let root = self.root.clone();
         let query = self.query.clone();
         let options = self.search_options;
@@ -144,6 +213,7 @@ impl DocumentPicker {
             })
             .collect();
         let cancel = self.cancel.clone();
+        let wake = self.wake.clone();
         let (tx, rx) = mpsc::channel();
         self.search_pending = thread::Builder::new()
             .name("blora-content-search".into())
@@ -152,6 +222,9 @@ impl DocumentPicker {
                     super::quick_open::search_options(&root, &query, drafts, &cancel, options);
                 if !cancel.is_cancelled() {
                     let _ = tx.send(results);
+                }
+                if let Some(wake) = wake {
+                    wake.notify();
                 }
             })
             .ok()
@@ -167,6 +240,7 @@ impl DocumentPicker {
             self.results.clear();
             self.searched = false;
         }
+        self.match_cache.get_mut().take();
     }
     pub(super) fn edit_query(&mut self, code: KeyCode, paste: Option<&str>) {
         self.query_cursor = self.query_cursor.min(self.query.len());
@@ -220,8 +294,13 @@ impl DocumentPicker {
         }
     }
     pub(super) fn workspace(files: &Files) -> Self {
+        Self::workspace_with_wake(files, None)
+    }
+
+    pub(super) fn workspace_with_wake(files: &Files, wake: Option<WakeSender>) -> Self {
         let mut picker = Self::default();
         picker.root = files.root.clone();
+        picker.wake = wake.clone();
         let root = files.root.clone();
         let cancel = picker.cancel.clone();
         let (tx, rx) = mpsc::channel();
@@ -231,6 +310,9 @@ impl DocumentPicker {
                 let paths = super::quick_open::scan(&root, &cancel);
                 if !cancel.is_cancelled() {
                     let _ = tx.send(paths);
+                }
+                if let Some(wake) = wake {
+                    wake.notify();
                 }
             })
             .is_ok()
@@ -256,6 +338,7 @@ impl DocumentPicker {
                         }
                     );
                     self.results = results.matches;
+                    self.results_version = self.results_version.wrapping_add(1);
                     self.search_pending = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.search_pending = None,
@@ -266,6 +349,7 @@ impl DocumentPicker {
             match receiver.try_recv() {
                 Ok(paths) => {
                     self.paths = paths;
+                    self.paths_version = self.paths_version.wrapping_add(1);
                     self.pending = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
@@ -273,38 +357,99 @@ impl DocumentPicker {
             }
         }
     }
-    pub(super) fn path(&self, files: &Files, index: usize) -> Option<PathBuf> {
+    pub(super) fn path_ref<'a>(&'a self, files: &'a Files, index: usize) -> Option<&'a Path> {
         if self.content_mode {
-            return self.results.get(index).map(|result| result.path.clone());
+            return self.results.get(index).map(|result| result.path.as_path());
         }
         if index < files.documents.len() {
-            Some(files.documents[index].path.clone())
+            Some(files.documents[index].path.as_path())
         } else {
-            self.paths.get(index - files.documents.len()).cloned()
+            self.paths
+                .get(index - files.documents.len())
+                .map(PathBuf::as_path)
         }
     }
+
+    pub(super) fn path(&self, files: &Files, index: usize) -> Option<PathBuf> {
+        self.path_ref(files, index).map(Path::to_path_buf)
+    }
+
     pub(super) fn matches(&self, files: &Files) -> Vec<usize> {
-        if self.content_mode {
-            return (0..self.results.len()).collect();
+        let (documents_len, documents_fingerprint) = path_list_fingerprint(
+            files
+                .documents
+                .iter()
+                .map(|document| document.path.as_path()),
+        );
+        let results_fingerprint = if self.content_mode {
+            path_list_fingerprint(self.results.iter().map(|result| result.path.as_path())).1
+        } else {
+            0
+        };
+        let paths_fingerprint = if self.content_mode {
+            0
+        } else {
+            path_list_fingerprint(self.paths.iter().map(PathBuf::as_path)).1
+        };
+        let mut cache = self.match_cache.borrow_mut();
+        if let Some(cached) = cache.as_ref()
+            && cached.query == self.query
+            && cached.root == files.root
+            && cached.paths_version == self.paths_version
+            && cached.paths_fingerprint == paths_fingerprint
+            && cached.content_mode == self.content_mode
+            && cached.results_version == self.results_version
+            && cached.results_fingerprint == results_fingerprint
+            && cached.documents_len == documents_len
+            && cached.documents_fingerprint == documents_fingerprint
+        {
+            return cached.indices.clone();
         }
         let query_lower = self.query.trim().to_lowercase();
-        let mut ranked = Vec::new();
-        for index in 0..files.documents.len() + self.paths.len() {
-            let Some(path) = self.path(files, index) else {
-                continue;
-            };
-            if index >= files.documents.len()
-                && files.documents.iter().any(|document| document.path == path)
-            {
-                continue;
+        let mut indices = Vec::new();
+        if self.content_mode {
+            indices.extend(0..self.results.len());
+        } else {
+            let mut ranked = Vec::new();
+            let documents: std::collections::HashSet<&Path> = files
+                .documents
+                .iter()
+                .map(|document| document.path.as_path())
+                .collect();
+            for (index, document) in files.documents.iter().enumerate() {
+                let relative = document
+                    .path
+                    .strip_prefix(&files.root)
+                    .unwrap_or(&document.path);
+                if let Some(score) = super::quick_open::score_lowered(relative, &query_lower) {
+                    ranked.push((score, false, index));
+                }
             }
-            let relative = path.strip_prefix(&files.root).unwrap_or(&path);
-            if let Some(score) = super::quick_open::score_lowered(relative, &query_lower) {
-                ranked.push((score, index >= files.documents.len(), index));
+            for (path_index, path) in self.paths.iter().enumerate() {
+                if documents.contains(path.as_path()) {
+                    continue;
+                }
+                let relative = path.strip_prefix(&files.root).unwrap_or(path);
+                if let Some(score) = super::quick_open::score_lowered(relative, &query_lower) {
+                    ranked.push((score, true, files.documents.len() + path_index));
+                }
             }
+            ranked.sort_unstable();
+            indices.extend(ranked.into_iter().map(|(_, _, index)| index));
         }
-        ranked.sort();
-        ranked.into_iter().map(|(_, _, index)| index).collect()
+        *cache = Some(MatchCache {
+            query: self.query.clone(),
+            root: files.root.clone(),
+            documents_len,
+            documents_fingerprint,
+            paths_version: self.paths_version,
+            paths_fingerprint,
+            content_mode: self.content_mode,
+            results_version: self.results_version,
+            results_fingerprint,
+            indices: indices.clone(),
+        });
+        indices
     }
 }
 impl Drop for DocumentPicker {
@@ -440,10 +585,10 @@ impl DocumentPicker {
             );
         }
         for (row, &index) in matches.iter().skip(start).take(capacity).enumerate() {
-            let Some(path) = picker.path(files, index) else {
+            let Some(path) = picker.path_ref(files, index) else {
                 continue;
             };
-            let path = path.strip_prefix(&files.root).unwrap_or(&path);
+            let path = path.strip_prefix(&files.root).unwrap_or(path);
             let label = if picker.content_mode {
                 let result = &picker.results[index];
                 format!("{}:{} {}", path.display(), result.line, result.text)

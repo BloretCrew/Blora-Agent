@@ -309,6 +309,8 @@ pub(super) fn finish_frame<'scope>(
 pub(super) struct PresentationInput<'a> {
     pub model_override: &'a str,
     pub provider_override: &'a str,
+    pub env_model: &'a str,
+    pub env_provider: &'a str,
     pub passport_token_present: bool,
     pub foreground_running: bool,
     pub daemon_running: bool,
@@ -318,29 +320,26 @@ pub(super) struct PresentationInput<'a> {
     pub harness: blora_types::HarnessKind,
 }
 
-pub(super) struct FramePresentation {
+pub(super) struct FramePresentation<'a> {
     pub logged_in: bool,
-    pub model: String,
-    pub provider: String,
+    pub model: &'a str,
+    pub provider: &'a str,
     pub running: bool,
     pub animated_scroll: usize,
     pub harness: blora_types::HarnessKind,
     pub external_harness: bool,
 }
 
-pub(super) fn presentation(input: PresentationInput<'_>) -> FramePresentation {
+pub(super) fn presentation(input: PresentationInput<'_>) -> FramePresentation<'_> {
     let model = if input.model_override.is_empty() {
-        std::env::var("BLORA_MODEL").unwrap_or_default()
+        input.env_model
     } else {
-        input.model_override.to_owned()
+        input.model_override
     };
     let provider = if input.provider_override.is_empty() {
-        std::env::var("BLORA_PROVIDER")
-            .ok()
-            .filter(|provider| !provider.is_empty())
-            .unwrap_or_else(|| "Bloret PassPort".to_owned())
+        input.env_provider
     } else {
-        input.provider_override.to_owned()
+        input.provider_override
     };
     FramePresentation {
         logged_in: input.passport_token_present,
@@ -351,6 +350,15 @@ pub(super) fn presentation(input: PresentationInput<'_>) -> FramePresentation {
         harness: input.harness,
         external_harness: input.harness != blora_types::HarnessKind::Blora,
     }
+}
+
+pub(super) fn environment_presentation() -> (String, String) {
+    let model = std::env::var("BLORA_MODEL").unwrap_or_default();
+    let provider = std::env::var("BLORA_PROVIDER")
+        .ok()
+        .filter(|provider| !provider.is_empty())
+        .unwrap_or_else(|| "Bloret PassPort".to_owned());
+    (model, provider)
 }
 
 #[cfg(test)]
@@ -366,9 +374,12 @@ mod presentation_tests {
             .ok()
             .filter(|provider| !provider.is_empty())
             .unwrap_or_else(|| "Bloret PassPort".to_owned());
+        let (env_model, env_provider) = environment_presentation();
         let frame = presentation(PresentationInput {
             model_override: "",
             provider_override: "",
+            env_model: &env_model,
+            env_provider: &env_provider,
             passport_token_present: true,
             foreground_running: true,
             daemon_running: false,
@@ -378,14 +389,16 @@ mod presentation_tests {
             harness: blora_types::HarnessKind::Blora,
         });
         assert!(frame.logged_in);
-        assert_eq!(frame.model, expected_model);
-        assert_eq!(frame.provider, expected_provider);
+        assert_eq!(frame.model, expected_model.as_str());
+        assert_eq!(frame.provider, expected_provider.as_str());
         assert!(frame.running);
         assert_eq!(frame.animated_scroll, 7);
 
         let override_frame = presentation(PresentationInput {
             model_override: "chosen-model",
             provider_override: "chosen-provider",
+            env_model: &env_model,
+            env_provider: &env_provider,
             passport_token_present: false,
             foreground_running: false,
             daemon_running: true,

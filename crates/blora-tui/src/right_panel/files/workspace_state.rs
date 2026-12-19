@@ -21,22 +21,23 @@ impl WorkspaceState {
             && files.root == self.restored_root
             && !files.restoring_workspace()
         {
-            let state = files.workspace_state();
-            let changed = self
-                .saved
-                .as_ref()
-                .is_none_or(|(root, saved, _)| root != &files.root || saved != &state);
             let due = files.root != workspace
                 || self.saved.as_ref().is_none_or(|(_, _, saved_at)| {
                     saved_at.elapsed() >= std::time::Duration::from_secs(1)
                 });
-            if changed
-                && due
-                && runtime
-                    .set_tui_editor_workspace(&editor::workspace_key(&files.root), &state)
-                    .is_ok()
-            {
-                self.saved = Some((files.root.clone(), state, std::time::Instant::now()));
+            if due {
+                let state = files.workspace_state();
+                let changed = self
+                    .saved
+                    .as_ref()
+                    .is_none_or(|(root, saved, _)| root != &files.root || saved != &state);
+                if changed
+                    && runtime
+                        .set_tui_editor_workspace(&editor::workspace_key(&files.root), &state)
+                        .is_ok()
+                {
+                    self.saved = Some((files.root.clone(), state, std::time::Instant::now()));
+                }
             }
         }
     }

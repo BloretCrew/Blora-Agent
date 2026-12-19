@@ -76,9 +76,14 @@ pub(super) struct GitJobs<'scope> {
     diff: Worker<'scope, (u64, PathBuf, String, Result<String>)>,
     message: Worker<'scope, (u64, String, Result<String>)>,
     sync: Worker<'scope, (u64, Result<String>)>,
+    wake: Option<crate::event_pump::WakeSender>,
 }
 
 impl<'scope> GitJobs<'scope> {
+    pub(super) fn set_wake(&mut self, wake: crate::event_pump::WakeSender) {
+        self.wake = Some(wake);
+    }
+
     pub(super) fn pointer_action(
         top: Option<DialogId>,
         hit: Option<&view::Hit>,
@@ -250,6 +255,7 @@ impl<'scope> GitJobs<'scope> {
             dialog.as_deref_mut(),
             &mut self.diff.job,
             &self.diff.sender,
+            self.wake.as_ref(),
         );
         drain_diff_results(
             &self.diff.receiver,
@@ -293,6 +299,7 @@ impl<'scope> GitJobs<'scope> {
             dialog,
             &mut self.message.job,
             &self.message.sender,
+            self.wake.as_ref(),
             runtime,
             workspace,
             options,
@@ -316,6 +323,7 @@ impl<'scope> GitJobs<'scope> {
             &mut self.sync.job,
             &mut self.coordinator,
             &self.sync.sender,
+            self.wake.as_ref(),
             scope,
         )
     }
@@ -342,6 +350,7 @@ impl DiffCoordinator {
         dialog: &mut view::GitDialog,
         active_job: &mut Option<std::thread::ScopedJoinHandle<'scope, ()>>,
         sender: &std::sync::mpsc::Sender<(u64, String, Result<String>)>,
+        wake: Option<&crate::event_pump::WakeSender>,
         runtime: &'scope Runtime,
         workspace: PathBuf,
         options: blora_runtime::RunOptions,
@@ -356,9 +365,13 @@ impl DiffCoordinator {
         dialog.feedback = None;
         let original_message = dialog.message.clone();
         let sender = sender.clone();
+        let wake = wake.cloned();
         *active_job = Some(scope.spawn(move || {
             let result = runtime.generate_git_commit_message(&workspace, &options);
             let _ = sender.send((generation, original_message, result));
+            if let Some(wake) = wake {
+                wake.notify();
+            }
         }));
         true
     }
@@ -431,6 +444,7 @@ impl DiffCoordinator {
         dialog: Option<&mut view::GitDialog>,
         job: &mut Option<std::thread::ScopedJoinHandle<'scope, ()>>,
         sender: &std::sync::mpsc::Sender<(u64, PathBuf, String, Result<String>)>,
+        wake: Option<&crate::event_pump::WakeSender>,
     ) {
         if job.as_ref().is_some_and(|job| job.is_finished())
             && let Some(job) = job.take()
@@ -463,15 +477,18 @@ impl DiffCoordinator {
             dialog.diff_text = "正在读取差异…".to_owned();
             dialog.diff_scroll = 0;
         }
-        let fingerprint = format!("{}{}", dialog.info.raw, dialog.info.diff);
-        if self.requested_for(workspace, &file, &fingerprint) || job.is_some() {
+        if self.requested_for_raw(workspace, &file, &dialog.info.raw, &dialog.info.diff)
+            || job.is_some()
+        {
             return;
         }
+        let fingerprint = format!("{}{}", dialog.info.raw, dialog.info.diff);
         let generation = self.begin(workspace.to_path_buf(), file.clone(), fingerprint);
         dialog.diff_path = Some(file.clone());
         dialog.diff_text = "正在读取差异…".to_owned();
         dialog.diff_scroll = 0;
         let sender = sender.clone();
+        let wake = wake.cloned();
         let path = workspace.to_path_buf();
         *job = Some(scope.spawn(move || {
             let result = if let Some((old, new)) = file.split_once(" -> ") {
@@ -483,6 +500,9 @@ impl DiffCoordinator {
                 runtime.git_file_diff(&path, &file)
             };
             let _ = sender.send((generation, path, file, result));
+            if let Some(wake) = wake {
+                wake.notify();
+            }
         }));
     }
 
@@ -504,6 +524,18 @@ impl DiffCoordinator {
                 file.to_owned(),
                 fingerprint.to_owned(),
             ))
+    }
+
+    fn requested_for_raw(&self, workspace: &Path, file: &str, raw: &str, diff: &str) -> bool {
+        let Some((requested_workspace, requested_file, fingerprint)) = self.requested.as_ref()
+        else {
+            return false;
+        };
+        requested_workspace == workspace
+            && requested_file == file
+            && fingerprint.len() == raw.len() + diff.len()
+            && fingerprint.starts_with(raw)
+            && fingerprint.ends_with(diff)
     }
 
     pub(super) fn begin(&mut self, workspace: PathBuf, file: String, fingerprint: String) -> u64 {
@@ -749,6 +781,7 @@ pub(super) fn start_sync<'scope>(
     active_job: &mut Option<std::thread::ScopedJoinHandle<'scope, ()>>,
     coordinator: &mut DiffCoordinator,
     sender: &std::sync::mpsc::Sender<(u64, Result<String>)>,
+    wake: Option<&crate::event_pump::WakeSender>,
     workspace: PathBuf,
     runtime: &'scope Runtime,
     scope: &'scope std::thread::Scope<'scope, '_>,
@@ -760,9 +793,13 @@ pub(super) fn start_sync<'scope>(
     dialog.feedback = None;
     let generation = coordinator.next_sync();
     let sender = sender.clone();
+    let wake = wake.cloned();
     *active_job = Some(scope.spawn(move || {
         let result = runtime.git_sync(&workspace, matches!(action, view::GitPrimaryAction::Pull));
         let _ = sender.send((generation, result));
+        if let Some(wake) = wake {
+            wake.notify();
+        }
     }));
     true
 }
@@ -789,6 +826,7 @@ pub(super) fn execute_primary_action<'scope>(
     active_job: &mut Option<std::thread::ScopedJoinHandle<'scope, ()>>,
     coordinator: &mut DiffCoordinator,
     sender: &std::sync::mpsc::Sender<(u64, Result<String>)>,
+    wake: Option<&crate::event_pump::WakeSender>,
     scope: &'scope std::thread::Scope<'scope, '_>,
 ) -> PrimaryActionResult {
     match action {
@@ -802,6 +840,7 @@ pub(super) fn execute_primary_action<'scope>(
                 active_job,
                 coordinator,
                 sender,
+                wake,
                 workspace.to_path_buf(),
                 runtime,
                 scope,
@@ -969,6 +1008,7 @@ mod tests {
                 Some(&mut dialog),
                 &mut job,
                 &sender,
+                None,
             );
             assert!(job.is_none());
         });

@@ -9,7 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Theme;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockKind {
     Paragraph,
     Heading,
@@ -23,13 +23,127 @@ enum BlockKind {
 /// Render Markdown into wrapped transcript body lines (already indented).
 #[must_use]
 pub fn render(text: &str, width: usize, needle: Option<&str>, theme: &Theme) -> Vec<Line<'static>> {
+    render_with_state(text, width, needle, theme, None)
+}
+
+/// Render Markdown while reusing completed blocks from a cached prefix.
+///
+/// The streaming fast path keeps everything before the last paragraph or
+/// fenced-code region in `prefix` and only re-parses the tail. The caller owns
+/// the state so completed blocks are not copied on every streaming frame.
+pub(crate) fn render_incremental(
+    text: &str,
+    width: usize,
+    needle: Option<&str>,
+    theme: &Theme,
+    state: &mut RenderState,
+) -> Vec<Line<'static>> {
+    if !state.matches(text, width, needle, theme) {
+        state.reset(width, needle, theme);
+    }
+    render_with_state(text, width, needle, theme, Some(state))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RenderState {
+    prefix: Vec<Line<'static>>,
+    source_prefix: String,
+    tail_start: usize,
+    last_block: Option<BlockKind>,
+    width: usize,
+    needle: String,
+    theme: Theme,
+    markdown_block_spacing: bool,
+}
+
+impl Default for RenderState {
+    fn default() -> Self {
+        Self {
+            prefix: Vec::new(),
+            source_prefix: String::new(),
+            tail_start: 0,
+            last_block: None,
+            width: 0,
+            needle: String::new(),
+            theme: Theme::current(),
+            markdown_block_spacing: false,
+        }
+    }
+}
+
+impl RenderState {
+    fn matches(&self, text: &str, width: usize, needle: Option<&str>, theme: &Theme) -> bool {
+        self.width == width.max(8)
+            && self.needle == needle.unwrap_or("")
+            && self.theme == *theme
+            && self.markdown_block_spacing == crate::settings::markdown_block_spacing()
+            && self.tail_start <= text.len()
+            && text.is_char_boundary(self.tail_start)
+            && text[..self.tail_start] == self.source_prefix
+    }
+
+    fn reset(&mut self, width: usize, needle: Option<&str>, theme: &Theme) {
+        self.prefix.clear();
+        self.source_prefix.clear();
+        self.tail_start = 0;
+        self.last_block = None;
+        self.width = width.max(8);
+        self.needle.clear();
+        self.needle.push_str(needle.unwrap_or(""));
+        self.theme = *theme;
+        self.markdown_block_spacing = crate::settings::markdown_block_spacing();
+    }
+
+    fn commit_checkpoint(
+        &mut self,
+        text: &str,
+        out: &[Line<'static>],
+        tail_start: usize,
+        prefix_end: usize,
+        last_block: Option<BlockKind>,
+    ) {
+        let tail_start = tail_start.min(text.len());
+        let prefix_end = prefix_end.min(out.len());
+        if tail_start < self.tail_start || prefix_end < self.prefix.len() {
+            return;
+        }
+        self.prefix
+            .extend_from_slice(&out[self.prefix.len()..prefix_end]);
+        self.tail_start = tail_start;
+        self.last_block = last_block;
+        self.source_prefix.clear();
+        self.source_prefix.push_str(&text[..tail_start]);
+    }
+}
+
+fn render_with_state(
+    text: &str,
+    width: usize,
+    needle: Option<&str>,
+    theme: &Theme,
+    mut state: Option<&mut RenderState>,
+) -> Vec<Line<'static>> {
     let width = width.max(8);
     let mut out = Vec::new();
+    let mut scan_start = 0usize;
+    let mut last_block: Option<BlockKind> = None;
+    let mut checkpoint_start = None;
+    let mut checkpoint_end = None;
+    let mut checkpoint_block = None;
+    if let Some(state) = state.as_deref()
+        && state.matches(text, width, needle, theme)
+    {
+        out.extend(state.prefix.iter().cloned());
+        scan_start = state.tail_start;
+        last_block = state.last_block;
+        checkpoint_start = Some(state.tail_start);
+        checkpoint_end = Some(state.prefix.len());
+        checkpoint_block = state.last_block;
+    }
     let mut in_fence = false;
     let mut fence_buf: Vec<String> = Vec::new();
     let mut table_buf: Vec<String> = Vec::new();
     let mut paragraph: Vec<String> = Vec::new();
-    let mut last_block: Option<BlockKind> = None;
 
     let push_block = |out: &mut Vec<Line<'static>>,
                       last_block: &mut Option<BlockKind>,
@@ -65,7 +179,18 @@ pub fn render(text: &str, width: usize, needle: Option<&str>, theme: &Theme) -> 
         );
     };
 
-    for raw in text.split('\n') {
+    let tail_text = &text[scan_start..];
+    let mut consumed = scan_start;
+    for raw in tail_text.split('\n') {
+        let raw_start = consumed;
+        consumed = consumed.saturating_add(raw.len()).saturating_add(1);
+        // `split('\n')` yields one synthetic empty item after a trailing
+        // newline. Treating it as a blank line would prematurely commit the
+        // last paragraph/table as complete, so appending more text to that
+        // same block would re-render differently from a full render.
+        if raw.is_empty() && raw_start == text.len() {
+            continue;
+        }
         let trimmed = raw.trim_end();
         if let Some(rest) = fence_marker(trimmed) {
             if in_fence {
@@ -80,6 +205,9 @@ pub fn render(text: &str, width: usize, needle: Option<&str>, theme: &Theme) -> 
             } else {
                 flush_para(&mut out, &mut last_block, &mut paragraph);
                 let _lang = rest.trim();
+                checkpoint_start = Some(raw_start);
+                checkpoint_end = Some(out.len());
+                checkpoint_block = last_block;
                 in_fence = true;
             }
             continue;
@@ -103,6 +231,11 @@ pub fn render(text: &str, width: usize, needle: Option<&str>, theme: &Theme) -> 
         }
         if trimmed.trim().is_empty() {
             flush_para(&mut out, &mut last_block, &mut paragraph);
+            if paragraph.is_empty() && table_buf.is_empty() {
+                checkpoint_start = Some(consumed.min(text.len()));
+                checkpoint_end = Some(out.len());
+                checkpoint_block = last_block;
+            }
             continue;
         }
         if heading_level(trimmed).is_some()
@@ -149,6 +282,11 @@ pub fn render(text: &str, width: usize, needle: Option<&str>, theme: &Theme) -> 
     flush_para(&mut out, &mut last_block, &mut paragraph);
     if out.is_empty() {
         out.push(indent_line(Vec::new(), theme));
+    }
+    if let (Some(state), Some(tail_start), Some(prefix_end)) =
+        (state.as_deref_mut(), checkpoint_start, checkpoint_end)
+    {
+        state.commit_checkpoint(text, &out, tail_start, prefix_end, checkpoint_block);
     }
     out
 }
@@ -885,5 +1023,48 @@ mod tests {
         assert!(rendered[3].contains("• second item"));
         assert_eq!(rendered[4].trim(), "");
         assert!(rendered[5].contains("Closing paragraph."));
+    }
+
+    #[test]
+    fn incremental_render_matches_full_render_across_streaming_chunks() {
+        let md = "# 标题\n\n第一段 **粗体** 与 `code`。\n\n- 条目一\n- 条目二\n\n| 名称 | 数值 |\n| --- | ---: |\n| 测试 | 42 |\n\n```rust\nfn main() { println!(\"你好\"); }\n```\n\n结尾 **高亮 needle**";
+        let width = 32;
+        let needle = Some("needle");
+        let theme = theme();
+        let mut state = RenderState::default();
+        let mut end = 0usize;
+        for ch in md.chars() {
+            end += ch.len_utf8();
+            if !md.is_char_boundary(end) {
+                continue;
+            }
+            let prefix = &md[..end];
+            let expected = render(prefix, width, needle, &theme);
+            let actual = render_incremental(prefix, width, needle, &theme, &mut state);
+            assert_eq!(flat(&actual), flat(&expected), "prefix={prefix:?}");
+            assert_eq!(actual, expected, "prefix={prefix:?}");
+        }
+    }
+
+    #[test]
+    fn incremental_state_resets_when_width_or_needle_changes() {
+        let theme = theme();
+        let mut state = RenderState::default();
+        let text = "alpha **beta**\n\ngamma";
+        let first = render_incremental(text, 24, None, &theme, &mut state);
+        assert_eq!(first, render(text, 24, None, &theme));
+        let second = render_incremental(text, 12, Some("beta"), &theme, &mut state);
+        assert_eq!(second, render(text, 12, Some("beta"), &theme));
+        let third = render_incremental(
+            "alpha **beta**\n\ngamma delta",
+            12,
+            Some("beta"),
+            &theme,
+            &mut state,
+        );
+        assert_eq!(
+            third,
+            render("alpha **beta**\n\ngamma delta", 12, Some("beta"), &theme)
+        );
     }
 }

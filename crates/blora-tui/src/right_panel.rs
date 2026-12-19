@@ -9,6 +9,7 @@ mod animation;
 mod chat;
 mod controls;
 mod daemon_chat;
+use daemon_chat::DaemonChatResult;
 mod daemon_files;
 mod document_picker;
 mod document_picker_events;
@@ -120,6 +121,17 @@ pub struct RightPanel {
     cancellations: lifecycle::CancellationRegistry,
     daemon_chat_request: Option<String>,
     daemon_chat_synced: Option<std::time::Instant>,
+    daemon_chat_generation: u64,
+    daemon_chat_job: Option<Receiver<DaemonChatResult>>,
+    daemon_chat_stream: Option<(
+        SessionId,
+        Receiver<crate::daemon_client::EventStreamMessage>,
+    )>,
+    daemon_chat_dirty_sequence: u64,
+    daemon_chat_wake: Option<crate::event_pump::WakeSender>,
+    daemon_chat_force_full: bool,
+    background_wake: Option<crate::event_pump::WakeSender>,
+    chat_projection_dirty: bool,
     redraw_requested: std::cell::Cell<bool>,
 }
 impl Default for RightPanel {
@@ -161,6 +173,14 @@ impl Default for RightPanel {
             cancellations: lifecycle::CancellationRegistry::default(),
             daemon_chat_request: None,
             daemon_chat_synced: None,
+            daemon_chat_generation: 0,
+            daemon_chat_job: None,
+            daemon_chat_stream: None,
+            daemon_chat_dirty_sequence: 0,
+            daemon_chat_wake: None,
+            daemon_chat_force_full: false,
+            background_wake: None,
+            chat_projection_dirty: false,
             redraw_requested: false.into(),
         }
     }
@@ -210,10 +230,31 @@ impl RightPanel {
             }) || self
                 .chat
                 .as_ref()
-                .is_some_and(|chat| chat.running || chat.cache.borrow().reveal_active(now)))
+                .is_some_and(|chat| chat.cache.borrow().reveal_active(now)))
     }
     pub(crate) fn take_redraw_request(&self) -> bool {
         self.redraw_requested.replace(false)
+    }
+    pub(crate) fn mark_chat_projection_dirty(&mut self) {
+        self.chat_projection_dirty = true;
+    }
+    pub(crate) fn set_chat_wake(&mut self, wake: crate::event_pump::WakeSender) {
+        self.daemon_chat_wake = Some(wake.clone());
+        self.background_wake = Some(wake.clone());
+        self.files.worker.set_wake(wake.clone());
+        self.files.set_editor_wake();
+        if let Some(picker) = self.document_picker.as_mut() {
+            picker.set_wake(Some(wake));
+        }
+    }
+    pub(crate) fn mark_chat_projection_dirty_for_session(&mut self, session_id: &SessionId) {
+        if self
+            .chat
+            .as_ref()
+            .is_some_and(|chat| &chat.id == session_id)
+        {
+            self.chat_projection_dirty = true;
+        }
     }
     fn editor_motion_value(&self, now: std::time::Instant) -> f64 {
         self.transitions
@@ -260,6 +301,25 @@ impl RightPanel {
     }
     pub fn chat_focused(&self) -> bool {
         self.focused && self.active == Tab::Chat
+    }
+
+    /// True only when the file editor is actually focused and backing a
+    /// document. A directory listing reuses the Files tab without an editor,
+    /// so BackTab must remain available for the main permission cycle there.
+    pub(crate) fn editor_focused(&self) -> bool {
+        self.focused && self.active == Tab::Files && self.files.editor.is_some()
+    }
+
+    /// True when the embedded terminal is focused and should receive BackTab as
+    /// the terminal's own reverse-tab sequence (`ESC [ Z`).
+    pub(crate) fn terminal_focused(&self) -> bool {
+        self.focused && self.active == Tab::Terminal && self.terminal.is_some()
+    }
+
+    /// Whether a focused right-panel pane owns BackTab itself rather than
+    /// allowing the main permission-mode cycle to handle it.
+    pub(crate) fn backtab_owned_by_panel(&self) -> bool {
+        self.chat_focused() || self.editor_focused() || self.terminal_focused()
     }
     pub fn chat_tool_rows(&self) -> Vec<(Rect, SessionId, Vec<usize>)> {
         if self.active != Tab::Chat || self.collapsed || self.area.get().is_none() {

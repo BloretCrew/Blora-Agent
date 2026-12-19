@@ -32,7 +32,9 @@ pub(super) fn prepare_loop_permission_state(
 
 /// Loop-level permission preparation with the settings modal included in
 /// ownership detection. A settings dialog opened from the side chat must keep
-/// the side target until it closes.
+/// the side target until it closes. Without an owner dialog, ownership follows
+/// the currently focused target so blurring or closing a side chat returns
+/// main-panel changes to the main session.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_loop_permission_state_with_settings(
     mode: PermissionMode,
@@ -43,15 +45,24 @@ pub(super) fn prepare_loop_permission_state_with_settings(
     permission_dialog_open: bool,
     context_dialog_open: bool,
     settings_dialog_open: bool,
-    _stack: &mut crate::dialogs::DialogStack,
+    stack: &mut crate::dialogs::DialogStack,
 ) -> bool {
-    if !provider_dialog_open
+    let dialog_open = provider_dialog_open
+        || add_provider_dialog_open
+        || permission_dialog_open
+        || context_dialog_open
+        || settings_dialog_open;
+    if let Some(top) = stack.top() {
+        panel.sync_control_owner_for_dialog(Some(top));
+    } else if !dialog_open {
+        panel.sync_control_owner();
+    } else if !provider_dialog_open
         && !add_provider_dialog_open
         && !permission_dialog_open
         && !context_dialog_open
         && !settings_dialog_open
     {
-        panel.control_owner = crate::right_panel::ControlOwner::Main;
+        panel.sync_control_owner();
     }
     // `confirmed` is kept as the last confirmed mode for compatibility with
     // callers and tests. Warning emission belongs to explicit mode changes so
@@ -72,9 +83,6 @@ pub(super) fn commit_main_mode(
     confirmed: &mut PermissionMode,
     preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
 ) -> String {
-    if previous == next {
-        return crate::i18n::permission_changed(next);
-    }
     *confirmed = next;
     let mut status = if next == PermissionMode::Yolo && previous != PermissionMode::Yolo {
         bypass_warning(next)
@@ -88,32 +96,19 @@ pub(super) fn commit_main_mode(
 }
 
 pub(super) fn commit_side_mode(
-    previous: PermissionMode,
+    _previous: PermissionMode,
     next: PermissionMode,
     main: PermissionMode,
     panel: &mut crate::right_panel::RightPanel,
 ) -> String {
-    if previous == next {
-        return crate::i18n::permission_changed(next);
-    }
-    panel.apply_permission_with_main(next, main);
-    if next == PermissionMode::Yolo && previous != PermissionMode::Yolo {
+    let entering_yolo = panel
+        .control_chat_mut()
+        .is_some_and(|chat| chat.select_permission_explicit(next, main));
+    if entering_yolo {
         bypass_warning(next)
     } else {
         crate::i18n::permission_changed(next)
     }
-}
-
-/// Apply a side-chat permission change after the daemon accepted it. Side
-/// sessions are persisted server-side, so this path intentionally has no
-/// main-preference write.
-pub(super) fn commit_daemon_side_mode(
-    previous: PermissionMode,
-    next: PermissionMode,
-    main: PermissionMode,
-    panel: &mut crate::right_panel::RightPanel,
-) -> String {
-    commit_side_mode(previous, next, main, panel)
 }
 
 #[cfg(test)]
@@ -377,33 +372,6 @@ pub(super) fn handle_permission_picker(
     }
 }
 
-/// Apply a picker outcome for a side-chat target after its daemon request has
-/// succeeded. Keeping this separate makes the local and daemon paths share
-/// the same warning and state semantics.
-pub(super) fn finish_side_permission_picker(
-    outcome: PermissionPickerOutcome,
-    previous: PermissionMode,
-    next: PermissionMode,
-    main: PermissionMode,
-    panel: &mut crate::right_panel::RightPanel,
-) -> Option<String> {
-    if matches!(
-        outcome,
-        PermissionPickerOutcome::Applied {
-            main_owner: false,
-            ..
-        }
-    ) {
-        if previous == next {
-            Some(crate::i18n::permission_changed(next))
-        } else {
-            Some(commit_side_mode(previous, next, main, panel))
-        }
-    } else {
-        None
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_permission_picker(
     top: Option<DialogId>,
@@ -411,7 +379,7 @@ pub(super) fn dispatch_permission_picker(
     slot: &mut Option<view::PermissionDialog>,
     panel: &mut right_panel::RightPanel,
     permission_mode: &mut PermissionMode,
-    main_owner: bool,
+    _main_owner: bool,
     confirmed: &mut PermissionMode,
     preferences: Option<&dyn crate::display_preferences::DisplayPreferencesBackend>,
     status: &mut String,
@@ -419,6 +387,7 @@ pub(super) fn dispatch_permission_picker(
     if top != Some(DialogId::Permission) || slot.is_none() {
         return false;
     }
+    let main_owner = panel.sync_control_owner_for_dialog(top) == right_panel::ControlOwner::Main;
     let current = if main_owner {
         *permission_mode
     } else {
@@ -432,9 +401,7 @@ pub(super) fn dispatch_permission_picker(
         main_owner: applied_main,
     } = handle_permission_picker(input, slot, current, main_owner)
     {
-        if previous == next {
-            *status = i18n::permission_changed(next);
-        } else if applied_main {
+        if applied_main {
             *permission_mode = next;
             #[cfg(test)]
             let preferences = preferences.unwrap_or(&NoopPermissionPreferences);
@@ -456,13 +423,15 @@ pub(super) fn dispatch_permission_pointer(
     slot: &mut Option<view::PermissionDialog>,
     panel: &mut right_panel::RightPanel,
     permission_mode: &mut PermissionMode,
-    main_owner: bool,
+    _main_owner: bool,
     confirmed: &mut PermissionMode,
     preferences: Option<&dyn crate::display_preferences::DisplayPreferencesBackend>,
     stack: &mut DialogStack,
     status: &mut String,
 ) -> bool {
     if top == Some(DialogId::Permission) {
+        let main_owner =
+            panel.sync_control_owner_for_dialog(top) == right_panel::ControlOwner::Main;
         let handled = dispatch_permission_picker(
             top,
             PickerInput::Click(hit),
@@ -479,9 +448,17 @@ pub(super) fn dispatch_permission_pointer(
     if !allow_open || top.is_some() || !matches!(hit, Some(view::Hit::ToggleApprove)) {
         return false;
     }
+    panel.sync_control_owner_for_dialog(top);
+    let main_owner = panel.control_owner == right_panel::ControlOwner::Main;
     let selected_mode = if main_owner {
+        panel.control_owner = crate::right_panel::ControlOwner::Main;
         *permission_mode
     } else {
+        panel.control_owner = panel
+            .chat
+            .as_ref()
+            .map(|chat| crate::right_panel::ControlOwner::Side(chat.id.clone()))
+            .unwrap_or(crate::right_panel::ControlOwner::Main);
         panel
             .side_permission(*permission_mode)
             .unwrap_or(*permission_mode)
@@ -873,13 +850,71 @@ mod tests {
     }
 
     #[test]
-    fn loop_permission_preparation_restores_main_owner_only_without_owner_dialogs() {
+    fn loop_permission_preparation_keeps_live_side_owner_and_clears_stale_owners() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
         let mut panel = right_panel::RightPanel::default();
-        panel.control_owner = right_panel::ControlOwner::Side(blora_types::SessionId::generate());
+        panel.open(
+            right_panel::Tab::Chat,
+            &runtime,
+            std::path::Path::new("/tmp"),
+        );
+        panel.focused = true;
+        let live_id = panel.chat.as_ref().unwrap().id.clone();
+        panel.control_owner = right_panel::ControlOwner::Side(live_id.clone());
         let mode = PermissionMode::Ask;
         let mut confirmed = PermissionMode::Ask;
         let mut stack = DialogStack::default();
 
+        assert!(!prepare_loop_permission_state(
+            mode,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut stack,
+        ));
+        assert_eq!(
+            panel.control_owner,
+            right_panel::ControlOwner::Side(live_id.clone())
+        );
+
+        panel.control_owner = right_panel::ControlOwner::Side(live_id.clone());
+        assert!(!prepare_loop_permission_state(
+            mode,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut stack,
+        ));
+        assert_eq!(
+            panel.control_owner,
+            right_panel::ControlOwner::Side(live_id.clone())
+        );
+
+        panel.control_owner = right_panel::ControlOwner::Side(blora_types::SessionId::generate());
+        assert!(!prepare_loop_permission_state(
+            mode,
+            &mut confirmed,
+            &mut panel,
+            false,
+            false,
+            false,
+            false,
+            &mut stack,
+        ));
+        assert_eq!(
+            panel.control_owner,
+            right_panel::ControlOwner::Side(live_id)
+        );
+
+        panel.focused = false;
+        panel.control_owner = right_panel::ControlOwner::Side(blora_types::SessionId::generate());
         assert!(!prepare_loop_permission_state(
             mode,
             &mut confirmed,
@@ -1331,10 +1366,21 @@ mod tests {
             Some(PermissionCommandPlan::Set(PermissionMode::Plan))
         );
         assert_eq!(mode, PermissionMode::Plan);
+        assert_eq!(
+            permission_command_plan("yes", ""),
+            Some(PermissionCommandPlan::Set(PermissionMode::Yolo))
+        );
+        mode = PermissionMode::Yolo;
+        assert_eq!(
+            permission_command_plan("yes", ""),
+            Some(PermissionCommandPlan::Set(PermissionMode::Yolo))
+        );
+        assert_eq!(mode, PermissionMode::Yolo);
         assert!(matches!(
             permission_command_plan("yes", "invalid"),
             Some(PermissionCommandPlan::Message(_))
         ));
+        mode = PermissionMode::Plan;
         assert_eq!(mode, PermissionMode::Plan);
         assert_eq!(
             permission_command_plan("auto", ""),
@@ -1363,6 +1409,16 @@ mod tests {
             ),
             ("no", "", PermissionCommandPlan::Set(PermissionMode::Auto)),
             ("auto", "", PermissionCommandPlan::Set(PermissionMode::Auto)),
+            (
+                "no",
+                "参数",
+                PermissionCommandPlan::Message("用法：/no".to_owned()),
+            ),
+            (
+                "auto",
+                "maybe",
+                PermissionCommandPlan::Message("用法：/auto [on|off]".to_owned()),
+            ),
             (
                 "permissions",
                 "invalid",

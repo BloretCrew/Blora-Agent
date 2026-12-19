@@ -38,8 +38,8 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub workspace: &'a Path,
     pub sessions: &'a mut Vec<SessionSummary>,
     pub index: &'a mut usize,
+    pub sessions_refresh_pending: &'a mut bool,
     pub cached: &'a mut Option<(SessionId, blora_session::SessionProjection)>,
-    pub projection: Option<&'a blora_session::SessionProjection>,
     pub session_id: Option<&'a SessionId>,
     pub sidebar: &'a mut view::SidebarState,
     pub drawer_animation: &'a mut interaction_state::DrawerAnimation,
@@ -57,7 +57,6 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub permission_dialog: &'a mut Option<view::PermissionDialog>,
     pub cancel: &'a mut CancelToken,
     pub pending: &'a [ApprovalSummary],
-    pub main_permission_owner: bool,
     pub permission_mode: &'a mut PermissionMode,
     pub confirmed_permission: &'a mut PermissionMode,
     pub display_preferences: &'a dyn crate::display_preferences::DisplayPreferencesBackend,
@@ -88,6 +87,7 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub slash_hits: &'a [&'a slash::SlashCommand],
     pub notice: &'a mut Option<String>,
     pub status: &'a mut String,
+    pub approvals_dirty: &'a mut bool,
 }
 
 pub(super) struct PointerDialogs<'a> {
@@ -104,6 +104,7 @@ pub(super) struct PointerSettings<'a> {
     pub model: &'a mut String,
     pub provider: &'a mut String,
     pub picker_backend: &'a dyn session_picker::SessionPickerBackend,
+    pub local_backend: bool,
 }
 
 pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
@@ -210,7 +211,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.permission_dialog,
         context.right_panel,
         context.permission_mode,
-        context.main_permission_owner,
+        context.right_panel.dialog_owner_is_main(top_dialog),
         context.confirmed_permission,
         Some(context.display_preferences),
         context.dialog_stack,
@@ -265,7 +266,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         top_dialog,
         context.hit.as_ref(),
         open_tool_summary,
-        context.projection,
+        context.cached.as_ref().map(|(_, projection)| projection),
         context
             .right_panel
             .chat
@@ -303,7 +304,9 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         || {
             let selected_model = if model_override.is_empty() {
                 context
-                    .projection
+                    .cached
+                    .as_ref()
+                    .map(|(_, projection)| projection)
                     .and_then(|item| item.model.as_deref())
                     .unwrap_or("")
             } else {
@@ -311,7 +314,9 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
             };
             let selected_provider = if provider_override.is_empty() {
                 context
-                    .projection
+                    .cached
+                    .as_ref()
+                    .map(|(_, projection)| projection)
                     .and_then(|item| item.provider.as_deref())
                     .unwrap_or("")
             } else {
@@ -377,16 +382,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.dialog_stack,
         context.settings_dialog,
     ) {
-        // Sidebar settings are opened by the active UI context. If the side
-        // chat currently owns focus, keep that owner so permission changes in
-        // settings stay scoped to the side session.
-        if context.right_panel.chat_focused()
-            && let Some(chat) = context.right_panel.chat.as_ref()
-        {
-            context.right_panel.control_owner = right_panel::ControlOwner::Side(chat.id.clone());
-        } else {
-            context.right_panel.control_owner = right_panel::ControlOwner::Main;
-        }
+        context.right_panel.control_owner = right_panel::ControlOwner::Main;
         return PointerOutcome::Consumed;
     }
     if let Some(project_index) = project_picker::project_pointer_row(context.hit.as_ref()) {
@@ -422,7 +418,18 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.dialog_stack,
         context.session_picker,
         context.sessions,
+        context.index,
         context.session_id,
+        |sessions, index| {
+            if context.settings_values.local_backend {
+                session_lifecycle::refresh_sessions_from(
+                    context.settings_values.picker_backend,
+                    sessions,
+                    index,
+                );
+                *context.sessions_refresh_pending = false;
+            }
+        },
     ) {
         Some(session_picker::PointerRoute::Opened) => return PointerOutcome::Consumed,
         Some(session_picker::PointerRoute::Submit(row)) => {
@@ -444,7 +451,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         top_dialog,
         context.mode_menu,
         context.dialog_stack,
-        context.projection,
+        context.cached.as_ref().map(|(_, projection)| projection),
         context.runtime,
         context.session_id,
         context.status,
@@ -463,7 +470,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         return PointerOutcome::Consumed;
     }
     let was_focus = settings::focus_mode();
-    let main_owner = context.main_permission_owner;
+    let main_owner = context.right_panel.dialog_owner_is_main(top_dialog);
     let previous_settings_permission = if main_owner {
         *context.permission_mode
     } else {
@@ -489,7 +496,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
             provider: context.settings_values.provider,
         },
         context.status,
-        context.main_permission_owner,
+        main_owner,
         context.display_preferences,
     ) {
         if settings_permission != previous_settings_permission {
@@ -619,7 +626,13 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         }
         return PointerOutcome::Consumed;
     }
-    if approval_backend::resolve_pointer(context.runtime, context.hit.as_ref(), context.pending) {
+    let (approval_consumed, approval_dirty) = approval_backend::resolve_pointer_and_dirty(
+        context.runtime,
+        context.hit.as_ref(),
+        context.pending,
+    );
+    *context.approvals_dirty |= approval_dirty;
+    if approval_consumed {
         return PointerOutcome::Consumed;
     }
     if session_lifecycle::dispatch_pointer_session_navigation(
@@ -644,7 +657,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.permission_dialog,
         context.right_panel,
         context.permission_mode,
-        context.main_permission_owner,
+        context.right_panel.dialog_owner_is_main(top_dialog),
         context.confirmed_permission,
         Some(context.display_preferences),
         context.dialog_stack,
@@ -656,7 +669,10 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         return PointerOutcome::Consumed;
     }
     if context.hit == Some(view::Hit::Hint(view::HintAction::New)) {
-        if view::is_empty_session(context.projection, context.sessions.get(*context.index)) {
+        if view::is_empty_session(
+            context.cached.as_ref().map(|(_, projection)| projection),
+            context.sessions.get(*context.index),
+        ) {
             *context.status = "当前已是新对话".to_owned();
         } else {
             session_lifecycle::create_new_session(

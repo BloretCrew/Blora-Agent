@@ -2309,6 +2309,62 @@
   color: #ff453a;
   border: 0;
 }
+#bloraAgentPage #baRightPanel #baRpArtifacts {
+  overflow: auto;
+  min-height: 0;
+  padding: 6px 10px 10px;
+}
+#bloraAgentPage #baRightPanel #baRpArtifactList {
+  display: grid;
+  gap: 8px;
+}
+#bloraAgentPage #baRightPanel .ba-rp-artifact {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--chat-line);
+  border-radius: 14px;
+  background: var(--rp-chip);
+}
+#bloraAgentPage #baRightPanel .ba-rp-artifact__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#bloraAgentPage #baRightPanel .ba-rp-artifact__head strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+#bloraAgentPage #baRightPanel .ba-rp-artifact__kind,
+#bloraAgentPage #baRightPanel .ba-rp-artifact__path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--chat-muted);
+}
+#bloraAgentPage #baRightPanel .ba-rp-artifact__preview {
+  margin: 0;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--chat-ink);
+}
+#bloraAgentPage #baRightPanel .ba-rp-artifact__open {
+  justify-self: start;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--rp-highlight);
+  border: 0;
+  font-size: 12px;
+}
 #bloraAgentPage #baRightPanel .ba-rp-empty {
   margin: auto;
   padding: 24px 16px;
@@ -2616,7 +2672,7 @@ body:has(#bloraAgentPage.active) .mobile-bottom-tabbar {
   #bloraAgentPage #baDetails:popover-open { opacity: 0; transform: translateX(-50%) translateY(-8px) scale(0.96); }
 }
 
-#bloraAgentPage :is(#baContextPanel, #baChatOptions, #baPlan, #baDaemonPanel, #baConnectorStatus, #baAttachments, #baImageSize, #baRightPanel, #baRpNotice, #baRpHint, #baRpEditor, #baRpFiles, #baRpTerminal, #baRpChat) {
+#bloraAgentPage :is(#baContextPanel, #baChatOptions, #baPlan, #baDaemonPanel, #baConnectorStatus, #baAttachments, #baImageSize, #baRightPanel, #baRpNotice, #baRpHint, #baRpEditor, #baRpFiles, #baRpTerminal, #baRpArtifacts, #baRpChat) {
   transition: opacity 0.22s ease, transform 0.28s var(--spring-soft, cubic-bezier(0.22, 1.15, 0.36, 1)), display 0.24s allow-discrete;
   transition-behavior: allow-discrete;
 }
@@ -2636,7 +2692,7 @@ body:has(#bloraAgentPage.active) .mobile-bottom-tabbar {
   opacity: 0;
   transform: translateX(24px);
 }
-#bloraAgentPage :is(#baRpFiles, #baRpTerminal, #baRpChat)[hidden] {
+#bloraAgentPage :is(#baRpFiles, #baRpTerminal, #baRpArtifacts, #baRpChat)[hidden] {
   display: none;
   opacity: 0;
   transform: translateY(6px);
@@ -2654,7 +2710,7 @@ body:has(#bloraAgentPage.active) .mobile-bottom-tabbar {
     opacity: 0;
     transform: translateX(24px);
   }
-  #bloraAgentPage :is(#baRpFiles, #baRpTerminal, #baRpChat):not([hidden]) {
+  #bloraAgentPage :is(#baRpFiles, #baRpTerminal, #baRpArtifacts, #baRpChat):not([hidden]) {
     opacity: 0;
     transform: translateY(6px);
   }

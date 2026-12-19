@@ -12,6 +12,7 @@ pub(super) struct HeaderCoordinator<'scope> {
     job: Option<thread::ScopedJoinHandle<'scope, (PathBuf, Option<GitStatusInfo>)>>,
     refresh_after: Instant,
     workspace: Option<PathBuf>,
+    wake: Option<crate::event_pump::WakeSender>,
 }
 
 fn current_workspace_result(
@@ -26,10 +27,19 @@ fn current_workspace_result(
 
 impl<'scope> HeaderCoordinator<'scope> {
     pub(super) fn new() -> Self {
+        Self::new_inner(None)
+    }
+
+    pub(super) fn new_with_wake(wake: crate::event_pump::WakeSender) -> Self {
+        Self::new_inner(Some(wake))
+    }
+
+    fn new_inner(wake: Option<crate::event_pump::WakeSender>) -> Self {
         Self {
             job: None,
             refresh_after: Instant::now() - Duration::from_secs(1),
             workspace: None,
+            wake,
         }
     }
 
@@ -64,11 +74,15 @@ impl<'scope> HeaderCoordinator<'scope> {
         {
             self.refresh_after = Instant::now();
             let workspace = workspace.to_path_buf();
+            let wake = self.wake.clone();
             self.job = Some(scope.spawn(move || {
                 let info = runtime
                     .git_indicator(&workspace)
                     .ok()
                     .map(git_status_from_indicator);
+                if let Some(wake) = wake {
+                    wake.notify();
+                }
                 (workspace, info)
             }));
         }
@@ -82,8 +96,16 @@ pub(super) struct GitFrameCoordinator<'scope> {
 
 impl<'scope> GitFrameCoordinator<'scope> {
     pub(super) fn new() -> Self {
+        Self::new_inner(None)
+    }
+
+    pub(super) fn new_with_wake(wake: crate::event_pump::WakeSender) -> Self {
+        Self::new_inner(Some(wake))
+    }
+
+    fn new_inner(wake: Option<crate::event_pump::WakeSender>) -> Self {
         Self {
-            header: HeaderCoordinator::new(),
+            header: HeaderCoordinator::new_inner(wake),
         }
     }
 

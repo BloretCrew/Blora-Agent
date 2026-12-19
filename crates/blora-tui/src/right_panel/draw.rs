@@ -64,9 +64,7 @@ pub(super) fn render(
             panel.chat.as_ref(),
             &theme,
         );
-        for hit in tab_hits.into_iter().rev() {
-            hits.insert(0, hit);
-        }
+        prepend_hits(&mut hits, tab_hits);
     }
     if !full_editor && !mobile {
         let collapse = Rect::new(inner.right() - 2, inner.y, 2, 1);
@@ -76,7 +74,7 @@ pub(super) fn render(
             theme.fg(theme.text_dim)
         };
         frame.render_widget(Paragraph::new("›").style(collapse_style), collapse);
-        hits.insert(0, (collapse, Action::Collapse));
+        hits.push((collapse, Action::Collapse));
     }
     if !full_editor && panel.focused {
         let hint = i18n::tr("right.focused", "● 焦点 · Ctrl+G 返回 · Ctrl+W 关闭");
@@ -105,9 +103,7 @@ pub(super) fn render(
     match panel.active {
         Tab::Info => {
             let rendered = info::render(frame, body, model, &panel.info, panel.active, &theme);
-            for hit in rendered.hits.into_iter().rev() {
-                hits.insert(0, hit);
-            }
+            prepend_hits(&mut hits, rendered.hits);
         }
         Tab::Files if panel.document_picker.is_some() => {
             panel.editor_area.set(None);
@@ -143,7 +139,7 @@ pub(super) fn render(
                 model,
                 &theme,
             ) {
-                hits.insert(0, hit);
+                hits.push(hit);
             }
         }
         Tab::Chat => {
@@ -161,9 +157,7 @@ pub(super) fn render(
                     },
                 );
                 panel.controls.borrow_mut().extend(rendered.controls);
-                for (rect, action) in rendered.hits.into_iter().rev() {
-                    hits.insert(0, (rect, action));
-                }
+                prepend_hits(&mut hits, rendered.hits);
             } else {
                 frame.render_widget(Paragraph::new(panel.chat_error.as_str()), body);
             }
@@ -189,4 +183,13 @@ pub(super) fn render(
         }
     }
     panel.highlight_text_selection(frame, body, &theme);
+}
+
+fn prepend_hits(hits: &mut Vec<(Rect, Action)>, new_hits: Vec<(Rect, Action)>) {
+    if new_hits.is_empty() {
+        return;
+    }
+    let mut combined = new_hits;
+    combined.append(hits);
+    *hits = combined;
 }

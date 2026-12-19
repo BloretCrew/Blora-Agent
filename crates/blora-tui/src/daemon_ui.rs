@@ -4,11 +4,11 @@
 use std::io::stdout;
 use std::time::Instant;
 
-use crossterm::event;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::daemon_client::{ClientLease, DaemonClient, SessionSnapshot};
+use crate::event_pump::{EventPump, Wake};
 use crate::terminal_session::TerminalSession;
 mod composer;
 mod coordinator;
@@ -41,25 +41,54 @@ use view::run_request_notice;
 
 pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error::Error>> {
     let _terminal_session = TerminalSession::enter_daemon()?;
+    let event_pump = EventPump::new();
+    event_pump.start_terminal_reader();
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut ui = Coordinator::load(&client)?;
+    ui.set_wake(event_pump.wake_sender());
     let mut animation = crate::view::ContentAnimation::default();
-    let mut reduce_motion = client
-        .tui_preferences()
-        .map(|preferences| preferences.reduce_motion)
-        .unwrap_or(false);
-    let mut last_preferences_refresh = Instant::now();
+    let mut reduce_motion = false;
+    let mut next_preferences_refresh = Instant::now() + std::time::Duration::from_secs(1);
+    let mut preferences_job: Option<
+        std::sync::mpsc::Receiver<
+            std::result::Result<crate::daemon_client::TuiPreferences, String>,
+        >,
+    > = None;
+    let mut width = 80usize;
     loop {
         let now = Instant::now();
-        let width = terminal_width(&terminal);
-        if now.saturating_duration_since(last_preferences_refresh)
-            >= std::time::Duration::from_secs(1)
-        {
-            last_preferences_refresh = now;
-            if let Ok(preferences) = client.tui_preferences() {
-                reduce_motion = preferences.reduce_motion;
+        let mut redraw_requested = false;
+        if let Some(job) = preferences_job.as_ref() {
+            match job.try_recv() {
+                Ok(Ok(preferences)) => {
+                    let changed = reduce_motion != preferences.reduce_motion;
+                    reduce_motion = preferences.reduce_motion;
+                    preferences_job = None;
+                    if changed {
+                        ui.set_layout(width, reduce_motion);
+                        ui.request_redraw();
+                        redraw_requested = true;
+                    }
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    preferences_job = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        if preferences_job.is_none() && now >= next_preferences_refresh {
+            next_preferences_refresh = now + std::time::Duration::from_secs(1);
+            let client = client.clone();
+            let wake = event_pump.wake_sender();
+            let (tx, rx) = std::sync::mpsc::channel();
+            preferences_job = Some(rx);
+            std::thread::spawn(move || {
+                let preferences = client.tui_preferences().map_err(|error| error.to_string());
+                let _ = tx.send(preferences);
+                wake.notify();
+            });
+        }
+        width = terminal_width(&terminal);
         ui.set_layout(width, reduce_motion);
         if let Some(view) = ui.next_frame() {
             terminal.draw(|frame| {
@@ -69,15 +98,25 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
         let animating = animation.active(now) || ui.reveal_active(now);
         ui.tick(&client, now, width);
         let animating = animating || animation.active(now) || ui.reveal_active(now);
-        if animating || ui.needs_redraw() {
+        if animating || ui.needs_redraw() || redraw_requested {
             ui.request_redraw();
         }
-        if !event::poll(ui.poll_delay(animating))? {
-            continue;
-        }
-        if let EventOutcome::ExitRequested(key) =
-            ui.handle_event(&client, event::read()?, || terminal_width(&terminal))
-        {
+        let wake = match event_pump.recv_timeout(ui.poll_delay(animating)) {
+            Ok(wake) => wake,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("terminal event loop closed".into());
+            }
+        };
+        let event = match wake {
+            Wake::Background => {
+                ui.request_redraw();
+                continue;
+            }
+            Wake::Runtime(_) => continue,
+            Wake::Terminal(event) => event,
+        };
+        if let EventOutcome::ExitRequested(key) = ui.handle_event(&client, event, width) {
             let (lease, message) = ui.exit_context();
             let result = handle_exit_key(
                 key,
@@ -88,6 +127,7 @@ pub fn run_daemon_client(client: DaemonClient) -> Result<(), Box<dyn std::error:
                 message,
                 reduce_motion,
                 Instant::now(),
+                &event_pump,
             )?;
             if apply_exit_key_result(result, message) {
                 break;

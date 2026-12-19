@@ -21,10 +21,15 @@ pub(super) struct ModeBody {
 
 #[derive(Deserialize)]
 pub(super) struct PermissionBody {
+    #[serde(default = "default_permission_mode")]
     permission_mode: String,
     #[serde(default)]
     confirmed: bool,
     expected_sequence: Option<u64>,
+}
+
+fn default_permission_mode() -> String {
+    PermissionMode::Auto.as_str().to_owned()
 }
 
 #[derive(Debug)]
