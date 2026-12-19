@@ -8,9 +8,9 @@ use crate::session_commands::SessionCommands;
 use crate::state_commands::{open_store, resolve_home};
 use crate::{
     acp, agent_commands, command_dispatch, connect_commands, daemon, daemon_commands,
-    daemon_session_commands, github, memory_commands, permission_commands, plugin_commands,
-    run_commands, session_commands, state_commands, tui_commands, usage_commands, user_commands,
-    web_service,
+    daemon_session_commands, desktop_commands, github, memory_commands, permission_commands,
+    plugin_commands, run_commands, session_commands, state_commands, tui_commands, usage_commands,
+    user_commands, web_service,
 };
 use blora_runtime::PermissionMode;
 
@@ -38,6 +38,10 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Commands::Daemon { command }) => {
             daemon_commands::dispatch(cli.home.as_deref(), cli.workspace.as_deref(), command)
+        }
+        Some(Commands::Desktop { command }) => {
+            let home = resolve_home(cli.home.as_deref())?;
+            desktop_commands::dispatch(&home, command)
         }
         Some(Commands::License) => {
             println!("{}", crate::LICENSE_NOTICE);

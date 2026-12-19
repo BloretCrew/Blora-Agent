@@ -374,6 +374,58 @@ mod tests {
     }
 
     #[test]
+    fn desktop_install_update_and_uninstall_commands_parse_paths_and_flags() {
+        let install = Cli::try_parse_from([
+            "blora",
+            "desktop",
+            "install",
+            "/tmp/release",
+            "--install-root",
+            "/tmp/install",
+            "--bin-dir",
+            "/tmp/bin",
+        ])
+        .unwrap();
+        assert!(matches!(
+            install.command,
+            Some(Commands::Desktop {
+                command: crate::cli_schema::DesktopCommands::Install {
+                    ref source,
+                    ref install_root,
+                    ref bin_dir,
+                },
+            }) if source == std::path::Path::new("/tmp/release")
+                && install_root.as_deref() == Some(std::path::Path::new("/tmp/install"))
+                && bin_dir.as_deref() == Some(std::path::Path::new("/tmp/bin"))
+        ));
+
+        let update = Cli::try_parse_from(["blora", "desktop", "update", "/tmp/release"]).unwrap();
+        assert!(matches!(
+            update.command,
+            Some(Commands::Desktop {
+                command: crate::cli_schema::DesktopCommands::Update { .. },
+            })
+        ));
+
+        let uninstall =
+            Cli::try_parse_from(["blora", "desktop", "uninstall", "--purge-data"]).unwrap();
+        assert!(matches!(
+            uninstall.command,
+            Some(Commands::Desktop {
+                command: crate::cli_schema::DesktopCommands::Uninstall {
+                    purge_data: true,
+                    ..
+                },
+            })
+        ));
+
+        for command in ["rollback", "recover"] {
+            let parsed = Cli::try_parse_from(["blora", "desktop", command]).unwrap();
+            assert!(matches!(parsed.command, Some(Commands::Desktop { .. })));
+        }
+    }
+
+    #[test]
     fn run_status_query_reads_interrupted_ledger_without_mutating_it() {
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open(dir.path().join("state.sqlite")).unwrap();

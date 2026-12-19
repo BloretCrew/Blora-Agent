@@ -1402,7 +1402,11 @@ mod tests {
             shutdown: None,
             control_token: None,
             daemon_mode: false,
+            desktop_tickets: Arc::default(),
+            desktop_sessions: Arc::default(),
             stopping: Arc::new(AtomicBool::new(false)),
+            maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance_file: None,
             connector: ConnectorManager::new(dir.join("connector.json"), false),
         }
     }
@@ -1778,7 +1782,11 @@ mod workspace_tests {
             shutdown: None,
             control_token: None,
             daemon_mode: false,
+            desktop_tickets: Arc::default(),
+            desktop_sessions: Arc::default(),
             stopping: Arc::new(AtomicBool::new(false)),
+            maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance_file: None,
             connector: ConnectorManager::new(dir.join("connector.json"), false),
         }
     }

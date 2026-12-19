@@ -122,6 +122,11 @@ pub(crate) enum Commands {
         #[arg(long)]
         worktree: bool,
     },
+    /// Manage the packaged desktop installation and its current-user service.
+    Desktop {
+        #[command(subcommand)]
+        command: DesktopCommands,
+    },
     /// Run the local daemon in the foreground or detach on Unix.
     Daemon {
         #[command(subcommand)]
@@ -216,6 +221,72 @@ pub(crate) enum Commands {
     Connect {
         #[command(subcommand)]
         command: ConnectCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DesktopCommands {
+    /// Check the service the desktop client would connect to.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prevent new work while a packaged update is being activated.
+    Maintenance {
+        #[arg(long)]
+        off: bool,
+    },
+    /// Install a verified desktop release for the current user.
+    Install {
+        /// Directory containing blora-release.json and the platform binaries.
+        source: PathBuf,
+        /// Override the immutable install root.
+        #[arg(long)]
+        install_root: Option<PathBuf>,
+        /// Override the directory that receives the `blora` launcher.
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+    },
+    /// Stage and activate a newer desktop release, rolling back on failure.
+    Update {
+        /// Directory containing blora-release.json and the platform binaries.
+        source: PathBuf,
+        /// Override the immutable install root.
+        #[arg(long)]
+        install_root: Option<PathBuf>,
+        /// Override the directory that receives the `blora` launcher.
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+    },
+    /// Switch back to the release that preceded the active installation.
+    Rollback {
+        /// Override the immutable install root.
+        #[arg(long)]
+        install_root: Option<PathBuf>,
+        /// Override the directory that receives the `blora` launcher.
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+    },
+    /// Remove the desktop installation and service, keeping user data by default.
+    Uninstall {
+        /// Delete the Blora home as well. Unsafe targets are always rejected.
+        #[arg(long)]
+        purge_data: bool,
+        /// Override the immutable install root.
+        #[arg(long)]
+        install_root: Option<PathBuf>,
+        /// Override the directory that receives the `blora` launcher.
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+    },
+    /// Recover an interrupted install, update, rollback, or uninstall.
+    Recover {
+        /// Override the immutable install root.
+        #[arg(long)]
+        install_root: Option<PathBuf>,
+        /// Override the directory that receives the `blora` launcher.
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
     },
 }
 

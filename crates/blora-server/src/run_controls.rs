@@ -84,6 +84,9 @@ pub(super) async fn pump_tasks(
     if state.require_auth {
         return Err(ApiError::forbidden());
     }
+    if state.maintenance.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::conflict("daemon is in maintenance"));
+    }
     let runtime = state.runtime.clone();
     let finished = tokio::task::spawn_blocking(move || runtime.pump())
         .await

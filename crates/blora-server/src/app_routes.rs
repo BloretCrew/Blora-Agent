@@ -22,6 +22,12 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         )
         .route("/daemon/status", get(daemon_api::status))
         .route("/daemon/stop", post(daemon_api::stop))
+        .route("/daemon/maintenance", post(daemon_api::maintenance))
+        .route(
+            "/daemon/desktop/ticket",
+            post(crate::desktop_auth::create_ticket),
+        )
+        .route("/desktop/session", get(crate::desktop_auth::exchange))
         .route(
             "/exchange_github_app_token",
             post(github_oidc_api::exchange).layer(axum::Extension(github_oidc_api::service())),

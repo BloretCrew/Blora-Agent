@@ -49,7 +49,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Run daemon and client package tests
-        run: cargo test --locked -p blora-cli -p blora-server -p blora-storage -p blora-runtime -p blora-tui
+        run: cargo test --locked -p blora-cli -p blora-server -p blora-storage -p blora-runtime -p blora-tui -p blora-desktop --no-default-features
       - name: Verify cancellable foreground shell by platform
         run: cargo test --locked -p blora-exec cancellation --lib
       - name: Verify Windows foreground and background Job Object cleanup
@@ -80,6 +80,7 @@ jobs:
           trap cleanup EXIT
           target/debug/blora --home "$home" daemon start --background --bind 127.0.0.1:0
           target/debug/blora --home "$home" daemon status
+          target/debug/blora --home "$home" desktop status
           target/debug/blora --home "$home" daemon stop
           test ! -e "$home/daemon.json"
           target/debug/blora --home "$home" session list >/dev/null
@@ -105,6 +106,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Windows background daemon did not start' }
             & $blora --home $home daemon status
             if ($LASTEXITCODE -ne 0) { throw 'Windows daemon is not reachable after launcher exit' }
+            & $blora --home $home desktop status
+            if ($LASTEXITCODE -ne 0) { throw 'Windows desktop status command failed' }
             & $blora --home $home daemon stop
             if ($LASTEXITCODE -ne 0) { throw 'Windows daemon did not stop' }
             if (Test-Path (Join-Path $home 'daemon.json')) { throw 'Stale daemon discovery' }

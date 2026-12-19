@@ -251,7 +251,11 @@ mod tests {
             shutdown: None,
             control_token: None,
             daemon_mode: false,
+            desktop_tickets: Arc::default(),
+            desktop_sessions: Arc::default(),
             stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance_file: None,
             connector: crate::connector::ConnectorManager::from_env(false),
         };
         let response = update_tui_preferences(
@@ -319,7 +323,11 @@ mod tests {
             shutdown: None,
             control_token: None,
             daemon_mode: false,
+            desktop_tickets: Arc::default(),
+            desktop_sessions: Arc::default(),
             stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance_file: None,
             connector: crate::connector::ConnectorManager::from_env(false),
         }
     }

@@ -13,6 +13,7 @@ pub(crate) fn dispatch(
         | Commands::Acp
         | Commands::Sdk { .. }
         | Commands::Daemon { .. }
+        | Commands::Desktop { .. }
         | Commands::Backup { .. }
         | Commands::Restore { .. }
         | Commands::Usage { .. }

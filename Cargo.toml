@@ -30,6 +30,7 @@ members = [
     "crates/blora-sdk-protocol",
     "crates/blora-cli",
     "crates/blora-github",
+    "crates/blora-desktop",
 ]
 
 [workspace.package]
@@ -70,6 +71,7 @@ blora-harness = { path = "crates/blora-harness" }
 blora-lsp = { path = "crates/blora-lsp" }
 blora-tui = { path = "crates/blora-tui" }
 blora-github = { path = "crates/blora-github" }
+blora-desktop = { path = "crates/blora-desktop", default-features = false }
 axum = { version = "0.8", features = ["json", "ws"] }
 base64 = "0.22"
 ring = "0.17"

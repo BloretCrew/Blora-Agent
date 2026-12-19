@@ -19,6 +19,8 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            target_os: linux
+            target_arch: x86_64
             archive: tar.gz
             binary: blora
           - name: macos-x86_64
@@ -26,16 +28,22 @@ jobs:
             # this repository, and Apple clang cross-builds aarch64 from Intel.
             os: macos-15-intel
             target: x86_64-apple-darwin
+            target_os: macos
+            target_arch: x86_64
             archive: tar.gz
             binary: blora
           - name: macos-aarch64
             os: macos-15-intel
             target: aarch64-apple-darwin
+            target_os: macos
+            target_arch: aarch64
             archive: tar.gz
             binary: blora
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            target_os: windows
+            target_arch: x86_64
             archive: zip
             binary: blora.exe
 
@@ -46,8 +54,24 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Install Rust target
         run: rustup target add ${{ matrix.target }}
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libxdo-dev \
+            libsoup-3.0-dev \
+            libdbus-1-dev
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p blora-cli
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p blora-cli
+          cargo build --release --locked --target ${{ matrix.target }} -p blora-desktop --features host --bin blora-desktop
       - name: Package Unix binary
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -57,6 +81,29 @@ jobs:
           mkdir -p package
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" package/blora
           tar -czf "blora-${version}-${{ matrix.name }}.tar.gz" -C package blora
+          desktop="blora-desktop-${version}-${{ matrix.name }}"
+          mkdir -p "${desktop}/bin"
+          cp "target/${{ matrix.target }}/release/blora" "${desktop}/bin/blora"
+          cp "target/${{ matrix.target }}/release/blora-desktop" "${desktop}/bin/blora-desktop"
+          python3 - "${desktop}" "${version}" "${{ matrix.target_os }}" "${{ matrix.target_arch }}" <<'PY'
+          import hashlib, json, pathlib, sys
+          root, version, target_os, target_arch = sys.argv[1:5]
+          files = []
+          for relative in ("bin/blora", "bin/blora-desktop"):
+              path = pathlib.Path(root) / relative
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              files.append({"path": relative, "sha256": digest})
+          manifest = {
+              "version": version,
+              "target_os": target_os,
+              "target_arch": target_arch,
+              "files": files,
+          }
+          pathlib.Path(root, "blora-release.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+          tar -czf "${desktop}.tar.gz" -C "${desktop}" .
       - name: Package Windows binary
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -65,6 +112,24 @@ jobs:
           New-Item -ItemType Directory -Force package | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "package/${{ matrix.binary }}"
           Compress-Archive -Path "package/${{ matrix.binary }}" -DestinationPath "blora-$version-${{ matrix.name }}.zip" -Force
+          $desktop = "blora-desktop-$version-${{ matrix.name }}"
+          $root = Join-Path (Get-Location) $desktop
+          New-Item -ItemType Directory -Force (Join-Path $root 'bin') | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/blora.exe" (Join-Path $root 'bin/blora.exe')
+          Copy-Item "target/${{ matrix.target }}/release/blora-desktop.exe" (Join-Path $root 'bin/blora-desktop.exe')
+          $files = @('bin/blora.exe', 'bin/blora-desktop.exe') | ForEach-Object {
+            $digest = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $root $_)).Hash.ToLowerInvariant()
+            [ordered]@{ path = $_; sha256 = $digest }
+          }
+          $manifest = [ordered]@{
+            version = $version
+            target_os = '${{ matrix.target_os }}'
+            target_arch = '${{ matrix.target_arch }}'
+            files = @($files)
+          }
+          $json = $manifest | ConvertTo-Json -Depth 5
+          [System.IO.File]::WriteAllText((Join-Path $root 'blora-release.json'), "$json`n", [System.Text.Encoding]::UTF8)
+          Compress-Archive -Path (Join-Path $root '*') -DestinationPath "$desktop.zip" -Force
       - name: Generate checksum (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -74,6 +139,8 @@ jobs:
           asset="blora-${version}-${{ matrix.name }}.tar.gz"
           test -n "${asset}"
           sha256sum "${asset}" > "${asset}.sha256"
+          desktop="blora-desktop-${version}-${{ matrix.name }}.tar.gz"
+          sha256sum "${desktop}" > "${desktop}.sha256"
       - name: Generate checksum (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -83,6 +150,9 @@ jobs:
           $digest = (Get-FileHash -Algorithm SHA256 -Path $asset).Hash.ToLowerInvariant()
           $line = "$digest  $asset`n"
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$asset.sha256"), $line, [System.Text.Encoding]::ASCII)
+          $desktop = "blora-desktop-$version-${{ matrix.name }}.zip"
+          $desktopDigest = (Get-FileHash -Algorithm SHA256 -Path $desktop).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$desktop.sha256"), "$desktopDigest  $desktop`n", [System.Text.Encoding]::ASCII)
       - uses: actions/upload-artifact@v4
         with:
           name: blora-${{ matrix.name }}

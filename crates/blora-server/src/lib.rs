@@ -13,6 +13,7 @@ mod auth_policy;
 mod client_state_api;
 mod connector;
 mod daemon_api;
+mod desktop_auth;
 mod error;
 mod github_oidc_api;
 pub(crate) use api_types::{RunAccepted, TaskQuery};
@@ -93,7 +94,11 @@ pub(crate) struct AppState {
     shutdown: Option<tokio::sync::watch::Sender<bool>>,
     control_token: Option<String>,
     daemon_mode: bool,
+    desktop_tickets: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    desktop_sessions: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
+    maintenance: Arc<std::sync::atomic::AtomicBool>,
+    maintenance_file: Option<PathBuf>,
     pub(crate) connector: Arc<connector::ConnectorManager>,
 }
 

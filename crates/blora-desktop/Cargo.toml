@@ -1,0 +1,51 @@
+[package]
+name = "blora-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Local discovery and session bootstrap for Blora Agent Desktop."
+
+[lib]
+name = "blora_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "blora-desktop"
+path = "src/main.rs"
+required-features = ["host"]
+
+[features]
+default = []
+host = [
+    "dep:open",
+    "dep:tauri",
+    "dep:tauri-build",
+    "dep:tauri-plugin-dialog",
+    "dep:tauri-plugin-notification",
+    "dep:tauri-plugin-single-instance",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+url.workspace = true
+dirs.workspace = true
+fs4.workspace = true
+tauri = { version = "2.12.0", features = ["tray-icon"], optional = true }
+tauri-plugin-single-instance = { version = "2.4.5", optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-notification = { version = "2", optional = true }
+open = { version = "5.3.2", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2.7.6", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

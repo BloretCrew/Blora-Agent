@@ -6,6 +6,8 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 dist/
+!crates/blora-desktop/dist/
+!crates/blora-desktop/dist/**
 /build/
 coverage/
 .cache/

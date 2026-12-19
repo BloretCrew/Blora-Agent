@@ -113,7 +113,11 @@ pub(super) async fn gateway_auth(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if path.starts_with("/api/") || path == "/ws" {
+    if path.starts_with("/api/")
+        || path.starts_with("/daemon/")
+        || path.starts_with("/desktop/")
+        || path == "/ws"
+    {
         if !state.require_auth
             && !request
                 .headers()
@@ -147,7 +151,9 @@ pub(super) async fn gateway_auth(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .unwrap_or_default();
-        if !constant_time_eq(state.control_token.as_deref().unwrap_or_default(), supplied) {
+        if !constant_time_eq(state.control_token.as_deref().unwrap_or_default(), supplied)
+            && !crate::desktop_auth::authorized(&state, request.headers())
+        {
             return ApiError::unauthorized().into_response();
         }
     }

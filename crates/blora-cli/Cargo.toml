@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 blora-crewrouter.workspace = true
+blora-desktop.workspace = true
 blora-github.workspace = true
 blora-runtime.workspace = true
 blora-policy.workspace = true

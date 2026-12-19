@@ -112,7 +112,11 @@ pub(crate) fn message_test_state(runtime: Arc<Runtime>, workspace: PathBuf) -> A
         shutdown: None,
         control_token: None,
         daemon_mode: false,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     }
 }
@@ -180,7 +184,11 @@ impl OAuthHarness {
             shutdown: None,
             control_token: None,
             daemon_mode: false,
+            desktop_tickets: Arc::default(),
+            desktop_sessions: Arc::default(),
             stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance_file: None,
             connector: crate::connector::ConnectorManager::from_env(false),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -504,7 +512,11 @@ async fn daemon_control_routes_require_token_and_stop_gracefully() {
         shutdown: Some(shutdown.clone()),
         control_token: Some("private-test-token".to_owned()),
         daemon_mode: true,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     };
     let router = app(state);
@@ -587,7 +599,11 @@ fn shutdown_test_state(
         shutdown: Some(shutdown),
         control_token: Some("private-test-token".to_owned()),
         daemon_mode: true,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     }
 }
@@ -684,7 +700,11 @@ async fn agent_cancel_route_distinguishes_requested_and_terminal() {
         shutdown: None,
         control_token: None,
         daemon_mode: false,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     };
     let workspace = state.workspace.to_string_lossy().into_owned();
@@ -1299,7 +1319,11 @@ async fn daemon_projection_marks_interrupted_ledger_run_without_rewriting_events
         shutdown: None,
         control_token: Some("recovery-token".to_owned()),
         daemon_mode: true,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     };
     let daemon_json = to_json(&daemon_state, &session_id).unwrap_or_else(|err| panic!("{}", err.0));
@@ -1486,7 +1510,11 @@ async fn interrupted_pending_approval_is_visible_but_cannot_be_resolved() {
         shutdown: None,
         control_token: Some("approval-recovery-token".to_owned()),
         daemon_mode: true,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     };
     let daemon_harness = OAuthHarness::with_state(daemon_state).await;
@@ -2321,7 +2349,11 @@ async fn daemon_mode_requires_bearer_token_for_session_api() {
         shutdown: None,
         control_token: Some("daemon-test-token".to_owned()),
         daemon_mode: true,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     };
     let harness = OAuthHarness::with_state(state).await;
@@ -2421,7 +2453,11 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
         shutdown: None,
         control_token: Some("prefs-test-token".to_owned()),
         daemon_mode: true,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     };
     let harness = OAuthHarness::with_state(state).await;
@@ -2514,7 +2550,11 @@ async fn workspace_defaults_round_trip_through_tui_preferences() {
         shutdown: None,
         control_token: Some("workspace-defaults-token".to_owned()),
         daemon_mode: true,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     };
     let harness = OAuthHarness::with_state(state).await;
@@ -4236,7 +4276,11 @@ async fn session_client_leases_cover_two_clients_and_atomic_last_leave() {
         shutdown: None,
         control_token: None,
         daemon_mode: false,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     };
     let h = OAuthHarness::with_state(state).await;
@@ -4438,7 +4482,11 @@ async fn event_history_is_bounded_and_ordered() {
         shutdown: None,
         control_token: None,
         daemon_mode: false,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     };
     let h = OAuthHarness::with_state(state).await;
@@ -5044,7 +5092,11 @@ async fn http_serves_css_and_sessions() {
         shutdown: None,
         control_token: None,
         daemon_mode: false,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5364,7 +5416,11 @@ async fn submit_run_resumes_a_paused_run_under_the_same_id() {
         shutdown: None,
         control_token: None,
         daemon_mode: false,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
     };
     let session = runtime

@@ -94,10 +94,21 @@ where
     .map_err(|error| error.to_string())?;
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let tick_runtime = runtime.clone();
+    let maintenance_file = connector_home
+        .as_ref()
+        .map(|home| home.join("maintenance.json"));
+    let maintenance = maintenance_file
+        .as_ref()
+        .is_some_and(|path| maintenance_requested(path));
+    let pump_maintenance = Arc::new(std::sync::atomic::AtomicBool::new(maintenance));
+    let pump_flag = pump_maintenance.clone();
     let pump = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             interval.tick().await;
+            if pump_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
             let runtime = tick_runtime.clone();
             if tokio::task::spawn_blocking(move || runtime.pump())
                 .await
@@ -122,7 +133,11 @@ where
         shutdown: control_token.as_ref().map(|_| shutdown_tx.clone()),
         daemon_mode,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: pump_maintenance,
+        maintenance_file,
         control_token,
+        desktop_tickets: Arc::default(),
+        desktop_sessions: Arc::default(),
         connector: connector::ConnectorManager::from_env_for_home(true, connector_home.as_deref()),
     };
     let connector_task = connector::spawn_connector_task(state.clone(), shutdown_rx.clone());
@@ -183,4 +198,11 @@ where
     }
     runtime_for_shutdown.shutdown_mcp_managers();
     result
+}
+
+pub(crate) fn maintenance_requested(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => !metadata.file_type().is_symlink() && metadata.is_file(),
+        Err(_) => false,
+    }
 }

@@ -232,7 +232,9 @@ fn admission(state: &AppState) -> Result<std::sync::MutexGuard<'_, ()>, ApiError
         .run_admission
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+    if state.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        || state.maintenance.load(std::sync::atomic::Ordering::SeqCst)
+    {
         return Err(ApiError::conflict("daemon is stopping"));
     }
     Ok(guard)
@@ -333,6 +335,7 @@ pub(super) fn finish_worker(
             if !succeeded
                 || cancel.is_cancelled()
                 || state.stopping.load(std::sync::atomic::Ordering::SeqCst)
+                || state.maintenance.load(std::sync::atomic::Ordering::SeqCst)
                 || state
                     .runtime
                     .show_session(session)?

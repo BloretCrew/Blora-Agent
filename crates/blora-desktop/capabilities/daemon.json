@@ -1,0 +1,18 @@
+{
+  "identifier": "local-daemon-window",
+  "description": "Allows the connected local daemon page to invoke restricted desktop shell commands.",
+  "local": false,
+  "windows": ["main"],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*/*",
+      "http://localhost:*/*",
+      "http://[\\:\\:1]:*/*"
+    ]
+  },
+  "permissions": [
+    "allow-select-directory",
+    "allow-open-artifact",
+    "allow-open-logs"
+  ]
+}

@@ -1,0 +1,106 @@
+name: Blora Agent Desktop
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/blora-desktop.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/blora-desktop/**'
+      - 'crates/blora-cli/**'
+      - 'crates/blora-server/**'
+      - 'web/blora-agent.js'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/blora-desktop.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/blora-desktop/**'
+      - 'crates/blora-cli/**'
+      - 'crates/blora-server/**'
+      - 'web/blora-agent.js'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blora-desktop-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  format:
+    name: Format and Web syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Check Web script syntax
+        run: node --check web/blora-agent.js
+
+  test:
+    name: Desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            desktop_os: linux
+          - os: macos-14
+            desktop_os: macos
+          - os: windows-latest
+            desktop_os: windows
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.desktop_os }}
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libxdo-dev \
+            libsoup-3.0-dev \
+            libdbus-1-dev
+      - name: Test desktop core library
+        run: cargo test --locked -p blora-desktop --no-default-features --no-fail-fast
+      - name: Check desktop host
+        run: cargo check --locked -p blora-desktop --features host --bin blora-desktop
+      - name: Test desktop host
+        run: cargo test --locked -p blora-desktop --features host --no-fail-fast
+      - name: Build desktop host binary
+        run: cargo build --locked -p blora-desktop --features host --bin blora-desktop
+      - name: Test CLI desktop commands
+        if: runner.os != 'Windows'
+        run: |
+          cargo test --locked -p blora-cli --bin blora desktop_install_update_and_uninstall_commands_parse_paths_and_flags
+          cargo test --locked -p blora-cli --test desktop_flow -- --nocapture
+      - name: Test CLI desktop commands
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test --locked -p blora-cli --bin blora desktop_install_update_and_uninstall_commands_parse_paths_and_flags
+          if ($LASTEXITCODE -ne 0) { throw 'CLI desktop command tests failed' }

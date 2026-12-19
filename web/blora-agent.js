@@ -563,34 +563,38 @@
     },
 
     async open(mode) {
-      this.admin = window.app?.user?.isAdmin === true;
-      this.mode = 'chat';
-      if (!this.admin && /\/manage$/.test(location.hash) && window.app?._writeConsoleHash) {
-        window.app._writeConsoleHash('bloraAgent', { agentMode: 'chat' });
-      }
-      this.bind();
-      this.syncUserAvatar();
-      this.renderModeSwitch();
-      this.applyModeChrome();
-      this.syncComposerState();
-      this.setLoading(true, t('正在加载…'));
-      try {
-        await Promise.all([this.loadModels(), this.loadBalance(), this.loadThinking(), this.loadConnectors()]);
-        this.restoreRunLocation();
-        try {
-          const savedMode = localStorage.getItem('baAgentMode');
-          if (['code', 'work', 'agent'].includes(savedMode)) this.agentMode = savedMode;
-        } catch (_) {}
+      const pending = this._openPromise || (this._openPromise = (async () => {
+        this.admin = window.app?.user?.isAdmin === true;
+        this.mode = 'chat';
+        if (!this.admin && /\/manage$/.test(location.hash) && window.app?._writeConsoleHash) {
+          window.app._writeConsoleHash('bloraAgent', { agentMode: 'chat' });
+        }
+        this.bind();
+        this.syncUserAvatar();
+        this.renderModeSwitch();
         this.applyModeChrome();
-        await this.loadWorkspaces();
-        this.renderAgentMode();
-        await this.loadHistory();
-        if (this.activeId) await this.loadLocalThread(this.activeId);
-        else this.renderThread();
-      } finally {
-        this.setLoading(false);
         this.syncComposerState();
-      }
+        this.setLoading(true, t('正在加载…'));
+        try {
+          await Promise.all([this.loadModels(), this.loadBalance(), this.loadThinking(), this.loadConnectors()]);
+          this.restoreRunLocation();
+          try {
+            const savedMode = localStorage.getItem('baAgentMode');
+            if (['code', 'work', 'agent'].includes(savedMode)) this.agentMode = savedMode;
+          } catch (_) {}
+          this.applyModeChrome();
+          await this.loadWorkspaces();
+          this.renderAgentMode();
+          await this.loadHistory();
+          if (this.activeId) await this.loadLocalThread(this.activeId);
+          else this.renderThread();
+        } finally {
+          this.setLoading(false);
+          this.syncComposerState();
+          this._openPromise = null;
+        }
+      })());
+      await pending;
     },
 
     bind() {
@@ -2054,6 +2058,20 @@
     },
 
     async loadConnectors(background = false) {
+      if (!background && this._connectorsPromise) return this._connectorsPromise;
+      const request = this._loadConnectors(background);
+      if (!background) {
+        this._connectorsPromise = request;
+        try {
+          return await request;
+        } finally {
+          if (this._connectorsPromise === request) this._connectorsPromise = null;
+        }
+      }
+      return request;
+    },
+
+    async _loadConnectors(background = false) {
       const previous = this.connectors;
       try {
         const response = await fetch('/api/connectors', { credentials: 'same-origin' });
@@ -2766,8 +2784,32 @@
     },
 
     async bindLocalSession(sessionId) {
-      const connector = this.connectorById(this.connectorId);
-      if (!connector) return;
+      if (this._openPromise) await this._openPromise;
+      let connector = this.connectorById(this.connectorId);
+      if (!connector) {
+        await this.loadConnectors();
+        if (this.connectorId === 'local') {
+          this.connectorId = this.connectorById('local')?.id
+            || (this.connectors || []).find(item => item.status === 'active')?.id
+            || (this.connectors || [])[0]?.id
+            || this.connectorId;
+        }
+        this.restoreRunLocation();
+        connector = this.connectorById(this.connectorId)
+          || (this.connectors || []).find(item => item.status === 'active' && item.online)
+          || (this.connectors || []).find(item => item.status === 'active')
+          || (this.connectors || [])[0];
+        if (connector && connector.id !== this.connectorId) {
+          this.connectorId = connector.id;
+          this.persistRunLocation();
+          this.renderRunLocation();
+          this.renderConnectorStatus();
+        }
+      }
+      if (!connector) {
+        this.appendError(t('未找到可用的本机连接器'));
+        return;
+      }
       this.setLoading(true, t('正在连接会话…'));
       try {
         const response = await fetch(`/api/connectors/${encodeURIComponent(connector.id)}/sessions/bind`, {

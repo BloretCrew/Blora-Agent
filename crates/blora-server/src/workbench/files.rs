@@ -104,7 +104,9 @@ pub(crate) fn write_workspace_file_inner(
         .run_admission
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+    if state.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        || state.maintenance.load(std::sync::atomic::Ordering::SeqCst)
+    {
         return Err(ApiError::conflict("daemon is stopping"));
     }
     idle(state, session_id)?;

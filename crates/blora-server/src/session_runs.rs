@@ -465,7 +465,9 @@ pub(crate) fn submit_run(
         .run_admission
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+    if state.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        || state.maintenance.load(std::sync::atomic::Ordering::SeqCst)
+    {
         return Err(ApiError::conflict("daemon is stopping"));
     }
     if request_key.ends_with(':') || request_key.len() > 256 {
@@ -708,7 +710,9 @@ pub(super) async fn run_session(
             .run_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        if state.stopping.load(std::sync::atomic::Ordering::SeqCst)
+            || state.maintenance.load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Err(ApiError::conflict("daemon is stopping"));
         }
         admit_run(&state, &session_id, Some(&subject), &options)?

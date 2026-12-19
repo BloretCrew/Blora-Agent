@@ -57,7 +57,9 @@ pub(super) fn session_edit_guard<'a>(
         .run_admission
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+    if state.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        || state.maintenance.load(std::sync::atomic::Ordering::SeqCst)
+    {
         return Err(ApiError::conflict("daemon is stopping").into());
     }
     if let Some(expected) = expected {

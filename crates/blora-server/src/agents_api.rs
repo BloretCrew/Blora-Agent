@@ -1791,7 +1791,9 @@ async fn resume_agent_with_kind(
         .run_admission
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+    if state.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        || state.maintenance.load(std::sync::atomic::Ordering::SeqCst)
+    {
         return Err(ApiError::unavailable("daemon is stopping"));
     }
     let (result, follow_up_status) = if follow_up {
@@ -2017,7 +2019,9 @@ pub(super) async fn send_agent_message(
         .run_admission
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+    if state.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        || state.maintenance.load(std::sync::atomic::Ordering::SeqCst)
+    {
         return Err(ApiError::unavailable("daemon is stopping"));
     }
     let item = state
