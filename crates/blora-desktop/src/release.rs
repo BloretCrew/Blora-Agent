@@ -211,7 +211,7 @@ pub(crate) fn digest_for_test(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn manifest(files: &[(&str, &[u8])]) -> ReleaseManifest {
+    fn manifest(files: &[(String, &[u8])]) -> ReleaseManifest {
         ReleaseManifest {
             version: "v1".into(),
             target_os: std::env::consts::OS.into(),
@@ -219,14 +219,14 @@ mod tests {
             files: files
                 .iter()
                 .map(|(path, bytes)| ReleaseFile {
-                    path: (*path).into(),
+                    path: path.clone(),
                     sha256: digest_for_test(bytes),
                 })
                 .collect(),
         }
     }
 
-    fn write_release(root: &Path, files: &[(&str, &[u8])]) {
+    fn write_release(root: &Path, files: &[(String, &[u8])]) {
         for (path, bytes) in files {
             let target = root.join(path);
             if let Some(parent) = target.parent() {
@@ -236,8 +236,19 @@ mod tests {
         }
     }
 
-    fn required<'a>() -> [(&'a str, &'a [u8]); 2] {
-        [("bin/blora", b"daemon"), ("bin/blora-desktop", b"shell")]
+    fn binary(name: &str) -> String {
+        if cfg!(windows) {
+            format!("bin/{name}.exe")
+        } else {
+            format!("bin/{name}")
+        }
+    }
+
+    fn required() -> [(String, &'static [u8]); 2] {
+        [
+            (binary("blora"), b"daemon"),
+            (binary("blora-desktop"), b"shell"),
+        ]
     }
 
     #[test]
@@ -274,7 +285,7 @@ mod tests {
             verify_release(dir.path(), &manifest(&files[..1])).unwrap_err(),
             ReleaseError::ExtraFile
         );
-        std::fs::remove_file(dir.path().join("bin/blora-desktop")).unwrap();
+        std::fs::remove_file(dir.path().join(&files[1].0)).unwrap();
         assert_eq!(
             verify_release(dir.path(), &manifest(&files[..1])).unwrap_err(),
             ReleaseError::MissingRequiredComponent
@@ -319,12 +330,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let files = required();
         write_release(dir.path(), &files);
-        std::fs::remove_file(dir.path().join("bin/blora")).unwrap();
-        symlink(
-            dir.path().join("bin/blora-desktop"),
-            dir.path().join("bin/blora"),
-        )
-        .unwrap();
+        std::fs::remove_file(dir.path().join(&files[0].0)).unwrap();
+        symlink(dir.path().join(&files[1].0), dir.path().join(&files[0].0)).unwrap();
         assert_eq!(
             verify_release(dir.path(), &manifest(&files)).unwrap_err(),
             ReleaseError::Symlink
@@ -336,7 +343,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let files = required();
         write_release(dir.path(), &files);
-        let oversized = dir.path().join("bin/blora");
+        let oversized = dir.path().join(&files[0].0);
         std::fs::OpenOptions::new()
             .write(true)
             .open(&oversized)

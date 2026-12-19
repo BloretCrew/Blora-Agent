@@ -378,18 +378,29 @@ pub fn remove_staged(root: &Path, version: &str) -> Result<(), InstallError> {
 #[cfg(test)]
 mod launcher_tests {
     use super::*;
+
+    fn binary(name: &str) -> String {
+        if cfg!(windows) {
+            format!("bin/{name}.exe")
+        } else {
+            format!("bin/{name}")
+        }
+    }
+
     fn stage_release(root: &Path, version: &str) {
         let source = root.join(format!("source-{version}"));
+        let daemon = binary("blora");
+        let desktop = binary("blora-desktop");
         fs::create_dir_all(source.join("bin")).unwrap();
-        fs::write(source.join("bin/blora"), b"blora").unwrap();
-        fs::write(source.join("bin/blora-desktop"), b"desktop").unwrap();
+        fs::write(source.join(&daemon), b"blora").unwrap();
+        fs::write(source.join(&desktop), b"desktop").unwrap();
         let manifest = serde_json::json!({
             "version": version,
             "target_os": std::env::consts::OS,
             "target_arch": std::env::consts::ARCH,
             "files": [
-                {"path": "bin/blora", "sha256": crate::release::digest_for_test(b"blora")},
-                {"path": "bin/blora-desktop", "sha256": crate::release::digest_for_test(b"desktop")}
+                {"path": daemon, "sha256": crate::release::digest_for_test(b"blora")},
+                {"path": desktop, "sha256": crate::release::digest_for_test(b"desktop")}
             ]
         });
         fs::write(
@@ -401,6 +412,7 @@ mod launcher_tests {
         fs::remove_dir_all(source).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn activation_updates_and_rolls_back_the_unix_launcher() {
         let workspace = tempfile::tempdir().unwrap();
@@ -429,14 +441,16 @@ mod launcher_tests {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path().join("install");
         let bin = workspace.path().join("bin");
+        let windows = cfg!(windows);
+        let name = if windows { "blora.cmd" } else { "blora" };
         fs::create_dir_all(&bin).unwrap();
-        fs::write(bin.join("blora"), b"#!/bin/sh\necho foreign\n").unwrap();
+        fs::write(bin.join(name), b"#!/bin/sh\necho foreign\n").unwrap();
         assert!(matches!(
-            install_launcher(&root, &bin, "blora", false),
+            install_launcher(&root, &bin, "blora", windows),
             Err(InstallError::UnknownLauncher)
         ));
         assert_eq!(
-            fs::read(bin.join("blora")).unwrap(),
+            fs::read(bin.join(name)).unwrap(),
             b"#!/bin/sh\necho foreign\n"
         );
     }

@@ -1144,17 +1144,27 @@ mod tests {
         }
     }
 
+    fn binary(name: &str) -> String {
+        if cfg!(windows) {
+            format!("bin/{name}.exe")
+        } else {
+            format!("bin/{name}")
+        }
+    }
+
     fn write_release(source: &Path, version: &str) {
+        let daemon = binary("blora");
+        let desktop = binary("blora-desktop");
         fs::create_dir_all(source.join("bin")).unwrap();
-        fs::write(source.join("bin/blora"), b"blora").unwrap();
-        fs::write(source.join("bin/blora-desktop"), b"desktop").unwrap();
+        fs::write(source.join(&daemon), b"blora").unwrap();
+        fs::write(source.join(&desktop), b"desktop").unwrap();
         let manifest = serde_json::json!({
             "version": version,
             "target_os": std::env::consts::OS,
             "target_arch": std::env::consts::ARCH,
             "files": [
-                {"path": "bin/blora", "sha256": crate::release::digest_for_test(b"blora")},
-                {"path": "bin/blora-desktop", "sha256": crate::release::digest_for_test(b"desktop")}
+                {"path": daemon, "sha256": crate::release::digest_for_test(b"blora")},
+                {"path": desktop, "sha256": crate::release::digest_for_test(b"desktop")}
             ]
         });
         fs::write(
