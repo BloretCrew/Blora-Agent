@@ -5498,10 +5498,11 @@
         const parts = buffer.split(/\r?\n\r?\n/);
         buffer = parts.pop() || '';
         for (const part of parts) {
-          const dataLine = part.split('\n').find(line => line.startsWith('data: '));
+          const dataLine = part.split('\n').find(line => line.startsWith('data:'));
           if (!dataLine) continue;
+          const dataText = dataLine.slice(dataLine.startsWith('data: ') ? 6 : 5);
           let event;
-          try { event = JSON.parse(dataLine.slice(6)); } catch (_) { continue; }
+          try { event = JSON.parse(dataText); } catch (_) { continue; }
           if (!signal.aborted) onEvent(event);
         }
       }

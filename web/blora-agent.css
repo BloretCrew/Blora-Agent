@@ -2553,6 +2553,76 @@
   background: var(--chat-blue);
   color: #fff;
 }
+#bloraAgentPage #baRightPanel #baRpPending {
+  padding: 0 12px 8px;
+  display: grid;
+  gap: 8px;
+  max-height: 45%;
+  overflow: auto;
+}
+#bloraAgentPage #baRightPanel #baRpPending:empty { display: none; }
+#bloraAgentPage #baRightPanel #baRpPending .ba-rp-card {
+  border: 1px solid var(--chat-line);
+  border-radius: 12px;
+  padding: 10px;
+  background: var(--rp-chip);
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+}
+#bloraAgentPage #baRightPanel #baRpPending .ba-rp-card header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#bloraAgentPage #baRightPanel #baRpPending .ba-rp-tag {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--chat-blue) 16%, transparent);
+  white-space: nowrap;
+}
+#bloraAgentPage #baRightPanel #baRpPending .ba-rp-card pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  max-height: 180px;
+  overflow: auto;
+}
+#bloraAgentPage #baRightPanel #baRpPending .ba-rp-card__actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+#bloraAgentPage #baRightPanel #baRpPending .ba-rp-question {
+  display: grid;
+  gap: 6px;
+}
+#bloraAgentPage #baRightPanel #baRpPending .ba-rp-question p { margin: 0; }
+#bloraAgentPage #baRightPanel #baRpPending .ba-rp-input {
+  width: 100%;
+  border: 1px solid var(--chat-line);
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  box-sizing: border-box;
+}
+#bloraAgentPage #baRightPanel #baRpPending .ba-rp-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+#bloraAgentPage #baRightPanel #baRpPending .ba-rp-choice small {
+  flex-basis: 100%;
+  color: var(--chat-muted);
+}
+#bloraAgentPage #baRightPanel #baRpShell:not([hidden]) ~ * { display: none; }
+#bloraAgentPage #baRightPanel #baRpShellBar:not([hidden]) { display: flex; }
 #bloraAgentPage #baRightPanel #baRpForm {
   padding: 10px 12px;
   border-top: 1px solid color-mix(in srgb, var(--chat-line) 75%, transparent);

@@ -5,6 +5,7 @@
   const LOCAL_ID = 'local';
   const WORKSPACE_KEY = 'blora-local-workspaces';
   const RUNS_KEY = 'blora-local-runs';
+  const SIDE_SESSIONS_KEY = 'blora-local-side-sessions';
   const encoder = new TextEncoder();
 
   const state = {
@@ -253,6 +254,30 @@
     writeJson(WORKSPACE_KEY, entries.map(item => ({ id: item.id, name: item.name, path: item.path })));
   }
 
+  function sideSessions() {
+    const stored = readJson(SIDE_SESSIONS_KEY, []);
+    const entries = Array.isArray(stored) ? stored : [];
+    return entries
+      .map(entry => (typeof entry === 'string'
+        ? { id: entry, parentThreadId: null }
+        : { id: String(entry?.id ?? ''), parentThreadId: entry?.parentThreadId ? String(entry.parentThreadId) : null }))
+      .filter(entry => entry.id);
+  }
+
+  function sideSessionIds() {
+    return new Set(sideSessions().map(entry => entry.id));
+  }
+
+  function rememberSideSession(id, parentThreadId = null) {
+    if (!id) return;
+    const entries = sideSessions().filter(entry => entry.id !== String(id));
+    entries.push({
+      id: String(id),
+      parentThreadId: parentThreadId ? String(parentThreadId) : null,
+    });
+    writeJson(SIDE_SESSIONS_KEY, entries.slice(-100));
+  }
+
   function jsonResponse(value, status = 200, headers = {}) {
     return new Response(JSON.stringify(value), {
       status,
@@ -273,7 +298,7 @@
       capabilities: ['sessions.read', 'sessions.create', 'runs.status', 'events.history',
         'runs.cancel_by_request', 'runs.model', 'sessions.permission', 'sessions.mode',
         'workspaces', 'daemon.status', 'recap.events', 'recap.runs',
-        'files.read', 'files.write', 'processes.read', 'processes.kill'],
+        'files.read', 'files.write', 'processes.read', 'processes.kill', 'terminal.pty'],
       supportsRecap: true,
       supportsModelPin: true,
     }];
@@ -563,12 +588,24 @@
     };
   }
 
-  async function handleThreads(pathname, url, method, body) {
+  async function handleThreads(pathname, url, method, body, signal) {
     if (pathname === '/api/connectors/threads') {
       if (method !== 'GET') return errorResponse(405, 'method not allowed');
       const { response, data } = await nativeJson('/api/sessions');
       if (!response.ok) return jsonResponse(data, response.status);
-      const rows = Array.isArray(data) ? data : [];
+      const all = Array.isArray(data) ? data : [];
+      if (url.searchParams.get('kind') === 'side') {
+        const parent = url.searchParams.get('parentThreadId') || '';
+        if (!parent) return jsonResponse([]);
+        const tracked = sideSessions()
+          .filter(entry => entry.parentThreadId === parent)
+          .map(entry => entry.id);
+        const byId = new Map(all.map(row => [String(row?.id ?? ''), row]));
+        const rows = tracked.map(id => byId.get(id)).filter(Boolean);
+        return jsonResponse(await Promise.all(rows.map(threadSummary)));
+      }
+      const sideIds = sideSessionIds();
+      const rows = all.filter(row => !sideIds.has(String(row?.id ?? '')));
       return jsonResponse(await Promise.all(rows.map(threadSummary)));
     }
     const threadMatch = pathname.match(/^\/api\/connectors\/threads\/([^/]+)(?:\/(.*))?$/);
@@ -976,7 +1013,7 @@
     if (rest === 'events') {
       if (method !== 'GET') return errorResponse(405, 'method not allowed');
       const after = url.searchParams.get('after') || '0';
-      return proxyEvents(threadId, after);
+      return proxyEvents(threadId, after, signal);
     }
     if (rest === 'attachments' && method === 'POST') {
       const payload = {
@@ -1168,7 +1205,7 @@
     return { kind: 'run.event', ...base, event: { type, payload, sequence } };
   }
 
-  function proxyEvents(sessionId, after) {
+  function proxyEvents(sessionId, after, signal) {
     let controllerRef = null;
     const upstreamAbort = new AbortController();
     const stream = new ReadableStream({
@@ -1179,6 +1216,14 @@
         upstreamAbort.abort();
       },
     });
+    const abortStream = () => {
+      upstreamAbort.abort();
+      try { controllerRef?.close(); } catch (_) {}
+    };
+    if (signal) {
+      if (signal.aborted) abortStream();
+      else signal.addEventListener('abort', abortStream, { once: true });
+    }
     (async () => {
       try {
         const response = await nativeFetch(`/api/sessions/${encodeURIComponent(sessionId)}/events?after=${encodeURIComponent(after)}`, {
@@ -1286,10 +1331,10 @@
     if (pathname === `/api/connectors/${LOCAL_ID}/sessions`) {
       if (method === 'GET') return jsonResponse({ sessions: [] });
       if (method === 'POST') {
-        if (body?.parentThreadId || body?.kind === 'side') {
-          return errorResponse(501, '本机模式不提供侧聊会话', 'unsupported_local_side_chat');
-        }
-        const title = body?.title ? String(body.title).slice(0, 256) : undefined;
+        const side = body?.kind === 'side' || !!body?.parentThreadId;
+        const title = body?.title
+          ? String(body.title).slice(0, 256)
+          : (side ? '侧边对话' : undefined);
         let workspace = body?.workspace ? String(body.workspace) : '';
         if (!workspace && body?.workspaceId) workspace = await resolveWorkspace(body.workspaceId);
         const mode = body?.mode || 'code';
@@ -1299,6 +1344,7 @@
         });
         if (!result.response.ok) return jsonResponse(result.data, result.response.status);
         const session = result.data;
+        if (side) rememberSideSession(session.id, body?.parentThreadId || null);
         const workspaceId = await workspaceIdForPath(session.workspace_path);
         return jsonResponse({
           id: session.id,
@@ -1309,6 +1355,7 @@
           agentMode: session.mode || mode,
           mode: session.mode || mode,
           title: session.title || '',
+          ...(side && body?.parentThreadId ? { parentThreadId: body.parentThreadId } : {}),
           lastSequence: Number(session.last_sequence || 0),
         }, 201);
       }
@@ -1456,13 +1503,15 @@
     const method = String(init.method || input?.method || 'GET').toUpperCase();
     if (!pathname.startsWith('/api/')) return nativeFetch(input, init);
     if (pathname === '/api/sessions/events' || pathname.endsWith('/events')) {
-      if (pathname.startsWith('/api/connectors/threads/')) return handleThreads(pathname, url, method, await decodeBody(input, init));
+      if (pathname.startsWith('/api/connectors/threads/')) {
+        return handleThreads(pathname, url, method, await decodeBody(input, init), init.signal);
+      }
       return nativeFetch(input, init);
     }
     if (pathname === '/api/connectors' || pathname.startsWith('/api/connectors/')) {
       const connectorResult = await handleConnector(pathname, url, method, await decodeBody(input, init));
       if (connectorResult) return connectorResult;
-      const threadResult = await handleThreads(pathname, url, method, await decodeBody(input, init));
+      const threadResult = await handleThreads(pathname, url, method, await decodeBody(input, init), init.signal);
       if (threadResult) return threadResult;
       return errorResponse(404, '未找到本地连接器接口');
     }

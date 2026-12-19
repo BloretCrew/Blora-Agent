@@ -58,7 +58,9 @@ jobs:
           node --check web/ba-right-panel.js
           node --check web/blora-local-adapter.js
           node --check web/blora-agent-watch.js
+          node --check web/ba-pty.js
           node scripts/test-blora-web-stage1.js
+          node scripts/test-blora-web-stage2.js
 
   test:
     name: Desktop (${{ matrix.os }})

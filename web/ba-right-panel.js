@@ -13,9 +13,9 @@
     const invoke = window.__TAURI_INTERNALS__?.invoke;
     return typeof invoke === 'function' ? invoke(command, args) : null;
   };
-  const panes = { files: $('Files'), terminal: $('Terminal') };
-  const names = { files: '文件', terminal: '后台进程' };
-  const icons = { files: 'folder-16-regular', terminal: 'code-20-regular' };
+  const panes = { files: $('Files'), terminal: $('Terminal'), chat: $('Chat') };
+  const names = { files: '文件', terminal: '终端', chat: '侧边对话' };
+  const icons = { files: 'folder-16-regular', terminal: 'code-20-regular', chat: 'chat-16-regular' };
   if (hasDesktopBridge()) {
     panes.artifacts = $('Artifacts');
     names.artifacts = '产物';
@@ -81,7 +81,10 @@
     }
   }
   function stop() {
-    view?.abort.abort();
+    const v = view;
+    clearTimeout(v?.retry);
+    clearTimeout(v?.poll);
+    v?.abort.abort();
     view = null;
     busy();
     hint();
@@ -98,7 +101,7 @@
     catch (error) {
       if (view === v) hint(error.message || t('请求失败'));
     } finally {
-      if (view === v) { v.pending = false; busy(); }
+      if (view === v) { v.pending = false; busy(); chatControls(v); }
     }
   }
   async function api(v, path, data, method = 'POST') {
@@ -144,25 +147,52 @@
       button.tabIndex = tab === active ? 0 : -1;
       $('Tabs').append(button);
     }
-    $('Title').textContent = t({ files: '工作区文件', terminal: '后台进程', artifacts: '产物' }[active]);
+    $('Title').textContent = t({ files: '工作区文件', terminal: '终端', artifacts: '产物', chat: '侧边对话' }[active]);
   }
   function refresh() {
     if (panel.hidden) return;
     stop();
     for (const pane of Object.values(panes)) pane.hidden = true;
     $('Refresh').disabled = true;
-    const required = { files: 'files.read', terminal: 'processes.read', artifacts: 'files.read' }[active];
+    const required = { files: 'files.read', terminal: 'processes.read', artifacts: 'files.read', chat: 'sessions.read' }[active];
     if (required && !supports(required)) return hint(t('连接器版本过旧，请升级本机 Blora 后重试。'));
     if (!session?.threadId || !session.daemonSessionId) return hint(t('请先打开本机会话或发送首条消息。'));
+    if (active === 'chat' && !session.workspaceId) return hint(t('未获取当前会话工作区，请重新打开会话。'));
     $('Refresh').disabled = false;
     panes[active].hidden = false;
-    view = { abort: new AbortController(), base: `/threads/${enc(session.threadId)}` };
+    view = {
+      abort: new AbortController(),
+      base: `/threads/${enc(session.threadId)}`,
+      ready: false,
+      after: 0,
+      side: null,
+      approvals: [],
+      inputs: [],
+    };
     if (active === 'files') { editor(); return task(v => list(v, directory)); }
     if (active === 'terminal') {
+      const pty = supports('terminal.pty') && !!window.BaPty;
+      $('ShellBar').hidden = !pty;
+      if (pty) {
+        window.BaPty.mount({
+          page,
+          connector,
+          base: `/api/sessions/${enc(session.daemonSessionId)}/terminal`,
+          signal: view.abort.signal,
+        });
+      }
       return task(processes);
     }
     if (active === 'artifacts') {
       return task(artifacts);
+    }
+    if (active === 'chat') {
+      $('Messages').replaceChildren();
+      $('Pending').replaceChildren();
+      $('RunStatus').textContent = '';
+      $('Send').disabled = true;
+      $('Stop').hidden = true;
+      return task(history);
     }
   }
   function open(tab = active) {
@@ -194,6 +224,12 @@
   function toggle() { if (panel.hidden) { open(); panel.focus(); } else close(); }
   function removeTab() {
     if (active === 'files' && !dismiss()) return;
+    if (active === 'chat') {
+      $('Prompt').value = '';
+      $('Messages').replaceChildren();
+      $('Pending').replaceChildren();
+      $('RunStatus').textContent = '';
+    }
     tabs.delete(active);
     if (tabs.size) open([...tabs].at(-1));
     else close();
@@ -238,8 +274,18 @@
     drafts.delete(key);
     directory = file?.path.split('/').slice(0, -1).join('/') || '';
     process = null;
-    for (const name of ['Entries', 'Filename', 'Path', 'Processes', 'Output', 'Status', 'ArtifactList']) $(name).replaceChildren();
+    for (const name of ['Entries', 'Filename', 'Path', 'Processes', 'Output', 'Status', 'ArtifactList', 'Messages', 'Pending', 'RunStatus', 'Shell']) $(name).replaceChildren();
     $('Contents').value = '';
+    $('Prompt').value = '';
+    $('RunStatus').textContent = '';
+    $('ShellStatus').textContent = '';
+    $('ShellBar').hidden = true;
+    $('Shell').hidden = true;
+    $('StartShell').hidden = false;
+    $('StartShell').disabled = false;
+    $('EndShell').hidden = true;
+    $('Send').disabled = true;
+    $('Stop').hidden = true;
     $('Kill').hidden = true;
     if (online && expanded && (context || !body.classList.contains('ba-rp-drawer'))) open();
   }
@@ -394,6 +440,456 @@
     await processes(v);
   });
 
+  // Side chat owns its cursor, run, stream, pending set and reconnect timers.
+  // Only the SSE decoder and CSRF plumbing are shared with the main transcript.
+  function sideMessage(v, role, text) {
+    if (view !== v) return null;
+    const list = $('Messages');
+    const empty = list.querySelector('.ba-rp-empty');
+    if (empty) empty.remove();
+    const node = document.createElement('div');
+    node.dataset.role = role;
+    if (role === 'assistant' && typeof page?.renderRich === 'function') {
+      const md = document.createElement('div');
+      md.className = 'ba-markdown';
+      md.innerHTML = page.renderRich(text || '');
+      node.append(md);
+    } else {
+      node.textContent = text || '';
+    }
+    list.append(node);
+    list.scrollTop = list.scrollHeight;
+    return node;
+  }
+  function setAssistantContent(v, node, text) {
+    if (view !== v || !node) return;
+    if (typeof page?.renderRich === 'function') {
+      let md = node.querySelector('.ba-markdown');
+      if (!md) {
+        md = document.createElement('div');
+        md.className = 'ba-markdown';
+        node.replaceChildren(md);
+      }
+      md.innerHTML = page.renderRich(text || '');
+    } else {
+      node.textContent = text || '';
+    }
+  }
+  function chatControls(v) {
+    if (!v || view !== v || active !== 'chat') return;
+    $('Send').disabled = !v.ready || v.pending || !!v.requestId;
+    $('Stop').hidden = !v.requestId;
+    $('Stop').disabled = !!v.pending;
+  }
+  function sideStatus(v, state) {
+    if (view !== v) return;
+    const labels = { failed: '侧聊运行失败', interrupted: '侧聊运行已中断', cancelled: '侧聊运行已取消' };
+    if (state !== 'running') {
+      v.requestId = null;
+      v.echo = null;
+      v.answer = null;
+      v.answerText = '';
+      clearTimeout(v.poll);
+      if (v.approvals.length || v.inputs.length) {
+        v.approvals = [];
+        v.inputs = [];
+        renderSidePending(v);
+      }
+    }
+    if (state !== 'running') $('RunStatus').textContent = labels[state] ? t(labels[state]) : '';
+    chatControls(v);
+    busy();
+  }
+  function sideQuestionTitle(question) {
+    const raw = String(question?.header || question?.question || '').split('\n')[0];
+    const title = Array.from(raw.replace(/[：:]/g, '')).slice(0, 80).join('').trim();
+    return title || '问题';
+  }
+  function renderSidePending(v) {
+    if (view !== v) return;
+    const host = $('Pending');
+    host.replaceChildren();
+    for (const item of v.approvals || []) host.append(sideApprovalCard(v, item));
+    for (const item of v.inputs || []) host.append(sideInputCard(v, item));
+  }
+  function sideApprovalCard(v, item) {
+    const card = document.createElement('article');
+    card.className = 'ba-rp-card';
+    const header = document.createElement('header');
+    const title = document.createElement('strong');
+    title.textContent = item.capability || t('本机审批');
+    const tag = document.createElement('span');
+    tag.className = 'ba-rp-tag';
+    tag.textContent = t('等待审批');
+    header.append(title, tag);
+    const summary = document.createElement('pre');
+    summary.textContent = item.summary || '';
+    const actions = document.createElement('div');
+    actions.className = 'ba-rp-card__actions';
+    const decide = allow => {
+      task(async current => {
+        if (current !== v || current.side !== v.side) return;
+        await api(current, `${current.side}/pending/${enc(item.approvalId)}/approval`, { allow });
+        current.approvals = current.approvals.filter(entry => entry.approvalId !== item.approvalId);
+        renderSidePending(current);
+        if (!current.approvals.length && !current.inputs.length) $('RunStatus').textContent = '';
+      });
+    };
+    const allowButton = row(t('允许'), () => decide(true));
+    allowButton.className = 'blora-button';
+    allowButton.dataset.variant = 'primary';
+    const denyButton = row(t('拒绝'), () => decide(false));
+    denyButton.className = 'blora-button';
+    denyButton.dataset.variant = 'outline';
+    actions.append(allowButton, denyButton);
+    card.append(header, summary, actions);
+    return card;
+  }
+  function sideInputCard(v, item) {
+    const card = document.createElement('article');
+    card.className = 'ba-rp-card';
+    const header = document.createElement('header');
+    const title = document.createElement('strong');
+    title.textContent = t('侧聊提问');
+    const tag = document.createElement('span');
+    tag.className = 'ba-rp-tag';
+    tag.textContent = t('等待回答');
+    header.append(title, tag);
+    card.append(header);
+    const questions = Array.isArray(item.questions) && item.questions.length
+      ? item.questions
+      : [{
+        id: 'legacy',
+        kind: (item.options || []).length ? 'single' : 'text',
+        question: item.question || '',
+        options: (item.options || []).map(label => ({ label, other: false })),
+      }];
+    const readers = [];
+    questions.forEach((question, index) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'ba-rp-question';
+      const label = document.createElement('p');
+      label.textContent = `${questions.length > 1 ? `${index + 1}. ` : ''}${question.question || ''}`;
+      wrap.append(label);
+      const kind = String(question.kind || 'text');
+      if (kind === 'text' || kind === 'folder' || kind === 'file') {
+        const input = document.createElement('input');
+        input.className = 'ba-rp-input';
+        input.type = 'text';
+        input.placeholder = kind === 'folder'
+          ? t('工作区内的文件夹路径')
+          : kind === 'file' ? t('工作区内的文件路径') : t('请输入回答');
+        wrap.append(input);
+        readers.push({ kind, read: () => input.value.trim() });
+      } else {
+        const options = Array.isArray(question.options) && question.options.length
+          ? question.options
+          : (kind === 'boolean' ? [{ label: '是' }, { label: '否' }, { label: '其他', other: true }] : []);
+        const choices = [];
+        const inputType = kind === 'multi' ? 'checkbox' : 'radio';
+        const name = `ba-rp-side-${item.inputRequestId}-${index}`;
+        for (const option of options) {
+          const choice = option && typeof option === 'object' ? option : { label: String(option ?? '') };
+          const labelText = String(choice.label || '');
+          const value = choice.other ? '__other__' : labelText;
+          const choiceRow = document.createElement('label');
+          choiceRow.className = 'ba-rp-choice';
+          const input = document.createElement('input');
+          input.type = inputType;
+          input.name = name;
+          input.value = value;
+          const text = document.createElement('span');
+          text.textContent = labelText;
+          choiceRow.append(input, text);
+          if (choice.description) {
+            const description = document.createElement('small');
+            description.textContent = String(choice.description);
+            choiceRow.append(description);
+          }
+          wrap.append(choiceRow);
+          let otherInput = null;
+          if (choice.other) {
+            otherInput = document.createElement('input');
+            otherInput.className = 'ba-rp-input';
+            otherInput.type = 'text';
+            otherInput.placeholder = t('请输入“其他”内容');
+            wrap.append(otherInput);
+          }
+          choices.push({ input, otherInput, other: !!choice.other, value });
+        }
+        readers.push({
+          kind,
+          read: () => {
+            if (kind === 'multi') {
+              const selected = choices
+                .filter(choice => choice.input.checked && !choice.other)
+                .map(choice => choice.value)
+                .filter(Boolean);
+              const otherChoice = choices.find(choice => choice.other && choice.input.checked);
+              if (otherChoice) {
+                const other = String(otherChoice.otherInput?.value || '').trim();
+                if (!other) return { error: t('请填写“其他”内容') };
+                selected.push(other);
+              }
+              return { value: selected.join(', ') };
+            }
+            const checked = choices.find(choice => choice.input.checked);
+            if (!checked) return { value: '' };
+            if (checked.other) {
+              const other = String(checked.otherInput?.value || '').trim();
+              return other ? { value: other } : { error: t('请填写“其他”内容') };
+            }
+            return { value: checked.value };
+          },
+        });
+      }
+      card.append(wrap);
+    });
+    const compose = () => {
+      const lines = [];
+      for (let index = 0; index < readers.length; index += 1) {
+        const entry = readers[index];
+        let result;
+        if (typeof entry.read === 'function') {
+          const raw = entry.read();
+          result = typeof raw === 'string' ? { value: raw } : raw || { value: '' };
+        } else {
+          result = { value: '' };
+        }
+        if (result.error) return { error: result.error, index };
+        if (!result.value) return { error: t('请回答每一道题'), index };
+        lines.push(`${index + 1}. ${sideQuestionTitle(questions[index])}：${result.value}`);
+      }
+      return { answer: lines.join('\n') };
+    };
+    const actions = document.createElement('div');
+    actions.className = 'ba-rp-card__actions';
+    const submit = row(t('回答'), () => {
+      const composed = compose();
+      if (composed.error) { hint(composed.error); return; }
+      task(async current => {
+        if (current !== v || current.side !== v.side) return;
+        await api(current, `${current.side}/pending/${enc(item.inputRequestId)}/input`, { answer: composed.answer });
+        current.inputs = current.inputs.filter(entry => entry.inputRequestId !== item.inputRequestId);
+        renderSidePending(current);
+        if (!current.approvals.length && !current.inputs.length) $('RunStatus').textContent = '';
+      });
+    });
+    submit.className = 'blora-button';
+    submit.dataset.variant = 'primary';
+    actions.append(submit);
+    card.append(actions);
+    return card;
+  }
+  async function refreshSidePending(v) {
+    if (view !== v || !v.side) return;
+    if (v.pendingRefresh) return v.pendingRefresh;
+    const request = (async () => {
+      try {
+        const data = await api(v, `${v.side}/pending`);
+        if (view !== v) return;
+        v.approvals = Array.isArray(data.approvals) ? data.approvals : [];
+        v.inputs = Array.isArray(data.inputs) ? data.inputs : [];
+        renderSidePending(v);
+      } catch (_) { /* stream events and the run monitor retry pending state. */ }
+    })().finally(() => { if (v.pendingRefresh === request) v.pendingRefresh = null; });
+    v.pendingRefresh = request;
+    return request;
+  }
+  function sideEvent(v, frame) {
+    if (view !== v || !frame) return;
+    const canonical = frame.event || frame;
+    const sequence = Number(frame.sequence || canonical.sequence || 0);
+    if (frame.kind === 'run.event' || canonical.type) {
+      if (sequence && sequence <= v.after) return;
+      if (sequence) v.after = sequence;
+    }
+    if (v.requestId && frame.requestId && frame.requestId !== v.requestId) return;
+    if (frame.kind === 'run.status') {
+      if (frame.status === 'running') {
+        v.requestId = frame.requestId || v.requestId;
+        if (v.requestId) sideMonitor(v);
+      }
+      sideStatus(v, frame.status);
+      return;
+    }
+    const type = canonical.type || frame.kind;
+    if (type === 'approval.requested') $('RunStatus').textContent = t('等待审批');
+    if (type === 'approval.resolved') $('RunStatus').textContent = '';
+    if (['approval.requested', 'approval.resolved', 'input.requested', 'input.resolved'].includes(type)) {
+      refreshSidePending(v);
+    }
+    const text = canonical.payload?.text;
+    if (typeof text !== 'string') return;
+    if (type === 'user.input') {
+      if (text !== v.echo) sideMessage(v, 'user', text);
+      v.echo = v.answer = null;
+    } else if (type === 'assistant.delta') {
+      v.answer ||= sideMessage(v, 'assistant', '');
+      v.answerText = (v.answerText || '') + text;
+      setAssistantContent(v, v.answer, v.answerText);
+      $('Messages').scrollTop = $('Messages').scrollHeight;
+    } else if (type === 'assistant.message.completed') {
+      if (v.answer) {
+        setAssistantContent(v, v.answer, text);
+      } else {
+        const last = $('Messages').lastElementChild;
+        if (last?.dataset.role === 'assistant' && last.textContent.trim() === text.trim()) {
+          setAssistantContent(v, last, text);
+        } else if (text.trim()) {
+          sideMessage(v, 'assistant', text);
+        }
+      }
+      v.answer = null;
+      v.answerText = '';
+      $('Messages').scrollTop = $('Messages').scrollHeight;
+    }
+  }
+  async function sideStream(v) {
+    if (view !== v || !v.side) return;
+    const signal = v.abort.signal;
+    try {
+      const response = await fetch(`/api/connectors${v.side}/events?after=${v.after}`, {
+        credentials: 'same-origin', headers: { Accept: 'text/event-stream' }, signal,
+      });
+      if (!response.ok) throw new Error();
+      if (view !== v || signal.aborted) return;
+      if (v.retry) hint();
+      v.retry = null;
+      await page.readLocalEvents(response, signal, frame => sideEvent(v, frame));
+    } catch (_) { /* EOF and transport errors resume from the same cursor. */ }
+    if (view !== v || signal.aborted) return;
+    hint(t('侧聊连接中断，正在重连…'));
+    v.retry = setTimeout(() => {
+      v.retry = null;
+      if (view === v) sideStream(v);
+    }, 3000);
+  }
+  function sideMonitor(v) {
+    clearTimeout(v.poll);
+    const id = v.requestId;
+    if (!id) return;
+    v.poll = setTimeout(async () => {
+      try {
+        const run = await api(v, `${v.side}/runs/${enc(id)}/status`);
+        if (view !== v || id !== v.requestId) return;
+        // A missed terminal control frame has no cursor. Recover the final history.
+        if (run.status !== 'running') {
+          if (active === 'chat') refresh();
+          return;
+        }
+      } catch (_) { /* retry while the run is live */ }
+      if (view === v && id === v.requestId) sideMonitor(v);
+    }, 5000);
+  }
+  function newRequestId() {
+    try {
+      if (globalThis.crypto?.randomUUID) return `req_${crypto.randomUUID()}`;
+    } catch (_) {}
+    return `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+  async function history(v) {
+    if (view !== v) return;
+    const threads = await api(v, `/threads?kind=side&parentThreadId=${enc(session.threadId)}`);
+    if (view !== v) return;
+    const thread = Array.isArray(threads) ? threads[0] : null;
+    if (thread?.id) {
+      v.side = `/threads/${enc(thread.id)}`;
+      const data = await api(v, v.side);
+      if (view !== v) return;
+      if (data.workspaceId && session?.workspaceId && data.workspaceId !== session.workspaceId) {
+        throw new Error(t('侧聊工作区不匹配'));
+      }
+      for (const item of data.messages || []) {
+        if (['user', 'assistant'].includes(item.role) && item.content) sideMessage(v, item.role, item.content);
+      }
+      v.after = Number(data.connectorSequence || 0);
+      if (data.latestRun?.status === 'running') {
+        v.requestId = data.latestRun.request_id || data.latestRun.requestId || null;
+        const last = $('Messages').lastElementChild;
+        if (last?.dataset.role === 'assistant') {
+          v.answer = last;
+          v.answerText = last.textContent || '';
+        }
+        if (v.requestId) sideMonitor(v);
+        refreshSidePending(v);
+      }
+      sideStatus(v, data.latestRun?.status);
+      sideStream(v);
+    } else {
+      const empty = document.createElement('p');
+      empty.className = 'ba-rp-empty';
+      empty.textContent = t('发送消息开始侧聊，不会影响主对话上下文');
+      $('Messages').append(empty);
+    }
+    v.ready = true;
+    chatControls(v);
+  }
+  $('Form').onsubmit = e => {
+    e.preventDefault();
+    const v = view;
+    const prompt = $('Prompt').value.trim();
+    if (!connector || !v || active !== 'chat' || !prompt || !v.ready || v.pending || v.requestId) return;
+    const ownerConnector = connector;
+    const ownerSession = session;
+    return task(async current => {
+      if (current !== v || active !== 'chat') return;
+      $('Send').disabled = true;
+      if (!current.side) {
+        const data = await api(current, `/${enc(ownerConnector.id)}/sessions`, {
+          kind: 'side',
+          parentThreadId: ownerSession.threadId,
+          workspaceId: ownerSession.workspaceId,
+          mode: 'code',
+          title: '侧边对话',
+        });
+        if (view !== current) return;
+        current.side = `/threads/${enc(data.id)}`;
+        current.after = 0;
+        sideStream(current);
+      }
+      const requestId = newRequestId();
+      current.requestId = requestId;
+      current.echo = prompt;
+      current.answer = null;
+      current.answerText = '';
+      current.approvals = [];
+      current.inputs = [];
+      renderSidePending(current);
+      const node = sideMessage(current, 'user', prompt);
+      $('RunStatus').textContent = '';
+      try {
+        const run = await api(current, `${current.side}/runs`, { prompt, requestId });
+        if (view !== current) return;
+        if ($('Prompt').value.trim() === prompt) $('Prompt').value = '';
+        if (current.requestId === requestId) {
+          if (run.status === 'running') sideMonitor(current);
+          else sideStatus(current, run.status);
+          chatControls(current);
+        }
+      } catch (error) {
+        if (view === current) { node?.remove(); sideStatus(current, 'failed'); }
+        throw error;
+      }
+    });
+  };
+  $('Stop').onclick = () => {
+    const v = view;
+    if (!v?.side || !v.requestId || active !== 'chat') return;
+    return task(async current => {
+      if (current !== v || !current.requestId) return;
+      await api(current, `${current.side}/runs/${enc(current.requestId)}/cancel`, {});
+      if (view !== current) return;
+      sideStatus(current, 'cancelled');
+    });
+  };
+  $('Prompt').onkeydown = e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      $('Form').requestSubmit();
+    }
+  };
+
   async function artifacts(v) {
     const response = await fetch(`/api/artifacts?session=${enc(session.daemonSessionId)}`, {
       credentials: 'same-origin',
@@ -460,12 +956,15 @@
   $('Refresh').onclick = refresh;
   $('Add').onchange = e => { open(e.target.value); e.target.value = ''; };
   document.addEventListener('keydown', e => {
+    if ($('Shell')?.contains?.(e.target)) return;
     if (!connector || e.isComposing || e.altKey || e.metaKey) return;
     const key = e.key.toLowerCase();
     if (e.ctrlKey && key === 'i') { e.preventDefault(); toggle(); return; }
     if (panel.hidden || !panel.contains(e.target)) return;
     if (e.ctrlKey && key === 'w') removeTab();
     else if (e.ctrlKey && key === 'g') toggleButton.focus();
+    else if (e.ctrlKey && key === 'c' && active === 'chat' && view?.requestId
+      && !window.getSelection().toString() && e.target.selectionStart === e.target.selectionEnd) $('Stop').click();
     else if (key === 'escape') close();
     else if (key === 'tab' && (e.ctrlKey || $('Tabs').contains(e.target)) && tabs.size > 1) {
       const list = [...tabs];

@@ -41,6 +41,7 @@
     <link rel="stylesheet" href="/themes.css" />
     <link rel="stylesheet" href="/liquid-glass.css" />
     <link rel="stylesheet" href="/model-library-filter.css" />
+    <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
     <link rel="stylesheet" href="/blora-agent.css" />
     <link rel="stylesheet" href="/blora-agent-watch.css" />
   </head>
@@ -149,8 +150,9 @@
               <select id="baRpAdd" aria-label="打开面板">
                 <option value="">＋</option>
                 <option value="files" data-i18n="文件">文件</option>
-                <option value="terminal">后台进程</option>
-                <option value="artifacts" data-ba-desktop-only hidden>产物</option>
+                <option value="terminal" data-i18n="终端">终端</option>
+                <option value="artifacts" data-ba-desktop-only hidden data-i18n="产物">产物</option>
+                <option value="chat" data-i18n="侧边对话">侧边对话</option>
               </select>
               <button id="baRpClose" type="button" aria-label="收起面板" title="Ctrl+I"><span data-fluent-icon="chevron-right-16-regular" data-fluent-size="18" aria-hidden="true"></span></button>
             </div>
@@ -170,12 +172,27 @@
               </div>
             </section>
             <section id="baRpTerminal" role="tabpanel" aria-labelledby="baRpTab-terminal" hidden>
+              <div class="ba-rp-bar" id="baRpShellBar" hidden>
+                <button type="button" id="baRpStartShell" data-i18n="开启交互终端">开启交互终端</button>
+                <button type="button" id="baRpEndShell" hidden data-i18n="结束终端">结束终端</button>
+                <span id="baRpShellStatus" role="status"></span>
+              </div>
+              <div id="baRpShell" hidden></div>
               <div id="baRpProcesses"></div>
               <div class="ba-rp-bar"><span id="baRpStatus"></span><button type="button" id="baRpKill" data-i18n="终止" hidden>终止</button></div>
               <pre id="baRpOutput" tabindex="0" aria-label="后台进程输出"></pre>
             </section>
             <section id="baRpArtifacts" role="tabpanel" aria-labelledby="baRpTab-artifacts" hidden>
               <div id="baRpArtifactList"></div>
+            </section>
+            <section id="baRpChat" role="tabpanel" aria-labelledby="baRpTab-chat" hidden>
+              <div id="baRpMessages" role="log"></div>
+              <div id="baRpPending"></div>
+              <div id="baRpRunStatus" role="status"></div>
+              <form id="baRpForm">
+                <textarea id="baRpPrompt" rows="3" aria-label="侧边对话消息" placeholder="输入侧边对话消息" data-i18n-placeholder="输入侧边对话消息"></textarea>
+                <div class="ba-rp-bar"><button type="submit" id="baRpSend" data-i18n="发送">发送</button><button type="button" id="baRpStop" data-i18n="停止" hidden>停止</button></div>
+              </form>
             </section>
           </aside>
         </div>
@@ -192,6 +209,7 @@
     <script src="/blora-foundation.js"></script>
     <script src="/blora-select-icons.js"></script>
     <script src="/model-library-filter-bar.js"></script>
+    <script src="/ba-pty.js"></script>
     <script src="/ba-right-panel.js"></script>
     <script src="/blora-agent.js"></script>
     <script src="/blora-agent-watch.js"></script>

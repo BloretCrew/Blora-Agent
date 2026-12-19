@@ -4,25 +4,19 @@
 //! Unix PTYs owned exclusively by one authenticated connector socket.
 
 use super::rpc::is_safe_id;
-use crate::{AppState, workbench};
+use crate::AppState;
+use crate::terminal_core::{PtyTerminal, TerminalError};
+use crate::workbench;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use blora_types::SessionId;
-use nix::fcntl::{FcntlArg, OFlag, fcntl};
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::PtySize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
-use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use uuid::Uuid;
 
 const MAX_TERMINALS: usize = 4;
 const MAX_INPUT: usize = 16 * 1024;
-const MAX_PENDING: usize = 64 * 1024;
-const IDLE: Duration = Duration::from_secs(15 * 60);
-const LIFETIME: Duration = Duration::from_secs(4 * 3600);
 type Failure = (&'static str, String);
 
 fn invalid() -> Failure {
@@ -30,6 +24,13 @@ fn invalid() -> Failure {
 }
 fn unavailable() -> Failure {
     ("terminal_unavailable", "Terminal unavailable".into())
+}
+fn core_failure(error: TerminalError) -> Failure {
+    match error {
+        TerminalError::Invalid => invalid(),
+        TerminalError::Unavailable => unavailable(),
+        TerminalError::Busy => ("terminal_busy", "Input queue full".into()),
+    }
 }
 fn size(params: &Value) -> Result<PtySize, Failure> {
     let dimension = |key: &str| {
@@ -94,8 +95,8 @@ impl Terminals {
             .filter(|t| {
                 t.session == session
                     && t.workspace == workspace
-                    && t.status.is_none()
-                    && !t.expired()
+                    && t.core.exit_status().is_none()
+                    && !t.core.expired()
             })
             .ok_or_else(|| ("terminal_not_found", "Terminal not found".into()))?;
         match method {
@@ -104,27 +105,34 @@ impl Terminals {
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= MAX_INPUT)
                     .ok_or_else(invalid)?;
-                if term.pending.len() + data.len() > MAX_PENDING {
+                if term.core.queue_input(data).is_err() {
                     return Err(("terminal_busy", "Input queue full".into()));
                 }
-                term.pending.extend(data.as_bytes());
+                term.core.touch();
             }
-            "terminal.resize" => term
-                .master
-                .resize(size(params)?)
-                .map_err(|_| unavailable())?,
-            "terminal.close" => term.stop(),
+            "terminal.resize" => {
+                let dimensions = size(params)?;
+                term.core
+                    .resize(dimensions.cols, dimensions.rows)
+                    .map_err(core_failure)?;
+            }
+            "terminal.close" => term.core.stop(),
             _ => unreachable!(),
         }
-        term.last_activity = Instant::now();
         Ok(json!({"ok":true}))
     }
 
     pub(super) fn poll(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
         self.0.retain(|id, term| {
-            if term.expired() { term.stop(); }
-            if let Some(exit_code) = term.pump(id, &mut events) {
+            if term.core.expired() {
+                term.core.stop();
+            }
+            let pump = term.core.pump();
+            if !pump.output.is_empty() {
+                events.push(json!({"type":"event","event":"terminal.output","payload":{"sessionId":term.session,"terminalId":id,"data":STANDARD.encode(&pump.output)}}));
+            }
+            if let Some(exit_code) = pump.exit {
                 tracing::info!(session = %term.session, terminal_id = %id, exit_code, "connector terminal exited");
                 events.push(json!({"type":"event","event":"terminal.exit","payload":{"sessionId":term.session,"terminalId":id,"exitCode":exit_code}}));
                 return false;
@@ -138,132 +146,18 @@ impl Terminals {
 struct Terminal {
     session: String,
     workspace: PathBuf,
-    master: Box<dyn MasterPty + Send>,
-    reader: Box<dyn Read + Send>,
-    writer: Box<dyn Write + Send>,
-    child: Box<dyn Child + Send + Sync>,
-    pending: VecDeque<u8>,
-    status: Option<u32>,
-    opened: Instant,
-    last_activity: Instant,
-}
-
-fn shell(workspace: &Path) -> CommandBuilder {
-    let mut cmd = CommandBuilder::new("/bin/sh");
-    cmd.arg("-i");
-    cmd.env_clear();
-    // portable-pty falls back to HOME if cwd disappears. Never use the daemon home.
-    cmd.cwd(workspace);
-    cmd.env("HOME", workspace);
-    cmd.env("SHELL", "/bin/sh");
-    cmd.env("PATH", "/usr/bin:/bin");
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("LANG", "C.UTF-8");
-    cmd.env("HISTFILE", "/dev/null");
-    cmd
+    core: PtyTerminal,
 }
 
 impl Terminal {
     fn spawn(session: &str, workspace: PathBuf, size: PtySize) -> Result<Self, Failure> {
-        if !workspace.is_absolute() || !workspace.is_dir() || workspace.to_str().is_none() {
-            return Err(unavailable());
-        }
-        let pair = native_pty_system()
-            .openpty(size)
-            .map_err(|_| unavailable())?;
-        let master = pair.master;
-        // Unix master clones share file status flags. Neither a silent shell nor a
-        // blocked stdin can stall the socket heartbeat, shutdown or other sessions.
-        let fd = master.as_raw_fd().ok_or_else(unavailable)?;
-        let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(|_| unavailable())?;
-        fcntl(
-            fd,
-            FcntlArg::F_SETFL(OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK),
-        )
-        .map_err(|_| unavailable())?;
-        let reader = master.try_clone_reader().map_err(|_| unavailable())?;
-        let writer = master.take_writer().map_err(|_| unavailable())?;
-        let child = pair
-            .slave
-            .spawn_command(shell(&workspace))
-            .map_err(|_| unavailable())?;
-        let opened = Instant::now();
+        let core =
+            PtyTerminal::spawn(workspace.clone(), size.cols, size.rows).map_err(core_failure)?;
         Ok(Self {
             session: session.to_owned(),
             workspace,
-            master,
-            reader,
-            writer,
-            child,
-            pending: VecDeque::new(),
-            status: None,
-            opened,
-            last_activity: opened,
+            core,
         })
-    }
-
-    fn expired(&self) -> bool {
-        self.last_activity.elapsed() >= IDLE || self.opened.elapsed() >= LIFETIME
-    }
-
-    fn stop(&mut self) {
-        if self.status.is_some() {
-            return;
-        }
-        // portable-pty creates a new session. The foreground job can be in a
-        // different process group from its interactive shell.
-        if let Some(group) = self.master.process_group_leader().filter(|&g| g > 1) {
-            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
-        }
-        let _ = self.child.kill();
-        self.status = Some(self.child.wait().map_or(1, |s| s.exit_code()));
-    }
-
-    fn pump(&mut self, id: &str, events: &mut Vec<Value>) -> Option<u32> {
-        if self.status.is_none() {
-            match self.child.try_wait() {
-                Ok(Some(s)) => self.status = Some(s.exit_code()),
-                Err(_) => self.stop(),
-                Ok(None) if !self.pending.is_empty() => match self
-                    .writer
-                    .write(self.pending.as_slices().0)
-                {
-                    Ok(0) => self.stop(),
-                    Ok(n) => {
-                        self.pending.drain(..n);
-                    }
-                    Err(e)
-                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-                    {
-                        ()
-                    }
-                    Err(_) => self.stop(),
-                },
-                Ok(None) => (),
-            }
-        }
-        // Leave excess output in the kernel PTY buffer for backpressure. Bound
-        // even the final drain in case a background job keeps the slave open.
-        let mut buf = [0; 8192];
-        for _ in 0..8 {
-            match self.reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => events.push(json!({"type":"event","event":"terminal.output","payload":{"sessionId":self.session,"terminalId":id,"data":STANDARD.encode(&buf[..n])}})),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => { self.stop(); break; }
-            }
-        }
-        self.status
-    }
-}
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        if self.status.is_none() {
-            self.stop();
-            tracing::info!(session = %self.session, "connector terminal disconnected");
-        }
     }
 }
 
@@ -273,7 +167,7 @@ mod tests {
 
     #[test]
     fn terminal_environment_is_allowlisted() {
-        let cmd = shell(Path::new("/tmp"));
+        let cmd = crate::terminal_core::shell(std::path::Path::new("/tmp"));
         let mut names: Vec<_> = cmd.iter_full_env_as_str().map(|(k, _)| k).collect();
         names.sort_unstable();
         assert_eq!(names, ["HISTFILE", "HOME", "LANG", "PATH", "SHELL", "TERM"]);
@@ -283,20 +177,24 @@ mod tests {
     fn terminal_timeout_and_disconnect_reap_the_shell() {
         use nix::errno::Errno;
         use nix::sys::wait::{WaitPidFlag, waitpid};
+        use nix::unistd::Pid;
         let dir = tempfile::tempdir().unwrap();
         for timeout in [true, false] {
             let mut terminals = Terminals::default();
-            let mut terminal =
+            let term =
                 Terminal::spawn("session", dir.path().to_owned(), PtySize::default()).unwrap();
-            let pid = Pid::from_raw(terminal.child.process_id().unwrap() as i32);
-            terminal.last_activity -= IDLE;
-            terminals.0.insert("test".into(), terminal);
+            let pid = Pid::from_raw(term.core.child_pid().unwrap() as i32);
             if timeout {
+                terminals.0.insert("test".into(), term);
+                if let Some(terminal) = terminals.0.get_mut("test") {
+                    terminal.core.expire_for_test();
+                }
                 let events = terminals.poll();
                 assert_eq!(events.last().unwrap()["event"], "terminal.exit");
                 assert!(terminals.0.is_empty());
+            } else {
+                drop(term);
             }
-            drop(terminals);
             assert_eq!(waitpid(pid, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD));
         }
     }

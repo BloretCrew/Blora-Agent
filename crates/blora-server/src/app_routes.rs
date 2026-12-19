@@ -39,6 +39,7 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         .route("/blora-agent.css", get(assets::blora_agent_css))
         .route("/blora-agent-watch.css", get(assets::blora_agent_watch_css))
         .route("/ba-right-panel.js", get(assets::ba_right_panel_js))
+        .route("/ba-pty.js", get(assets::ba_pty_js))
         .route(
             "/blora-local-adapter.js",
             get(assets::blora_local_adapter_js),
@@ -59,6 +60,12 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
             get(assets::model_library_filter_bar_js),
         )
         .route("/vendor/marked.min.js", get(assets::vendor_marked_js))
+        .route("/vendor/xterm/xterm.js", get(assets::vendor_xterm_js))
+        .route("/vendor/xterm/xterm.css", get(assets::vendor_xterm_css))
+        .route(
+            "/vendor/xterm/addon-fit.js",
+            get(assets::vendor_xterm_addon_fit_js),
+        )
         .route(
             "/vendor/fluent-icons.js",
             get(assets::vendor_fluent_icons_js),
@@ -128,10 +135,21 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
             get(marketplace_api::marketplace).post(marketplace_api::install_market_plugin),
         )
         .route("/ws", get(websocket::upgrade))
+        .merge(terminal_routes())
         .layer(CorsLayer::new())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth_policy::gateway_auth,
         ))
         .with_state(state)
+}
+
+#[cfg(unix)]
+fn terminal_routes() -> Router<AppState> {
+    crate::terminal_api::routes()
+}
+
+#[cfg(not(unix))]
+fn terminal_routes() -> Router<AppState> {
+    Router::new()
 }

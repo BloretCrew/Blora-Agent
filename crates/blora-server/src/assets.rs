@@ -15,6 +15,7 @@ const BLORA_AGENT_WATCH_JS: &str = include_str!("../../../web/blora-agent-watch.
 const BLORA_AGENT_CSS: &str = include_str!("../../../web/blora-agent.css");
 const BLORA_AGENT_WATCH_CSS: &str = include_str!("../../../web/blora-agent-watch.css");
 const BA_RIGHT_PANEL_JS: &str = include_str!("../../../web/ba-right-panel.js");
+const BA_PTY_JS: &str = include_str!("../../../web/ba-pty.js");
 const BLORA_LOCAL_ADAPTER_JS: &str = include_str!("../../../web/blora-local-adapter.js");
 const DOM_JS: &str = include_str!("../../../web/dom.js");
 const I18N_JS: &str = include_str!("../../../web/i18n.js");
@@ -28,6 +29,9 @@ const MODEL_LIBRARY_FILTER_BAR_JS: &str = include_str!("../../../web/model-libra
 const VENDOR_MARKED_JS: &str = include_str!("../../../web/vendor/marked.min.js");
 const VENDOR_FLUENT_ICONS_JS: &str = include_str!("../../../web/vendor/fluent-icons.js");
 const VENDOR_FLUENT_ICONS_CSS: &str = include_str!("../../../web/vendor/fluent-icons.css");
+const VENDOR_XTERM_JS: &str = include_str!("../../../web/vendor/xterm/xterm.js");
+const VENDOR_XTERM_CSS: &str = include_str!("../../../web/vendor/xterm/xterm.css");
+const VENDOR_XTERM_ADDON_FIT_JS: &str = include_str!("../../../web/vendor/xterm/addon-fit.js");
 
 pub(super) async fn index(headers: HeaderMap) -> Response {
     static_response(&headers, "text/html; charset=utf-8", INDEX_HTML)
@@ -51,6 +55,10 @@ pub(super) async fn blora_agent_watch_css(headers: HeaderMap) -> Response {
 
 pub(super) async fn ba_right_panel_js(headers: HeaderMap) -> Response {
     js_with_headers(&headers, BA_RIGHT_PANEL_JS)
+}
+
+pub(super) async fn ba_pty_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BA_PTY_JS)
 }
 
 pub(super) async fn blora_local_adapter_js(headers: HeaderMap) -> Response {
@@ -103,6 +111,18 @@ pub(super) async fn vendor_fluent_icons_js(headers: HeaderMap) -> Response {
 
 pub(super) async fn vendor_fluent_icons_css(headers: HeaderMap) -> Response {
     css_with_headers(&headers, VENDOR_FLUENT_ICONS_CSS)
+}
+
+pub(super) async fn vendor_xterm_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, VENDOR_XTERM_JS)
+}
+
+pub(super) async fn vendor_xterm_css(headers: HeaderMap) -> Response {
+    css_with_headers(&headers, VENDOR_XTERM_CSS)
+}
+
+pub(super) async fn vendor_xterm_addon_fit_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, VENDOR_XTERM_ADDON_FIT_JS)
 }
 
 pub(super) async fn vendor_asset(headers: HeaderMap, AxumPath(path): AxumPath<String>) -> Response {
