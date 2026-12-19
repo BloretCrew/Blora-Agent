@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MACOS_LABEL: &str = "com.bloret.blora.daemon";
 pub const SYSTEMD_UNIT: &str = "blora-daemon.service";
@@ -25,21 +26,29 @@ pub fn desktop_entry(executable: &Path, icon: &str) -> String {
 /// requesting elevation. The login trigger and least-privilege principal make
 /// it a per-user service rather than a machine-wide one.
 pub fn windows_login_task(executable: &Path, home: &Path) -> String {
-    let command = executable.to_string_lossy().replace('"', "\\\"");
-    let home = home.to_string_lossy().replace('\'', "''");
+    let xml_escape = |value: &str| {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
+    let command = xml_escape(&executable.to_string_lossy());
+    let home = xml_escape(&home.to_string_lossy());
     format!(
-        "<Task version=\"1.2\"><Triggers><LogonTrigger/></Triggers><Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><Actions><Exec><Command>\"{command}\"</Command><Arguments>--home '{home}' daemon start --bind 127.0.0.1:0</Arguments></Exec></Actions></Task>\n"
+        "<Task version=\"1.2\"><Triggers><LogonTrigger/></Triggers><Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><Actions><Exec><Command>&quot;{command}&quot;</Command><Arguments>--home &quot;{home}&quot; daemon start --bind 127.0.0.1:0</Arguments></Exec></Actions></Task>\n"
     )
 }
 
-/// systemd activates the unit for the logged-in user. `Restart=always` is
-/// intentional: the desktop is only a client, and commands can reconnect to
-/// the daemon while the window is closed.
+/// systemd activates the unit for the logged-in user. `Restart=on-failure`
+/// lets an explicit `blora daemon stop` stay stopped while still restarting
+/// crashes and unexpected exits.
 pub fn systemd_user_unit(executable: &Path, home: &Path) -> String {
     let escaped = executable.to_string_lossy().replace('%', "%%");
     let home = home.to_string_lossy().replace('%', "%%");
     format!(
-        "[Unit]\nDescription=Blora Agent background service\nAfter=default.target\n\n[Service]\nType=simple\nExecStart=\"{escaped}\" --home \"{home}\" daemon start --bind 127.0.0.1:0\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
+        "[Unit]\nDescription=Blora Agent background service\nAfter=default.target\n\n[Service]\nType=simple\nExecStart=\"{escaped}\" --home \"{home}\" daemon start --bind 127.0.0.1:0\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
     )
 }
 
@@ -53,7 +62,7 @@ pub fn launch_agent(executable: &Path, home: &Path) -> String {
     let executable = escape(executable);
     let home = escape(home);
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{MACOS_LABEL}</string><key>ProgramArguments</key><array><string>{executable}</string><string>--home</string><string>{home}</string><string>daemon</string><string>start</string><string>--bind</string><string>127.0.0.1:0</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{MACOS_LABEL}</string><key>ProgramArguments</key><array><string>{executable}</string><string>--home</string><string>{home}</string><string>daemon</string><string>start</string><string>--bind</string><string>127.0.0.1:0</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict></dict></plist>\n"
     )
 }
 
@@ -143,6 +152,55 @@ pub fn install(
             ],
         )?;
         runner.run("schtasks", &["/Run", "/TN", WINDOWS_TASK])?;
+        return Ok(path);
+    }
+    #[allow(unreachable_code)]
+    Err("current platform has no user service".into())
+}
+
+/// Rewrite the registered service so it points at a new release without
+/// changing whether the service is currently running. Updaters stop the old
+/// process first, call `update` to persist the new definition, and then call
+/// `start` when the service was previously running.
+pub fn update(
+    executable: &Path,
+    home: &Path,
+    user_home: &Path,
+    runner: &dyn CommandRunner,
+) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = systemd_path(user_home);
+        write_service_file(&path, &systemd_user_unit(executable, home))?;
+        runner.run("systemctl", &["--user", "daemon-reload"])?;
+        return Ok(path);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = launch_agent_path(user_home);
+        write_service_file(&path, &launch_agent(executable, home))?;
+        let domain = launch_domain();
+        let _ = runner.run(
+            "launchctl",
+            &["bootout", &format!("{domain}/{MACOS_LABEL}")],
+        );
+        return Ok(path);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let path = windows_task_path(user_home);
+        write_service_file(&path, &windows_login_task(executable, home))?;
+        runner.run(
+            "schtasks",
+            &[
+                "/Create",
+                "/TN",
+                WINDOWS_TASK,
+                "/XML",
+                path.to_str().ok_or("invalid service path")?,
+                "/F",
+            ],
+        )?;
         return Ok(path);
     }
     #[allow(unreachable_code)]
@@ -265,14 +323,26 @@ pub fn stop(runner: &dyn CommandRunner) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn launch_domain() -> String {
-    format!("gui/{}", std::env::var("UID").unwrap_or_default())
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|uid| uid.trim().to_owned())
+        .filter(|uid| !uid.is_empty())
+        .or_else(|| std::env::var("UID").ok())
+        .unwrap_or_default();
+    format!("gui/{uid}")
 }
 
 fn write_service_file(path: &Path, contents: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+    let nonce = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), nonce));
     std::fs::write(&temporary, contents).map_err(|error| error.to_string())?;
     std::fs::rename(&temporary, path).map_err(|error| error.to_string())?;
     Ok(())
@@ -299,11 +369,29 @@ mod tests {
         assert!(unit.contains("WantedBy=default.target"));
         assert!(unit.contains("127.0.0.1:0"));
         assert!(unit.contains("--home \"/home/alice/.blora\""));
+        assert!(unit.contains("Restart=on-failure"));
+        assert!(!unit.contains("Restart=always"));
         let plist = launch_agent(path, home);
         assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+        assert!(
+            plist.contains("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>")
+        );
         assert!(plist.contains(MACOS_LABEL));
         let task = windows_login_task(path, home);
         assert!(task.contains("<LogonType>InteractiveToken</LogonType>"));
-        assert!(task.contains("--home '/home/alice/.blora'"));
+        assert!(task.contains("--home &quot;/home/alice/.blora&quot;"));
+        assert!(task.contains("<Command>&quot;/opt/Blora Agent/bin/blora&quot;</Command>"));
+    }
+
+    #[test]
+    fn windows_task_xml_escapes_reserved_characters() {
+        let path = Path::new("C:/Program Files/Blora & Tools/blora.exe");
+        let home = Path::new("C:/Users/A&B/.blora");
+        let task = windows_login_task(path, home);
+        assert!(task.contains(
+            "<Command>&quot;C:/Program Files/Blora &amp; Tools/blora.exe&quot;</Command>"
+        ));
+        assert!(task.contains("--home &quot;C:/Users/A&amp;B/.blora&quot;"));
+        assert!(!task.contains("--home '"));
     }
 }

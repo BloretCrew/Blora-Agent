@@ -8,6 +8,7 @@ __pycache__/
 dist/
 !crates/blora-desktop/dist/
 !crates/blora-desktop/dist/**
+/crates/blora-desktop/gen/
 /build/
 coverage/
 .cache/

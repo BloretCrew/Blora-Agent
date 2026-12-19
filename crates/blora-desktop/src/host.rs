@@ -122,6 +122,11 @@ pub fn run() {
             )?;
             let tray = TrayIconBuilder::with_id("blora")
                 .menu(&menu)
+                .icon(
+                    app.default_window_icon()
+                        .cloned()
+                        .ok_or("missing application icon")?,
+                )
                 .show_menu_on_left_click(true)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => show_main(app),
@@ -131,7 +136,7 @@ pub fn run() {
                 })
                 .build(app)?;
             tray.set_visible(true)?;
-            let _window = tauri::webview::WebviewWindowBuilder::new(
+            let window = tauri::webview::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
@@ -146,7 +151,8 @@ pub fn run() {
             })
             .build()?;
             spawn_background_watcher(app.handle().clone());
-            show_main(app.handle());
+            window.show()?;
+            window.set_focus()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -174,7 +180,11 @@ fn show_main(app: &AppHandle) {
     };
     let _ = window.show();
     let _ = window.set_focus();
-    if let Err(error) = show_connection(&window, app) {
+    let on_launch_page = window
+        .url()
+        .ok()
+        .is_some_and(|url| is_bundled_app_url(&url));
+    if !on_launch_page && let Err(error) = show_connection(&window, app) {
         eprintln!("cannot reconnect Blora Agent Desktop: {error}");
     }
 }
@@ -641,9 +651,13 @@ async fn select_directory(window: WebviewWindow, app: AppHandle) -> Result<Optio
             .map(|path| path.to_string_lossy().into_owned());
         let _ = sender.send(result);
     });
-    tauri::async_runtime::spawn_blocking(move || receiver.recv().unwrap_or(None))
-        .await
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        receiver
+            .recv_timeout(Duration::from_secs(300))
+            .unwrap_or(None)
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

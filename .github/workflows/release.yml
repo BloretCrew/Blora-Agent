@@ -68,9 +68,15 @@ jobs:
             libxdo-dev \
             libsoup-3.0-dev \
             libdbus-1-dev
-      - name: Build
+      - name: Build CLI
+        shell: bash
         run: |
+          set -euo pipefail
           cargo build --release --locked --target ${{ matrix.target }} -p blora-cli
+      - name: Build desktop host
+        shell: bash
+        run: |
+          set -euo pipefail
           cargo build --release --locked --target ${{ matrix.target }} -p blora-desktop --features host --bin blora-desktop
       - name: Package Unix binary
         if: matrix.archive == 'tar.gz'

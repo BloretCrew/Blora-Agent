@@ -458,6 +458,7 @@ impl<'a> Updater<'a> {
         }?;
         debug_assert_eq!(activation.current, target);
         activate_launcher(&self.paths.install_root)?;
+        self.configure_service(target)?;
         transaction.phase = TransactionPhase::ActivationStarted;
         self.write_transaction(&transaction)?;
         if transaction.service_was_running {
@@ -535,16 +536,9 @@ impl<'a> Updater<'a> {
                 self.wait_for_home_lock()?;
                 activate(&self.paths.install_root, &previous)?;
                 activate_launcher(&self.paths.install_root)?;
-                if self.daemon.discover(&self.paths.home).is_ok() {
-                    let executable = installed_blora(&self.paths.install_root, &previous);
-                    let _ = service::install(
-                        &executable,
-                        &self.paths.home,
-                        &self.paths.user_home,
-                        self.runner,
-                    );
-                    let _ = self.wait_ready();
-                }
+                let _ = self.configure_service(&previous);
+                let _ = service::start(&self.paths.user_home, self.runner);
+                let _ = self.wait_ready();
                 Ok(Some(previous))
             }
             Ok(state) => {
@@ -596,14 +590,9 @@ impl<'a> Updater<'a> {
                     activate(&self.paths.install_root, previous)?;
                     activate_launcher(&self.paths.install_root)?;
                     self.restore_snapshot(&transaction)?;
-                    if self.daemon.discover(&self.paths.home).is_ok() {
-                        let executable = installed_blora(&self.paths.install_root, previous);
-                        let _ = service::install(
-                            &executable,
-                            &self.paths.home,
-                            &self.paths.user_home,
-                            self.runner,
-                        );
+                    let _ = self.configure_service(previous);
+                    if transaction.service_was_running {
+                        let _ = service::start(&self.paths.user_home, self.runner);
                         let _ = self.wait_ready();
                         if let Ok(service) = self.daemon.discover(&self.paths.home) {
                             let _ = self.daemon.set_maintenance(&service, false);
@@ -665,6 +654,18 @@ impl<'a> Updater<'a> {
             let _ = fs::remove_dir_all(&self.paths.install_root);
         }
         Ok(())
+    }
+
+    fn configure_service(&self, version: &str) -> Result<(), LifecycleError> {
+        let executable = installed_blora(&self.paths.install_root, version);
+        service::update(
+            &executable,
+            &self.paths.home,
+            &self.paths.user_home,
+            self.runner,
+        )
+        .map(|_| ())
+        .map_err(LifecycleError::Service)
     }
 
     fn daemon_snapshot(&self) -> Result<DaemonSnapshot, LifecycleError> {
@@ -909,7 +910,7 @@ fn ensure_no_foreign_launcher(bin_dir: &Path) -> Result<(), InstallError> {
     match fs::read(&target) {
         Ok(bytes)
             if bytes
-                .windows(16)
+                .windows(b"blora launcher v1".len())
                 .any(|window| window == b"blora launcher v1") =>
         {
             Ok(())
