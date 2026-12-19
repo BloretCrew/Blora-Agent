@@ -162,7 +162,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: blora-${{ matrix.name }}
-          path: blora-*.*
+          path: |
+            blora-*.${{ matrix.archive }}
+            blora-*.${{ matrix.archive }}.sha256
+          if-no-files-found: error
 
   publish:
     name: Publish GitHub release
@@ -198,6 +201,7 @@ jobs:
               --prerelease \
               --generate-notes
           fi
+          find assets -mindepth 1 -maxdepth 1 ! -type f -exec rm -rf {} +
           gh release upload "$GITHUB_REF_NAME" assets/* \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
