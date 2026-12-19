@@ -1021,6 +1021,81 @@
     pointer-events: none;
   }
 
+  /* Two-pane model library: compact provider strip above the model list. */
+  body.ba-model-library-active .ba-model-library-split {
+    display: flex !important;
+    flex: 1 1 auto !important;
+    flex-direction: column !important;
+    gap: 4px !important;
+    height: auto !important;
+    min-height: 0 !important;
+  }
+  body.ba-model-library-active .ba-model-provider-pane {
+    flex: none !important;
+    max-height: 22dvh !important;
+    border-radius: 10px !important;
+  }
+  body.ba-model-library-active .ba-model-provider-list {
+    flex-direction: row !important;
+    gap: 3px !important;
+    height: auto !important;
+    padding: 3px !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+  }
+  body.ba-model-library-active .ba-model-provider {
+    flex: none !important;
+    width: auto !important;
+    gap: 4px !important;
+    padding: 3px 6px !important;
+    border-radius: 8px !important;
+    font-size: 10px !important;
+  }
+  body.ba-model-library-active .ba-model-provider__avatar,
+  body.ba-model-library-active .ba-model-provider__body small { display: none !important; }
+  body.ba-model-library-active .ba-model-provider__body strong { font-size: 10px !important; }
+  body.ba-model-library-active .ba-model-provider__count { font-size: 9px !important; }
+  body.ba-model-library-active .ba-model-library-main {
+    flex: 1 1 auto !important;
+    gap: 4px !important;
+    min-height: 0 !important;
+  }
+  body.ba-model-library-active .ba-model-library-head { display: none !important; }
+  body.ba-model-library-active .ba-model-library-list .ba-model-card {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 4px !important;
+    padding: 3px 6px !important;
+  }
+  body.ba-model-library-active .ba-model-library-list .ba-model-row__main {
+    flex: 1 1 auto !important;
+    gap: 1px !important;
+    min-width: 0 !important;
+  }
+  body.ba-model-library-active .ba-model-library-list .ba-model-row__aside {
+    flex: none !important;
+    gap: 2px !important;
+    max-width: 40% !important;
+  }
+  body.ba-model-library-active .ba-model-library-list .ba-model-row__badges { gap: 2px !important; }
+  body.ba-model-library-active .ba-model-library-list :is(.ba-model-row__meta, .ba-model-row__desc) {
+    overflow: hidden !important;
+    font-size: 9.5px !important;
+    line-height: 1.2 !important;
+    text-overflow: ellipsis !important;
+    white-space: nowrap !important;
+  }
+  body.ba-model-library-active .ba-model-library-list .ba-model-badge { padding: 0 4px !important; font-size: 8px !important; }
+  body.ba-model-library-active .ba-model-library-list .ba-model-price { font-size: 8.5px !important; white-space: nowrap !important; }
+
+  #bloraAgentPage .ba-session-bar { top: 52px !important; gap: 4px !important; }
+  #bloraAgentPage .ba-session-bar .blora-button {
+    min-height: 26px !important;
+    padding-inline: 7px !important;
+    font-size: 10px !important;
+  }
+
   #bloraAgentPage :is(#baHistoryToggle, #baHistoryBack, #baNew, #chat-tools .w-tools-close, .chat-plus, .ba-history__item, .ba-bubble-menu button, .ba-thread-history, .ba-watch-expand):focus-visible,
   #bloraAgentPage :is(#baSend, #baStop, #baInput):focus-visible,
   body.ba-model-library-active .ba-model-library :is(button, input):focus-visible,

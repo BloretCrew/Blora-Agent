@@ -62,23 +62,26 @@ async function main(){
  await cdp.send('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:width===390});await cdp.send('Page.navigate',{url:`${base}/console#bloraAgent/chat`});
  for(let i=0;i<100;i++){if(await cdp.evaluate(`typeof app !== 'undefined'&&!!app.user&&!!window.BloraAgentPage`))break;await sleep(100);}
  await cdp.evaluate(`app.navigateTo('bloraAgent',{agentMode:'chat'})`);await sleep(1500);
- await cdp.evaluate(`BloraAgentPage.models=[{id:'chat-a',name:'Chat Alpha',provider_name:'Provider A'},{id:'chat-b',name:'Chat Beta',provider_name:'Provider B'},{id:'image-a',name:'Image Alpha',output_kind:'image'}];BloraAgentPage.mode='chat';BloraAgentPage.renderModelSelect()`);
+ await cdp.evaluate(`BloraAgentPage.models=[{id:'chat-a',name:'Chat Alpha',provider_id:'pa',provider_name:'Provider A'},{id:'chat-b',name:'Chat Beta',provider_id:'pb',provider_name:'Provider B'},{id:'image-a',name:'Image Alpha',provider_id:'pi',provider_name:'Provider I',output_kind:'image'}];BloraAgentPage.mode='chat';BloraAgentPage.renderModelSelect()`);
  await cdp.evaluate(`document.getElementById('baSystem').focus();document.getElementById('baSystem').select()`);await cdp.send('Input.insertText',{text:'Browser system prompt'});
  await cdp.evaluate(`document.getElementById('baMaxTokens').focus();document.getElementById('baMaxTokens').select()`);await cdp.send('Input.insertText',{text:'8192'});
  await cdp.evaluate(`document.getElementById('baTemperature').focus()`);await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'ArrowRight',code:'ArrowRight',windowsVirtualKeyCode:39});
  await check(`document.getElementById('baSystem').value==='Browser system prompt'&&document.getElementById('baMaxTokens').value==='8192'&&document.getElementById('baTempVal').textContent===Number(document.getElementById('baTemperature').value).toFixed(1)`,'参数输入与温度显示');
  await check(`(()=>{const a=document.querySelector('.ba-option--temperature > span').getBoundingClientRect(),b=document.querySelector('.ba-option--tokens > span').getBoundingClientRect();return Math.abs(a.top-b.top)<1&&document.getElementById('baChatOptions').scrollWidth<=document.getElementById('baChatOptions').clientWidth;})()`,'参数标签对齐无溢出');
  assert.ok(await cdp.click('#baModelPicker'),'打开模型库');await sleep(350);
- await check(`document.querySelectorAll('.ba-model-card').length===2`,'聊天只显示对话模型');
- await cdp.evaluate(`document.querySelector('[data-model-search]').focus()`);await cdp.send('Input.insertText',{text:'Beta'});
- await check(`document.querySelectorAll('.ba-model-card').length===1`,'搜索过滤');
+ await check(`document.querySelectorAll('.ba-model-provider').length===2&&document.querySelectorAll('.ba-model-card').length===1`,'左侧供应商、右侧当前供应商模型');
+ await check(`document.querySelector('.ba-model-provider.is-active')?.textContent.includes('Provider A')`,'默认选中当前模型供应商');
+ assert.ok(await cdp.click('.ba-model-provider[data-provider-key*="pb"]'),'切换供应商');await sleep(200);
+ await check(`document.querySelectorAll('.ba-model-card').length===1&&document.querySelector('.ba-model-card').dataset.modelId==='chat-b'`,'右侧显示所选供应商模型');
+ await cdp.evaluate(`(() => {const el=document.querySelector('[data-ml-filter="q"]');el.value='Beta';el.dispatchEvent(new Event('input',{bubbles:true,composed:true}));})()`);await sleep(200);
+ await check(`document.querySelectorAll('.ba-model-provider').length===1&&document.querySelectorAll('.ba-model-card').length===1`,'搜索过滤');
  assert.ok(await cdp.click('.ba-model-card'),'选择模型');await sleep(350);
- await check(`BloraAgentPage.selectedModel()==='chat-b'&&document.getElementById('baModelPicker').textContent==='Chat Beta'`,'选择同步');
+ await check(`BloraAgentPage.selectedModel()==='chat-b'&&document.getElementById('baModelPicker').textContent==='Provider B · Chat Beta'`,'选择同步');
  await cdp.evaluate(`(() => {const original=BloraAgentPage.sendChat;BloraAgentPage.sendChat=async(text,model)=>{window.__sentModel=model;};document.getElementById('baInput').value='Browser test';BloraAgentPage.send();BloraAgentPage.sendChat=original;})()`);await check(`window.__sentModel==='chat-b'`,'聊天发送使用选中模型');
  await cdp.evaluate(`BloraAgentPage.renderModelSelect()`);await check(`BloraAgentPage.selectedModel()==='chat-b'`,'刷新保留选择');
- await cdp.evaluate(`BloraAgentPage.setModel('chat-a')`);await check(`document.getElementById('baModelPicker').textContent==='Chat Alpha'`,'历史模型同步');
+ await cdp.evaluate(`BloraAgentPage.setModel('chat-a')`);await check(`document.getElementById('baModelPicker').textContent==='Provider A · Chat Alpha'`,'历史模型同步');
  await cdp.evaluate(`BloraAgentPage.mode='imagine';BloraAgentPage.renderModelSelect()`);assert.ok(await cdp.click('#baModelPicker'),'图像模型库');await sleep(300);
- await check(`document.querySelectorAll('.ba-model-card').length===1&&document.querySelector('.ba-model-card').dataset.modelId==='image-a'`,'图像模式过滤');
+ await check(`document.querySelectorAll('.ba-model-provider').length===1&&document.querySelectorAll('.ba-model-card').length===1&&document.querySelector('.ba-model-card').dataset.modelId==='image-a'`,'图像模式过滤');
  await check(`(()=>{const r=BloraAgentPage.modelLibraryDialog.shadowRoot.querySelector('.blora-dialog__panel').getBoundingClientRect();return r.left>=0&&r.right<=innerWidth;})()`,'弹窗无越界');
  if(process.env.AGENT_SCREENSHOT_DIR){const r=await cdp.send('Page.captureScreenshot');require('node:fs').writeFileSync(`${process.env.AGENT_SCREENSHOT_DIR}/agent-picker-${width}.png`,Buffer.from(r.data,'base64'));}
  await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});await sleep(350);await check(`!BloraAgentPage.modelLibraryDialog`,'Escape关闭');

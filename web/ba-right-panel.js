@@ -198,11 +198,9 @@
     if (tabs.size) open([...tabs].at(-1));
     else close();
   }
-  function sync(owner, online, context, local) {
+  function sync(owner, connectorInfo, context, local, switching = false) {
     page = owner;
     const visible = root.classList.contains('active');
-    if (!visible) online = null;
-    online = online && context?.threadId ? online : null;
     if (visible && local && !heartbeat) {
       let pending = false;
       heartbeat = setInterval(async () => {
@@ -211,9 +209,20 @@
         try { await page.loadConnectors(true); } finally { pending = false; }
       }, 10000);
     } else if (!visible || !local) { clearInterval(heartbeat); heartbeat = null; }
+    // A session switch temporarily clears the session context. Keep the
+    // current panel state and stay silent until the next session resolves.
+    if (switching) { $('Notice').hidden = true; return; }
+    const activeConnector = local === true && connectorInfo && connectorInfo.online !== false && context?.threadId
+      ? connectorInfo
+      : null;
+    const online = visible ? activeConnector : null;
     const next = online && JSON.stringify([online.id, context?.threadId, context?.daemonSessionId, context?.workspaceId]);
     if (key === next && JSON.stringify(connector?.capabilities) === JSON.stringify(online?.capabilities)) return;
-    if (connector && !online && visible) {
+    // Missing session context is not a connector disconnect and must never
+    // surface the offline banner.
+    const disconnected = !!connector && visible
+      && (local !== true || !connectorInfo || connectorInfo.online === false);
+    if (disconnected) {
       $('Notice').textContent = local ? t('连接器已离线，本机面板已隐藏。') : t('已离开本机模式，本机面板已隐藏。');
       $('Notice').hidden = false;
       clearTimeout(noticeTimer);

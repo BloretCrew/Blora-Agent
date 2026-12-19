@@ -75,31 +75,13 @@ async function main() {
     assert.match(focused.ring, /inset/);
     assert.ok(!focused.ring.includes(','), `only one focus edge: ${focused.ring}`);
 
-    await go('#bloraAgent/chat', '#baModeSwitch .blora-segmented[data-ind-ready]');
-    await page.evaluate(() => {
-      const track = document.querySelector('#baModeSwitch .blora-segmented');
-      window.modeTrack = track;
-      window.modePill = track.querySelector('.indicator');
-    });
-    const controls = page.locator('#baModeSwitch');
-    for (const mode of ['manage', 'imagine', 'chat']) {
-      const tab = controls.locator(`button[data-value="${mode}"]`);
-      await tab.click();
-      await page.waitForFunction(mode => location.hash === '#bloraAgent/' + mode, mode);
-      assert.ok(await tab.evaluate(async button => {
-        const track = button.parentElement;
-        for (let i = 0; i < 12; i++) {
-          await new Promise(requestAnimationFrame);
-          if (track !== window.modeTrack || track.querySelector('.indicator') !== window.modePill) return false;
-          if (getComputedStyle(track).overflowX !== 'hidden' || track.scrollWidth > track.clientWidth + 1) return false;
-        }
-        return true;
-      }), `preserve and clip the moving pill for ${mode}`);
-      await page.waitForFunction(mode => {
-        const selected = window.modeTrack.querySelector(`button[data-value="${mode}"][data-active]`);
-        return selected && Math.abs(window.modePill.getBoundingClientRect().left - selected.getBoundingClientRect().left) < 1;
-      }, mode);
-    }
+    await go('#bloraAgent/chat', '#baSessionBar');
+    assert.ok(await page.locator('#baSessionBar #baContextBtn').isVisible(), 'session bar exposes context selector');
+    assert.ok(await page.locator('#baSessionBar #baModelPicker').isVisible(), 'session bar exposes model selector');
+    await page.locator('#baSessionBar #baContextBtn').click();
+    await page.waitForFunction(() => !document.getElementById('baContextPanel').hidden);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.getElementById('baContextPanel').hidden);
     await page.goto(base + '/admin#adminProviders', { waitUntil: 'domcontentloaded' });
     const adminSelect = page.locator('#adminProvidersPage.active #providerKeyModeFilter');
     await adminSelect.locator('[part="trigger"]').waitFor();
@@ -108,7 +90,7 @@ async function main() {
     assert.equal((await readTrigger(adminSelect)).outline, 'none');
     assert.equal((await readTrigger(adminSelect)).radius, '999px');
     await page.keyboard.press('Escape');
-    console.log('PASS upstream loading, console/admin capsule selects, Agent switch and permitted model-library quick-add');
+    console.log('PASS upstream loading, console/admin capsule selects, Agent session bar and permitted model-library quick-add');
   } finally {
     await browser.close();
   }

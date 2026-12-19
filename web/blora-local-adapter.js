@@ -403,7 +403,21 @@
 
   async function nativeJson(path, options) {
     const response = await nativeFetch(path, { credentials: 'same-origin', ...(options || {}) });
-    const data = await response.json().catch(() => ({}));
+    const text = await response.text().catch(() => '');
+    let data = {};
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (_) {
+        // Rejected requests (for example an invalid query string) may return a
+        // plain-text body. Keep it as the error message instead of dropping it.
+        data = response.ok ? {} : {
+          error: text.trim().slice(0, 500) || `${response.status} ${response.statusText || ''}`.trim(),
+        };
+      }
+    } else if (!response.ok) {
+      data = { error: `${response.status} ${response.statusText || ''}`.trim() };
+    }
     return { response, data };
   }
 
@@ -997,9 +1011,10 @@
     if (rest === 'files/content') {
       if (method === 'GET') {
         const path = url.searchParams.get('path') || '';
-        const result = await nativeJson(`/api/workspace/file?session=${encodeURIComponent(threadId)}&path=${encodeURIComponent(path)}&editable=1`);
+        const result = await nativeJson(`/api/workspace/file?session=${encodeURIComponent(threadId)}&path=${encodeURIComponent(path)}&editable=true`);
         if (!result.response.ok) {
-          if (result.response.status === 409 && /exceeds|too large/i.test(String(result.data?.error || ''))) {
+          const message = String(result.data?.error || '');
+          if (result.response.status === 409 && /editor requires a UTF-8 text file up to 2 MiB|exceeds|too large/i.test(message)) {
             return errorResponse(409, 'editor requires a UTF-8 text file up to 2 MiB', 'stale_file');
           }
           return jsonResponse(result.data, result.response.status);

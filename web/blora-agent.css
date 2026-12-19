@@ -1176,15 +1176,121 @@
 .ba-model-picker-label { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ba-model-series-icon { inline-size: 18px; block-size: 18px; flex: none; border-radius: 5px; object-fit: contain; vertical-align: middle; }
 #baPermission { min-width: 8.5rem; flex: none; }
-.ba-model-library-dialog::part(panel) { max-width: min(60rem, calc(100vw - 2rem)); }
-.ba-model-library { display: flex; flex-direction: column; gap: 1rem; }
-.ba-model-library-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .75rem; max-height: 60dvh; overflow-y: auto; }
-.ba-model-card { display: flex; flex-direction: column; align-items: flex-start; gap: .5rem; padding: 1rem; text-align: start; color: var(--blora-color-text-primary); cursor: pointer; }
-.ba-model-card strong, .ba-model-card span { max-width: 100%; overflow-wrap: anywhere; }
-.ba-model-card .ba-model-title { display: flex; align-items: center; gap: .45rem; inline-size: 100%; }
-.ba-model-card .ba-model-title-text { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/* 会话工具条：常驻显示，不再藏进顶部浮层 */
+#bloraAgentPage .ba-session-bar {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  z-index: 13;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+#bloraAgentPage .ba-session-bar > * { pointer-events: auto; }
+#bloraAgentPage .ba-session-bar .blora-button {
+  --blora-button-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  max-width: min(24rem, 46vw);
+  padding-inline: 12px;
+  overflow: hidden;
+  border: 1px solid var(--chat-line);
+  border-radius: 999px;
+  background: var(--g-tint-bar, var(--chat-glass));
+  color: var(--chat-ink);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  box-shadow: var(--g-depth, inset 0 1px 0 rgb(255 255 255 / 14%)), var(--shadow-float, 0 2px 8px rgb(0 0 0 / 14%));
+  -webkit-backdrop-filter: var(--lens, var(--g-fallback-clear, blur(24px) saturate(160%)));
+  backdrop-filter: var(--lens, var(--g-fallback-clear, blur(24px) saturate(160%)));
+}
+#bloraAgentPage .ba-session-bar .blora-button:hover { background: var(--lg-card-bg-hover, var(--g-tint-bar, var(--chat-glass))); }
+#bloraAgentPage .ba-session-bar .blora-button:disabled { opacity: .55; cursor: default; }
+#bloraAgentPage .ba-session-bar .fluent-icon { flex: none; }
+#bloraAgentPage #baModelPicker { max-inline-size: min(26rem, 48vw); }
+
+.ba-model-library-dialog::part(panel) { max-width: min(68rem, calc(100vw - 2rem)); }
+.ba-model-library { display: flex; flex-direction: column; gap: 1rem; min-height: 0; }
+.ba-model-library-split { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 12px; height: min(62dvh, 560px); min-height: 0; }
+.ba-model-provider-pane {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--blora-color-border, var(--border));
+  border-radius: 14px;
+  background: var(--lg-card-bg, var(--blora-color-surface-raised, var(--card)));
+}
+.ba-model-provider-list { display: flex; flex-direction: column; gap: 4px; height: 100%; padding: 8px; overflow-y: auto; }
+.ba-model-provider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.ba-model-provider:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+.ba-model-provider.is-active { background: var(--lg-accent-tint, color-mix(in srgb, var(--blora-color-action-primary-default) 14%, transparent)); color: var(--lg-accent-ink, inherit); }
+.ba-model-provider__avatar { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 8px; background: color-mix(in srgb, currentColor 10%, transparent); font-size: 12px; font-weight: 600; }
+.ba-model-provider__body { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.ba-model-provider__body strong { overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.ba-model-provider__body small { font-size: 11px; opacity: .65; }
+.ba-model-provider__count { flex: none; font-size: 11px; font-variant-numeric: tabular-nums; opacity: .65; }
+.ba-model-library-main { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
+.ba-model-library-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding-inline: 2px; }
+.ba-model-library-head strong { overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.ba-model-library-count { flex: none; color: var(--blora-color-text-muted, var(--muted-foreground)); font-size: 12px; }
+.ba-model-library-list { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; padding-right: 4px; overflow-y: auto; }
+.ba-model-card {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 14px;
+  text-align: start;
+  color: var(--blora-color-text-primary);
+  cursor: pointer;
+}
+.ba-model-row__main { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.ba-model-card .ba-model-title { display: flex; align-items: center; gap: .45rem; min-width: 0; font-size: 13.5px; }
+.ba-model-card .ba-model-title-text { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ba-model-card .ba-model-series-icon { inline-size: 20px; block-size: 20px; }
+.ba-model-row__meta, .ba-model-row__desc { overflow-wrap: anywhere; color: var(--blora-color-text-muted, var(--muted-foreground)); font-size: 12px; }
+.ba-model-row__aside { display: flex; flex: none; flex-direction: column; align-items: flex-end; gap: 4px; max-width: 45%; text-align: end; }
+.ba-model-price { color: var(--blora-color-text-muted, var(--muted-foreground)); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ba-model-row__badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.ba-model-badge { display: inline-flex; align-items: center; padding: 1px 7px; border: 1px solid var(--blora-color-border, var(--border)); border-radius: 999px; color: var(--blora-color-text-muted, var(--muted-foreground)); font-size: 11px; line-height: 1.5; white-space: nowrap; }
+.ba-model-badge--current { border-color: var(--blora-color-action-primary-default); color: var(--blora-color-action-primary-default); }
+.ba-model-card strong, .ba-model-card span { max-width: 100%; overflow-wrap: anywhere; }
 .ba-model-card[aria-pressed="true"] { border-color: var(--blora-color-action-primary-default); background: var(--blora-color-surface-raised); }
+.ba-model-empty { padding: 24px 12px; color: var(--blora-color-text-muted, var(--muted-foreground)); text-align: center; }
+@media (max-width: 640px) {
+  #bloraAgentPage .ba-session-bar { top: 76px; }
+  #bloraAgentPage .ba-session-bar .blora-button { max-width: 44vw; font-size: 12px; }
+  .ba-model-library-split { grid-template-columns: 1fr; height: auto; }
+  .ba-model-provider-pane { max-height: 30dvh; }
+  .ba-model-library-list { max-height: 48dvh; }
+  .ba-model-card { padding: 10px 12px; }
+  .ba-model-row__aside { max-width: 42%; }
+}
 
 #baChatOptions { display: grid; grid-template-columns: minmax(12rem, 1fr) minmax(10rem, 14rem) minmax(7rem, 9rem); align-items: start; gap: 1rem; }
 #baChatOptions .ba-option > span { min-height: 1.25rem; }
@@ -1202,21 +1308,9 @@
    本文件只做本页布局：顶栏、历史侧栏、对话区、参数区、输入区与消息气泡。
    ========================================================================= */
 
-/* ---------- 顶栏：模式分段控件 + 模型按钮 + 余额 ---------- */
-.lg-page.blora-agent-page .ba-top { gap: 8px; margin-block-end: 8px; }
-.lg-page.blora-agent-page #baModeSwitch { flex: 0 0 auto; }
-.lg-page.blora-agent-page #baModeSwitch blora-segmented { display: flex; }
-.lg-page.blora-agent-page #baModeSwitch .blora-segmented { overflow: hidden; isolation: isolate; }
-.lg-page.blora-agent-page #baModeSwitch .blora-segmented__item { flex: 0 0 auto; padding-inline: 14px; }
-/* Selection must not change the button widths while the glass pill is moving. */
-:root[data-skin="liquid"] #baModeSwitch .blora-segmented__item { font-weight: 600; }
-.lg-page.blora-agent-page #baModelPicker {
-  --blora-button-height: 34px;
-  min-height: 34px;
-  max-inline-size: min(22rem, 48vw);
-  padding-inline: 14px;
+/* ---------- 会话工具条 + 模型按钮 + 余额 ---------- */
+.lg-page.blora-agent-page .ba-session-bar .blora-button {
   border-radius: var(--lg-radius-pill);
-  font-size: 13px;
 }
 .lg-page.blora-agent-page .ba-balance { color: var(--lg-fg-secondary); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 
@@ -1455,7 +1549,9 @@
   border-color: var(--lg-accent);
   background: var(--lg-accent-tint);
 }
-.lg-page.blora-agent-page .ba-model-card span { color: var(--lg-fg-secondary); font-size: 12.5px; }
+.lg-page.blora-agent-page .ba-model-row__meta,
+.lg-page.blora-agent-page .ba-model-row__desc,
+.lg-page.blora-agent-page .ba-model-price { color: var(--lg-fg-secondary); font-size: 12.5px; }
 
 /* ---------- 移动端：历史抽屉玻璃面板 ---------- */
 @media (max-width: 800px) {
@@ -2148,7 +2244,7 @@
   #bloraAgentPage .chat-heading { height: 96px; }
   #bloraAgentPage .chat-avatar { width: 54px; height: 54px; }
   #bloraAgentPage .chat-avatar .fluent-icon { width: 28px; height: 28px; }
-  #bloraAgentPage #baThread { padding: 106px 15px 14px; }
+  #bloraAgentPage #baThread { padding: 126px 15px 14px; }
   #bloraAgentPage #baThread .ba-bubble--assistant { margin-inline-start: 37px; }
   #bloraAgentPage #baThread .ba-bubble--user { margin-inline-end: 37px; }
   #bloraAgentPage #baComposer { border-radius: 0; padding: 8px 14px max(12px,env(safe-area-inset-bottom)); }
@@ -2471,7 +2567,7 @@
 #bloraAgentPage #baRightPanel #baRpPrompt:focus {
   outline: 2px solid color-mix(in srgb, var(--chat-blue) 48%, transparent);
 }
-#bloraAgentPage #baThread { padding-top: 96px; }
+#bloraAgentPage #baThread { padding-top: 112px; }
 #bloraAgentPage #baThread .ba-recap {
   margin-inline-start: 38px;
   max-inline-size: min(76%, 640px);

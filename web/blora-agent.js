@@ -582,7 +582,6 @@
         }
         this.bind();
         this.syncUserAvatar();
-        this.renderModeSwitch();
         this.applyModeChrome();
         this.syncComposerState();
         this.setLoading(true, t('正在加载…'));
@@ -639,21 +638,7 @@
       });
       document.getElementById('baHistoryClose')?.addEventListener('click', () => this.toggleHistory(false));
       document.getElementById('baPickModel')?.addEventListener('click', () => this.openModelLibrary());
-      const details = document.getElementById('baDetails');
-      details?.addEventListener('beforetoggle', event => {
-        if (event.newState !== 'open') return;
-        const identity = document.querySelector('#bloraAgentPage .chat-identity');
-        if (!identity) return;
-        const rect = identity.getBoundingClientRect();
-        const halfW = Math.min(225, window.innerWidth * 0.47);
-        const centerX = Math.min(Math.max(rect.left + rect.width / 2, halfW + 8), window.innerWidth - halfW - 8);
-        details.style.left = `${Math.round(centerX)}px`;
-        details.style.top = `${Math.round(rect.bottom + 10)}px`;
-        details.style.maxHeight = `${Math.max(160, window.innerHeight - rect.bottom - 24)}px`;
-      });
-      details?.addEventListener('click', event => {
-        if (event.target.closest('button') && !event.target.closest('#baModeSwitch')) details.hidePopover();
-      });
+      document.querySelector('#bloraAgentPage .chat-identity')?.addEventListener('click', () => this.toggleContextPanel());
       document.getElementById('baInput')?.addEventListener('input', ({ target }) => {
         this.syncComposerState();
         target.style.height = 'auto';
@@ -671,6 +656,10 @@
         const button = event.target.closest("button");
         if (!button) return;
         tools.hidePopover();
+        if (button.hasAttribute('data-open-context')) {
+          this.toggleContextPanel(true);
+          return;
+        }
         if (button.dataset.pick) {
           const picker = document.createElement("input");
           picker.type = "file";
@@ -699,7 +688,10 @@
         }
         const panel = document.getElementById('baContextPanel');
         if (!panel || panel.hidden) return;
-        if (event.target.closest('#baContextPanel') || event.target.closest('#baContextBtn')) return;
+        if (event.target.closest('#baContextPanel')
+          || event.target.closest('#baContextBtn')
+          || event.target.closest('.chat-identity')
+          || event.target.closest('[data-open-context]')) return;
         this.toggleContextPanel(false);
       });
       document.addEventListener('keydown', (event) => {
@@ -866,12 +858,15 @@
       if (!next) return;
       this.renderContextSummary();
       const page = panel.offsetParent;
-      if (!page || !button) return;
+      if (!page) return;
+      const anchor = (button && button.getClientRects().length ? button : document.querySelector('.blora-agent-page .chat-identity'));
+      if (!anchor) return;
       const pageRect = page.getBoundingClientRect();
-      const buttonRect = document.querySelector('.blora-agent-page .chat-identity').getBoundingClientRect();
+      const anchorRect = anchor.getBoundingClientRect();
       const maxLeft = Math.max(0, pageRect.width - panel.offsetWidth);
-      const left = Math.min(Math.max(0, buttonRect.left - pageRect.left), maxLeft);
+      const left = Math.min(Math.max(0, anchorRect.left - pageRect.left), maxLeft);
       panel.style.left = `${Math.round(left)}px`;
+      panel.style.top = `${Math.round(Math.max(0, anchorRect.bottom - pageRect.top + 8))}px`;
     },
 
     renderContextSummary() {
@@ -1349,44 +1344,6 @@
       }
     },
 
-    renderModeSwitch() {
-      const host = document.getElementById('baModeSwitch');
-      if (!host) return;
-      const modes = ['chat'];
-      const labels = { chat: 'Chat' };
-      const modeSet = modes.join(' ');
-      const current = host.querySelector('blora-segmented');
-      if (current?.dataset.modeSet === modeSet) {
-        // Keep the track and glass indicator mounted through a mode switch.
-        // The vendor has already updated selection on click; sync only for hash/navigation changes.
-        if (current.value !== this.mode) {
-          const button = [...current.querySelectorAll('.blora-segmented__item')].find(el => el.dataset.value === this.mode);
-          if (button) button.click();
-          else if (!current.querySelector('.blora-segmented')) current.setAttribute('value', this.mode);
-        }
-        return;
-      }
-      const control = document.createElement('blora-segmented');
-      control.dataset.modeSet = modeSet;
-      control.setAttribute('value', this.mode);
-      modes.forEach((mode) => {
-        const segment = document.createElement('blora-segment');
-        segment.setAttribute('value', mode);
-        segment.setAttribute('label', labels[mode]);
-        if (mode === this.mode) segment.setAttribute('selected', '');
-        segment.textContent = labels[mode];
-        control.appendChild(segment);
-      });
-      host.replaceChildren(control);
-      control.addEventListener('blora-change', (event) => {
-        const value = event.detail?.value;
-        if (!value || value === this.mode) return;
-        window.app?.navigateTo('bloraAgent', { agentMode: value });
-      });
-      // On first entry, mount the themed indicator before the next paint.
-      document.dispatchEvent(new Event('crewrouter:glass-content'));
-    },
-
     applyModeChrome() {
       const chatOptions = document.getElementById('baChatOptions');
       const optionsToggle = document.getElementById('baOptionsToggle');
@@ -1813,22 +1770,29 @@
       this.setModel(previousAvailable ? previous : models[0]?.id || '');
     },
 
+    modelPickerLabel(model, id) {
+      if (!model) return id || t('暂无可用模型');
+      const name = model.name || model.model_id || String(model.id ?? id ?? '');
+      const provider = model.provider_name || model.provider || '';
+      return provider && provider !== name ? `${provider} · ${name}` : name;
+    },
+
     setModel(id) {
       const input = document.getElementById('baModel');
       const button = document.getElementById('baModelPicker');
       if (input) input.value = id || '';
       const model = this._getModelById(id);
       if (button) {
-        const label = model?.name || id || t('暂无可用模型');
+        const label = this.modelPickerLabel(model, id);
         let labelEl = button.querySelector('.ba-model-picker-label');
         let iconEl = button.querySelector('.ba-model-series-icon');
         if (!labelEl) {
-          iconEl?.remove();
-          iconEl = null;
-          setHTML(button, '<span class="ba-model-picker-label"></span>');
-          labelEl = button.querySelector('.ba-model-picker-label');
+          labelEl = document.createElement('span');
+          labelEl.className = 'ba-model-picker-label';
+          button.appendChild(labelEl);
         }
-        if (labelEl && labelEl.textContent !== label) labelEl.textContent = label;
+        if (labelEl.textContent !== label) labelEl.textContent = label;
+        button.title = label;
         const iconUrl = safeSeriesIconUrl(model?.series_icon_url);
         if (button._crModelIconUrl !== iconUrl) {
           if (!iconUrl) {
@@ -1862,34 +1826,52 @@
       const escape = Dom.escapeHtml;
       const modal = Dialog.showModal({
         title: t('模型库'),
-        content: `<div class="ba-model-library"><div id="baModelLibraryFilterHost"></div><div class="ba-model-library-list" data-model-list></div></div>`,
-        width: 960
+        content: `<div class="ba-model-library">`
+          + `<div id="baModelLibraryFilterHost"></div>`
+          + `<div class="ba-model-library-split">`
+          + `<nav class="ba-model-provider-pane" aria-label="${escape(t('供应商'))}">`
+          + `<div class="ba-model-provider-list" data-provider-list role="listbox" aria-label="${escape(t('供应商'))}"></div>`
+          + `</nav>`
+          + `<section class="ba-model-library-main" aria-live="polite">`
+          + `<div class="ba-model-library-head"><strong data-provider-title></strong><span class="ba-model-library-count" data-model-count></span></div>`
+          + `<div class="ba-model-library-list" data-model-list></div>`
+          + `</section>`
+          + `</div></div>`,
+        width: 1040
       });
       this.modelLibraryDialog = modal.element;
       modal.element.classList.add('ba-model-library-dialog');
       const list = modal.element.querySelector('[data-model-list]');
+      const providerList = modal.element.querySelector('[data-provider-list]');
+      const providerTitle = modal.element.querySelector('[data-provider-title]');
+      const modelCount = modal.element.querySelector('[data-model-count]');
       const filterHost = modal.element.querySelector('#baModelLibraryFilterHost');
 
       const allModels = this.modelsForMode();
+      const providerInfo = (model) => {
+        const providerKey = String(model.provider_id ?? model.provider ?? model.provider_name ?? '');
+        const providerName = model.provider_name || model.provider || providerKey || t('未分组');
+        const team = model.team_name || '';
+        return { key: `${team}\u241f${providerKey}`, providerKey, name: providerName, team };
+      };
       const cachedSearch = this._modelLibrarySearchCache;
       let modelSearchIndex = cachedSearch && cachedSearch.source === allModels && cachedSearch.length === allModels.length
         ? cachedSearch.index
         : null;
       if (!modelSearchIndex) {
         modelSearchIndex = new Map(allModels.map(model => {
-          const provider = model.provider_name || model.provider || '';
-          return [model, `${model.name || ''} ${model.id ?? ''} ${provider} ${model.team_name || ''}`.toLowerCase()];
+          const info = providerInfo(model);
+          return [model, `${model.name || ''} ${model.id ?? ''} ${model.model_id || ''} ${model.alias || ''} ${info.name} ${info.providerKey} ${info.team}`.toLowerCase()];
         }));
         this._modelLibrarySearchCache = { source: allModels, length: allModels.length, index: modelSearchIndex };
       }
-      const providerSet = new Set();
       const teamSet = new Set();
+      const totalByProvider = new Map();
       for (const model of allModels) {
-        const provider = model.provider_name || model.provider;
-        if (provider) providerSet.add(provider);
+        const info = providerInfo(model);
         if (model.team_name) teamSet.add(model.team_name);
+        totalByProvider.set(info.key, (totalByProvider.get(info.key) || 0) + 1);
       }
-      const providers = [...providerSet].sort();
       const teams = [...teamSet].sort();
       const passLabel = t('通过');
       const iconCache = new Map();
@@ -1898,17 +1880,78 @@
         if (!iconCache.has(raw)) iconCache.set(raw, modelSeriesIconHtml(model, escape));
         return iconCache.get(raw);
       };
+
+      const priceValue = (model, key) => {
+        const value = model[`${key}_price_per_1k_tokens`] ?? model[`${key}_price`];
+        return value == null || value === '' ? null : Number(value);
+      };
+      const modelIsFree = (model) => {
+        const input = priceValue(model, 'input');
+        const output = priceValue(model, 'output');
+        if (input == null && output == null) return false;
+        return !((input || 0) > 0 || (output || 0) > 0);
+      };
+      const modelSupportsThinking = (model) => this.thinking?.[model.id]?.supports_thinking === true
+        || model.supports_thinking === true;
       const cardHtml = (model, selectedId) => {
-        const price = model.input_price_per_1k_tokens != null ? `¥${model.input_price_per_1k_tokens}/1K` : '';
-        const okBadge = model.test_ok === true
-          ? `<span class="blora-tag" data-variant="success">${model.test_latency_ms != null ? `${model.test_latency_ms}ms` : passLabel}</span>`
+        const selected = String(model.id) === selectedId;
+        const info = providerInfo(model);
+        const name = model.name || model.model_id || String(model.id ?? '');
+        const rawId = model.model_id ?? (String(model.id ?? '').includes('::') ? String(model.id).split('::').slice(1).join('::') : String(model.id ?? ''));
+        const metaParts = [];
+        if (rawId && rawId !== name) metaParts.push(rawId);
+        if (model.alias && model.alias !== name && model.alias !== rawId) metaParts.push(model.alias);
+        if (model.series) metaParts.push(model.series);
+        if (teams.length > 1 && info.team) metaParts.push(info.team);
+        const input = priceValue(model, 'input');
+        const output = priceValue(model, 'output');
+        const price = input != null || output != null
+          ? `${t('入')} ${input != null ? `¥${input}` : '—'} · ${t('出')} ${output != null ? `¥${output}` : '—'} /1K`
           : '';
-        return `<button type="button" class="blora-card ba-model-card" data-model-id="${escape(String(model.id))}" aria-pressed="${String(model.id) === selectedId}"><strong class="ba-model-title">${cardIconHtml(model)}<span class="ba-model-title-text">${escape(model.name || String(model.id))}</span></strong><span>${escape(model.provider_name || model.provider || '')}</span>${model.team_name ? `<span>${escape(model.team_name)}</span>` : ''}${price ? `<small>${escape(price)}</small>` : ''}${okBadge}</button>`;
+        const badges = [];
+        if (selected) badges.push(`<span class="ba-model-badge ba-model-badge--current">${t('当前')}</span>`);
+        if (modelIsFree(model)) badges.push(`<span class="ba-model-badge">${t('免费')}</span>`);
+        if (this.mode !== 'imagine' && modelSupportsThinking(model)) badges.push(`<span class="ba-model-badge">${t('思考')}</span>`);
+        if (model.test_ok === true) {
+          const testParts = [passLabel];
+          if (model.test_latency_ms != null) testParts.push(`${model.test_latency_ms}ms`);
+          if (model.test_tokens_per_second != null) testParts.push(`${model.test_tokens_per_second}t/s`);
+          badges.push(`<span class="blora-tag" data-variant="success">${escape(testParts.join(' · '))}</span>`);
+        } else if (model.test_ok === false) {
+          badges.push(`<span class="blora-tag" data-variant="warning">${t('未通过')}</span>`);
+        }
+        if (model.provider_enabled === false) badges.push(`<span class="ba-model-badge">${t('已禁用')}</span>`);
+        if (model.is_hidden === true) badges.push(`<span class="ba-model-badge">${t('已隐藏')}</span>`);
+        const description = model.description ? `<span class="ba-model-row__desc">${escape(model.description)}</span>` : '';
+        return `<button type="button" class="blora-card ba-model-card ba-model-row" data-model-id="${escape(String(model.id))}" aria-pressed="${selected}">`
+          + `<span class="ba-model-row__main">`
+          + `<strong class="ba-model-title">${cardIconHtml(model)}<span class="ba-model-title-text">${escape(name)}</span></strong>`
+          + `${metaParts.length ? `<span class="ba-model-row__meta">${escape(metaParts.join(' · '))}</span>` : ''}`
+          + `${description}`
+          + `</span>`
+          + `<span class="ba-model-row__aside">`
+          + `${price ? `<span class="ba-model-price">${escape(price)}</span>` : ''}`
+          + `${badges.length ? `<span class="ba-model-row__badges">${badges.join('')}</span>` : ''}`
+          + `</span>`
+          + `</button>`;
+      };
+      const providerHtml = (group, selectedKey) => {
+        const total = totalByProvider.get(group.key) || group.models.length;
+        const countText = group.models.length === total ? `${total}` : `${group.models.length}/${total}`;
+        const initial = Array.from(group.name.trim())[0] || '?';
+        const teamLabel = teams.length > 1 && group.team ? `<small>${escape(group.team)}</small>` : '';
+        return `<button type="button" class="ba-model-provider${group.key === selectedKey ? ' is-active' : ''}" role="option" aria-selected="${group.key === selectedKey}" data-provider-key="${escape(group.key)}">`
+          + `<span class="ba-model-provider__avatar" aria-hidden="true">${escape(initial.toUpperCase())}</span>`
+          + `<span class="ba-model-provider__body"><strong>${escape(group.name)}</strong>${teamLabel}</span>`
+          + `<span class="ba-model-provider__count">${escape(countText)}</span>`
+          + `</button>`;
       };
       const compactViewport = typeof window.matchMedia === 'function'
         && window.matchMedia('(max-width: 430px)').matches;
       const chunkSize = watchLayout ? 24 : (compactViewport ? 40 : 140);
       let renderToken = 0;
+      let selectedProviderKey = null;
+      let lastState = null;
       let loadMoreObserver = null;
       let loadMoreEl = null;
       let loadMoreScrollHandler = null;
@@ -1975,29 +2018,16 @@
         return more;
       };
 
-      const renderVisibleModels = (models, selectedId, token) => {
-        if (!models.length) {
-          disconnectLoadMore();
-          setHTML(list, `<p role="status">${t('暂无可用模型')}</p>`);
-          return false;
-        }
-        const slice = models.slice(0, chunkSize);
-        setHTML(list, slice.map(model => cardHtml(model, selectedId)).join(''));
-        if (slice.length >= models.length) return true;
-        let index = slice.length;
-        createLoadMore(() => {
-          const nextEnd = Math.min(index + chunkSize, models.length);
-          const result = models.slice(index, nextEnd);
-          index = nextEnd;
-          return result;
-        }, selectedId, token, () => index < models.length);
-        return true;
+      const renderProviders = (groups, selectedKey) => {
+        const scrollTop = providerList.scrollTop;
+        setHTML(providerList, groups.map(group => providerHtml(group, selectedKey)).join(''));
+        providerList.scrollTop = scrollTop;
       };
 
       const render = (state) => {
         const st = state || filterBar?.getState?.() || {};
+        lastState = st;
         const keyword = (st.q || '').trim().toLowerCase();
-        const provider = st.provider || '';
         const team = st.team || '';
         const freeOnly = st.free === '1';
         const thinkingOnly = st.thinking === '1';
@@ -2005,28 +2035,69 @@
 
         let models = allModels.filter(model => {
           if (keyword && !(modelSearchIndex.get(model) || '').includes(keyword)) return false;
-          if (provider && (model.provider_name || model.provider) !== provider) return false;
           if (team && model.team_name !== team) return false;
-          if (freeOnly && ((Number(model.input_price_per_1k_tokens) || 0) > 0 || (Number(model.output_price_per_1k_tokens) || 0) > 0)) return false;
-          if (thinkingOnly && !this.thinking?.[model.id]?.supports_thinking) return false;
+          if (freeOnly && !modelIsFree(model)) return false;
+          if (thinkingOnly && !modelSupportsThinking(model)) return false;
           return true;
         });
 
+        const priceOf = (model, key) => priceValue(model, key) || 0;
         if (sort === 'name_asc') models = [...models].sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id)));
-        else if (sort === 'price_asc') models = [...models].sort((a, b) => (Number(a.input_price_per_1k_tokens || 0) - Number(b.input_price_per_1k_tokens || 0)));
-        else if (sort === 'price_desc') models = [...models].sort((a, b) => (Number(b.input_price_per_1k_tokens || 0) - Number(a.input_price_per_1k_tokens || 0)));
+        else if (sort === 'price_asc') models = [...models].sort((a, b) => priceOf(a, 'input') - priceOf(b, 'input'));
+        else if (sort === 'price_desc') models = [...models].sort((a, b) => priceOf(b, 'input') - priceOf(a, 'input'));
+
+        const grouped = new Map();
+        for (const model of models) {
+          const info = providerInfo(model);
+          let group = grouped.get(info.key);
+          if (!group) {
+            group = { key: info.key, name: info.name, team: info.team, models: [] };
+            grouped.set(info.key, group);
+          }
+          group.models.push(model);
+        }
+        const groups = [...grouped.values()].sort((a, b) => String(a.team).localeCompare(String(b.team)) || a.name.localeCompare(b.name));
+        if (!groups.some(group => group.key === selectedProviderKey)) {
+          const currentModel = this._getModelById(this.selectedModel());
+          const currentKey = currentModel ? providerInfo(currentModel).key : null;
+          selectedProviderKey = currentKey && groups.some(group => group.key === currentKey)
+            ? currentKey
+            : (groups[0]?.key || null);
+        }
 
         disconnectLoadMore();
+        filterBar?.setResultCount(`${models.length} / ${allModels.length} ${t('个模型')}`);
+        renderProviders(groups, selectedProviderKey);
+        const group = groups.find(item => item.key === selectedProviderKey) || null;
+        providerTitle.textContent = group ? group.name : t('模型库');
+        modelCount.textContent = group ? `${group.models.length} ${t('个模型')}` : '';
         list.scrollTop = 0;
         const token = ++renderToken;
-        filterBar?.setResultCount(`${models.length} / ${allModels.length} ${t('个模型')}`);
-        if (!models.length) {
-          setHTML(list, `<p role="status">${t('暂无可用模型')}</p>`);
+        if (!group) {
+          setHTML(list, `<p role="status" class="ba-model-empty">${t('暂无可用模型')}</p>`);
           return;
         }
         const selectedId = this.selectedModel();
-        renderVisibleModels(models, selectedId, token);
+        const slice = group.models.slice(0, chunkSize);
+        setHTML(list, slice.map(model => cardHtml(model, selectedId)).join(''));
+        if (slice.length < group.models.length) {
+          let index = slice.length;
+          createLoadMore(() => {
+            const nextEnd = Math.min(index + chunkSize, group.models.length);
+            const result = group.models.slice(index, nextEnd);
+            index = nextEnd;
+            return result;
+          }, selectedId, token, () => index < group.models.length);
+        }
       };
+
+      providerList.addEventListener('click', (event) => {
+        const button = event.target?.closest?.('.ba-model-provider[data-provider-key]');
+        if (!button || !providerList.contains(button)) return;
+        if (button.dataset.providerKey === selectedProviderKey) return;
+        selectedProviderKey = button.dataset.providerKey;
+        render(lastState);
+      });
 
       list.addEventListener('click', (event) => {
         const card = event.target?.closest?.('.ba-model-card[data-model-id]');
@@ -2046,8 +2117,8 @@
           searchLabel: '搜索模型',
           searchPlaceholder: '搜索模型、供应商、Team...',
           searchDebounceMs: 0,
-          defaults: { q: '', provider: '', team: '', free: '', thinking: '', sort: 'default' },
-          labels: { provider: '供应商', team: 'Team', free: '价格', thinking: '能力' },
+          defaults: { q: '', team: '', free: '', thinking: '', sort: 'default' },
+          labels: { team: 'Team', free: '价格', thinking: '能力' },
           quickChips: [
             { id: 'ba-free', key: 'free', value: '1', label: '免费模型', groupLabel: '价格' },
             { id: 'ba-think', key: 'thinking', value: '1', label: '支持思考', groupLabel: '能力', visible: () => this.mode !== 'imagine' }
@@ -2059,14 +2130,12 @@
             { value: 'price_desc', label: '价格高→低' }
           ],
           advancedFields: [
-            { key: 'provider', label: '供应商', allLabel: '全部供应商' },
             { key: 'team', label: 'Team', allLabel: '全部 Team', visible: () => teams.length > 1 }
           ],
           onChange: (st) => render(st)
         });
         filterBar.mount();
-        filterBar.setOptions('provider', providers.map(p => ({ value: p, label: p })));
-        filterBar.setOptions('team', teams.map(tm => ({ value: tm, label: tm })));
+        if (teams.length > 1) filterBar.setOptions('team', teams.map(tm => ({ value: tm, label: tm })));
       }
 
       modal.promise.finally(() => {
@@ -2232,10 +2301,10 @@
       this.renderAgentMode();
     },
 
-    syncRightPanel() {
+    syncRightPanel(options = {}) {
       const connector = this.connectorById(this.connectorId);
       const local = this.mode === 'chat' && this.runLocation === 'local';
-      window.BaRightPanel?.sync(this, local && connector?.online ? connector : null, this.localSession, local);
+      window.BaRightPanel?.sync(this, connector, this.localSession, local, options.switching === true);
     },
 
     saveRecapChoice() {
@@ -2961,7 +3030,7 @@
       const version = ++this.localContextVersion;
       this.stopLocalEvents();
       this.localSession = null;
-      this.syncRightPanel();
+      this.syncRightPanel({ switching: true });
       this.setLoading(true, t('正在加载会话…'));
       try {
         const response = await fetch(`/api/connectors/threads/${id}`, { credentials: 'same-origin' });
@@ -3030,7 +3099,10 @@
       }
       this.loadHistory();
       } finally {
-        if (version === this.localContextVersion) this.setLoading(false);
+        if (version === this.localContextVersion) {
+          this.setLoading(false);
+          if (!this.localSession) this.syncRightPanel();
+        }
       }
     },
 
