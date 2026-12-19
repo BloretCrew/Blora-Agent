@@ -16,6 +16,7 @@ blora-auth.workspace = true
 blora-catalog.workspace = true
 blora-content.workspace = true
 blora-exec.workspace = true
+blora-github.workspace = true
 blora-harness.workspace = true
 blora-model.workspace = true
 chrono.workspace = true

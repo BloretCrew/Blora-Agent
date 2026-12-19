@@ -29,6 +29,7 @@ pub fn execute<H: Http, R: Repo, A: AgentDriver>(
             repository: config.repository.clone(),
             actor: config.actor.clone(),
             delivery_id: config.delivery_id.clone(),
+            run_id: Some(config.run_id.clone()),
         },
     )?;
     if is_ignored_bot(&event, &config.ignored_bots) {
@@ -60,10 +61,10 @@ pub fn execute<H: Http, R: Repo, A: AgentDriver>(
     let token = token_of(config)?;
     let api = GithubApi::new(http, token, &config.api_base);
     if let Some(message) = ensure_permission(&api, &event)? {
-        publish(&api, &event, token, &message);
+        let _ = publish(&api, &event, token, &message, None, &config.git_host);
         return Ok(failed(&message));
     }
-    if let Some(message) = duplicate_comment(&api, &event, &config.run_id)? {
+    if let Some(message) = duplicate_run(&api, &event, &config.run_id)? {
         return Ok(report(Status::Skipped, &message, "", None, None, false));
     }
     let _eyes = watch_reaction(&api, &event);
@@ -71,7 +72,7 @@ pub fn execute<H: Http, R: Repo, A: AgentDriver>(
         Ok(report) => Ok(report),
         Err(err) => {
             let message = prompt::redact(&err.message, token);
-            publish(&api, &event, token, &message);
+            let _ = publish(&api, &event, token, &message, None, &config.git_host);
             Ok(failed(&message))
         }
     }
@@ -88,18 +89,29 @@ fn is_ignored_bot(event: &ParsedEvent, ignored: &[String]) -> bool {
     })
 }
 
-fn duplicate_comment<H: Http>(
+fn duplicate_run<H: Http>(
     api: &GithubApi<'_, H>,
     event: &ParsedEvent,
     run_id: &str,
 ) -> Result<Option<String>> {
-    let Some(number) = event.number else {
-        return Ok(None);
-    };
     let marker = crate::prompt::dedup_marker(event, run_id);
-    if api.comment_contains(&event.owner, &event.repo, number, &marker)? {
+    let exists = if let Some(number) = event.number {
+        api.comment_contains(&event.owner, &event.repo, number, &marker)?
+    } else if event.is_repo_automation() && event.run_id.is_some() {
+        let branch = super::branch::stable_branch(event);
+        api.find_pull_request(
+            &event.owner,
+            &event.repo,
+            &branch,
+            &api.default_branch(&event.owner, &event.repo)?,
+        )?
+        .is_some()
+    } else {
+        false
+    };
+    if exists {
         return Ok(Some(
-            "这条评论已经处理过（找到 Blora 触发标记），已跳过重复运行。".into(),
+            "这次事件已经处理过（找到 Blora 触发标记），已跳过重复运行。".into(),
         ));
     }
     Ok(None)
@@ -165,14 +177,21 @@ fn work<H: Http, R: Repo, A: AgentDriver>(
         &note,
         &event.owner,
         &event.repo,
+        &config.git_host,
         &config.run_id,
         pr_number,
     );
     let comment = prompt::append_dedup_marker(&comment, event, &config.run_id);
     let comment = prompt::redact(&comment, token);
-    publish(api, event, token, &comment);
+    let outcome = publish(api, event, token, &comment, pr_number, &config.git_host);
     if event.is_repo_automation() {
         println!("{comment}");
+    }
+    if let Some(error) = outcome.error {
+        eprintln!(
+            "评论没有发到 GitHub：{}",
+            prompt::redact(&error.message, token)
+        );
     }
     Ok(report(
         Status::Completed,

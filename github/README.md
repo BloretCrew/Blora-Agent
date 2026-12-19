@@ -38,7 +38,7 @@ blora github install \
   --app-private-key-secret BLORA_APP_PRIVATE_KEY
 ```
 
-使用 Actions OIDC 交换短时 installation token 时，需要先部署 token exchange 服务：
+使用 Actions OIDC 交换短时 installation token 时，`blora-server` 已提供 `POST /exchange_github_app_token`，部署时需要设置 `BLORA_GITHUB_APP_ID` 和 `BLORA_GITHUB_APP_PRIVATE_KEY`，再在仓库里生成工作流：
 
 ```bash
 blora github install \
@@ -46,6 +46,8 @@ blora github install \
   --oidc-exchange-url https://blora.example.com/exchange_github_app_token \
   --oidc-audience blora-agent
 ```
+
+交换服务会验证 GitHub Actions OIDC 的 issuer、audience 和 JWKS，支持仓库、ref、workflow、subject、event 白名单，按仓库限流并拒绝 `jti` 重放。客户端会同时发送 `Authorization: Bearer` 和兼容的 JSON `assertion`。服务端还可通过 `BLORA_GITHUB_OIDC_REPOSITORIES`、`BLORA_GITHUB_OIDC_REFS`、`BLORA_GITHUB_OIDC_WORKFLOWS`、`BLORA_GITHUB_OIDC_SUBJECTS`、`BLORA_GITHUB_OIDC_EVENTS`、`BLORA_GITHUB_OIDC_RATE_LIMIT`、`BLORA_GITHUB_OIDC_RATE_WINDOW_SECS` 和 `BLORA_GITHUB_OIDC_JWKS_CACHE_SECS` 调整策略。`jti`、限流和 installation token 缓存保存在单个服务进程内，多实例部署需要接入共享存储。
 
 ## 评论示例
 
@@ -107,6 +109,8 @@ jobs:
 
 `schedule`、`workflow_dispatch` 和 `issues` 没有评论正文，要在 action 的 `prompt` 输入里写任务。`blora github install` 默认不订阅这三类事件。
 
+同一评论或 delivery 重试时，运行会扫描已有 Blora 标记并跳过。`schedule` 和 `workflow_dispatch` 使用 `GITHUB_RUN_ID` 和输入生成稳定标记及分支，所以同一个 run 重试不会重复执行，不同 run 仍会运行；PR 创建成功后，即使评论发布失败，标准输出和 job summary 也会保留 PR URL。
+
 ## 本地试跑
 
 ```bash
@@ -122,8 +126,8 @@ Action 会按 runner 平台下载 Release 归档：Linux/macOS 使用 `.tar.gz`�
 
 ## 限制
 
-- 支持 `GITHUB_TOKEN`、`BLORA_GITHUB_TOKEN`、GitHub App 私钥和 Actions OIDC token exchange。仓库内没有托管交换服务，OIDC 模式需要自行部署 `/exchange_github_app_token`。
-- GitHub App installation token 尚未做跨 job 缓存和过期前刷新，每个 job 会重新解析一次。
+- 支持 `GITHUB_TOKEN`、`BLORA_GITHUB_TOKEN`、GitHub App 私钥和 Actions OIDC token exchange。`blora-server` 已提供 `/exchange_github_app_token`，但没有公开托管服务，OIDC 模式需要自行部署并配置 App 凭证。
+- `jti` 防重放、仓库级限流和 installation token 缓存目前只保存在单个 `blora-server` 进程内；多实例部署前需要接入共享存储。仓库级并发锁和持久化运行 claim 仍未实现，同一 Issue 的并发运行仍可能竞争创建 PR。
 - `GITHUB_TOKEN` 通常推不回 fork。需要改 fork 上的 PR 时，换成对那个 fork 有写权限的 token。
 - 不会把改动推送到仓库的默认分支。
 - 图片附件会保存成文件。当前模型输入看不到像素，`read_file` 只描述类型和尺寸。

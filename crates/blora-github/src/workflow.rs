@@ -142,7 +142,7 @@ on:
     types: [created]
 
 concurrency:
-  group: blora-${{{{ github.event.issue.number || github.event.pull_request.number || github.run_id }}}}
+  group: blora-${{{{ github.repository }}}}-${{{{ github.event.issue.number || github.event.pull_request.number || github.event.schedule || github.workflow || github.run_id }}}}
   cancel-in-progress: false
 
 jobs:
@@ -240,6 +240,9 @@ mod tests {
         assert!(yaml.contains("BLORA_NETWORK"));
         assert!(!yaml.contains("\n  schedule:"));
         assert!(!yaml.contains("BLORA_PROVIDER"));
+        assert!(yaml.contains("blora-${{ github.repository }}-${{ github.event.issue.number"));
+        assert!(yaml.contains("github.workflow || github.run_id"));
+        assert!(!yaml.contains("github.event.workflow"));
     }
 
     #[test]

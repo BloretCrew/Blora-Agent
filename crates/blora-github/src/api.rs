@@ -495,6 +495,26 @@ impl<'a, H: Http> GithubApi<'a, H> {
         }))
     }
 
+    /// Returns the first comment body containing the marker, if any. This keeps
+    /// failure recovery idempotent without re-posting a successful comment.
+    pub fn find_comment_containing(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        needle: &str,
+    ) -> Result<Option<String>> {
+        let comments = self.comments(owner, repo, number)?;
+        Ok(comments.as_array().and_then(|items| {
+            items.iter().find_map(|item| {
+                item.get("body")
+                    .and_then(Value::as_str)
+                    .filter(|body| body.contains(needle))
+                    .map(ToOwned::to_owned)
+            })
+        }))
+    }
+
     pub fn comments(&self, owner: &str, repo: &str, number: u64) -> Result<Value> {
         self.get_all(&format!(
             "/repos/{}/{}/issues/{number}/comments?per_page=100",

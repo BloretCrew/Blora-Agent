@@ -18,6 +18,51 @@ pub(super) struct PreparedBranch {
     pub(super) existing_pr: Option<u64>,
 }
 
+pub(super) fn stable_branch(event: &ParsedEvent) -> String {
+    use ring::digest::{SHA256, digest};
+    let kind = if event.name == "schedule" {
+        "schedule"
+    } else {
+        "dispatch"
+    };
+    let scope = match event.name.as_str() {
+        "schedule" => {
+            let schedule = event.schedule.as_deref().unwrap_or_default();
+            let run = event.run_id.as_deref().unwrap_or_default();
+            format!("{}:{schedule}:{run}", event.full_name())
+        }
+        "workflow_dispatch" => {
+            let inputs = event
+                .dispatch_inputs
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let run_id = event
+                .run_id
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_default();
+            format!(
+                "{}:{}:{inputs}:{run_id}",
+                event.full_name(),
+                event.workflow.as_deref().unwrap_or_default()
+            )
+        }
+        _ => event.full_name(),
+    };
+    let digest = digest(&SHA256, scope.as_bytes());
+    let hash = digest
+        .as_ref()
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("blora/{kind}-{hash}")
+}
+
 pub(super) fn prepare<H: Http, R: Repo>(
     api: &GithubApi<'_, H>,
     repo: &R,
@@ -80,7 +125,11 @@ pub(super) fn prepare<H: Http, R: Repo>(
     } else {
         "issue"
     };
-    let branch = branch_name(kind, event.number, &config.run_id, config.now);
+    let branch = if event.is_repo_automation() && event.run_id.is_some() {
+        stable_branch(event)
+    } else {
+        branch_name(kind, event.number, &config.run_id, config.now)
+    };
     repo.checkout_new(&branch)?;
     Ok(PreparedBranch {
         branch,

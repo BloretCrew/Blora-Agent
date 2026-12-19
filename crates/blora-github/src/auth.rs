@@ -55,8 +55,9 @@ pub struct AuthConfig {
     pub git_host: String,
 }
 
-/// Exact allow-list for OIDC assertions accepted by a token-exchange service.
-/// Empty lists reject every assertion instead of acting as a wildcard.
+/// Optional exact allow-lists for OIDC assertions accepted by a token-exchange
+/// service. Configured entries must match exactly; an empty list does not
+/// restrict that claim.
 #[derive(Clone, Debug)]
 pub struct OidcTrustPolicy {
     pub audience: String,
@@ -261,15 +262,15 @@ pub fn resolve_token_with_details<H: Http>(
     }
     if let Some(url) = &config.oidc_exchange_url {
         match github_actions_oidc_token(http, &config.oidc_audience)
-            .and_then(|assertion| exchange_github_app_token(http, url, &assertion))
+            .and_then(|assertion| exchange_github_app_token_details(http, url, &assertion))
         {
-            Ok(token) => {
+            Ok(exchange) => {
                 return Ok(ResolvedToken {
-                    token,
+                    token: exchange.token,
                     source: AuthSource::ActionsOidc,
                     api_base: config.api_base.clone(),
                     git_host: config.git_host.clone(),
-                    expires_at: None,
+                    expires_at: exchange.expires_at,
                 });
             }
             Err(error) => last_error = Some(error),
@@ -328,28 +329,58 @@ pub fn exchange_github_app_token<H: Http>(
     endpoint: &str,
     assertion: &str,
 ) -> Result<String> {
+    exchange_github_app_token_details(http, endpoint, assertion).map(|exchange| exchange.token)
+}
+
+/// Token and optional expiry returned by an OIDC-to-installation-token service.
+pub struct ExchangedGithubToken {
+    pub token: String,
+    pub expires_at: Option<u64>,
+}
+
+pub fn exchange_github_app_token_details<H: Http>(
+    http: &H,
+    endpoint: &str,
+    assertion: &str,
+) -> Result<ExchangedGithubToken> {
     let body = serde_json::to_vec(&json!({"assertion": assertion}))
         .map_err(|err| GithubError::new(format!("无法编码 OIDC 请求：{err}")))?;
     let response = http.send(&HttpRequest {
         method: "POST",
         url: endpoint,
-        token: "",
+        token: assertion,
         body: Some(&body),
     })?;
     if response.status != 200 {
-        return Err(GithubError::new(format!(
-            "OIDC 换取 installation token 失败：HTTP {}",
-            response.status
-        )));
+        let message = match response.status {
+            401 | 403 => "OIDC assertion 被交换服务拒绝。",
+            404 => "OIDC 交换服务没有找到 GitHub App 安装。",
+            409 => "OIDC assertion 已使用过，交换服务拒绝重放。",
+            429 => "OIDC 交换服务已限流。",
+            502 => "OIDC 交换服务访问 GitHub 失败。",
+            503 => "OIDC 交换服务未配置 GitHub App。",
+            _ => "OIDC 换取 installation token 失败。",
+        };
+        return Err(
+            GithubError::new(format!("{message}（HTTP {}）", response.status))
+                .with_status(response.status)
+                .with_request_id(response.header("x-github-request-id").map(str::to_owned)),
+        );
     }
     let value: Value = serde_json::from_slice(&response.body)
         .map_err(|err| GithubError::new(format!("OIDC 交换响应无法解析：{err}")))?;
-    value
+    let token = value
         .get("token")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
         .map(ToOwned::to_owned)
-        .ok_or_else(|| GithubError::new("OIDC 交换响应没有 token。"))
+        .ok_or_else(|| GithubError::new("OIDC 交换响应没有 token。"))?;
+    let expires_at = value.get("expires_at").and_then(|expires_at| {
+        expires_at
+            .as_u64()
+            .or_else(|| expires_at.as_str().and_then(parse_rfc3339))
+    });
+    Ok(ExchangedGithubToken { token, expires_at })
 }
 
 pub fn create_github_app_jwt(app_id: &str) -> Result<String> {
@@ -389,6 +420,20 @@ pub fn create_github_app_jwt_with_key(app_id: &str, private_key: &str, now: u64)
     Ok(format!("{signing_input}.{}", encode(&signature)))
 }
 
+/// Verify a PEM-encoded RSA private key without sending it to GitHub. Used by
+/// server startup and `doctor` to distinguish configuration errors from
+/// upstream failures.
+pub fn validate_github_app_private_key(private_key: &str) -> Result<()> {
+    let (label, key_bytes) = pem_body(private_key)?;
+    if label.contains("RSA PRIVATE KEY") {
+        RsaKeyPair::from_der(&key_bytes)
+    } else {
+        RsaKeyPair::from_pkcs8(&key_bytes)
+    }
+    .map_err(|_| GithubError::new("GitHub App 私钥无效。"))?;
+    Ok(())
+}
+
 pub(crate) fn github_app_installation_token<H: Http>(
     http: &H,
     app_id: &str,
@@ -397,7 +442,28 @@ pub(crate) fn github_app_installation_token<H: Http>(
     repository_id: Option<u64>,
     api_base: &str,
 ) -> Result<(String, u64)> {
-    let jwt = create_github_app_jwt_with_key(app_id, private_key, now_seconds())?;
+    github_app_installation_token_at(
+        http,
+        app_id,
+        private_key,
+        repository,
+        repository_id,
+        api_base,
+        now_seconds(),
+    )
+}
+
+pub(crate) fn github_app_installation_token_at<H: Http>(
+    http: &H,
+    app_id: &str,
+    private_key: &str,
+    repository: &str,
+    repository_id: Option<u64>,
+    api_base: &str,
+    now: u64,
+) -> Result<(String, u64)> {
+    let (_, repo) = repository_coordinate(repository)?;
+    let jwt = create_github_app_jwt_with_key(app_id, private_key, now)?;
     let installation = http.send(&HttpRequest {
         method: "GET",
         url: &format!(
@@ -425,7 +491,10 @@ pub(crate) fn github_app_installation_token<H: Http>(
         .get("id")
         .and_then(Value::as_u64)
         .ok_or_else(|| GithubError::new("GitHub App installation 响应缺少 id。"))?;
-    let payload = repository_id.map_or_else(|| json!({}), |id| json!({"repository_ids": [id]}));
+    let payload = repository_id.map_or_else(
+        || json!({"repositories": [repo]}),
+        |id| json!({"repository_ids": [id]}),
+    );
     let body = serde_json::to_vec(&payload)
         .map_err(|err| GithubError::new(format!("无法编码 installation token 请求：{err}")))?;
     let token_response = http.send(&HttpRequest {
@@ -456,8 +525,28 @@ pub(crate) fn github_app_installation_token<H: Http>(
         .get("expires_at")
         .and_then(Value::as_str)
         .and_then(parse_rfc3339)
-        .unwrap_or_else(|| now_seconds().saturating_add(3600));
+        .unwrap_or_else(|| now.saturating_add(3600));
     Ok((token, expires_at))
+}
+
+pub(crate) fn repository_coordinate(repository: &str) -> Result<(&str, &str)> {
+    let repository = repository.trim();
+    let (owner, repo) = repository
+        .split_once('/')
+        .ok_or_else(|| GithubError::new("GitHub 仓库必须是 owner/repo 格式。"))?;
+    if !valid_repository_part(owner) || !valid_repository_part(repo) {
+        return Err(GithubError::new("GitHub 仓库必须是 owner/repo 格式。"));
+    }
+    Ok((owner, repo))
+}
+
+fn valid_repository_part(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 pub fn verify_github_actions_oidc(
@@ -486,9 +575,24 @@ pub fn verify_github_actions_oidc_remote<H: Http>(
     policy: &OidcTrustPolicy,
     now: u64,
 ) -> Result<Value> {
+    verify_github_actions_oidc_with_jwks_url(token, http, OIDC_JWKS_URL, policy, now)
+}
+
+pub fn verify_github_actions_oidc_with_jwks_url<H: Http>(
+    token: &str,
+    http: &H,
+    jwks_url: &str,
+    policy: &OidcTrustPolicy,
+    now: u64,
+) -> Result<Value> {
+    let jwks = fetch_github_actions_jwks(http, jwks_url)?;
+    verify_github_actions_oidc_with_policy(token, &jwks, policy, now)
+}
+
+pub(crate) fn fetch_github_actions_jwks<H: Http>(http: &H, jwks_url: &str) -> Result<Value> {
     let response = http.send(&HttpRequest {
         method: "GET",
-        url: OIDC_JWKS_URL,
+        url: jwks_url,
         token: "",
         body: None,
     })?;
@@ -510,7 +614,7 @@ pub fn verify_github_actions_oidc_remote<H: Http>(
     {
         return Err(GithubError::new("GitHub Actions JWKS 没有公钥。"));
     }
-    verify_github_actions_oidc_with_policy(token, &jwks, policy, now)
+    Ok(jwks)
 }
 
 pub fn verify_github_actions_oidc_with_policy(
@@ -618,10 +722,12 @@ pub fn verify_github_actions_oidc_with_policy(
         return Err(GithubError::new("OIDC token 缺少必要 claim。"));
     }
     if !policy.repositories.is_empty()
-        && !policy
-            .repositories
-            .iter()
-            .any(|value| claims.get("repository").and_then(Value::as_str) == Some(value.as_str()))
+        && !policy.repositories.iter().any(|value| {
+            claims
+                .get("repository")
+                .and_then(Value::as_str)
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(value))
+        })
     {
         return Err(GithubError::new("OIDC repository 不在允许列表。"));
     }
@@ -660,18 +766,11 @@ pub fn verify_github_actions_oidc_with_policy(
         return Err(GithubError::new("OIDC token 缺少 event_name。"));
     }
     if claims.get("repository_id").is_some_and(|value| {
-        value
-            .as_str()
-            .is_none_or(|text| text.is_empty() || !text.chars().all(|ch| ch.is_ascii_digit()))
-            && value.as_u64().is_none()
+        value.as_str().map_or_else(
+            || value.as_u64().is_none_or(|id| id == 0),
+            |text| text.is_empty() || text == "0" || !text.chars().all(|ch| ch.is_ascii_digit()),
+        )
     }) {
-        return Err(GithubError::new("OIDC repository_id 无效。"));
-    }
-    if claims
-        .get("repository_id")
-        .and_then(Value::as_u64)
-        .is_some_and(|id| id == 0)
-    {
         return Err(GithubError::new("OIDC repository_id 无效。"));
     }
     Ok(claims)

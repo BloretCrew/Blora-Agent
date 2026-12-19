@@ -718,6 +718,86 @@ mod tests {
     }
 
     #[test]
+    fn automation_runs_with_different_run_ids_are_not_skipped() {
+        let mut event = serde_json::json!({
+            "eventName": "schedule",
+            "repo": "acme/app",
+            "run_id": 201,
+            "payload": {"schedule": "0 0 * * *"}
+        });
+        event["workflow"] = serde_json::json!("scheduled.yml");
+        let mut first_config = Config::new(event.clone());
+        first_config.run_id = "201".into();
+        first_config.prompt_override = Some("检查依赖更新".into());
+        let first_world = world();
+        let first = execute(
+            &first_config,
+            &http(),
+            &FakeRepo {
+                world: Rc::clone(&first_world),
+            },
+            &FakeAgent {
+                world: Rc::clone(&first_world),
+                text: "第一次检查".into(),
+                dirty: true,
+                switch_to: None,
+                prompts: Rc::new(RefCell::new(Vec::new())),
+            },
+        )
+        .unwrap();
+        assert_eq!(first.status, Status::Completed);
+
+        let mut second_event = event;
+        second_event["run_id"] = serde_json::json!(202);
+        let mut api = http();
+        api.existing_prs = r#"[]"#.into();
+        let world = world();
+        let prompts = Rc::new(RefCell::new(Vec::new()));
+        let repo = FakeRepo {
+            world: Rc::clone(&world),
+        };
+        let agent = FakeAgent {
+            world: Rc::clone(&world),
+            text: "第二次检查".into(),
+            dirty: false,
+            switch_to: None,
+            prompts: Rc::clone(&prompts),
+        };
+        let mut config = Config::new(second_event);
+        config.run_id = "202".into();
+        config.prompt_override = Some("检查依赖更新".into());
+        let report = execute(&config, &api, &repo, &agent).unwrap();
+        assert_ne!(report.status, Status::Skipped);
+        assert!(!prompts.borrow().is_empty());
+    }
+
+    #[test]
+    fn schedule_run_id_is_used_for_dedup_marker_and_branch() {
+        let event = serde_json::json!({
+            "eventName": "schedule",
+            "repo": "acme/app",
+            "run_id": 201,
+            "payload": {"schedule": "0 0 * * *"}
+        });
+        let parsed = crate::event::parse(&event, &crate::event::ParseHint::default()).unwrap();
+        let marker = crate::prompt::dedup_marker(&parsed, "201");
+        assert!(marker.starts_with("<!-- blora-trigger:"));
+        let branch = execute(
+            &Config::new(event),
+            &http(),
+            &FakeRepo { world: world() },
+            &FakeAgent {
+                world: world(),
+                text: "x".into(),
+                dirty: false,
+                switch_to: None,
+                prompts: Rc::new(RefCell::new(Vec::new())),
+            },
+        );
+        assert!(branch.is_err());
+    }
+
+    #[test]
     fn local_pull_request_checks_out_head_and_fork_checks_out_fork() {
         let local = serde_json::json!({
             "eventName": "issue_comment",

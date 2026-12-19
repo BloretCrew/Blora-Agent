@@ -13,6 +13,7 @@ pub struct ParseHint {
     pub repository: Option<String>,
     pub actor: Option<String>,
     pub delivery_id: Option<String>,
+    pub run_id: Option<String>,
 }
 
 /// Normalized GitHub event. The payload is context; it does not choose the outcome.
@@ -31,6 +32,10 @@ pub struct ParsedEvent {
     pub review: Option<ReviewAnchor>,
     pub issue_title: String,
     pub issue_body: String,
+    pub schedule: Option<String>,
+    pub dispatch_inputs: Option<Value>,
+    pub workflow: Option<String>,
+    pub run_id: Option<String>,
 }
 
 impl ParsedEvent {
@@ -115,6 +120,21 @@ pub fn parse(raw: &Value, hint: &ParseHint) -> Result<ParsedEvent> {
     let comment_author = login(comment.and_then(|comment| comment.get("user")));
     let review = review_anchor(&name, comment);
     let (number, is_pull_request, issue_title, issue_body) = locate(&name, &payload);
+    let schedule = payload
+        .get("schedule")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let dispatch_inputs = payload
+        .get("inputs")
+        .filter(|value| !value.is_null())
+        .cloned();
+    let workflow = payload
+        .get("workflow")
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("workflow").and_then(Value::as_str))
+        .or_else(|| raw.get("workflow_name").and_then(Value::as_str))
+        .map(str::to_owned);
+    let run_id = wrapped_run_id(raw).or_else(|| hint.run_id.clone());
     Ok(ParsedEvent {
         name,
         owner,
@@ -129,7 +149,24 @@ pub fn parse(raw: &Value, hint: &ParseHint) -> Result<ParsedEvent> {
         review,
         issue_title,
         issue_body,
+        schedule,
+        dispatch_inputs,
+        workflow,
+        run_id,
     })
+}
+
+fn wrapped_run_id(raw: &Value) -> Option<String> {
+    raw.get("run_id")
+        .or_else(|| raw.get("runId"))
+        .or_else(|| raw.get("workflow_run_id"))
+        .and_then(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| value.as_u64().map(|id| id.to_string()))
+        })
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn supported(name: &str) -> bool {

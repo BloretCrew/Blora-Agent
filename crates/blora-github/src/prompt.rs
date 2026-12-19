@@ -236,9 +236,11 @@ pub fn assemble_comment_with_pr(
     note: &str,
     owner: &str,
     repo: &str,
+    git_host: &str,
     run_id: &str,
     pr_number: Option<u64>,
 ) -> String {
+    let git_host = web_host(git_host);
     let mut text = body.trim().to_string();
     if text.is_empty() {
         text = "Blora Agent 没有产生文字回复。".into();
@@ -249,18 +251,27 @@ pub fn assemble_comment_with_pr(
     }
     if let Some(number) = pr_number {
         text.push_str(&format!(
-            "\n\nPull Request: https://github.com/{owner}/{repo}/pull/{number}"
+            "\n\nPull Request: https://{git_host}/{owner}/{repo}/pull/{number}"
         ));
     }
     let footer = if !run_id.is_empty() && run_id.chars().all(|ch| ch.is_ascii_digit()) {
         format!(
-            "\n\n---\nBlora Agent · [查看这次运行](https://github.com/{owner}/{repo}/actions/runs/{run_id})"
+            "\n\n---\nBlora Agent · [查看这次运行](https://{git_host}/{owner}/{repo}/actions/runs/{run_id})"
         )
     } else {
         String::new()
     };
     let budget = 60_000usize.saturating_sub(footer.chars().count());
     format!("{}{footer}", truncate_chars(&text, budget))
+}
+
+fn web_host(git_host: &str) -> &str {
+    let host = git_host.trim().trim_end_matches('/');
+    if host.is_empty() || host.contains('/') || host.contains(' ') || host.contains('@') {
+        "github.com"
+    } else {
+        host
+    }
 }
 
 #[must_use]
@@ -292,7 +303,86 @@ pub fn dedup_marker(event: &ParsedEvent, run_id: &str) -> String {
         out.push_str(" -->");
         return out;
     }
-    trigger_marker(event, run_id)
+    if event.is_repo_automation() && event.number.is_none() {
+        stable_event_marker(event, run_id)
+    } else {
+        trigger_marker(event, run_id)
+    }
+}
+
+fn stable_event_marker(event: &ParsedEvent, run_id: &str) -> String {
+    use ring::digest::{SHA256, digest};
+    let scope = event_scope(event, run_id);
+    let digest = digest(&SHA256, scope.as_bytes());
+    let mut out = String::from("<!-- blora-trigger:");
+    for byte in &digest.as_ref()[..8] {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out.push_str(" -->");
+    out
+}
+
+fn event_scope(event: &ParsedEvent, run_id: &str) -> String {
+    match event.name.as_str() {
+        "schedule" => {
+            let schedule = event
+                .schedule
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_default();
+            let run = run_scope(run_id);
+            format!("schedule:{}:{schedule}{run}", event.full_name())
+        }
+        "workflow_dispatch" => {
+            let inputs = event
+                .dispatch_inputs
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let input_digest = if inputs.is_empty() {
+                String::new()
+            } else {
+                use ring::digest::{SHA256, digest};
+                let digest = digest(&SHA256, inputs.as_bytes());
+                format!(
+                    ":{}",
+                    digest
+                        .as_ref()
+                        .iter()
+                        .take(8)
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                )
+            };
+            let run = run_scope(run_id);
+            format!(
+                "dispatch:{}:{}{}{run}",
+                event.full_name(),
+                event.workflow.as_deref().unwrap_or_default(),
+                input_digest
+            )
+        }
+        _ => format!("run:{}", event.full_name()),
+    }
+}
+
+fn run_scope(run_id: &str) -> String {
+    let run_id = run_id.trim();
+    if run_id.is_empty() {
+        return String::new();
+    }
+    use ring::digest::{SHA256, digest};
+    let digest = digest(&SHA256, run_id.as_bytes());
+    let hash = digest
+        .as_ref()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!(":run:{hash}")
 }
 
 #[must_use]
@@ -398,12 +488,32 @@ mod tests {
         assert_eq!(subject.chars().count(), 72);
         assert!(subject.ends_with("..."));
         assert_eq!(fallback_subject(Some(4), "登录失败"), "blora: #4 登录失败");
-        let comment = assemble_comment_with_pr(&"回".repeat(60_100), "", "acme", "app", "12", None);
+        let comment = assemble_comment_with_pr(
+            &"回".repeat(60_100),
+            "",
+            "acme",
+            "app",
+            "github.com",
+            "12",
+            None,
+        );
         assert!(comment.chars().count() <= 60_000);
         assert!(comment.contains("查看这次运行"));
         assert!(
-            !assemble_comment_with_pr("你好", "", "acme", "app", "local", None)
+            !assemble_comment_with_pr("你好", "", "acme", "app", "github.com", "local", None)
                 .contains("查看这次运行")
+        );
+        assert!(
+            assemble_comment_with_pr(
+                "你好",
+                "",
+                "acme",
+                "app",
+                "github.example.test",
+                "12",
+                Some(42)
+            )
+            .contains("https://github.example.test/acme/app/pull/42")
         );
     }
 }

@@ -14,6 +14,7 @@ mod client_state_api;
 mod connector;
 mod daemon_api;
 mod error;
+mod github_oidc_api;
 pub(crate) use api_types::{RunAccepted, TaskQuery};
 pub(crate) use error::ApiError;
 mod marketplace_api;
