@@ -532,7 +532,31 @@ pub fn ensure_home_unlocked(home: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(all(test, windows))]
+pub(super) fn browser_session_url(
+    home: &Path,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let Some((endpoint, _pid)) = read_discovery(home)? else {
+        return Ok(None);
+    };
+    let token = read_control_token(home)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("daemon control token is empty".into());
+    }
+    let response = ureq::post(&format!("http://{endpoint}/daemon/desktop/ticket"))
+        .timeout(Duration::from_secs(3))
+        .set("x-blora-daemon-control", token)
+        .call()?;
+    let created: serde_json::Value = response.into_json()?;
+    let ticket = created["ticket"]
+        .as_str()
+        .filter(|ticket| !ticket.is_empty())
+        .ok_or("daemon did not return a desktop session ticket")?;
+    Ok(Some(format!(
+        "http://{endpoint}/desktop/session?ticket={ticket}"
+    )))
+}
+
 fn read_control_token(home: &Path) -> io::Result<String> {
     let path = home.join("daemon.control");
     let link_metadata = std::fs::symlink_metadata(&path)?;
@@ -555,10 +579,11 @@ fn read_control_token(home: &Path) -> io::Result<String> {
     }
     #[cfg(windows)]
     {
-        let _ = metadata;
         blora_types::restrict_private_path(home, true)?;
         blora_types::restrict_private_path(&path, false)?;
     }
+    #[cfg(not(unix))]
+    let _ = metadata;
     std::fs::read_to_string(path)
 }
 

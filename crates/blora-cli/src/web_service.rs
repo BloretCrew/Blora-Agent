@@ -30,6 +30,15 @@ pub(super) fn serve(
     require_auth: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let connector_home = crate::resolve_home(home)?;
+    if !require_auth {
+        let addr: SocketAddr = bind.parse()?;
+        check_bind(addr, require_auth)?;
+        if let Some(url) = crate::daemon::browser_session_url(&connector_home)? {
+            println!("Blora Agent web: {url}");
+            blora_runtime::open_url(&url);
+            return Ok(());
+        }
+    }
     let runtime = Arc::new(crate::state_commands::agent_runtime(crate::open_store(
         home,
     )?));
