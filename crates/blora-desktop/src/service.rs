@@ -79,6 +79,31 @@ pub fn windows_task_path(home: &Path) -> PathBuf {
     home.join(".blora/service/blora-daemon.xml")
 }
 
+/// The platform-specific definition file written by `install` and `update`.
+pub fn definition_path(user_home: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        return systemd_path(user_home);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return launch_agent_path(user_home);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return windows_task_path(user_home);
+    }
+    #[allow(unreachable_code)]
+    user_home.join(".blora/service/blora-daemon")
+}
+
+/// True when this user already has a registered service definition.
+pub fn is_registered(user_home: &Path) -> bool {
+    std::fs::symlink_metadata(definition_path(user_home))
+        .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 pub trait CommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<(), String>;
 }
@@ -381,6 +406,25 @@ mod tests {
         assert!(task.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(task.contains("--home &quot;/home/alice/.blora&quot;"));
         assert!(task.contains("<Command>&quot;/opt/Blora Agent/bin/blora&quot;</Command>"));
+    }
+
+    #[test]
+    fn service_definition_is_resolved_in_the_user_home() {
+        let user_home = Path::new("/home/alice");
+        let path = definition_path(user_home);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            path,
+            user_home.join(".config/systemd/user/blora-daemon.service")
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            path,
+            user_home.join("Library/LaunchAgents/com.bloret.blora.daemon.plist")
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(path, user_home.join(".blora/service/blora-daemon.xml"));
+        assert!(!is_registered(user_home));
     }
 
     #[test]

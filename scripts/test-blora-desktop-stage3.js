@@ -1,0 +1,42 @@
+// Static regression checks for Blora Agent Desktop stage-three fixes:
+// native macOS .app/.dmg and Windows NSIS bundles, bundled daemon startup, and
+// removal of the visible daemon connection launch page.
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+
+const root = process.cwd();
+const read = (relative) => fs.readFileSync(`${root}/${relative}`, 'utf8');
+
+const tauri = JSON.parse(read('crates/blora-desktop/tauri.conf.json'));
+assert.ok(tauri.bundle.targets.includes('dmg'), 'macOS dmg target must be configured');
+assert.ok(tauri.bundle.targets.includes('nsis'), 'Windows NSIS target must be configured');
+assert.ok(tauri.bundle.externalBin.includes('bin/blora'), 'daemon sidecar must be bundled');
+assert.ok(tauri.bundle.macOS?.minimumSystemVersion, 'macOS bundle settings must exist');
+assert.equal(tauri.bundle.windows?.nsis?.installMode, 'currentUser', 'NSIS must install per-user');
+
+const html = read('crates/blora-desktop/dist/index.html');
+assert.ok(!/正在连接|重新连接|启动后台服务|<script/i.test(html), 'bundled document must not be a connection status page');
+assert.ok(!fs.existsSync(`${root}/crates/blora-desktop/dist/launch.js`), 'visible launch script must be removed');
+assert.ok(!fs.existsSync(`${root}/crates/blora-desktop/dist/launch.css`), 'visible launch stylesheet must be removed');
+assert.ok(!fs.existsSync(`${root}/crates/blora-desktop/capabilities/main.json`), 'launch-page command capability must be removed');
+
+const host = read('crates/blora-desktop/src/host.rs');
+assert.ok(host.includes('ensure_service('), 'host must ensure the local service automatically');
+assert.ok(host.includes('spawn_connection('), 'host must connect before showing the window');
+assert.ok(host.includes('service::install('), 'host must register the bundled daemon when no service exists');
+assert.ok(!host.includes('reset_to_launch'), 'host must not navigate to a launch status page');
+assert.ok(!host.includes('reset_to_launch') && !host.includes('launch_page_url'), 'launch page navigation must be removed');
+assert.ok(!host.includes('正在连接本机'), 'no connection-status copy in host');
+assert.ok(host.includes('on_page_finished'), 'window presentation waits for page load');
+
+const workflow = read('.github/workflows/release.yml');
+assert.ok(workflow.includes('bundle: dmg'), 'release workflow must build macOS dmg bundles');
+assert.ok(workflow.includes('bundle: nsis'), 'release workflow must build Windows NSIS installers');
+assert.ok(workflow.includes('@tauri-apps/cli@2.12.0'), 'release workflow must pin the matching Tauri CLI');
+assert.ok(workflow.includes('tauri build --ci'), 'release workflow must run Tauri bundling');
+assert.ok(workflow.includes('bin/blora-${{ matrix.target }}'), 'release workflow must stage the daemon sidecar');
+assert.ok(workflow.includes('blora-desktop-*.dmg'), 'release workflow must upload dmg artifacts');
+assert.ok(workflow.includes('blora-desktop-*.app.tar.gz'), 'release workflow must upload app archives');
+assert.ok(workflow.includes('blora-desktop-*-setup.exe'), 'release workflow must upload Windows setup installers');
+
+console.log('PASS: stage-three desktop packaging, startup and launch-page checks');

@@ -61,6 +61,7 @@ jobs:
           node --check web/ba-pty.js
           node scripts/test-blora-web-stage1.js
           node scripts/test-blora-web-stage2.js
+          node scripts/test-blora-desktop-stage3.js
 
   test:
     name: Desktop (${{ matrix.os }})
@@ -100,6 +101,18 @@ jobs:
             libdbus-1-dev
       - name: Test desktop core library
         run: cargo test --locked -p blora-desktop --no-default-features --no-fail-fast
+      - name: Stage placeholder daemon sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p crates/blora-desktop/bin
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            : > "crates/blora-desktop/bin/blora-${host}.exe"
+          else
+            printf '#!/bin/sh\nexit 1\n' > "crates/blora-desktop/bin/blora-${host}"
+            chmod +x "crates/blora-desktop/bin/blora-${host}"
+          fi
       - name: Check desktop host
         run: cargo check --locked -p blora-desktop --features host --bin blora-desktop
       - name: Test desktop host

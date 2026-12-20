@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -18,10 +19,18 @@ use tauri::{AppHandle, Manager, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
+use crate::service::{self, CommandRunner};
 use crate::{
-    LocalService, bootstrap_url, daemon_status, discover, is_bundled_app_url,
-    navigation_allowed_with_origin, service_ready, wait_for_ready,
+    LocalService, bootstrap_url, daemon_status, discover, navigation_allowed_with_origin,
+    service_ready, wait_for_ready,
 };
+
+const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(target_os = "windows")]
+const DAEMON_BINARY: &str = "blora.exe";
+#[cfg(not(target_os = "windows"))]
+const DAEMON_BINARY: &str = "blora";
 
 struct HostState {
     home: PathBuf,
@@ -30,6 +39,9 @@ struct HostState {
     recent_session: Mutex<Option<String>>,
     pending_session: Mutex<Option<String>>,
     recent_menu_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    connecting: AtomicBool,
+    page_ready: AtomicBool,
+    present_on_load: AtomicBool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +79,9 @@ pub fn run() {
             recent_session: Mutex::new(None),
             pending_session: Mutex::new(None),
             recent_menu_item: Mutex::new(None),
+            connecting: AtomicBool::new(false),
+            page_ready: AtomicBool::new(false),
+            present_on_load: AtomicBool::new(false),
         })
         .plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("origin-guard")
@@ -136,7 +151,7 @@ pub fn run() {
                 })
                 .build(app)?;
             tray.set_visible(true)?;
-            let window = tauri::webview::WebviewWindowBuilder::new(
+            tauri::webview::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
@@ -146,23 +161,21 @@ pub fn run() {
             .visible(false)
             .on_page_load(|window, payload| {
                 if payload.event() == PageLoadEvent::Finished {
-                    apply_pending_session(&window);
+                    on_page_finished(&window, payload.url());
                 }
             })
             .build()?;
             spawn_background_watcher(app.handle().clone());
-            window.show()?;
-            window.set_focus()?;
+            // Keep the window hidden until the automatically started service
+            // has issued a session, so the bundled bootstrap document is never
+            // a visible connection-status page.
+            spawn_connection(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            open_session,
-            show_status,
-            start_service,
             select_directory,
             open_artifact,
-            open_logs,
-            quit_host
+            open_logs
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Blora Agent Desktop");
@@ -178,15 +191,11 @@ fn show_main(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let _ = window.show();
-    let _ = window.set_focus();
-    let on_launch_page = window
-        .url()
-        .ok()
-        .is_some_and(|url| is_bundled_app_url(&url));
-    if !on_launch_page && let Err(error) = show_connection(&window, app) {
-        eprintln!("cannot reconnect Blora Agent Desktop: {error}");
+    if is_on_connection(&window, app) {
+        let _ = window.show();
+        let _ = window.set_focus();
     }
+    spawn_connection(app.clone());
 }
 
 fn open_recent_session(app: &AppHandle) {
@@ -199,113 +208,200 @@ fn open_recent_session(app: &AppHandle) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let _ = window.show();
-    let _ = window.set_focus();
     if let Some(session_id) = recent {
         bind_recent_session(&window, app, Some(session_id));
-    } else if let Err(error) = show_connection(&window, app) {
-        eprintln!("cannot reconnect Blora Agent Desktop: {error}");
+    } else {
+        show_main(app);
     }
 }
 
-fn service(app: &AppHandle) -> Result<LocalService, String> {
+fn is_on_connection(window: &WebviewWindow, app: &AppHandle) -> bool {
     let state = app.state::<HostState>();
-    discover(&state.home).map_err(|error| error.to_string())
-}
-
-/// Re-open the daemon-owned Web UI. An unchanged live daemon keeps its
-/// existing session. A restarted daemon, a changed port, or a launch-page
-/// window gets a fresh single-use ticket. A missing daemon returns control to
-/// the bundled launch page so the user can start the registered service.
-fn show_connection(window: &WebviewWindow, app: &AppHandle) -> Result<(), String> {
-    let service = match service(app) {
-        Ok(service) => service,
-        Err(error) => {
-            reset_to_launch(window, app)?;
-            return Err(error);
-        }
-    };
-    let desired = Connection::from_service(&service);
-    let current = app
-        .state::<HostState>()
+    if !state.page_ready.load(Ordering::SeqCst) {
+        return false;
+    }
+    let connection = state
         .connection
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let window_matches = window
-        .url()
-        .ok()
-        .is_some_and(|url| url.origin().ascii_serialization() == desired.origin);
-    if current.as_ref() == Some(&desired) && window_matches {
-        return Ok(());
-    }
-    connect_new_session(window, app, &service, desired)
+    connection.is_some_and(|connection| {
+        window
+            .url()
+            .ok()
+            .is_some_and(|url| url.origin().ascii_serialization() == connection.origin)
+    })
 }
 
-fn open_session_inner(window: &WebviewWindow, app: &AppHandle) -> Result<(), String> {
-    let service = match service(app) {
-        Ok(service) => service,
-        Err(error) => {
-            reset_to_launch(window, app)?;
-            return Err(error);
+fn on_page_finished(window: &WebviewWindow, loaded_url: &url::Url) {
+    let app = window.app_handle();
+    let state = app.state::<HostState>();
+    let connection = state
+        .connection
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let matches = connection
+        .is_some_and(|connection| loaded_url.origin().ascii_serialization() == connection.origin);
+    if !matches {
+        return;
+    }
+    state.page_ready.store(true, Ordering::SeqCst);
+    apply_pending_session(window, loaded_url);
+    if state.present_on_load.swap(false, Ordering::SeqCst) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn spawn_connection(app: AppHandle) {
+    let state = app.state::<HostState>();
+    if state.connecting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = connect_now(&app);
+        app.state::<HostState>()
+            .connecting
+            .store(false, Ordering::SeqCst);
+        if let Err(error) = result {
+            eprintln!("cannot connect Blora Agent Desktop: {error}");
+            report_connection_error(&app, &error);
         }
+    });
+}
+
+fn connect_now(app: &AppHandle) -> Result<(), String> {
+    let (home, user_home) = {
+        let state = app.state::<HostState>();
+        (state.home.clone(), state.user_home.clone())
     };
+    let service = ensure_service(&home, &user_home, SERVICE_START_TIMEOUT)?;
     let desired = Connection::from_service(&service);
-    connect_new_session(window, app, &service, desired)
-}
-
-fn connect_new_session(
-    window: &WebviewWindow,
-    app: &AppHandle,
-    service: &LocalService,
-    desired: Connection,
-) -> Result<(), String> {
-    let url = match bootstrap_url(service) {
-        Ok(url) => url,
-        Err(error) => {
-            reset_to_launch(window, app)?;
-            return Err(error.to_string());
-        }
+    let Some(window) = app.get_webview_window("main") else {
+        return Err("主窗口尚未创建".to_owned());
     };
-    // The navigation guard must know the new origin before navigate() runs.
-    // The old connection is kept until the daemon has issued a valid URL, so
-    // a transient bootstrap failure never exposes a blank privileged origin.
-    app.state::<HostState>()
+    let state = app.state::<HostState>();
+    let already_connected = state
         .connection
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .replace(desired);
-    window.navigate(url).map_err(|error| error.to_string())
-}
-
-fn reset_to_launch(window: &WebviewWindow, app: &AppHandle) -> Result<(), String> {
-    app.state::<HostState>()
-        .connection
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    app.state::<HostState>()
-        .pending_session
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    let launch = launch_page_url();
-    if window.url().ok().as_ref() == Some(&launch) {
+        .as_ref()
+        == Some(&desired)
+        && state.page_ready.load(Ordering::SeqCst)
+        && window
+            .url()
+            .ok()
+            .is_some_and(|url| url.origin().ascii_serialization() == desired.origin);
+    if already_connected {
         return Ok(());
     }
-    window.navigate(launch).map_err(|error| error.to_string())
+    let url = bootstrap_url(&service).map_err(|error| error.to_string())?;
+    let previous = state
+        .connection
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(desired.clone());
+    let was_ready = state.page_ready.swap(false, Ordering::SeqCst);
+    let was_present = state.present_on_load.swap(true, Ordering::SeqCst);
+    // The navigation guard must know the new origin before navigate() runs.
+    if let Err(error) = window.navigate(url) {
+        let mut connection = state
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *connection == Some(desired) {
+            *connection = previous;
+        }
+        drop(connection);
+        state.page_ready.store(was_ready, Ordering::SeqCst);
+        state.present_on_load.store(was_present, Ordering::SeqCst);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
-fn launch_page_url() -> url::Url {
-    #[cfg(target_os = "windows")]
+fn ensure_service(
+    home: &Path,
+    user_home: &Path,
+    timeout: Duration,
+) -> Result<LocalService, String> {
+    ensure_service_with(
+        home,
+        user_home,
+        &service::SystemCommandRunner,
+        bundled_daemon_path,
+        timeout,
+    )
+}
+
+fn ensure_service_with(
+    home: &Path,
+    user_home: &Path,
+    runner: &dyn CommandRunner,
+    daemon: impl FnOnce() -> Option<PathBuf>,
+    timeout: Duration,
+) -> Result<LocalService, String> {
+    if let Ok(service) = discover(home)
+        && service_ready(&service).is_ok()
     {
-        url::Url::parse("http://tauri.localhost/index.html")
-            .expect("the bundled Windows launch URL is valid")
+        return Ok(service);
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        url::Url::parse("tauri://localhost/index.html").expect("the bundled launch URL is valid")
+    let mut last_error = discover(home)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_else(|| "Blora 后台服务尚未就绪".to_owned());
+    if service::is_registered(user_home) {
+        match service::start(user_home, runner) {
+            Ok(()) => match wait_for_ready(home, timeout, service_ready) {
+                Ok(service) => return Ok(service),
+                Err(error) => last_error = format!("Blora 后台服务未在超时内就绪：{error}"),
+            },
+            Err(error) => last_error = format!("无法启动已注册的 Blora 后台服务：{error}"),
+        }
     }
+    let Some(daemon) = daemon() else {
+        return Err(format!("未找到随应用提供的 Blora 后台程序，且{last_error}"));
+    };
+    service::install(&daemon, home, user_home, runner)
+        .map_err(|error| format!("无法注册当前用户的后台服务：{error}"))?;
+    wait_for_ready(home, timeout, service_ready)
+        .map_err(|error| format!("Blora 后台服务未在超时内就绪：{error}"))
+}
+
+fn daemon_candidates_for(executable: &Path) -> Option<[PathBuf; 2]> {
+    let directory = executable.parent()?;
+    let suffix = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        _ => return None,
+    };
+    Some([
+        directory.join(DAEMON_BINARY),
+        directory.join(format!("{DAEMON_BINARY}-{suffix}")),
+    ])
+}
+
+fn bundled_daemon_path() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os("BLORA_DAEMON_BINARY") {
+        let candidate = PathBuf::from(override_path);
+        return candidate.is_file().then_some(candidate);
+    }
+    let current = std::env::current_exe().ok()?;
+    daemon_candidates_for(&current)?
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+}
+
+fn report_connection_error(app: &AppHandle, error: &str) {
+    app.dialog()
+        .message(format!("无法启动或连接 Blora 后台服务：{error}"))
+        .title("Blora Agent")
+        .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+        .show(|_| {});
 }
 
 fn bind_recent_session(window: &WebviewWindow, app: &AppHandle, session_id: Option<String>) {
@@ -324,7 +420,9 @@ fn bind_recent_session(window: &WebviewWindow, app: &AppHandle, session_id: Opti
             .ok()
             .is_some_and(|url| url.origin().ascii_serialization() == connection.origin)
     });
-    if on_origin {
+    if on_origin && app.state::<HostState>().page_ready.load(Ordering::SeqCst) {
+        let _ = window.show();
+        let _ = window.set_focus();
         if let Err(error) = eval_bind_session(window, &session_id) {
             eprintln!("cannot bind Blora session: {error}");
         }
@@ -335,12 +433,10 @@ fn bind_recent_session(window: &WebviewWindow, app: &AppHandle, session_id: Opti
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .replace(session_id);
-    if let Err(error) = show_connection(window, app) {
-        eprintln!("cannot reconnect Blora Agent Desktop: {error}");
-    }
+    spawn_connection(app.clone());
 }
 
-fn apply_pending_session(window: &WebviewWindow) {
+fn apply_pending_session(window: &WebviewWindow, loaded_url: &url::Url) {
     let app = window.app_handle();
     let state = app.state::<HostState>();
     let Some(session_id) = state
@@ -365,12 +461,8 @@ fn apply_pending_session(window: &WebviewWindow) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .map(|connection| connection.origin.clone());
-    let matches = expected_origin.is_some_and(|origin| {
-        window
-            .url()
-            .ok()
-            .is_some_and(|url| url.origin().ascii_serialization() == origin)
-    });
+    let matches =
+        expected_origin.is_some_and(|origin| loaded_url.origin().ascii_serialization() == origin);
     if matches {
         if let Ok(script) = bind_session_script(&session_id)
             && window.eval(script).is_ok()
@@ -525,15 +617,6 @@ fn webview_url(window: &WebviewWindow) -> Result<url::Url, String> {
     window.url().map_err(|error| error.to_string())
 }
 
-fn require_launch_origin(window: &WebviewWindow) -> Result<(), String> {
-    let url = webview_url(window)?;
-    if is_bundled_app_url(&url) {
-        Ok(())
-    } else {
-        Err("该操作只能由 Blora 启动页调用".to_owned())
-    }
-}
-
 fn require_daemon_origin(window: &WebviewWindow, app: &AppHandle) -> Result<Connection, String> {
     let url = webview_url(window)?;
     let origin = url.origin().ascii_serialization();
@@ -611,37 +694,6 @@ fn open_log_file(home: &Path) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-fn open_session(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
-    require_launch_origin(&window)?;
-    let result = open_session_inner(&window, &app).and_then(|()| {
-        window.show().map_err(|error| error.to_string())?;
-        window.set_focus().map_err(|error| error.to_string())
-    });
-    result
-}
-
-#[tauri::command]
-fn show_status(window: WebviewWindow, app: AppHandle) -> Result<serde_json::Value, String> {
-    require_launch_origin(&window)?;
-    let service = service(&app)?;
-    daemon_status(&service).map_err(|error| error.to_string())
-}
-
-/// Start only the current-user service registered by the installer. The shell
-/// never launches its own agent runtime when a service is absent or unhealthy.
-#[tauri::command]
-fn start_service(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
-    require_launch_origin(&window)?;
-    let state = app.state::<HostState>();
-    crate::service::start(&state.user_home, &crate::service::SystemCommandRunner)?;
-    let home = state.home.clone();
-    drop(state);
-    wait_for_ready(&home, Duration::from_secs(30), service_ready)
-        .map(|_| ())
-        .map_err(|error| format!("Blora 后台服务未在 30 秒内就绪：{error}"))
-}
-
-#[tauri::command]
 async fn select_directory(window: WebviewWindow, app: AppHandle) -> Result<Option<String>, String> {
     require_daemon_origin(&window, &app)?;
     let (sender, receiver) = mpsc::channel();
@@ -676,14 +728,6 @@ fn open_logs(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
     open::that(path).map_err(|error| format!("无法打开日志：{error}"))
 }
 
-#[tauri::command]
-fn quit_host(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
-    require_launch_origin(&window)?;
-    // Service, jobs, and CLI sessions continue after the desktop exits.
-    app.exit(0);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,6 +759,69 @@ mod tests {
             std::os::unix::fs::symlink(&file, &link).unwrap();
             assert!(validate_open_path(&link).is_err());
         }
+    }
+
+    struct RecordingRunner {
+        calls: std::cell::RefCell<Vec<(String, Vec<String>)>>,
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<(), String> {
+            self.calls.borrow_mut().push((
+                program.to_owned(),
+                args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn daemon_candidate_is_the_sibling_of_the_desktop_host() {
+        let exe = Path::new("/Applications/Blora Agent.app/Contents/MacOS/blora-desktop");
+        let candidates = daemon_candidates_for(exe).unwrap();
+        assert_eq!(candidates[0], exe.parent().unwrap().join(DAEMON_BINARY));
+        assert!(candidates[1].starts_with(exe.parent().unwrap()));
+        assert!(
+            candidates[1]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("blora-")
+        );
+    }
+
+    #[test]
+    fn missing_service_is_registered_from_the_bundled_daemon() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let user_home = temp.path().join("user");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&user_home).unwrap();
+        let daemon = temp.path().join(DAEMON_BINARY);
+        std::fs::write(&daemon, b"daemon").unwrap();
+        let runner = RecordingRunner {
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+        let result =
+            ensure_service_with(&home, &user_home, &runner, || Some(daemon), Duration::ZERO);
+        assert!(result.is_err());
+        assert!(service::is_registered(&user_home));
+        assert!(!runner.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn missing_service_without_bundled_daemon_fails_without_running_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let user_home = temp.path().join("user");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&user_home).unwrap();
+        let runner = RecordingRunner {
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+        let result = ensure_service_with(&home, &user_home, &runner, || None, Duration::ZERO);
+        assert!(result.is_err());
+        assert!(runner.calls.borrow().is_empty());
     }
 
     #[test]

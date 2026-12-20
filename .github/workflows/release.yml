@@ -23,6 +23,7 @@ jobs:
             target_arch: x86_64
             archive: tar.gz
             binary: blora
+            bundle: ""
           - name: macos-x86_64
             # Intel runner: the arm64 macos-14 configuration is unavailable for
             # this repository, and Apple clang cross-builds aarch64 from Intel.
@@ -32,6 +33,7 @@ jobs:
             target_arch: x86_64
             archive: tar.gz
             binary: blora
+            bundle: dmg
           - name: macos-aarch64
             os: macos-15-intel
             target: aarch64-apple-darwin
@@ -39,6 +41,7 @@ jobs:
             target_arch: aarch64
             archive: tar.gz
             binary: blora
+            bundle: dmg
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -46,6 +49,7 @@ jobs:
             target_arch: x86_64
             archive: zip
             binary: blora.exe
+            bundle: nsis
 
     steps:
       - uses: actions/checkout@v4
@@ -73,11 +77,37 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --target ${{ matrix.target }} -p blora-cli
+      - name: Stage daemon sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p crates/blora-desktop/bin
+          suffix=""
+          if [ "${{ matrix.archive }}" = "zip" ]; then suffix=".exe"; fi
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" \
+            "crates/blora-desktop/bin/blora-${{ matrix.target }}${suffix}"
       - name: Build desktop host
         shell: bash
         run: |
           set -euo pipefail
           cargo build --release --locked --target ${{ matrix.target }} -p blora-desktop --features host --bin blora-desktop
+      - name: Install Node for Tauri CLI
+        if: matrix.bundle != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Tauri CLI
+        if: matrix.bundle != ''
+        shell: bash
+        run: npm install --global @tauri-apps/cli@2.12.0
+      - name: Bundle desktop installer
+        if: matrix.bundle != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd crates/blora-desktop
+          tauri build --ci --target "${{ matrix.target }}" \
+            --bundles "${{ matrix.bundle }}" --features host -- --locked
       - name: Package Unix binary
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -110,6 +140,16 @@ jobs:
           )
           PY
           tar -czf "${desktop}.tar.gz" -C "${desktop}" .
+          if [ "${{ matrix.bundle }}" = "dmg" ]; then
+            bundle="target/${{ matrix.target }}/release/bundle"
+            dmg="$(find "${bundle}/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
+            test -n "${dmg}"
+            cp "${dmg}" "blora-desktop-${version}-${{ matrix.name }}.dmg"
+            app_dir="${bundle}/macos/Blora Agent.app"
+            test -d "${app_dir}"
+            tar -czf "blora-desktop-${version}-${{ matrix.name }}.app.tar.gz" \
+              -C "${bundle}/macos" "Blora Agent.app"
+          fi
       - name: Package Windows binary
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -136,6 +176,9 @@ jobs:
           $json = $manifest | ConvertTo-Json -Depth 5
           [System.IO.File]::WriteAllText((Join-Path $root 'blora-release.json'), "$json`n", [System.Text.Encoding]::UTF8)
           Compress-Archive -Path (Join-Path $root '*') -DestinationPath "$desktop.zip" -Force
+          $installer = Get-ChildItem "target/${{ matrix.target }}/release/bundle/nsis" -Filter '*-setup.exe' | Select-Object -First 1
+          if (-not $installer) { throw 'NSIS installer was not produced' }
+          Copy-Item $installer.FullName "blora-desktop-$version-${{ matrix.name }}-setup.exe"
       - name: Generate checksum (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -147,6 +190,14 @@ jobs:
           sha256sum "${asset}" > "${asset}.sha256"
           desktop="blora-desktop-${version}-${{ matrix.name }}.tar.gz"
           sha256sum "${desktop}" > "${desktop}.sha256"
+          if [ "${{ matrix.bundle }}" = "dmg" ]; then
+            for extra in \
+              "blora-desktop-${version}-${{ matrix.name }}.dmg" \
+              "blora-desktop-${version}-${{ matrix.name }}.app.tar.gz"; do
+              test -f "${extra}"
+              sha256sum "${extra}" > "${extra}.sha256"
+            done
+          fi
       - name: Generate checksum (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -159,12 +210,21 @@ jobs:
           $desktop = "blora-desktop-$version-${{ matrix.name }}.zip"
           $desktopDigest = (Get-FileHash -Algorithm SHA256 -Path $desktop).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$desktop.sha256"), "$desktopDigest  $desktop`n", [System.Text.Encoding]::ASCII)
+          $installer = "blora-desktop-$version-${{ matrix.name }}-setup.exe"
+          $installerDigest = (Get-FileHash -Algorithm SHA256 -Path $installer).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$installer.sha256"), "$installerDigest  $installer`n", [System.Text.Encoding]::ASCII)
       - uses: actions/upload-artifact@v4
         with:
           name: blora-${{ matrix.name }}
           path: |
             blora-*.${{ matrix.archive }}
             blora-*.${{ matrix.archive }}.sha256
+            blora-desktop-*.dmg
+            blora-desktop-*.dmg.sha256
+            blora-desktop-*.app.tar.gz
+            blora-desktop-*.app.tar.gz.sha256
+            blora-desktop-*-setup.exe
+            blora-desktop-*-setup.exe.sha256
           if-no-files-found: error
 
   publish:

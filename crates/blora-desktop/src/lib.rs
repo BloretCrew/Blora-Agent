@@ -377,9 +377,9 @@ pub fn navigation_allowed(current_origin: &str, destination: &Url) -> bool {
         && destination.origin().ascii_serialization() == current_origin
 }
 
-/// The launch page is the only bundled document allowed before a daemon
-/// origin has been selected. Once a session exists, it must stay on that
-/// daemon origin.
+/// The bundled bootstrap document is the only local document allowed before a
+/// daemon origin has been selected. Once a session exists, the WebView must
+/// stay on that daemon origin.
 pub fn navigation_allowed_with_origin(current_origin: Option<&str>, destination: &Url) -> bool {
     match current_origin {
         Some(origin) => navigation_allowed(origin, destination),
@@ -460,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_page_is_allowed_only_before_a_daemon_origin_is_selected() {
+    fn bootstrap_document_is_allowed_only_before_a_daemon_origin_is_selected() {
         let launch = Url::parse("tauri://localhost/index.html").unwrap();
         let remote = Url::parse("https://example.com/").unwrap();
         assert!(navigation_allowed_with_origin(None, &launch));
