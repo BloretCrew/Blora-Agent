@@ -175,6 +175,15 @@ impl Runtime {
         let started = Instant::now();
         loop {
             if cancel.is_cancelled() {
+                self.emit(
+                    session_id,
+                    Some(run_id),
+                    Some(turn_id),
+                    KnownPayload::InputProvided(InputProvided {
+                        request_id: request_id.clone(),
+                        answer: None,
+                    }),
+                )?;
                 return Err(BloraError::Cancelled);
             }
             if deadline.is_some_and(|limit| started.elapsed() >= limit) {

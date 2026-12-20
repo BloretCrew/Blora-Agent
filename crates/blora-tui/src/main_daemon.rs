@@ -1050,7 +1050,6 @@ impl Worker {
                     | "waiting_input"
                     | "waiting_task"
                     | "compacting"
-                    | "paused"
             )
         });
         active.running = running;

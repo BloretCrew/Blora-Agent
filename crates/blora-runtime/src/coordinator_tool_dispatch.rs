@@ -760,6 +760,7 @@ impl Runtime {
                     Ok(())
                 }
             }
+            Err(BloraError::Cancelled) => Err(BloraError::Cancelled),
             Err(err) => self.record_tool_failure_output(
                 session_id,
                 run_id,

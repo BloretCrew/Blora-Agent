@@ -697,7 +697,10 @@ impl RightPanel {
 }
 
 fn run_is_terminal(status: &str) -> bool {
-    matches!(status, "succeeded" | "failed" | "cancelled" | "interrupted")
+    matches!(
+        status,
+        "succeeded" | "failed" | "cancelled" | "interrupted" | "paused"
+    )
 }
 
 fn run_status_text(status: &str) -> String {
@@ -706,6 +709,7 @@ fn run_status_text(status: &str) -> String {
         "failed" => "运行失败".to_owned(),
         "cancelled" => "已取消".to_owned(),
         "interrupted" => "已中断".to_owned(),
+        "paused" => "已暂停".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -716,6 +720,7 @@ fn run_event_status(kind: &str) -> Option<&'static str> {
         "run.failed" => Some("failed"),
         "run.cancelled" => Some("cancelled"),
         "run.interrupted" => Some("interrupted"),
+        "run.paused" => Some("paused"),
         _ => None,
     }
 }

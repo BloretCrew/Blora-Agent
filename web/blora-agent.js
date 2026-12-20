@@ -5502,6 +5502,13 @@
             recoveryGuidance: latest.recoveryGuidance || null,
           });
           this.localStopped = false;
+          this.setStreaming(false);
+          this.localApprovals = [];
+          this.localInputs = [];
+          this.localRecap = null;
+          this.renderConnectorStatus();
+          this.renderThread();
+          return latest;
         } else if (['succeeded', 'failed', 'cancelled'].includes(latest.status)) {
           if (this.localInterrupted === requestId) this.clearLocalRecovery();
           this.localStopped = false;

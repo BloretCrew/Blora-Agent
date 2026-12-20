@@ -223,7 +223,10 @@ impl SqliteStore {
                                     AND rr.run_id = (SELECT r.id FROM runs r WHERE r.session_id = s.id
                                                      ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
                               ) THEN 'interrupted'
-                            WHEN EXISTS (
+                            WHEN (SELECT r.status FROM runs r WHERE r.session_id = s.id
+                                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                                 NOT IN ('completed', 'failed', 'cancelled', 'paused')
+                              AND EXISTS (
                                 SELECT 1 FROM events approval
                                 WHERE approval.session_id = s.id
                                   AND approval.event_type = 'approval.requested'
@@ -237,7 +240,10 @@ impl SqliteStore {
                                         AND resolved.sequence > approval.sequence
                                   )
                             ) THEN 'waiting_approval'
-                            WHEN EXISTS (
+                            WHEN (SELECT r.status FROM runs r WHERE r.session_id = s.id
+                                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                                 NOT IN ('completed', 'failed', 'cancelled', 'paused')
+                              AND EXISTS (
                                 SELECT 1 FROM events requested
                                 WHERE requested.session_id = s.id
                                   AND requested.event_type = 'input.requested'

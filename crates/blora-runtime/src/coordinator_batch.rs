@@ -183,6 +183,9 @@ impl Runtime {
                     }
                     BloraError::Policy(message)
                         if message.contains("do not retry the same action") => {}
+                    BloraError::Cancelled => {
+                        return self.cancel_run(session_id, run_id, turn_id).map(|_| ());
+                    }
                     error => return Err(error),
                 }
             }

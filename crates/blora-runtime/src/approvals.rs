@@ -176,7 +176,12 @@ impl Runtime {
         let started = Instant::now();
         loop {
             if cancel.is_cancelled() {
-                self.settle_cancelled_approval(&owner_session, &approval_id)?;
+                self.settle_cancelled_approval(
+                    &owner_session,
+                    (!owned_by_parent).then_some(run_id),
+                    (!owned_by_parent).then_some(turn_id),
+                    &approval_id,
+                )?;
                 return Err(BloraError::Cancelled);
             }
             if deadline.is_some_and(|limit| started.elapsed() >= limit) {
@@ -271,12 +276,18 @@ impl Runtime {
         (current, tagged)
     }
 
-    fn settle_cancelled_approval(&self, owner: &SessionId, id: &ApprovalId) -> Result<()> {
+    fn settle_cancelled_approval(
+        &self,
+        owner: &SessionId,
+        run_id: Option<&RunId>,
+        turn_id: Option<&TurnId>,
+        id: &ApprovalId,
+    ) -> Result<()> {
         if self.store.resolve_approval_row(id, "deny", Utc::now())? {
             self.emit(
                 owner,
-                None,
-                None,
+                run_id,
+                turn_id,
                 KnownPayload::ApprovalResolved(ApprovalResolved {
                     approval_id: id.clone(),
                     decision: "deny".to_owned(),

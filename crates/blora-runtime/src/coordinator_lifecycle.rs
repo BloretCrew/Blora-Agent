@@ -478,10 +478,14 @@ impl Runtime {
             })
             .to_string(),
         };
-        self.dispatch_tool_with_policy(
+        match self.dispatch_tool_with_policy(
             session_id, run_id, turn_id, backend, &call, options, cancel, mode, mcp, plugins,
             exec_root, None, false,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(BloraError::Cancelled) => return self.cancel_run(session_id, run_id, turn_id),
+            Err(error) => return Err(error),
+        }
         let summary = self
             .show_session(session_id)?
             .transcript
