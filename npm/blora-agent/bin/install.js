@@ -6,7 +6,8 @@ const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { pipeline } = require("node:stream/promises");
-const { request } = require("node:https");
+const { request: httpsRequest } = require("node:https");
+const { request: httpRequest } = require("node:http");
 
 const execFileAsync = promisify(execFile);
 
@@ -16,7 +17,8 @@ const installDir = path.join(__dirname);
 const executable = process.platform === "win32" ? "blora.exe" : "blora";
 const destination = path.join(installDir, executable);
 const DOWNLOAD_TIMEOUT_MS = 120_000;
-const MAX_ATTEMPTS = 4;
+const MAX_ATTEMPTS = 6;
+const PROXY_ENV_VARS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
 
 function platformAsset(platform = process.platform, architecture = process.arch) {
   const arch = architecture === "x64" ? "x86_64" : architecture === "arm64" ? "aarch64" : architecture;
@@ -34,14 +36,47 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function releaseDownloadUrl(asset) {
+  const override = process.env.BLORA_DOWNLOAD_URL?.trim();
+  if (override) return override;
+  const base = (process.env.BLORA_DOWNLOAD_BASE_URL?.trim() || `https://github.com/${repo}/releases/download`).replace(/\/+$/, "");
+  return `${base}/v${version}/${asset}`;
+}
+
+function hasProxyEnvironment(env = process.env) {
+  return PROXY_ENV_VARS.some((name) => Boolean(env[name]?.trim()));
+}
+
+function curlArgs(url, destinationPath) {
+  return [
+    "--fail",
+    "--location",
+    "--silent",
+    "--show-error",
+    "--retry", String(MAX_ATTEMPTS - 1),
+    "--retry-delay", "2",
+    "--continue-at", "-",
+    "--connect-timeout", "20",
+    "--speed-limit", "1024",
+    "--speed-time", "60",
+    "--output", destinationPath,
+    url,
+  ];
+}
+
 function download(url, destinationPath, redirects = 0) {
   if (redirects > 8) return Promise.reject(new Error("too many redirects"));
   return new Promise((resolve, reject) => {
-    const fail = (error) => {
-      try { rmSync(destinationPath, { force: true }); } catch {}
+    let output = null;
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      if (error && output) output.destroy();
       reject(error);
     };
-    const req = request(
+    const requestFn = new URL(url).protocol === "http:" ? httpRequest : httpsRequest;
+    const req = requestFn(
       url,
       {
         headers: {
@@ -54,17 +89,27 @@ function download(url, destinationPath, redirects = 0) {
       (response) => {
         if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
           response.resume();
-          return download(response.headers.location, destinationPath, redirects + 1).then(resolve, reject);
+          const location = response.headers.location;
+          if (!location) return finish(new Error(`redirect missing location header (HTTP ${response.statusCode})`));
+          return download(new URL(location, url).toString(), destinationPath, redirects + 1).then(resolve, reject);
         }
         if (response.statusCode !== 200) {
           response.resume();
-          return fail(new Error(`download failed with HTTP ${response.statusCode}`));
+          return finish(new Error(`download failed with HTTP ${response.statusCode}`));
         }
-        pipeline(response, output).then(() => resolve(), reject);
+        const file = createWriteStream(destinationPath);
+        output = file;
+        pipeline(response, file).then(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        }, finish);
       },
     );
     req.on("timeout", () => req.destroy(new Error(`download timed out after ${DOWNLOAD_TIMEOUT_MS / 1000}s`)));
-    req.on("error", fail);
+    req.on("error", finish);
+    req.end();
   });
 }
 
@@ -76,6 +121,7 @@ async function downloadWithRetry(url, destinationPath) {
       return;
     } catch (error) {
       lastError = error;
+      try { rmSync(destinationPath, { force: true }); } catch {}
       if (error.code === "ECONNRESET" || error.message === "socket hang up") throw error;
       if (attempt < MAX_ATTEMPTS) {
         const delay = 1_000 * 2 ** (attempt - 1);
@@ -88,16 +134,12 @@ async function downloadWithRetry(url, destinationPath) {
 }
 
 async function downloadWithCurl(url, destinationPath) {
-  await execFileAsync("curl", [
-    "--fail",
-    "--location",
-    "--retry", String(MAX_ATTEMPTS - 1),
-    "--retry-delay", "2",
-    "--connect-timeout", "20",
-    "--max-time", String(DOWNLOAD_TIMEOUT_MS / 1000),
-    "--output", destinationPath,
-    url,
-  ]);
+  try {
+    await execFileAsync("curl", curlArgs(url, destinationPath), { maxBuffer: 1024 * 1024 });
+  } catch (error) {
+    const detail = error.stderr?.trim() || error.message;
+    throw new Error(`curl failed: ${detail.split("\n").slice(-1)[0] || error.message}`);
+  }
 }
 
 async function extract(archive, target) {
@@ -129,15 +171,23 @@ async function main() {
   const archive = path.join(tmpdir(), `blora-${process.pid}-${asset}`);
   const target = path.join(tmpdir(), `blora-${process.pid}`);
   mkdirSync(target, { recursive: true });
-  const url = `https://github.com/${repo}/releases/download/v${version}/${asset}`;
+  const url = releaseDownloadUrl(asset);
   try {
     console.log(`Downloading Blora ${version} for ${process.platform}/${process.arch}…`);
-    try {
-      await downloadWithRetry(url, archive);
-    } catch (error) {
-      if (error.code !== "ECONNRESET" && error.message !== "socket hang up") throw error;
-      console.error(`Node download failed (${error.message}); retrying with curl…`);
+    if (hasProxyEnvironment()) {
+      console.error("Proxy environment detected; downloading with curl…");
       await downloadWithCurl(url, archive);
+    } else {
+      try {
+        await downloadWithRetry(url, archive);
+      } catch (error) {
+        console.error(`Node download failed (${error.message}); retrying with curl…`);
+        try {
+          await downloadWithCurl(url, archive);
+        } catch (curlError) {
+          throw new Error(`${curlError.message} (node download failed: ${error.message})`);
+        }
+      }
     }
     await extract(archive, target);
     const extracted = path.join(target, executable);
@@ -153,6 +203,10 @@ async function main() {
   } catch (error) {
     console.error(`Blora binary download failed: ${error.message}`);
     console.error(`Install the binary from https://github.com/${repo}/releases/tag/v${version}`);
+    console.error(
+      "If GitHub is unreachable, retry with a proxy (HTTPS_PROXY=http://127.0.0.1:7890) "
+        + "or a mirror URL (BLORA_DOWNLOAD_URL=https://mirror.example.com/blora-...tar.gz).",
+    );
     process.exitCode = 1;
   } finally {
     try { rmSync(archive, { force: true }); } catch {}
@@ -164,4 +218,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { platformAsset };
+module.exports = { platformAsset, releaseDownloadUrl, curlArgs, hasProxyEnvironment, download };

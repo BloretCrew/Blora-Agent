@@ -11,6 +11,17 @@ blora --help
 
 The package downloads the matching `blora` executable from the GitHub release for the package version. Set `BLORA_SKIP_BINARY_DOWNLOAD=1` when creating a package archive without downloading a binary.
 
+If GitHub is slow or unreachable, the installer retries and resumes downloads; you can also point it at a proxy or mirror:
+
+```bash
+HTTPS_PROXY=http://127.0.0.1:7890 npm install -g @bloret-crew/blora-agent@beta
+# or use a mirror for the release archive
+BLORA_DOWNLOAD_URL=https://mirror.example.com/blora-27.0.0-beta.5-macos-x86_64.tar.gz \
+  npm install -g @bloret-crew/blora-agent@beta
+```
+
+`BLORA_DOWNLOAD_BASE_URL` replaces the default `https://github.com/BloretCrew/Blora-Agent/releases/download` base URL.
+
 ## CrewRouter Connector Quickstart
 
 Install a single package and use only the `blora` command:
