@@ -8,7 +8,9 @@ pub(super) fn title_prompt(projection: &SessionProjection, prompt: &str) -> Stri
         .transcript
         .iter()
         .find_map(|item| match item {
-            blora_session::TranscriptItem::User { text, .. } if !text.trim().is_empty() => {
+            blora_session::TranscriptItem::User { text, origin, .. }
+                if origin.is_user() && !text.trim().is_empty() =>
+            {
                 Some(text.as_str())
             }
             _ => None,
@@ -69,6 +71,7 @@ mod tests {
                 text: "  \n".to_owned(),
                 attachments: Vec::new(),
                 event_id: blora_types::EventId::generate(),
+                origin: blora_session::UserInputOrigin::User,
             },
             TranscriptItem::Assistant {
                 text: "response".to_owned(),
@@ -78,11 +81,13 @@ mod tests {
                 text: "original request".to_owned(),
                 attachments: Vec::new(),
                 event_id: blora_types::EventId::generate(),
+                origin: blora_session::UserInputOrigin::User,
             },
             TranscriptItem::User {
                 text: "later request".to_owned(),
                 attachments: Vec::new(),
                 event_id: blora_types::EventId::generate(),
+                origin: blora_session::UserInputOrigin::User,
             },
         ];
 

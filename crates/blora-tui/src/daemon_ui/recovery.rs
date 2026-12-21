@@ -35,6 +35,7 @@ pub(super) struct RenderedBlock {
 pub(super) enum BaseSegment {
     Raw(Vec<Line<'static>>),
     User(String),
+    Subagent(String),
     Assistant(String),
     RenderedAssistant(RenderedBlock),
 }
@@ -63,7 +64,7 @@ impl BaseSegment {
                         .iter()
                         .all(|span| span.content.chars().all(char::is_whitespace))
                 }),
-                Some(Self::User(_) | Self::Assistant(_) | Self::RenderedAssistant(_)) => false,
+                Some(Self::User(_) | Self::Subagent(_) | Self::Assistant(_) | Self::RenderedAssistant(_)) => false,
                 None => true,
             };
             if !ends_with_blank {
@@ -254,6 +255,16 @@ impl EventFeed {
                         "you", theme.rose, &text, width, &theme,
                     ));
                 }
+                BaseSegment::Subagent(text) => {
+                    let text = text.clone();
+                    let label = crate::session_snapshot_view::subagent_label(&text);
+                    self.push_base_separator();
+                    self.base_lines.extend(
+                        crate::view::role_block_lines_non_user(
+                            &label, theme.sage, &text, width, None, true, &theme,
+                        ),
+                    );
+                }
                 BaseSegment::Assistant(text) => {
                     let text = text.clone();
                     self.push_base_separator();
@@ -322,7 +333,7 @@ impl EventFeed {
             | BaseSegment::RenderedAssistant(RenderedBlock { text: existing, .. }) => {
                 existing == text
             }
-            BaseSegment::Raw(_) | BaseSegment::User(_) => false,
+            BaseSegment::Raw(_) | BaseSegment::User(_) | BaseSegment::Subagent(_) => false,
         })
     }
 
@@ -413,6 +424,9 @@ impl EventFeed {
             match item {
                 crate::session_snapshot_view::DisplayTranscriptItem::User(text) => {
                     segments.push(BaseSegment::User(text.clone()));
+                }
+                crate::session_snapshot_view::DisplayTranscriptItem::Subagent(text) => {
+                    segments.push(BaseSegment::Subagent(text.clone()));
                 }
                 crate::session_snapshot_view::DisplayTranscriptItem::Assistant(text) => {
                     segments.push(BaseSegment::Assistant(text.clone()));
@@ -617,17 +631,38 @@ impl EventFeed {
             super::view::TranscriptEventKind::User => {
                 let theme = Theme::current();
                 let text = payload["text"].as_str().unwrap_or("");
-                self.base_segments.push(BaseSegment::User(text.to_owned()));
-                if !self.base_lines.is_empty() {
-                    self.push_base_line(Line::default());
+                let subagent =
+                    crate::session_snapshot_view::origin_from_text(text)
+                        != crate::session_snapshot_view::Origin::User;
+                if subagent {
+                    let label = crate::session_snapshot_view::subagent_label(text);
+                    self.base_segments
+                        .push(BaseSegment::Subagent(text.to_owned()));
+                    if !self.base_lines.is_empty() {
+                        self.push_base_line(Line::default());
+                    }
+                    self.extend_base_lines(crate::view::role_block_lines_non_user(
+                        &label,
+                        theme.sage,
+                        text,
+                        self.layout_width.max(16),
+                        None,
+                        true,
+                        &theme,
+                    ));
+                } else {
+                    self.base_segments.push(BaseSegment::User(text.to_owned()));
+                    if !self.base_lines.is_empty() {
+                        self.push_base_line(Line::default());
+                    }
+                    self.extend_base_lines(super::view::event_role_block_lines(
+                        "you",
+                        theme.rose,
+                        text,
+                        self.layout_width.max(16),
+                        &theme,
+                    ));
                 }
-                self.extend_base_lines(super::view::event_role_block_lines(
-                    "you",
-                    theme.rose,
-                    text,
-                    self.layout_width.max(16),
-                    &theme,
-                ));
                 // A user message begins a new turn; any prior uncompleted
                 // assistant stream is no longer live.
                 self.live_assistant = None;

@@ -33,6 +33,8 @@ pub struct SessionTranscriptItem {
     pub text: String,
     #[serde(default)]
     pub details: Option<SessionTranscriptDetails>,
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

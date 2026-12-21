@@ -26,6 +26,7 @@ struct SidebarCache {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SidebarSessionSnapshot {
     id: blora_types::SessionId,
+    parent_session_id: Option<blora_types::SessionId>,
     workspace_path: String,
     title: Option<String>,
     last_sequence: u64,
@@ -40,6 +41,7 @@ fn sessions_match_cache(cache: &SidebarCache, sessions: &[SessionSummary]) -> bo
             .zip(sessions)
             .all(|(cached, session)| {
                 cached.id == session.id
+                    && cached.parent_session_id == session.parent_session_id
                     && cached.workspace_path == session.workspace_path
                     && cached.title == session.title
                     && cached.last_sequence == session.last_sequence
@@ -52,6 +54,7 @@ fn capture_sessions(sessions: &[SessionSummary]) -> Vec<SidebarSessionSnapshot> 
         .iter()
         .map(|session| SidebarSessionSnapshot {
             id: session.id.clone(),
+            parent_session_id: session.parent_session_id.clone(),
             workspace_path: session.workspace_path.clone(),
             title: session.title.clone(),
             last_sequence: session.last_sequence,
@@ -235,6 +238,22 @@ pub(crate) fn fallback_title_from_text(text: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Internal child sessions (recap reviews and subagent workers) are created
+/// with a parent link and a reserved title. They are reachable through the
+/// Agents panel or session actions, but should not clutter the sidebar's
+/// recent-session list. Forks are parented too, yet they are user-facing
+/// sessions and stay listed.
+pub(crate) fn is_hidden_child_session(session: &SessionSummary) -> bool {
+    if session.parent_session_id.is_none() {
+        return false;
+    }
+    match session.title.as_deref().map(str::trim) {
+        Some(title) if title.starts_with("[recap") || title.starts_with("subagent:") => true,
+        Some(_) => false,
+        None => true,
+    }
+}
+
 fn sidebar_session_indices(
     sessions: &[SessionSummary],
     workspace: &Path,
@@ -246,7 +265,9 @@ fn sidebar_session_indices(
         .enumerate()
         .filter(|(index, session)| {
             Path::new(&session.workspace_path) == workspace
-                && (!hide_empty || *index == active_index || !is_empty_session(None, Some(session)))
+                && (*index == active_index
+                    || (!is_hidden_child_session(session)
+                        && (!hide_empty || !is_empty_session(None, Some(session)))))
         })
         .map(|(index, _)| index)
         .collect()
@@ -640,7 +661,9 @@ pub fn render_sidebar(
                             return title.clone();
                         }
                         let title = projection.transcript.iter().find_map(|item| match item {
-                            blora_session::TranscriptItem::User { text, .. } => {
+                            blora_session::TranscriptItem::User { text, origin, .. }
+                                if origin.is_user() =>
+                            {
                                 fallback_title_from_text(text)
                             }
                             _ => None,
@@ -650,7 +673,9 @@ pub fn render_sidebar(
                         return title;
                     }
                     projection.transcript.iter().find_map(|item| match item {
-                        blora_session::TranscriptItem::User { text, .. } => {
+                        blora_session::TranscriptItem::User { text, origin, .. }
+                            if origin.is_user() =>
+                        {
                             fallback_title_from_text(text)
                         }
                         _ => None,

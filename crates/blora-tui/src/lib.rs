@@ -209,7 +209,7 @@ fn run_main(
     };
     let (mut sessions, initial_daemon_command) =
         initialize_sessions(picker_backend, runtime, workspace)?;
-    let mut index = 0usize;
+    let mut index = session_lifecycle::initial_session_index(&sessions);
     let (presentation_env_model, presentation_env_provider) =
         frame_coordinator::environment_presentation();
     if let (Some(daemon), Some(command)) = (&daemon, initial_daemon_command) {
@@ -825,7 +825,14 @@ fn run_main(
                 || right_panel.motion_active(animation_now)
                 || content_animation.active(animation_now)
                 || transcript_cache.reveal_active(animation_now);
+            let subagent_running = projection.is_some_and(|projection| {
+                projection
+                    .subagents
+                    .iter()
+                    .any(|item| item.status == "running")
+            });
             let active_work = presentation.running
+                || subagent_running
                 || right_panel.chat.as_ref().is_some_and(|chat| chat.running)
                 || git_jobs.actions_pending()
                 || session_job.pending()
@@ -961,7 +968,7 @@ fn run_main(
                 content_animation: content_animation.active(animation_now),
                 transcript_reveal: transcript_cache.reveal_active(animation_now),
                 chat_running: right_panel.chat.as_ref().is_some_and(|chat| chat.running),
-                foreground_running: foreground.running() || daemon_ui.running,
+                foreground_running: foreground.running() || daemon_ui.running || subagent_running,
                 git_actions_pending: git_jobs.actions_pending(),
                 picker_job_pending: session_job.pending(),
                 provider_catalog_loading: provider_jobs.catalog_loading(),

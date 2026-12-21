@@ -383,8 +383,33 @@ struct ViewFingerprint {
     live_assistant_len: usize,
     runs_len: usize,
     subagents_len: usize,
+    subagents_state: u64,
     tasks_len: usize,
+    plan_state: u64,
     projection_approvals_len: usize,
+}
+
+fn projection_presence_hash(projection: &SessionProjection) -> (u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut plan = std::collections::hash_map::DefaultHasher::new();
+    projection.plan.len().hash(&mut plan);
+    for step in &projection.plan {
+        step.title.hash(&mut plan);
+        step.status.hash(&mut plan);
+    }
+    projection.plan_note.hash(&mut plan);
+    let mut subagents = std::collections::hash_map::DefaultHasher::new();
+    projection.subagents.len().hash(&mut subagents);
+    for item in &projection.subagents {
+        item.id.hash(&mut subagents);
+        item.role.hash(&mut subagents);
+        item.status.hash(&mut subagents);
+        item.summary.hash(&mut subagents);
+        item.progress.hash(&mut subagents);
+        item.turns.hash(&mut subagents);
+        item.duration_ms.hash(&mut subagents);
+    }
+    (plan.finish(), subagents.finish())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1096,6 +1121,7 @@ impl Worker {
             || mode == RefreshMode::Full
             || refresh_agents
             || active.projection.session.is_none();
+        let (plan_state, subagents_state) = projection_presence_hash(&active.projection);
         let fingerprint = ViewFingerprint {
             active: active_id.clone(),
             last_sequence: row.last_sequence,
@@ -1108,7 +1134,9 @@ impl Worker {
             live_assistant_len: active.projection.live_assistant().map_or(0, str::len),
             runs_len: active.projection.runs.len(),
             subagents_len: active.projection.subagents.len(),
+            subagents_state,
             tasks_len: active.projection.tasks.len(),
+            plan_state,
             projection_approvals_len: active.projection.approvals.len(),
         };
         let force = terminal_notice.is_some()

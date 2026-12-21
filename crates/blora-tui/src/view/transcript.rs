@@ -95,10 +95,16 @@ fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     seed.hash(&mut hasher);
     match item {
-        TranscriptItem::User { text, event_id, .. } => {
+        TranscriptItem::User {
+            text,
+            event_id,
+            origin,
+            ..
+        } => {
             1u8.hash(&mut hasher);
             text.hash(&mut hasher);
             event_id.hash(&mut hasher);
+            origin.hash(&mut hasher);
         }
         TranscriptItem::Assistant { text, event_id } => {
             2u8.hash(&mut hasher);
@@ -1522,7 +1528,11 @@ fn imagine_lines(
     let mut any = false;
     for item in &projection.transcript {
         match item {
-            TranscriptItem::User { text, .. } => {
+            TranscriptItem::User {
+                text,
+                origin,
+                ..
+            } if origin.is_user() => {
                 prompt = text.lines().next().unwrap_or("").trim().to_owned();
             }
             TranscriptItem::Tool { status, output, .. } => {
@@ -1798,22 +1808,36 @@ pub(super) fn transcript_lines(
         let item = visible[index].1;
         index += 1;
         match item {
-            TranscriptItem::User { text, .. } => {
-                let label = if user_label.trim().is_empty() {
-                    "you"
+            TranscriptItem::User { text, origin, .. } => {
+                if origin.is_user() {
+                    let label = if user_label.trim().is_empty() {
+                        "you"
+                    } else {
+                        user_label
+                    };
+                    push_block(
+                        &mut out,
+                        label,
+                        theme.rose,
+                        text,
+                        width,
+                        needle.as_deref(),
+                        message_roles,
+                        theme,
+                    );
                 } else {
-                    user_label
-                };
-                push_block(
-                    &mut out,
-                    label,
-                    theme.rose,
-                    text,
-                    width,
-                    needle.as_deref(),
-                    message_roles,
-                    theme,
-                );
+                    let label = user_input_origin_label(*origin, text);
+                    push_block_non_user(
+                        &mut out,
+                        &label,
+                        theme.sage,
+                        text,
+                        width,
+                        needle.as_deref(),
+                        message_roles,
+                        theme,
+                    );
+                }
             }
             TranscriptItem::Assistant { text, event_id } => {
                 let start_line = out.len();
@@ -2206,6 +2230,52 @@ pub(crate) fn plain_transcript_lines(lines: &[Line<'static>]) -> Vec<String> {
         .collect()
 }
 
+/// Header label for a `user.input` row that was produced by a subagent or
+/// another agent rather than typed by the user.
+fn user_input_origin_label(origin: blora_session::UserInputOrigin, text: &str) -> String {
+    use blora_session::UserInputOrigin;
+    match origin {
+        UserInputOrigin::User => "you".to_owned(),
+        UserInputOrigin::SubagentBrief => {
+            let role = text
+                .strip_prefix("[subagent:")
+                .and_then(|rest| rest.split_once(']'))
+                .map(|(role, _)| role.trim())
+                .filter(|role| !role.is_empty());
+            match role {
+                Some(role) => format!(
+                    "{} {role}",
+                    crate::i18n::tr("transcript.subagent", "子代理")
+                ),
+                None => crate::i18n::tr("transcript.subagent", "子代理"),
+            }
+        }
+        UserInputOrigin::SubagentResult => {
+            let role = text
+                .strip_prefix("[subagent-result]")
+                .and_then(|rest| rest.trim_start().split_whitespace().next())
+                .filter(|role| !role.is_empty());
+            let label = crate::i18n::tr("transcript.subagent_result", "子代理结果");
+            match role {
+                Some(role) => format!("{label} · {role}"),
+                None => label,
+            }
+        }
+        UserInputOrigin::AgentMessage => {
+            let sender = text
+                .strip_prefix("[agent message from ")
+                .and_then(|rest| rest.split_once(']'))
+                .map(|(sender, _)| sender.trim())
+                .filter(|sender| !sender.is_empty());
+            let label = crate::i18n::tr("transcript.agent_message", "代理消息");
+            match sender {
+                Some(sender) => format!("{label} · {sender}"),
+                None => label,
+            }
+        }
+    }
+}
+
 fn push_block(
     out: &mut Vec<Line<'static>>,
     role: &str,
@@ -2217,6 +2287,27 @@ fn push_block(
     theme: &Theme,
 ) {
     out.extend(role_block_lines(
+        role,
+        accent,
+        text,
+        width,
+        needle,
+        message_roles,
+        theme,
+    ));
+}
+
+fn push_block_non_user(
+    out: &mut Vec<Line<'static>>,
+    role: &str,
+    accent: ratatui::style::Color,
+    text: &str,
+    width: usize,
+    needle: Option<&str>,
+    message_roles: bool,
+    theme: &Theme,
+) {
+    out.extend(role_block_lines_non_user(
         role,
         accent,
         text,
@@ -2247,6 +2338,7 @@ fn push_block_incremental(
         message_roles,
         theme,
         Some(state),
+        accent == theme.rose,
     ));
 }
 
@@ -2276,6 +2368,33 @@ pub(crate) fn role_block_lines(
         message_roles,
         theme,
         None,
+        accent == theme.rose,
+    )
+}
+
+/// Render a chat block that is known not to be a user message. Unlike
+/// `role_block_lines`, the role style never depends on the accent color, so
+/// plain/no-color themes cannot misclassify subagent or agent rows as user
+/// messages.
+pub(crate) fn role_block_lines_non_user(
+    role: &str,
+    accent: ratatui::style::Color,
+    text: &str,
+    width: usize,
+    needle: Option<&str>,
+    message_roles: bool,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    role_block_lines_with_state(
+        role,
+        accent,
+        text,
+        width,
+        needle,
+        message_roles,
+        theme,
+        None,
+        false,
     )
 }
 
@@ -2288,8 +2407,8 @@ fn role_block_lines_with_state(
     message_roles: bool,
     theme: &Theme,
     mut state: Option<&mut crate::markdown::RenderState>,
+    user: bool,
 ) -> Vec<Line<'static>> {
-    let user = accent == theme.rose;
     let mut render_markdown = |text: &str, width: usize| {
         state.as_deref_mut().map_or_else(
             || crate::markdown::render(text, width, needle, theme),
@@ -2413,6 +2532,7 @@ pub(crate) fn role_block_lines_incremental(
         message_roles,
         theme,
         Some(state),
+        accent == theme.rose,
     )
 }
 

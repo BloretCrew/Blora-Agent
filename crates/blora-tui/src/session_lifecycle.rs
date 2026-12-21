@@ -173,39 +173,35 @@ pub(super) fn open_mode_from_pointer(
     true
 }
 
-pub(crate) fn move_session_index(index: usize, session_count: usize, forward: bool) -> usize {
-    let last = session_count.saturating_sub(1);
-    if forward {
-        index.saturating_add(1).min(last)
-    } else {
-        index.min(last).saturating_sub(1)
+/// Move one visible session forward or backward, skipping internal child
+/// sessions (recap reviews and subagent workers) that the sidebar hides.
+pub(crate) fn move_visible_session_index(
+    sessions: &[SessionSummary],
+    index: usize,
+    forward: bool,
+) -> usize {
+    if sessions.is_empty() {
+        return 0;
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SessionNavigationAction {
-    Select(usize),
-    Ignore,
-}
-
-pub(crate) fn session_navigation_action(
-    key: crossterm::event::KeyCode,
-    modal_open: bool,
-    input_empty: bool,
-    git_dialog_open: bool,
-    selected: usize,
-    session_count: usize,
-) -> SessionNavigationAction {
-    use crossterm::event::KeyCode;
-    if modal_open || !input_empty || git_dialog_open {
-        return SessionNavigationAction::Ignore;
+    let current = index.min(sessions.len() - 1);
+    let mut cursor = current;
+    loop {
+        let next = if forward {
+            if cursor + 1 >= sessions.len() {
+                return current;
+            }
+            cursor + 1
+        } else {
+            if cursor == 0 {
+                return current;
+            }
+            cursor - 1
+        };
+        if !crate::view::is_hidden_child_session(&sessions[next]) {
+            return next;
+        }
+        cursor = next;
     }
-    let forward = match key {
-        KeyCode::Left | KeyCode::Char('[') => false,
-        KeyCode::Right | KeyCode::Char(']') => true,
-        _ => return SessionNavigationAction::Ignore,
-    };
-    SessionNavigationAction::Select(move_session_index(selected, session_count, forward))
 }
 
 pub(crate) fn dispatch_session_navigation_key(
@@ -213,21 +209,21 @@ pub(crate) fn dispatch_session_navigation_key(
     modal_open: bool,
     input_empty: bool,
     git_dialog_open: bool,
-    session_count: usize,
+    sessions: &[SessionSummary],
     selected: &mut usize,
     projection: &mut Option<(SessionId, blora_session::SessionProjection)>,
 ) -> bool {
-    let SessionNavigationAction::Select(target) = session_navigation_action(
-        key,
-        modal_open,
-        input_empty,
-        git_dialog_open,
-        *selected,
-        session_count,
-    ) else {
+    use crossterm::event::KeyCode;
+    if modal_open || !input_empty || git_dialog_open {
         return false;
+    }
+    let forward = match key {
+        KeyCode::Left | KeyCode::Char('[') => false,
+        KeyCode::Right | KeyCode::Char(']') => true,
+        _ => return false,
     };
-    commit_visible_session_selection(target, session_count, selected, projection)
+    let target = move_visible_session_index(sessions, *selected, forward);
+    commit_visible_session_selection(target, sessions.len(), selected, projection)
 }
 
 pub(crate) fn visible_session_index(target: usize, session_count: usize) -> Option<usize> {
@@ -262,12 +258,12 @@ pub(crate) fn commit_drawer_session_action(
 
 pub(crate) fn move_visible_session_selection(
     selected: &mut usize,
-    session_count: usize,
+    sessions: &[SessionSummary],
     forward: bool,
     projection: &mut Option<(SessionId, blora_session::SessionProjection)>,
 ) -> bool {
-    let target = move_session_index(*selected, session_count, forward);
-    commit_visible_session_selection(target, session_count, selected, projection)
+    let target = move_visible_session_index(sessions, *selected, forward);
+    commit_visible_session_selection(target, sessions.len(), selected, projection)
 }
 
 pub(crate) fn pointer_session_navigation(hit: Option<&crate::view::Hit>) -> Option<bool> {
@@ -284,13 +280,13 @@ pub(crate) fn pointer_session_navigation(hit: Option<&crate::view::Hit>) -> Opti
 pub(crate) fn dispatch_pointer_session_navigation(
     hit: Option<&crate::view::Hit>,
     selected: &mut usize,
-    session_count: usize,
+    sessions: &[SessionSummary],
     projection: &mut Option<(SessionId, blora_session::SessionProjection)>,
 ) -> bool {
     let Some(forward) = pointer_session_navigation(hit) else {
         return false;
     };
-    move_visible_session_selection(selected, session_count, forward, projection)
+    move_visible_session_selection(selected, sessions, forward, projection)
 }
 
 pub(crate) fn refresh_selected_projection(
@@ -601,7 +597,15 @@ pub(crate) fn initialize_sessions(
         Some(
             sessions
                 .iter()
-                .find(|row| row.status != blora_types::SessionStatus::Archived)
+                .find(|row| {
+                    row.status != blora_types::SessionStatus::Archived
+                        && !crate::view::is_hidden_child_session(row)
+                })
+                .or_else(|| {
+                    sessions
+                        .iter()
+                        .find(|row| row.status != blora_types::SessionStatus::Archived)
+                })
                 .map_or(
                     crate::main_daemon::Command::Create(None, Mode::Code),
                     |row| crate::main_daemon::Command::Select(row.id.clone()),
@@ -621,6 +625,29 @@ pub(crate) fn initialize_sessions(
         }
     }
     Ok((sessions, initial_command))
+}
+
+/// Default session to open on startup: prefer the newest top-level active
+/// session so internal recap/subagent children never become the landing view.
+pub(crate) fn initial_session_index(sessions: &[SessionSummary]) -> usize {
+    let visible_active = |row: &SessionSummary| {
+        !crate::view::is_hidden_child_session(row)
+            && row.status != blora_types::SessionStatus::Archived
+    };
+    sessions
+        .iter()
+        .position(visible_active)
+        .or_else(|| {
+            sessions
+                .iter()
+                .position(|row| !crate::view::is_hidden_child_session(row))
+        })
+        .or_else(|| {
+            sessions
+                .iter()
+                .position(|row| row.status != blora_types::SessionStatus::Archived)
+        })
+        .unwrap_or(0)
 }
 
 pub(crate) fn refresh_sessions_from<B: SessionPickerBackend + ?Sized>(
@@ -891,14 +918,21 @@ mod tests {
 
     #[test]
     fn session_navigation_clamps_empty_and_nonempty_lists() {
-        assert_eq!(move_session_index(4, 0, false), 0);
-        assert_eq!(move_session_index(4, 0, true), 0);
-        assert_eq!(move_session_index(0, 1, false), 0);
-        assert_eq!(move_session_index(0, 1, true), 0);
-        assert_eq!(move_session_index(0, 3, false), 0);
-        assert_eq!(move_session_index(0, 3, true), 1);
-        assert_eq!(move_session_index(2, 3, true), 2);
-        assert_eq!(move_session_index(9, 3, false), 1);
+        let empty: [SessionSummary; 0] = [];
+        let one = [summary(SessionId::generate())];
+        let three = [
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+        ];
+        assert_eq!(move_visible_session_index(&empty, 4, false), 0);
+        assert_eq!(move_visible_session_index(&empty, 4, true), 0);
+        assert_eq!(move_visible_session_index(&one, 0, false), 0);
+        assert_eq!(move_visible_session_index(&one, 0, true), 0);
+        assert_eq!(move_visible_session_index(&three, 0, false), 0);
+        assert_eq!(move_visible_session_index(&three, 0, true), 1);
+        assert_eq!(move_visible_session_index(&three, 2, true), 2);
+        assert_eq!(move_visible_session_index(&three, 9, false), 1);
         assert_eq!(visible_session_index(2, 3), Some(2));
         assert_eq!(visible_session_index(3, 3), None);
         assert_eq!(visible_session_index(0, 0), None);
@@ -908,43 +942,52 @@ mod tests {
     fn session_navigation_action_owns_key_aliases_and_input_gates() {
         use crossterm::event::KeyCode;
 
-        let action = |key, modal_open, input_empty, git_open| {
-            session_navigation_action(key, modal_open, input_empty, git_open, 1, 3)
+        let sessions = [
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+        ];
+        let dispatch = |key, modal_open, input_empty, git_open| {
+            let mut selected = 1;
+            let mut projection = None;
+            dispatch_session_navigation_key(
+                key,
+                modal_open,
+                input_empty,
+                git_open,
+                &sessions,
+                &mut selected,
+                &mut projection,
+            )
+            .then_some(selected)
         };
         assert_eq!(
-            action(KeyCode::Left, false, true, false),
-            SessionNavigationAction::Select(0)
+            dispatch(KeyCode::Left, false, true, false),
+            Some(0)
         );
         assert_eq!(
-            action(KeyCode::Char(']'), false, true, false),
-            SessionNavigationAction::Select(2)
+            dispatch(KeyCode::Char(']'), false, true, false),
+            Some(2)
         );
         assert_eq!(
-            action(KeyCode::Char('['), false, true, false),
-            SessionNavigationAction::Select(0)
+            dispatch(KeyCode::Char('['), false, true, false),
+            Some(0)
         );
-        assert_eq!(
-            action(KeyCode::Right, true, true, false),
-            SessionNavigationAction::Ignore
-        );
-        assert_eq!(
-            action(KeyCode::Right, false, false, false),
-            SessionNavigationAction::Ignore
-        );
-        assert_eq!(
-            action(KeyCode::Right, false, true, true),
-            SessionNavigationAction::Ignore
-        );
-        assert_eq!(
-            action(KeyCode::Up, false, true, false),
-            SessionNavigationAction::Ignore
-        );
+        assert_eq!(dispatch(KeyCode::Right, true, true, false), None);
+        assert_eq!(dispatch(KeyCode::Right, false, false, false), None);
+        assert_eq!(dispatch(KeyCode::Right, false, true, true), None);
+        assert_eq!(dispatch(KeyCode::Up, false, true, false), None);
     }
 
     #[test]
     fn session_navigation_dispatch_commits_selection_and_invalidates_cache() {
         use crossterm::event::KeyCode;
 
+        let sessions = [
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+        ];
         let mut selected = 1;
         let mut projection = Some((
             SessionId::generate(),
@@ -955,7 +998,7 @@ mod tests {
             false,
             true,
             false,
-            3,
+            &sessions,
             &mut selected,
             &mut projection,
         ));
@@ -972,7 +1015,7 @@ mod tests {
             true,
             true,
             false,
-            3,
+            &sessions,
             &mut selected,
             &mut projection,
         ));
@@ -1008,6 +1051,11 @@ mod tests {
 
     #[test]
     fn keyboard_and_mouse_session_moves_share_selection_commit_and_cache_invalidation() {
+        let sessions = [
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+        ];
         let mut selected = 1;
         let mut cached = Some((
             SessionId::generate(),
@@ -1015,7 +1063,7 @@ mod tests {
         ));
         assert!(move_visible_session_selection(
             &mut selected,
-            3,
+            &sessions,
             true,
             &mut cached,
         ));
@@ -1028,7 +1076,7 @@ mod tests {
         ));
         assert!(move_visible_session_selection(
             &mut selected,
-            3,
+            &sessions,
             true,
             &mut cached,
         ));
@@ -1037,7 +1085,7 @@ mod tests {
 
         assert!(!move_visible_session_selection(
             &mut selected,
-            0,
+            &[],
             false,
             &mut cached,
         ));
@@ -1046,6 +1094,11 @@ mod tests {
 
     #[test]
     fn pointer_session_navigation_aliases_share_owner_commit() {
+        let sessions = [
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+        ];
         let mut selected = 1;
         let mut cached = Some((
             SessionId::generate(),
@@ -1058,7 +1111,7 @@ mod tests {
         assert!(dispatch_pointer_session_navigation(
             Some(&crate::view::Hit::PrevSession),
             &mut selected,
-            3,
+            &sessions,
             &mut cached,
         ));
         assert_eq!(selected, 0);
@@ -1068,16 +1121,54 @@ mod tests {
                 crate::view::HintAction::SessionNext
             )),
             &mut selected,
-            3,
+            &sessions,
             &mut cached,
         ));
         assert_eq!(selected, 1);
         assert!(!dispatch_pointer_session_navigation(
             Some(&crate::view::Hit::Composer),
             &mut selected,
-            3,
+            &sessions,
             &mut cached,
         ));
+    }
+
+    #[test]
+    fn session_navigation_skips_hidden_child_sessions() {
+        use crossterm::event::KeyCode;
+
+        let parent = SessionId::generate();
+        let mut sessions = vec![
+            summary(parent.clone()),
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+            summary(SessionId::generate()),
+        ];
+        sessions[1].parent_session_id = Some(parent.clone());
+        sessions[1].title = Some("[recap] daemon summary".to_owned());
+        sessions[2].parent_session_id = Some(parent);
+        sessions[2].title = Some("subagent:worker".to_owned());
+
+        let mut selected = 0;
+        let mut projection = None;
+        assert!(dispatch_session_navigation_key(
+            KeyCode::Right,
+            false,
+            true,
+            false,
+            &sessions,
+            &mut selected,
+            &mut projection,
+        ));
+        assert_eq!(selected, 3);
+
+        assert!(move_visible_session_selection(
+            &mut selected,
+            &sessions,
+            false,
+            &mut projection,
+        ));
+        assert_eq!(selected, 0);
     }
 
     #[test]
@@ -1339,6 +1430,24 @@ mod tests {
             last_sequence: 0,
             latest_run_status: None,
         }
+    }
+
+    #[test]
+    fn initial_session_index_skips_hidden_children_and_archived_rows() {
+        let parent = SessionId::generate();
+        let mut archived = summary(SessionId::generate());
+        archived.status = SessionStatus::Archived;
+        let mut recap = summary(SessionId::generate());
+        recap.parent_session_id = Some(parent.clone());
+        recap.title = Some("[recap] latest".to_owned());
+        let mut worker = summary(SessionId::generate());
+        worker.parent_session_id = Some(parent.clone());
+        worker.title = Some("subagent:worker".to_owned());
+        let visible = summary(SessionId::generate());
+        let sessions = [archived, recap, worker, visible.clone()];
+        assert_eq!(initial_session_index(&sessions), 3);
+        assert_eq!(initial_session_index(&sessions[..3]), 0);
+        assert_eq!(initial_session_index(&[]), 0);
     }
 
     #[test]

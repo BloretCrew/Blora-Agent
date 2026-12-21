@@ -14,10 +14,13 @@ pub(super) fn apply_conversation_event(
 ) -> Result<bool> {
     match payload {
         KnownPayload::UserInput(input) => {
+            let text = visible_user_input(&input.text).to_owned();
+            let origin = user_input_origin(event, &text);
             projection.transcript.push(TranscriptItem::User {
-                text: visible_user_input(&input.text).to_owned(),
+                text,
                 attachments: input.attachments,
                 event_id: event.event_id.clone(),
+                origin,
             });
             touch_run(projection, event)?;
         }
@@ -105,4 +108,39 @@ pub(super) fn apply_conversation_event(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// Classify a `user.input` event. The runtime records subagent briefs,
+/// subagent results, and inter-agent messages as user input, but only a real
+/// prompt typed by the user should be rendered as a user message. Prefer the
+/// structured metadata; fall back to the stable text prefixes so events
+/// written by older runtimes still render correctly.
+fn user_input_origin(event: &EventEnvelope, text: &str) -> UserInputOrigin {
+    if event.metadata.contains_key("agent_message_source")
+        || event.metadata.contains_key("agent_message_id")
+    {
+        return UserInputOrigin::AgentMessage;
+    }
+    if let Some(source) = event.metadata.get("subagent_source") {
+        match source.get("kind").and_then(serde_json::Value::as_str) {
+            Some("brief") => return UserInputOrigin::SubagentBrief,
+            Some("result") => return UserInputOrigin::SubagentResult,
+            _ => {}
+        }
+    }
+    if event
+        .metadata
+        .get("subagent_brief")
+        .is_some_and(|value| !value.is_null())
+    {
+        return UserInputOrigin::SubagentBrief;
+    }
+    if event
+        .metadata
+        .get("subagent_result")
+        .is_some_and(|value| !value.is_null())
+    {
+        return UserInputOrigin::SubagentResult;
+    }
+    UserInputOrigin::from_text(text)
 }

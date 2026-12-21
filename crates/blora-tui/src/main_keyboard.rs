@@ -390,7 +390,7 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
             top_dialog.is_some(),
             context.input.is_empty(),
             context.modal_presence.git_dialog.is_some(),
-            context.sessions.len(),
+            context.sessions.as_slice(),
             context.index,
             context.cached,
         ) => {}

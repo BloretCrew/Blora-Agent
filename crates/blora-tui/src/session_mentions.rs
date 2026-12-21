@@ -170,6 +170,7 @@ impl SessionMentions {
         self.rows = sessions
             .iter()
             .filter(|s| Some(&s.id) != owner)
+            .filter(|s| !crate::view::is_hidden_child_session(s))
             .filter_map(|s| {
                 let title = s
                     .title
@@ -437,6 +438,22 @@ mod tests {
         assert_eq!(side.selected, 0);
         assert_eq!(main.rows[0].0, sessions[1].id);
         assert_eq!(side.rows[0].0, sessions[0].id);
+    }
+
+    #[test]
+    fn hidden_child_sessions_are_not_mentioned() {
+        let parent = session("ses_parent", "主会话", "/a");
+        let mut recap = session("ses_recap", "[recap] summary", "/a");
+        recap.parent_session_id = Some(parent.id.clone());
+        let mut worker = session("ses_worker", "subagent:worker", "/a");
+        worker.parent_session_id = Some(parent.id.clone());
+        let mut fork = session("ses_fork", "主会话 (fork)", "/a");
+        fork.parent_session_id = Some(parent.id.clone());
+        let sessions = vec![parent, recap, worker, fork];
+        let mut mentions = SessionMentions::default();
+        mentions.sync("@", 1, None, &sessions);
+        let ids: Vec<_> = mentions.rows.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["ses_parent", "ses_fork"]);
     }
 
     #[test]

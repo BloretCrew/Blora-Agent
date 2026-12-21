@@ -35,11 +35,14 @@ pub(super) fn draw(
     let keep_approval = show_approval && !tiny;
 
     let show_hints = show_slash || show_approval || model.running;
+    let presence_height =
+        frame_layout::requested_presence(model, area.height, terminal_area.width);
     let regions = frame_layout::split_in(
         area,
         tiny,
         keep_approval,
         overlay_plan.extra_height,
+        presence_height,
         show_hints,
         None,
     );
@@ -49,6 +52,7 @@ pub(super) fn draw(
         transcript,
         approval,
         overlay,
+        presence: presence_rect,
         composer,
         status,
         hints,
@@ -104,6 +108,9 @@ pub(super) fn draw(
             } else if let Some(body) = model.paste_preview {
                 render_notice(frame, rect, body, &theme);
             }
+        }
+        if let Some(rect) = presence_rect {
+            presence::render_presence(frame, rect, model, &theme);
         }
         render_composer(frame, composer, model, &theme, &mut hits);
         if !tiny {

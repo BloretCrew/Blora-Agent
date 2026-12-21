@@ -210,7 +210,9 @@ impl Runtime {
             .iter()
             .rev()
             .find_map(|item| match item {
-                blora_session::TranscriptItem::User { text, .. } => Some(text.as_str()),
+                blora_session::TranscriptItem::User { text, origin, .. } if origin.is_user() => {
+                    Some(text.as_str())
+                }
                 _ => None,
             })
             .unwrap_or_default();
@@ -326,7 +328,9 @@ impl Runtime {
             .iter()
             .rev()
             .find_map(|item| match item {
-                blora_session::TranscriptItem::User { text, .. } => Some(text.as_str()),
+                blora_session::TranscriptItem::User { text, origin, .. } if origin.is_user() => {
+                    Some(text.as_str())
+                }
                 _ => None,
             })?;
         if user.trim().is_empty()

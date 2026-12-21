@@ -22,7 +22,7 @@ mod work_projection;
 pub use event_router::apply_event;
 pub use view_types::{
     ApprovalView, ExternalSessionBinding, PendingInput, PlanStepView, RecapView, RunRecord,
-    SessionRecord, SubagentView, TaskView, TranscriptItem,
+    SessionRecord, SubagentView, TaskView, TranscriptItem, UserInputOrigin,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -257,6 +257,77 @@ mod tests {
         assert!(matches!(
             projection.transcript[0],
             TranscriptItem::User { .. }
+        ));
+    }
+
+    #[test]
+    fn subagent_injected_inputs_keep_their_origin() {
+        let id = SessionId::generate();
+        let plain = envelope(
+            &id,
+            1,
+            KnownPayload::UserInput(UserInput {
+                text: "please fix it".to_owned(),
+                ..Default::default()
+            }),
+        );
+        let brief = envelope(
+            &id,
+            2,
+            KnownPayload::UserInput(UserInput {
+                text: "[subagent:review] review the patch".to_owned(),
+                ..Default::default()
+            }),
+        );
+        let result = envelope(
+            &id,
+            3,
+            KnownPayload::UserInput(UserInput {
+                text: "[subagent-result] review agt_1 (shared workspace)\nall good".to_owned(),
+                ..Default::default()
+            }),
+        );
+        let mut message = envelope(
+            &id,
+            4,
+            KnownPayload::UserInput(UserInput {
+                text: "[agent message from ses_other]\nhello".to_owned(),
+                ..Default::default()
+            }),
+        );
+        message
+            .metadata
+            .insert("agent_message_source".to_owned(), serde_json::json!({"message_id": 7}));
+        let mut metadata_brief = envelope(
+            &id,
+            5,
+            KnownPayload::UserInput(UserInput {
+                text: "role brief".to_owned(),
+                ..Default::default()
+            }),
+        );
+        metadata_brief.metadata.insert(
+            "subagent_source".to_owned(),
+            serde_json::json!({"kind": "brief"}),
+        );
+        let projection = rebuild(&[plain, brief, result, message, metadata_brief]).unwrap();
+        let origins: Vec<TranscriptItem> = projection.transcript;
+        assert!(matches!(&origins[0], TranscriptItem::User { origin, .. } if origin.is_user()));
+        assert!(matches!(
+            &origins[1],
+            TranscriptItem::User { origin, .. } if *origin == UserInputOrigin::SubagentBrief
+        ));
+        assert!(matches!(
+            &origins[2],
+            TranscriptItem::User { origin, .. } if *origin == UserInputOrigin::SubagentResult
+        ));
+        assert!(matches!(
+            &origins[3],
+            TranscriptItem::User { origin, .. } if *origin == UserInputOrigin::AgentMessage
+        ));
+        assert!(matches!(
+            &origins[4],
+            TranscriptItem::User { origin, .. } if *origin == UserInputOrigin::SubagentBrief
         ));
     }
 

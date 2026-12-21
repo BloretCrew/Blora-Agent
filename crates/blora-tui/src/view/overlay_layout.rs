@@ -76,10 +76,11 @@ impl OverlayLayout {
         let keep_approval = show_approval && !tiny;
         let minimum =
             u16::from(visibility.show_slash || mention_height > 0 || visibility.show_notice);
+        let presence = super::frame_layout::requested_presence(model, area_height, terminal_width);
         let extra_height = allocated_height(
             requested,
             minimum,
-            area_height,
+            area_height.saturating_sub(presence),
             chrome_height,
             keep_approval,
             compact,

@@ -237,5 +237,16 @@
   "right.replace_prompt": "Replace:",
   "right.copied": "Copied",
   "right.copied_internal": "Copied to internal clipboard",
-  "right.clipboard_empty": "Clipboard is empty"
+  "right.clipboard_empty": "Clipboard is empty",
+  "presence.plan": "Plan",
+  "presence.plan_note": "Note",
+  "presence.subagent": "Subagents",
+  "presence.status.running": "running",
+  "presence.status.completed": "completed",
+  "presence.status.failed": "failed",
+  "presence.status.cancelled": "cancelled",
+  "presence.status.interrupted": "interrupted",
+  "transcript.subagent": "Subagent",
+  "transcript.subagent_result": "Subagent result",
+  "transcript.agent_message": "Agent message"
 }

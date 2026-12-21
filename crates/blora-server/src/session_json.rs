@@ -90,6 +90,9 @@ pub(crate) struct TranscriptJson {
     pub(crate) details: Option<TranscriptDetail>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) attachments: Vec<blora_content::AttachmentRef>,
+    /// Set for `user` rows produced by subagents or other agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) origin: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -349,23 +352,34 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
                             })
                             .flatten()
                             .collect(),
+                        origin: None,
                     });
                     continue;
                 }
                 out.push(match &items[index] {
                     TranscriptItem::User {
-                        text, attachments, ..
+                        text,
+                        attachments,
+                        origin,
+                        ..
                     } => TranscriptJson {
                         kind: "user".to_owned(),
                         text: text.clone(),
                         attachments: attachments.clone(),
                         details: None,
+                        origin: (!origin.is_user()).then(|| match origin {
+                            blora_session::UserInputOrigin::User => "user",
+                            blora_session::UserInputOrigin::SubagentBrief => "subagent_brief",
+                            blora_session::UserInputOrigin::SubagentResult => "subagent_result",
+                            blora_session::UserInputOrigin::AgentMessage => "agent_message",
+                        }),
                     },
                     TranscriptItem::Assistant { text, .. } => TranscriptJson {
                         kind: "assistant".to_owned(),
                         text: text.clone(),
                         attachments: Vec::new(),
                         details: None,
+                        origin: None,
                     },
                     TranscriptItem::Tool { .. } => unreachable!(),
                     TranscriptItem::System { summary, .. } => TranscriptJson {
@@ -373,12 +387,14 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
                         text: summary.clone(),
                         attachments: Vec::new(),
                         details: None,
+                        origin: None,
                     },
                     TranscriptItem::Reasoning { text, .. } => TranscriptJson {
                         kind: "reasoning".to_owned(),
                         text: text.clone(),
                         attachments: Vec::new(),
                         details: None,
+                        origin: None,
                     },
                     TranscriptItem::Question {
                         question,
@@ -397,6 +413,7 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
                             options: options.clone(),
                             status: status.clone(),
                         }),
+                        origin: None,
                     },
                     TranscriptItem::Ui { document, .. } => TranscriptJson {
                         kind: "ui".to_owned(),
@@ -405,6 +422,7 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
                         details: Some(TranscriptDetail::Ui {
                             document: document.clone(),
                         }),
+                        origin: None,
                     },
                     TranscriptItem::Routing {
                         from_provider,
@@ -424,6 +442,7 @@ pub(super) fn to_json(state: &AppState, id: &SessionId) -> Result<SessionJson, A
                         ),
                         attachments: Vec::new(),
                         details: None,
+                        origin: None,
                     },
                 });
                 index += 1;

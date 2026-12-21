@@ -237,5 +237,16 @@
   "right.replace_prompt": "替换:",
   "right.copied": "已复制",
   "right.copied_internal": "已复制到内部剪贴板",
-  "right.clipboard_empty": "剪贴板为空"
+  "right.clipboard_empty": "剪贴板为空",
+  "presence.plan": "任务清单",
+  "presence.plan_note": "备注",
+  "presence.subagent": "子代理",
+  "presence.status.running": "运行中",
+  "presence.status.completed": "已完成",
+  "presence.status.failed": "失败",
+  "presence.status.cancelled": "已取消",
+  "presence.status.interrupted": "已中断",
+  "transcript.subagent": "子代理",
+  "transcript.subagent_result": "子代理结果",
+  "transcript.agent_message": "代理消息"
 }

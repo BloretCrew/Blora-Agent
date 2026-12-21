@@ -14,7 +14,7 @@ pub use presentation::{format_routing_switch, relative_zh};
 pub use projection::apply_event;
 pub use projection::{
     ApprovalView, ExternalSessionBinding, PendingInput, PlanStepView, RecapView, RunRecord,
-    SessionProjection, SessionRecord, SubagentView, TaskView, TranscriptItem,
+    SessionProjection, SessionRecord, SubagentView, TaskView, TranscriptItem, UserInputOrigin,
 };
 pub use replay::rebuild;
 pub use tool_summary::summarize_tool_run;

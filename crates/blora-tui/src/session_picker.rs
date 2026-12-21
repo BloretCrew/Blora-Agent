@@ -32,6 +32,9 @@ pub struct SessionPicker {
     preview_requested: HashMap<String, u64>,
     search_requested: bool,
     preview_retry_at: Option<Instant>,
+    /// Session that opened the picker; kept listed even when it is a child
+    /// session that the list normally hides.
+    anchor: Option<SessionId>,
 }
 
 impl SessionPicker {
@@ -65,8 +68,9 @@ impl SessionPicker {
             preview_requested: HashMap::new(),
             search_requested: false,
             preview_retry_at: None,
+            anchor: current.cloned(),
         };
-        picker.refresh(sessions);
+        picker.refresh_with_current(sessions, current);
         picker.selected = current
             .and_then(|id| picker.rows.iter().position(|row| &row.id == id))
             .unwrap_or(0);
@@ -98,6 +102,14 @@ impl SessionPicker {
     }
 
     pub fn refresh(&mut self, sessions: &[SessionSummary]) {
+        let current = self
+            .anchor
+            .clone()
+            .or_else(|| self.rows.get(self.selected).map(|row| row.id.clone()));
+        self.refresh_with_current(sessions, current.as_ref());
+    }
+
+    fn refresh_with_current(&mut self, sessions: &[SessionSummary], current: Option<&SessionId>) {
         self.preview_requested.retain(|id, sequence| {
             sessions
                 .iter()
@@ -109,8 +121,21 @@ impl SessionPicker {
             .map(|row| (row.id.clone(), row.content.is_some()));
         let needle = self.query.trim().to_lowercase();
         let hide_empty = crate::settings::hide_empty_sessions();
-        self.rows = sessions
+        let mut visible_sessions: Vec<&SessionSummary> = sessions
             .iter()
+            .filter(|session| !crate::view::is_hidden_child_session(session))
+            .collect();
+        // Keep the currently opened child session addressable so reopening the
+        // picker on a child session highlights it instead of silently jumping
+        // to another row.
+        if let Some(current) = current
+            && !visible_sessions.iter().any(|session| &session.id == current)
+            && let Some(session) = sessions.iter().find(|session| &session.id == current)
+        {
+            visible_sessions.push(session);
+        }
+        self.rows = visible_sessions
+            .into_iter()
             .filter(|session| {
                 if hide_empty && crate::view::is_empty_session(None, Some(session)) {
                     return false;
@@ -134,7 +159,14 @@ impl SessionPicker {
                 content: None,
             })
             .collect();
-        let visible: HashSet<_> = sessions.iter().map(|session| &session.id).collect();
+        let visible: HashSet<_> = sessions
+            .iter()
+            .filter(|session| {
+                !crate::view::is_hidden_child_session(session)
+                    || current.is_some_and(|anchor| anchor == &session.id)
+            })
+            .map(|session| &session.id)
+            .collect();
         self.rows.extend(
             self.content
                 .iter()
@@ -1606,6 +1638,44 @@ mod coordinator_tests {
             assert_eq!(picker.rows.len(), 2);
             assert!(picker.rows.iter().any(|row| row.content.is_some()));
         });
+    }
+
+    #[test]
+    fn picker_hides_recap_and_subagent_children_but_keeps_current_anchor() {
+        let parent_id = SessionId::generate();
+        let make = |title: &str, parent: Option<&SessionId>| SessionSummary {
+            id: SessionId::generate(),
+            parent_session_id: parent.cloned(),
+            title: Some(title.to_owned()),
+            workspace_path: "/workspace".to_owned(),
+            mode: blora_types::Mode::Code,
+            status: blora_types::SessionStatus::Active,
+            last_sequence: 0,
+            updated_at: chrono::Utc::now(),
+            latest_run_status: None,
+        };
+        let parent = make("main", None);
+        let recap = make("[recap] summary", Some(&parent_id));
+        let worker = make("subagent:worker", Some(&parent_id));
+        let fork = make("main (fork)", Some(&parent_id));
+        let sessions = vec![parent.clone(), recap, worker, fork.clone()];
+
+        let picker = SessionPicker::new(&sessions, Some(&parent.id), 1);
+        assert_eq!(picker.rows.len(), 2);
+        assert!(picker.rows.iter().any(|row| row.id == parent.id));
+        assert!(picker.rows.iter().any(|row| row.id == fork.id));
+
+        // Opening the picker while a hidden child is active still lists it so
+        // the user can see where they are.
+        let child = make("subagent:worker", Some(&parent_id));
+        let mut sessions_with_child = sessions.clone();
+        sessions_with_child.push(child.clone());
+        let picker = SessionPicker::new(&sessions_with_child, Some(&child.id), 2);
+        assert_eq!(picker.rows.len(), 3);
+        assert_eq!(
+            picker.selected_session_index(&sessions_with_child),
+            Some(4)
+        );
     }
 
     #[test]

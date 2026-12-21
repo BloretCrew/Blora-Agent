@@ -127,7 +127,7 @@ impl Runtime {
                     per_summary_budget,
                     Some(&agent.child_session_id),
                 );
-            let event = NewEvent::new(
+            let mut event = NewEvent::new(
                 session_id.clone(),
                 KnownPayload::UserInput(blora_events::UserInput {
                     text: format!(
@@ -140,6 +140,15 @@ impl Runtime {
             )
             .with_run(run_id.clone())
             .with_turn(turn_id.clone());
+            event.metadata.insert(
+                "subagent_source".to_owned(),
+                serde_json::json!({
+                    "kind": "result",
+                    "agent_id": agent.id.to_string(),
+                    "role": agent.role.as_str(),
+                    "child_session_id": agent.child_session_id.to_string(),
+                }),
+            );
             if let Some(stored) = self.store.deliver_agent_summary(&agent, event)? {
                 self.notify(&stored);
                 if truncated {

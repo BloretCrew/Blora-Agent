@@ -638,7 +638,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     if session_lifecycle::dispatch_pointer_session_navigation(
         context.hit.as_ref(),
         context.index,
-        context.sessions.len(),
+        context.sessions.as_slice(),
         context.cached,
     ) {
         return PointerOutcome::Consumed;

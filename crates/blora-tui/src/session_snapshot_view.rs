@@ -22,6 +22,8 @@ pub struct SessionDisplaySnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisplayTranscriptItem {
     User(String),
+    /// A `user` transcript row produced by a subagent or another agent.
+    Subagent(String),
     Assistant(String),
     Tool {
         text: String,
@@ -43,7 +45,17 @@ impl SessionDisplaySnapshot {
             .filter_map(|item| {
                 let text = item.text.clone();
                 match item.kind.as_str() {
-                    "user" | "user.message" => Some(DisplayTranscriptItem::User(text)),
+                    "user" | "user.message" => {
+                        let subagent = matches!(
+                            item.origin.as_deref(),
+                            Some("subagent_brief" | "subagent_result" | "agent_message")
+                        ) || origin_from_text(&text) != Origin::User;
+                        Some(if subagent {
+                            DisplayTranscriptItem::Subagent(text)
+                        } else {
+                            DisplayTranscriptItem::User(text)
+                        })
+                    }
                     "assistant" | "assistant.message" => {
                         Some(DisplayTranscriptItem::Assistant(text))
                     }
@@ -115,6 +127,18 @@ impl SessionDisplaySnapshot {
                 DisplayTranscriptItem::User(text) => lines.extend(crate::view::role_block_lines(
                     "you", theme.rose, text, width, None, true, theme,
                 )),
+                DisplayTranscriptItem::Subagent(text) => {
+                    let label = subagent_label(text);
+                    lines.extend(crate::view::role_block_lines_non_user(
+                        &label,
+                        theme.sage,
+                        text,
+                        width,
+                        None,
+                        true,
+                        theme,
+                    ))
+                }
                 DisplayTranscriptItem::Assistant(text) => {
                     let start_line = lines.len();
                     lines.extend(crate::view::role_block_lines(
@@ -196,9 +220,74 @@ impl SessionDisplaySnapshot {
     }
 }
 
+
+/// Origin classification shared by snapshot and live-event rendering for the
+/// compatibility viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    User,
+    SubagentBrief,
+    SubagentResult,
+    AgentMessage,
+}
+
+pub(crate) fn origin_from_text(text: &str) -> Origin {
+    if text.starts_with("[subagent-result]") {
+        Origin::SubagentResult
+    } else if text.starts_with("[subagent:") {
+        Origin::SubagentBrief
+    } else if text.starts_with("[agent message from ") {
+        Origin::AgentMessage
+    } else {
+        Origin::User
+    }
+}
+
+pub(crate) fn subagent_label(text: &str) -> String {
+    match origin_from_text(text) {
+        Origin::SubagentBrief => {
+            let role = text
+                .strip_prefix("[subagent:")
+                .and_then(|rest| rest.split_once(']'))
+                .map(|(role, _)| role.trim())
+                .filter(|role| !role.is_empty());
+            let label = crate::i18n::tr("transcript.subagent", "子代理");
+            match role {
+                Some(role) => format!("{label} {role}"),
+                None => label,
+            }
+        }
+        Origin::SubagentResult => {
+            let role = text
+                .strip_prefix("[subagent-result]")
+                .and_then(|rest| rest.trim_start().split_whitespace().next())
+                .filter(|role| !role.is_empty());
+            let label = crate::i18n::tr("transcript.subagent_result", "子代理结果");
+            match role {
+                Some(role) => format!("{label} · {role}"),
+                None => label,
+            }
+        }
+        Origin::AgentMessage => {
+            let sender = text
+                .strip_prefix("[agent message from ")
+                .and_then(|rest| rest.split_once(']'))
+                .map(|(sender, _)| sender.trim())
+                .filter(|sender| !sender.is_empty());
+            let label = crate::i18n::tr("transcript.agent_message", "代理消息");
+            match sender {
+                Some(sender) => format!("{label} · {sender}"),
+                None => label,
+            }
+        }
+        Origin::User => "you".to_owned(),
+    }
+}
+
 pub(crate) fn format_display_item(item: &DisplayTranscriptItem) -> String {
     match item {
         DisplayTranscriptItem::User(text) => format!("user: {text}"),
+        DisplayTranscriptItem::Subagent(text) => format!("subagent: {text}"),
         DisplayTranscriptItem::Assistant(text) => format!("assistant: {text}"),
         DisplayTranscriptItem::Tool { text, calls } if calls.is_empty() => {
             format!("tools: {text}")

@@ -36,6 +36,44 @@ pub struct RunRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Where a `TranscriptItem::User` row came from. Subagent briefs, results,
+/// and inter-agent messages are recorded as `user.input` events by the
+/// runtime, but they were not typed by the user and must not be rendered as
+/// the user's own messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserInputOrigin {
+    #[default]
+    User,
+    /// The initial or follow-up brief injected into a subagent session.
+    SubagentBrief,
+    /// A subagent's final summary delivered back to its parent session.
+    SubagentResult,
+    /// A message delivered from another agent or session.
+    AgentMessage,
+}
+
+impl UserInputOrigin {
+    #[must_use]
+    pub fn is_user(&self) -> bool {
+        matches!(self, Self::User)
+    }
+
+    /// Recognize subagent-injected user input by its stable text prefix.
+    #[must_use]
+    pub fn from_text(text: &str) -> Self {
+        if text.starts_with("[subagent-result]") {
+            Self::SubagentResult
+        } else if text.starts_with("[subagent:") {
+            Self::SubagentBrief
+        } else if text.starts_with("[agent message from ") {
+            Self::AgentMessage
+        } else {
+            Self::User
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TranscriptItem {
     User {
@@ -43,6 +81,8 @@ pub enum TranscriptItem {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentRef>,
         event_id: EventId,
+        #[serde(default, skip_serializing_if = "UserInputOrigin::is_user")]
+        origin: UserInputOrigin,
     },
     Assistant {
         text: String,

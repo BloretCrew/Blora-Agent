@@ -60,35 +60,74 @@ pub(super) fn geometry_in(
     }
 }
 
+/// Height requested for the plan/subagent strip. A banner without a
+/// transcript should not squeeze it out.
+pub(super) fn requested_presence(
+    model: &FrameModel<'_>,
+    area_height: u16,
+    terminal_width: u16,
+) -> u16 {
+    let wanted = super::presence::presence_height(model, area_height, terminal_width);
+    if wanted == 0 {
+        return 0;
+    }
+    let tiny = area_height < 11;
+    let keep_approval = !model.pending.is_empty() && !tiny;
+    let compact = area_height < 14 || terminal_width < 60;
+    let chrome: u16 = if tiny {
+        2
+    } else if compact {
+        4
+    } else {
+        6
+    };
+    let approval = u16::from(keep_approval);
+    let minimum_body = chrome
+        .saturating_add(approval)
+        .saturating_add(if tiny || area_height < 22 { 2 } else { 4 })
+        .saturating_add(1);
+    let free = area_height.saturating_sub(minimum_body);
+    wanted.min(free)
+}
+
 pub(super) struct FrameRegions {
     pub header: Rect,
     pub rule: Rect,
     pub transcript: Rect,
     pub approval: Option<Rect>,
     pub overlay: Option<Rect>,
+    pub presence: Option<Rect>,
     pub composer: Rect,
     pub status: Rect,
     pub hints: Rect,
 }
 
 #[cfg(test)]
-pub(super) fn split(area: Rect, tiny: bool, keep_approval: bool, extra: u16) -> FrameRegions {
-    split_in(area, tiny, keep_approval, extra, true, None)
+pub(super) fn split(
+    area: Rect,
+    tiny: bool,
+    keep_approval: bool,
+    extra: u16,
+    presence: u16,
+) -> FrameRegions {
+    split_in(area, tiny, keep_approval, extra, presence, true, None)
 }
 
 /// Split the sheet. With `desktop` the header lives in the window title bar and
 /// the hints in the dock, so the sheet only keeps a top padding row, the
 /// transcript, the composer field (with rounded caps) and the status line.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn split_in(
     area: Rect,
     tiny: bool,
     keep_approval: bool,
     extra: u16,
+    presence: u16,
     show_hints: bool,
     desktop: Option<(Rect, Rect)>,
 ) -> FrameRegions {
     if let Some((header, hints)) = desktop {
-        let mut constraints = [Constraint::Length(1); 6];
+        let mut constraints = [Constraint::Length(1); 7];
         let mut count = 0usize;
         constraints[count] = Constraint::Length(1);
         count += 1;
@@ -100,6 +139,10 @@ pub(super) fn split_in(
         }
         if extra > 0 {
             constraints[count] = Constraint::Length(extra);
+            count += 1;
+        }
+        if presence > 0 {
+            constraints[count] = Constraint::Length(presence);
             count += 1;
         }
         constraints[count] = Constraint::Length(4);
@@ -116,18 +159,23 @@ pub(super) fn split_in(
             index += 1;
             chunks[index - 1]
         });
+        let presence = (presence > 0).then(|| {
+            index += 1;
+            chunks[index - 1]
+        });
         return FrameRegions {
             header,
             rule: chunks[0],
             transcript: chunks[1],
             approval,
             overlay,
+            presence,
             composer: chunks[index],
             status: chunks[index + 1],
             hints,
         };
     }
-    let mut constraints = [Constraint::Length(1); 8];
+    let mut constraints = [Constraint::Length(1); 9];
     let mut count = 1usize;
     if !tiny {
         constraints[count] = Constraint::Length(1);
@@ -141,6 +189,10 @@ pub(super) fn split_in(
     }
     if extra > 0 {
         constraints[count] = Constraint::Length(extra);
+        count += 1;
+    }
+    if presence > 0 {
+        constraints[count] = Constraint::Length(presence);
         count += 1;
     }
     constraints[count] = Constraint::Length(if tiny || area.height < 22 { 2 } else { 4 });
@@ -181,6 +233,13 @@ pub(super) fn split_in(
     } else {
         None
     };
+    let presence = if presence > 0 {
+        let rect = chunks[index];
+        index += 1;
+        Some(rect)
+    } else {
+        None
+    };
     let composer = chunks[index];
     index += 1;
     let status = if tiny {
@@ -202,6 +261,7 @@ pub(super) fn split_in(
         transcript,
         approval,
         overlay,
+        presence,
         composer,
         status,
         hints,
@@ -317,18 +377,23 @@ mod tests {
 
     #[test]
     fn semantic_regions_stay_ordered_with_optional_rows() {
-        for (area, tiny, approval, overlay) in [
-            (Rect::new(0, 0, 80, 24), false, true, 3),
-            (Rect::new(0, 0, 40, 10), true, false, 1),
-            (Rect::new(4, 2, 120, 16), false, false, 0),
+        for (area, tiny, approval, overlay, presence) in [
+            (Rect::new(0, 0, 80, 24), false, true, 3, 4),
+            (Rect::new(0, 0, 40, 10), true, false, 1, 0),
+            (Rect::new(4, 2, 120, 16), false, false, 0, 2),
         ] {
-            let regions = split(area, tiny, approval, overlay);
+            let regions = split(area, tiny, approval, overlay, presence);
             assert_eq!(regions.header.y, area.y);
             assert!(regions.transcript.y >= regions.header.bottom());
             assert!(regions.composer.y >= regions.transcript.bottom());
             assert_eq!(regions.hints.bottom(), area.bottom());
             assert_eq!(regions.approval.is_some(), approval);
             assert_eq!(regions.overlay.is_some(), overlay > 0);
+            assert_eq!(regions.presence.is_some(), presence > 0);
+            if let Some(rect) = regions.presence {
+                assert!(rect.y >= regions.overlay.map_or(regions.transcript.bottom(), |r| r.bottom()));
+                assert!(regions.composer.y >= rect.bottom());
+            }
             if tiny {
                 assert_eq!(regions.rule.width, 0);
                 assert_eq!(regions.status.height, 0);
@@ -414,7 +479,7 @@ mod tests {
         let area = Rect::new(4, 3, 100, 30);
         let header = Rect::new(0, 2, 140, 1);
         let dock = Rect::new(0, 39, 140, 1);
-        let regions = super::split_in(area, false, true, 2, true, Some((header, dock)));
+        let regions = super::split_in(area, false, true, 2, 3, true, Some((header, dock)));
         assert_eq!(regions.header, header);
         assert_eq!(regions.hints, dock);
         assert_eq!(regions.rule.y, area.y);

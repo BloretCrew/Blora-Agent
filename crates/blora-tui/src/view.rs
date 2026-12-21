@@ -50,6 +50,7 @@ pub use mode_dialog::{MODE_OPTIONS, ModeMenu, ModeOption};
 pub(super) use transcript::render_transcript;
 mod overlay;
 mod overlay_layout;
+mod presence;
 #[cfg(test)]
 mod preview;
 pub(crate) use overlay::render_notice;
@@ -84,7 +85,7 @@ pub(super) use dialog_render::{
     render_provider_dialog,
 };
 pub(super) use question_dialog::render_question_dialog;
-pub(crate) use sidebar::fallback_title_from_text;
+pub(crate) use sidebar::{fallback_title_from_text, is_hidden_child_session};
 pub(super) use sidebar::{
     MobileDrawer, SidebarState, canvas_regions, is_empty_session, render_mobile_drawer,
     render_sidebar,
@@ -102,7 +103,7 @@ pub(crate) use transcript::{
     AssistantBlock, RevealState, TranscriptCache, assistant_body_column, assistant_body_start_line,
     composer_placeholder, conceal_line_consume, highlight_selection, is_error_summary,
     line_visible_graphemes, plain_transcript_lines, render_line_to_buffer, role_block_lines,
-    role_block_lines_incremental, toggle_reasoning, window_bounds,
+    role_block_lines_incremental, role_block_lines_non_user, toggle_reasoning, window_bounds,
 };
 use transcript::{highlight_spans, workspace_status};
 #[cfg(test)]
@@ -1781,6 +1782,186 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_hides_recap_and_subagent_children_but_keeps_forks() {
+        let mut sessions = picker_sessions(5);
+        let parent = sessions[0].id.clone();
+        sessions[1].parent_session_id = Some(parent.clone());
+        sessions[1].title = Some("[recap] 中文会话 0".into());
+        sessions[2].parent_session_id = Some(parent.clone());
+        sessions[2].title = Some("subagent:worker".into());
+        sessions[3].parent_session_id = Some(parent);
+        sessions[3].title = Some("中文会话 0 (fork)".into());
+        let workspace = Path::new("/tmp/中文项目");
+        let mut state = SidebarState::default();
+        state.sync(&sessions, 0, workspace, 18);
+        let (_, hits) = sidebar_frame(100, 18, &sidebar_model(&sessions, &state));
+        let rows: Vec<usize> = hits
+            .sidebar_rows
+            .iter()
+            .filter_map(|(_, hit)| match hit {
+                Hit::SidebarSession(index) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert!(rows.contains(&0));
+        assert!(!rows.contains(&1), "recap child must be hidden");
+        assert!(!rows.contains(&2), "subagent child must be hidden");
+        assert!(rows.contains(&3), "forked session stays visible");
+        assert!(rows.contains(&4));
+
+        // Selecting the hidden child keeps it reachable as the active row.
+        state.sync(&sessions, 1, workspace, 18);
+        let mut model = sidebar_model(&sessions, &state);
+        model.index = 1;
+        let (_, hits) = sidebar_frame(100, 18, &model);
+        assert!(
+            hits.sidebar_rows
+                .iter()
+                .any(|(_, hit)| *hit == Hit::SidebarSession(1))
+        );
+    }
+
+    #[test]
+    fn subagent_inputs_render_as_subagent_not_user() {
+        let mut projection = SessionProjection::new();
+        projection.transcript.push(TranscriptItem::User {
+            text: "[subagent:review] check the patch".into(),
+            event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::SubagentBrief,
+            attachments: Vec::new(),
+        });
+        projection.transcript.push(TranscriptItem::User {
+            text: "[subagent-result] review agt_1 (shared workspace)\nall good".into(),
+            event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::SubagentResult,
+            attachments: Vec::new(),
+        });
+        projection.transcript.push(TranscriptItem::User {
+            text: "real user message".into(),
+            event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
+            attachments: Vec::new(),
+        });
+        let rendered =
+            transcript_lines(&projection, None, false, true, 78, "alice", &Theme::current());
+        let text = rendered
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("子代理 review"), "{text}");
+        assert!(text.contains("子代理结果"), "{text}");
+        assert!(text.contains("alice"), "{text}");
+        let user_headers = text.lines().filter(|line| line.contains("● alice")).count();
+        assert_eq!(user_headers, 1, "{text}");
+        assert!(!text.contains("● 子代理"), "{text}");
+        assert!(text.contains("✦ 子代理 review"), "{text}");
+
+        // Plain/no-color themes collapse rose and sage to the same color; the
+        // origin flag must keep subagent rows out of the user style anyway.
+        let plain = transcript_lines(
+            &projection,
+            None,
+            false,
+            true,
+            78,
+            "alice",
+            &Theme::plain(),
+        );
+        let plain_text = plain
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            plain_text.lines().filter(|line| line.contains("● alice")).count(),
+            1,
+            "{plain_text}"
+        );
+        assert!(!plain_text.contains("● 子代理"), "{plain_text}");
+        assert!(plain_text.contains("✦ 子代理 review"), "{plain_text}");
+    }
+
+    #[test]
+    fn presence_strip_shows_plan_and_subagent_status_above_composer() {
+        let mut projection = SessionProjection::new();
+        projection.plan = vec![
+            blora_session::PlanStepView {
+                title: "分析代码".into(),
+                status: "done".into(),
+            },
+            blora_session::PlanStepView {
+                title: "修复问题".into(),
+                status: "in_progress".into(),
+            },
+        ];
+        projection.plan_note = Some("先跑单测".into());
+        projection.subagents = vec![blora_session::SubagentView {
+            id: blora_types::AgentId::generate(),
+            role: "worker".into(),
+            child_session_id: None,
+            status: "running".into(),
+            summary: None,
+            depth: 1,
+            spawned_at: None,
+            duration_ms: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            turns: 1,
+            progress: Some("正在读取文件".into()),
+        }];
+        let sessions = picker_sessions(1);
+        let state = SidebarState::default();
+        let mut model = sidebar_model(&sessions, &state);
+        model.projection = Some(&projection);
+        model.running = true;
+        let (terminal, hits) = sidebar_frame(120, 28, &model);
+        let text = frame_text(&terminal);
+        assert!(text.contains("任务清单 1/2"), "{text}");
+        assert!(text.contains("分析代码"), "{text}");
+        assert!(text.contains("修复问题"), "{text}");
+        assert!(text.contains("子代理 1/1"), "{text}");
+        assert!(text.contains("subagent:worker"), "{text}");
+        assert!(text.contains("先跑单测"), "{text}");
+        // The strip sits above the composer and does not overlap the transcript.
+        assert!(hits.transcript.bottom() <= hits.composer.y);
+        let rows: Vec<String> = text.lines().map(str::to_owned).collect();
+        let plan_row = rows
+            .iter()
+            .position(|row| row.contains("任务清单"))
+            .unwrap();
+        let composer_row = rows
+            .iter()
+            .position(|row| row.contains("❯") || row.contains("输入消息"))
+            .unwrap_or(rows.len());
+        assert!(plan_row < composer_row, "{text}");
+    }
+
+    #[test]
+    fn presence_strip_hides_in_settings_and_small_terminal() {
+        let mut projection = SessionProjection::new();
+        projection.plan = vec![blora_session::PlanStepView {
+            title: "分析代码".into(),
+            status: "in_progress".into(),
+        }];
+        let sessions = picker_sessions(1);
+        let state = SidebarState::default();
+        let mut model = sidebar_model(&sessions, &state);
+        model.projection = Some(&projection);
+        let (small, _) = sidebar_frame(60, 12, &model);
+        let small_text = frame_text(&small);
+        assert!(!small_text.contains("任务清单"), "{small_text}");
+        let mut dialog = SettingsDialog::new(crate::web_settings::PAGE);
+        dialog.web_session = Some(blora_types::SessionId::generate());
+        model.settings_dialog = Some(&dialog);
+        let (page, _) = sidebar_frame(120, 28, &model);
+        let page_text = frame_text(&page);
+        assert!(!page_text.contains("任务清单"), "{page_text}");
+    }
+
+    #[test]
     fn sidebar_project_scroll_is_independent_and_clamped() {
         let mut sessions = picker_sessions(20);
         for (index, session) in sessions.iter_mut().enumerate() {
@@ -2171,6 +2352,7 @@ mod tests {
             p.transcript.push(TranscriptItem::User {
                 text: "测试请求".to_owned(),
                 event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
                 attachments: Vec::new(),
             });
             p.transcript.push(TranscriptItem::System {
@@ -2283,6 +2465,7 @@ mod tests {
         projection.transcript.push(TranscriptItem::User {
             text: "一张珊瑚壁纸\n画幅 16:9，张数 1".to_owned(),
             event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
             attachments: Vec::new(),
         });
         projection.transcript.push(TranscriptItem::Tool {
@@ -2324,6 +2507,7 @@ mod tests {
         projection.transcript.push(TranscriptItem::User {
             text: "用户 **Markdown**".into(),
             event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
             attachments: Vec::new(),
         });
         projection.transcript.push(TranscriptItem::Tool {
@@ -2408,6 +2592,7 @@ mod tests {
         projection.transcript.push(TranscriptItem::User {
             text: "用户正文".to_owned(),
             event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
             attachments: Vec::new(),
         });
         projection.transcript.push(TranscriptItem::Assistant {
@@ -2577,6 +2762,7 @@ mod tests {
         projection.transcript.push(TranscriptItem::User {
             text: "hello".to_owned(),
             event_id: blora_types::EventId::generate(),
+            origin: blora_session::UserInputOrigin::User,
             attachments: Vec::new(),
         });
         let theme = Theme::current();

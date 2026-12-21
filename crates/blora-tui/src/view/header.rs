@@ -92,7 +92,10 @@ pub fn render_header(
         .sessions
         .iter()
         .enumerate()
-        .filter(|(_, session)| session.mode.as_str() == mode)
+        .filter(|(index, session)| {
+            session.mode.as_str() == mode
+                && (*index == model.index || !super::is_hidden_child_session(session))
+        })
         .map(|(index, _)| index)
         .collect();
     let mode_position = mode_session_indices

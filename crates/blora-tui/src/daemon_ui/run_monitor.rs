@@ -370,6 +370,7 @@ mod tests {
                 kind: "assistant.message".to_owned(),
                 text: "new".to_owned(),
                 details: None,
+                origin: None,
             }],
             live_assistant_text: None,
             pending_input: None,
