@@ -961,18 +961,9 @@ mod tests {
             )
             .then_some(selected)
         };
-        assert_eq!(
-            dispatch(KeyCode::Left, false, true, false),
-            Some(0)
-        );
-        assert_eq!(
-            dispatch(KeyCode::Char(']'), false, true, false),
-            Some(2)
-        );
-        assert_eq!(
-            dispatch(KeyCode::Char('['), false, true, false),
-            Some(0)
-        );
+        assert_eq!(dispatch(KeyCode::Left, false, true, false), Some(0));
+        assert_eq!(dispatch(KeyCode::Char(']'), false, true, false), Some(2));
+        assert_eq!(dispatch(KeyCode::Char('['), false, true, false), Some(0));
         assert_eq!(dispatch(KeyCode::Right, true, true, false), None);
         assert_eq!(dispatch(KeyCode::Right, false, false, false), None);
         assert_eq!(dispatch(KeyCode::Right, false, true, true), None);

@@ -126,9 +126,7 @@ pub(super) fn presence_height(
     let Some(projection) = model.projection else {
         return 0;
     };
-    ordered_entries(projection)
-        .len()
-        .min(usize::from(budget)) as u16
+    ordered_entries(projection).len().min(usize::from(budget)) as u16
 }
 
 fn entry_line<'a>(
@@ -213,7 +211,10 @@ fn entry_line<'a>(
             };
             let title = i18n::tr("presence.subagent", "子代理");
             let label = if *running > 0 {
-                format!("{glyph} {title} {running}/{total} {}", subagent_status_label("running"))
+                format!(
+                    "{glyph} {title} {running}/{total} {}",
+                    subagent_status_label("running")
+                )
             } else {
                 format!("{glyph} {title} {total}")
             };

@@ -35,8 +35,7 @@ pub(super) fn draw(
     let keep_approval = show_approval && !tiny;
 
     let show_hints = show_slash || show_approval || model.running;
-    let presence_height =
-        frame_layout::requested_presence(model, area.height, terminal_area.width);
+    let presence_height = frame_layout::requested_presence(model, area.height, terminal_area.width);
     let regions = frame_layout::split_in(
         area,
         tiny,

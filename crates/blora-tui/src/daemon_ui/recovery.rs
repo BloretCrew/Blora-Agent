@@ -64,7 +64,12 @@ impl BaseSegment {
                         .iter()
                         .all(|span| span.content.chars().all(char::is_whitespace))
                 }),
-                Some(Self::User(_) | Self::Subagent(_) | Self::Assistant(_) | Self::RenderedAssistant(_)) => false,
+                Some(
+                    Self::User(_)
+                    | Self::Subagent(_)
+                    | Self::Assistant(_)
+                    | Self::RenderedAssistant(_),
+                ) => false,
                 None => true,
             };
             if !ends_with_blank {
@@ -259,11 +264,10 @@ impl EventFeed {
                     let text = text.clone();
                     let label = crate::session_snapshot_view::subagent_label(&text);
                     self.push_base_separator();
-                    self.base_lines.extend(
-                        crate::view::role_block_lines_non_user(
+                    self.base_lines
+                        .extend(crate::view::role_block_lines_non_user(
                             &label, theme.sage, &text, width, None, true, &theme,
-                        ),
-                    );
+                        ));
                 }
                 BaseSegment::Assistant(text) => {
                     let text = text.clone();
@@ -631,9 +635,8 @@ impl EventFeed {
             super::view::TranscriptEventKind::User => {
                 let theme = Theme::current();
                 let text = payload["text"].as_str().unwrap_or("");
-                let subagent =
-                    crate::session_snapshot_view::origin_from_text(text)
-                        != crate::session_snapshot_view::Origin::User;
+                let subagent = crate::session_snapshot_view::origin_from_text(text)
+                    != crate::session_snapshot_view::Origin::User;
                 if subagent {
                     let label = crate::session_snapshot_view::subagent_label(text);
                     self.base_segments

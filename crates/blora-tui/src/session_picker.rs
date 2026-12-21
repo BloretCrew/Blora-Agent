@@ -129,7 +129,9 @@ impl SessionPicker {
         // picker on a child session highlights it instead of silently jumping
         // to another row.
         if let Some(current) = current
-            && !visible_sessions.iter().any(|session| &session.id == current)
+            && !visible_sessions
+                .iter()
+                .any(|session| &session.id == current)
             && let Some(session) = sessions.iter().find(|session| &session.id == current)
         {
             visible_sessions.push(session);
@@ -1672,10 +1674,7 @@ mod coordinator_tests {
         sessions_with_child.push(child.clone());
         let picker = SessionPicker::new(&sessions_with_child, Some(&child.id), 2);
         assert_eq!(picker.rows.len(), 3);
-        assert_eq!(
-            picker.selected_session_index(&sessions_with_child),
-            Some(4)
-        );
+        assert_eq!(picker.selected_session_index(&sessions_with_child), Some(4));
     }
 
     #[test]

@@ -1528,11 +1528,7 @@ fn imagine_lines(
     let mut any = false;
     for item in &projection.transcript {
         match item {
-            TranscriptItem::User {
-                text,
-                origin,
-                ..
-            } if origin.is_user() => {
+            TranscriptItem::User { text, origin, .. } if origin.is_user() => {
                 prompt = text.lines().next().unwrap_or("").trim().to_owned();
             }
             TranscriptItem::Tool { status, output, .. } => {

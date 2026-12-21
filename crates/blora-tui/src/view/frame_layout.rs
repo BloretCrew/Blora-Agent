@@ -391,7 +391,12 @@ mod tests {
             assert_eq!(regions.overlay.is_some(), overlay > 0);
             assert_eq!(regions.presence.is_some(), presence > 0);
             if let Some(rect) = regions.presence {
-                assert!(rect.y >= regions.overlay.map_or(regions.transcript.bottom(), |r| r.bottom()));
+                assert!(
+                    rect.y
+                        >= regions
+                            .overlay
+                            .map_or(regions.transcript.bottom(), |r| r.bottom())
+                );
                 assert!(regions.composer.y >= rect.bottom());
             }
             if tiny {

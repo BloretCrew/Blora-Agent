@@ -295,9 +295,10 @@ mod tests {
                 ..Default::default()
             }),
         );
-        message
-            .metadata
-            .insert("agent_message_source".to_owned(), serde_json::json!({"message_id": 7}));
+        message.metadata.insert(
+            "agent_message_source".to_owned(),
+            serde_json::json!({"message_id": 7}),
+        );
         let mut metadata_brief = envelope(
             &id,
             5,

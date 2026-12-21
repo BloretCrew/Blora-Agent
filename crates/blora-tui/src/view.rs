@@ -85,11 +85,11 @@ pub(super) use dialog_render::{
     render_provider_dialog,
 };
 pub(super) use question_dialog::render_question_dialog;
-pub(crate) use sidebar::{fallback_title_from_text, is_hidden_child_session};
 pub(super) use sidebar::{
     MobileDrawer, SidebarState, canvas_regions, is_empty_session, render_mobile_drawer,
     render_sidebar,
 };
+pub(crate) use sidebar::{fallback_title_from_text, is_hidden_child_session};
 pub(super) use text_helpers::{display_model_name, mode_label, pretty_route_id};
 pub(crate) use text_helpers::{line_count, sanitize_title};
 pub(crate) use text_helpers::{spinner, title_label, window_title};
@@ -1842,8 +1842,15 @@ mod tests {
             origin: blora_session::UserInputOrigin::User,
             attachments: Vec::new(),
         });
-        let rendered =
-            transcript_lines(&projection, None, false, true, 78, "alice", &Theme::current());
+        let rendered = transcript_lines(
+            &projection,
+            None,
+            false,
+            true,
+            78,
+            "alice",
+            &Theme::current(),
+        );
         let text = rendered
             .lines
             .iter()
@@ -1860,15 +1867,7 @@ mod tests {
 
         // Plain/no-color themes collapse rose and sage to the same color; the
         // origin flag must keep subagent rows out of the user style anyway.
-        let plain = transcript_lines(
-            &projection,
-            None,
-            false,
-            true,
-            78,
-            "alice",
-            &Theme::plain(),
-        );
+        let plain = transcript_lines(&projection, None, false, true, 78, "alice", &Theme::plain());
         let plain_text = plain
             .lines
             .iter()
@@ -1876,7 +1875,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(
-            plain_text.lines().filter(|line| line.contains("● alice")).count(),
+            plain_text
+                .lines()
+                .filter(|line| line.contains("● alice"))
+                .count(),
             1,
             "{plain_text}"
         );
@@ -2352,7 +2354,7 @@ mod tests {
             p.transcript.push(TranscriptItem::User {
                 text: "测试请求".to_owned(),
                 event_id: blora_types::EventId::generate(),
-            origin: blora_session::UserInputOrigin::User,
+                origin: blora_session::UserInputOrigin::User,
                 attachments: Vec::new(),
             });
             p.transcript.push(TranscriptItem::System {

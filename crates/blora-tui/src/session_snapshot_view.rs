@@ -130,13 +130,7 @@ impl SessionDisplaySnapshot {
                 DisplayTranscriptItem::Subagent(text) => {
                     let label = subagent_label(text);
                     lines.extend(crate::view::role_block_lines_non_user(
-                        &label,
-                        theme.sage,
-                        text,
-                        width,
-                        None,
-                        true,
-                        theme,
+                        &label, theme.sage, text, width, None, true, theme,
                     ))
                 }
                 DisplayTranscriptItem::Assistant(text) => {
@@ -219,7 +213,6 @@ impl SessionDisplaySnapshot {
         self.transcript.iter().map(format_display_item).collect()
     }
 }
-
 
 /// Origin classification shared by snapshot and live-event rendering for the
 /// compatibility viewer.
