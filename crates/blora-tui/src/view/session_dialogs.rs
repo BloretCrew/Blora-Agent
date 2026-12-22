@@ -433,9 +433,18 @@ fn render_settings_body(
             ));
         }
     }
-    let rows_area = split_n_rows(body, rows.len() as u16);
-    for (index, (label, value)) in rows.iter().enumerate() {
-        let rect = rows_area[index];
+    let total = rows.len();
+    let visible = usize::from(body.height).max(1).min(total.max(1));
+    let offset = catalog_window_offset(dialog.selected, visible, total);
+    let rows_area = split_n_rows(body, visible as u16);
+    for (position, (index, (label, value))) in rows
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(visible)
+        .enumerate()
+    {
+        let rect = rows_area[position];
         let selected = index == dialog.selected;
         let hovered = model
             .pointer

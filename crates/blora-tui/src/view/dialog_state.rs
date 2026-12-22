@@ -77,6 +77,12 @@ pub struct FolderPicker {
     pub scroll: usize,
     pub fullscreen: bool,
     pub minimized: bool,
+    /// True while the address bar is focused for text entry.
+    pub editing_path: bool,
+    /// Draft contents of the address bar while editing.
+    pub path_input: String,
+    /// Reason the typed directory could not be opened.
+    pub path_error: Option<String>,
 }
 
 impl FolderPicker {
@@ -92,6 +98,30 @@ impl FolderPicker {
         } else {
             self.scroll.saturating_sub(1)
         };
+    }
+
+    pub fn begin_path_edit(&mut self) {
+        self.editing_path = true;
+        self.path_input = self.path.display().to_string();
+        self.path_error = None;
+    }
+
+    pub fn cancel_path_edit(&mut self) {
+        self.editing_path = false;
+        self.path_input.clear();
+        self.path_error = None;
+    }
+
+    pub fn path_char(&mut self, ch: char) {
+        if !ch.is_control() {
+            self.path_input.push(ch);
+            self.path_error = None;
+        }
+    }
+
+    pub fn path_backspace(&mut self) {
+        self.path_input.pop();
+        self.path_error = None;
     }
 }
 
@@ -983,6 +1013,9 @@ mod folder_picker_tests {
             scroll: 0,
             fullscreen: false,
             minimized: false,
+            editing_path: false,
+            path_input: String::new(),
+            path_error: None,
         };
         picker.select_row(usize::MAX);
         assert_eq!(picker.selected, 19);
@@ -998,6 +1031,19 @@ mod folder_picker_tests {
         picker.select_row(usize::MAX);
         picker.scroll_by(true);
         assert_eq!((picker.selected, picker.scroll), (0, 0));
+
+        picker.path = PathBuf::from("/workspace");
+        picker.begin_path_edit();
+        assert!(picker.editing_path);
+        assert_eq!(picker.path_input, "/workspace");
+        picker.path_char('x');
+        picker.path_backspace();
+        picker.path_backspace();
+        assert_eq!(picker.path_input, "/workspac");
+        picker.cancel_path_edit();
+        assert!(!picker.editing_path);
+        assert!(picker.path_input.is_empty());
+        assert!(picker.path_error.is_none());
     }
 }
 

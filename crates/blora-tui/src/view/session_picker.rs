@@ -365,7 +365,8 @@ pub(crate) fn render_folder_picker(
     };
     let mut dialog_hits = HitMap::default();
     let inner = paint_dialog_frame(frame, modal, "打开新项目", pointer, theme, &mut dialog_hits);
-    let [_, path_row, body, action, hint] = Layout::vertical([
+    let [_, path_row, error_row, body, action, hint] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(1),
@@ -378,10 +379,18 @@ pub(crate) fn render_folder_picker(
     if picker.minimized {
         return hits;
     }
-    frame.render_widget(
-        Paragraph::new(format!("路径：{}", picker.path.display())).style(theme.dim()),
-        path_row,
-    );
+    paint_folder_path_row(frame, path_row, picker, theme);
+    hits.folder_picker_path = Some(path_row);
+    if let Some(error) = picker.path_error.as_deref() {
+        frame.render_widget(
+            Paragraph::new(ellipsize(
+                &format!("错误：{error}"),
+                path_row.width as usize,
+            ))
+            .style(theme.fg(theme.rust)),
+            error_row,
+        );
+    }
     let visible = usize::from(body.height);
     let scroll = picker
         .scroll
@@ -422,8 +431,49 @@ pub(crate) fn render_folder_picker(
         action,
     );
     frame.render_widget(
-        Paragraph::new("↑/↓ 选择 · Enter 进入目录 · O 打开项目 · Esc 返回").style(theme.mute()),
+        Paragraph::new(if picker.editing_path {
+            "输入路径 · Enter 跳转 · Esc 取消编辑"
+        } else {
+            "↑/↓ 选择 · Enter 进入目录 · / 输入路径 · O 打开项目 · Esc 返回"
+        })
+        .style(theme.mute()),
         hint,
     );
     hits
+}
+
+fn paint_folder_path_row(frame: &mut Frame<'_>, row: Rect, picker: &FolderPicker, theme: &Theme) {
+    if row.width == 0 {
+        return;
+    }
+    if !picker.editing_path {
+        let path = format!("路径：{}  (按 / 编辑)", picker.path.display());
+        frame.render_widget(
+            Paragraph::new(ellipsize(&path, row.width as usize)).style(theme.fg(theme.text_dim)),
+            row,
+        );
+        return;
+    }
+    let prefix = "路径：";
+    let cursor = "▌";
+    let budget = usize::from(row.width).saturating_sub(prefix.width() + cursor.width().max(1));
+    let (body, _) = visible_input_slice(&picker.path_input, budget);
+    let base = Style::default().bg(theme.bg_select).fg(theme.text);
+    let line = Line::from(vec![
+        Span::styled(prefix, theme.fg(theme.accent).bg(theme.bg_select)),
+        Span::styled(
+            body.to_owned(),
+            if picker.path_input.is_empty() {
+                base.fg(theme.text_mute)
+            } else {
+                base
+            },
+        ),
+        Span::styled(
+            cursor.to_owned(),
+            base.fg(theme.rose)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(base), row);
 }

@@ -16,10 +16,15 @@ pub(crate) enum FolderAction {
     EnterSelected,
     Parent,
     OpenProject,
+    EditPath,
+    SubmitPath,
+    PathChar(char),
+    PathBackspace,
+    PathCancel,
     Ignore,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FolderInput {
     Key(KeyCode),
     Row(usize),
@@ -83,7 +88,7 @@ impl FolderInput {
             return FolderResult::Ignore;
         };
         match self {
-            Self::Key(key) => match folder_action(key) {
+            Self::Key(key) => match folder_action(active, key) {
                 FolderAction::Close => {
                     *picker = None;
                     FolderResult::Close
@@ -101,6 +106,26 @@ impl FolderInput {
                     FolderResult::Ignore
                 }
                 FolderAction::OpenProject => Self::Open.apply(picker),
+                FolderAction::EditPath => {
+                    active.begin_path_edit();
+                    FolderResult::Ignore
+                }
+                FolderAction::SubmitPath => {
+                    navigate_to_input(active);
+                    FolderResult::Ignore
+                }
+                FolderAction::PathChar(ch) => {
+                    active.path_char(ch);
+                    FolderResult::Ignore
+                }
+                FolderAction::PathBackspace => {
+                    active.path_backspace();
+                    FolderResult::Ignore
+                }
+                FolderAction::PathCancel => {
+                    active.cancel_path_edit();
+                    FolderResult::Ignore
+                }
                 FolderAction::Ignore => FolderResult::Ignore,
             },
             Self::Row(row) => {
@@ -162,6 +187,13 @@ pub(crate) fn apply_folder_pointer(hit: Option<&view::Hit>, context: FolderPoint
         }
         Some(view::Hit::FolderPickerRow(row)) => {
             FolderInput::Row(*row).apply(context.picker);
+        }
+        Some(view::Hit::FolderPickerPath) => {
+            if let Some(picker) = context.picker.as_mut()
+                && !picker.editing_path
+            {
+                picker.begin_path_edit();
+            }
         }
         _ => {}
     }
@@ -299,7 +331,16 @@ pub(crate) fn project_row_action(
     }
 }
 
-pub(crate) fn folder_action(key: KeyCode) -> FolderAction {
+pub(crate) fn folder_action(picker: &view::FolderPicker, key: KeyCode) -> FolderAction {
+    if picker.editing_path {
+        return match key {
+            KeyCode::Esc => FolderAction::PathCancel,
+            KeyCode::Enter => FolderAction::SubmitPath,
+            KeyCode::Backspace => FolderAction::PathBackspace,
+            KeyCode::Char(ch) => FolderAction::PathChar(ch),
+            _ => FolderAction::Ignore,
+        };
+    }
     match key {
         KeyCode::Esc => FolderAction::Close,
         KeyCode::Up => FolderAction::Move(false),
@@ -307,6 +348,7 @@ pub(crate) fn folder_action(key: KeyCode) -> FolderAction {
         KeyCode::Enter => FolderAction::EnterSelected,
         KeyCode::Left => FolderAction::Parent,
         KeyCode::Char('o' | 'O') => FolderAction::OpenProject,
+        KeyCode::Char('/') => FolderAction::EditPath,
         _ => FolderAction::Ignore,
     }
 }
@@ -334,7 +376,70 @@ pub(crate) fn open_folder_picker(workspace: &Path) -> view::FolderPicker {
         scroll: 0,
         fullscreen: false,
         minimized: false,
+        editing_path: false,
+        path_input: String::new(),
+        path_error: None,
     }
+}
+
+/// Resolve the address-bar draft and jump to that directory.
+///
+/// Accepts `~`, absolute paths, and paths relative to the current directory.
+pub(crate) fn resolve_input_path(raw: &str, current: &Path) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("路径不能为空".to_owned());
+    }
+    let path = if raw == "~" {
+        PathBuf::from(std::env::var_os("HOME").ok_or("无法确定当前用户主目录")?)
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(rest))
+            .ok_or_else(|| "无法确定当前用户主目录".to_owned())?
+    } else if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        current.join(raw)
+    };
+    let path = path
+        .canonicalize()
+        .map_err(|_| format!("目录不存在：{raw}"))?;
+    if !path.is_dir() {
+        return Err(format!("不是目录：{raw}"));
+    }
+    if std::fs::read_dir(&path).is_err() {
+        return Err(format!("无法读取目录：{raw}"));
+    }
+    Ok(path)
+}
+
+pub(crate) fn navigate_to_input(picker: &mut view::FolderPicker) {
+    let raw = picker.path_input.clone();
+    match resolve_input_path(&raw, &picker.path) {
+        Ok(path) => {
+            picker.entries = folder_entries(&path);
+            picker.path = path;
+            picker.selected = 0;
+            picker.scroll = 0;
+            picker.editing_path = false;
+            picker.path_input.clear();
+            picker.path_error = None;
+        }
+        Err(error) => picker.path_error = Some(error),
+    }
+}
+
+pub(crate) fn paste_into_folder_picker(picker: &mut view::FolderPicker, text: &str) {
+    if picker.minimized {
+        return;
+    }
+    if !picker.editing_path {
+        picker.begin_path_edit();
+        picker.path_input.clear();
+    }
+    let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
+    picker.path_input.push_str(cleaned.trim());
+    picker.path_error = None;
 }
 
 pub(crate) fn enter_folder(picker: &mut view::FolderPicker, row: usize) {
@@ -517,6 +622,21 @@ mod tests {
         assert_eq!(picker.as_ref().unwrap().path, PathBuf::from("2"));
 
         apply_folder_pointer(
+            Some(&view::Hit::FolderPickerPath),
+            FolderPointerContext {
+                picker: &mut picker,
+                runtime: &runtime,
+                sessions: &mut sessions,
+                index: &mut index,
+                cached: &mut cached,
+                status: &mut status,
+            },
+        );
+        let editing = picker.as_ref().unwrap();
+        assert!(editing.editing_path);
+        assert_eq!(editing.path_input, editing.path.display().to_string());
+
+        apply_folder_pointer(
             Some(&view::Hit::TrafficMinimize),
             FolderPointerContext {
                 picker: &mut picker,
@@ -563,6 +683,9 @@ mod tests {
             scroll: 0,
             fullscreen: false,
             minimized: false,
+            editing_path: false,
+            path_input: String::new(),
+            path_error: None,
         }
     }
 
@@ -589,14 +712,84 @@ mod tests {
 
     #[test]
     fn folder_key_action_maps_only_picker_controls() {
-        assert_eq!(folder_action(KeyCode::Esc), FolderAction::Close);
-        assert_eq!(folder_action(KeyCode::Up), FolderAction::Move(false));
-        assert_eq!(folder_action(KeyCode::Down), FolderAction::Move(true));
-        assert_eq!(folder_action(KeyCode::Enter), FolderAction::EnterSelected);
-        assert_eq!(folder_action(KeyCode::Left), FolderAction::Parent);
-        assert_eq!(folder_action(KeyCode::Char('o')), FolderAction::OpenProject);
-        assert_eq!(folder_action(KeyCode::Char('O')), FolderAction::OpenProject);
-        assert_eq!(folder_action(KeyCode::Char('q')), FolderAction::Ignore);
+        let picker = make_picker(2);
+        assert_eq!(folder_action(&picker, KeyCode::Esc), FolderAction::Close);
+        assert_eq!(
+            folder_action(&picker, KeyCode::Up),
+            FolderAction::Move(false)
+        );
+        assert_eq!(
+            folder_action(&picker, KeyCode::Down),
+            FolderAction::Move(true)
+        );
+        assert_eq!(
+            folder_action(&picker, KeyCode::Enter),
+            FolderAction::EnterSelected
+        );
+        assert_eq!(folder_action(&picker, KeyCode::Left), FolderAction::Parent);
+        assert_eq!(
+            folder_action(&picker, KeyCode::Char('o')),
+            FolderAction::OpenProject
+        );
+        assert_eq!(
+            folder_action(&picker, KeyCode::Char('O')),
+            FolderAction::OpenProject
+        );
+        assert_eq!(
+            folder_action(&picker, KeyCode::Char('/')),
+            FolderAction::EditPath
+        );
+        assert_eq!(
+            folder_action(&picker, KeyCode::Char('q')),
+            FolderAction::Ignore
+        );
+
+        let mut editing = make_picker(2);
+        editing.begin_path_edit();
+        assert_eq!(
+            folder_action(&editing, KeyCode::Esc),
+            FolderAction::PathCancel
+        );
+        assert_eq!(
+            folder_action(&editing, KeyCode::Enter),
+            FolderAction::SubmitPath
+        );
+        assert_eq!(
+            folder_action(&editing, KeyCode::Backspace),
+            FolderAction::PathBackspace
+        );
+        assert_eq!(
+            folder_action(&editing, KeyCode::Char('o')),
+            FolderAction::PathChar('o')
+        );
+        assert_eq!(folder_action(&editing, KeyCode::Down), FolderAction::Ignore);
+    }
+
+    #[test]
+    fn folder_address_bar_navigates_to_typed_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut picker = make_picker(1);
+        picker.path = root.path().to_path_buf();
+
+        picker.begin_path_edit();
+        picker.path_input = nested.display().to_string();
+        navigate_to_input(&mut picker);
+        assert!(!picker.editing_path);
+        assert_eq!(picker.path, nested.canonicalize().unwrap());
+        assert!(picker.path_error.is_none());
+
+        picker.begin_path_edit();
+        picker.path_input = "missing-dir".to_owned();
+        navigate_to_input(&mut picker);
+        assert!(picker.editing_path);
+        assert!(picker.path_error.as_deref().unwrap().contains("目录不存在"));
+        assert_eq!(picker.path, nested.canonicalize().unwrap());
+
+        picker.path_input = nested.join("..").display().to_string();
+        navigate_to_input(&mut picker);
+        assert_eq!(picker.path, root.path().canonicalize().unwrap());
     }
 
     #[test]

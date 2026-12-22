@@ -38,6 +38,7 @@ pub struct HitMap {
     pub project_picker: Option<Rect>,
     pub project_picker_rows: Vec<(Rect, usize)>,
     pub folder_picker_rows: Vec<(Rect, usize)>,
+    pub folder_picker_path: Option<Rect>,
     pub folder_picker_open: Option<Rect>,
     pub question_tabs: Vec<(Rect, usize)>,
     pub question_options: Vec<(Rect, usize, usize)>,
@@ -367,6 +368,12 @@ impl HitMap {
             if contains(*rect, col, row) {
                 return Some(Hit::FolderPickerRow(*idx));
             }
+        }
+        if self
+            .folder_picker_path
+            .is_some_and(|rect| contains(rect, col, row))
+        {
+            return Some(Hit::FolderPickerPath);
         }
         if self
             .folder_picker_open

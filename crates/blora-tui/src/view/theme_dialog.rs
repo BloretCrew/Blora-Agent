@@ -126,9 +126,18 @@ pub(crate) fn render_theme_dialog(
         paint_theme_tabs(frame, tab_row, dialog, pointer, theme, &mut hits);
     }
 
-    for (index, option) in dialog.options.iter().enumerate() {
+    let visible = rows.iter().filter(|rect| rect.height > 0).count();
+    let offset = catalog_window_offset(dialog.selected, visible, dialog.options.len());
+    for (position, (index, option)) in dialog
+        .options
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(visible)
+        .enumerate()
+    {
         let rect = rows
-            .get(index)
+            .get(position)
             .copied()
             .unwrap_or(Rect::new(inner.x, inner.y, 0, 0));
         if rect.height == 0 {

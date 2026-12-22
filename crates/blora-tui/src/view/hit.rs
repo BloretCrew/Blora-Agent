@@ -37,6 +37,7 @@ pub enum Hit {
     ProjectPicker,
     ProjectPickerRow(usize),
     FolderPickerRow(usize),
+    FolderPickerPath,
     FolderPickerOpen,
     SessionPicker,
     SessionPickerRow(usize),
