@@ -1183,6 +1183,8 @@ fn run_main(
                                 permission_dialog: &mut permission_dialog,
                                 display_preferences: preferences,
                                 harness_dialog: &mut harness_dialog,
+                                project_picker: &mut project_picker,
+                                folder_picker: &mut folder_picker,
                                 tool_dialog: &mut tool_dialog,
                                 tool_detail_dialog: &mut tool_detail_dialog,
                                 onboarding: &mut onboarding,
