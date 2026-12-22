@@ -26,6 +26,19 @@ use crate::{
 };
 
 const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(30);
+const WATCHER_ACTIVE_INTERVAL: Duration = Duration::from_secs(2);
+const WATCHER_IDLE_INTERVAL: Duration = Duration::from_secs(12);
+const WATCHER_OFFLINE_INTERVAL: Duration = Duration::from_secs(20);
+
+fn watcher_interval(has_daemon: bool, has_active_work: bool) -> Duration {
+    if !has_daemon {
+        WATCHER_OFFLINE_INTERVAL
+    } else if has_active_work {
+        WATCHER_ACTIVE_INTERVAL
+    } else {
+        WATCHER_IDLE_INTERVAL
+    }
+}
 
 #[cfg(target_os = "windows")]
 const DAEMON_BINARY: &str = "blora.exe";
@@ -499,8 +512,9 @@ fn spawn_background_watcher(app: AppHandle) {
         let mut baseline = true;
         let mut last_waiting = BTreeSet::new();
         let mut last_active = BTreeSet::new();
+        let mut interval = WATCHER_ACTIVE_INTERVAL;
         loop {
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(interval);
             let home = {
                 let state = app.state::<HostState>();
                 state.home.clone()
@@ -509,9 +523,12 @@ fn spawn_background_watcher(app: AppHandle) {
                 baseline = true;
                 last_waiting.clear();
                 last_active.clear();
+                interval = watcher_interval(false, false);
                 continue;
             };
             let Ok(status) = daemon_status(&service) else {
+                interval =
+                    watcher_interval(true, !last_active.is_empty() || !last_waiting.is_empty());
                 continue;
             };
             let waiting = status
@@ -540,6 +557,8 @@ fn spawn_background_watcher(app: AppHandle) {
                 baseline = false;
                 last_waiting = waiting;
                 last_active = active;
+                interval =
+                    watcher_interval(true, !last_active.is_empty() || !last_waiting.is_empty());
                 continue;
             }
             update_recent_session(&app, &active, &waiting);
@@ -566,6 +585,7 @@ fn spawn_background_watcher(app: AppHandle) {
             }
             last_waiting = waiting;
             last_active = active;
+            interval = watcher_interval(true, !last_active.is_empty() || !last_waiting.is_empty());
         }
     });
 }
@@ -773,6 +793,15 @@ mod tests {
             ));
             Ok(())
         }
+    }
+
+    #[test]
+    fn watcher_backs_off_when_idle_or_offline() {
+        assert_eq!(watcher_interval(false, false), WATCHER_OFFLINE_INTERVAL);
+        assert_eq!(watcher_interval(true, false), WATCHER_IDLE_INTERVAL);
+        assert_eq!(watcher_interval(true, true), WATCHER_ACTIVE_INTERVAL);
+        assert!(WATCHER_ACTIVE_INTERVAL < WATCHER_IDLE_INTERVAL);
+        assert!(WATCHER_IDLE_INTERVAL < WATCHER_OFFLINE_INTERVAL);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 use crate::{ApiError, AppState, process_api, session_runs, workbench};
 use blora_runtime::{PermissionMode, RunOptions};
+use blora_session::SessionProjection;
 use blora_storage::CreateSession;
 use blora_types::{ApprovalId, Mode, RunStatus, SessionId};
 use serde_json::{Value, json};
@@ -26,6 +27,8 @@ pub(crate) struct Subscription {
     pub seen_approvals: HashSet<String>,
     pub seen_inputs: HashSet<String>,
     pub last_terminal_runs: HashSet<String>,
+    /// Projection cached across polls; only new events are applied.
+    pub projection: SessionProjection,
 }
 
 pub(crate) struct RpcContext {
@@ -230,21 +233,34 @@ impl RpcContext {
         let Ok(session_id) = SessionId::parse(&sub.session_id) else {
             return;
         };
-        let Ok(events) = self.app.runtime.events(&session_id) else {
-            return;
-        };
+        // Poll from the subscription cursor with a bounded batch instead of
+        // loading the session's entire event history on every 150 ms tick.
+        let after = u64::try_from(sub.cursor).unwrap_or(0);
+        let events = self
+            .app
+            .runtime
+            .events_after_limit(&session_id, after, MAX_EVENT_BATCH)
+            .unwrap_or_default();
+        let needs_mapping = !events.is_empty()
+            || sub
+                .run_id
+                .as_deref()
+                .is_some_and(|run_id| !sub.last_terminal_runs.contains(run_id));
         // Canonical event payloads carry run_id but not request_id; CrewRouter
         // correlates relays back to its run ledger by requestId. Resolve the
         // mapping from run_requests so every run event and terminal status can
         // name the request that started it.
-        let request_by_run: HashMap<String, String> = self
-            .app
-            .runtime
-            .list_run_requests(&session_id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|record| record.run_id.map(|run_id| (run_id, record.request_id)))
-            .collect();
+        let request_by_run: HashMap<String, String> = if needs_mapping {
+            self.app
+                .runtime
+                .list_run_requests(&session_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|record| record.run_id.map(|run_id| (run_id, record.request_id)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut emitted = 0usize;
         for event in &events {
             let seq = i64::try_from(event.sequence).unwrap_or(i64::MAX);
@@ -283,59 +299,83 @@ impl RpcContext {
             }
         }
 
-        if let Ok(approvals) = self.app.runtime.pending_approvals(&session_id) {
-            for row in approvals {
-                let Some(run_id) = row.run_id else {
-                    continue;
-                };
-                if let Some(filter_run) = sub.run_id.as_deref() {
-                    if run_id.as_str() != filter_run {
+        // Only query the approvals table when the cached projection shows a
+        // pending approval that has not been relayed yet, or while the run has
+        // not emitted a terminal status.
+        let has_pending_approval = sub
+            .projection
+            .approvals
+            .iter()
+            .any(|approval| approval.status == "pending");
+        if has_pending_approval || !events.is_empty() {
+            if let Ok(approvals) = self.app.runtime.pending_approvals(&session_id) {
+                for row in approvals {
+                    let Some(run_id) = row.run_id else {
                         continue;
-                    }
-                }
-                let approval_id = row.id.to_string();
-                if sub.seen_approvals.insert(approval_id.clone()) {
-                    out.push(json!({
-                        "type": "event",
-                        "event": "approval.requested",
-                        "payload": {
-                            "sessionId": sub.session_id,
-                            "runId": run_id.to_string(),
-                            "approvalId": approval_id,
-                            "capability": row.capability,
-                            "summary": row.summary,
+                    };
+                    if let Some(filter_run) = sub.run_id.as_deref() {
+                        if run_id.as_str() != filter_run {
+                            continue;
                         }
-                    }));
+                    }
+                    let approval_id = row.id.to_string();
+                    if sub.seen_approvals.insert(approval_id.clone()) {
+                        out.push(json!({
+                            "type": "event",
+                            "event": "approval.requested",
+                            "payload": {
+                                "sessionId": sub.session_id,
+                                "runId": run_id.to_string(),
+                                "approvalId": approval_id,
+                                "capability": row.capability,
+                                "summary": row.summary,
+                            }
+                        }));
+                    }
                 }
             }
         }
 
-        if let Ok(projection) = self.app.runtime.show_session(&session_id) {
-            if let Some(pending) = projection.pending_input {
-                let run_ok = sub
-                    .run_id
-                    .as_deref()
-                    .is_none_or(|r| pending.run_id.as_ref().map(|id| id.as_str()) == Some(r));
-                if run_ok && sub.seen_inputs.insert(pending.request_id.clone()) {
-                    out.push(json!({
-                        "type": "event",
-                        "event": "input.requested",
-                        "payload": {
-                            "sessionId": sub.session_id,
-                            "runId": pending.run_id,
-                            "inputRequestId": pending.request_id,
-                            "question": pending.question,
-                            "options": pending.options,
-                            "questions": pending.questions,
-                        }
-                    }));
-                }
+        if self
+            .app
+            .runtime
+            .refresh_projection(&session_id, &mut sub.projection)
+            .is_err()
+            && let Ok(fresh) = self.app.runtime.show_session(&session_id)
+        {
+            sub.projection = fresh;
+        }
+        if let Some(pending) = sub.projection.pending_input.clone() {
+            let run_ok = sub
+                .run_id
+                .as_deref()
+                .is_none_or(|r| pending.run_id.as_ref().map(|id| id.as_str()) == Some(r));
+            if run_ok && sub.seen_inputs.insert(pending.request_id.clone()) {
+                out.push(json!({
+                    "type": "event",
+                    "event": "input.requested",
+                    "payload": {
+                        "sessionId": sub.session_id,
+                        "runId": pending.run_id,
+                        "inputRequestId": pending.request_id,
+                        "question": pending.question,
+                        "options": pending.options,
+                        "questions": pending.questions,
+                    }
+                }));
             }
+        }
 
-            if let Some(run_id) = sub.run_id.as_deref()
-                && !sub.last_terminal_runs.contains(run_id)
-                && let Some(run) = projection.runs.iter().find(|r| r.id.as_str() == run_id)
-            {
+        let terminal = sub
+            .run_id
+            .as_deref()
+            .filter(|run_id| !sub.last_terminal_runs.contains(*run_id))
+            .and_then(|run_id| {
+                let run = sub
+                    .projection
+                    .runs
+                    .iter()
+                    .find(|run| run.id.as_str() == run_id)?;
                 // Blora's internal run status is `completed`; the connector
                 // protocol (and CrewRouter's ledger) uses `succeeded`.
                 let status = match run.status {
@@ -349,26 +389,25 @@ impl RpcContext {
                     RunStatus::Paused => Some("cancelled"),
                     _ => None,
                 };
-                if let Some(status) = status {
-                    sub.last_terminal_runs.insert(run_id.to_owned());
-                    let last_seq = events.last().map_or(0, |e| e.sequence);
-                    let request_id = request_by_run
-                        .get(run_id)
-                        .cloned()
-                        .map_or(Value::Null, Value::String);
-                    out.push(json!({
-                        "type": "event",
-                        "event": "run.status",
-                        "payload": {
-                            "sessionId": sub.session_id,
-                            "runId": run_id,
-                            "requestId": request_id,
-                            "status": status,
-                            "lastSequence": last_seq,
-                        }
-                    }));
+                status.map(|status| (run_id.to_owned(), status))
+            });
+        if let Some((run_id, status)) = terminal {
+            sub.last_terminal_runs.insert(run_id.clone());
+            let request_id = request_by_run
+                .get(&run_id)
+                .cloned()
+                .map_or(Value::Null, Value::String);
+            out.push(json!({
+                "type": "event",
+                "event": "run.status",
+                "payload": {
+                    "sessionId": sub.session_id,
+                    "runId": run_id,
+                    "requestId": request_id,
+                    "status": status,
+                    "lastSequence": sub.projection.last_sequence,
                 }
-            }
+            }));
         }
     }
 
@@ -420,8 +459,7 @@ impl RpcContext {
                 continue;
             }
             let sid = row.id.to_string();
-            let events = self.app.runtime.events(&row.id).unwrap_or_default();
-            let last_sequence = events.last().map_or(0, |e| e.sequence);
+            let last_sequence = row.last_sequence;
             let active = self
                 .app
                 .cancels
@@ -825,13 +863,7 @@ impl RpcContext {
             tracing::warn!(%error, %session_id, "connector run model routing was not persisted");
         }
 
-        let last_sequence = self
-            .app
-            .runtime
-            .events(&session_id)
-            .ok()
-            .and_then(|e| e.last().map(|ev| ev.sequence))
-            .unwrap_or(0);
+        let last_sequence = self.app.runtime.last_sequence(&session_id).unwrap_or(0);
 
         Ok(json!({
             "sessionId": sid_str,
@@ -967,13 +999,7 @@ impl RpcContext {
             .get_run_request(&session_id, request_id)
             .map_err(|e| ("internal_error", e.to_string()))?
             .ok_or_else(|| ("request_not_found", "Run request not found".to_owned()))?;
-        let last_sequence = self
-            .app
-            .runtime
-            .events(&session_id)
-            .ok()
-            .and_then(|e| e.last().map(|ev| ev.sequence))
-            .unwrap_or(0);
+        let last_sequence = self.app.runtime.last_sequence(&session_id).unwrap_or(0);
         Ok(json!({
             "sessionId": sid_str,
             "requestId": request_id,
@@ -1140,14 +1166,12 @@ impl RpcContext {
         };
         let session_id = SessionId::parse(sid_str)
             .map_err(|_| ("session_not_found", "Session not found".to_owned()))?;
-        if self
+        let projection = self
             .app
             .runtime
             .show_session(&session_id)
-            .map_err(|e| ("internal_error", e.to_string()))?
-            .session
-            .is_none()
-        {
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        if projection.session.is_none() {
             return Err(("session_not_found", "Session not found".to_owned()));
         }
         let sub_id = format!("sub_{}", self.next_sub_id);
@@ -1159,6 +1183,7 @@ impl RpcContext {
             seen_approvals: HashSet::new(),
             seen_inputs: HashSet::new(),
             last_terminal_runs: HashSet::new(),
+            projection,
         };
         self.collect_subscription_events(&mut sub, out_events);
         self.subscriptions.insert(sub_id.clone(), sub);

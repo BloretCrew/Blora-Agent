@@ -34,7 +34,13 @@
   let starTimer, heartbeat, noticeTimer;
 
   const mainReserve = 240 + 24 + 88 * 8;
+  const raf = fn => (typeof requestAnimationFrame === 'function'
+    ? requestAnimationFrame(fn)
+    : setTimeout(fn, 16));
+  let layoutFrame = null;
+  let widthStoreTimer = null;
   function layout() {
+    layoutFrame = null;
     // Keep at least 88 monospace columns for the main transcript, or float over it.
     const available = body.clientWidth - mainReserve;
     const drawer = available < 280 || window.innerWidth <= 800;
@@ -47,23 +53,46 @@
     resizer.setAttribute('aria-valuemin', 280);
     resizer.setAttribute('aria-valuemax', Math.max(280, Math.min(640, available)));
   }
-  function resize(value) {
-    width = Math.max(280, Math.min(640, body.clientWidth - mainReserve, value));
-    layout();
+  function scheduleLayout() {
+    if (layoutFrame !== null) return;
+    layoutFrame = raf(layout);
+  }
+  function persistWidth() {
+    if (widthStoreTimer !== null) {
+      clearTimeout(widthStoreTimer);
+      widthStoreTimer = null;
+    }
     store('width', width);
   }
-  resizer.onpointerdown = e => { if (e.button === 0) resizer.setPointerCapture(e.pointerId); };
-  resizer.onpointermove = e => {
-    if (resizer.hasPointerCapture(e.pointerId)) resize(body.getBoundingClientRect().right - e.clientX);
+  function resize(value) {
+    width = Math.max(280, Math.min(640, body.clientWidth - mainReserve, value));
+    scheduleLayout();
+    if (widthStoreTimer !== null) clearTimeout(widthStoreTimer);
+    widthStoreTimer = setTimeout(() => {
+      widthStoreTimer = null;
+      store('width', width);
+    }, 160);
+  }
+  let dragRight = 0;
+  resizer.onpointerdown = e => {
+    if (e.button !== 0) return;
+    dragRight = body.getBoundingClientRect().right;
+    resizer.setPointerCapture(e.pointerId);
   };
+  resizer.onpointermove = e => {
+    if (resizer.hasPointerCapture(e.pointerId)) resize(dragRight - e.clientX);
+  };
+  resizer.onpointerup = () => persistWidth();
+  resizer.onpointercancel = () => persistWidth();
   resizer.onkeydown = e => {
     if (['ArrowLeft', 'ArrowRight'].includes(e.key)) {
       e.preventDefault();
       resize(panel.offsetWidth + (e.key === 'ArrowLeft' ? 16 : -16));
+      persistWidth();
     }
   };
-  if (window.ResizeObserver) new ResizeObserver(layout).observe(body);
-  else window.addEventListener('resize', layout);
+  if (window.ResizeObserver) new ResizeObserver(scheduleLayout).observe(body);
+  else window.addEventListener('resize', scheduleLayout);
 
   function hint(text = '') {
     $('Hint').textContent = text;
@@ -189,6 +218,7 @@
     if (active === 'chat') {
       $('Messages').replaceChildren();
       $('Pending').replaceChildren();
+      $('Pending')._baPendingSignature = null;
       $('RunStatus').textContent = '';
       $('Send').disabled = true;
       $('Stop').hidden = true;
@@ -228,11 +258,21 @@
       $('Prompt').value = '';
       $('Messages').replaceChildren();
       $('Pending').replaceChildren();
+      $('Pending')._baPendingSignature = null;
       $('RunStatus').textContent = '';
     }
     tabs.delete(active);
     if (tabs.size) open([...tabs].at(-1));
     else close();
+  }
+  let capabilityOwner = null;
+  let capabilitySignature = '[]';
+  function capabilitiesKey(target) {
+    const list = target?.capabilities;
+    if (list === capabilityOwner) return capabilitySignature;
+    capabilityOwner = list;
+    capabilitySignature = JSON.stringify(Array.isArray(list) ? list : []);
+    return capabilitySignature;
   }
   function sync(owner, connectorInfo, context, local, switching = false) {
     page = owner;
@@ -252,8 +292,10 @@
       ? connectorInfo
       : null;
     const online = visible ? activeConnector : null;
-    const next = online && JSON.stringify([online.id, context?.threadId, context?.daemonSessionId, context?.workspaceId]);
-    if (key === next && JSON.stringify(connector?.capabilities) === JSON.stringify(online?.capabilities)) return;
+    const next = online
+      ? `${online.id}\u0000${online.online !== false}\u0000${context?.threadId || ''}\u0000${context?.daemonSessionId || ''}\u0000${context?.workspaceId || ''}`
+      : null;
+    if (key === next && capabilitiesKey(connector) === capabilitiesKey(online)) return;
     // Missing session context is not a connector disconnect and must never
     // surface the offline banner.
     const disconnected = !!connector && visible
@@ -275,6 +317,7 @@
     directory = file?.path.split('/').slice(0, -1).join('/') || '';
     process = null;
     for (const name of ['Entries', 'Filename', 'Path', 'Processes', 'Output', 'Status', 'ArtifactList', 'Messages', 'Pending', 'RunStatus', 'Shell']) $(name).replaceChildren();
+    $('Pending')._baPendingSignature = null;
     $('Contents').value = '';
     $('Prompt').value = '';
     $('RunStatus').textContent = '';
@@ -289,7 +332,14 @@
     $('Kill').hidden = true;
     if (online && expanded && (context || !body.classList.contains('ba-rp-drawer'))) open();
   }
-  new MutationObserver(() => page?.syncRightPanel()).observe(root, { attributes: true, attributeFilter: ['class'] });
+  let syncFrame = null;
+  new MutationObserver(() => {
+    if (syncFrame !== null) return;
+    syncFrame = raf(() => {
+      syncFrame = null;
+      page?.syncRightPanel();
+    });
+  }).observe(root, { attributes: true, attributeFilter: ['class'] });
 
   // Files: preserve the read revision and the original line endings on save.
   function dirty() { return file && file.text !== file.original; }
@@ -442,7 +492,16 @@
 
   // Side chat owns its cursor, run, stream, pending set and reconnect timers.
   // Only the SSE decoder and CSRF plumbing are shared with the main transcript.
-  function sideMessage(v, role, text) {
+  function scrollSideEnd(v) {
+    if (view !== v) return;
+    const list = $('Messages');
+    if (list._scrollFrame != null) return;
+    list._scrollFrame = raf(() => {
+      list._scrollFrame = null;
+      if (view === v) list.scrollTop = list.scrollHeight;
+    });
+  }
+  function sideMessage(v, role, text, streaming = false) {
     if (view !== v) return null;
     const list = $('Messages');
     const empty = list.querySelector('.ba-rp-empty');
@@ -451,17 +510,23 @@
     node.dataset.role = role;
     if (role === 'assistant' && typeof page?.renderRich === 'function') {
       const md = document.createElement('div');
-      md.className = 'ba-markdown';
-      md.innerHTML = page.renderRich(text || '');
+      md.className = `ba-markdown${streaming ? ' ba-markdown--streaming' : ''}`;
+      if (streaming) {
+        md.textContent = text || '';
+      } else {
+        const rendered = page.renderRich(text || '');
+        md._renderedHtml = rendered;
+        md.innerHTML = rendered;
+      }
       node.append(md);
     } else {
       node.textContent = text || '';
     }
     list.append(node);
-    list.scrollTop = list.scrollHeight;
+    scrollSideEnd(v);
     return node;
   }
-  function setAssistantContent(v, node, text) {
+  function setAssistantContent(v, node, text, streaming = false) {
     if (view !== v || !node) return;
     if (typeof page?.renderRich === 'function') {
       let md = node.querySelector('.ba-markdown');
@@ -470,7 +535,20 @@
         md.className = 'ba-markdown';
         node.replaceChildren(md);
       }
-      md.innerHTML = page.renderRich(text || '');
+      if (streaming) {
+        // Streaming deltas arrive many times per second; keep the bubble as
+        // plain text until the completed message is rendered once as Markdown.
+        md.classList.add('ba-markdown--streaming');
+        if (md.textContent !== (text || '')) md.textContent = text || '';
+        md._renderedHtml = null;
+      } else {
+        md.classList.remove('ba-markdown--streaming');
+        const rendered = page.renderRich(text || '');
+        if (md._renderedHtml !== rendered) {
+          md._renderedHtml = rendered;
+          md.innerHTML = rendered;
+        }
+      }
     } else {
       node.textContent = text || '';
     }
@@ -508,6 +586,9 @@
   function renderSidePending(v) {
     if (view !== v) return;
     const host = $('Pending');
+    const signature = JSON.stringify([v.approvals || [], v.inputs || []]);
+    if (host._baPendingSignature === signature) return;
+    host._baPendingSignature = signature;
     host.replaceChildren();
     for (const item of v.approvals || []) host.append(sideApprovalCard(v, item));
     for (const item of v.inputs || []) host.append(sideInputCard(v, item));
@@ -725,24 +806,24 @@
       if (text !== v.echo) sideMessage(v, 'user', text);
       v.echo = v.answer = null;
     } else if (type === 'assistant.delta') {
-      v.answer ||= sideMessage(v, 'assistant', '');
+      v.answer ||= sideMessage(v, 'assistant', '', true);
       v.answerText = (v.answerText || '') + text;
-      setAssistantContent(v, v.answer, v.answerText);
-      $('Messages').scrollTop = $('Messages').scrollHeight;
+      setAssistantContent(v, v.answer, v.answerText, true);
+      scrollSideEnd(v);
     } else if (type === 'assistant.message.completed') {
       if (v.answer) {
-        setAssistantContent(v, v.answer, text);
+        setAssistantContent(v, v.answer, text, false);
       } else {
         const last = $('Messages').lastElementChild;
         if (last?.dataset.role === 'assistant' && last.textContent.trim() === text.trim()) {
-          setAssistantContent(v, last, text);
+          setAssistantContent(v, last, text, false);
         } else if (text.trim()) {
           sideMessage(v, 'assistant', text);
         }
       }
       v.answer = null;
       v.answerText = '';
-      $('Messages').scrollTop = $('Messages').scrollHeight;
+      scrollSideEnd(v);
     }
   }
   async function sideStream(v) {

@@ -317,7 +317,10 @@ async function testRightPanelTerminalAndSideChat() {
   const send = text => sseController.enqueue(new TextEncoder().encode(`data:${JSON.stringify(text)}\n\n`));
   send({ kind: 'run.event', sequence: 1, requestId: runBody.requestId, event: { type: 'assistant.delta', payload: { text: '好的' }, sequence: 1 } });
   await flush();
-  assert.match(get('baRpMessages').children[1].querySelector('.ba-markdown').innerHTML, /好的/);
+  // Streaming deltas stay as plain text in the bubble; Markdown is parsed once on completion.
+  const streamingBubble = get('baRpMessages').children[1].querySelector('.ba-markdown');
+  assert.match(streamingBubble.textContent, /好的/);
+  assert.ok(streamingBubble.classList.contains('ba-markdown--streaming'));
   send({ kind: 'run.event', sequence: 2, requestId: runBody.requestId, event: { type: 'assistant.message.completed', payload: { text: '好的，已完成' }, sequence: 2 } });
   send({ kind: 'run.status', status: 'succeeded', requestId: runBody.requestId });
   await flush();

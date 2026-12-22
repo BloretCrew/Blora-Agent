@@ -3389,9 +3389,10 @@
       }
       const messages = this.displayMessages();
       const blocks = this.messageBlocks(messages);
-      const windowState = watchLayout
-        ? (this._rowsForThreadWindow(thread, blocks) || this._threadWindow(thread, blocks))
-        : null;
+      // Keep long desktop transcripts bounded to a visible row/node window
+      // just like watch layout, so streaming only reconciles the tail instead
+      // of rebuilding every historical message on each event.
+      const windowState = this._rowsForThreadWindow(thread, blocks) || this._threadWindow(thread, blocks);
       const rows = windowState ? windowState.rows : this.messageRowsFromBlocks(blocks);
       if (windowState?.hasOlder) {
         rows.unshift(['thread:load-more', `<button type="button" class="ba-thread-history" data-thread-load-more>${t('加载更早的消息')}</button>`]);
@@ -3428,11 +3429,9 @@
         };
       })() : null;
       updateThread(thread, rows, this.streaming || messages.some(message => message._new));
-      if (thread._baThreadWindow) {
-        const renderedRows = rows.length;
-        const renderedNodes = thread.getElementsByTagName('*').length;
-        if (renderedRows !== windowState.windowRows) thread._baThreadWindow.windowRows = renderedRows;
-        thread._baThreadWindow.windowNodes = renderedNodes;
+      if (thread._baThreadWindow && windowState) {
+        if (rows.length !== windowState.windowRows) thread._baThreadWindow.windowRows = rows.length;
+        thread._baThreadWindow.windowNodes = windowState.windowNodes;
       }
       if (anchor) {
         const nextRow = options.preserveRow ? thread.querySelector(`[data-watch-row="${CSS.escape(options.preserveRow)}"]`) : null;
@@ -5316,6 +5315,10 @@
       this.localLastSseAt = 0;
       this.localTranscriptStartedAt = Date.now();
       this.localTranscriptTimer = setInterval(() => {
+        // While SSE is actively delivering events the polling fallback adds no
+        // information; only poll after a quiet period so a dropped stream is
+        // still reconciled without fetching the full transcript every tick.
+        if (this.localSawSse && Date.now() - (this.localLastSseAt || 0) < 4000) return;
         this.syncLocalTranscript(threadId, requestId).catch(() => {});
       }, 1500);
       this.localTranscriptTimer.unref?.();

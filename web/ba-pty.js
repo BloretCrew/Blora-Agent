@@ -59,11 +59,20 @@
         const fit = new window.FitAddon.FitAddon();
         term.loadAddon(fit);
         term.open(host);
-        const resize = () => {
+        let resizeFrame = null;
+        const applyResize = () => {
+          resizeFrame = null;
+          if (current !== job) return;
           const dimensions = fit.proposeDimensions();
           if (dimensions) term.resize(Math.max(20, Math.min(240, dimensions.cols)), Math.max(5, Math.min(100, dimensions.rows)));
         };
-        resize();
+        const resize = () => {
+          if (resizeFrame !== null) return;
+          resizeFrame = typeof requestAnimationFrame === 'function'
+            ? requestAnimationFrame(applyResize)
+            : setTimeout(applyResize, 16);
+        };
+        applyResize();
         const { terminalId } = await post(`${base}/open`, { cols: term.cols, rows: term.rows });
         if (current !== job) return;
         if (!terminalId || !/^[a-zA-Z0-9_-]+$/.test(terminalId)) throw new Error(t('终端标识无效'));
@@ -86,7 +95,7 @@
                 size = null;
                 await post(`${job.url}/resize`, next);
               } else {
-                const data = Array.from(pending).slice(0, 512).join('');
+                const data = Array.from(pending).slice(0, 1000).join('');
                 pending = pending.slice(data.length);
                 await post(`${job.url}/input`, { data });
               }
@@ -104,11 +113,45 @@
         job.observer.observe(host);
         term.options.disableStdin = false;
         term.focus();
+        // Batch terminal output frames into one write per animation frame so a
+        // busy command does not trigger a full xterm repaint for every SSE frame.
+        let pendingOutput = [];
+        let outputFrame = null;
+        const flushOutput = () => {
+          outputFrame = null;
+          if (current !== job || !pendingOutput.length) { pendingOutput = []; return; }
+          const chunks = pendingOutput;
+          pendingOutput = [];
+          let total = 0;
+          for (const raw of chunks) {
+            try { total += atob(raw).length; } catch (_) {}
+          }
+          const merged = new Uint8Array(total);
+          let offset = 0;
+          for (const raw of chunks) {
+            try {
+              const binary = atob(raw);
+              for (let i = 0; i < binary.length; i += 1) merged[offset++] = binary.charCodeAt(i);
+            } catch (_) {}
+          }
+          if (offset) term.write(offset === merged.length ? merged : merged.subarray(0, offset));
+        };
+        const queueOutput = data => {
+          pendingOutput.push(data);
+          if (outputFrame !== null) return;
+          outputFrame = typeof requestAnimationFrame === 'function'
+            ? requestAnimationFrame(flushOutput)
+            : setTimeout(flushOutput, 16);
+        };
         await page.readLocalEvents(response, options.signal, frame => {
           if (current !== job) return;
-          if (frame.kind === 'terminal.output') term.write(Uint8Array.from(atob(frame.data), c => c.charCodeAt(0)));
-          if (frame.kind === 'terminal.exit') finish(job, `${t('终端已退出')} ${frame.exitCode ?? ''}`);
+          if (frame.kind === 'terminal.output') queueOutput(frame.data);
+          if (frame.kind === 'terminal.exit') {
+            flushOutput();
+            finish(job, `${t('终端已退出')} ${frame.exitCode ?? ''}`);
+          }
         });
+        flushOutput();
         finish(job, t('终端连接已断开'));
       } catch (error) { finish(job, error.message); }
     };

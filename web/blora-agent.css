@@ -314,6 +314,22 @@
 .ba-connector-management .ba-connector-pairing { overflow-wrap: anywhere; min-width: 0; }
 
 .ba-thread > * { flex-shrink: 0; }
+#bloraAgentPage #baThread > .ba-thread-history {
+  align-self: center;
+  margin: 4px auto;
+  padding: 4px 12px;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--chat-muted, inherit);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+#bloraAgentPage #baThread > .ba-thread-history:hover {
+  color: inherit;
+  border-color: color-mix(in srgb, currentColor 35%, transparent);
+}
 .ba-markdown { min-width: 0; overflow-wrap: anywhere; overflow-x: auto; }
 .ba-markdown--streaming { white-space: pre-wrap; }
 .ba-markdown > :first-child { margin-block-start: 0; }

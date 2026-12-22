@@ -32,13 +32,37 @@
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {}
   }
 
-  function persistRuns() {
+  let runsPersistTimer = null;
+  function flushRuns() {
+    if (runsPersistTimer !== null) {
+      clearTimeout(runsPersistTimer);
+      runsPersistTimer = null;
+    }
     const sessions = {};
     for (const [sessionId, record] of state.latestRunBySession) sessions[sessionId] = record;
     const recoveries = {};
     for (const [sessionId, record] of state.recoveryBySession) recoveries[sessionId] = record;
     writeJson(RUNS_KEY, { sessions, recoveries });
   }
+  // High-frequency stream events update the same in-memory run mapping dozens
+  // of times per second. Keep terminal/recovery writes durable immediately and
+  // coalesce intermediate running updates into a short trailing write.
+  function persistRuns(immediate = false) {
+    if (immediate) {
+      flushRuns();
+      return;
+    }
+    if (runsPersistTimer !== null) return;
+    runsPersistTimer = setTimeout(() => {
+      runsPersistTimer = null;
+      flushRuns();
+    }, 200);
+  }
+  try {
+    window.addEventListener?.('pagehide', () => {
+      if (runsPersistTimer !== null) flushRuns();
+    }, { once: true });
+  } catch (_) {}
 
   function loadRuns() {
     const stored = readJson(RUNS_KEY, { sessions: {} });
@@ -98,7 +122,7 @@
     } else {
       state.recoveryBySession.set(sessionId, next);
     }
-    persistRuns();
+    persistRuns(true);
   }
 
   function clearRecovery(sessionId, requestId = null) {
@@ -106,7 +130,7 @@
     if (!current) return;
     if (requestId && current.requestId !== requestId) return;
     state.recoveryBySession.delete(sessionId);
-    persistRuns();
+    persistRuns(true);
   }
 
   function validReplacementId(value) {
@@ -157,10 +181,24 @@
     const confirmedReplacementRun = !!next.requestId && next.requestId === confirmedReplacement;
     const allowReplace = options.replace === true || next.status === 'running' || confirmedReplacementRun;
     if (previous && previous.requestId && next.requestId && !sameRun && !allowReplace) return;
-    state.latestRunBySession.set(sessionId, { ...(previous || {}), ...next });
+    const merged = { ...(previous || {}), ...next };
     if (next.runId && next.requestId) state.runRequestByRun.set(next.runId, next.requestId);
     if (next.requestId && next.runId) state.runIdByRequest.set(next.requestId, next.runId);
-    persistRuns();
+    const unchanged = previous
+      && previous.requestId === merged.requestId
+      && previous.runId === merged.runId
+      && previous.status === merged.status
+      && previous.reviewedAt === merged.reviewedAt
+      && previous.replacementRequestId === merged.replacementRequestId;
+    state.latestRunBySession.set(sessionId, merged);
+    if (unchanged) {
+      // Streaming deltas keep reporting the same running mapping; avoid an
+      // unnecessary trailing localStorage write when nothing changed.
+      if (options.replace === true) persistRuns(true);
+      return;
+    }
+    const terminal = ['succeeded', 'failed', 'cancelled', 'interrupted', 'unknown'].includes(next.status);
+    persistRuns(terminal || options.replace === true);
   }
 
   function rememberRunMapping(sessionId, requestId, runId, status, options = {}) {
@@ -526,7 +564,7 @@
     } else if (remembered.requestId) {
       clearRecovery(sessionId);
       state.latestRunBySession.delete(sessionId);
-      persistRuns();
+      persistRuns(true);
       recovery = null;
     }
     const latestRun = requestId && status ? {
@@ -1134,11 +1172,19 @@
   async function normalizeServerEvent(sessionId, envelope) {
     if (!envelope || typeof envelope !== 'object') return null;
     const sequence = Number(envelope.sequence || 0);
-    const type = String(envelope.type || envelope.event_type || '');
+    const canonical = envelope.canonical && typeof envelope.canonical === 'object'
+      ? envelope.canonical
+      : null;
+    const type = String(canonical?.type || canonical?.event_type || envelope.type || envelope.event_type || '');
     if (!type || type === 'snapshot' || type === 'heartbeat') return null;
-    let resolvedEnvelope = envelope;
-    let payload = envelope.payload;
-    if ((payload == null || envelope.run_id == null) && NEEDS_PAYLOAD.has(type)) {
+    let resolvedEnvelope = canonical || envelope;
+    let payload = canonical ? (canonical.payload ?? envelope.payload) : envelope.payload;
+    // The stream can be requested with canonical envelopes, which already
+    // include the full payload and run id. Only fall back to a history lookup
+    // for older/partial frames so streaming does not issue one HTTP request per
+    // event.
+    if ((payload == null || resolvedEnvelope.run_id == null || envelope.run_id == null)
+      && NEEDS_PAYLOAD.has(type) && !canonical) {
       const historyEvent = await fetchHistoryPayload(sessionId, sequence);
       if (historyEvent) {
         resolvedEnvelope = historyEvent;
@@ -1226,7 +1272,7 @@
     }
     (async () => {
       try {
-        const response = await nativeFetch(`/api/sessions/${encodeURIComponent(sessionId)}/events?after=${encodeURIComponent(after)}`, {
+        const response = await nativeFetch(`/api/sessions/${encodeURIComponent(sessionId)}/events?after=${encodeURIComponent(after)}&canonical=true`, {
           credentials: 'same-origin',
           headers: { Accept: 'text/event-stream' },
           signal: upstreamAbort.signal,

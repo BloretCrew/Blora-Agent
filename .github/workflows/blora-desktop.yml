@@ -13,6 +13,8 @@ on:
       - 'web/index.html'
       - 'web/blora-agent.css'
       - 'web/ba-right-panel.js'
+      - 'web/ba-pty.js'
+      - 'web/blora-agent-watch.js'
       - 'web/blora-local-adapter.js'
   push:
     branches: [main]
@@ -27,6 +29,8 @@ on:
       - 'web/index.html'
       - 'web/blora-agent.css'
       - 'web/ba-right-panel.js'
+      - 'web/ba-pty.js'
+      - 'web/blora-agent-watch.js'
       - 'web/blora-local-adapter.js'
   workflow_dispatch:
 
@@ -62,6 +66,7 @@ jobs:
           node scripts/test-blora-web-stage1.js
           node scripts/test-blora-web-stage2.js
           node scripts/test-blora-desktop-stage3.js
+          node scripts/test-blora-web-stage4.js
 
   test:
     name: Desktop (${{ matrix.os }})
