@@ -7,6 +7,9 @@ use crate::{add_provider, crewrouter, view};
 
 pub(super) struct ProviderDrain {
     pub saved: Option<blora_catalog::SavedProvider>,
+    /// CrewRouter model connection finished; close the wizard and show this
+    /// summary in the connection center.
+    pub model_connected: Option<String>,
     pub changed: bool,
     /// Status-bar message from the OAuth login / connector enrollment.
     pub status: Option<String>,
@@ -55,15 +58,20 @@ impl ProviderJobs {
             .oauth
             .drain(add_dialog.as_deref_mut(), self.daemon.as_ref());
         changed |= oauth.changed;
+        let mut model_connected = oauth.notice.clone();
         if let Some(connection) = oauth.connection {
             self.models.load_library(connection, scope);
             changed = true;
         }
         let connect = self.connect.drain(add_dialog);
         changed |= connect.changed;
+        if let Some(message) = connect.connected {
+            model_connected = Some(message);
+        }
         changed |= self.models.drain(provider_dialog) > 0;
         ProviderDrain {
             saved: connect.saved,
+            model_connected,
             changed,
             status: oauth.notice,
         }
@@ -86,7 +94,7 @@ impl ProviderJobs {
     pub(super) fn handle_add_key<'scope>(
         &mut self,
         dialog: &mut view::AddProviderDialog,
-        key: crossterm::event::KeyCode,
+        key: crossterm::event::KeyEvent,
         scope: &'scope Scope<'scope, '_>,
     ) -> add_provider::KeyOutcome {
         add_provider::handle_key(

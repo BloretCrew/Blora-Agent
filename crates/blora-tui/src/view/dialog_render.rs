@@ -1301,7 +1301,11 @@ pub fn render_add_provider_dialog(
     }
     // Validation and I/O failures can be long; give them two wrapped rows
     // instead of clipping the reason the user needs to act on.
-    let hint_height = if dialog.error.is_some() { 3 } else { 1 };
+    let hint_height = if dialog.error.is_some() || dialog.notice.is_some() {
+        3
+    } else {
+        1
+    };
     let [_, body, actions_row, hint_row] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -1693,6 +1697,13 @@ pub fn render_add_provider_dialog(
             Paragraph::new(err.clone())
                 .wrap(ratatui::widgets::Wrap { trim: true })
                 .style(theme.base().fg(theme.rust)),
+            hint_row,
+        );
+    } else if let Some(notice) = &dialog.notice {
+        frame.render_widget(
+            Paragraph::new(notice.clone())
+                .wrap(ratatui::widgets::Wrap { trim: true })
+                .style(theme.base().fg(theme.sage)),
             hint_row,
         );
     } else if dialog.loading && dialog.step != AddProviderStep::Catalog {

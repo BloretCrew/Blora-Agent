@@ -278,6 +278,14 @@ pub(super) struct WheelDialogs<'a> {
     pub question: Option<&'a mut question::QuestionForm>,
     pub tool: Option<&'a mut view::ToolDialog>,
     pub tool_detail: Option<&'a mut view::ToolDetailDialog>,
+    pub project: Option<&'a mut view::ProjectPicker>,
+    pub project_rows: usize,
+    pub settings: Option<&'a mut view::SettingsDialog>,
+    pub theme: Option<&'a mut view::ThemeDialog>,
+    pub provider: Option<&'a mut view::ProviderDialog>,
+    pub add_provider: Option<&'a mut view::AddProviderDialog>,
+    pub connect: Option<&'a mut view::ConnectDialog>,
+    pub mode: Option<&'a mut view::ModeMenu>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -392,6 +400,57 @@ impl WheelDialogs<'_> {
                     shift(&mut dialog.scroll);
                 }
             }
+            DialogId::Project => {
+                if let Some(picker) = self.project.filter(|picker| !picker.minimized) {
+                    picker.move_selection(!up, self.project_rows);
+                }
+            }
+            DialogId::Settings => {
+                if let Some(dialog) = self.settings.filter(|dialog| !dialog.minimized) {
+                    dialog.daemon_confirm = None;
+                    let count = if dialog.page == crate::web_settings::PAGE {
+                        crate::web_settings::RELOAD + 1
+                    } else {
+                        crate::settings::settings_page_len(dialog.page)
+                    };
+                    dialog.move_selection(!up, count);
+                }
+            }
+            DialogId::Theme => {
+                if let Some(dialog) = self.theme.filter(|dialog| !dialog.minimized) {
+                    dialog.move_selection(!up);
+                }
+            }
+            DialogId::Provider => {
+                if let Some(dialog) = self.provider.filter(|dialog| !dialog.minimized)
+                    && dialog.confirmation.is_none()
+                {
+                    if dialog.is_crewrouter() {
+                        dialog.move_crew_selection(!up);
+                    } else {
+                        dialog.move_selection(!up);
+                    }
+                }
+            }
+            DialogId::AddProvider => {
+                if let Some(dialog) = self.add_provider.filter(|dialog| {
+                    !dialog.minimized && dialog.step == view::AddProviderStep::Catalog
+                }) {
+                    dialog.move_catalog_selection(!up);
+                }
+            }
+            DialogId::Connect => {
+                if let Some(dialog) = self.connect.filter(|dialog| {
+                    !dialog.minimized && dialog.step == view::ConnectWizardStep::Overview
+                }) {
+                    dialog.move_selection(!up);
+                }
+            }
+            DialogId::Mode => {
+                if let Some(menu) = self.mode.filter(|menu| !menu.minimized) {
+                    menu.move_selection(!up);
+                }
+            }
             _ => {}
         }
     }
@@ -413,7 +472,7 @@ pub(super) fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>)
         (Some(DialogId::Project), Some(Hit::ProjectPickerRow(_)))
             | (
                 Some(DialogId::Folder),
-                Some(Hit::FolderPickerRow(_) | Hit::FolderPickerOpen)
+                Some(Hit::FolderPickerRow(_) | Hit::FolderPickerPath | Hit::FolderPickerOpen)
             )
             | (Some(DialogId::Session), Some(Hit::SessionPickerRow(_)))
             | (Some(DialogId::Session), Some(Hit::SessionSearch))
@@ -590,7 +649,9 @@ pub(super) struct PasteTargets<'a> {
     pub(super) session_picker: Option<&'a mut view::SessionPicker>,
     pub(super) question: Option<&'a mut question::QuestionForm>,
     pub(super) add_provider: Option<&'a mut view::AddProviderDialog>,
+    pub(super) connect: Option<&'a mut view::ConnectDialog>,
     pub(super) git: Option<&'a mut view::GitDialog>,
+    pub(super) folder: Option<&'a mut view::FolderPicker>,
 }
 
 pub(super) fn route_paste(
@@ -629,6 +690,18 @@ pub(super) fn route_paste(
         Some(DialogId::AddProvider) => {
             if let Some(dialog) = targets.add_provider {
                 crate::add_provider::paste_text(dialog, text);
+            }
+        }
+        Some(DialogId::Connect) => {
+            if let Some(dialog) = targets.connect
+                && !dialog.minimized
+            {
+                crate::connect_wizard::paste_text(dialog, text);
+            }
+        }
+        Some(DialogId::Folder) => {
+            if let Some(picker) = targets.folder {
+                crate::project_picker::paste_into_folder_picker(picker, text);
             }
         }
         _ => {}
@@ -1418,6 +1491,7 @@ mod tests {
             custom_base: String::new(),
             api_key: String::new(),
             auth_mode: view::CrewAuthMode::Choose,
+            entered_at_auth: false,
             cancel_token: None,
             device_code: None,
             oauth_waiting: false,
@@ -1425,6 +1499,7 @@ mod tests {
             preview_models: Vec::new(),
             resolved_base: String::new(),
             error: None,
+            notice: None,
             loading: false,
             fullscreen: false,
             minimized: false,
@@ -1448,7 +1523,9 @@ mod tests {
                     session_picker: None,
                     question: None,
                     add_provider: provider,
+                    connect: None,
                     git: None,
+                    folder: None,
                 },
                 &coordinator,
                 &[],
@@ -1517,7 +1594,9 @@ mod tests {
                 session_picker: None,
                 question: None,
                 add_provider: None,
+                connect: None,
                 git: None,
+                folder: None,
             },
             &coordinator,
             &[],
@@ -1536,7 +1615,9 @@ mod tests {
                 session_picker: None,
                 question: None,
                 add_provider: None,
+                connect: None,
                 git: None,
+                folder: None,
             },
             &coordinator,
             &[],
@@ -1555,7 +1636,9 @@ mod tests {
                 session_picker: None,
                 question: None,
                 add_provider: None,
+                connect: None,
                 git: None,
+                folder: None,
             },
             &coordinator,
             &[],

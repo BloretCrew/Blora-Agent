@@ -28,6 +28,63 @@ pub(super) enum PointerOutcome {
     Quit,
 }
 
+/// Apply a follow-up requested by the connection center on the local TUI
+/// pointer path (the keyboard path has its own copy in `main_keyboard`).
+fn apply_connect_outcome(context: &mut PointerContext<'_, '_, '_>) {
+    let Some(outcome) = context
+        .connect_dialog
+        .as_mut()
+        .and_then(|dialog| dialog.outcome.take())
+    else {
+        return;
+    };
+    match outcome {
+        view::ConnectOutcome::OpenModelSetup { browse } => {
+            context
+                .dialog_stack
+                .activate(crate::dialogs::DialogId::Connect);
+            if browse {
+                context
+                    .dialog_stack
+                    .activate(crate::dialogs::DialogId::Provider);
+                *context.provider_dialog = Some(provider_dialog::open_provider_dialog(
+                    "crewrouter",
+                    context.settings_values.model,
+                    context.dialogue.logged_in,
+                ));
+                if let Some(dialog) = context.provider_dialog.as_mut() {
+                    context.provider_jobs.ensure_library(dialog, context.scope);
+                }
+            } else {
+                let server = context
+                    .connect_dialog
+                    .as_ref()
+                    .map(|dialog| dialog.server_input.clone())
+                    .unwrap_or_default();
+                context
+                    .dialog_stack
+                    .activate(crate::dialogs::DialogId::AddProvider);
+                *context.add_provider_dialog =
+                    Some(add_provider::open_crewrouter_api_key_dialog(&server));
+            }
+        }
+        view::ConnectOutcome::Login { server } => {
+            context
+                .dialog_stack
+                .activate(crate::dialogs::DialogId::Connect);
+            context
+                .dialog_stack
+                .activate(crate::dialogs::DialogId::AddProvider);
+            let mut dialog = add_provider::open_crewrouter_login_dialog(&server);
+            context
+                .provider_jobs
+                .start_oauth(&mut dialog, context.scope);
+            *context.add_provider_dialog = Some(dialog);
+            *context.status = "正在启动 CrewRouter OAuth 登录…".to_owned();
+        }
+    }
+}
+
 /// Application state borrowed for one left-button transaction.
 pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub runtime: &'scope Runtime,
@@ -107,7 +164,7 @@ pub(super) struct PointerSettings<'a> {
     pub local_backend: bool,
 }
 
-pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
+pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcome {
     let top_dialog = context.dialog_stack.top();
     if !input_routing::pointer_hit_allowed(
         context.sidebar.drawer(),
@@ -251,6 +308,7 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
         context.status,
         None,
     ) {
+        apply_connect_outcome(&mut context);
         return PointerOutcome::Consumed;
     }
     if input_routing::dispatch_tool_detail_pointer(
@@ -587,6 +645,14 @@ pub(super) fn dispatch(context: PointerContext<'_, '_, '_>) -> PointerOutcome {
                     Some(&workspace_preference),
                 );
                 *context.add_provider_dialog = None;
+            }
+            add_provider::KeyOutcome::ModelConnected(message) => {
+                *context.add_provider_dialog = None;
+                crate::connect_wizard::refresh_model_half(context.connect_dialog);
+                if let Some(dialog) = context.connect_dialog.as_mut() {
+                    dialog.notice = Some(message.clone());
+                }
+                *context.status = message;
             }
         }
         return PointerOutcome::Consumed;

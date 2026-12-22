@@ -14,6 +14,8 @@ use blora_types::{BloraError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod connector_config;
+
 mod device_oauth;
 pub use device_oauth::{
     ConnectorEnrollment, DEFAULT_SCOPE, DeviceCode, PollResult as DevicePoll, enroll_connector,

@@ -27,6 +27,9 @@ pub struct AddProviderDialog {
     pub custom_base: String,
     pub api_key: String,
     pub auth_mode: CrewAuthMode,
+    /// Opened straight on the auth step from the connection center; Esc
+    /// returns there instead of walking back through the address step.
+    pub entered_at_auth: bool,
     pub cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub device_code: Option<blora_crewrouter::DeviceCode>,
     pub oauth_waiting: bool,
@@ -34,6 +37,7 @@ pub struct AddProviderDialog {
     pub preview_models: Vec<blora_catalog::CatalogModel>,
     pub resolved_base: String,
     pub error: Option<String>,
+    pub notice: Option<String>,
     pub loading: bool,
     pub fullscreen: bool,
     pub minimized: bool,
@@ -145,6 +149,7 @@ mod tests {
             custom_base: String::new(),
             api_key: String::new(),
             auth_mode: CrewAuthMode::Choose,
+            entered_at_auth: false,
             cancel_token: None,
             device_code: None,
             oauth_waiting: false,
@@ -152,6 +157,7 @@ mod tests {
             preview_models: Vec::new(),
             resolved_base: String::new(),
             error: None,
+            notice: None,
             loading: false,
             fullscreen: false,
             minimized: false,

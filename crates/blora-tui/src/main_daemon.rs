@@ -2158,28 +2158,47 @@ fn apply_connect_outcome(dialogs: &mut DaemonDialogTargets<'_, '_, '_>) {
                     dialogs.provider_jobs.ensure_library(dialog, dialogs.scope);
                 }
             } else {
+                let server = dialogs
+                    .connect_dialog
+                    .as_ref()
+                    .map(|dialog| dialog.server_input.clone())
+                    .unwrap_or_default();
                 dialogs
                     .dialog_stack
                     .activate(crate::dialogs::DialogId::AddProvider);
-                *dialogs.add_dialog = Some(crate::add_provider::open_crewrouter_setup_dialog());
+                *dialogs.add_dialog =
+                    Some(crate::add_provider::open_crewrouter_api_key_dialog(&server));
             }
         }
-        crate::view::ConnectOutcome::Login => {
+        crate::view::ConnectOutcome::Login { server } => {
             dialogs
                 .dialog_stack
                 .activate(crate::dialogs::DialogId::Connect);
             dialogs
                 .dialog_stack
                 .activate(crate::dialogs::DialogId::AddProvider);
-            let mut dialog = crate::add_provider::open_crewrouter_setup_dialog();
-            dialog.step = crate::view::AddProviderStep::ApiKey;
-            dialog.auth_mode = crate::view::CrewAuthMode::OAuthDevice;
+            let mut dialog = crate::add_provider::open_crewrouter_login_dialog(&server);
             dialogs
                 .provider_jobs
                 .start_oauth(&mut dialog, dialogs.scope);
             *dialogs.add_dialog = Some(dialog);
         }
     }
+}
+
+/// CrewRouter model connection was stored: close the wizard, refresh the
+/// connection center's model half, and show the summary. Session routing is
+/// intentionally left unchanged.
+fn finish_model_connect(
+    dialogs: &mut DaemonDialogTargets<'_, '_, '_>,
+    message: String,
+    status: &mut String,
+) {
+    crate::connect_wizard::refresh_model_half(dialogs.connect_dialog);
+    if let Some(connect) = dialogs.connect_dialog.as_mut() {
+        connect.notice = Some(message.clone());
+    }
+    *status = message;
 }
 
 #[derive(Default)]
@@ -3091,8 +3110,13 @@ impl Ui {
                 }
                 _ => None,
             };
-            let key_for_dialog = match &event {
-                Event::Key(key) if key.kind == KeyEventKind::Press => Some(key.code),
+            let key_event_for_dialog = match &event {
+                Event::Key(key) if key.kind == KeyEventKind::Press => Some(*key),
+                _ => None,
+            };
+            let key_for_dialog = key_event_for_dialog.map(|key| key.code);
+            let paste_for_dialog = match &event {
+                Event::Paste(text) => Some(text.as_str()),
                 _ => None,
             };
             if let Some(Hit::TrafficClose) = hit_for_dialog {
@@ -3116,18 +3140,10 @@ impl Ui {
                         return;
                     }
                     Some(crate::dialogs::DialogId::Connect) => {
-                        if !crate::connect_wizard::dispatch_key(
-                            dialogs.top_dialog,
-                            dialogs.connect_dialog,
-                            crossterm::event::KeyEvent::new(
-                                crossterm::event::KeyCode::Esc,
-                                crossterm::event::KeyModifiers::NONE,
-                            ),
-                            status,
-                            Some(&daemon.client),
-                        ) {
-                            *dialogs.connect_dialog = None;
-                        }
+                        // The red close button closes the connection center
+                        // outright; step-level Esc presses stay in the dialog.
+                        *dialogs.connect_dialog = None;
+                        *status = "已关闭 CrewRouter 连接".to_owned();
                         return;
                     }
                     Some(crate::dialogs::DialogId::Permission) => {
@@ -3156,10 +3172,18 @@ impl Ui {
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::AddProvider)
                 && let Some(dialog) = dialogs.add_dialog.as_mut()
             {
-                if let Some(code) = key_for_dialog {
+                if let Some(key) = key_event_for_dialog {
+                    if key.code == KeyCode::Char('v')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        if let Some(text) = crate::read_clipboard_text() {
+                            crate::add_provider::paste_text(dialog, &text);
+                        }
+                        return;
+                    }
                     match dialogs
                         .provider_jobs
-                        .handle_add_key(dialog, code, dialogs.scope)
+                        .handle_add_key(dialog, key, dialogs.scope)
                     {
                         crate::add_provider::KeyOutcome::Stay => {}
                         crate::add_provider::KeyOutcome::Close => *dialogs.add_dialog = None,
@@ -3194,7 +3218,15 @@ impl Ui {
                                 );
                             }
                         }
+                        crate::add_provider::KeyOutcome::ModelConnected(message) => {
+                            *dialogs.add_dialog = None;
+                            finish_model_connect(&mut dialogs, message, status);
+                        }
                     }
+                    return;
+                }
+                if let Some(text) = paste_for_dialog {
+                    crate::add_provider::paste_text(dialog, text);
                     return;
                 }
                 if let Some(crate::view::Hit::AddProviderAction(action)) = hit_for_dialog {
@@ -3234,6 +3266,10 @@ impl Ui {
                                     status,
                                 );
                             }
+                        }
+                        crate::add_provider::KeyOutcome::ModelConnected(message) => {
+                            *dialogs.add_dialog = None;
+                            finish_model_connect(&mut dialogs, message, status);
                         }
                     }
                     return;
@@ -3678,17 +3714,76 @@ impl Ui {
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Connect)
                 && dialogs.connect_dialog.is_some()
             {
-                if let Some(code) = key_for_dialog
-                    && crate::connect_wizard::dispatch_key(
+                // A minimized window only restores on Enter; Esc still closes
+                // like other dialogs, other keys and paste are swallowed.
+                if dialogs
+                    .connect_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.minimized)
+                {
+                    if let Some(key) = key_event_for_dialog {
+                        if key.code == KeyCode::Enter {
+                            if let Some(dialog) = dialogs.connect_dialog.as_mut() {
+                                dialog.minimized = false;
+                            }
+                            return;
+                        }
+                        if key.code != KeyCode::Esc {
+                            return;
+                        }
+                    }
+                    if paste_for_dialog.is_some() {
+                        return;
+                    }
+                }
+                if let Some(key) = key_event_for_dialog {
+                    if key.code == KeyCode::Char('v')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        if let Some(text) = crate::read_clipboard_text() {
+                            crate::connect_wizard::paste_text_slot(dialogs.connect_dialog, &text);
+                        }
+                        return;
+                    }
+                    if crate::connect_wizard::dispatch_key(
                         dialogs.top_dialog,
                         dialogs.connect_dialog,
-                        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
+                        key,
                         status,
                         Some(&daemon.client),
-                    )
-                {
-                    apply_connect_outcome(&mut dialogs);
+                    ) {
+                        apply_connect_outcome(&mut dialogs);
+                        return;
+                    }
+                }
+                if let Some(text) = paste_for_dialog {
+                    crate::connect_wizard::paste_text_slot(dialogs.connect_dialog, text);
                     return;
+                }
+                if let Some(hit) = hit_for_dialog.as_ref() {
+                    match hit {
+                        Hit::TrafficMinimize => {
+                            if let Some(dialog) = dialogs.connect_dialog.as_mut() {
+                                crate::traffic_controls::apply_window_action(
+                                    crate::traffic_controls::WindowAction::Minimize,
+                                    &mut dialog.minimized,
+                                    &mut dialog.fullscreen,
+                                );
+                            }
+                            return;
+                        }
+                        Hit::TrafficOpenBrowser => {
+                            if let Some(dialog) = dialogs.connect_dialog.as_mut() {
+                                crate::traffic_controls::apply_window_action(
+                                    crate::traffic_controls::WindowAction::ToggleFullscreen,
+                                    &mut dialog.minimized,
+                                    &mut dialog.fullscreen,
+                                );
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
                 if crate::connect_wizard::dispatch_pointer(
                     dialogs.top_dialog,
@@ -3806,38 +3901,70 @@ impl Ui {
                 && dialogs.folder_picker.is_some()
             {
                 let mut result = crate::project_picker::FolderResult::Ignore;
-                if let Some(code) = key_for_dialog {
-                    result =
-                        crate::project_picker::FolderInput::Key(code).apply(dialogs.folder_picker);
-                } else if let Some(hit) = hit_for_dialog.as_ref() {
-                    match hit {
-                        Hit::TrafficMinimize => {
-                            if let Some(picker) = dialogs.folder_picker.as_mut() {
-                                crate::traffic_controls::apply_window_action(
-                                    crate::traffic_controls::WindowAction::Minimize,
-                                    &mut picker.minimized,
-                                    &mut picker.fullscreen,
-                                );
+                let mut consumed = key_for_dialog.is_some() || hit_for_dialog.is_some();
+                match &event {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        {
+                            if key.code == KeyCode::Char('v')
+                                && key.modifiers.contains(KeyModifiers::CONTROL)
+                                && let Some(text) = crate::read_clipboard_text()
+                                && let Some(picker) = dialogs.folder_picker.as_mut()
+                            {
+                                crate::project_picker::paste_into_folder_picker(picker, &text);
                             }
-                        }
-                        Hit::TrafficOpenBrowser => {
-                            if let Some(picker) = dialogs.folder_picker.as_mut() {
-                                crate::traffic_controls::apply_window_action(
-                                    crate::traffic_controls::WindowAction::ToggleFullscreen,
-                                    &mut picker.minimized,
-                                    &mut picker.fullscreen,
-                                );
-                            }
-                        }
-                        Hit::FolderPickerRow(row) => {
-                            let _ = crate::project_picker::FolderInput::Row(*row)
+                        } else {
+                            result = crate::project_picker::FolderInput::Key(key.code)
                                 .apply(dialogs.folder_picker);
                         }
-                        Hit::FolderPickerOpen => {
-                            result = crate::project_picker::FolderInput::Open
-                                .apply(dialogs.folder_picker);
+                    }
+                    Event::Paste(text) => {
+                        consumed = true;
+                        if let Some(picker) = dialogs.folder_picker.as_mut() {
+                            crate::project_picker::paste_into_folder_picker(picker, text);
                         }
-                        _ => {}
+                    }
+                    _ => {
+                        if let Some(hit) = hit_for_dialog.as_ref() {
+                            match hit {
+                                Hit::TrafficMinimize => {
+                                    if let Some(picker) = dialogs.folder_picker.as_mut() {
+                                        crate::traffic_controls::apply_window_action(
+                                            crate::traffic_controls::WindowAction::Minimize,
+                                            &mut picker.minimized,
+                                            &mut picker.fullscreen,
+                                        );
+                                    }
+                                }
+                                Hit::TrafficOpenBrowser => {
+                                    if let Some(picker) = dialogs.folder_picker.as_mut() {
+                                        crate::traffic_controls::apply_window_action(
+                                            crate::traffic_controls::WindowAction::ToggleFullscreen,
+                                            &mut picker.minimized,
+                                            &mut picker.fullscreen,
+                                        );
+                                    }
+                                }
+                                Hit::FolderPickerRow(row) => {
+                                    let _ = crate::project_picker::FolderInput::Row(*row)
+                                        .apply(dialogs.folder_picker);
+                                }
+                                Hit::FolderPickerPath => {
+                                    if let Some(picker) = dialogs.folder_picker.as_mut()
+                                        && !picker.editing_path
+                                    {
+                                        picker.begin_path_edit();
+                                    }
+                                }
+                                Hit::FolderPickerOpen => {
+                                    result = crate::project_picker::FolderInput::Open
+                                        .apply(dialogs.folder_picker);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 if let crate::project_picker::FolderResult::Open(path) = result {
@@ -3856,7 +3983,7 @@ impl Ui {
                         None => *status = "项目路径不是有效的 UTF-8".into(),
                     }
                 }
-                if key_for_dialog.is_some() || hit_for_dialog.is_some() {
+                if consumed {
                     return;
                 }
             }
@@ -4113,17 +4240,55 @@ impl Ui {
                 return;
             }
         }
+        if let Event::Mouse(mouse) = &event
+            && matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            )
+        {
+            use crate::input_routing::{WheelAction, WheelDialogs, route_wheel};
+            let action = route_wheel(
+                dialogs.top_dialog,
+                hits,
+                *mouse,
+                sidebar,
+                WheelDialogs {
+                    session: picker.as_mut(),
+                    context: context.as_mut(),
+                    mcp: dialogs.mcp_dialog.as_mut(),
+                    harness: dialogs.harness_dialog.as_mut(),
+                    permission: dialogs.permission_dialog.as_mut(),
+                    git: git_dialog.as_mut(),
+                    folder: dialogs.folder_picker.as_mut(),
+                    question: question.as_mut(),
+                    tool: dialogs.tool_dialog.as_mut(),
+                    tool_detail: dialogs.tool_detail_dialog.as_mut(),
+                    project: dialogs.project_picker.as_mut(),
+                    project_rows: crate::project_picker::project_row_count(sessions),
+                    settings: dialogs.settings_dialog.as_mut(),
+                    theme: dialogs.theme_dialog.as_mut(),
+                    provider: dialogs.provider_dialog.as_mut(),
+                    add_provider: dialogs.add_dialog.as_mut(),
+                    connect: dialogs.connect_dialog.as_mut(),
+                    mode: menu.as_mut(),
+                },
+            );
+            match action {
+                WheelAction::Consumed => {}
+                WheelAction::Slash { up } => {
+                    let slash_hits = crate::slash::matches(input);
+                    crate::slash::scroll_selection(slash_selected, up, slash_hits.len());
+                }
+                WheelAction::Transcript(crate::interaction_state::ScrollAction::Nudge(delta)) => {
+                    *scroll = scroll.saturating_add_signed(delta);
+                }
+                WheelAction::Transcript(_) => {}
+            }
+            return;
+        }
         let hit = match &event {
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
                 hits.hit(mouse.column, mouse.row)
-            }
-            Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
-                *scroll = scroll.saturating_add(3);
-                return;
-            }
-            Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
-                *scroll = scroll.saturating_sub(3);
-                return;
             }
             _ => None,
         };
@@ -4994,7 +5159,9 @@ impl Ui {
                     None
                 }
                 _ => {
-                    if let Event::Paste(text) = &event {
+                    if let Event::Paste(text) = &event
+                        && dialogs.top_dialog.is_none()
+                    {
                         input.push_str(text);
                     }
                     None

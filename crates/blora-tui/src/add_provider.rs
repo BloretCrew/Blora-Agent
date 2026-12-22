@@ -11,8 +11,31 @@ use blora_types::SessionId;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
+#[cfg(test)]
 pub(super) fn open_crewrouter_setup_dialog() -> view::AddProviderDialog {
     crewrouter::open_connection_dialog()
+}
+
+/// Open the CrewRouter wizard with the server origin already chosen and jump
+/// straight to the login (OAuth device) step.
+pub(super) fn open_crewrouter_login_dialog(server: &str) -> view::AddProviderDialog {
+    let mut dialog = crewrouter::open_connection_dialog();
+    dialog.custom_base = crewrouter::normalize_base_input(server);
+    dialog.step = view::AddProviderStep::ApiKey;
+    dialog.auth_mode = view::CrewAuthMode::OAuthDevice;
+    dialog.entered_at_auth = true;
+    dialog
+}
+
+/// Open the CrewRouter wizard at the API key input, keeping the selected
+/// server origin.
+pub(super) fn open_crewrouter_api_key_dialog(server: &str) -> view::AddProviderDialog {
+    let mut dialog = crewrouter::open_connection_dialog();
+    dialog.custom_base = crewrouter::normalize_base_input(server);
+    dialog.step = view::AddProviderStep::ApiKey;
+    dialog.auth_mode = view::CrewAuthMode::ApiKey;
+    dialog.entered_at_auth = true;
+    dialog
 }
 
 fn open_add_provider_dialog() -> view::AddProviderDialog {
@@ -27,6 +50,7 @@ fn open_add_provider_dialog() -> view::AddProviderDialog {
         custom_base: String::new(),
         api_key: String::new(),
         auth_mode: view::CrewAuthMode::Choose,
+        entered_at_auth: false,
         cancel_token: None,
         device_code: None,
         oauth_waiting: false,
@@ -34,6 +58,7 @@ fn open_add_provider_dialog() -> view::AddProviderDialog {
         preview_models: Vec::new(),
         resolved_base: String::new(),
         error: None,
+        notice: None,
         loading: false,
         fullscreen: false,
         minimized: false,
@@ -208,6 +233,7 @@ impl OAuthPoll {
         dialog.oauth_waiting = true;
         dialog.loading = true;
         dialog.error = None;
+        dialog.notice = None;
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         dialog.cancel_token = Some(cancel.clone());
         self.generation = self.generation.wrapping_add(1);
@@ -281,6 +307,7 @@ impl OAuthPoll {
                     dialog.auth_mode = view::CrewAuthMode::Choose;
                     dialog.cancel_token = None;
                     let lower = error.to_ascii_lowercase();
+                    dialog.notice = None;
                     dialog.error = Some(
                         if error.contains("请先登录")
                             || lower.contains("401")
@@ -339,7 +366,8 @@ impl OAuthPoll {
                             }
                             dialog.oauth_waiting = false;
                             dialog.auth_mode = view::CrewAuthMode::Choose;
-                            dialog.error = Some(message.clone());
+                            dialog.error = None;
+                            dialog.notice = Some(message.clone());
                             dialog.device_code = None;
                             connected = Some(connection);
                             notice = Some(message);
@@ -422,6 +450,7 @@ impl ConnectPoll {
         dialog.custom_base = base.clone();
         dialog.loading = true;
         dialog.error = None;
+        dialog.notice = None;
         self.generation = self.generation.wrapping_add(1);
         self.active = true;
         let current = self.generation;
@@ -455,19 +484,12 @@ impl ConnectPoll {
                     .flatten()
                     .map(|c| c.base_url)
                     .unwrap_or(base);
+                let message = format!(
+                    "CrewRouter 模型接入已保存（{resolved_base} · {model_count} 个可用模型）；请在模型库选择要使用的模型"
+                );
                 ConnectDrain {
-                    saved: Some(blora_catalog::SavedProvider {
-                        id: "crewrouter".into(),
-                        name: "CrewRouter".into(),
-                        api_key: String::new(),
-                        base_url: resolved_base,
-                        format: blora_catalog::MessageFormat::Openai,
-                        models: vec![blora_catalog::CatalogModel {
-                            id: "auto".into(),
-                            name: format!("已连接 · {model_count} 个可用模型"),
-                            context: None,
-                        }],
-                    }),
+                    saved: None,
+                    connected: Some(message.clone()),
                     changed: true,
                 }
             }
@@ -475,6 +497,7 @@ impl ConnectPoll {
                 dialog.error = Some(error);
                 ConnectDrain {
                     saved: None,
+                    connected: None,
                     changed: true,
                 }
             }
@@ -485,6 +508,9 @@ impl ConnectPoll {
 #[derive(Default)]
 pub(super) struct ConnectDrain {
     pub saved: Option<blora_catalog::SavedProvider>,
+    /// CrewRouter API-key connection stored; the wizard closes and returns to
+    /// the connection center.
+    pub connected: Option<String>,
     pub changed: bool,
 }
 
@@ -498,14 +524,15 @@ pub(super) fn poll_device_code(
     };
     match blora_crewrouter::poll_device_code(&dialog.custom_base, &device) {
         Ok(blora_crewrouter::DevicePoll::Pending) => {
-            dialog.error = Some(if localized {
+            dialog.error = None;
+            dialog.notice = Some(if localized {
                 "等待浏览器授权…".into()
             } else {
                 "Authorization pending…".into()
             });
         }
         Ok(blora_crewrouter::DevicePoll::SlowDown) => {
-            dialog.error = Some(if localized {
+            dialog.notice = Some(if localized {
                 "请求过快，请稍候再按 Enter。".into()
             } else {
                 "Please wait before polling again.".into()
@@ -552,7 +579,8 @@ pub(super) fn poll_device_code(
                     dialog.oauth_waiting = false;
                     dialog.device_code = None;
                     dialog.auth_mode = view::CrewAuthMode::Choose;
-                    dialog.error = Some(message);
+                    dialog.error = None;
+                    dialog.notice = Some(message);
                 }
                 Err(error) => dialog.error = Some(error.to_string()),
             }
@@ -570,6 +598,7 @@ pub(super) fn poll_device_code(
 pub(super) enum AddAdvance {
     Stay,
     Saved(blora_catalog::SavedProvider),
+    ModelConnected(String),
     Fail(String),
 }
 
@@ -606,6 +635,10 @@ pub(super) fn dispatch_pointer(hit: Option<&view::Hit>, context: PointerContext<
                         );
                         *context.dialog = None;
                     }
+                    AddAdvance::ModelConnected(message) => {
+                        *context.status = message;
+                        *context.dialog = None;
+                    }
                     AddAdvance::Fail(error) => dialog.error = Some(error),
                 }
             }
@@ -628,6 +661,9 @@ pub(super) enum KeyOutcome {
     Close,
     OpenBrowser(String),
     Saved(blora_catalog::SavedProvider),
+    /// CrewRouter model connection was stored; the caller closes the wizard
+    /// and returns to the connection center without changing session routing.
+    ModelConnected(String),
 }
 
 pub(super) fn handle_action<'scope>(
@@ -638,15 +674,27 @@ pub(super) fn handle_action<'scope>(
     action: view::AddProviderAction,
     scope: &'scope std::thread::Scope<'scope, '_>,
 ) -> KeyOutcome {
-    use crossterm::event::KeyCode;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use view::{AddProviderAction, AddProviderStep, CrewAuthMode};
 
     let crew_auth = dialog.custom_id == "crewrouter" && dialog.step == AddProviderStep::ApiKey;
     match action {
-        AddProviderAction::Next => {
-            handle_key(dialog, oauth, connect, daemon, KeyCode::Enter, scope)
-        }
-        AddProviderAction::Back => handle_key(dialog, oauth, connect, daemon, KeyCode::Esc, scope),
+        AddProviderAction::Next => handle_key(
+            dialog,
+            oauth,
+            connect,
+            daemon,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            scope,
+        ),
+        AddProviderAction::Back => handle_key(
+            dialog,
+            oauth,
+            connect,
+            daemon,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            scope,
+        ),
         AddProviderAction::ChooseApiKey => {
             if crew_auth {
                 oauth.cancel(dialog);
@@ -662,7 +710,14 @@ pub(super) fn handle_action<'scope>(
                 oauth.cancel(dialog);
                 connect.cancel(dialog);
                 dialog.auth_mode = CrewAuthMode::Choose;
-                return handle_key(dialog, oauth, connect, daemon, KeyCode::Enter, scope);
+                return handle_key(
+                    dialog,
+                    oauth,
+                    connect,
+                    daemon,
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    scope,
+                );
             }
             KeyOutcome::Stay
         }
@@ -674,15 +729,29 @@ pub(super) fn handle_key<'scope>(
     oauth: &mut OAuthPoll,
     connect: &mut ConnectPoll,
     daemon: Option<&crate::daemon_client::DaemonClient>,
-    key: crossterm::event::KeyCode,
+    key: crossterm::event::KeyEvent,
     scope: &'scope std::thread::Scope<'scope, '_>,
 ) -> KeyOutcome {
-    use crossterm::event::KeyCode;
+    use crossterm::event::{KeyCode, KeyModifiers};
     use view::{AddProviderStep, CrewAuthMode};
 
     let crew = dialog.custom_id == "crewrouter";
     let crew_auth = crew && dialog.step == AddProviderStep::ApiKey;
-    match key {
+    // Ctrl+U clears the active field; other control chords are not text.
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Char('u') {
+            if crew_auth {
+                dialog.api_key.clear();
+            } else {
+                add_step_buffer(dialog).clear();
+            }
+        }
+        return KeyOutcome::Stay;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        return KeyOutcome::Stay;
+    }
+    match key.code {
         KeyCode::Esc => {
             oauth.cancel(dialog);
             connect.cancel(dialog);
@@ -690,16 +759,16 @@ pub(super) fn handle_key<'scope>(
                 dialog.oauth_waiting = false;
                 dialog.device_code = None;
                 dialog.auth_mode = CrewAuthMode::Choose;
-                dialog.error = Some("OAuth device authorization cancelled.".into());
+                dialog.error = Some("已取消 OAuth 设备授权。".into());
             } else if back_action(dialog) == AddProviderBackAction::Close {
                 return KeyOutcome::Close;
             }
         }
         KeyCode::Up | KeyCode::Down if dialog.step == AddProviderStep::Catalog => {
-            dialog.move_catalog_selection(key == KeyCode::Down);
+            dialog.move_catalog_selection(key.code == KeyCode::Down);
         }
         KeyCode::Left | KeyCode::Right => {
-            if cycle_review_format(dialog, if key == KeyCode::Right { 1 } else { -1 }) {
+            if cycle_review_format(dialog, if key.code == KeyCode::Right { 1 } else { -1 }) {
                 refresh_add_preview(dialog);
             }
         }
@@ -729,7 +798,7 @@ pub(super) fn handle_key<'scope>(
                 && dialog.device_code.is_some()
                 && !dialog.oauth_waiting =>
         {
-            poll_device_code(dialog, false, daemon);
+            poll_device_code(dialog, true, daemon);
         }
         KeyCode::Enter if crew_auth && dialog.auth_mode == CrewAuthMode::Choose => {
             if dialog.loading {
@@ -741,6 +810,7 @@ pub(super) fn handle_key<'scope>(
         KeyCode::Enter => match advance_add_provider(dialog) {
             AddAdvance::Stay => {}
             AddAdvance::Saved(saved) => return KeyOutcome::Saved(saved),
+            AddAdvance::ModelConnected(message) => return KeyOutcome::ModelConnected(message),
             AddAdvance::Fail(error) => dialog.error = Some(error),
         },
         KeyCode::Backspace => {
@@ -780,6 +850,7 @@ pub(super) fn back_action(dialog: &mut view::AddProviderDialog) -> AddProviderBa
     dialog.device_code = None;
     dialog.auth_mode = view::CrewAuthMode::Choose;
     dialog.error = None;
+    dialog.notice = None;
     match dialog.step {
         view::AddProviderStep::Catalog => AddProviderBackAction::Close,
         view::AddProviderStep::CustomId if dialog.custom_id == "crewrouter" => {
@@ -801,8 +872,14 @@ pub(super) fn back_action(dialog: &mut view::AddProviderDialog) -> AddProviderBa
         }
         view::AddProviderStep::ApiKey if dialog.custom_id == "crewrouter" => {
             dialog.api_key.clear();
-            dialog.step = view::AddProviderStep::CustomBase;
-            AddProviderBackAction::Stay
+            if dialog.entered_at_auth {
+                // Started from the connection center: one Esc returns there
+                // instead of walking back through the address step.
+                AddProviderBackAction::Close
+            } else {
+                dialog.step = view::AddProviderStep::CustomBase;
+                AddProviderBackAction::Stay
+            }
         }
         view::AddProviderStep::ApiKey => {
             dialog.step = if dialog.needs_base_step() {
@@ -855,6 +932,12 @@ pub(super) fn backspace_text(dialog: &mut view::AddProviderDialog) -> bool {
 
 pub(super) fn paste_text(dialog: &mut view::AddProviderDialog, text: &str) -> bool {
     if dialog.minimized || dialog.step == view::AddProviderStep::Review {
+        return false;
+    }
+    if dialog.custom_id == "crewrouter"
+        && dialog.step == view::AddProviderStep::ApiKey
+        && dialog.auth_mode != view::CrewAuthMode::ApiKey
+    {
         return false;
     }
     let cleaned = if dialog.step == view::AddProviderStep::Catalog {
@@ -1131,33 +1214,18 @@ pub(super) fn finish_add_provider(dialog: &view::AddProviderDialog) -> AddAdvanc
             let models = blora_crewrouter::Client::new(connection.clone())
                 .model_library()
                 .unwrap_or_default();
-            return AddAdvance::Saved(blora_catalog::SavedProvider {
-                id: "crewrouter".into(),
-                name: "CrewRouter".into(),
-                api_key: String::new(),
-                base_url: connection.base_url,
-                format: blora_catalog::MessageFormat::Openai,
-                models: vec![blora_catalog::CatalogModel {
-                    id: "auto".into(),
-                    name: format!("已连接 · {} 个可用模型", models.len()),
-                    context: None,
-                }],
-            });
+            return AddAdvance::ModelConnected(format!(
+                "CrewRouter 模型接入已保存（{} · {} 个可用模型）；请在模型库选择要使用的模型",
+                connection.base_url,
+                models.len()
+            ));
         }
         return match crewrouter::connect(&dialog.custom_base, &dialog.api_key) {
             crewrouter::ConnectResult::Connected { model_count } => {
-                AddAdvance::Saved(blora_catalog::SavedProvider {
-                    id: "crewrouter".into(),
-                    name: "CrewRouter".into(),
-                    api_key: String::new(),
-                    base_url: dialog.custom_base.clone(),
-                    format: blora_catalog::MessageFormat::Openai,
-                    models: vec![blora_catalog::CatalogModel {
-                        id: "auto".into(),
-                        name: format!("已连接 · {model_count} 个可用模型"),
-                        context: None,
-                    }],
-                })
+                AddAdvance::ModelConnected(format!(
+                    "CrewRouter 模型接入已保存（{} · {model_count} 个可用模型）；请在模型库选择要使用的模型",
+                    dialog.custom_base
+                ))
             }
             crewrouter::ConnectResult::Failed(error) => AddAdvance::Fail(error),
         };
@@ -1221,7 +1289,10 @@ mod tests {
                     &mut oauth,
                     &mut connect,
                     None,
-                    KeyCode::Esc,
+                    crossterm::event::KeyEvent::new(
+                        KeyCode::Esc,
+                        crossterm::event::KeyModifiers::NONE
+                    ),
                     scope
                 ),
                 KeyOutcome::Stay
@@ -1236,7 +1307,10 @@ mod tests {
                     &mut oauth,
                     &mut connect,
                     None,
-                    KeyCode::Tab,
+                    crossterm::event::KeyEvent::new(
+                        KeyCode::Tab,
+                        crossterm::event::KeyModifiers::NONE
+                    ),
                     scope
                 ),
                 KeyOutcome::Stay
@@ -1248,7 +1322,10 @@ mod tests {
                     &mut oauth,
                     &mut connect,
                     None,
-                    KeyCode::Enter,
+                    crossterm::event::KeyEvent::new(
+                        KeyCode::Enter,
+                        crossterm::event::KeyModifiers::NONE
+                    ),
                     scope
                 ),
                 KeyOutcome::Stay
@@ -1454,6 +1531,113 @@ mod tests {
     }
 
     #[test]
+    fn connection_center_shortcuts_preset_server_and_jump_to_auth() {
+        let login = open_crewrouter_login_dialog("https://crew.example.test/");
+        assert_eq!(login.custom_id, "crewrouter");
+        assert_eq!(login.custom_base, "https://crew.example.test");
+        assert_eq!(login.step, view::AddProviderStep::ApiKey);
+        assert_eq!(login.auth_mode, view::CrewAuthMode::OAuthDevice);
+        assert!(login.entered_at_auth);
+        assert!(login.api_key.is_empty());
+
+        let api_key = open_crewrouter_api_key_dialog("https://crew.example.test/");
+        assert_eq!(api_key.custom_id, "crewrouter");
+        assert_eq!(api_key.custom_base, "https://crew.example.test");
+        assert_eq!(api_key.step, view::AddProviderStep::ApiKey);
+        assert_eq!(api_key.auth_mode, view::CrewAuthMode::ApiKey);
+        assert!(api_key.entered_at_auth);
+    }
+
+    #[test]
+    fn ctrl_u_clears_the_active_field_and_other_chords_are_ignored() {
+        let mut dialog = open_crewrouter_api_key_dialog("https://crew.example.test");
+        dialog.api_key = "crc_secret".to_owned();
+        let mut oauth = OAuthPoll::default();
+        let mut connect = ConnectPoll::default();
+        std::thread::scope(|scope| {
+            assert!(matches!(
+                handle_key(
+                    &mut dialog,
+                    &mut oauth,
+                    &mut connect,
+                    None,
+                    crossterm::event::KeyEvent::new(
+                        crossterm::event::KeyCode::Char('u'),
+                        crossterm::event::KeyModifiers::CONTROL
+                    ),
+                    scope
+                ),
+                KeyOutcome::Stay
+            ));
+            assert!(dialog.api_key.is_empty());
+            assert!(matches!(
+                handle_key(
+                    &mut dialog,
+                    &mut oauth,
+                    &mut connect,
+                    None,
+                    crossterm::event::KeyEvent::new(
+                        crossterm::event::KeyCode::Char('a'),
+                        crossterm::event::KeyModifiers::CONTROL
+                    ),
+                    scope
+                ),
+                KeyOutcome::Stay
+            ));
+            assert!(dialog.api_key.is_empty());
+        });
+    }
+
+    #[test]
+    fn paste_into_crewrouter_auth_is_only_allowed_for_api_key_mode() {
+        let mut dialog = open_crewrouter_login_dialog("https://crew.example.test");
+        assert!(!paste_text(&mut dialog, "crc_secret"));
+        assert!(dialog.api_key.is_empty());
+
+        let mut dialog = open_crewrouter_api_key_dialog("https://crew.example.test");
+        assert!(paste_text(&mut dialog, " crc_secret\n"));
+        assert_eq!(dialog.api_key, "crc_secret");
+    }
+
+    #[test]
+    fn connect_poll_success_reports_saved_without_routing_and_ignores_stale() {
+        let mut poll = ConnectPoll {
+            generation: 2,
+            active: true,
+            ..Default::default()
+        };
+        let mut dialog = open_crewrouter_api_key_dialog("https://crew.example.test");
+        dialog.loading = true;
+
+        poll.sender
+            .send((
+                1,
+                "https://crew.example.test".to_owned(),
+                crewrouter::ConnectResult::Connected { model_count: 3 },
+            ))
+            .unwrap();
+        let stale = poll.drain(Some(&mut dialog));
+        assert!(stale.connected.is_none());
+        assert!(dialog.loading);
+        assert!(poll.active);
+
+        poll.sender
+            .send((
+                2,
+                "https://crew.example.test".to_owned(),
+                crewrouter::ConnectResult::Connected { model_count: 3 },
+            ))
+            .unwrap();
+        let drained = poll.drain(Some(&mut dialog));
+        assert!(drained.saved.is_none());
+        let message = drained.connected.expect("model connection summary");
+        assert!(message.contains("3 个可用模型"), "{message}");
+        assert!(message.contains("请在模型库选择要使用的模型"), "{message}");
+        assert!(!dialog.loading);
+        assert!(!poll.active);
+    }
+
+    #[test]
     fn selecting_api_key_auth_clears_oauth_state_and_key_draft() {
         let mut dialog = open_crewrouter_setup_dialog();
         dialog.step = view::AddProviderStep::ApiKey;
@@ -1515,9 +1699,17 @@ mod tests {
 
         dialog.custom_id = "crewrouter".to_owned();
         dialog.step = view::AddProviderStep::ApiKey;
+        dialog.auth_mode = view::CrewAuthMode::OAuthDevice;
+        dialog.entered_at_auth = true;
         dialog.api_key = "secret".to_owned();
-        assert_eq!(back_action(&mut dialog), AddProviderBackAction::Stay);
+        // Opened from the connection center: one Esc returns there instead of
+        // walking back through the address step.
+        assert_eq!(back_action(&mut dialog), AddProviderBackAction::Close);
         assert!(dialog.api_key.is_empty());
+
+        dialog.step = view::AddProviderStep::ApiKey;
+        dialog.entered_at_auth = false;
+        assert_eq!(back_action(&mut dialog), AddProviderBackAction::Stay);
         assert_eq!(dialog.step, view::AddProviderStep::CustomBase);
         assert_eq!(back_action(&mut dialog), AddProviderBackAction::Close);
     }

@@ -9,108 +9,14 @@ use super::view::{
     ConnectAction, ConnectDialog, ConnectOutcome, ConnectOverviewActionId, ConnectWizardStep, Hit,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConnectorConfigFile {
-    #[serde(default)]
-    server: Option<String>,
-    #[serde(default)]
-    ws_url: Option<String>,
-    #[serde(default)]
-    connector_id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    token: Option<String>,
-    #[serde(default)]
-    paired_at: Option<String>,
-}
-
-pub(super) fn redact_token(token: &str) -> String {
-    if token.is_empty() {
-        return "<none>".to_owned();
-    }
-    let visible = (token.len() / 4).clamp(2, 6).min(token.len());
-    format!("{}***", &token[..visible])
-}
-
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-pub(super) fn resolve_config_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("BLORA_CONNECTOR_CONFIG").filter(|v| !v.is_empty()) {
-        return PathBuf::from(p);
-    }
-    home_dir()
-        .join(".config")
-        .join("blora")
-        .join("connector.json")
-}
-
-pub(super) fn validate_server_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err("服务端地址不能为空".to_owned());
-    }
-    if trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('@') {
-        return Err("服务端地址不能包含凭据、查询参数或片段".to_owned());
-    }
-    let (scheme, rest) = trimmed
-        .split_once("://")
-        .ok_or_else(|| "服务端地址必须包含 https://".to_owned())?;
-    let host_port = rest.split('/').next().unwrap_or("");
-    if host_port.is_empty() || rest.contains('/') {
-        return Err("请输入纯源站地址，例如 https://crewrouter.com".to_owned());
-    }
-    let host = if let Some(inner) = host_port.strip_prefix('[') {
-        inner
-            .split(']')
-            .next()
-            .map(|h| format!("[{h}]"))
-            .unwrap_or_default()
-    } else {
-        host_port.split(':').next().unwrap_or("").to_owned()
-    };
-    let is_loopback_http = scheme.eq_ignore_ascii_case("http")
-        && (host == "127.0.0.1"
-            || host == "[::1]"
-            || host == "::1"
-            || host.eq_ignore_ascii_case("localhost"));
-    if !scheme.eq_ignore_ascii_case("https") && !is_loopback_http {
-        return Err("服务端地址必须使用 https://（仅回环调试允许 http://127.0.0.1）".to_owned());
-    }
-    Ok(format!("{}://{}", scheme.to_ascii_lowercase(), host_port))
-}
-
-fn read_config_file(config_path: &Path) -> Result<Option<ConnectorConfigFile>, String> {
-    let meta = match fs::symlink_metadata(config_path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("读取配置失败: {err}")),
-    };
-    if !meta.file_type().is_file() {
-        return Err("连接器配置文件不是常规文件".to_owned());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if (meta.permissions().mode() & 0o077) != 0 {
-            return Err("连接器配置文件权限过宽（应为 0600）".to_owned());
-        }
-    }
-    let raw = fs::read_to_string(config_path).map_err(|e| format!("读取配置失败: {e}"))?;
-    let parsed: ConnectorConfigFile =
-        serde_json::from_str(&raw).map_err(|e| format!("解析配置失败: {e}"))?;
-    Ok(Some(parsed))
-}
+use blora_crewrouter::connector_config::{
+    ConnectorConfigFile, read_config_file, redact_token, resolve_config_path, validate_server_url,
+};
 
 pub(super) fn local_hostname() -> String {
     std::env::var("HOSTNAME")
@@ -133,15 +39,6 @@ fn write_connector_config(
     name: &str,
     enrollment: &blora_crewrouter::ConnectorEnrollment,
 ) -> Result<(), String> {
-    let path = resolve_config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| format!("创建配置目录失败: {err}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
     let config = ConnectorConfigFile {
         server: Some(server.to_owned()),
         ws_url: Some(enrollment.ws_url.clone()),
@@ -150,17 +47,7 @@ fn write_connector_config(
         token: Some(enrollment.token.clone()),
         paired_at: Some(chrono::Utc::now().to_rfc3339()),
     };
-    let mut payload =
-        serde_json::to_string_pretty(&config).map_err(|err| format!("序列化配置失败: {err}"))?;
-    payload.push('\n');
-    fs::write(&path, payload).map_err(|err| format!("写入配置失败: {err}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .map_err(|err| format!("设置 0600 权限失败: {err}"))?;
-    }
-    Ok(())
+    blora_crewrouter::connector_config::write_config_file(&resolve_config_path(), &config)
 }
 
 /// Persist connector credentials obtained from an OAuth enrollment. Prefer the
@@ -218,6 +105,7 @@ pub(super) fn open_connect_dialog(client: Option<&DaemonClient>) -> ConnectDialo
         model_has_api_key: false,
         model_has_oauth: false,
         model_needs_login: false,
+        model_oauth_only: false,
         outcome: None,
         paired: false,
         state: "unpaired".to_owned(),
@@ -234,11 +122,17 @@ pub(super) fn open_connect_dialog(client: Option<&DaemonClient>) -> ConnectDialo
         daemon_attached: client.is_some(),
         error: None,
         notice: None,
+        snapshot_error: None,
         fullscreen: false,
         minimized: false,
     };
     refresh_model_state(&mut dialog);
     refresh_connect_dialog(&mut dialog, client);
+    if let Some(base) = dialog.model_base_url.clone()
+        && dialog.server_input == "https://crewrouter.com"
+    {
+        dialog.server_input = base;
+    }
     dialog
 }
 
@@ -250,6 +144,7 @@ pub(super) fn refresh_model_state(dialog: &mut ConnectDialog) {
             dialog.model_base_url = Some(connection.base_url);
             dialog.model_has_api_key = !connection.api_key.is_empty();
             dialog.model_has_oauth = connection.oauth.is_some();
+            dialog.model_oauth_only = connection.api_key.is_empty() && connection.oauth.is_some();
             dialog.model_needs_login = connection.api_key.is_empty()
                 && connection.oauth.as_ref().is_none_or(|oauth| {
                     oauth.access_token.is_empty()
@@ -265,10 +160,12 @@ pub(super) fn refresh_model_state(dialog: &mut ConnectDialog) {
             dialog.model_has_api_key = false;
             dialog.model_has_oauth = false;
             dialog.model_needs_login = false;
+            dialog.model_oauth_only = false;
         }
         Err(error) => {
             dialog.model_connected = false;
             dialog.model_needs_login = false;
+            dialog.model_oauth_only = false;
             if dialog.error.is_none() {
                 dialog.error = Some(format!("读取 CrewRouter 模型配置失败：{error}"));
             }
@@ -296,7 +193,15 @@ pub(super) fn apply_connector_status(dialog: &mut ConnectDialog, snap: &Connecto
     if !snap.config_path.is_empty() {
         dialog.config_path = snap.config_path.clone();
     }
-    dialog.error = snap.last_error.clone();
+    let previous_snapshot_error = dialog.snapshot_error.clone();
+    dialog.snapshot_error = snap.last_error.clone();
+    if let Some(error) = &snap.last_error {
+        dialog.error = Some(error.clone());
+    } else if previous_snapshot_error.is_some() && dialog.error == previous_snapshot_error {
+        // Clear only an error that came from the daemon snapshot; a local
+        // action failure stays visible until the user acts again.
+        dialog.error = None;
+    }
     dialog.clamp_selection();
 }
 
@@ -366,7 +271,245 @@ pub(super) fn refresh_connect_dialog(dialog: &mut ConnectDialog, client: Option<
     dialog.clamp_selection();
 }
 
-fn submit_pair(dialog: &mut ConnectDialog, client: Option<&DaemonClient>) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectorJobKind {
+    Pair,
+    Reconnect,
+    Unpair,
+    Refresh,
+    Poll,
+}
+
+type ConnectorJobResult = (
+    u64,
+    ConnectorJobKind,
+    Result<ConnectorStatus, DaemonClientError>,
+);
+
+struct ConnectorJobs {
+    sender: mpsc::Sender<ConnectorJobResult>,
+    receiver: mpsc::Receiver<ConnectorJobResult>,
+    generation: u64,
+    active: Option<ConnectorJobKind>,
+    wake: Option<crate::event_pump::WakeSender>,
+    last_poll: Option<Instant>,
+}
+
+impl ConnectorJobs {
+    fn new() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            sender,
+            receiver,
+            generation: 0,
+            active: None,
+            wake: None,
+            last_poll: None,
+        }
+    }
+}
+
+fn connector_jobs() -> &'static Mutex<ConnectorJobs> {
+    static JOBS: OnceLock<Mutex<ConnectorJobs>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(ConnectorJobs::new()))
+}
+
+pub(super) fn set_connector_wake(wake: crate::event_pump::WakeSender) {
+    if let Ok(mut jobs) = connector_jobs().lock() {
+        jobs.wake = Some(wake);
+    }
+}
+
+fn start_connector_job(
+    kind: ConnectorJobKind,
+    client: DaemonClient,
+    server: Option<String>,
+    code: Option<String>,
+    name: Option<String>,
+) {
+    let Ok(mut jobs) = connector_jobs().lock() else {
+        return;
+    };
+    jobs.generation = jobs.generation.wrapping_add(1);
+    let generation = jobs.generation;
+    jobs.active = Some(kind);
+    if kind != ConnectorJobKind::Poll {
+        jobs.last_poll = Some(Instant::now());
+    }
+    let sender = jobs.sender.clone();
+    let wake = jobs.wake.clone();
+    std::thread::spawn(move || {
+        let result = match kind {
+            ConnectorJobKind::Pair => {
+                let server = server.unwrap_or_default();
+                let code = code.unwrap_or_default();
+                client.connector_pair(&server, &code, name.as_deref())
+            }
+            ConnectorJobKind::Reconnect => client.connector_reconnect(),
+            ConnectorJobKind::Unpair => client.connector_unpair(),
+            ConnectorJobKind::Refresh | ConnectorJobKind::Poll => client.connector_status(),
+        };
+        let _ = sender.send((generation, kind, result));
+        if let Some(wake) = wake {
+            wake.notify();
+        }
+    });
+}
+
+fn drain_connector_jobs(dialog: Option<&mut ConnectDialog>) -> ConnectService {
+    let mut results = Vec::new();
+    match connector_jobs().lock() {
+        Ok(mut jobs) => {
+            while let Ok((result_generation, kind, result)) = jobs.receiver.try_recv() {
+                if result_generation == jobs.generation {
+                    results.push((kind, result));
+                }
+            }
+            if results.iter().any(|(kind, _)| jobs.active == Some(*kind)) {
+                jobs.active = None;
+            }
+        }
+        Err(_) => return ConnectService::default(),
+    }
+    let mut service = ConnectService::default();
+    let Some(dialog) = dialog else {
+        return service;
+    };
+    for (kind, result) in results {
+        match kind {
+            ConnectorJobKind::Poll => {
+                if let Ok(snapshot) = result {
+                    apply_connector_status(dialog, &snapshot);
+                    service.changed = true;
+                }
+            }
+            ConnectorJobKind::Refresh => {
+                dialog.busy = false;
+                match result {
+                    Ok(snapshot) => {
+                        apply_connector_status(dialog, &snapshot);
+                        let msg = "已同步后台连接器状态".to_owned();
+                        dialog.notice = Some(msg.clone());
+                        service.status = Some(msg);
+                    }
+                    Err(error) => {
+                        dialog.error =
+                            Some(format!("刷新状态失败: {}", connector_error_text(&error)));
+                    }
+                }
+                service.changed = true;
+            }
+            ConnectorJobKind::Pair => {
+                dialog.busy = false;
+                service.changed = true;
+                match result {
+                    Ok(snapshot) => {
+                        apply_connector_status(dialog, &snapshot);
+                        dialog.code_input.clear();
+                        dialog.step = ConnectWizardStep::Overview;
+                        let msg = if dialog.connected {
+                            "配对成功，连接器已在线。".to_owned()
+                        } else {
+                            "配对成功，后台连接器正在建立在线连接。".to_owned()
+                        };
+                        dialog.notice = Some(msg.clone());
+                        service.status = Some(msg);
+                    }
+                    Err(error) => {
+                        dialog.error = Some(format!("配对失败: {}", connector_error_text(&error)));
+                    }
+                }
+            }
+            ConnectorJobKind::Reconnect => {
+                dialog.busy = false;
+                service.changed = true;
+                match result {
+                    Ok(snapshot) => {
+                        apply_connector_status(dialog, &snapshot);
+                        let msg = "已向后台服务发起重连".to_owned();
+                        dialog.notice = Some(msg.clone());
+                        service.status = Some(msg);
+                    }
+                    Err(error) => {
+                        dialog.error = Some(format!("重连失败: {}", connector_error_text(&error)));
+                    }
+                }
+            }
+            ConnectorJobKind::Unpair => {
+                dialog.busy = false;
+                service.changed = true;
+                match result {
+                    Ok(snapshot) => {
+                        apply_connector_status(dialog, &snapshot);
+                        let msg = "已断开连接并清除本机连接器凭据".to_owned();
+                        dialog.notice = Some(msg.clone());
+                        service.status = Some(msg);
+                    }
+                    Err(error) => {
+                        dialog.error =
+                            Some(format!("注销凭据失败: {}", connector_error_text(&error)));
+                    }
+                }
+            }
+        }
+    }
+    service
+}
+
+#[derive(Default)]
+pub(super) struct ConnectService {
+    pub changed: bool,
+    pub status: Option<String>,
+}
+
+/// Background status polling interval: fast while the connector is still
+/// settling, slow when the state is stable so an open dialog stays current
+/// without hammering the daemon.
+fn poll_interval(dialog: &ConnectDialog) -> Duration {
+    match dialog.state.as_str() {
+        "connecting" | "reconnecting" | "" => Duration::from_millis(500),
+        _ => Duration::from_secs(2),
+    }
+}
+
+/// Drain finished background connector jobs and, while the connection center is
+/// open with a daemon attached, schedule a throttled status poll.
+pub(super) fn service_connect_dialog(
+    mut dialog: Option<&mut ConnectDialog>,
+    client: Option<&DaemonClient>,
+) -> ConnectService {
+    let service = drain_connector_jobs(dialog.as_deref_mut());
+    let Some(dialog) = dialog else {
+        return service;
+    };
+    if let Some(client) = client {
+        let interval = poll_interval(dialog);
+        let should_poll = match connector_jobs().lock() {
+            Ok(jobs) => {
+                jobs.active.is_none()
+                    && jobs.last_poll.is_none_or(|last| last.elapsed() >= interval)
+            }
+            Err(_) => false,
+        };
+        if should_poll && dialog.daemon_attached && !dialog.busy {
+            if let Ok(mut jobs) = connector_jobs().lock() {
+                jobs.last_poll = Some(Instant::now());
+            }
+            start_connector_job(ConnectorJobKind::Poll, client.clone(), None, None, None);
+        }
+    }
+    service
+}
+
+/// Refresh only the model half of an open connection center after another
+/// dialog (login/API key setup) saved `crewrouter.json`.
+pub(super) fn refresh_model_half(slot: &mut Option<ConnectDialog>) {
+    if let Some(dialog) = slot.as_mut() {
+        refresh_model_state(dialog);
+    }
+}
+
+fn start_pair_job(dialog: &mut ConnectDialog, client: Option<&DaemonClient>) -> Result<(), String> {
     let server_origin = validate_server_url(&dialog.server_input)?;
     let code = dialog.code_input.trim().to_owned();
     if code.is_empty() {
@@ -376,22 +519,24 @@ fn submit_pair(dialog: &mut ConnectDialog, client: Option<&DaemonClient>) -> Res
     let name = if name_trimmed.is_empty() {
         None
     } else {
-        Some(name_trimmed)
+        Some(name_trimmed.to_owned())
     };
     let Some(client) = client else {
         return Err("当前为本地直连模式，请启动后台服务后再执行配对".to_owned());
     };
-    dialog.busy = true;
-    let res = client.connector_pair(&server_origin, &code, name);
-    dialog.busy = false;
-    match res {
-        Ok(snap) => {
-            apply_connector_status(dialog, &snap);
-            dialog.code_input.clear();
-            Ok(())
-        }
-        Err(err) => Err(format!("配对失败: {}", connector_error_text(&err))),
+    if !client.supports("connector.pair") {
+        return Err(unsupported_connector_message());
     }
+    dialog.busy = true;
+    dialog.error = None;
+    start_connector_job(
+        ConnectorJobKind::Pair,
+        client.clone(),
+        Some(server_origin),
+        Some(code),
+        name,
+    );
+    Ok(())
 }
 
 fn execute_overview_action(
@@ -413,7 +558,9 @@ fn execute_overview_action(
 
     match item.id {
         ConnectOverviewActionId::Login => {
-            dialog.outcome = Some(ConnectOutcome::Login);
+            // Ask for the server origin first so self-hosted instances do not
+            // silently try to log in to the default server.
+            dialog.step = ConnectWizardStep::LoginServer;
         }
         ConnectOverviewActionId::ModelSetup => {
             dialog.outcome = Some(ConnectOutcome::OpenModelSetup { browse: false });
@@ -433,6 +580,9 @@ fn execute_overview_action(
             }
         },
         ConnectOverviewActionId::Pair => {
+            if !dialog.daemon_attached {
+                return;
+            }
             if client.is_some_and(|client| !client.supports("connector.pair")) {
                 dialog.error = Some(unsupported_connector_message());
                 return;
@@ -442,44 +592,33 @@ fn execute_overview_action(
         ConnectOverviewActionId::Reconnect => {
             if let Some(client) = client {
                 dialog.busy = true;
-                let res = client.connector_reconnect();
-                dialog.busy = false;
-                match res {
-                    Ok(snap) => {
-                        apply_connector_status(dialog, &snap);
-                        let msg = "已向后台服务发起重连".to_owned();
-                        dialog.notice = Some(msg.clone());
-                        *status = msg;
-                    }
-                    Err(err) => {
-                        dialog.error = Some(format!("重连失败: {}", connector_error_text(&err)));
-                    }
-                }
+                dialog.error = None;
+                start_connector_job(
+                    ConnectorJobKind::Reconnect,
+                    client.clone(),
+                    None,
+                    None,
+                    None,
+                );
             } else {
                 dialog.error = Some("当前未连接到后台服务，无法发起重连".to_owned());
             }
         }
         ConnectOverviewActionId::Refresh => {
-            refresh_connect_dialog(dialog, client);
-            dialog.notice = Some("已同步后台连接器状态".to_owned());
+            if let Some(client) = client {
+                dialog.busy = true;
+                dialog.error = None;
+                start_connector_job(ConnectorJobKind::Refresh, client.clone(), None, None, None);
+            } else {
+                refresh_connect_dialog(dialog, None);
+                dialog.notice = Some("已同步本机连接器配置".to_owned());
+            }
         }
         ConnectOverviewActionId::Unpair => {
             if let Some(client) = client {
                 dialog.busy = true;
-                let res = client.connector_unpair();
-                dialog.busy = false;
-                match res {
-                    Ok(snap) => {
-                        apply_connector_status(dialog, &snap);
-                        let msg = "已断开连接并清除本机连接器凭据".to_owned();
-                        dialog.notice = Some(msg.clone());
-                        *status = msg;
-                    }
-                    Err(err) => {
-                        dialog.error =
-                            Some(format!("注销凭据失败: {}", connector_error_text(&err)));
-                    }
-                }
+                dialog.error = None;
+                start_connector_job(ConnectorJobKind::Unpair, client.clone(), None, None, None);
             } else {
                 let _ = fs::remove_file(&dialog.config_path);
                 refresh_connect_dialog(dialog, None);
@@ -496,10 +635,24 @@ fn advance_wizard_step(
     status: &mut String,
     client: Option<&DaemonClient>,
 ) {
+    if dialog.busy {
+        return;
+    }
     match dialog.step {
         ConnectWizardStep::Overview => {
             execute_overview_action(dialog, dialog.selected_in_section(), status, client);
         }
+        ConnectWizardStep::LoginServer => match validate_server_url(&dialog.server_input) {
+            Ok(normalized) => {
+                dialog.server_input = normalized.clone();
+                dialog.error = None;
+                dialog.step = ConnectWizardStep::Overview;
+                dialog.outcome = Some(ConnectOutcome::Login { server: normalized });
+            }
+            Err(err) => {
+                dialog.error = Some(err);
+            }
+        },
         ConnectWizardStep::PairServer => match validate_server_url(&dialog.server_input) {
             Ok(normalized) => {
                 dialog.server_input = normalized;
@@ -518,17 +671,8 @@ fn advance_wizard_step(
                 dialog.step = ConnectWizardStep::PairName;
             }
         }
-        ConnectWizardStep::PairName => match submit_pair(dialog, client) {
-            Ok(()) => {
-                dialog.step = ConnectWizardStep::Overview;
-                let msg = if dialog.connected {
-                    "配对成功，连接器已在线。".to_owned()
-                } else {
-                    "配对成功，后台连接器正在建立在线连接。".to_owned()
-                };
-                dialog.notice = Some(msg.clone());
-                *status = msg;
-            }
+        ConnectWizardStep::PairName => match start_pair_job(dialog, client) {
+            Ok(()) => {}
             Err(err) => {
                 dialog.error = Some(err);
             }
@@ -544,7 +688,10 @@ fn step_back(slot: &mut Option<ConnectDialog>, status: &mut String) {
     match dialog.step {
         ConnectWizardStep::Overview => {
             *slot = None;
-            *status = "已关闭 CrewRouter 连接器".to_owned();
+            *status = "已关闭 CrewRouter 连接".to_owned();
+        }
+        ConnectWizardStep::LoginServer => {
+            dialog.step = ConnectWizardStep::Overview;
         }
         ConnectWizardStep::PairServer => {
             dialog.step = ConnectWizardStep::Overview;
@@ -624,12 +771,17 @@ pub(super) fn dispatch_key(
                 true
             }
             KeyCode::Enter => {
-                execute_overview_action(dialog, dialog.selected_in_section(), status, client);
+                if !dialog.busy {
+                    execute_overview_action(dialog, dialog.selected_in_section(), status, client);
+                }
                 true
             }
             _ => true,
         },
-        ConnectWizardStep::PairServer => match key.code {
+        ConnectWizardStep::LoginServer
+        | ConnectWizardStep::PairServer
+        | ConnectWizardStep::PairCode
+        | ConnectWizardStep::PairName => match key.code {
             KeyCode::Esc => {
                 step_back(slot, status);
                 true
@@ -639,65 +791,44 @@ pub(super) fn dispatch_key(
                 true
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                dialog.server_input.clear();
+                active_input(dialog).clear();
                 true
             }
             KeyCode::Backspace => {
-                dialog.server_input.pop();
+                active_input(dialog).pop();
                 true
             }
             KeyCode::Char(c) if !c.is_control() => {
-                dialog.server_input.push(c);
+                active_input(dialog).push(c);
                 true
             }
             _ => true,
         },
-        ConnectWizardStep::PairCode => match key.code {
-            KeyCode::Esc => {
-                step_back(slot, status);
-                true
-            }
-            KeyCode::Enter => {
-                advance_wizard_step(dialog, status, client);
-                true
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                dialog.code_input.clear();
-                true
-            }
-            KeyCode::Backspace => {
-                dialog.code_input.pop();
-                true
-            }
-            KeyCode::Char(c) if !c.is_control() => {
-                dialog.code_input.push(c);
-                true
-            }
-            _ => true,
-        },
-        ConnectWizardStep::PairName => match key.code {
-            KeyCode::Esc => {
-                step_back(slot, status);
-                true
-            }
-            KeyCode::Enter => {
-                advance_wizard_step(dialog, status, client);
-                true
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                dialog.name_input.clear();
-                true
-            }
-            KeyCode::Backspace => {
-                dialog.name_input.pop();
-                true
-            }
-            KeyCode::Char(c) if !c.is_control() => {
-                dialog.name_input.push(c);
-                true
-            }
-            _ => true,
-        },
+    }
+}
+
+fn active_input(dialog: &mut ConnectDialog) -> &mut String {
+    match dialog.step {
+        ConnectWizardStep::LoginServer | ConnectWizardStep::PairServer => &mut dialog.server_input,
+        ConnectWizardStep::PairCode => &mut dialog.code_input,
+        ConnectWizardStep::PairName => &mut dialog.name_input,
+        ConnectWizardStep::Overview => &mut dialog.server_input,
+    }
+}
+
+/// Append pasted text to whichever step input is active. Overview ignores
+/// paste so clipboard contents never leak into hidden fields.
+pub(super) fn paste_text(dialog: &mut ConnectDialog, text: &str) {
+    if dialog.minimized || dialog.step == ConnectWizardStep::Overview {
+        return;
+    }
+    let cleaned = text.trim_end_matches(['\r', '\n']);
+    active_input(dialog).push_str(cleaned);
+}
+
+pub(super) fn paste_text_slot(slot: &mut Option<ConnectDialog>, text: &str) {
+    if let Some(dialog) = slot.as_mut() {
+        paste_text(dialog, text);
     }
 }
 
@@ -743,6 +874,7 @@ mod tests {
             // config; a paired dialog shows Reconnect first instead of Pair.
             dialog.paired = false;
             dialog.connected = false;
+            dialog.daemon_attached = true;
             dialog.model_connected = false;
             dialog.section = crate::view::ConnectSection::Model;
             dialog.selected_model_action = 0;
@@ -750,7 +882,18 @@ mod tests {
         }
         let mut status = String::new();
 
-        // Enter on the model section asks the caller to start a login.
+        // Enter on the model section asks for the server origin first, then
+        // confirms and asks the caller to start a login.
+        assert!(dispatch_key(
+            Some(DialogId::Connect),
+            &mut slot,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut status,
+            None,
+        ));
+        assert_eq!(slot.as_ref().unwrap().step, ConnectWizardStep::LoginServer);
+        assert!(slot.as_ref().unwrap().outcome.is_none());
+        slot.as_mut().unwrap().server_input = "https://crew.example.test/".to_owned();
         assert!(dispatch_key(
             Some(DialogId::Connect),
             &mut slot,
@@ -760,7 +903,9 @@ mod tests {
         ));
         assert_eq!(
             slot.as_ref().unwrap().outcome,
-            Some(crate::view::ConnectOutcome::Login)
+            Some(crate::view::ConnectOutcome::Login {
+                server: "https://crew.example.test".to_owned()
+            })
         );
         assert_eq!(slot.as_ref().unwrap().step, ConnectWizardStep::Overview);
 
@@ -826,6 +971,8 @@ mod tests {
     fn connect_center_renders_both_sections_and_model_actions() {
         let mut dialog = open_connect_dialog(None);
         dialog.model_connected = false;
+        dialog.daemon_attached = true;
+        dialog.paired = false;
         dialog.section = crate::view::ConnectSection::Model;
         dialog.selected_model_action = 0;
         let theme = crate::theme::Theme::dark();
@@ -919,6 +1066,153 @@ mod tests {
             .collect();
         assert!(ids.contains(&crate::view::ConnectOverviewActionId::BrowseModels));
         assert!(ids.contains(&crate::view::ConnectOverviewActionId::ModelDisconnect));
+    }
+
+    #[test]
+    fn login_server_step_validates_origin_and_pastes() {
+        let mut slot = Some(open_connect_dialog(None));
+        {
+            let dialog = slot.as_mut().unwrap();
+            dialog.model_connected = false;
+            dialog.daemon_attached = true;
+            dialog.section = crate::view::ConnectSection::Model;
+            dialog.selected_model_action = 0;
+            dialog.server_input.clear();
+        }
+        let mut status = String::new();
+        assert!(dispatch_key(
+            Some(DialogId::Connect),
+            &mut slot,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut status,
+            None,
+        ));
+        assert_eq!(slot.as_ref().unwrap().step, ConnectWizardStep::LoginServer);
+
+        // Paste trims trailing newlines into the active server input.
+        paste_text_slot(&mut slot, "https://crew.example.test/\n");
+        assert_eq!(
+            slot.as_ref().unwrap().server_input,
+            "https://crew.example.test/"
+        );
+
+        // Ctrl+U clears the field, then an invalid origin is rejected in place.
+        assert!(dispatch_key(
+            Some(DialogId::Connect),
+            &mut slot,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mut status,
+            None,
+        ));
+        assert_eq!(slot.as_ref().unwrap().server_input, "");
+        assert!(dispatch_key(
+            Some(DialogId::Connect),
+            &mut slot,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut status,
+            None,
+        ));
+        assert_eq!(slot.as_ref().unwrap().step, ConnectWizardStep::LoginServer);
+        assert!(slot.as_ref().unwrap().error.is_some());
+        assert!(slot.as_ref().unwrap().outcome.is_none());
+
+        // Esc returns to the overview without closing.
+        assert!(dispatch_key(
+            Some(DialogId::Connect),
+            &mut slot,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut status,
+            None,
+        ));
+        assert_eq!(slot.as_ref().unwrap().step, ConnectWizardStep::Overview);
+        assert!(slot.is_some());
+    }
+
+    #[test]
+    fn paste_ignores_overview_and_minimized_dialog() {
+        let mut dialog = open_connect_dialog(None);
+        dialog.step = ConnectWizardStep::Overview;
+        dialog.server_input = "keep".to_owned();
+        paste_text(&mut dialog, "leak");
+        assert_eq!(dialog.server_input, "keep");
+
+        dialog.step = ConnectWizardStep::PairCode;
+        dialog.minimized = true;
+        paste_text(&mut dialog, "leak");
+        assert_eq!(dialog.code_input, "");
+
+        dialog.minimized = false;
+        paste_text(&mut dialog, "ABCD-1234\r\n");
+        assert_eq!(dialog.code_input, "ABCD-1234");
+    }
+
+    #[test]
+    fn local_mode_hides_remote_actions_and_renders_hint() {
+        let mut dialog = open_connect_dialog(None);
+        dialog.daemon_attached = false;
+        assert!(dialog.remote_action_items().is_empty());
+        assert_eq!(
+            dialog.action_items().len(),
+            dialog.model_action_items().len()
+        );
+
+        let theme = crate::theme::Theme::dark();
+        let mut terminal = Terminal::new(TestBackend::new(100, 36)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_connect_dialog(frame, Rect::new(0, 0, 100, 36), &dialog, None, &theme, 0);
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact.contains("bloradaemonstart"), "{text}");
+        // Enter on the (empty) remote section is a no-op rather than an error.
+        dialog.section = crate::view::ConnectSection::Remote;
+        dialog.selected_action = 0;
+        let mut status = String::new();
+        let mut slot = Some(dialog);
+        assert!(dispatch_key(
+            Some(DialogId::Connect),
+            &mut slot,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut status,
+            None,
+        ));
+        assert_eq!(slot.as_ref().unwrap().step, ConnectWizardStep::Overview);
+        assert!(slot.as_ref().unwrap().error.is_none());
+    }
+
+    #[test]
+    fn animating_and_poll_interval_follow_connection_state() {
+        let mut dialog = open_connect_dialog(None);
+        dialog.busy = false;
+        dialog.paired = false;
+        dialog.state = "online".to_owned();
+        assert!(!dialog.animating());
+        assert_eq!(poll_interval(&dialog), Duration::from_secs(2));
+
+        dialog.state = "connecting".to_owned();
+        assert!(dialog.animating());
+        assert_eq!(poll_interval(&dialog), Duration::from_millis(500));
+
+        dialog.state = "reconnecting".to_owned();
+        assert!(dialog.animating());
+        assert_eq!(poll_interval(&dialog), Duration::from_millis(500));
+
+        dialog.state.clear();
+        dialog.paired = true;
+        assert!(dialog.animating());
+        assert_eq!(poll_interval(&dialog), Duration::from_millis(500));
+
+        dialog.busy = true;
+        dialog.state = "online".to_owned();
+        assert!(dialog.animating());
     }
 
     #[test]

@@ -18,6 +18,7 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectWizardStep {
     Overview,
+    LoginServer,
     PairServer,
     PairCode,
     PairName,
@@ -46,7 +47,7 @@ pub enum ConnectSection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectOutcome {
     OpenModelSetup { browse: bool },
-    Login,
+    Login { server: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +71,9 @@ pub struct ConnectDialog {
     pub model_has_api_key: bool,
     pub model_has_oauth: bool,
     pub model_needs_login: bool,
+    /// Whether `crewrouter.json` has an OAuth-only credential; the gateway
+    /// requires an explicit real model for OAuth calls.
+    pub model_oauth_only: bool,
     pub outcome: Option<ConnectOutcome>,
     pub paired: bool,
     pub state: String,
@@ -86,6 +90,9 @@ pub struct ConnectDialog {
     pub daemon_attached: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
+    /// Last `last_error` received from the daemon snapshot, used by status
+    /// polling to tell SNAPSHOT errors from local action errors.
+    pub snapshot_error: Option<String>,
     pub fullscreen: bool,
     pub minimized: bool,
 }
@@ -111,7 +118,11 @@ impl ConnectDialog {
             vec![
                 ConnectOverviewItem {
                     id: ConnectOverviewActionId::BrowseModels,
-                    label: "浏览模型库",
+                    label: if self.model_oauth_only {
+                        "选择模型（OAuth 需指定模型）"
+                    } else {
+                        "浏览模型库"
+                    },
                     hint: "查看并切换 CrewRouter 模型",
                 },
                 ConnectOverviewItem {
@@ -136,6 +147,9 @@ impl ConnectDialog {
     /// Actions shown for the remote-connector half.
     #[must_use]
     pub fn remote_action_items(&self) -> Vec<ConnectOverviewItem> {
+        if !self.daemon_attached {
+            return Vec::new();
+        }
         if self.paired {
             let reconnect_label = if self.connected {
                 "重新连接"
@@ -233,6 +247,21 @@ impl ConnectDialog {
             }
         }
     }
+
+    /// Whether the dialog shows an animated loading indicator that needs
+    /// periodic redraws.
+    #[must_use]
+    pub fn animating(&self) -> bool {
+        if self.busy {
+            return true;
+        }
+        match self.state.as_str() {
+            "connecting" | "reconnecting" => true,
+            // Paired but the daemon has not reported a state yet.
+            "" => self.paired,
+            _ => false,
+        }
+    }
 }
 
 fn model_status(dialog: &ConnectDialog, theme: &Theme) -> (&'static str, String, Style) {
@@ -245,7 +274,7 @@ fn model_status(dialog: &ConnectDialog, theme: &Theme) -> (&'static str, String,
     let auth = if dialog.model_has_api_key {
         "API Key"
     } else if dialog.model_has_oauth {
-        "OAuth"
+        "OAuth · 请在模型库选择模型"
     } else {
         "凭据"
     };
@@ -262,7 +291,11 @@ fn model_status(dialog: &ConnectDialog, theme: &Theme) -> (&'static str, String,
 fn status_badge(dialog: &ConnectDialog, theme: &Theme, tick: u64) -> (&'static str, String, Style) {
     let spin = spinner(tick).to_string();
     if dialog.busy {
-        return ("✦", "正在与服务端通信...".to_owned(), theme.fg(theme.amber));
+        return (
+            "✦",
+            format!("{spin} 正在与服务端通信..."),
+            theme.fg(theme.amber),
+        );
     }
     match dialog.state.as_str() {
         "online" => (
@@ -294,7 +327,7 @@ fn status_badge(dialog: &ConnectDialog, theme: &Theme, tick: u64) -> (&'static s
             if dialog.paired {
                 (
                     "✦",
-                    "已配对 · 等待后台上线".to_owned(),
+                    format!("{spin} 已配对 · 等待后台上线"),
                     theme.fg(theme.amber),
                 )
             } else {
@@ -449,10 +482,11 @@ pub(crate) fn render_connect_dialog(
     } as u16;
     let compact_height = match dialog.step {
         ConnectWizardStep::Overview => {
-            let base = 15 + active_items;
+            let base = 16 + active_items;
             if has_message { base + 2 } else { base }
         }
-        ConnectWizardStep::PairServer
+        ConnectWizardStep::LoginServer
+        | ConnectWizardStep::PairServer
         | ConnectWizardStep::PairCode
         | ConnectWizardStep::PairName => {
             if has_message {
@@ -473,7 +507,8 @@ pub(crate) fn render_connect_dialog(
     };
 
     let title = match dialog.step {
-        ConnectWizardStep::Overview => "CrewRouter 连接器",
+        ConnectWizardStep::Overview => "连接 CrewRouter",
+        ConnectWizardStep::LoginServer => "用 CrewRouter 登录 · 服务端地址",
         ConnectWizardStep::PairServer => "CrewRouter 配对 (1/3) · 服务端地址",
         ConnectWizardStep::PairCode => "CrewRouter 配对 (2/3) · 配对码",
         ConnectWizardStep::PairName => "CrewRouter 配对 (3/3) · 设备名称",
@@ -594,8 +629,21 @@ pub(crate) fn render_connect_dialog(
                 );
                 row_idx += 1;
             }
-            if dialog.section == ConnectSection::Remote {
-                for (idx, item) in dialog.remote_action_items().into_iter().enumerate() {
+            let remote_items = dialog.remote_action_items();
+            if remote_items.is_empty() {
+                if let Some(&r) = rows.get(row_idx) {
+                    row_idx += 1;
+                    write_line(
+                        frame,
+                        Line::from(Span::styled(
+                            "   需要后台服务（blora daemon start）才能远程连接",
+                            theme.mute(),
+                        )),
+                        r,
+                    );
+                }
+            } else if dialog.section == ConnectSection::Remote {
+                for (idx, item) in remote_items.into_iter().enumerate() {
                     let Some(&rect) = rows.get(row_idx) else {
                         break;
                     };
@@ -604,6 +652,50 @@ pub(crate) fn render_connect_dialog(
                     hits.connect_actions
                         .push((rect, ConnectAction::OverviewRow(idx)));
                 }
+            }
+            if let Some(&r) = rows.get(row_idx) {
+                write_line(
+                    frame,
+                    Line::from(Span::styled(
+                        "  Tab 切换分区 · ↑↓ 选择 · Enter 执行 · Esc 关闭",
+                        theme.mute(),
+                    )),
+                    r,
+                );
+            }
+        }
+        ConnectWizardStep::LoginServer => {
+            if let Some(&r) = rows.get(row_idx) {
+                write_line(
+                    frame,
+                    Line::from(Span::styled(
+                        " 请输入要登录的 CrewRouter 地址 (https://...，本地调试可用 http://127.0.0.1):",
+                        theme.fg(theme.text_dim),
+                    )),
+                    r,
+                );
+                row_idx += 1;
+            }
+            if let Some(&r) = rows.get(row_idx) {
+                render_input_box(
+                    frame,
+                    r,
+                    &dialog.server_input,
+                    "https://crewrouter.com",
+                    theme,
+                );
+                row_idx += 2;
+            }
+            if let Some(&r) = rows.get(row_idx) {
+                render_footer_buttons(
+                    frame,
+                    r,
+                    " 开始登录 (Enter) ",
+                    " 返回 (Esc) ",
+                    pointer,
+                    theme,
+                    &mut hits,
+                );
             }
         }
         ConnectWizardStep::PairServer => {
@@ -726,14 +818,14 @@ pub(crate) fn render_connect_dialog(
             }
             if let Some(&r) = rows.get(row_idx) {
                 let submit_label = if dialog.busy {
-                    " 正在配对... "
+                    format!(" {} 正在配对... ", spinner(tick))
                 } else {
-                    " 完成配对并上线 (Enter) "
+                    " 完成配对并上线 (Enter) ".to_owned()
                 };
                 render_footer_buttons(
                     frame,
                     r,
-                    submit_label,
+                    &submit_label,
                     " 上一步 (Esc) ",
                     pointer,
                     theme,

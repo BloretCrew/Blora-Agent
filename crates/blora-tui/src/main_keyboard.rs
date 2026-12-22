@@ -277,6 +277,11 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
             .theme_dialog
             .as_mut()
             .map(|dialog| &mut dialog.minimized),
+        connect: context
+            .modal_presence
+            .connect_dialog
+            .as_mut()
+            .map(|dialog| &mut dialog.minimized),
         provider: context
             .modal_presence
             .provider_dialog
@@ -314,18 +319,6 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
     ) {
         return KeyboardOutcome::Consumed;
     }
-    if project_picker::dispatch_folder_key(
-        top_dialog,
-        key,
-        context.modal_presence.folder_picker,
-        context.runtime,
-        context.sessions,
-        context.index,
-        context.cached,
-        context.values.status,
-    ) {
-        return KeyboardOutcome::Consumed;
-    }
     if input_routing::dispatch_clipboard_key(
         key,
         top_dialog,
@@ -337,10 +330,24 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
             session_picker: context.modal_presence.session_picker.as_mut(),
             question: context.modal_presence.question_dialog.as_mut(),
             add_provider: context.modal_presence.add_provider_dialog.as_mut(),
+            connect: context.modal_presence.connect_dialog.as_mut(),
             git: context.modal_presence.git_dialog.as_mut(),
+            folder: context.modal_presence.folder_picker.as_mut(),
         },
         context.values.coordinator,
         context.sessions,
+    ) {
+        return KeyboardOutcome::Consumed;
+    }
+    if project_picker::dispatch_folder_key(
+        top_dialog,
+        key,
+        context.modal_presence.folder_picker,
+        context.runtime,
+        context.sessions,
+        context.index,
+        context.cached,
+        context.values.status,
     ) {
         return KeyboardOutcome::Consumed;
     }
@@ -377,13 +384,14 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         {
             context.transcript_selection.cancel();
         }
-        code if provider_owns_key(
-            top_dialog,
-            context.modal_presence.provider_dialog.is_some(),
-            context.modal_presence.add_provider_dialog.is_some(),
-        ) == Some(DialogId::AddProvider) =>
+        _code
+            if provider_owns_key(
+                top_dialog,
+                context.modal_presence.provider_dialog.is_some(),
+                context.modal_presence.add_provider_dialog.is_some(),
+            ) == Some(DialogId::AddProvider) =>
         {
-            dispatch_add_provider_key(code, &mut context);
+            dispatch_add_provider_key(key, &mut context);
         }
         _ if session_lifecycle::dispatch_session_navigation_key(
             key.code,
@@ -775,15 +783,21 @@ fn apply_connect_outcome(context: &mut KeyboardContext<'_, '_, '_>) {
                         .ensure_library(dialog, context.scope);
                 }
             } else {
+                let server = context
+                    .modal_presence
+                    .connect_dialog
+                    .as_ref()
+                    .map(|dialog| dialog.server_input.clone())
+                    .unwrap_or_default();
                 context
                     .modal_presence
                     .dialog_stack
                     .activate(DialogId::AddProvider);
                 *context.modal_presence.add_provider_dialog =
-                    Some(crate::add_provider::open_crewrouter_setup_dialog());
+                    Some(crate::add_provider::open_crewrouter_api_key_dialog(&server));
             }
         }
-        view::ConnectOutcome::Login => {
+        view::ConnectOutcome::Login { server } => {
             context
                 .modal_presence
                 .dialog_stack
@@ -792,9 +806,7 @@ fn apply_connect_outcome(context: &mut KeyboardContext<'_, '_, '_>) {
                 .modal_presence
                 .dialog_stack
                 .activate(DialogId::AddProvider);
-            let mut dialog = crate::add_provider::open_crewrouter_setup_dialog();
-            dialog.step = view::AddProviderStep::ApiKey;
-            dialog.auth_mode = view::CrewAuthMode::OAuthDevice;
+            let mut dialog = crate::add_provider::open_crewrouter_login_dialog(&server);
             context
                 .values
                 .provider_jobs
@@ -805,14 +817,14 @@ fn apply_connect_outcome(context: &mut KeyboardContext<'_, '_, '_>) {
     }
 }
 
-fn dispatch_add_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_, '_>) {
+fn dispatch_add_provider_key(key: KeyEvent, context: &mut KeyboardContext<'_, '_, '_>) {
     let Some(dialog) = context.modal_presence.add_provider_dialog.as_mut() else {
         return;
     };
     match context
         .values
         .provider_jobs
-        .handle_add_key(dialog, code, context.scope)
+        .handle_add_key(dialog, key, context.scope)
     {
         add_provider::KeyOutcome::Stay => {}
         add_provider::KeyOutcome::Close => *context.modal_presence.add_provider_dialog = None,
@@ -831,6 +843,14 @@ fn dispatch_add_provider_key(code: KeyCode, context: &mut KeyboardContext<'_, '_
                 Some(&workspace),
             );
             *context.modal_presence.add_provider_dialog = None;
+        }
+        add_provider::KeyOutcome::ModelConnected(message) => {
+            *context.modal_presence.add_provider_dialog = None;
+            crate::connect_wizard::refresh_model_half(context.modal_presence.connect_dialog);
+            if let Some(dialog) = context.modal_presence.connect_dialog.as_mut() {
+                dialog.notice = Some(message.clone());
+            }
+            *context.values.status = message;
         }
     }
 }

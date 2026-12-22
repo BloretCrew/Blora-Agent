@@ -162,6 +162,7 @@ fn run_main(
     let mut provider_jobs = provider_jobs::ProviderJobs::default();
     provider_jobs.attach_daemon(client.clone());
     provider_jobs.set_wake(background_wake_sender.clone());
+    connect_wizard::set_connector_wake(background_wake_sender.clone());
     // PassPort user token of the logged-in user; drives the default provider.
     let mut passport_user_token: Option<String> = None;
     let mut passport_username = provider_dialog::fallback_username(workspace);
@@ -421,6 +422,27 @@ fn run_main(
                 needs_redraw = true;
             }
             if let Some(message) = provider_drain.status {
+                status = message.clone();
+                if let Some(dialog) = connect_dialog.as_mut() {
+                    dialog.notice = Some(message);
+                }
+                needs_redraw = true;
+            }
+            if let Some(message) = provider_drain.model_connected {
+                status = message.clone();
+                add_provider_dialog = None;
+                connect_wizard::refresh_model_half(&mut connect_dialog);
+                if let Some(dialog) = connect_dialog.as_mut() {
+                    dialog.notice = Some(message);
+                }
+                needs_redraw = true;
+            }
+            let connect_service =
+                connect_wizard::service_connect_dialog(connect_dialog.as_mut(), client.as_ref());
+            if connect_service.changed {
+                needs_redraw = true;
+            }
+            if let Some(message) = connect_service.status {
                 status = message;
                 needs_redraw = true;
             }
@@ -837,6 +859,9 @@ fn run_main(
                 || git_jobs.actions_pending()
                 || session_job.pending()
                 || provider_jobs.catalog_loading()
+                || connect_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.animating())
                 || session_picker
                     .as_ref()
                     .is_some_and(|picker| picker.searching);
@@ -1294,7 +1319,9 @@ fn run_main(
                                 session_picker: session_picker.as_mut(),
                                 question: question_dialog.as_mut(),
                                 add_provider: add_provider_dialog.as_mut(),
+                                connect: connect_dialog.as_mut(),
                                 git: git_dialog.as_mut(),
+                                folder: folder_picker.as_mut(),
                             },
                             &session_coordinator,
                             &sessions,
@@ -1463,6 +1490,14 @@ fn run_main(
                                         question: question_dialog.as_mut(),
                                         tool: tool_dialog.as_mut(),
                                         tool_detail: tool_detail_dialog.as_mut(),
+                                        project: project_picker.as_mut(),
+                                        project_rows: project_picker::project_row_count(&sessions),
+                                        settings: settings_dialog.as_mut(),
+                                        theme: theme_dialog.as_mut(),
+                                        provider: provider_dialog.as_mut(),
+                                        add_provider: add_provider_dialog.as_mut(),
+                                        connect: connect_dialog.as_mut(),
+                                        mode: mode_menu.as_mut(),
                                     },
                                 ) {
                                     WheelAction::Consumed => {}

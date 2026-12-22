@@ -52,6 +52,14 @@ daemon 每次启动都会发布新的 `daemon.json`（默认使用新的临时�
 
 在 `/provider` 供应商列表选择“连接 CrewRouter…”，输入实例 HTTPS 地址和 API Key；仅验证并保存在用户配置目录的 `blora/crewrouter.json`（Unix `0600`），不写入 session 事件。已连接后选择 CrewRouter 会进入全宽单步选择器：先在 Team 列表选择工作区，再进入供应商列表，最后进入模型列表，顶部面包屑显示当前层级。模型页可输入文本筛选（匹配模型 ID、名称、别名或系列），Backspace 修改；`Esc` 先清空筛选，再逐级返回，Team 页按 `Esc` 关闭。模型行显示名称、模型 ID、价格、测试延迟/吞吐以及隐藏或停用状态。选中模型后先显示目标 Key 与完整有序回退队列（或 DeepSeek Harness 绑定），再次按 `Enter` 或点击“确认更新”明确确认后才调用 CrewRouter 队列更新；`Esc` 或点击“取消”取消时不改远端 Key 或会话路由。只更新本人 Key 且需 `models.read`、`keys.read`、`keys.secret`、`keys.write`；不可安全识别本人 Key 时拒绝切换。修改队列会影响共享该 Key 的其他客户端。
 
+### 连接中心（`/connect`）
+
+`/connect` 打开 CrewRouter 连接中心，分「模型接入」和「远程连接」两区，`Tab` 切换分区，`↑`/`↓` 选择，`Enter` 执行，`Esc` 关闭。
+
+- **模型接入**：未连接时提供「用 CrewRouter 登录」和「使用 API Key 配置模型」。登录会在单独一步先确认实例地址（HTTPS，或本机 loopback 的 HTTP），再启动设备码 OAuth；API Key 路径同样先确认地址再进入密钥输入。两种方式成功后都**只保存** `crewrouter.json`，不自动更改当前会话或工作区路由，并提示到模型库选择模型——OAuth 网关身份必须指定真实模型，不能使用 `auto` 占位。成功信息以绿色通知显示，红色区域只用于错误；等待授权期间提示文字为中文。已连接时提供浏览/选择模型库、更换 API Key、重新登录和断开模型接入。
+- **远程连接**：仅在 daemon 已连接时可用。提供配对、重连、刷新状态和断开配对；配对依次填写实例地址、配对码和设备名称，提交后由后台线程完成，界面以星动画提示 `正在与服务端通信...`，期间不阻塞渲染。连接中心打开时前台会定时轮询 daemon 的连接器状态（`connecting`/`reconnecting` 等过渡态 500ms，稳定态 2s），状态变化自动刷新。本地直连模式（无 daemon）隐藏远程分区并提示需要后台服务（`blora daemon start`）才能远程连接。
+- 输入步支持粘贴（`Ctrl+V` / 终端粘贴事件，`Ctrl+U` 清空当前字段）；概览步与最小化状态会忽略粘贴。窗口最小化后 `Enter` 只负责恢复，其他按键与粘贴不会穿透到后台。
+
 ## 执行内核（Harness）
 
 单击左上角当前内核名称（默认 `Blora`），或输入 `/harness` 打开执行内核选择窗口。提供 Blora、Claude Code、Codex、Grok Build、Hermes Agent、OpenClaw、OpenCode、Qwen Code、DeepSeek Harness 共九项；每次打开根据 PATH 刷新安装状态，不以参考源码目录判断，也不会自动安装或验证登录。未安装项灰色显示，点击或 Enter 均不能启用。
