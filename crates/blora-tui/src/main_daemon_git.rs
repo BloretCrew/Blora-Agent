@@ -3,7 +3,8 @@
 
 use crate::daemon_client::DaemonClient;
 use crate::view::{
-    GitChangedFile, GitDialog, GitPrimaryAction, GitStatusInfo, Hit, git_primary_action,
+    GitChangedFile, GitCommitAction, GitDialog, GitPrimaryAction, GitStatusInfo, Hit,
+    git_graph_commit_hash, git_primary_action,
 };
 use blora_types::SessionId;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -15,12 +16,15 @@ pub(crate) enum Request {
     Message(Vec<String>),
     Commit(String, Vec<String>),
     Sync(&'static str),
+    Show(String),
+    CommitAction(String, GitCommitAction),
 }
 
 pub(crate) enum Response {
     Open(GitStatusInfo),
     Diff(String, String),
     Message(String),
+    Show(String, String),
     Changed {
         output: String,
         commit: bool,
@@ -115,6 +119,18 @@ pub(crate) fn perform(
         }
         Request::Commit(message, files) => (client.git_commit(id, &message, &files), true),
         Request::Sync(direction) => (client.git_sync(id, direction), false),
+        Request::Show(hash) => {
+            let value = client.git_show(id, &hash).map_err(text)?;
+            return Ok(Response::Show(hash, field(&value, "detail")?));
+        }
+        Request::CommitAction(hash, action) => {
+            let result = match action {
+                GitCommitAction::Checkout => client.git_checkout_commit(id, &hash),
+                GitCommitAction::Revert => client.git_revert_commit(id, &hash),
+                GitCommitAction::CherryPick => client.git_cherry_pick_commit(id, &hash),
+            };
+            (result, false)
+        }
     };
     let output = field(&result.map_err(text)?, "output")?;
     let info = panel(client, id).ok();
@@ -156,6 +172,8 @@ impl Ui {
         }
         let generating = matches!(request, Request::Message(_));
         let syncing = matches!(request, Request::Sync(_) | Request::Commit(..));
+        let showing = matches!(request, Request::Show(_));
+        let commit_action = matches!(request, Request::CommitAction(..));
         commands
             .try_send(crate::main_daemon::Command::GitPanel(id, request))
             .map_err(text)?;
@@ -163,6 +181,8 @@ impl Ui {
         if let Some(dialog) = dialog {
             dialog.generating_message = generating;
             dialog.syncing = syncing;
+            dialog.commit_loading = showing;
+            dialog.commit_working = commit_action;
         }
         Ok(())
     }
@@ -189,8 +209,16 @@ impl Ui {
         };
         dialog.generating_message = false;
         dialog.syncing = false;
+        dialog.commit_loading = false;
+        dialog.commit_working = false;
         match result {
             Ok(Response::Open(_)) => unreachable!(),
+            Ok(Response::Show(hash, detail)) => {
+                if dialog.commit_hash.as_deref() == Some(hash.as_str()) {
+                    dialog.commit_detail = detail;
+                    dialog.scroll = 0;
+                }
+            }
             Ok(Response::Diff(path, diff)) => {
                 dialog.diff_path = Some(path);
                 dialog.diff_text = diff;
@@ -209,6 +237,8 @@ impl Ui {
                     dialog.message.clear();
                     dialog.editing_message = false;
                 }
+                dialog.commit_hash = None;
+                dialog.commit_detail.clear();
                 if let Some(info) = info {
                     *status = Some(info.clone());
                     dialog.info = info;
@@ -231,9 +261,14 @@ impl Ui {
                 dialog.scroll = 0;
             }
             Err(error) => {
-                dialog.feedback = Some(error);
-                dialog.page = 2;
-                dialog.scroll = 0;
+                if dialog.commit_loading || dialog.commit_working {
+                    dialog.commit_detail = format!("操作失败：{error}");
+                    dialog.feedback = Some(error);
+                } else {
+                    dialog.feedback = Some(error);
+                    dialog.page = 2;
+                    dialog.scroll = 0;
+                }
             }
         }
     }
@@ -271,7 +306,9 @@ impl Ui {
             return None;
         }
         if matches!(hit, Some(Hit::TrafficClose))
-            || code == Some(KeyCode::Esc) && !open.editing_message
+            || code == Some(KeyCode::Esc)
+                && !open.editing_message
+                && !(open.page == 1 && open.commit_hash.is_some())
         {
             *dialog = None;
             return None;
@@ -322,6 +359,74 @@ impl Ui {
             }
             open.editing_message = false;
         }
+        if open.page == 1 && open.commit_hash.is_some() {
+            if code == Some(KeyCode::Esc) {
+                open.commit_hash = None;
+                open.commit_detail.clear();
+                open.commit_loading = false;
+                open.scroll = 0;
+                return None;
+            }
+            let commit_action = match (code, hit.as_ref()) {
+                (Some(KeyCode::Char('1')), _) | (_, Some(Hit::GitAction(0))) => {
+                    Some(GitCommitAction::Checkout)
+                }
+                (Some(KeyCode::Char('2')), _) | (_, Some(Hit::GitAction(1))) => {
+                    Some(GitCommitAction::Revert)
+                }
+                (Some(KeyCode::Char('3')), _) | (_, Some(Hit::GitAction(2))) => {
+                    Some(GitCommitAction::CherryPick)
+                }
+                _ => None,
+            };
+            if let Some(action) = commit_action {
+                if dirty {
+                    *status = "请先保存或撤销编辑器草稿".into();
+                    return None;
+                }
+                if let Some(hash) = open.commit_hash.clone() {
+                    open.commit_working = true;
+                    *status = format!("正在{}…", action.label());
+                    return Some(Request::CommitAction(hash, action));
+                }
+                return None;
+            }
+            let scroll_by = match (event, code) {
+                (_, Some(KeyCode::PageUp)) => -10,
+                (_, Some(KeyCode::PageDown)) => 10,
+                (_, Some(KeyCode::Up)) => -1,
+                (_, Some(KeyCode::Down)) => 1,
+                (Event::Mouse(mouse), _) if mouse.kind == MouseEventKind::ScrollUp => -3,
+                (Event::Mouse(mouse), _) if mouse.kind == MouseEventKind::ScrollDown => 3,
+                _ => 0,
+            };
+            if scroll_by != 0 {
+                open.scroll = open.scroll.saturating_add_signed(scroll_by);
+            }
+            return None;
+        }
+        if open.page == 1
+            && let Some(Hit::GitRow(index)) = hit
+        {
+            let hash = open
+                .info
+                .log
+                .lines()
+                .nth(index)
+                .and_then(git_graph_commit_hash);
+            if let Some(hash) = hash {
+                open.selected = index;
+                open.commit_hash = Some(hash.clone());
+                open.commit_detail.clear();
+                open.commit_loading = true;
+                open.commit_working = false;
+                open.scroll = 0;
+                self.last_click = None;
+                *status = format!("读取提交 {hash} 详情…");
+                return Some(Request::Show(hash));
+            }
+            return None;
+        }
         let change_page = match (code, hit.as_ref()) {
             (_, Some(Hit::GitTab(page))) => Some(*page),
             (Some(KeyCode::Left), _) => Some(open.page.saturating_sub(1)),
@@ -331,6 +436,9 @@ impl Ui {
         if let Some(page) = change_page {
             open.page = page;
             open.scroll = 0;
+            open.commit_hash = None;
+            open.commit_detail.clear();
+            open.commit_loading = false;
             self.last_click = None;
             return None;
         }

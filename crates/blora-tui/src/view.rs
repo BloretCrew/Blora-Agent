@@ -74,8 +74,8 @@ pub(super) use session_picker::render_session_picker;
 mod text_helpers;
 mod tool_dialog;
 mod transcript;
-pub(crate) use crate::git_status::git_primary_action;
 pub(crate) use crate::git_status::{GitChangedFile, GitPrimaryAction};
+pub(crate) use crate::git_status::{git_graph_commit_hash, git_primary_action};
 pub(super) use connect_dialog::render_connect_dialog;
 pub use connect_dialog::{
     ConnectDialog, ConnectOutcome, ConnectOverviewActionId, ConnectSection, ConnectWizardStep,
@@ -137,9 +137,9 @@ const SPINNER: &[char] = &[
 ];
 
 pub use dialog_state::{
-    ContextAction, ContextDialog, FolderPicker, GitDialog, GitDialogEnterAction,
+    ContextAction, ContextDialog, FolderPicker, GitCommitAction, GitDialog, GitDialogEnterAction,
     GitDialogKeyAction, GitStatusInfo, HarnessDialog, PassportDialog, ProjectPicker,
-    SettingsDialog, ToolCallDetail, ToolDetailDialog, ToolDialog,
+    SettingsDialog, ToolCallDetail, ToolDetailContent, ToolDetailDialog, ToolDialog,
 };
 
 pub use provider_dialog::{
@@ -1000,9 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_passport_model_displays_blora_not_mock() {
-        assert_eq!(display_model_name("", "Bloret PassPort"), "blora");
-        assert_eq!(display_model_name("", "blora"), "blora");
+    fn empty_model_displays_placeholder() {
         assert_eq!(display_model_name("", "crewrouter"), "—");
         assert_eq!(display_model_name("fusion", "crewrouter"), "fusion");
     }
@@ -1068,6 +1066,10 @@ mod tests {
                 feedback: Some(feedback.clone()),
                 fullscreen: false,
                 minimized: false,
+                commit_hash: None,
+                commit_detail: String::new(),
+                commit_loading: false,
+                commit_working: false,
             };
             let wrapped = git_feedback_lines(Some(&feedback), width as usize);
             assert_eq!(wrapped.join(""), feedback.replace('\n', ""));
@@ -1135,6 +1137,10 @@ mod tests {
             feedback: None,
             fullscreen: false,
             minimized: false,
+            commit_hash: None,
+            commit_detail: String::new(),
+            commit_loading: false,
+            commit_working: false,
         };
         let mut hits = HitMap::default();
         terminal
@@ -1203,6 +1209,59 @@ mod tests {
     }
 
     #[test]
+    fn git_graph_rows_and_commit_detail_actions_are_clickable() {
+        let area = Rect::new(0, 0, 110, 30);
+        let mut dialog = GitDialog::new(GitStatusInfo {
+            branch: "main".into(),
+            added: 0,
+            removed: 0,
+            ahead: 0,
+            behind: 0,
+            stashes: 0,
+            clean: true,
+            raw: String::new(),
+            files: None,
+            diff: String::new(),
+            log: "* abc123 first\n* def456 second\n".into(),
+        });
+        dialog.page = 1;
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| {
+                hits = render_git_dialog(frame, area, &dialog, None, &Theme::current(), 0);
+            })
+            .unwrap();
+        assert_eq!(hits.git_rows.len(), 2);
+        let (row, index) = hits.git_rows[0];
+        assert_eq!(index, 0);
+        assert_eq!(hits.hit(row.x, row.y), Some(Hit::GitRow(0)));
+
+        dialog.commit_hash = Some("abc123".into());
+        dialog.commit_detail = "commit abc123\n\n    first".into();
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| {
+                hits = render_git_dialog(frame, area, &dialog, None, &Theme::current(), 0);
+            })
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let compact = rendered.replace(' ', "");
+        assert!(compact.contains("提交详情"), "{rendered}");
+        assert!(rendered.contains("commit abc123"), "{rendered}");
+        assert_eq!(hits.git_actions.len(), 3);
+        let (rect, index) = hits.git_actions[1];
+        assert_eq!(index, 1);
+        assert_eq!(hits.hit(rect.x, rect.y), Some(Hit::GitAction(1)));
+    }
+
+    #[test]
     fn git_generate_button_uses_running_spinner() {
         let area = Rect::new(0, 0, 110, 30);
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
@@ -1234,6 +1293,10 @@ mod tests {
             feedback: None,
             fullscreen: false,
             minimized: false,
+            commit_hash: None,
+            commit_detail: String::new(),
+            commit_loading: false,
+            commit_working: false,
         };
         let mut hits = HitMap::default();
         terminal
@@ -2037,9 +2100,12 @@ mod tests {
         model.settings_dialog = Some(&dialog);
         model.dialog_stack = &[DialogId::Settings];
         let (page, hits) = sidebar_frame(120, 30, &model);
-        assert!(hits.modal);
-        assert_eq!(hits.hit(2, 3), None);
-        assert!(hits.sidebar.is_none());
+        // Settings is a page, not a modal: the sidebar stays clickable so the
+        // user can switch sessions, while transcript/composer stay blocked.
+        assert!(!hits.modal);
+        assert!(hits.sidebar.is_some());
+        assert!(hits.transcript == Rect::default());
+        assert!(hits.composer == Rect::default());
         let rect = hits.modal_area.unwrap();
         // The page fills the conversation area instead of a centered 76-column dialog.
         assert!(rect.width > 76);
@@ -2049,13 +2115,14 @@ mod tests {
         model.settings_dialog = None;
         model.dialog_stack = &[];
         let (base, base_hits) = sidebar_frame(120, 30, &model);
+        assert_eq!(hits.hit(2, 3), base_hits.hit(2, 3));
         let sample = (rect.x + 2, rect.y + 1);
         assert_ne!(
             page.backend().buffer()[sample].symbol(),
             base.backend().buffer()[sample].symbol()
         );
         let mut state = SidebarState::default();
-        assert!(!state.scroll(&hits, 2, 10, false));
+        assert!(state.scroll(&hits, 2, 10, false));
         assert!(state.scroll(&base_hits, 2, 10, false));
     }
 
@@ -2251,7 +2318,7 @@ mod tests {
         let (lines, hits) = render_passport_with_hits(area, &dialog, None);
         let title_row = lines
             .iter()
-            .position(|line| flatten(line).contains("BloretPassPort登录"))
+            .position(|line| flatten(line).contains("CrewRouter登录"))
             .expect("dialog title rendered");
         // The title row leads with a padding space, then the three dots
         // separated by single spaces. Offsets are relative to the dialog's
@@ -2752,10 +2819,11 @@ mod tests {
             .join("\n");
         assert_eq!(rendered.lines.len(), 1, "{text}");
         assert!(text.contains("搜索了 1 次"), "{text}");
-        assert!(text.contains("思考过程 7 字"), "{text}");
+        assert!(text.contains("思考过程 · 7 字"), "{text}");
         let rows = tool_summary_hit_rows(&rendered.marks, rendered.lines.len(), area, 0);
-        assert_eq!(rows.len(), 1, "{text}");
+        assert_eq!(rows.len(), 2, "{text}");
         assert_eq!(rows[0].1, vec![1]);
+        assert_eq!(rows[1].1, vec![0]);
     }
 
     #[test]
@@ -2956,13 +3024,13 @@ mod tests {
         ProviderDialog {
             options: vec![
                 ProviderOption {
-                    id: "blora".to_owned(),
-                    display: "Bloret PassPort".to_owned(),
-                    hint: "默认 · 200 次/天".to_owned(),
+                    id: "crewrouter".to_owned(),
+                    display: "CrewRouter".to_owned(),
+                    hint: "已登录".to_owned(),
                     available: true,
                     models: vec![ModelOption {
-                        id: "blora".to_owned(),
-                        display: "Blora".to_owned(),
+                        id: "auto".to_owned(),
+                        display: "auto".to_owned(),
                         hint: String::new(),
                         selectable: true,
                         team_id: None,
@@ -3007,7 +3075,7 @@ mod tests {
             crew_model_selected: 0,
             crew_nav: CrewNav::Teams,
             crew_filter: String::new(),
-            selected: 0,
+            selected: 1,
             search: String::new(),
             search_cursor: 0,
             loading: false,
@@ -3034,13 +3102,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("{needle} rendered"))
         };
         let title_row = find_row("选择供应商与模型");
-        let blora_row = find_row("BloretPassPort");
+        let crew_row = find_row("CrewRouter");
         let openai_row = find_row("OpenAI");
         let add_row = find_row("+添加供应商");
-        assert!(blora_row > title_row);
-        assert!(openai_row > blora_row);
+        assert!(crew_row > title_row);
+        assert!(openai_row > crew_row);
         assert!(add_row > openai_row);
-        let marker_row = &lines[blora_row];
+        let marker_row = &lines[openai_row];
         assert!(
             marker_row.contains('❯'),
             "selected row has ❯, got {marker_row}"
@@ -3098,7 +3166,8 @@ mod tests {
     #[test]
     fn provider_dialog_keeps_long_list_selection_visible() {
         let mut dialog = sample_provider_dialog();
-        dialog.options[0].models = (0..30)
+        dialog.selected = 1;
+        dialog.options[1].models = (0..30)
             .map(|index| ModelOption {
                 id: format!("model-{index}"),
                 display: format!("model-{index}"),
@@ -3166,7 +3235,8 @@ mod tests {
         assert!(text.iter().any(|line| line.contains("Beta")));
         assert!(text.iter().any(|line| line.contains("个人")));
         assert!(
-            text.iter().all(|line| !line.contains("BloretPassPort")),
+            text.iter()
+                .all(|line| !line.contains("https://router.example")),
             "the provider column must not compete with the CrewRouter stage"
         );
         assert!(hits.provider_rows.is_empty());
@@ -3893,7 +3963,8 @@ mod tests {
     fn mobile_provider_lists_stack_and_follow_selection() {
         let mut dialog = sample_provider_dialog();
         for index in 0..12 {
-            let mut option = dialog.options[0].clone();
+            let mut option = dialog.options[1].clone();
+            option.id = format!("provider-{index}");
             option.display = format!("provider-{index}");
             dialog.options.push(option);
         }

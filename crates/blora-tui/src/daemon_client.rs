@@ -1166,11 +1166,11 @@ mod tests {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             for (expected_path, response) in [
                 (
-                    "/api/sessions/ses_stream/events?after=3&canonical=1",
+                    "/api/sessions/ses_stream/events?after=3&canonical=true",
                     "data: {\"sequence\":4,\"type\":\"user.message\",\"payload\":{}}\n\n",
                 ),
                 (
-                    "/api/sessions/ses_stream/events?after=4&canonical=1",
+                    "/api/sessions/ses_stream/events?after=4&canonical=true",
                     "data: {\"sequence\":5,\"type\":\"heartbeat\",\"payload\":{}}\n\n",
                 ),
             ] {
@@ -1667,7 +1667,7 @@ mod tests {
                 health(None),
                 health(Some("token-b")),
                 StubExpectation {
-                    path_prefix: "/api/sessions/ses_stream/events?after=3&canonical=1",
+                    path_prefix: "/api/sessions/ses_stream/events?after=3&canonical=true",
                     bearer: Some("token-b"),
                     status: 200,
                     content_type: "text/event-stream",

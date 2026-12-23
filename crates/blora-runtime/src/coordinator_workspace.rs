@@ -21,6 +21,22 @@ impl Runtime {
         LocalBackend::new(Policy::new(path, true)?).git_log()
     }
 
+    pub fn git_show(&self, path: &std::path::Path, hash: &str) -> Result<String> {
+        LocalBackend::new(Policy::new(path, true)?).git_show(hash)
+    }
+
+    pub fn git_checkout_commit(&self, path: &std::path::Path, hash: &str) -> Result<String> {
+        LocalBackend::new(Policy::new(path, true)?).git_checkout_commit(hash)
+    }
+
+    pub fn git_revert_commit(&self, path: &std::path::Path, hash: &str) -> Result<String> {
+        LocalBackend::new(Policy::new(path, true)?).git_revert_commit(hash)
+    }
+
+    pub fn git_cherry_pick_commit(&self, path: &std::path::Path, hash: &str) -> Result<String> {
+        LocalBackend::new(Policy::new(path, true)?).git_cherry_pick_commit(hash)
+    }
+
     pub fn workspace_info(&self, path: &std::path::Path) -> Result<WorkspaceInfo> {
         let policy = Policy::new(path, true)?;
         let backend = LocalBackend::new(policy);

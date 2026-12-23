@@ -7,7 +7,7 @@ use std::sync::{
     mpsc::{self, Receiver},
 };
 
-use blora_auth::{DeviceCode, PassportConfig, PassportUser};
+use blora_crewrouter::{Client, Connection, DeviceCode};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
     Frame,
@@ -20,13 +20,13 @@ use ratatui::{
 pub const VERSION: u32 = 1;
 
 pub(super) struct LoginUpdate {
-    pub token: Option<String>,
+    pub logged_in: bool,
     pub username: String,
     pub status: String,
 }
 
 pub(super) struct LoginState<'a> {
-    pub token: &'a mut Option<String>,
+    pub logged_in: &'a mut bool,
     pub username: &'a mut String,
     pub needs_login: &'a mut bool,
     pub status: &'a mut String,
@@ -36,57 +36,31 @@ pub(super) struct LoginState<'a> {
 }
 
 pub(super) fn apply_login_update(update: LoginUpdate, state: LoginState<'_>) {
-    *state.token = update.token;
-    *state.needs_login = state.token.is_none();
+    *state.logged_in = update.logged_in;
+    *state.needs_login = !update.logged_in;
     *state.username = update.username;
     *state.status = update.status;
     if let Some(dialog) = state.provider {
         let refreshed = crate::provider_dialog::open_provider_dialog(
             state.provider_override,
             state.model_override,
-            state.token.is_some(),
+            update.logged_in,
         );
         *dialog = crate::provider_dialog::refresh_preserving_navigation(dialog, refreshed);
     }
 }
 
-pub(super) fn poll_login(
-    runtime: &blora_runtime::Runtime,
-    guide: &mut Onboarding,
-) -> Option<LoginUpdate> {
-    let user = guide.poll()?;
-    if let Err(error) = runtime.upsert_passport_user(
-        &user.username,
-        user.nickname.as_deref(),
-        user.avatar.as_deref(),
-        user.email.as_deref(),
-        user.apptoken.as_deref(),
-        user.refresh_token.as_deref(),
-        Some(
-            chrono::Utc::now() + chrono::Duration::seconds(user.expires_in.unwrap_or(3600) as i64),
-        ),
-    ) {
-        guide.error(format!("保存账号失败：{error}，请重试"));
-        return None;
-    }
-    let username = user.display_name().to_owned();
-    let token = user.apptoken.filter(|token| !token.trim().is_empty());
-    if token.is_none() {
-        guide.error("账号未返回可用令牌，请重新登录".to_owned());
-    }
+pub(super) fn poll_login(guide: &mut Onboarding) -> Option<LoginUpdate> {
+    let account = guide.poll()?;
     Some(LoginUpdate {
-        token,
-        status: format!("PassPort 登录成功：{username}"),
-        username,
+        logged_in: true,
+        status: format!("CrewRouter 登录成功：{}", account.username),
+        username: account.username,
     })
 }
 
-pub(super) fn poll_and_apply_login(
-    runtime: &blora_runtime::Runtime,
-    guide: &mut Onboarding,
-    state: LoginState<'_>,
-) -> bool {
-    let Some(update) = poll_login(runtime, guide) else {
+pub(super) fn poll_and_apply_login(guide: &mut Onboarding, state: LoginState<'_>) -> bool {
+    let Some(update) = poll_login(guide) else {
         return false;
     };
     apply_login_update(update, state);
@@ -116,9 +90,12 @@ struct Attempt {
     cancel: Arc<AtomicBool>,
     receiver: Receiver<Message>,
 }
+struct AccountLogin {
+    username: String,
+}
 enum Message {
     Device(DeviceCode),
-    User(PassportUser),
+    User(AccountLogin),
     Error(String),
 }
 impl Drop for Attempt {
@@ -159,7 +136,7 @@ pub(super) enum AppliedOutcome {
 
 pub(super) fn apply_outcome(
     outcome: Outcome,
-    runtime: &blora_runtime::Runtime,
+    preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
     guide: &mut Option<Onboarding>,
 ) -> AppliedOutcome {
     match outcome {
@@ -168,7 +145,7 @@ pub(super) fn apply_outcome(
             *guide = None;
             AppliedOutcome::Closed
         }
-        Outcome::Finish => match runtime.complete_tui_onboarding(VERSION) {
+        Outcome::Finish => match preferences.complete_onboarding(VERSION) {
             Ok(()) => {
                 *guide = None;
                 AppliedOutcome::Finished
@@ -186,7 +163,7 @@ pub(super) fn apply_outcome(
 
 pub(super) fn dispatch_event(
     event: Event,
-    runtime: &blora_runtime::Runtime,
+    preferences: &dyn crate::display_preferences::DisplayPreferencesBackend,
     guide: &mut Option<Onboarding>,
     logged_in: bool,
     status: &mut String,
@@ -194,7 +171,7 @@ pub(super) fn dispatch_event(
     let Some(active) = guide.as_mut() else {
         return Some(AppliedOutcome::Stay);
     };
-    let outcome = apply_outcome(active.event(event, logged_in), runtime, guide);
+    let outcome = apply_outcome(active.event(event, logged_in), preferences, guide);
     match outcome {
         AppliedOutcome::Stay => {}
         AppliedOutcome::Closed => {
@@ -259,7 +236,7 @@ impl Onboarding {
                     actions.push((Action::Next, "使用当前账号继续"));
                 }
                 actions.extend([
-                    (Action::Login, "登录 Bloret PassPort / 重试"),
+                    (Action::Login, "登录 CrewRouter 账号 / 重试"),
                     (Action::Skip, "稍后设置（保留当前供应商）"),
                     (Action::Back, "返回欢迎"),
                     (Action::Close, "关闭（不保存）"),
@@ -278,18 +255,41 @@ impl Onboarding {
         let flag = cancel.clone();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = (|| {
-                let config = PassportConfig::from_env()?;
-                let device = config.request_device_code()?;
+            let result = (|| -> Result<AccountLogin, String> {
+                let base = crate::crewrouter::normalize_base_input("");
+                let device = blora_crewrouter::request_device_code_with_scope(
+                    &base,
+                    blora_crewrouter::scope_for(false),
+                )
+                .map_err(|err| err.to_string())?;
                 if flag.load(Ordering::Relaxed) {
-                    return Err(blora_auth::AuthError::Cancelled);
+                    return Err("登录已取消".to_owned());
                 }
                 let _ = sender.send(Message::Device(device.clone()));
-                config.poll_device_cancellable(&device, &flag)
+                let credential = blora_crewrouter::poll_until_authorized(&base, &device, &flag)
+                    .map_err(|err| err.to_string())?;
+                let mut connection = Connection {
+                    base_url: base.clone(),
+                    api_key: String::new(),
+                    key_id: None,
+                    oauth: Some(credential),
+                    account_username: None,
+                };
+                let username = Client::new(connection.clone())
+                    .me()
+                    .ok()
+                    .map(|profile| profile.username)
+                    .filter(|name| !name.trim().is_empty());
+                connection.account_username = username.clone();
+                blora_crewrouter::save_connection(&connection)
+                    .map_err(|err| format!("保存 CrewRouter 账号失败：{err}"))?;
+                Ok(AccountLogin {
+                    username: username.unwrap_or_else(|| "CrewRouter".to_owned()),
+                })
             })();
             let message = match result {
-                Ok(user) => Message::User(user),
-                Err(err) => Message::Error(err.to_string()),
+                Ok(account) => Message::User(account),
+                Err(err) => Message::Error(err),
             };
             let _ = sender.send(message);
         });
@@ -297,7 +297,7 @@ impl Onboarding {
         self.selected = 0;
     }
 
-    pub fn poll(&mut self) -> Option<PassportUser> {
+    pub fn poll(&mut self) -> Option<AccountLogin> {
         loop {
             let message = self.attempt.as_ref()?.receiver.try_recv();
             match message {
@@ -305,12 +305,12 @@ impl Onboarding {
                     self.device = Some(device);
                     self.feedback = "等待浏览器授权；可取消后重试".to_owned();
                 }
-                Ok(Message::User(user)) => {
+                Ok(Message::User(account)) => {
                     self.attempt = None;
                     self.device = None;
-                    self.feedback = format!("登录成功：{}", user.display_name());
+                    self.feedback = format!("登录成功：{}", account.username);
                     self.selected = 0;
-                    return Some(user);
+                    return Some(account);
                 }
                 Ok(Message::Error(error)) => {
                     self.attempt = None;
@@ -500,7 +500,7 @@ impl Onboarding {
                 format!("账号：{username}。点击开始使用保存引导完成状态。")
             }
             Step::Complete => {
-                "已选择稍后设置。供应商配置保持不变，PassPort 使用前仍需登录。".to_owned()
+                "已选择稍后设置。供应商配置保持不变，CrewRouter 账号使用前仍需登录。".to_owned()
             }
         };
         let device = self
@@ -645,7 +645,7 @@ impl Onboarding {
             ],
             Step::Account => vec![
                 Line::from(Span::styled(
-                    "连接账号 · Bloret PassPort",
+                    "连接账号 · CrewRouter",
                     theme.fg(theme.text).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn login_update_commits_credentials_and_refreshes_provider_without_losing_navigation() {
-        let mut token = None;
+        let mut logged_in = false;
         let mut username = "you".to_owned();
         let mut needs_login = true;
         let mut status = String::new();
@@ -778,12 +778,12 @@ mod tests {
 
         apply_login_update(
             LoginUpdate {
-                token: Some("token".to_owned()),
+                logged_in: true,
                 username: "display".to_owned(),
                 status: "signed in".to_owned(),
             },
             LoginState {
-                token: &mut token,
+                logged_in: &mut logged_in,
                 username: &mut username,
                 needs_login: &mut needs_login,
                 status: &mut status,
@@ -793,7 +793,7 @@ mod tests {
             },
         );
 
-        assert_eq!(token.as_deref(), Some("token"));
+        assert!(logged_in);
         assert!(!needs_login);
         assert_eq!(username, "display");
         assert_eq!(status, "signed in");
@@ -806,12 +806,12 @@ mod tests {
 
         apply_login_update(
             LoginUpdate {
-                token: None,
+                logged_in: false,
                 username: "display".to_owned(),
                 status: "token missing".to_owned(),
             },
             LoginState {
-                token: &mut token,
+                logged_in: &mut logged_in,
                 username: &mut username,
                 needs_login: &mut needs_login,
                 status: &mut status,
@@ -821,7 +821,7 @@ mod tests {
             },
         );
         assert!(needs_login);
-        assert!(token.is_none());
+        assert!(!logged_in);
     }
 
     #[test]
@@ -837,9 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn login_poll_persists_account_and_reports_unusable_token() {
-        let runtime =
-            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+    fn login_poll_returns_crewrouter_account() {
         let mut guide = Onboarding::new(true);
         let (sender, receiver) = mpsc::channel();
         guide.attempt = Some(Attempt {
@@ -847,22 +845,16 @@ mod tests {
             receiver,
         });
         sender
-            .send(Message::User(PassportUser {
+            .send(Message::User(AccountLogin {
                 username: "login".into(),
-                nickname: Some("display".into()),
-                apptoken: Some("  ".into()),
-                ..Default::default()
             }))
             .unwrap();
 
-        let update = poll_login(&runtime, &mut guide).unwrap();
-        assert_eq!(update.username, "display");
-        assert!(update.token.is_none());
-        assert!(guide.feedback.contains("未返回可用令牌"));
-        let stored = runtime.user_by_passport_username("login").unwrap().unwrap();
-        assert_eq!(stored.passport_nickname.as_deref(), Some("display"));
-        assert!(stored.passport_token_expires_at.is_some());
-        assert!(poll_login(&runtime, &mut guide).is_none());
+        let update = poll_login(&mut guide).unwrap();
+        assert_eq!(update.username, "login");
+        assert!(update.logged_in);
+        assert_eq!(update.status, "CrewRouter 登录成功：login");
+        assert!(poll_login(&mut guide).is_none());
     }
     fn rendered(guide: &mut Onboarding, width: u16, height: u16, logged_in: bool) -> String {
         let backend = ratatui::backend::TestBackend::new(width, height);
@@ -897,17 +889,19 @@ mod tests {
     #[test]
     fn authorization_details_and_errors_render_in_dialog() {
         let mut guide = Onboarding::new(true);
-        guide.device = Some(DeviceCode::from_public(
-            "private",
-            "TEST-1234",
-            "https://passport.example/authorize",
-            600,
-            5,
-        ));
+        guide.device = Some(DeviceCode {
+            device_code: "private".to_owned(),
+            user_code: "TEST-1234".to_owned(),
+            verification_uri: "https://crewrouter.example/oauth/device".to_owned(),
+            verification_uri_complete:
+                "https://crewrouter.example/oauth/device?user_code=TEST-1234".to_owned(),
+            expires_in: 600,
+            interval: 5,
+        });
         guide.feedback = "等待授权".to_owned();
         let content = rendered(&mut guide, 100, 32, false);
         assert!(content.contains("TEST-1234"));
-        assert!(content.contains("https://passport.example/authorize"));
+        assert!(content.contains("https://crewrouter.example/oauth/device"));
         assert!(!content.contains("private"));
         guide.error("授权已过期，请重试".to_owned());
         assert!(
@@ -1036,10 +1030,8 @@ mod tests {
             receiver,
         });
         sender
-            .send(Message::User(PassportUser {
+            .send(Message::User(AccountLogin {
                 username: "test".into(),
-                apptoken: Some("token".into()),
-                ..Default::default()
             }))
             .unwrap();
         assert_eq!(guide.poll().unwrap().username, "test");

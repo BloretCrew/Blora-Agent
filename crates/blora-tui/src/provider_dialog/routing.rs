@@ -184,6 +184,7 @@ mod tests {
             api_key: "local".into(),
             key_id: Some("other".into()),
             oauth: None,
+            account_username: None,
         };
         let mut confirmation = RoutingConfirmation {
             model_id: "model".into(),

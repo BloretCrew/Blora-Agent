@@ -79,6 +79,7 @@ struct BaseCacheKey {
 #[derive(Clone, Debug)]
 pub(crate) struct ToolSummaryMark {
     line: usize,
+    column: usize,
     width: usize,
     indices: Vec<usize>,
 }
@@ -699,7 +700,9 @@ pub(crate) fn tool_summary_hit_rows(
         if visible_row >= height {
             continue;
         }
-        let offset = TOOL_SUMMARY_TEXT_OFFSET.min(rect.width);
+        let offset = u16::try_from(mark.column)
+            .unwrap_or(TOOL_SUMMARY_TEXT_OFFSET)
+            .min(rect.width);
         let width = u16::try_from(mark.width)
             .unwrap_or(u16::MAX)
             .min(rect.width.saturating_sub(offset));
@@ -1633,6 +1636,97 @@ fn is_activity(item: &TranscriptItem) -> bool {
     )
 }
 
+struct ActivityChip {
+    icon: &'static str,
+    icon_color: Color,
+    text: String,
+    text_style: Style,
+    indices: Vec<usize>,
+}
+
+fn push_chip_line(
+    out: &mut Vec<Line<'static>>,
+    marks: &mut Vec<ToolSummaryMark>,
+    chips: Vec<ActivityChip>,
+    theme: &Theme,
+) {
+    let mut spans = Vec::new();
+    let mut column = 0usize;
+    let chip = theme.bg_raised;
+    let cap = if theme.painted() { "▐" } else { " " };
+    let end_cap = if theme.painted() { "▌" } else { " " };
+    for (position, item) in chips.into_iter().enumerate() {
+        if position > 0 {
+            spans.push(Span::raw(" "));
+            column += 1;
+        }
+        let text_width = item.text.width();
+        marks.push(ToolSummaryMark {
+            line: out.len(),
+            column: column + 3,
+            width: text_width,
+            indices: item.indices,
+        });
+        spans.push(Span::styled(cap, theme.fg(chip)));
+        spans.push(Span::styled(
+            format!("{} ", item.icon),
+            theme.fg(item.icon_color).bg(chip),
+        ));
+        spans.push(Span::styled(item.text, item.text_style.bg(chip)));
+        spans.push(Span::styled(" ", theme.fg(theme.text).bg(chip)));
+        spans.push(Span::styled(end_cap, theme.fg(chip)));
+        column += 5 + text_width;
+    }
+    out.push(Line::from(spans));
+}
+
+fn reasoning_chip(
+    reasoning: &[(usize, &str)],
+    words: usize,
+    theme: &Theme,
+) -> Option<ActivityChip> {
+    if reasoning.is_empty() {
+        return None;
+    }
+    let label = format!(
+        "{} · {words} {}",
+        crate::i18n::tr("reasoning.label", "思考过程"),
+        crate::i18n::tr("reasoning.chars", "字"),
+    );
+    Some(ActivityChip {
+        icon: "◇",
+        icon_color: theme.amber,
+        text: label,
+        text_style: theme.fg(theme.text_dim).add_modifier(Modifier::ITALIC),
+        indices: reasoning.iter().map(|(index, _)| *index).collect(),
+    })
+}
+
+fn tool_chip(group: &[(usize, &TranscriptItem)], theme: &Theme) -> ActivityChip {
+    let items = group.iter().map(|(_, item)| *item).collect::<Vec<_>>();
+    let summary = blora_session::summarize_tool_run(&items, false);
+    let failed = group.iter().any(|(_, item)| {
+        matches!(item, TranscriptItem::Tool { status, .. } if status == "failed" || status == "error")
+    });
+    let running = group.iter().any(|(_, item)| {
+        matches!(item, TranscriptItem::Tool { status, .. } if status == "running" || status == "requested")
+    });
+    let (icon, color) = if failed {
+        ("✕", theme.rust)
+    } else if running {
+        ("⋯", theme.amber)
+    } else {
+        ("✓", theme.sage)
+    };
+    ActivityChip {
+        icon,
+        icon_color: color,
+        text: summary,
+        text_style: theme.fg(theme.text_dim),
+        indices: group.iter().map(|(item_index, _)| *item_index).collect(),
+    }
+}
+
 fn push_activity_group(
     out: &mut Vec<Line<'static>>,
     marks: &mut Vec<ToolSummaryMark>,
@@ -1648,18 +1742,18 @@ fn push_activity_group(
         .collect::<Vec<_>>();
     let reasoning = group
         .iter()
-        .filter_map(|(_, item)| match item {
-            TranscriptItem::Reasoning { text, .. } => Some(text.as_str()),
+        .filter_map(|(index, item)| match item {
+            TranscriptItem::Reasoning { text, .. } => Some((*index, text.as_str())),
             _ => None,
         })
         .collect::<Vec<_>>();
     let words = reasoning
         .iter()
-        .map(|text| text.chars().filter(|ch| !ch.is_whitespace()).count())
+        .map(|(_, text)| text.chars().filter(|ch| !ch.is_whitespace()).count())
         .sum::<usize>();
 
     if show_reasoning {
-        for (index, text) in reasoning.iter().enumerate() {
+        for (index, (_, text)) in reasoning.iter().enumerate() {
             if index > 0 {
                 out.push(Line::default());
             }
@@ -1669,24 +1763,19 @@ fn push_activity_group(
             if !reasoning.is_empty() && !out.is_empty() {
                 out.push(Line::default());
             }
-            push_tool_summary(out, marks, &tools, None, theme);
+            push_chip_line(out, marks, vec![tool_chip(&tools, theme)], theme);
         }
         return;
     }
 
-    if tools.is_empty() {
-        out.push(Line::from(vec![Span::styled(
-            format!(
-                "  ◇ {} · {words} {}",
-                crate::i18n::tr("reasoning.label", "思考过程"),
-                crate::i18n::tr("reasoning.chars", "字"),
-            ),
-            theme.fg(theme.text_dim).add_modifier(Modifier::ITALIC),
-        )]));
-        return;
+    let mut chips = Vec::new();
+    if !tools.is_empty() {
+        chips.push(tool_chip(&tools, theme));
     }
-
-    push_tool_summary(out, marks, &tools, Some(words), theme);
+    if let Some(chip) = reasoning_chip(&reasoning, words, theme) {
+        chips.push(chip);
+    }
+    push_chip_line(out, marks, chips, theme);
 }
 
 fn push_expanded_reasoning(out: &mut Vec<Line<'static>>, text: &str, width: usize, theme: &Theme) {
@@ -1703,51 +1792,117 @@ fn push_expanded_reasoning(out: &mut Vec<Line<'static>>, text: &str, width: usiz
     }
 }
 
-fn push_tool_summary(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecapKind {
+    Started,
+    Completed,
+    Paused,
+    Impossible,
+    Incomplete,
+    Failed,
+}
+
+struct RecapSummary<'a> {
+    kind: RecapKind,
+    cycle: Option<u32>,
+    body: &'a str,
+}
+
+fn parse_recap_summary(summary: &str) -> Option<RecapSummary<'_>> {
+    let rest = summary.strip_prefix("recap: ")?;
+    if let Some(cycle_text) = rest
+        .strip_prefix("开始第 ")
+        .and_then(|text| text.strip_suffix(" 次完成度复核"))
+    {
+        return Some(RecapSummary {
+            kind: RecapKind::Started,
+            cycle: cycle_text.trim().parse::<u32>().ok(),
+            body: "",
+        });
+    }
+    let (kind, body) = if let Some(body) = rest.strip_prefix("已完成 — ") {
+        (RecapKind::Completed, body)
+    } else if let Some(body) = rest.strip_prefix("已暂停 — ") {
+        (RecapKind::Paused, body)
+    } else if let Some(body) = rest.strip_prefix("无法完成 — ") {
+        (RecapKind::Impossible, body)
+    } else if let Some(body) = rest.strip_prefix("未完成，继续工作 — ") {
+        (RecapKind::Incomplete, body)
+    } else if let Some(body) = rest.strip_prefix("复核失败，按完成处理 — ") {
+        (RecapKind::Failed, body)
+    } else {
+        return None;
+    };
+    Some(RecapSummary {
+        kind,
+        cycle: None,
+        body,
+    })
+}
+
+fn push_recap_card(
     out: &mut Vec<Line<'static>>,
-    marks: &mut Vec<ToolSummaryMark>,
-    group: &[(usize, &TranscriptItem)],
-    reasoning_words: Option<usize>,
+    recap: &RecapSummary<'_>,
+    width: usize,
     theme: &Theme,
 ) {
-    let items = group.iter().map(|(_, item)| *item).collect::<Vec<_>>();
-    let mut summary = blora_session::summarize_tool_run(&items, false);
-    if let Some(words) = reasoning_words.filter(|words| *words > 0) {
-        let body = summary.trim_end_matches('。');
-        summary = format!(
-            "{body}，{} {words} {}。",
-            crate::i18n::tr("reasoning.label", "思考过程"),
-            crate::i18n::tr("reasoning.chars", "字"),
-        );
-    }
-    let failed = group.iter().any(|(_, item)| {
-        matches!(item, TranscriptItem::Tool { status, .. } if status == "failed" || status == "error")
-    });
-    let running = group.iter().any(|(_, item)| {
-        matches!(item, TranscriptItem::Tool { status, .. } if status == "running" || status == "requested")
-    });
-    let (icon, color) = if failed {
-        ("✕ ", theme.rust)
-    } else if running {
-        ("⋯ ", theme.amber)
-    } else {
-        ("✓ ", theme.sage)
+    let (icon, color, status_key, status_fallback) = match recap.kind {
+        RecapKind::Started => ("◌", theme.amber, "recap.status.started", "复核中"),
+        RecapKind::Completed => ("✓", theme.sage, "recap.status.completed", "已完成"),
+        RecapKind::Paused => ("⏸", theme.amber, "recap.status.paused", "已暂停"),
+        RecapKind::Impossible => ("✕", theme.rust, "recap.status.impossible", "无法完成"),
+        RecapKind::Incomplete => (
+            "↻",
+            theme.amber,
+            "recap.status.incomplete",
+            "未完成，继续工作",
+        ),
+        RecapKind::Failed => ("✕", theme.rust, "recap.status.failed", "复核失败"),
     };
-    marks.push(ToolSummaryMark {
-        line: out.len(),
-        width: summary.width(),
-        indices: group.iter().map(|(item_index, _)| *item_index).collect(),
-    });
+    let title = crate::i18n::tr("recap.title", "完成度复核");
+    let header = if recap.kind == RecapKind::Started {
+        match recap.cycle {
+            Some(cycle) => crate::i18n::tr("recap.started", "完成度复核 · 第 {cycle} 次")
+                .replace("{cycle}", &cycle.to_string()),
+            None => title,
+        }
+    } else {
+        format!("{title} · {}", crate::i18n::tr(status_key, status_fallback))
+    };
     let chip = theme.bg_raised;
     let cap = if theme.painted() { "▐" } else { " " };
     let end_cap = if theme.painted() { "▌" } else { " " };
     out.push(Line::from(vec![
         Span::styled(cap, theme.fg(chip)),
-        Span::styled(icon, theme.fg(color).bg(chip)),
-        Span::styled(summary, theme.fg(theme.text_dim).bg(chip)),
+        Span::styled(
+            format!(" {icon} "),
+            theme.fg(color).bg(chip).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            header,
+            theme.fg(color).bg(chip).add_modifier(Modifier::BOLD),
+        ),
         Span::styled(" ", theme.fg(theme.text).bg(chip)),
         Span::styled(end_cap, theme.fg(chip)),
     ]));
+    let body = recap.body.trim();
+    if body.is_empty() {
+        return;
+    }
+    let body_width = width.saturating_sub(4).max(8);
+    let mut wrapped = wrap_text(body, body_width);
+    if wrapped.len() > 2 {
+        wrapped.truncate(2);
+        if let Some(last) = wrapped.last_mut() {
+            *last = ellipsize(last, body_width);
+        }
+    }
+    for line in wrapped {
+        out.push(Line::from(vec![
+            Span::styled("  │ ", theme.fg(color)),
+            Span::styled(line, theme.fg(theme.text_dim)),
+        ]));
+    }
 }
 
 pub(super) fn transcript_lines(
@@ -1862,8 +2017,33 @@ pub(super) fn transcript_lines(
                 // Tool runs and reasoning are rendered together by the
                 // activity group above.
             }
-            TranscriptItem::System { summary, .. } => {
-                if !summary.starts_with("checkpoint.") && !summary.starts_with("approval required:")
+            TranscriptItem::System { summary, event_id } => {
+                if let Some(recap) = parse_recap_summary(summary) {
+                    let start_line = out.len();
+                    push_recap_card(&mut out, &recap, width, theme);
+                    if out.len() > start_line {
+                        let text = out[start_line..]
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let grapheme_count = out[start_line..]
+                            .iter()
+                            .map(|line| line_visible_graphemes(line, 0))
+                            .sum();
+                        assistant_blocks.push(AssistantBlock {
+                            start_line,
+                            body_start_line: start_line,
+                            end_line: out.len(),
+                            text,
+                            grapheme_count,
+                            key: format!("recap:{event_id}"),
+                            live: false,
+                            body_column: 0,
+                        });
+                    }
+                } else if !summary.starts_with("checkpoint.")
+                    && !summary.starts_with("approval required:")
                 {
                     // Request failures are red and wrapped: the full error
                     // stays visible (and drag-selectable for copying) instead

@@ -32,7 +32,7 @@ pub fn make_providers(name: &str) -> Vec<Box<dyn Provider>> {
 pub fn default_model_for_provider(spec: &str) -> Option<String> {
     let spec = spec.trim();
     let resolved = if spec.is_empty() {
-        std::env::var("BLORA_PROVIDER").unwrap_or_else(|_| "blora".to_owned())
+        std::env::var("BLORA_PROVIDER").unwrap_or_else(|_| "crewrouter".to_owned())
     } else {
         spec.to_owned()
     };
@@ -59,19 +59,19 @@ fn is_passport_alias(name: &str) -> bool {
     )
 }
 
-/// Resolve the provider chain for an optional logged-in PassPort user.
+/// Resolve the provider chain for an optional account credential.
 ///
-/// Default provider is Bloret PassPort (`blora`). An explicit request or
-/// `BLORA_PROVIDER` overrides it. A missing credential or an unconfigured
-/// provider resolves to an erroring provider so a run fails with an explicit
-/// configuration error instead of a synthetic reply.
+/// Default provider is CrewRouter. An explicit request or `BLORA_PROVIDER`
+/// overrides it. A missing credential or an unconfigured provider resolves to
+/// an erroring provider so a run fails with an explicit configuration error
+/// instead of a synthetic reply.
 #[must_use]
 pub fn resolve_provider_chain(requested: &str, user_token: Option<&str>) -> Vec<Box<dyn Provider>> {
     let explicit = !requested.trim().is_empty();
     let spec = if explicit {
         requested.to_owned()
     } else {
-        std::env::var("BLORA_PROVIDER").unwrap_or_else(|_| "blora".to_owned())
+        std::env::var("BLORA_PROVIDER").unwrap_or_else(|_| "crewrouter".to_owned())
     };
     let mut out = Vec::new();
     for part in spec.split(',') {
@@ -90,7 +90,7 @@ pub fn resolve_provider_chain(requested: &str, user_token: Option<&str>) -> Vec<
                     .unwrap_or_else(|| {
                         Box::new(UnconfiguredProvider::new(
                             "blora",
-                            "未登录 Bloret PassPort 且未配置 API Key，请先使用 /login 登录或通过 /provider 配置供应商",
+                            "未登录账号或凭据不可用，请先使用 /login 登录 CrewRouter 账号，或通过 /provider 配置供应商",
                         ))
                     }),
             ),
@@ -341,10 +341,10 @@ mod tests {
     }
 
     #[test]
-    fn logged_in_user_defaults_to_blora() {
+    fn default_provider_is_crewrouter() {
         let chain = resolve_provider_chain("", Some("tok"));
         assert_eq!(chain.len(), 1);
-        assert_eq!(chain[0].name(), "blora");
+        assert_eq!(chain[0].name(), "crewrouter");
     }
 
     #[test]

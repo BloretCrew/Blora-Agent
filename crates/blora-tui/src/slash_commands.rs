@@ -239,12 +239,10 @@ pub(super) fn slash(context: SlashContext<'_>) -> SlashOutcome {
         "help" => panel("help", slash::help_text(args)),
         "login" => SlashOutcome::Login,
         "onboarding" => SlashOutcome::Onboarding,
-        "logout" => SlashOutcome::LoggedOut(
-            runtime
-                .clear_passport_users()
-                .map(|count| format!("已退出 Passport（清除 {count} 个本地用户）"))
-                .unwrap_or_else(|err| err.to_string()),
-        ),
+        "logout" => SlashOutcome::LoggedOut(match blora_crewrouter::remove_connection() {
+            Ok(()) => "已退出 CrewRouter 账号并清除本地连接".to_owned(),
+            Err(err) => err.to_string(),
+        }),
         "keymap" => panel("keymap", slash::keymap_text()),
         "theme" => apply_theme(args),
         "connect" => SlashOutcome::ConnectDialog,

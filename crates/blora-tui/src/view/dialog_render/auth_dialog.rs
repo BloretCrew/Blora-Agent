@@ -24,7 +24,7 @@ pub(in crate::view) fn render_passport_dialog(
     let inner = paint_dialog_frame(
         frame,
         frame_y,
-        &i18n::tr("dialog.passport_login", "Bloret PassPort 登录"),
+        &i18n::tr("dialog.passport_login", "CrewRouter 登录"),
         pointer,
         theme,
         &mut hits,

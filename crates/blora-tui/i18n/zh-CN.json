@@ -49,7 +49,7 @@
   "hint.add_provider.catalog": " 输入筛选  ·  enter 下一步  ·  esc 关闭",
   "hint.add_provider.review": " enter 保存  ·  ←→ 切换格式  ·  esc 返回",
   "hint.add_provider.next": " enter 下一步  ·  esc 上一步",
-  "passport.instructions": "在浏览器打开下面的链接并输入设备码，授权后这里会自动登录。",
+  "passport.instructions": "在浏览器打开下面的链接并输入设备码，授权 CrewRouter 账号后这里会自动登录。",
   "routing.switch_to": "切换到",
   "dialog.context_usage": "上下文用量",
   "dialog.provider_model": "选择供应商与模型",
@@ -62,7 +62,7 @@
   "dialog.theme": "主题配色",
   "dialog.mode": "运行模式",
   "dialog.sessions": "会话",
-  "dialog.passport_login": "Bloret PassPort 登录",
+  "dialog.passport_login": "CrewRouter 登录",
   "dialog.context_current": "当前上下文",
   "dialog.context_total_progress": "总量进度",
   "context.system_prompt": "系统提示",
@@ -248,5 +248,13 @@
   "presence.status.interrupted": "已中断",
   "transcript.subagent": "子代理",
   "transcript.subagent_result": "子代理结果",
-  "transcript.agent_message": "代理消息"
+  "transcript.agent_message": "代理消息",
+  "recap.title": "完成度复核",
+  "recap.started": "完成度复核 · 第 {cycle} 次",
+  "recap.status.started": "复核中",
+  "recap.status.completed": "已完成",
+  "recap.status.paused": "已暂停",
+  "recap.status.impossible": "无法完成",
+  "recap.status.incomplete": "未完成，继续工作",
+  "recap.status.failed": "复核失败"
 }

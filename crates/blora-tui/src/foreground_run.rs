@@ -1,4 +1,4 @@
-use crate::{conversation, provider_dialog, run_policy, run_result, slash_outcome};
+use crate::{conversation, run_policy, run_result, slash_outcome};
 use blora_policy::PermissionMode;
 use blora_runtime::{CancelToken, Runtime};
 use blora_types::{HarnessKind, Result, RunId, SessionId};
@@ -37,7 +37,6 @@ pub(super) struct RunTarget<'a> {
     pub permission: PermissionMode,
     pub model: &'a str,
     pub provider: &'a str,
-    pub passport_token: Option<&'a str>,
 }
 
 pub(super) struct Draft<'a> {
@@ -156,13 +155,7 @@ impl<'scope> ForegroundRun<'scope> {
         let Some(session) = target.session else {
             return SubmitOutcome::Ignored;
         };
-        match conversation::main_input_submit_action(
-            draft.input,
-            true,
-            self.running(),
-            target.harness == HarnessKind::Blora
-                && provider_dialog::passport_login_required(target.provider, target.passport_token),
-        ) {
+        match conversation::main_input_submit_action(draft.input, true, self.running(), false) {
             MainInputSubmitAction::QueueSteer => {
                 if cancel.is_cancelled()
                     || self
@@ -189,9 +182,9 @@ impl<'scope> ForegroundRun<'scope> {
                     },
                 )
             }
-            MainInputSubmitAction::RequireLogin => {
-                SubmitOutcome::Status("PassPort 未登录或令牌已过期，请执行 /login".to_owned())
-            }
+            MainInputSubmitAction::RequireLogin => SubmitOutcome::Status(
+                "账号凭据不可用，请执行 /login 登录 CrewRouter 账号".to_owned(),
+            ),
             MainInputSubmitAction::StartRun => {
                 let prompt = conversation::prepare_main_input_run(
                     draft.input,
@@ -199,12 +192,8 @@ impl<'scope> ForegroundRun<'scope> {
                     draft.paste_preview,
                     !matches!(source, SubmitSource::Mouse),
                 );
-                let options = run_policy::tui_run_options(
-                    target.permission,
-                    target.model,
-                    target.provider,
-                    target.passport_token.map(str::to_owned),
-                );
+                let options =
+                    run_policy::tui_run_options(target.permission, target.model, target.provider);
                 self.wake(session, options.clone());
                 let cancel = cancel.clone();
                 let session = session.clone();
@@ -271,42 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn submit_preserves_a_login_blocked_draft() {
-        let runtime = Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
-        let session = SessionId::generate();
-        let mut input = "draft".to_owned();
-        let mut history = conversation::InputHistory::default();
-        let mut preview = Some("pasted".to_owned());
-        thread::scope(|scope| {
-            let mut run = ForegroundRun::default();
-            let outcome = run.submit(
-                scope,
-                &runtime,
-                &CancelToken::new(),
-                RunTarget {
-                    session: Some(&session),
-                    harness: HarnessKind::Blora,
-                    permission: PermissionMode::Ask,
-                    model: "",
-                    provider: "",
-                    passport_token: None,
-                },
-                Draft {
-                    input: &mut input,
-                    history: &mut history,
-                    paste_preview: &mut preview,
-                },
-                SubmitSource::Keyboard,
-            );
-            assert!(matches!(outcome, SubmitOutcome::Status(_)));
-            assert!(!run.running());
-        });
-        assert_eq!(input, "draft");
-        assert!(history.is_empty());
-        assert_eq!(preview.as_deref(), Some("pasted"));
-    }
-
-    #[test]
     fn finish_reports_foreground_completion_for_redraws() {
         thread::scope(|scope| {
             let (sender, receiver) = std::sync::mpsc::channel();
@@ -368,7 +321,6 @@ mod tests {
                             permission: PermissionMode::Ask,
                             model: "",
                             provider: "scripted",
-                            passport_token: None,
                         },
                         Draft {
                             input: &mut input,

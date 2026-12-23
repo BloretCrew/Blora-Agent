@@ -258,7 +258,6 @@ pub(super) struct CompletionContext<'scope, 'state> {
     pub external_harness: bool,
     pub model: &'state str,
     pub provider: &'state str,
-    pub token: Option<String>,
     pub git_status: &'state mut Option<crate::view::GitStatusInfo>,
 }
 
@@ -284,7 +283,6 @@ pub(super) fn finish_frame<'scope>(
         external_harness,
         model,
         provider,
-        token,
         git_status,
     } = context;
 
@@ -301,7 +299,6 @@ pub(super) fn finish_frame<'scope>(
         permission,
         if external_harness { "" } else { model },
         if external_harness { "" } else { provider },
-        token,
     );
     foreground_finished || git_finished
 }
@@ -311,7 +308,7 @@ pub(super) struct PresentationInput<'a> {
     pub provider_override: &'a str,
     pub env_model: &'a str,
     pub env_provider: &'a str,
-    pub passport_token_present: bool,
+    pub account_logged_in: bool,
     pub foreground_running: bool,
     pub daemon_running: bool,
     pub base_scroll: usize,
@@ -342,7 +339,7 @@ pub(super) fn presentation(input: PresentationInput<'_>) -> FramePresentation<'_
         input.provider_override
     };
     FramePresentation {
-        logged_in: input.passport_token_present,
+        logged_in: input.account_logged_in,
         model,
         provider,
         running: input.foreground_running || input.daemon_running,
@@ -357,7 +354,7 @@ pub(super) fn environment_presentation() -> (String, String) {
     let provider = std::env::var("BLORA_PROVIDER")
         .ok()
         .filter(|provider| !provider.is_empty())
-        .unwrap_or_else(|| "Bloret PassPort".to_owned());
+        .unwrap_or_else(|| "CrewRouter".to_owned());
     (model, provider)
 }
 
@@ -373,14 +370,14 @@ mod presentation_tests {
         let expected_provider = std::env::var("BLORA_PROVIDER")
             .ok()
             .filter(|provider| !provider.is_empty())
-            .unwrap_or_else(|| "Bloret PassPort".to_owned());
+            .unwrap_or_else(|| "CrewRouter".to_owned());
         let (env_model, env_provider) = environment_presentation();
         let frame = presentation(PresentationInput {
             model_override: "",
             provider_override: "",
             env_model: &env_model,
             env_provider: &env_provider,
-            passport_token_present: true,
+            account_logged_in: true,
             foreground_running: true,
             daemon_running: false,
             base_scroll: 7,
@@ -399,7 +396,7 @@ mod presentation_tests {
             provider_override: "chosen-provider",
             env_model: &env_model,
             env_provider: &env_provider,
-            passport_token_present: false,
+            account_logged_in: false,
             foreground_running: false,
             daemon_running: true,
             base_scroll: 2,

@@ -301,6 +301,7 @@ pub(super) async fn oauth_poll(
                     api_key: String::new(),
                     key_id: None,
                     oauth: Some(credential.clone()),
+                    account_username: None,
                 };
                 blora_crewrouter::save_connection(&connection)
                     .map_err(|error| ApiError(format!("保存 CrewRouter 登录失败：{error}")))?;

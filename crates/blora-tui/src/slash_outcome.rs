@@ -177,9 +177,9 @@ pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>)
         logged_in,
         theme_dialog,
         connect_dialog,
-        passport_user_token,
-        passport_username,
-        passport_needs_login,
+        account_logged_in,
+        account_username,
+        account_needs_login,
         onboarding,
         right_panel,
         mcp_dialog,
@@ -259,11 +259,11 @@ pub(super) fn apply_slash(outcome: SlashOutcome, context: SlashApplyContext<'_>)
         SlashOutcome::LoggedOut(text) => {
             *notice = None;
             *status = text;
-            *passport_user_token = None;
-            *passport_username = crate::provider_dialog::fallback_username(
+            *account_logged_in = false;
+            *account_username = crate::provider_dialog::fallback_username(
                 &std::env::current_dir().unwrap_or_default(),
             );
-            *passport_needs_login = true;
+            *account_needs_login = true;
             false
         }
     }
@@ -282,20 +282,11 @@ pub(super) struct SlashApplyContext<'a> {
     pub logged_in: bool,
     pub theme_dialog: &'a mut Option<view::ThemeDialog>,
     pub connect_dialog: &'a mut Option<view::ConnectDialog>,
-    pub passport_user_token: &'a mut Option<String>,
-    pub passport_username: &'a mut String,
-    pub passport_needs_login: &'a mut bool,
+    pub account_logged_in: &'a mut bool,
+    pub account_username: &'a mut String,
+    pub account_needs_login: &'a mut bool,
     pub onboarding: &'a mut Option<onboarding::Onboarding>,
     pub mcp_dialog: &'a mut Option<view::McpDialog>,
-}
-
-pub(super) fn passport_display_name(user: &blora_storage::UserRecord) -> Option<String> {
-    user.passport_nickname
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .or(user.passport_username.as_deref())
-        .map(ToOwned::to_owned)
 }
 
 pub(super) fn change_harness(
@@ -338,58 +329,6 @@ pub(super) fn steer_queued(kind: blora_types::HarnessKind) -> String {
 }
 
 #[cfg(test)]
-mod passport_login_tests {
-    use super::passport_login_required;
-
-    #[test]
-    fn requires_login_for_default_passport_without_token() {
-        assert!(passport_login_required("", None));
-        assert!(passport_login_required("Bloret PassPort", None));
-        assert!(!passport_login_required("", Some("token")));
-    }
-
-    #[test]
-    fn only_usable_old_credentials_bypass_first_use() {
-        let runtime =
-            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
-        let expiry = chrono::Utc::now() + chrono::Duration::hours(1);
-        let user = runtime
-            .upsert_passport_user("valid", None, None, None, Some("token"), None, Some(expiry))
-            .unwrap();
-        assert_eq!(
-            super::usable_passport_token(&runtime, &user)
-                .unwrap()
-                .as_deref(),
-            Some("token")
-        );
-        assert!(!super::onboarding::needs_onboarding(0, true));
-        let expired = runtime
-            .upsert_passport_user(
-                "expired",
-                None,
-                None,
-                None,
-                Some("token"),
-                None,
-                Some(chrono::Utc::now() - chrono::Duration::hours(1)),
-            )
-            .unwrap();
-        assert!(
-            super::usable_passport_token(&runtime, &expired)
-                .unwrap()
-                .is_none()
-        );
-        assert!(super::onboarding::needs_onboarding(0, false));
-    }
-
-    #[test]
-    fn allows_explicit_provider_without_passport_token() {
-        assert!(!passport_login_required("crewrouter", None));
-        assert!(!passport_login_required("scripted", None));
-    }
-}
-
-#[cfg(test)]
 mod harness_command_tests {
     use super::*;
 
@@ -425,9 +364,9 @@ mod harness_command_tests {
         let mut provider_dialog = None;
         let mut theme_dialog = None;
         let mut connect_dialog = None;
-        let mut passport_user_token = None;
-        let mut passport_username = "you".to_owned();
-        let mut passport_needs_login = true;
+        let mut account_logged_in = false;
+        let mut account_username = "you".to_owned();
+        let mut account_needs_login = true;
         let mut onboarding = None;
         let mut mcp_dialog = None;
         assert!(matches!(
@@ -447,9 +386,9 @@ mod harness_command_tests {
                     logged_in: false,
                     theme_dialog: &mut theme_dialog,
                     connect_dialog: &mut connect_dialog,
-                    passport_user_token: &mut passport_user_token,
-                    passport_username: &mut passport_username,
-                    passport_needs_login: &mut passport_needs_login,
+                    account_logged_in: &mut account_logged_in,
+                    account_username: &mut account_username,
+                    account_needs_login: &mut account_needs_login,
                     onboarding: &mut onboarding,
                     mcp_dialog: &mut mcp_dialog,
                 },
@@ -472,9 +411,9 @@ mod harness_command_tests {
         let mut provider_dialog = None;
         let mut theme_dialog = None;
         let mut connect_dialog = None;
-        let mut passport_user_token = None;
-        let mut passport_username = "you".to_owned();
-        let mut passport_needs_login = true;
+        let mut account_logged_in = false;
+        let mut account_username = "you".to_owned();
+        let mut account_needs_login = true;
         let mut onboarding = None;
         let mut mcp_dialog = None;
 
@@ -495,9 +434,9 @@ mod harness_command_tests {
                     logged_in: false,
                     theme_dialog: &mut theme_dialog,
                     connect_dialog: &mut connect_dialog,
-                    passport_user_token: &mut passport_user_token,
-                    passport_username: &mut passport_username,
-                    passport_needs_login: &mut passport_needs_login,
+                    account_logged_in: &mut account_logged_in,
+                    account_username: &mut account_username,
+                    account_needs_login: &mut account_needs_login,
                     onboarding: &mut onboarding,
                     mcp_dialog: &mut mcp_dialog,
                 },

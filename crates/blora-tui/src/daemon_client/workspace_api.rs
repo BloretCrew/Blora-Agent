@@ -129,4 +129,44 @@ impl DaemonClient {
         }
         self.get_json(&path)
     }
+
+    pub fn git_show(&self, session_id: &str, hash: &str) -> Result<Value, DaemonClientError> {
+        self.get_json(&format!(
+            "/api/sessions/{session_id}/git/show?hash={}",
+            encode_query_component(hash)
+        ))
+    }
+
+    pub fn git_checkout_commit(
+        &self,
+        session_id: &str,
+        hash: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!("/api/sessions/{session_id}/git/checkout_commit"),
+            &serde_json::json!({"confirmed": true, "hash": hash}),
+        )
+    }
+
+    pub fn git_revert_commit(
+        &self,
+        session_id: &str,
+        hash: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!("/api/sessions/{session_id}/git/revert_commit"),
+            &serde_json::json!({"confirmed": true, "hash": hash}),
+        )
+    }
+
+    pub fn git_cherry_pick_commit(
+        &self,
+        session_id: &str,
+        hash: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.post_json(
+            &format!("/api/sessions/{session_id}/git/cherry_pick_commit"),
+            &serde_json::json!({"confirmed": true, "hash": hash}),
+        )
+    }
 }

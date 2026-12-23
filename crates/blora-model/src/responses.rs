@@ -332,7 +332,10 @@ pub fn parse_responses_sse(
             _ => {}
         }
     }
-    if !terminated && !saw_event {
+    if !terminated {
+        if !saw_event {
+            return Err(http::incomplete_stream("response.completed"));
+        }
         return Err(http::incomplete_stream("response.completed"));
     }
     for (_, partial) in pending {

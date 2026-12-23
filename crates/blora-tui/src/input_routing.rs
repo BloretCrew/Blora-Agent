@@ -198,6 +198,19 @@ pub(super) fn open_tool_summary(
     *dialog = Some(view::ToolDialog::new(tools));
 }
 
+pub(super) fn open_reasoning_detail(
+    stack: &mut DialogStack,
+    entries: Vec<String>,
+    detail: &mut Option<view::ToolDetailDialog>,
+) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    stack.activate(DialogId::ToolDetail);
+    *detail = Some(view::ToolDetailDialog::reasoning(entries));
+    true
+}
+
 pub(super) fn dispatch_tool_summary_pointer(
     top: Option<DialogId>,
     hit: Option<&view::Hit>,
@@ -206,8 +219,9 @@ pub(super) fn dispatch_tool_summary_pointer(
     side_chat: Option<(&blora_types::SessionId, &blora_session::SessionProjection)>,
     stack: &mut DialogStack,
     dialog: &mut Option<view::ToolDialog>,
+    detail: &mut Option<view::ToolDetailDialog>,
 ) -> bool {
-    if top == Some(DialogId::Tool) {
+    if matches!(top, Some(DialogId::Tool | DialogId::ToolDetail)) {
         return true;
     }
     let Some(hit @ (view::Hit::ToolSummary(_) | view::Hit::SideToolSummary(_, _))) = hit else {
@@ -217,6 +231,12 @@ pub(super) fn dispatch_tool_summary_pointer(
         return true;
     }
     let tools = conversation::tool_details_for_hit(hit, projection, side_chat).unwrap_or_default();
+    if tools.is_empty()
+        && let Some(entries) = conversation::reasoning_texts_for_hit(hit, projection, side_chat)
+        && open_reasoning_detail(stack, entries, detail)
+    {
+        return true;
+    }
     open_tool_summary(stack, tools, dialog);
     true
 }
@@ -517,7 +537,17 @@ pub(super) fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>)
             )
             | (
                 Some(DialogId::Settings),
-                Some(Hit::SettingsRow(_) | Hit::SettingsTab(_) | Hit::Mode | Hit::Harness)
+                Some(
+                    Hit::SettingsRow(_)
+                        | Hit::SettingsTab(_)
+                        | Hit::SidebarSession(_)
+                        | Hit::SidebarSettings
+                        | Hit::SidebarToggle
+                        | Hit::PrevSession
+                        | Hit::NextSession
+                        | Hit::Mode
+                        | Hit::Harness
+                )
             )
             | (
                 Some(DialogId::Context),
@@ -845,7 +875,10 @@ mod tests {
         ));
         assert_eq!(stack.top(), Some(DialogId::ToolDetail));
         assert_eq!(
-            detail_dialog.as_ref().unwrap().tool.output.as_deref(),
+            detail_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.tool())
+                .and_then(|tool| tool.output.as_deref()),
             Some("ok")
         );
         assert!(!open_tool_detail(&mut stack, None, &mut detail_dialog));
@@ -891,7 +924,10 @@ mod tests {
         );
         assert_eq!(stack.top(), Some(DialogId::ToolDetail));
         assert_eq!(
-            detail.as_ref().map(|dialog| dialog.tool.name.as_str()),
+            detail
+                .as_ref()
+                .and_then(|dialog| dialog.tool())
+                .map(|tool| tool.name.as_str()),
             Some("write_file")
         );
         tool_key(
@@ -977,6 +1013,7 @@ mod tests {
         let hit = view::Hit::ToolSummary(vec![0]);
         let mut stack = DialogStack::default();
         let mut dialog = None;
+        let mut detail = None;
         assert!(dispatch_tool_summary_pointer(
             Some(DialogId::Tool),
             Some(&view::Hit::Notice),
@@ -985,6 +1022,7 @@ mod tests {
             None,
             &mut stack,
             &mut dialog,
+            &mut detail,
         ));
         assert!(dispatch_tool_summary_pointer(
             None,
@@ -994,6 +1032,7 @@ mod tests {
             Some((&session, &projection)),
             &mut stack,
             &mut dialog,
+            &mut detail,
         ));
         assert!(dialog.is_none());
         assert!(dispatch_tool_summary_pointer(
@@ -1004,10 +1043,46 @@ mod tests {
             Some((&session, &projection)),
             &mut stack,
             &mut dialog,
+            &mut detail,
         ));
         assert_eq!(stack.top(), Some(DialogId::Tool));
         assert!(dialog.is_some());
         drop(runtime);
+    }
+
+    #[test]
+    fn reasoning_summary_hit_opens_reasoning_detail_dialog() {
+        let session = blora_types::SessionId::generate();
+        let mut projection = blora_session::SessionProjection::default();
+        projection
+            .transcript
+            .push(blora_session::TranscriptItem::Reasoning {
+                text: "先检查项目结构，再决定改动。".to_owned(),
+                event_id: blora_types::EventId::generate(),
+            });
+        let hit = view::Hit::ToolSummary(vec![0]);
+        let mut stack = DialogStack::default();
+        let mut dialog = None;
+        let mut detail = None;
+        assert!(dispatch_tool_summary_pointer(
+            None,
+            Some(&hit),
+            true,
+            Some(&projection),
+            Some((&session, &projection)),
+            &mut stack,
+            &mut dialog,
+            &mut detail,
+        ));
+        assert_eq!(stack.top(), Some(DialogId::ToolDetail));
+        assert!(dialog.is_none());
+        let detail = detail.expect("reasoning detail dialog");
+        match &detail.content {
+            view::ToolDetailContent::Reasoning(entries) => {
+                assert_eq!(entries, &vec!["先检查项目结构，再决定改动。".to_owned()]);
+            }
+            _ => panic!("expected reasoning content"),
+        }
     }
 
     struct ActivityBackend {
@@ -1335,7 +1410,6 @@ mod tests {
             DialogId::Theme,
             DialogId::Provider,
             DialogId::Context,
-            DialogId::Settings,
             DialogId::Onboarding,
             DialogId::Question,
         ] {
@@ -1356,9 +1430,25 @@ mod tests {
             Some(DialogId::Provider),
             Some(&view::Hit::ProviderRow(0))
         ));
-        for hit in [view::Hit::Mode, view::Hit::Harness] {
+        for hit in [
+            view::Hit::SidebarSession(0),
+            view::Hit::SidebarSettings,
+            view::Hit::SidebarToggle,
+            view::Hit::PrevSession,
+            view::Hit::NextSession,
+            view::Hit::Mode,
+            view::Hit::Harness,
+        ] {
             assert!(dialog_accepts_hit(Some(DialogId::Settings), Some(&hit)));
         }
+        assert!(!dialog_accepts_hit(
+            Some(DialogId::Settings),
+            Some(&view::Hit::Composer)
+        ));
+        assert!(!dialog_accepts_hit(
+            Some(DialogId::Settings),
+            Some(&view::Hit::Allow)
+        ));
         for hit in [
             view::Hit::CrewTeamRow(0),
             view::Hit::CrewProviderRow(0),

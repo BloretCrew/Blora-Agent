@@ -7,6 +7,7 @@ use super::*;
 
 const LIST_TITLE: &str = "详细工具调用";
 const DETAIL_TITLE: &str = "工具调用详情";
+const REASONING_TITLE: &str = "思考过程";
 
 pub fn render_tool_dialog(
     frame: &mut Frame<'_>,
@@ -247,6 +248,39 @@ fn status_label(status: &str) -> &str {
     }
 }
 
+fn reasoning_detail_lines(entries: &[String], width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let content_width = width.saturating_sub(4).max(12);
+    let total_chars = entries
+        .iter()
+        .map(|entry| entry.chars().filter(|ch| !ch.is_whitespace()).count())
+        .sum::<usize>();
+    let mut lines = vec![Line::from(vec![
+        Span::styled("思考过程 · ", theme.fg(theme.text_dim)),
+        Span::styled(
+            format!("{total_chars} 字"),
+            theme.fg(theme.amber).add_modifier(Modifier::BOLD),
+        ),
+    ])];
+    for (index, entry) in entries.iter().enumerate() {
+        lines.push(Line::default());
+        if entries.len() > 1 {
+            lines.push(section_header(&format!("第 {} 段", index + 1), theme));
+        }
+        let text = entry.trim();
+        if text.is_empty() {
+            lines.push(Line::from(Span::styled("  （空）", theme.mute())));
+            continue;
+        }
+        lines.extend(wrap_labeled_text(
+            "  ",
+            text,
+            content_width,
+            theme.mute().add_modifier(Modifier::ITALIC),
+        ));
+    }
+    lines
+}
+
 fn tool_detail_lines(tool: &ToolCallDetail, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let content_width = width.saturating_sub(4).max(12);
     let (icon, color) = status_visual(&tool.status, theme);
@@ -403,7 +437,11 @@ pub fn render_tool_detail_dialog(
     let Some(frame_area) = frame_area else {
         return hits;
     };
-    let inner = paint_dialog_frame(frame, frame_area, DETAIL_TITLE, pointer, theme, &mut hits);
+    let title = match &dialog.content {
+        ToolDetailContent::Reasoning(_) => REASONING_TITLE,
+        ToolDetailContent::Tool(_) => DETAIL_TITLE,
+    };
+    let inner = paint_dialog_frame(frame, frame_area, title, pointer, theme, &mut hits);
     let [_, body, hint_row] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -424,7 +462,14 @@ pub fn render_tool_detail_dialog(
         body.width.saturating_sub(u16::from(has_scrollbar)),
         body.height,
     );
-    let lines = tool_detail_lines(&dialog.tool, content_area.width as usize, theme);
+    let lines = match &dialog.content {
+        ToolDetailContent::Tool(tool) => {
+            tool_detail_lines(tool, content_area.width as usize, theme)
+        }
+        ToolDetailContent::Reasoning(entries) => {
+            reasoning_detail_lines(entries, content_area.width as usize, theme)
+        }
+    };
     let max_scroll = lines.len().saturating_sub(viewport);
     dialog.max_scroll.set(max_scroll);
     let start = dialog.scroll.min(max_scroll);

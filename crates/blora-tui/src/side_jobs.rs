@@ -23,15 +23,12 @@ impl<'scope> SideJobs<'scope> {
         permission: PermissionMode,
         model: &str,
         provider: &str,
-        token: Option<String>,
     ) {
         reap_finished(&mut self.jobs);
         let Some(runtime) = runtime else {
             return;
         };
-        if let Some(job) =
-            panel.start_requested_run(scope, runtime, permission, model, provider, token)
-        {
+        if let Some(job) = panel.start_requested_run(scope, runtime, permission, model, provider) {
             self.jobs.push(job);
         }
     }
@@ -114,7 +111,6 @@ mod tests {
                 blora_policy::PermissionMode::Ask,
                 "",
                 "",
-                None,
             );
             assert!(jobs.jobs.is_empty());
         });

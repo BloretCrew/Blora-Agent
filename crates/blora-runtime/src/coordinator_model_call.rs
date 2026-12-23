@@ -131,10 +131,23 @@ impl Runtime {
                             )
                         }
                         StreamEvent::ReasoningDelta(text) => {
-                            if reasoning.len() < MAX_REASONING_CHARS {
-                                reasoning.push_str(&text);
+                            let remaining = MAX_REASONING_CHARS.saturating_sub(reasoning.len());
+                            if remaining == 0 {
+                                return Ok(());
                             }
-                            Ok(())
+                            let chunk: String = text.chars().take(remaining).collect();
+                            if chunk.is_empty() {
+                                return Ok(());
+                            }
+                            reasoning.push_str(&chunk);
+                            self.emit(
+                                session_id,
+                                Some(run_id),
+                                Some(turn_id),
+                                KnownPayload::AssistantReasoning(AssistantReasoning {
+                                    text: chunk,
+                                }),
+                            )
                         }
                         StreamEvent::ReasoningComplete => Ok(()),
                         StreamEvent::ToolCall(_) => Ok(()),
@@ -157,16 +170,6 @@ impl Runtime {
                                     tool: call.name.clone(),
                                     arguments,
                                     call_id: Some(call.id.clone()),
-                                }),
-                            )?;
-                        }
-                        if !reasoning.trim().is_empty() {
-                            self.emit(
-                                session_id,
-                                Some(run_id),
-                                Some(turn_id),
-                                KnownPayload::AssistantReasoning(AssistantReasoning {
-                                    text: reasoning,
                                 }),
                             )?;
                         }

@@ -5,7 +5,6 @@ pub(super) fn tui_run_options(
     permission_mode: PermissionMode,
     model: &str,
     provider: &str,
-    passport_user_token: Option<String>,
 ) -> RunOptions {
     RunOptions {
         permission: Some(permission_mode),
@@ -14,7 +13,7 @@ pub(super) fn tui_run_options(
         can_ask: true,
         model: model.to_owned(),
         provider: provider.to_owned(),
-        passport_user_token,
+        passport_user_token: None,
         ..RunOptions::default()
     }
 }

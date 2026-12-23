@@ -176,6 +176,7 @@ mod tests {
             api_key: "key".to_owned(),
             key_id: None,
             oauth: None,
+            account_username: None,
         });
         assert_eq!(provider.default_model(), Some("auto"));
     }
@@ -224,6 +225,7 @@ mod tests {
             api_key: "key".to_owned(),
             key_id: None,
             oauth: None,
+            account_username: None,
         });
         let response = provider
             .post(

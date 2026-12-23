@@ -103,7 +103,7 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub right_panel: &'a mut right_panel::RightPanel,
     pub dialog_stack: &'a mut DialogStack,
     pub dialog_presence: DialogPresence,
-    pub dialogue: PointerDialogs<'a>,
+    pub dialogue: PointerDialogs,
     pub settings_values: PointerSettings<'a>,
     pub tool_summary_click: &'a mut ToolSummaryClick,
     pub transcript_selection: &'a mut TranscriptSelection,
@@ -147,11 +147,10 @@ pub(super) struct PointerContext<'a, 'scope, 'env> {
     pub approvals_dirty: &'a mut bool,
 }
 
-pub(super) struct PointerDialogs<'a> {
+pub(super) struct PointerDialogs {
     pub foreground_running: bool,
     pub logged_in: bool,
     pub current_harness: blora_types::HarnessKind,
-    pub passport_token: Option<&'a str>,
 }
 
 pub(super) struct PointerSettings<'a> {
@@ -332,6 +331,7 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
             .map(|chat| (&chat.id, &chat.projection)),
         context.dialog_stack,
         context.tool_dialog,
+        context.tool_detail_dialog,
     ) {
         if open_tool_summary
             && matches!(
@@ -384,7 +384,6 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
                 *context.permission_mode,
                 selected_model,
                 selected_provider,
-                context.dialogue.passport_token.map(str::to_owned),
             )
         },
         Instant::now(),

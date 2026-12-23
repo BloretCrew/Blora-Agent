@@ -8,12 +8,12 @@ mod startup;
 pub(crate) use routing::apply_crew_route;
 pub(crate) use routing::prepare_crew_confirmation;
 pub(crate) use startup::fallback_username;
-pub(super) use startup::startup_passport;
+pub(super) use startup::startup_account;
 
 use crate::right_panel;
 use crate::view;
 use blora_runtime::Runtime;
-use blora_types::{Result, SessionId};
+use blora_types::SessionId;
 use crossterm::event::KeyCode;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -645,31 +645,30 @@ fn crewrouter_option(
     }
 }
 
-/// Built-in list is Bloret PassPort plus any saved vendors. Extra vendors
+/// Saved vendors plus the CrewRouter account connection. Extra vendors
 /// come from the add-provider wizard.
 pub(super) fn provider_options(
     provider_override: &str,
-    logged_in: bool,
+    _logged_in: bool,
 ) -> Vec<view::ProviderOption> {
     let override_id = provider_override.trim().to_owned();
     let current = |id: &str| {
         if override_id.is_empty() {
-            id.eq_ignore_ascii_case("blora")
+            id.eq_ignore_ascii_case("crewrouter")
         } else {
             override_id.eq_ignore_ascii_case(id)
         }
     };
-    let mut entries: Vec<view::ProviderOption> = vec![view::ProviderOption {
-        id: "blora".to_owned(),
-        display: "Bloret PassPort".to_owned(),
-        hint: if logged_in {
-            "默认 · 200 次/天".to_owned()
-        } else {
-            "未登录 · /login 或回车登录".to_owned()
-        },
-        available: logged_in,
-        models: models_for_provider("blora"),
-    }];
+    let mut entries: Vec<view::ProviderOption> = Vec::new();
+    let crewrouter_connection = blora_crewrouter::load_connection();
+    match crewrouter_connection.as_ref() {
+        Ok(Some(connection)) => entries.push(crewrouter_option(Some(connection), None)),
+        Ok(None) => entries.push(crewrouter_option(None, None)),
+        Err(error) => {
+            let message = error.to_string();
+            entries.push(crewrouter_option(None, Some(&message)));
+        }
+    }
     for saved in blora_catalog::load_saved() {
         if saved.id.eq_ignore_ascii_case("crewrouter") {
             continue;
@@ -713,15 +712,6 @@ pub(super) fn provider_options(
                 })
                 .collect(),
         });
-    }
-    let crewrouter_connection = blora_crewrouter::load_connection();
-    match crewrouter_connection.as_ref() {
-        Ok(Some(connection)) => entries.push(crewrouter_option(Some(connection), None)),
-        Ok(None) => entries.push(crewrouter_option(None, None)),
-        Err(error) => {
-            let message = error.to_string();
-            entries.push(crewrouter_option(None, Some(&message)));
-        }
     }
     entries.push(view::ProviderOption {
         id: blora_catalog::ADD_PROVIDER_ID.to_owned(),
@@ -778,27 +768,6 @@ pub(super) fn models_for_provider(id: &str) -> Vec<view::ModelOption> {
         return models;
     }
     match catalog_id {
-        "blora" => vec![view::ModelOption {
-            id: blora_model::PASSPORT_MODEL_NAME.to_owned(),
-            display: blora_model::PASSPORT_PROVIDER_DISPLAY_NAME.to_owned(),
-            hint: String::new(),
-
-            selectable: true,
-
-            team_id: None,
-
-            provider_id: None,
-
-            price_hint: String::new(),
-
-            performance_hint: String::new(),
-
-            description: String::new(),
-
-            starred: false,
-
-            model: None,
-        }],
         "anthropic" => vec![view::ModelOption {
             id: "claude-3-5-sonnet-latest".to_owned(),
             display: "claude-3-5-sonnet-latest".to_owned(),
@@ -858,7 +827,7 @@ pub(super) fn open_provider_dialog(
         .iter()
         .position(|option| {
             if provider_override.is_empty() {
-                option.id.eq_ignore_ascii_case("blora")
+                option.id.eq_ignore_ascii_case("crewrouter")
             } else {
                 option.id.eq_ignore_ascii_case(provider_override)
             }
@@ -1007,63 +976,6 @@ pub(super) fn commit_provider_dialog(
     } else {
         format!("provider={}  model={model_override}", option.display)
     })
-}
-
-pub(super) fn usable_passport_token(
-    runtime: &Runtime,
-    user: &blora_storage::UserRecord,
-) -> Result<Option<String>> {
-    let Some(access_token) = user
-        .passport_app_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-    else {
-        return Ok(None);
-    };
-    let refresh_soon = user
-        .passport_token_expires_at
-        .is_some_and(|expires| expires <= chrono::Utc::now() + chrono::Duration::minutes(2));
-    if !refresh_soon {
-        return Ok(Some(access_token.to_owned()));
-    }
-    let Some(refresh_token) = user
-        .passport_refresh_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-    else {
-        return Ok(None);
-    };
-    let config = blora_auth::PassportConfig::from_env()
-        .map_err(|err| blora_types::BloraError::Other(err.to_string()))?;
-    match config.refresh_access_token(refresh_token) {
-        Ok(refreshed) => {
-            let expires_at = refreshed
-                .expires_in
-                .map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds as i64));
-            runtime.refresh_passport_token(
-                user.passport_username.as_deref().unwrap_or_default(),
-                &refreshed.access_token,
-                refreshed.refresh_token.as_deref(),
-                expires_at,
-            )?;
-            Ok(Some(refreshed.access_token))
-        }
-        Err(err) => Err(blora_types::BloraError::Other(format!(
-            "PassPort 令牌刷新失败：{err}"
-        ))),
-    }
-}
-
-pub(crate) fn passport_login_required(provider: &str, user_token: Option<&str>) -> bool {
-    let provider = provider.trim();
-    let uses_passport = provider.is_empty()
-        || matches!(
-            provider.to_ascii_lowercase().as_str(),
-            "blora" | "passport" | "bloret-passport" | "bloret passport"
-        );
-    uses_passport && !user_token.is_some_and(|token| !token.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -1541,7 +1453,7 @@ mod commit_tests {
         assert_eq!(model, "crew-model");
         assert!(slot.is_none(), "dialog closes after a successful commit");
 
-        let options = tui_run_options(blora_policy::PermissionMode::Ask, &model, &provider, None);
+        let options = tui_run_options(blora_policy::PermissionMode::Ask, &model, &provider);
         assert_eq!(options.provider, "crewrouter");
         assert_eq!(options.model, "crew-model");
         assert!(!options.provider.eq_ignore_ascii_case("mock"));
@@ -1654,6 +1566,7 @@ mod crewrouter_option_tests {
             api_key: api_key.into(),
             key_id: None,
             oauth,
+            account_username: None,
         }
     }
 

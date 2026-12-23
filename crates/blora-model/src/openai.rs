@@ -268,7 +268,7 @@ pub fn parse_sse(
         }
         let value: Value =
             serde_json::from_str(data).map_err(|err| BloraError::provider(err.to_string()))?;
-        if let Some(error) = value.get("error") {
+        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
             return Err(BloraError::provider(format!(
                 "HTTP 500: in-stream error {error}"
             )));
@@ -339,8 +339,11 @@ pub fn parse_sse(
         }
         collect_calls(delta, &mut pending);
     }
-    if !terminated && !saw_chunk {
-        return Err(http::incomplete_stream("any chat completion chunk"));
+    if !terminated {
+        if !saw_chunk {
+            return Err(http::incomplete_stream("any chat completion chunk"));
+        }
+        return Err(http::incomplete_stream("finish_reason or [DONE]"));
     }
     // Some gateways send a full message after deltas, others send only the snapshot.
     if completion.text.trim().is_empty() {

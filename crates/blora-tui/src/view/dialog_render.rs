@@ -944,37 +944,7 @@ pub fn render_git_dialog(
     match dialog.page {
         0 => render_git_commit_page(frame, body, dialog, theme, &mut hits, tick),
         1 => {
-            let graph_area = Rect::new(
-                body.x.saturating_add(1),
-                body.y,
-                body.width.saturating_sub(2),
-                body.height,
-            );
-            if dialog.info.log.trim().is_empty() {
-                frame.render_widget(
-                    Paragraph::new("暂无提交记录").style(theme.mute()),
-                    graph_area,
-                );
-            } else {
-                let lines = git_graph_lines(&dialog.info.log, theme);
-                let total = lines.len();
-                let visible_rows = usize::from(graph_area.height);
-                let scroll = dialog.scroll.min(total.saturating_sub(visible_rows));
-                let visible: Vec<Line<'static>> = lines
-                    .into_iter()
-                    .skip(scroll)
-                    .take(visible_rows)
-                    .enumerate()
-                    .map(|(row, line)| {
-                        if row == 0 {
-                            line.style(Style::default().bg(theme.bg_select))
-                        } else {
-                            line
-                        }
-                    })
-                    .collect();
-                frame.render_widget(Paragraph::new(visible).style(theme.base()), graph_area);
-            }
+            render_git_graph_page(frame, body, dialog, theme, &mut hits);
         }
         2 => {
             let lines = git_feedback_lines(dialog.feedback.as_deref(), body.width as usize);
@@ -1000,7 +970,11 @@ pub fn render_git_dialog(
             if dialog.page == 0 {
                 "单击选中 · 双击/空格勾选 · PgUp/Dn 差异 · Enter 提交 · Esc 关闭"
             } else if dialog.page == 1 {
-                "↑/↓ 或滚轮浏览 · ←/→ 分页 · 最近 100 次提交 · Esc 关闭"
+                if dialog.commit_hash.is_some() {
+                    "单击提交查看详情 · 1 签出 / 2 撤销 / 3 拣选 · ↑/↓ 滚动 · Esc 返回"
+                } else {
+                    "单击提交查看详情 · ↑/↓ 或滚轮浏览 · ←/→ 分页 · 最近 100 次提交 · Esc 关闭"
+                }
             } else {
                 "↑/↓、PgUp/Dn 或滚轮浏览完整输出 · ←/→ 分页 · Esc 关闭"
             },
@@ -1010,6 +984,159 @@ pub fn render_git_dialog(
         hint_row,
     );
     hits
+}
+
+fn render_git_graph_page(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    dialog: &GitDialog,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    if dialog.commit_hash.is_some() {
+        render_git_commit_detail(frame, body, dialog, theme, hits);
+        return;
+    }
+    let graph_area = Rect::new(
+        body.x.saturating_add(1),
+        body.y,
+        body.width.saturating_sub(2),
+        body.height,
+    );
+    if dialog.info.log.trim().is_empty() {
+        frame.render_widget(
+            Paragraph::new("暂无提交记录").style(theme.mute()),
+            graph_area,
+        );
+        return;
+    }
+    let raw_lines: Vec<&str> = dialog.info.log.lines().collect();
+    let lines = git_graph_lines(&dialog.info.log, theme);
+    let total = lines.len();
+    let visible_rows = usize::from(graph_area.height);
+    let scroll = dialog.scroll.min(total.saturating_sub(visible_rows));
+    let visible: Vec<Line<'static>> = lines
+        .into_iter()
+        .skip(scroll)
+        .take(visible_rows)
+        .enumerate()
+        .map(|(row, line)| {
+            let absolute = scroll + row;
+            if raw_lines
+                .get(absolute)
+                .and_then(|raw| git_graph_commit_hash(raw))
+                .is_some()
+            {
+                hits.git_rows.push((
+                    Rect::new(graph_area.x, graph_area.y + row as u16, graph_area.width, 1),
+                    absolute,
+                ));
+            }
+            let selected = dialog.selected == absolute;
+            if selected {
+                line.style(Style::default().bg(theme.bg_select))
+            } else {
+                line
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(visible).style(theme.base()), graph_area);
+}
+
+fn render_git_commit_detail(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    dialog: &GitDialog,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let inner = Rect::new(
+        body.x.saturating_add(1),
+        body.y,
+        body.width.saturating_sub(2),
+        body.height,
+    );
+    let hash = dialog.commit_hash.as_deref().unwrap_or_default();
+    let actions_height = 1;
+    let detail_height = inner.height.saturating_sub(actions_height + 1);
+    let detail_area = Rect::new(inner.x, inner.y, inner.width, detail_height);
+    let header = Line::from(vec![
+        Span::styled(
+            "提交详情 ",
+            theme.fg(theme.text).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(hash.to_owned(), theme.fg(theme.amber)),
+        Span::styled("  ·  Esc 返回 Git 图", theme.mute()),
+    ]);
+    frame.render_widget(
+        Paragraph::new(header).style(theme.base()),
+        Rect::new(detail_area.x, detail_area.y, detail_area.width, 1),
+    );
+    let text_area = Rect::new(
+        detail_area.x,
+        detail_area.y + 1,
+        detail_area.width,
+        detail_area.height.saturating_sub(1),
+    );
+    let content_lines: Vec<Line<'static>> =
+        if dialog.commit_loading && dialog.commit_detail.is_empty() {
+            vec![Line::from(Span::styled(
+                format!(" {} 正在读取提交详情…", spinner(0)),
+                theme.mute(),
+            ))]
+        } else if dialog.commit_detail.is_empty() {
+            vec![Line::from(Span::styled("暂无提交详情", theme.mute()))]
+        } else {
+            dialog
+                .commit_detail
+                .lines()
+                .skip(dialog.scroll)
+                .map(|line| {
+                    let style = git_diff_style(line, theme);
+                    Line::from(Span::styled(line.to_owned(), style)).style(style)
+                })
+                .collect()
+        };
+    frame.render_widget(
+        Paragraph::new(content_lines)
+            .style(theme.base())
+            .wrap(ratatui::widgets::Wrap { trim: false }),
+        text_area,
+    );
+    let actions_area = Rect::new(
+        inner.x,
+        inner.bottom().saturating_sub(actions_height),
+        inner.width,
+        actions_height,
+    );
+    let labels = [
+        format!(" 1 {}", GitCommitAction::Checkout.short_label()),
+        format!(" 2 {}", GitCommitAction::Revert.short_label()),
+        format!(" 3 {}", GitCommitAction::CherryPick.short_label()),
+    ];
+    let widths = [constraint_third(actions_area.width); 3];
+    let [a, b, c] = Layout::horizontal(widths).areas(actions_area);
+    for (index, (rect, label)) in [a, b, c].into_iter().zip(labels).enumerate() {
+        let style = if dialog.commit_working {
+            theme.fg(theme.text_dim).bg(theme.bg_raised)
+        } else if index == 0 {
+            theme.fg(theme.text).bg(theme.bg_select)
+        } else {
+            theme.fg(theme.text).bg(theme.bg_raised)
+        };
+        let text = if dialog.commit_working && index == 0 {
+            format!(" {} 处理中…", spinner(0))
+        } else {
+            label
+        };
+        frame.render_widget(Paragraph::new(text).style(style), rect);
+        hits.git_actions.push((rect, index));
+    }
+}
+
+fn constraint_third(width: u16) -> Constraint {
+    let third = width / 3;
+    Constraint::Length(third.max(1))
 }
 
 fn git_primary_label(info: &GitStatusInfo, excluded: &std::collections::HashSet<String>) -> String {

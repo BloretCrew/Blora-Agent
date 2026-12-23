@@ -51,10 +51,7 @@ mod provider_dialog;
 mod provider_jobs;
 mod run_result;
 pub(crate) use project_picker::project_paths;
-pub(crate) use provider_dialog::passport_login_required;
-#[cfg(test)]
-use provider_dialog::usable_passport_token;
-use provider_dialog::{open_provider_dialog, startup_passport};
+use provider_dialog::{open_provider_dialog, startup_account};
 mod question;
 mod right_panel;
 mod right_terminal;
@@ -163,11 +160,7 @@ fn run_main(
     provider_jobs.attach_daemon(client.clone());
     provider_jobs.set_wake(background_wake_sender.clone());
     connect_wizard::set_connector_wake(background_wake_sender.clone());
-    // PassPort user token of the logged-in user; drives the default provider.
-    let mut passport_user_token: Option<String> = None;
-    let mut passport_username = provider_dialog::fallback_username(workspace);
-    let mut passport_needs_login = true;
-    let mut passport_startup_error = None;
+    // CrewRouter account state drives the default provider and identity label.
     let preferences: &dyn display_preferences::DisplayPreferencesBackend =
         match (runtime, client.as_ref()) {
             (Some(runtime), None) => runtime,
@@ -176,21 +169,17 @@ fn run_main(
         };
     let mut reduce_motion = preferences.reduce_motion().unwrap_or(false);
     let mut message_roles = preferences.message_roles().unwrap_or(true);
-    if let Some(runtime) = runtime {
-        let startup = startup_passport(runtime);
-        passport_user_token = startup.token;
-        if passport_user_token.is_some() {
-            passport_username = startup.username;
-        }
-        passport_startup_error = startup.error;
-        // Do not start an interactive login on every TUI launch. An expired
-        // access token is reported as unavailable; the user can run /login.
-        if passport_user_token.is_none() {
-            passport_needs_login = true;
-        }
-    }
+    let startup = startup_account(workspace);
+    let mut account_logged_in = startup.logged_in;
+    let mut account_username = if account_logged_in {
+        startup.username
+    } else {
+        provider_dialog::fallback_username(workspace)
+    };
+    let mut account_needs_login = !account_logged_in;
+    let account_startup_error = startup.error;
     let mut onboarding = if let Some(runtime) = runtime {
-        onboarding::initialize(runtime, passport_user_token.is_some())?
+        onboarding::initialize(runtime, account_logged_in)?
     } else {
         None
     };
@@ -198,7 +187,7 @@ fn run_main(
         dialog_stack.activate(DialogId::Onboarding);
     }
     if let Some(guide) = onboarding.as_mut()
-        && let Some(error) = passport_startup_error.as_ref()
+        && let Some(error) = account_startup_error.as_ref()
     {
         guide.error(error.clone());
     }
@@ -252,21 +241,21 @@ fn run_main(
     } else {
         None
     };
-    let passport_status = passport_needs_login.then(|| {
-        passport_startup_error
+    let account_status = account_needs_login.then(|| {
+        account_startup_error
             .clone()
-            .unwrap_or_else(|| "PassPort 未登录或令牌已过期，请执行 /login".to_owned())
+            .unwrap_or_else(|| "尚未连接 CrewRouter 账号，请执行 /login 登录".to_owned())
     });
     let mut status = if daemon.is_some() {
         if let Some(warning) = startup_warning.as_ref() {
             daemon_ui.set_permission_startup_warning(warning.clone());
         }
-        if let Some(error) = passport_status.as_ref() {
+        if let Some(error) = account_status.as_ref() {
             daemon_ui.set_passport_startup_error(error.clone());
         }
         "Daemon 主界面 · /sessions 选择 · /new 新建 · /quit 退出".to_owned()
     } else {
-        [startup_warning, passport_status]
+        [startup_warning, account_status]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -458,7 +447,7 @@ fn run_main(
                     &mut provider_override,
                     &mut model_override,
                     &mut provider_dialog,
-                    passport_user_token.is_some(),
+                    account_logged_in,
                     runtime,
                     sessions.get(index).map(|s| &s.id),
                     Some(&workspace_key),
@@ -474,16 +463,13 @@ fn run_main(
                 &sessions,
                 &mut session_job,
             );
-            if let Some(runtime) = runtime
-                && let Some(guide) = onboarding.as_mut()
-            {
+            if let Some(guide) = onboarding.as_mut() {
                 onboarding::poll_and_apply_login(
-                    runtime,
                     guide,
                     onboarding::LoginState {
-                        token: &mut passport_user_token,
-                        username: &mut passport_username,
-                        needs_login: &mut passport_needs_login,
+                        logged_in: &mut account_logged_in,
+                        username: &mut account_username,
+                        needs_login: &mut account_needs_login,
                         status: &mut status,
                         provider: &mut provider_dialog,
                         provider_override: &provider_override,
@@ -559,7 +545,6 @@ fn run_main(
                     permission_mode,
                     &model_override,
                     &provider_override,
-                    passport_user_token.as_deref(),
                     Some(&background_wake_sender),
                     Instant::now(),
                     right_panel.chat.is_some(),
@@ -640,9 +625,12 @@ fn run_main(
             ) {
                 needs_redraw = true;
             }
+            let mut close_settings_on_session_change = false;
             if let Some(dialog) = settings_dialog.as_mut() {
                 let changed = dialog.web_session != session_id;
                 if changed {
+                    close_settings_on_session_change =
+                        dialog.web_session.is_some() && session_id.is_some();
                     dialog.web_session = session_id.clone();
                     dialog.web_status = None;
                     dialog.web_editor = Default::default();
@@ -668,6 +656,11 @@ fn run_main(
                         dialog.finish_web(Err("未连接到执行端".into()));
                     }
                 }
+            }
+            if close_settings_on_session_change {
+                // Switching sessions from the settings page opens that
+                // session instead of leaving the page open in front of it.
+                settings_dialog = None;
             }
             session_lifecycle::reset_session_scoped_dialogs(
                 &mut dialog_session,
@@ -816,7 +809,7 @@ fn run_main(
                     provider_override: &provider_override,
                     env_model: &presentation_env_model,
                     env_provider: &presentation_env_provider,
-                    passport_token_present: passport_user_token.is_some(),
+                    account_logged_in,
                     foreground_running: foreground.running(),
                     daemon_running: daemon_ui.running,
                     base_scroll: scroll,
@@ -879,8 +872,8 @@ fn run_main(
                                 &mut dialog_visuals,
                                 animation_now,
                                 onboarding.as_mut(),
-                                &passport_username,
-                                passport_user_token.is_some(),
+                                &account_username,
+                                account_logged_in,
                                 &mut content_animation,
                                 reduce_motion,
                             );
@@ -939,7 +932,7 @@ fn run_main(
                                 folder_picker: folder_picker.as_ref(),
                                 question_dialog: question_dialog.as_ref(),
                                 session_picker: session_picker.as_ref(),
-                                user_label: &passport_username,
+                                user_label: &account_username,
                                 running: presentation.running,
                                 tick,
                                 pointer,
@@ -949,8 +942,8 @@ fn run_main(
                             &mut dialog_visuals,
                             animation_now,
                             onboarding.as_mut(),
-                            &passport_username,
-                            passport_user_token.is_some(),
+                            &account_username,
+                            account_logged_in,
                             &mut content_animation,
                             reduce_motion,
                             exit_confirm,
@@ -976,7 +969,6 @@ fn run_main(
                     external_harness: presentation.external_harness,
                     model: &model_override,
                     provider: &provider_override,
-                    token: passport_user_token.clone(),
                     git_status: &mut git_status,
                 },
             );
@@ -1290,9 +1282,9 @@ fn run_main(
                     if matches!(
                         onboarding::dispatch_event(
                             event,
-                            runtime,
+                            preferences,
                             &mut onboarding,
-                            passport_user_token.is_some(),
+                            account_logged_in,
                             &mut status,
                         ),
                         Some(onboarding::AppliedOutcome::Quit)
@@ -1620,7 +1612,6 @@ fn run_main(
                                         foreground_running: foreground.running(),
                                         logged_in,
                                         current_harness,
-                                        passport_token: passport_user_token.as_deref(),
                                     },
                                     settings_values: main_pointer::PointerSettings {
                                         reduce_motion: &mut reduce_motion,
@@ -1748,7 +1739,6 @@ fn run_main(
                                         permission_mode,
                                         &model_override,
                                         &provider_override,
-                                        passport_user_token.clone(),
                                     ),
                                 );
                             }
@@ -1791,9 +1781,9 @@ fn run_main(
                                     logged_in,
                                     theme_dialog: &mut theme_dialog,
                                     connect_dialog: &mut connect_dialog,
-                                    passport_user_token: &mut passport_user_token,
-                                    passport_username: &mut passport_username,
-                                    passport_needs_login: &mut passport_needs_login,
+                                    account_logged_in: &mut account_logged_in,
+                                    account_username: &mut account_username,
+                                    account_needs_login: &mut account_needs_login,
                                     onboarding: &mut onboarding,
                                     mcp_dialog: &mut mcp_dialog,
                                 },
@@ -1830,7 +1820,6 @@ fn run_main(
                                 permission: permission_mode,
                                 model: &model_override,
                                 provider: &provider_override,
-                                passport_token: passport_user_token.as_deref(),
                             },
                             Draft {
                                 input: &mut input,
@@ -1855,58 +1844,6 @@ fn run_main(
         right_panel.persist_editor_workspace(runtime);
     }
     result
-}
-
-#[cfg(test)]
-mod passport_login_tests {
-    use super::passport_login_required;
-
-    #[test]
-    fn requires_login_for_default_passport_without_token() {
-        assert!(passport_login_required("", None));
-        assert!(passport_login_required("Bloret PassPort", None));
-        assert!(!passport_login_required("", Some("token")));
-    }
-
-    #[test]
-    fn only_usable_old_credentials_bypass_first_use() {
-        let runtime =
-            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
-        let expiry = chrono::Utc::now() + chrono::Duration::hours(1);
-        let user = runtime
-            .upsert_passport_user("valid", None, None, None, Some("token"), None, Some(expiry))
-            .unwrap();
-        assert_eq!(
-            super::usable_passport_token(&runtime, &user)
-                .unwrap()
-                .as_deref(),
-            Some("token")
-        );
-        assert!(!super::onboarding::needs_onboarding(0, true));
-        let expired = runtime
-            .upsert_passport_user(
-                "expired",
-                None,
-                None,
-                None,
-                Some("token"),
-                None,
-                Some(chrono::Utc::now() - chrono::Duration::hours(1)),
-            )
-            .unwrap();
-        assert!(
-            super::usable_passport_token(&runtime, &expired)
-                .unwrap()
-                .is_none()
-        );
-        assert!(super::onboarding::needs_onboarding(0, false));
-    }
-
-    #[test]
-    fn allows_explicit_provider_without_passport_token() {
-        assert!(!passport_login_required("crewrouter", None));
-        assert!(!passport_login_required("scripted", None));
-    }
 }
 
 fn legacy_permission(enabled: bool) -> PermissionMode {

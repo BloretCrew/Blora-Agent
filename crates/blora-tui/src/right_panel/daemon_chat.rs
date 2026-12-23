@@ -296,7 +296,6 @@ impl RightPanel {
         permission: blora_policy::PermissionMode,
         model: &str,
         provider: &str,
-        token: Option<&str>,
         wake: Option<&WakeSender>,
         now: std::time::Instant,
         sync_chat: bool,
@@ -363,9 +362,7 @@ impl RightPanel {
                 }
                 return;
             }
-            if let Some(request) =
-                self.request(permission, model, provider, token.map(str::to_owned))
-            {
+            if let Some(request) = self.request(permission, model, provider) {
                 let route = self.chat.as_ref().and_then(|chat| chat.route.clone());
                 let request_id = SessionId::generate().to_string();
                 let run_permission = request.options.permission.unwrap_or(permission);

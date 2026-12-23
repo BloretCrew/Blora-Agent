@@ -42,10 +42,14 @@ pub(super) fn apply_conversation_event(
             touch_run(projection, event)?;
         }
         KnownPayload::AssistantReasoning(reasoning) => {
-            projection.transcript.push(TranscriptItem::Reasoning {
-                text: reasoning.text,
-                event_id: event.event_id.clone(),
-            });
+            if let Some(TranscriptItem::Reasoning { text, .. }) = projection.transcript.last_mut() {
+                text.push_str(&reasoning.text);
+            } else {
+                projection.transcript.push(TranscriptItem::Reasoning {
+                    text: reasoning.text,
+                    event_id: event.event_id.clone(),
+                });
+            }
             if event.run_id.is_some() {
                 touch_run(projection, event)?;
             }

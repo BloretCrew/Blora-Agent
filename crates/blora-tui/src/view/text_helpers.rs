@@ -39,11 +39,8 @@ pub(crate) fn mode_label(mode: &str) -> String {
 }
 
 pub(crate) fn pretty_route_id(id: &str) -> String {
-    if id.eq_ignore_ascii_case("blora")
-        || id.eq_ignore_ascii_case("passport")
-        || id.eq_ignore_ascii_case("bloret-passport")
-    {
-        return "Bloret PassPort".to_owned();
+    if id.eq_ignore_ascii_case("crewrouter") {
+        return "CrewRouter".to_owned();
     }
     blora_catalog::find_saved(id)
         .map(|saved| saved.name)
@@ -55,15 +52,8 @@ pub(crate) fn display_model_name<'a>(model: &'a str, provider: &str) -> &'a str 
     if !model.is_empty() {
         return model;
     }
-    if provider.eq_ignore_ascii_case("blora")
-        || provider.eq_ignore_ascii_case("passport")
-        || provider.eq_ignore_ascii_case("bloret-passport")
-        || provider.eq_ignore_ascii_case("bloret passport")
-    {
-        "blora"
-    } else {
-        "—"
-    }
+    let _ = provider;
+    "—"
 }
 
 #[must_use]

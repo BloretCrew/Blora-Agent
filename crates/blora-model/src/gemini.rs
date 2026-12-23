@@ -211,6 +211,7 @@ pub fn parse_gemini_sse(
 ) -> Result<Completion> {
     let mut completion = Completion::default();
     let mut saw_event = false;
+    let mut terminated = false;
     for line in reader.lines() {
         if cancel.is_cancelled() {
             return Err(BloraError::Cancelled);
@@ -278,7 +279,9 @@ pub fn parse_gemini_sse(
         if let Some(reason) = value
             .pointer("/candidates/0/finishReason")
             .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
         {
+            terminated = true;
             if completion.finish_reason.is_empty() {
                 completion.finish_reason = reason.to_ascii_lowercase();
             }
@@ -286,6 +289,9 @@ pub fn parse_gemini_sse(
     }
     if !saw_event {
         return Err(http::incomplete_stream("any candidate"));
+    }
+    if !terminated {
+        return Err(http::incomplete_stream("finishReason"));
     }
     if completion.finish_reason.is_empty() {
         completion.finish_reason = "stop".to_owned();

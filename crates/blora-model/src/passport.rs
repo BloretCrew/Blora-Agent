@@ -10,10 +10,7 @@
 
 use blora_types::{BloraError, CancelToken, Result};
 
-use crate::{
-    Completion, CompletionRequest, Provider, StreamEvent,
-    openai::{chat_completions_body, post_chat_completions},
-};
+use crate::{Completion, CompletionRequest, Provider, StreamEvent, openai::post_chat_completions};
 
 pub const PASSPORT_API_BASE_URL: &str = "https://passport.bloret.net/v1";
 /// Model name shown to users and sent to the PassPort API.
@@ -76,7 +73,8 @@ impl Provider for PassportProvider {
             tool_choice: request.tool_choice.clone(),
             capabilities: request.capabilities,
         };
-        let body = chat_completions_body(&user_request, PASSPORT_MODEL_NAME);
+        let body =
+            crate::openai::chat_completions_body_with_tools(&user_request, PASSPORT_MODEL_NAME);
         let reader = post_chat_completions(PASSPORT_API_BASE_URL, &self.api_key, body).map_err(
             |err| {
                 let text = err.to_string();

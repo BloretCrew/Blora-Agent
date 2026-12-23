@@ -49,7 +49,7 @@
   "hint.add_provider.catalog": " Filter · Enter Next · Esc Close",
   "hint.add_provider.review": " Enter Save · ←→ Switch format · Esc Back",
   "hint.add_provider.next": " Enter Next · Esc Back",
-  "passport.instructions": "Open the link in a browser and enter the device code to authorize.",
+  "passport.instructions": "Open the link in a browser and enter the device code to authorize your CrewRouter account.",
   "routing.switch_to": "Switched to",
   "dialog.context_usage": "Context usage",
   "dialog.provider_model": "Select provider and model",
@@ -62,7 +62,7 @@
   "dialog.theme": "Theme",
   "dialog.mode": "Run mode",
   "dialog.sessions": "Sessions",
-  "dialog.passport_login": "Bloret PassPort login",
+  "dialog.passport_login": "CrewRouter login",
   "dialog.context_current": "Current context",
   "dialog.context_total_progress": "Total usage",
   "context.system_prompt": "System prompt",
@@ -248,5 +248,13 @@
   "presence.status.interrupted": "interrupted",
   "transcript.subagent": "Subagent",
   "transcript.subagent_result": "Subagent result",
-  "transcript.agent_message": "Agent message"
+  "transcript.agent_message": "Agent message",
+  "recap.title": "Completion review",
+  "recap.started": "Completion review · round {cycle}",
+  "recap.status.started": "reviewing",
+  "recap.status.completed": "completed",
+  "recap.status.paused": "paused",
+  "recap.status.impossible": "impossible",
+  "recap.status.incomplete": "incomplete, continuing",
+  "recap.status.failed": "review failed"
 }

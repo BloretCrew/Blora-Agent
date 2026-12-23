@@ -249,6 +249,78 @@ impl LocalBackend {
         })
     }
 
+    fn resolve_git_commit(&self, hash: &str) -> Result<String> {
+        let hash = hash.trim();
+        if !(4..=64).contains(&hash.len()) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BloraError::Exec("无效的提交 Hash".to_owned()));
+        }
+        let output = command("git")
+            .args(["rev-parse", "--verify", &format!("{hash}^{{commit}}")])
+            .current_dir(self.policy.workspace())
+            .env("LC_ALL", "C")
+            .output()
+            .map_err(BloraError::exec)?;
+        if !output.status.success() {
+            return Err(BloraError::Exec(format!("找不到提交 {hash}")));
+        }
+        let resolved = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if resolved.is_empty() {
+            return Err(BloraError::Exec(format!("找不到提交 {hash}")));
+        }
+        Ok(resolved)
+    }
+
+    /// Detailed metadata, file stats, and patch for one commit.
+    pub fn git_show(&self, hash: &str) -> Result<String> {
+        self.policy.require(self.policy.file_read(), "git_show")?;
+        let resolved = self.resolve_git_commit(hash)?;
+        let output = self.git(&[
+            "show",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--color=never",
+            "--decorate=short",
+            "--stat",
+            "--patch",
+            "--format=fuller",
+            &resolved,
+        ])?;
+        const MAX_BYTES: usize = 48_000;
+        if output.len() > MAX_BYTES {
+            let mut cut = MAX_BYTES;
+            while !output.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            return Ok(format!(
+                "{}
+… 输出已截断",
+                &output[..cut]
+            ));
+        }
+        Ok(output)
+    }
+
+    pub fn git_checkout_commit(&self, hash: &str) -> Result<String> {
+        self.policy
+            .require(self.policy.file_write(), "git_checkout_commit")?;
+        let resolved = self.resolve_git_commit(hash)?;
+        self.git_mutate(&["checkout", "--detach", &resolved])
+    }
+
+    pub fn git_revert_commit(&self, hash: &str) -> Result<String> {
+        self.policy
+            .require(self.policy.file_write(), "git_revert_commit")?;
+        let resolved = self.resolve_git_commit(hash)?;
+        self.git_mutate(&["revert", "--no-edit", &resolved])
+    }
+
+    pub fn git_cherry_pick_commit(&self, hash: &str) -> Result<String> {
+        self.policy
+            .require(self.policy.file_write(), "git_cherry_pick_commit")?;
+        let resolved = self.resolve_git_commit(hash)?;
+        self.git_mutate(&["cherry-pick", &resolved])
+    }
+
     pub fn git_log(&self) -> Result<String> {
         self.policy.require(self.policy.file_read(), "git_log")?;
         self.git(&[

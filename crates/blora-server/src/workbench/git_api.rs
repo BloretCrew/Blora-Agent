@@ -29,6 +29,7 @@ pub(super) async fn git_read(
                 json!({"branch": status.branch, "added": status.added, "removed": status.removed, "ahead": status.ahead, "behind": status.behind, "stashes": status.stashes, "clean": status.clean, "files": git_changed_files(&path)?, "log": state.runtime.git_log(&path)?})
             }
             "log" => json!({"log": state.runtime.git_log(&path)?}),
+            "show" => json!({"detail": state.runtime.git_show(&path, query.hash.as_deref().or(query.file.as_deref()).unwrap_or_default())?}),
             "files" | "diff" => {
                 let info = state.runtime.workspace_info(&path)?;
                 if action == "files" {
@@ -47,6 +48,7 @@ pub(super) async fn git_read(
 #[derive(Deserialize)]
 pub(super) struct DiffQuery {
     file: Option<String>,
+    hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +62,8 @@ pub(super) struct GitBody {
     direction: Option<String>,
     provider: Option<String>,
     model: Option<String>,
+    #[serde(default)]
+    hash: String,
 }
 
 pub(super) async fn git_write(
@@ -76,6 +80,12 @@ pub(super) async fn git_write(
     }
     for file in &body.files {
         validate_git_file(file)?;
+    }
+    if matches!(
+        action.as_str(),
+        "checkout_commit" | "revert_commit" | "cherry_pick_commit"
+    ) {
+        validate_git_hash(&body.hash)?;
     }
     if action == "sync" && !matches!(body.direction.as_deref(), Some("pull" | "push")) {
         return Err(ApiError("direction must be pull or push".to_owned()));
@@ -98,6 +108,9 @@ pub(super) async fn git_write(
             "sync" => state
                 .runtime
                 .git_sync(&path, body.direction.as_deref() == Some("pull"))?,
+            "checkout_commit" => state.runtime.git_checkout_commit(&path, &body.hash)?,
+            "revert_commit" => state.runtime.git_revert_commit(&path, &body.hash)?,
+            "cherry_pick_commit" => state.runtime.git_cherry_pick_commit(&path, &body.hash)?,
             "message" => state.runtime.generate_git_commit_message_selected(
                 &path,
                 &body.files,
@@ -150,6 +163,14 @@ fn git_workspace(state: &AppState, path: &FsPath) -> Result<(), ApiError> {
 
 fn git_changed_files(path: &FsPath) -> Result<Vec<Value>, ApiError> {
     super::git_status::changed_files(path)
+}
+
+fn validate_git_hash(hash: &str) -> Result<(), ApiError> {
+    let hash = hash.trim();
+    if !(4..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ApiError("invalid Git commit hash".to_owned()));
+    }
+    Ok(())
 }
 
 fn validate_git_file(file: &str) -> Result<(), ApiError> {

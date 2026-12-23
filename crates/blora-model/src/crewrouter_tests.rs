@@ -59,6 +59,7 @@ mod oauth_tests {
             api_key: api_key.into(),
             key_id: None,
             oauth,
+            account_username: None,
         }
     }
 

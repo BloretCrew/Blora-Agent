@@ -336,6 +336,7 @@ impl OAuthPoll {
                         api_key: String::new(),
                         key_id: None,
                         oauth: Some(credential),
+                        account_username: None,
                     };
                     match blora_crewrouter::save_connection(&connection) {
                         Ok(()) => {
@@ -544,6 +545,7 @@ pub(super) fn poll_device_code(
                 api_key: String::new(),
                 key_id: None,
                 oauth: Some(credential),
+                account_username: None,
             };
             let connector =
                 enroll_after_authorization(&dialog.custom_base, connection.oauth.as_ref().unwrap());

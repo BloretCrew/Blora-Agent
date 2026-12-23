@@ -84,7 +84,18 @@ pub(super) fn draw(
             transcript.width,
             bottom.saturating_sub(transcript.y),
         );
-        hits = render_settings_page(frame, page, model, dialog, &theme);
+        let page_hits = render_settings_page(frame, page, model, dialog, &theme);
+        // Settings is a page, not a modal: keep sidebar/header hits reachable
+        // so the user can switch sessions while it is open, while background
+        // transcript/composer hits stay blocked.
+        hits.settings_rows = page_hits.settings_rows;
+        hits.settings_tabs = page_hits.settings_tabs;
+        hits.modal_area = page_hits.modal_area;
+        hits.transcript = Rect::default();
+        hits.composer = Rect::default();
+        hits.overlay = None;
+        hits.notice = false;
+        hits.slash_open = false;
     } else {
         render_transcript(
             frame,

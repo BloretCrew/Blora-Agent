@@ -335,7 +335,7 @@ fn control_owner_permissions_and_run_options_are_independent() {
     assert_eq!(main, Ask);
     assert_eq!(panel.control_chat().unwrap().permission(main), Plan);
     panel.chat.as_mut().unwrap().queue.push_back("first".into());
-    let request = panel.request(main, "main-model", "scripted", None).unwrap();
+    let request = panel.request(main, "main-model", "scripted").unwrap();
     panel.apply_permission(Yolo, &mut main);
     panel
         .chat
@@ -489,13 +489,6 @@ fn request_permissions_login_queue_and_completion_are_session_scoped() {
     let mut panel = RightPanel::default();
     panel.open(Tab::Chat, &runtime, Path::new("/tmp"));
     panel.chat.as_mut().unwrap().queue.push_back("first".into());
-    assert!(
-        panel
-            .request(blora_policy::PermissionMode::Ask, "model", "blora", None)
-            .is_none()
-    );
-    assert!(!panel.chat.as_ref().unwrap().running);
-    assert_eq!(panel.chat.as_ref().unwrap().queue.front().unwrap(), "first");
     panel.chat.as_mut().unwrap().route = None;
     panel
         .chat
@@ -504,12 +497,7 @@ fn request_permissions_login_queue_and_completion_are_session_scoped() {
         .queue
         .push_back("second".into());
     let request = panel
-        .request(
-            blora_policy::PermissionMode::Plan,
-            "model",
-            "scripted",
-            None,
-        )
+        .request(blora_policy::PermissionMode::Plan, "model", "scripted")
         .unwrap();
     assert_eq!(
         request.options.permission,
@@ -519,7 +507,7 @@ fn request_permissions_login_queue_and_completion_are_session_scoped() {
     assert!(request.options.interactive);
     assert!(
         panel
-            .request(blora_policy::PermissionMode::Ask, "model", "scripted", None)
+            .request(blora_policy::PermissionMode::Ask, "model", "scripted")
             .is_none()
     );
     panel
@@ -534,7 +522,7 @@ fn request_permissions_login_queue_and_completion_are_session_scoped() {
         .unwrap();
     panel.sync(&runtime, Path::new("/tmp"), Rect::new(0, 0, 124, 18));
     let next = panel
-        .request(blora_policy::PermissionMode::Ask, "model", "scripted", None)
+        .request(blora_policy::PermissionMode::Ask, "model", "scripted")
         .unwrap();
     assert_eq!(next.prompt, "second");
     panel.close(Tab::Chat);
@@ -549,7 +537,7 @@ fn side_chat_inherited_yolo_requires_explicit_confirmation_before_dequeue() {
     let chat = panel.chat.as_mut().unwrap();
     chat.queue.push_back("blocked".into());
     assert!(chat.set_permission(Yolo, Auto));
-    assert!(panel.request(Auto, "model", "scripted", None).is_none());
+    assert!(panel.request(Auto, "model", "scripted").is_none());
     let chat = panel.chat.as_ref().unwrap();
     assert_eq!(chat.queue.front().map(String::as_str), Some("blocked"));
     assert!(!chat.running);
@@ -559,7 +547,7 @@ fn side_chat_inherited_yolo_requires_explicit_confirmation_before_dequeue() {
     let chat = panel.chat.as_mut().unwrap();
     assert!(chat.select_permission_explicit(Yolo, Auto));
     assert!(chat.is_permission_confirmed(Yolo));
-    let request = panel.request(Auto, "model", "scripted", None).unwrap();
+    let request = panel.request(Auto, "model", "scripted").unwrap();
     assert_eq!(request.prompt, "blocked");
     assert_eq!(request.options.permission, Some(Yolo));
 }
@@ -788,7 +776,7 @@ fn guard_cancels_side_without_touching_main_token() {
         .queue
         .push_back("prompt".into());
     let request = panel
-        .request(blora_policy::PermissionMode::Ask, "model", "scripted", None)
+        .request(blora_policy::PermissionMode::Ask, "model", "scripted")
         .unwrap();
     drop(panel.cancel_guard());
     assert!(request.cancel.is_cancelled());
@@ -808,12 +796,7 @@ fn scripted_runs_have_separate_canonical_transcripts() {
     let mut panel = RightPanel::default();
     panel.open(Tab::Chat, &runtime, Path::new("/tmp"));
     let side = panel.chat.as_ref().unwrap().id.clone();
-    let options = crate::tui_run_options(
-        blora_policy::PermissionMode::Ask,
-        "scripted",
-        "scripted",
-        None,
-    );
+    let options = crate::tui_run_options(blora_policy::PermissionMode::Ask, "scripted", "scripted");
     thread::scope(|scope| {
         let runtime = &runtime;
         let options = &options;

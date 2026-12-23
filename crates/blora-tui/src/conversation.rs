@@ -21,6 +21,41 @@ pub(crate) fn tool_details_for_indices(
     tool_details_from_transcript(&projection.transcript, indices)
 }
 
+pub(crate) fn reasoning_texts_for_indices(
+    projection: &blora_session::SessionProjection,
+    indices: &[usize],
+) -> Vec<String> {
+    indices
+        .iter()
+        .filter_map(|index| match projection.transcript.get(*index)? {
+            blora_session::TranscriptItem::Reasoning { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn reasoning_texts_for_hit(
+    hit: &view::Hit,
+    main_projection: Option<&blora_session::SessionProjection>,
+    side_projection: Option<(&blora_types::SessionId, &blora_session::SessionProjection)>,
+) -> Option<Vec<String>> {
+    let (owner, indices) = match hit {
+        view::Hit::ToolSummary(indices) => (main_projection, indices),
+        view::Hit::SideToolSummary(id, indices) => (
+            side_projection
+                .filter(|(side_id, _)| *side_id == id)
+                .map(|(_, projection)| projection),
+            indices,
+        ),
+        _ => return None,
+    };
+    Some(
+        owner
+            .map(|projection| reasoning_texts_for_indices(projection, indices))
+            .unwrap_or_default(),
+    )
+}
+
 pub(crate) fn tool_details_for_hit(
     hit: &view::Hit,
     main_projection: Option<&blora_session::SessionProjection>,

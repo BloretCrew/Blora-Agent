@@ -193,7 +193,7 @@ impl DaemonClient {
             loop {
                 let connection = client.connection_snapshot();
                 let address = format!(
-                    "{}/api/sessions/{session_id}/events?after={cursor}&canonical=1",
+                    "{}/api/sessions/{session_id}/events?after={cursor}&canonical=true",
                     connection.base_url
                 );
                 let mut reconnect_from_cursor = false;

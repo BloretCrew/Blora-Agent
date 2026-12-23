@@ -323,6 +323,7 @@ fn model_library_refreshes_expired_oauth_before_authenticated_request() {
             scope: DEFAULT_SCOPE.to_owned(),
             api_key_id: None,
         }),
+        account_username: None,
     };
     let library = Client::with_config_path(connection, &config_path)
         .model_library_tree()

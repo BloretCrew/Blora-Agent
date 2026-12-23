@@ -76,6 +76,8 @@ pub(super) struct GitJobs<'scope> {
     diff: Worker<'scope, (u64, PathBuf, String, Result<String>)>,
     message: Worker<'scope, (u64, String, Result<String>)>,
     sync: Worker<'scope, (u64, Result<String>)>,
+    detail: Worker<'scope, (u64, String, Result<String>)>,
+    commit: Worker<'scope, (u64, view::GitCommitAction, Result<String>)>,
     wake: Option<crate::event_pump::WakeSender>,
 }
 
@@ -134,6 +136,42 @@ impl<'scope> GitJobs<'scope> {
         context: InputContext<'scope, '_, '_>,
     ) {
         let Some(dialog) = slot.as_mut() else { return };
+        if dialog.page == 1 && dialog.commit_hash.is_some() && !dialog.minimized {
+            if key.code == KeyCode::Esc {
+                dialog.commit_hash = None;
+                dialog.commit_detail.clear();
+                dialog.commit_loading = false;
+                dialog.scroll = 0;
+                return;
+            }
+            let action = match key.code {
+                KeyCode::Char('1') => Some(view::GitCommitAction::Checkout),
+                KeyCode::Char('2') => Some(view::GitCommitAction::Revert),
+                KeyCode::Char('3') => Some(view::GitCommitAction::CherryPick),
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.start_commit_action(
+                    dialog,
+                    action,
+                    context.runtime,
+                    context.workspace,
+                    context.scope,
+                );
+                return;
+            }
+            let scroll_by = match key.code {
+                KeyCode::Up => -1,
+                KeyCode::Down => 1,
+                KeyCode::PageUp => -10,
+                KeyCode::PageDown => 10,
+                _ => 0,
+            };
+            if scroll_by != 0 {
+                dialog.scroll = dialog.scroll.saturating_add_signed(scroll_by);
+            }
+            return;
+        }
         match dialog.handle_key(key) {
             view::GitDialogKeyAction::Close => *slot = None,
             view::GitDialogKeyAction::ClearFileClick => context.file_click.clear(),
@@ -182,6 +220,42 @@ impl<'scope> GitJobs<'scope> {
                     && context.file_click.is_double_click(&file.path, now)
                 {
                     toggle_git_file(dialog);
+                }
+            }
+            Some(view::Hit::GitRow(index)) if dialog.page == 1 => {
+                if let Some(hash) = dialog
+                    .info
+                    .log
+                    .lines()
+                    .nth(index)
+                    .and_then(crate::view::git_graph_commit_hash)
+                {
+                    dialog.selected = index;
+                    dialog.commit_hash = Some(hash.clone());
+                    dialog.commit_detail.clear();
+                    dialog.commit_loading = true;
+                    dialog.commit_working = false;
+                    dialog.scroll = 0;
+                    self.start_commit_detail(
+                        dialog,
+                        context.runtime,
+                        context.workspace.to_path_buf(),
+                        hash,
+                        context.scope,
+                    );
+                }
+            }
+            Some(view::Hit::GitAction(index))
+                if dialog.page == 1 && dialog.commit_hash.is_some() =>
+            {
+                if let Some(action) = view::GitCommitAction::from_index(index) {
+                    self.start_commit_action(
+                        dialog,
+                        action,
+                        context.runtime,
+                        context.workspace,
+                        context.scope,
+                    );
                 }
             }
             Some(view::Hit::GitRow(index) | view::Hit::GitAction(index)) => {
@@ -272,19 +346,89 @@ impl<'scope> GitJobs<'scope> {
         dialog: Option<&mut view::GitDialog>,
     ) -> Option<view::GitStatusInfo> {
         side_jobs::reap_finished_slot(&mut self.message.job);
+        let mut dialog = dialog;
         let status = self.coordinator.apply_pending_results(
             &self.message.receiver,
             &self.sync.receiver,
             runtime,
             workspace,
-            dialog,
+            dialog.as_deref_mut(),
+        );
+        let commit_status = apply_commit_results(
+            &self.detail.receiver,
+            &self.commit.receiver,
+            self.coordinator.detail,
+            self.coordinator.commit,
+            runtime,
+            workspace,
+            dialog.as_deref_mut(),
         );
         side_jobs::reap_finished_slot(&mut self.sync.job);
-        status
+        side_jobs::reap_finished_slot(&mut self.detail.job);
+        side_jobs::reap_finished_slot(&mut self.commit.job);
+        commit_status.or(status)
     }
 
     pub(super) fn actions_pending(&self) -> bool {
-        self.message.job.is_some() || self.sync.job.is_some()
+        self.message.job.is_some()
+            || self.sync.job.is_some()
+            || self.detail.job.is_some()
+            || self.commit.job.is_some()
+    }
+
+    fn start_commit_detail(
+        &mut self,
+        dialog: &mut view::GitDialog,
+        runtime: &'scope Runtime,
+        workspace: PathBuf,
+        hash: String,
+        scope: &'scope Scope<'scope, '_>,
+    ) {
+        let generation = self.coordinator.next_detail();
+        dialog.commit_loading = true;
+        let sender = self.detail.sender.clone();
+        let wake = self.wake.clone();
+        self.detail.job = Some(scope.spawn(move || {
+            let result = runtime.git_show(&workspace, &hash);
+            let _ = sender.send((generation, hash, result));
+            if let Some(wake) = wake {
+                wake.notify();
+            }
+        }));
+    }
+
+    fn start_commit_action(
+        &mut self,
+        dialog: &mut view::GitDialog,
+        action: view::GitCommitAction,
+        runtime: &'scope Runtime,
+        workspace: &Path,
+        scope: &'scope Scope<'scope, '_>,
+    ) {
+        let Some(hash) = dialog.commit_hash.clone() else {
+            return;
+        };
+        if dialog.commit_working || dialog.commit_loading {
+            return;
+        }
+        let generation = self.coordinator.next_commit();
+        dialog.commit_working = true;
+        let sender = self.commit.sender.clone();
+        let wake = self.wake.clone();
+        let workspace = workspace.to_path_buf();
+        self.commit.job = Some(scope.spawn(move || {
+            let result = match action {
+                view::GitCommitAction::Checkout => runtime.git_checkout_commit(&workspace, &hash),
+                view::GitCommitAction::Revert => runtime.git_revert_commit(&workspace, &hash),
+                view::GitCommitAction::CherryPick => {
+                    runtime.git_cherry_pick_commit(&workspace, &hash)
+                }
+            };
+            let _ = sender.send((generation, action, result));
+            if let Some(wake) = wake {
+                wake.notify();
+            }
+        }));
     }
 
     pub(super) fn start_message(
@@ -342,6 +486,8 @@ pub(super) struct DiffCoordinator {
     requested: Option<(PathBuf, String, String)>,
     message: u64,
     sync: u64,
+    detail: u64,
+    commit: u64,
 }
 
 impl DiffCoordinator {
@@ -393,6 +539,18 @@ impl DiffCoordinator {
         self.invalidate();
         self.message = self.message.wrapping_add(1);
         self.sync = self.sync.wrapping_add(1);
+        self.detail = self.detail.wrapping_add(1);
+        self.commit = self.commit.wrapping_add(1);
+    }
+
+    pub(super) fn next_detail(&mut self) -> u64 {
+        self.detail = self.detail.wrapping_add(1);
+        self.detail
+    }
+
+    pub(super) fn next_commit(&mut self) -> u64 {
+        self.commit = self.commit.wrapping_add(1);
+        self.commit
     }
 
     pub(super) fn next_message(&mut self) -> u64 {
@@ -852,6 +1010,63 @@ pub(super) fn execute_primary_action<'scope>(
         }
         view::GitPrimaryAction::None => PrimaryActionResult::Ignored,
     }
+}
+
+fn apply_commit_results(
+    detail_receiver: &std::sync::mpsc::Receiver<(u64, String, Result<String>)>,
+    commit_receiver: &std::sync::mpsc::Receiver<(u64, view::GitCommitAction, Result<String>)>,
+    detail_generation: u64,
+    commit_generation: u64,
+    runtime: Option<&Runtime>,
+    workspace: &Path,
+    dialog: Option<&mut view::GitDialog>,
+) -> Option<view::GitStatusInfo> {
+    let Some(dialog) = dialog else {
+        return None;
+    };
+    while let Ok((generation, hash, result)) = detail_receiver.try_recv() {
+        if generation != detail_generation || dialog.commit_hash.as_deref() != Some(hash.as_str()) {
+            continue;
+        }
+        dialog.commit_loading = false;
+        dialog.scroll = 0;
+        dialog.commit_detail = match result {
+            Ok(text) if text.is_empty() => "没有提交详情".to_owned(),
+            Ok(text) => text,
+            Err(error) => format!("读取提交详情失败：{error}"),
+        };
+    }
+    let mut status = None;
+    while let Ok((generation, action, result)) = commit_receiver.try_recv() {
+        if generation != commit_generation {
+            continue;
+        }
+        dialog.commit_working = false;
+        dialog.commit_hash = None;
+        dialog.commit_detail.clear();
+        match result {
+            Ok(output) => {
+                dialog.feedback = Some(format!("{}完成：{output}", action.label()));
+                dialog.page = 2;
+                dialog.scroll = 0;
+                if let Some(runtime) = runtime {
+                    status = runtime
+                        .workspace_info(workspace)
+                        .ok()
+                        .map(|info| parse_git_status(&info));
+                    if let Some(info) = status.as_ref() {
+                        dialog.info = info.clone();
+                    }
+                }
+            }
+            Err(error) => {
+                dialog.feedback = Some(format!("{}失败：{error}", action.label()));
+                dialog.page = 2;
+                dialog.scroll = 0;
+            }
+        }
+    }
+    status
 }
 
 #[cfg(test)]
@@ -1359,6 +1574,10 @@ mod tests {
             feedback: None,
             fullscreen: false,
             minimized: false,
+            commit_hash: None,
+            commit_detail: String::new(),
+            commit_loading: false,
+            commit_working: false,
         };
         let refreshed = commit_git_dialog(&runtime, &repo.0, &mut dialog);
         assert_eq!(dialog.feedback.as_deref(), Some("提交成功"));
@@ -1491,6 +1710,10 @@ mod tests {
             feedback: None,
             fullscreen: false,
             minimized: false,
+            commit_hash: None,
+            commit_detail: String::new(),
+            commit_loading: false,
+            commit_working: false,
         };
         toggle_git_file(&mut dialog);
         assert!(dialog.excluded_files.contains("notes.txt"));

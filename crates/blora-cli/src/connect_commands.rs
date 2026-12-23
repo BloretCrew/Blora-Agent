@@ -216,6 +216,7 @@ fn login(
         api_key: String::new(),
         key_id: None,
         oauth: Some(credential.clone()),
+        account_username: None,
     };
     blora_crewrouter::save_connection(&connection)?;
     println!("模型接入  {}", describe_model(&connection));
@@ -335,6 +336,7 @@ fn logout(home: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     api_key: String::new(),
                     key_id: None,
                     oauth: Some(credential.clone()),
+                    account_username: None,
                 });
                 if let Err(error) =
                     client.request("DELETE", &format!("/api/user/connectors/{id}"), None)

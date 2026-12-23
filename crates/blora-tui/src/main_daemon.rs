@@ -1980,6 +1980,7 @@ pub(super) fn route_tool_event(
             side_chat,
             targets.stack,
             targets.dialog,
+            targets.detail,
         );
     }
 
@@ -3103,6 +3104,37 @@ impl Ui {
                 return;
             }
         }
+        if let Some(guide) = dialogs.onboarding.as_mut()
+            && dialogs.top_dialog == Some(crate::dialogs::DialogId::Onboarding)
+        {
+            let outcome = guide.event(event, dialogs.logged_in);
+            match outcome {
+                crate::onboarding::Outcome::Stay => {}
+                crate::onboarding::Outcome::Close => {
+                    *dialogs.onboarding = None;
+                    *status = "引导已关闭，未保存完成状态；/onboarding 可重开".to_owned();
+                }
+                crate::onboarding::Outcome::Finish => {
+                    match dialogs
+                        .display_preferences
+                        .complete_onboarding(crate::onboarding::VERSION)
+                    {
+                        Ok(()) => {
+                            *dialogs.onboarding = None;
+                            *status = "引导完成".to_owned();
+                        }
+                        Err(error) => {
+                            guide.error(format!("保存引导失败：{error}"));
+                        }
+                    }
+                }
+                crate::onboarding::Outcome::Quit => {
+                    self.confirm_exit = true;
+                    self.confirm_exit_selected = 1;
+                }
+            }
+            return;
+        }
         if !quit && !self.confirm_exit && !self.switching && question.is_none() {
             let hit_for_dialog = match &event {
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
@@ -3519,9 +3551,8 @@ impl Ui {
                     return;
                 }
             }
-            // Settings is a page, not a modal: sidebar session navigation,
-            // the header switchers, and the `[`/`]` session shortcuts must
-            // reach the normal handlers.
+            // Settings is a page, not a modal: sidebar session navigation and
+            // the `[`/`]` session shortcuts must reach the normal handlers.
             let settings_page_bypass =
                 matches!(
                     hit_for_dialog,
@@ -4056,20 +4087,6 @@ impl Ui {
                     return;
                 }
             }
-            if dialogs.top_dialog == Some(crate::dialogs::DialogId::Onboarding)
-                && let Some(guide) = dialogs.onboarding.as_mut()
-            {
-                if let Some(code) = key_for_dialog
-                    && matches!(code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'))
-                {
-                    let _ = guide;
-                    *dialogs.onboarding = None;
-                    return;
-                }
-                if key_for_dialog.is_some() || hit_for_dialog.is_some() {
-                    return;
-                }
-            }
         }
         if !quit
             && !self.confirm_exit
@@ -4492,6 +4509,9 @@ impl Ui {
                     .and_then(|picker| picker.rows.get(row))
                     .map(|row| row.id.clone());
                 *picker = None;
+                if selected.is_some() {
+                    *dialogs.settings_dialog = None;
+                }
                 selected.map(Command::Select)
             } else {
                 None
@@ -4525,7 +4545,38 @@ impl Ui {
         } else {
             match (code, hit) {
                 (_, Some(Hit::SidebarSession(row))) => {
+                    *dialogs.settings_dialog = None;
                     sessions.get(row).map(|row| Command::Select(row.id.clone()))
+                }
+                (Some(KeyCode::Char('[' | ']')), _)
+                    if input.is_empty()
+                        && matches!(
+                            dialogs.top_dialog,
+                            None | Some(crate::dialogs::DialogId::Settings)
+                        ) =>
+                {
+                    if sessions.is_empty() {
+                        None
+                    } else {
+                        let forward = code == Some(KeyCode::Char(']'));
+                        let current = id
+                            .as_ref()
+                            .and_then(|active| {
+                                sessions.iter().position(|session| &session.id == active)
+                            })
+                            .unwrap_or(0);
+                        let target = crate::session_lifecycle::move_visible_session_index(
+                            sessions, current, forward,
+                        );
+                        let next = sessions
+                            .get(target)
+                            .map(|session| session.id.clone())
+                            .filter(|next| Some(next) != id.as_ref());
+                        if next.is_some() {
+                            *dialogs.settings_dialog = None;
+                        }
+                        next.map(Command::Select)
+                    }
                 }
                 (Some(KeyCode::Char('p')), _)
                     if key.is_some_and(|k| {
@@ -4599,6 +4650,9 @@ impl Ui {
                             .get(target)
                             .map(|session| session.id.clone())
                             .filter(|next| Some(next) != id.as_ref());
+                        if next.is_some() {
+                            *dialogs.settings_dialog = None;
+                        }
                         next.map(Command::Select)
                     }
                 }
@@ -5439,7 +5493,10 @@ mod tool_event_tests {
         ));
         assert_eq!(stack.top(), Some(DialogId::ToolDetail));
         assert_eq!(
-            detail.as_ref().map(|dialog| dialog.tool.name.as_str()),
+            detail
+                .as_ref()
+                .and_then(|dialog| dialog.tool())
+                .map(|tool| tool.name.as_str()),
             Some("read_file")
         );
 
@@ -5542,10 +5599,10 @@ mod tool_event_tests {
     #[test]
     fn startup_warnings_merge_once_and_interrupted_is_preserved() {
         let mut warning = Some("⚠ 全自动".to_owned());
-        let mut passport = Some("Passport token expired".to_owned());
+        let mut passport = Some("CrewRouter login expired".to_owned());
         assert_eq!(
             take_startup_status(&mut warning, &mut passport, false).as_deref(),
-            Some("⚠ 全自动\nPassport token expired")
+            Some("⚠ 全自动\nCrewRouter login expired")
         );
         assert_eq!(
             take_startup_status(&mut warning, &mut passport, false),

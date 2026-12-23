@@ -44,14 +44,17 @@ pub(super) fn global_shortcut(
     input: &str,
     main_owner: bool,
 ) -> Option<GlobalShortcut> {
+    // Settings is a page rather than a modal: session-level shortcuts stay
+    // available while it is open.
+    let page_open = top_dialog == Some(DialogId::Settings);
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
-        return (top_dialog.is_none()).then_some(GlobalShortcut::NewSession);
+        return (top_dialog.is_none() || page_open).then_some(GlobalShortcut::NewSession);
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('i') {
-        return (top_dialog.is_none()).then_some(GlobalShortcut::ToggleInfoPanel);
+        return (top_dialog.is_none() || page_open).then_some(GlobalShortcut::ToggleInfoPanel);
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
-        return (top_dialog.is_none()).then_some(GlobalShortcut::OpenSessionPicker);
+        return (top_dialog.is_none() || page_open).then_some(GlobalShortcut::OpenSessionPicker);
     }
     if slash::open_action(
         input,
@@ -395,7 +398,7 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         }
         _ if session_lifecycle::dispatch_session_navigation_key(
             key.code,
-            top_dialog.is_some(),
+            top_dialog.is_some_and(|id| id != DialogId::Settings),
             context.input.is_empty(),
             context.modal_presence.git_dialog.is_some(),
             context.sessions.as_slice(),
@@ -922,7 +925,7 @@ mod tests {
                 "draft",
                 true
             ),
-            None
+            Some(GlobalShortcut::NewSession)
         );
         assert_eq!(
             global_shortcut(

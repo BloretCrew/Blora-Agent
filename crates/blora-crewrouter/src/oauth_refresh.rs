@@ -248,6 +248,7 @@ fn refresh_inner(
             api_key: String::new(),
             key_id: None,
             oauth: None,
+            account_username: None,
         });
     connection.base_url = base_url;
     connection.oauth = Some(refreshed);
@@ -278,6 +279,7 @@ mod tests {
                 scope: crate::DEFAULT_SCOPE.into(),
                 api_key_id: None,
             }),
+            account_username: None,
         }
     }
 

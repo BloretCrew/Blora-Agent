@@ -432,8 +432,11 @@ pub fn parse_anthropic_sse(
             _ => {}
         }
     }
-    if !terminated && !saw_event {
-        return Err(http::incomplete_stream("message_start"));
+    if !terminated {
+        if !saw_event {
+            return Err(http::incomplete_stream("message_start"));
+        }
+        return Err(http::incomplete_stream("message_stop or stop_reason"));
     }
     for (_, partial) in pending {
         if partial.name.is_empty() {

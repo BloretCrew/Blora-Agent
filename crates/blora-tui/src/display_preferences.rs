@@ -51,6 +51,10 @@ pub trait DisplayPreferencesBackend {
         let _ = (workspace, provider, model);
         Ok(())
     }
+    fn complete_onboarding(&self, version: u32) -> Result<(), String> {
+        let _ = version;
+        Ok(())
+    }
 }
 
 impl DisplayPreferencesBackend for blora_runtime::Runtime {
@@ -124,6 +128,11 @@ impl DisplayPreferencesBackend for blora_runtime::Runtime {
         model: &str,
     ) -> Result<(), String> {
         blora_runtime::Runtime::set_tui_workspace_default(self, workspace, provider, model)
+            .map_err(|error| error.to_string())
+    }
+
+    fn complete_onboarding(&self, version: u32) -> Result<(), String> {
+        blora_runtime::Runtime::complete_tui_onboarding(self, version)
             .map_err(|error| error.to_string())
     }
 }
@@ -226,6 +235,12 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
         model: &str,
     ) -> Result<(), String> {
         self.update_tui_workspace_default(workspace, provider, model)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn complete_onboarding(&self, version: u32) -> Result<(), String> {
+        self.update_tui_preferences(None, None, Some(version), None)
             .map(|_| ())
             .map_err(|error| error.to_string())
     }

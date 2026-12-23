@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-use super::*;
-
 pub(crate) fn fallback_username(workspace: &std::path::Path) -> String {
     if let Ok(output) = std::process::Command::new("git")
         .args(["config", "user.name"])
@@ -26,92 +24,88 @@ pub(crate) fn fallback_username(workspace: &std::path::Path) -> String {
         .unwrap_or_else(|| "you".to_owned())
 }
 
-pub(crate) struct PassportStartup {
-    pub(crate) token: Option<String>,
+pub(crate) struct AccountStartup {
+    pub(crate) logged_in: bool,
     pub(crate) username: String,
     pub(crate) error: Option<String>,
 }
 
-pub(crate) fn startup_passport(runtime: &Runtime) -> PassportStartup {
-    let mut startup = PassportStartup {
-        token: None,
-        username: "you".to_owned(),
-        error: None,
-    };
-    if let Ok(users) = runtime.list_users() {
-        for user in &users {
-            match usable_passport_token(runtime, user) {
-                Ok(Some(token)) => {
-                    startup.token = Some(token);
-                    startup.username = crate::slash_outcome::passport_display_name(user)
-                        .unwrap_or_else(|| "you".to_owned());
-                    break;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    startup.error = Some(format!("检查账号失败：{error}；请重试登录"));
-                }
+fn resolve_account_startup(
+    connection: blora_types::Result<Option<blora_crewrouter::Connection>>,
+    fallback: String,
+) -> AccountStartup {
+    match connection {
+        Ok(Some(connection)) if connection.has_credentials() => {
+            let username = connection
+                .account_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or(fallback);
+            AccountStartup {
+                logged_in: true,
+                username,
+                error: None,
             }
         }
+        Ok(_) => AccountStartup {
+            logged_in: false,
+            username: fallback,
+            error: None,
+        },
+        Err(error) => AccountStartup {
+            logged_in: false,
+            username: fallback,
+            error: Some(format!("读取 CrewRouter 账号配置失败：{error}")),
+        },
     }
-    startup
+}
+
+pub(crate) fn startup_account(workspace: &std::path::Path) -> AccountStartup {
+    resolve_account_startup(
+        blora_crewrouter::load_connection(),
+        fallback_username(workspace),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blora_storage::{CreateSession, SqliteStore};
-    use blora_types::Mode;
+
+    fn connection(
+        api_key: &str,
+        oauth: Option<blora_crewrouter::OAuthCredential>,
+    ) -> blora_crewrouter::Connection {
+        blora_crewrouter::Connection {
+            base_url: "https://crewrouter.example.com".to_owned(),
+            api_key: api_key.to_owned(),
+            key_id: None,
+            oauth,
+            account_username: None,
+        }
+    }
 
     #[test]
-    fn startup_uses_first_account_with_a_usable_token() {
-        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-        let expires_at = chrono::Utc::now() + chrono::Duration::hours(1);
-        runtime
-            .upsert_passport_user(
-                "expired",
-                None,
-                None,
-                None,
-                Some("old"),
-                None,
-                Some(chrono::Utc::now() - chrono::Duration::hours(1)),
-            )
-            .unwrap();
-        runtime
-            .upsert_passport_user(
-                "active",
-                Some("Active User"),
-                None,
-                None,
-                Some("usable"),
-                None,
-                Some(expires_at),
-            )
-            .unwrap();
+    fn startup_uses_saved_crewrouter_connection_and_account_name() {
+        let mut saved = connection("key", None);
+        saved.account_username = Some("alice".to_owned());
+        let startup = resolve_account_startup(Ok(Some(saved)), "fallback".to_owned());
+        assert!(startup.logged_in);
+        assert_eq!(startup.username, "alice");
+        assert_eq!(startup.error, None);
 
-        let startup = startup_passport(&runtime);
-
-        assert_eq!(startup.token.as_deref(), Some("usable"));
-        assert_eq!(startup.username, "Active User");
+        let startup =
+            resolve_account_startup(Ok(Some(connection("", None))), "fallback".to_owned());
+        assert!(!startup.logged_in);
+        assert_eq!(startup.username, "fallback");
         assert_eq!(startup.error, None);
     }
 
     #[test]
-    fn startup_without_accounts_keeps_default_identity_and_no_error() {
-        let runtime = Runtime::new(SqliteStore::open_in_memory().unwrap());
-        let _ = runtime
-            .create_session(CreateSession {
-                title: None,
-                workspace_path: ".".to_owned(),
-                mode: Mode::Code,
-                parent_session_id: None,
-            })
-            .unwrap();
-
-        let startup = startup_passport(&runtime);
-
-        assert_eq!(startup.token, None);
+    fn startup_without_connection_keeps_default_identity_and_no_error() {
+        let startup = resolve_account_startup(Ok(None), "you".to_owned());
+        assert!(!startup.logged_in);
         assert_eq!(startup.username, "you");
         assert_eq!(startup.error, None);
     }

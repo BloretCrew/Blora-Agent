@@ -62,9 +62,8 @@ impl RightPanel {
         permission: blora_policy::PermissionMode,
         model: &str,
         provider: &str,
-        token: Option<String>,
     ) -> Option<thread::ScopedJoinHandle<'scope, ()>> {
-        let request = self.request(permission, model, provider, token)?;
+        let request = self.request(permission, model, provider)?;
         let sender = self.done_tx.clone();
         let wake = self.daemon_chat_wake.clone();
         Some(scope.spawn(move || {
@@ -94,7 +93,6 @@ impl RightPanel {
         permission: blora_policy::PermissionMode,
         model: &str,
         provider: &str,
-        token: Option<String>,
     ) -> Option<RunRequest> {
         let chat = self.chat.as_mut()?;
         if chat.running || chat.queue.is_empty() {
@@ -120,10 +118,6 @@ impl RightPanel {
             };
             (resolved_model, resolved_provider)
         });
-        if crate::passport_login_required(provider, token.as_deref()) {
-            chat.status = i18n::tr("right.login", "请先在主会话 /login 登录");
-            return None;
-        }
         let prompt = chat.queue.pop_front()?;
         chat.cancel = CancelToken::new();
         self.cancellations.register(chat.cancel.clone());
@@ -133,7 +127,7 @@ impl RightPanel {
             id: chat.id.clone(),
             prompt,
             cancel: chat.cancel.clone(),
-            options: crate::tui_run_options(effective_permission, model, provider, token),
+            options: crate::tui_run_options(effective_permission, model, provider),
         })
     }
 

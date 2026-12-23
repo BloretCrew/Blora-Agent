@@ -39,6 +39,9 @@ pub struct Connection {
     pub key_id: Option<String>,
     #[serde(default)]
     pub oauth: Option<OAuthCredential>,
+    /// Display name of the signed-in CrewRouter account, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_username: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OAuthCredential {
@@ -72,6 +75,7 @@ impl std::fmt::Debug for Connection {
             .field("api_key", &"[REDACTED]")
             .field("key_id", &self.key_id)
             .field("oauth", &self.oauth)
+            .field("account_username", &self.account_username)
             .finish()
     }
 }
@@ -87,8 +91,35 @@ impl Connection {
             api_key: api_key.to_owned(),
             key_id: None,
             oauth: None,
+            account_username: None,
         })
     }
+    /// Whether the connection carries a credential usable for authenticated
+    /// CrewRouter requests (API key or OAuth access/refresh token).
+    #[must_use]
+    pub fn has_credentials(&self) -> bool {
+        !self.api_key.trim().is_empty()
+            || self.oauth.as_ref().is_some_and(|oauth| {
+                !oauth.access_token.trim().is_empty()
+                    || oauth
+                        .refresh_token
+                        .as_deref()
+                        .is_some_and(|token| !token.trim().is_empty())
+            })
+    }
+}
+
+/// Signed-in CrewRouter account details returned by `GET /oauth/me`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountProfile {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub is_admin: bool,
+    #[serde(default)]
+    pub scopes: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CrewModel {
@@ -268,6 +299,49 @@ impl Client {
     }
     pub fn validate_instance(&self) -> std::result::Result<Value, CrewError> {
         self.get("/api/instance", false)
+    }
+    /// Fetch the signed-in account identity (`GET /oauth/me`).
+    pub fn me(&self) -> std::result::Result<AccountProfile, CrewError> {
+        let value = self.get("/oauth/me", true)?;
+        let id = value
+            .get("id")
+            .and_then(scalar_string)
+            .filter(|id| !id.is_empty());
+        let username = value
+            .get("username")
+            .or_else(|| value.get("email"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if username.is_empty() {
+            return Err(CrewError {
+                status: 0,
+                code: Some("invalid_account".to_owned()),
+                message: "CrewRouter 未返回账号名称".into(),
+            });
+        }
+        let is_admin = value
+            .get("isAdmin")
+            .or_else(|| value.get("is_admin"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let scopes = value
+            .get("scopes")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(AccountProfile {
+            id,
+            username,
+            is_admin,
+            scopes,
+        })
     }
     pub fn list_models(&self) -> std::result::Result<Vec<CrewModel>, CrewError> {
         Ok(self.model_library_tree()?.flatten())
@@ -1100,6 +1174,7 @@ mod tests {
                 scope: DEFAULT_SCOPE.to_owned(),
                 api_key_id: None,
             }),
+            account_username: None,
         };
         let error = redact_error(
             &connection,

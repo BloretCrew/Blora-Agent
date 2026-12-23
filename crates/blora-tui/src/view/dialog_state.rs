@@ -34,7 +34,7 @@ impl ContextAction {
 }
 
 #[derive(Clone, Debug)]
-/// Bloret PassPort device-flow login dialog shown while a login is pending.
+/// Legacy device-flow login dialog chrome retained for shared dialog helpers.
 pub struct PassportDialog {
     pub user_code: String,
     pub verification_uri: String,
@@ -214,8 +214,15 @@ impl ToolDialog {
 }
 
 #[derive(Clone, Debug)]
+pub enum ToolDetailContent {
+    Tool(ToolCallDetail),
+    /// Full model thinking process captured from the transcript.
+    Reasoning(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
 pub struct ToolDetailDialog {
-    pub tool: ToolCallDetail,
+    pub content: ToolDetailContent,
     pub scroll: usize,
     /// Content lines beyond the viewport, filled in by the renderer.
     pub max_scroll: Cell<usize>,
@@ -227,13 +234,28 @@ pub struct ToolDetailDialog {
 
 impl ToolDetailDialog {
     pub fn new(tool: ToolCallDetail) -> Self {
+        Self::with_content(ToolDetailContent::Tool(tool))
+    }
+
+    pub fn reasoning(entries: Vec<String>) -> Self {
+        Self::with_content(ToolDetailContent::Reasoning(entries))
+    }
+
+    fn with_content(content: ToolDetailContent) -> Self {
         Self {
-            tool,
+            content,
             scroll: 0,
             max_scroll: Cell::new(0),
             viewport: Cell::new(1),
             fullscreen: false,
             minimized: false,
+        }
+    }
+
+    pub fn tool(&self) -> Option<&ToolCallDetail> {
+        match &self.content {
+            ToolDetailContent::Tool(tool) => Some(tool),
+            ToolDetailContent::Reasoning(_) => None,
         }
     }
 
@@ -297,8 +319,46 @@ pub struct GitDialog {
     pub diff_scroll: usize,
     pub scroll: usize,
     pub feedback: Option<String>,
+    pub commit_hash: Option<String>,
+    pub commit_detail: String,
+    pub commit_loading: bool,
+    pub commit_working: bool,
     pub fullscreen: bool,
     pub minimized: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitCommitAction {
+    Checkout,
+    Revert,
+    CherryPick,
+}
+
+impl GitCommitAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Checkout => "签出此提交",
+            Self::Revert => "撤销此提交",
+            Self::CherryPick => "拣选到当前分支",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Checkout => "签出",
+            Self::Revert => "撤销",
+            Self::CherryPick => "拣选",
+        }
+    }
+
+    pub fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Checkout),
+            1 => Some(Self::Revert),
+            2 => Some(Self::CherryPick),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,6 +393,10 @@ impl GitDialog {
             diff_scroll: 0,
             scroll: 0,
             feedback: None,
+            commit_hash: None,
+            commit_detail: String::new(),
+            commit_loading: false,
+            commit_working: false,
             fullscreen: false,
             minimized: false,
         }
@@ -477,6 +541,10 @@ impl GitDialog {
         self.scroll = 0;
         self.selected = 0;
         self.editing_message = false;
+        self.commit_hash = None;
+        self.commit_detail.clear();
+        self.commit_loading = false;
+        self.commit_working = false;
     }
 
     pub fn move_page(&mut self, forward: bool) {

@@ -2078,8 +2078,9 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let request = read_request(&mut stream);
             assert!(
-                request
-                    .starts_with("GET /api/sessions/ses_sync/events?after=2&canonical=1 HTTP/1.1"),
+                request.starts_with(
+                    "GET /api/sessions/ses_sync/events?after=2&canonical=true HTTP/1.1"
+                ),
                 "{request}"
             );
             let event = "data: {\"sequence\":3,\"type\":\"assistant.message.completed\",\"payload\":{\"text\":\"event 3\"}}\n\n";

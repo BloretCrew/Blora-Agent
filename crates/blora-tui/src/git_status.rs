@@ -246,6 +246,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_hashes_from_git_graph_lines() {
+        assert_eq!(
+            git_graph_commit_hash("* abc1234 (HEAD -> main) merge").as_deref(),
+            Some("abc1234")
+        );
+        assert_eq!(
+            git_graph_commit_hash("| * fed321 root").as_deref(),
+            Some("fed321")
+        );
+        assert_eq!(git_graph_commit_hash("|\\  "), None);
+    }
+
+    #[test]
     fn ignores_header_results_for_a_previous_workspace() {
         let result = Ok((PathBuf::from("/old/workspace"), None));
         assert!(current_workspace_result(result, Path::new("/new/workspace")).is_none());
@@ -383,6 +396,19 @@ fn decode_git_path(path: &str) -> String {
         }
     }
     String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Extract the abbreviated commit hash from one `git log --graph --oneline`
+/// line. Returns `None` for graph connector rows without a commit.
+pub(crate) fn git_graph_commit_hash(line: &str) -> Option<String> {
+    let prefix_end = line
+        .char_indices()
+        .find(|(_, ch)| !matches!(ch, ' ' | '*' | '|' | '/' | '\\' | '_' | '-' | '.'))
+        .map_or(line.len(), |(offset, _)| offset);
+    let text = &line[prefix_end..];
+    let (hash, _) = text.split_once(' ')?;
+    (!hash.is_empty() && hash.len() >= 4 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| hash.to_owned())
 }
 
 pub(crate) fn git_changed_files(raw: &str) -> Vec<GitChangedFile> {
