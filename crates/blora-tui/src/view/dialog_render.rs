@@ -234,19 +234,8 @@ pub fn render_provider_dialog(
         }
         return hits;
     }
-    if crewrouter {
-        return render_crewrouter_picker(
-            frame,
-            inner,
-            dialog,
-            pointer,
-            theme,
-            tick,
-            hits,
-            crewrouter_available,
-        );
-    }
-    let show_filter = !dialog.search.is_empty() || dialog.loading || dialog.error.is_some();
+    let show_filter =
+        !crewrouter && (!dialog.search.is_empty() || dialog.loading || dialog.error.is_some());
     let [filter, body] = Layout::vertical([
         Constraint::Length(if show_filter { 1 } else { 0 }),
         Constraint::Min(1),
@@ -279,6 +268,11 @@ pub fn render_provider_dialog(
             filter,
         );
     }
+    let left_width = if crewrouter {
+        Constraint::Percentage(32)
+    } else {
+        Constraint::Percentage(42)
+    };
     let (left_title, right_title, left, divider, right, hint_row) = if body.width < 60 {
         let [left_title, left, right_title, right, hint_row] = Layout::vertical([
             Constraint::Length(1),
@@ -303,11 +297,7 @@ pub fn render_provider_dialog(
             Constraint::Length(1),
         ])
         .areas(body);
-        let columns = [
-            Constraint::Percentage(42),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ];
+        let columns = [left_width, Constraint::Length(1), Constraint::Min(0)];
         let [left_title, _, right_title] = Layout::horizontal(columns).areas(headings);
         let [left, divider, right] = Layout::horizontal(columns).areas(body);
         (left_title, right_title, left, divider, right, hint_row)
@@ -398,6 +388,17 @@ pub fn render_provider_dialog(
             Paragraph::new(ellipsize(" 回车打开添加供应商向导", right.width as usize))
                 .style(theme.mute()),
             right,
+        );
+    } else if crewrouter {
+        return render_crewrouter_picker(
+            frame,
+            right,
+            dialog,
+            pointer,
+            theme,
+            tick,
+            hits,
+            crewrouter_available,
         );
     } else if models.is_empty() {
         let text = i18n::tr("provider.no_models", " 没有可列出的模型");
@@ -491,7 +492,7 @@ fn render_crewrouter_picker(
             )),
             Line::from(""),
             Line::from(Span::styled(
-                " Enter 连接 CrewRouter · Esc 关闭",
+                " Enter 连接 CrewRouter · Esc 返回供应商列表",
                 theme.mute(),
             )),
         ];
@@ -877,7 +878,7 @@ fn render_crewrouter_hint(
         (format!(" {error}"), theme.fg(theme.rust))
     } else {
         let text = match dialog.crew_nav {
-            CrewNav::Teams => " ↑↓ 或点击选择 Team · Enter 查看供应商 · Esc 关闭",
+            CrewNav::Teams => " ↑↓ 或点击选择 Team · Enter 查看供应商 · Esc 返回供应商列表",
             CrewNav::Providers => " ↑↓ 或点击选择供应商 · Enter 查看模型 · Esc 返回 Team",
             CrewNav::Models if !dialog.crew_filter.is_empty() => {
                 " ↑↓ 选择 · 输入筛选 · Enter 使用 · Esc 清空筛选"

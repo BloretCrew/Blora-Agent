@@ -197,7 +197,10 @@ pub(super) fn pointer_action(
                     PointerAction::Login
                 }
             } else if dialog.is_crewrouter() {
-                dialog.crew_nav = view::CrewNav::Teams;
+                if click {
+                    dialog.crew_nav = view::CrewNav::Teams;
+                    dialog.pane = view::ProviderPane::Models;
+                }
                 if dialog.crew_library.is_some() {
                     PointerAction::Stay
                 } else {
@@ -329,21 +332,33 @@ pub(super) fn key_action(dialog: &mut view::ProviderDialog, key: KeyCode) -> Key
         };
     }
     let crew = dialog.is_crewrouter();
-    let filtering = crew && dialog.crew_nav == view::CrewNav::Models;
+    let crew_focus = crew && dialog.pane == view::ProviderPane::Models;
+    let filtering = crew_focus && dialog.crew_nav == view::CrewNav::Models;
     match key {
         KeyCode::Backspace if filtering => dialog.backspace_crew_filter(),
         KeyCode::Char(character) if filtering => dialog.filter_crew_models(character),
-        KeyCode::Left if crew => return crew_back_action(dialog),
-        KeyCode::Right if crew => {
+        KeyCode::Left if crew_focus => {
+            if dialog.crew_nav == view::CrewNav::Teams {
+                dialog.show_providers();
+            } else {
+                let _ = crew_back_action(dialog);
+            }
+        }
+        KeyCode::Right if crew && dialog.pane == view::ProviderPane::Providers => {
+            return enter_action(dialog);
+        }
+        KeyCode::Right if crew_focus => {
             if dialog.crew_nav != view::CrewNav::Models {
                 return crew_enter_key(dialog);
             }
         }
         KeyCode::Left => dialog.show_providers(),
         KeyCode::Right => dialog.show_models(),
-        KeyCode::Up | KeyCode::Down if crew => dialog.move_crew_selection(key == KeyCode::Down),
+        KeyCode::Up | KeyCode::Down if crew_focus => {
+            dialog.move_crew_selection(key == KeyCode::Down)
+        }
         KeyCode::Up | KeyCode::Down => dialog.move_selection(key == KeyCode::Down),
-        KeyCode::Tab if crew && dialog.crew_nav == view::CrewNav::Models => {
+        KeyCode::Tab if filtering => {
             return KeyAction::Connect;
         }
         KeyCode::Enter => return enter_action(dialog),
@@ -364,12 +379,18 @@ fn enter_action(dialog: &mut view::ProviderDialog) -> KeyAction {
         };
     }
     if dialog.is_crewrouter() {
-        if dialog.crew_library.is_none() {
-            return if dialog.loading {
-                KeyAction::Stay
-            } else {
-                KeyAction::LoadLibrary
-            };
+        if dialog.pane == view::ProviderPane::Providers {
+            // Leaving the provider column focuses the CrewRouter drill-down
+            // instead of acting on whatever stage it was left on.
+            dialog.pane = view::ProviderPane::Models;
+            if dialog.crew_library.is_none() {
+                return if dialog.loading {
+                    KeyAction::Stay
+                } else {
+                    KeyAction::LoadLibrary
+                };
+            }
+            return KeyAction::Stay;
         }
         return crew_enter_key(dialog);
     }
@@ -409,7 +430,7 @@ fn crew_back_action(dialog: &mut view::ProviderDialog) -> KeyAction {
             dialog.crew_nav = view::CrewNav::Providers;
         }
         view::CrewNav::Providers => dialog.crew_nav = view::CrewNav::Teams,
-        view::CrewNav::Teams => {}
+        view::CrewNav::Teams => dialog.show_providers(),
     }
     KeyAction::Stay
 }
@@ -550,6 +571,9 @@ pub(super) fn escape_action(dialog: &mut view::ProviderDialog) -> ProviderEscape
         dialog.confirmation = None;
         ProviderEscapeAction::CancelConfirmation
     } else if dialog.is_crewrouter() {
+        if dialog.pane == view::ProviderPane::Providers {
+            return ProviderEscapeAction::Close;
+        }
         match dialog.crew_nav {
             view::CrewNav::Models if !dialog.crew_filter.is_empty() => {
                 dialog.clear_crew_filter();
@@ -564,7 +588,10 @@ pub(super) fn escape_action(dialog: &mut view::ProviderDialog) -> ProviderEscape
                 dialog.crew_nav = view::CrewNav::Teams;
                 ProviderEscapeAction::Navigation
             }
-            view::CrewNav::Teams => ProviderEscapeAction::Close,
+            view::CrewNav::Teams => {
+                dialog.show_providers();
+                ProviderEscapeAction::Navigation
+            }
         }
     } else if dialog.pane == view::ProviderPane::Models {
         dialog.show_providers();
@@ -848,6 +875,14 @@ pub(super) fn open_provider_dialog(
                 .unwrap_or(0)
         })
         .unwrap_or(0);
+    let pane = if options
+        .get(selected)
+        .is_some_and(|option| option.id.eq_ignore_ascii_case("crewrouter"))
+    {
+        view::ProviderPane::Models
+    } else {
+        view::ProviderPane::Providers
+    };
     view::ProviderDialog {
         crew_library: None,
         crew_team_selected: 0,
@@ -861,7 +896,7 @@ pub(super) fn open_provider_dialog(
         search_cursor: 0,
         loading: false,
         error: None,
-        pane: view::ProviderPane::Providers,
+        pane,
         model_selected,
         confirmation: None,
         fullscreen: false,
@@ -1050,6 +1085,12 @@ mod escape_tests {
             key_action(&mut loaded, super::KeyCode::Enter),
             KeyAction::Stay
         );
+        assert_eq!(loaded.pane, ProviderPane::Models);
+        assert_eq!(loaded.crew_nav, CrewNav::Teams);
+        assert_eq!(
+            key_action(&mut loaded, super::KeyCode::Enter),
+            KeyAction::Stay
+        );
         assert_eq!(loaded.crew_nav, CrewNav::Providers);
         loaded.options[0].available = false;
         let row = crate::view::Hit::ProviderRow(0);
@@ -1176,6 +1217,7 @@ mod escape_tests {
     #[test]
     fn escape_clears_filter_then_unwinds_crew_navigation_then_closes() {
         let mut dialog = dialog();
+        dialog.pane = ProviderPane::Models;
         assert_eq!(escape_action(&mut dialog), ProviderEscapeAction::Navigation);
         assert_eq!(dialog.crew_nav, CrewNav::Models);
         assert!(dialog.crew_filter.is_empty());
@@ -1183,7 +1225,52 @@ mod escape_tests {
         assert_eq!(dialog.crew_nav, CrewNav::Providers);
         assert_eq!(escape_action(&mut dialog), ProviderEscapeAction::Navigation);
         assert_eq!(dialog.crew_nav, CrewNav::Teams);
+        assert_eq!(escape_action(&mut dialog), ProviderEscapeAction::Navigation);
+        assert_eq!(dialog.pane, ProviderPane::Providers);
         assert_eq!(escape_action(&mut dialog), ProviderEscapeAction::Close);
+    }
+
+    #[test]
+    fn crew_stage_left_returns_to_provider_column_and_reaches_other_providers() {
+        let mut dialog = dialog();
+        dialog.options.push(ProviderOption {
+            id: "openai".to_owned(),
+            display: "OpenAI".to_owned(),
+            hint: String::new(),
+            available: true,
+            models: vec![crate::view::ModelOption {
+                id: "gpt".to_owned(),
+                display: "GPT".to_owned(),
+                hint: String::new(),
+                selectable: true,
+                team_id: None,
+                provider_id: None,
+                price_hint: String::new(),
+                performance_hint: String::new(),
+                description: String::new(),
+                starred: false,
+                model: None,
+            }],
+        });
+        dialog.pane = ProviderPane::Models;
+        dialog.crew_nav = CrewNav::Teams;
+        assert_eq!(
+            key_action(&mut dialog, super::KeyCode::Left),
+            KeyAction::Stay
+        );
+        assert_eq!(dialog.pane, ProviderPane::Providers);
+        assert_eq!(
+            key_action(&mut dialog, super::KeyCode::Down),
+            KeyAction::Stay
+        );
+        assert_eq!(dialog.selected, 1);
+        assert_eq!(
+            key_action(&mut dialog, super::KeyCode::Right),
+            KeyAction::Stay
+        );
+        assert_eq!(dialog.selected, 1);
+        assert_eq!(dialog.pane, ProviderPane::Models);
+        assert!(!dialog.is_crewrouter());
     }
 
     #[test]
@@ -1361,6 +1448,7 @@ mod escape_tests {
         let mut dialog = dialog();
         dialog.crew_library = Some(library());
         dialog.crew_nav = CrewNav::Models;
+        dialog.pane = ProviderPane::Models;
         dialog.crew_filter = "second".to_owned();
         dialog.crew_model_selected = 0;
 

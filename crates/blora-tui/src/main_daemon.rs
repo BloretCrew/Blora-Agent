@@ -3151,54 +3151,124 @@ impl Ui {
                 Event::Paste(text) => Some(text.as_str()),
                 _ => None,
             };
-            if let Some(Hit::TrafficClose) = hit_for_dialog {
+            let traffic = match hit_for_dialog.as_ref() {
+                Some(Hit::TrafficClose) => Some(0u8),
+                Some(Hit::TrafficMinimize) => Some(1u8),
+                Some(Hit::TrafficOpenBrowser) => Some(2u8),
+                _ => None,
+            };
+            if let Some(traffic) = traffic {
+                macro_rules! window_control {
+                    ($slot:expr) => {{
+                        match traffic {
+                            0 => *$slot = None,
+                            1 => {
+                                if let Some(dialog) = $slot.as_mut() {
+                                    crate::traffic_controls::apply_window_action(
+                                        crate::traffic_controls::WindowAction::Minimize,
+                                        &mut dialog.minimized,
+                                        &mut dialog.fullscreen,
+                                    );
+                                }
+                            }
+                            _ => {
+                                if let Some(dialog) = $slot.as_mut() {
+                                    crate::traffic_controls::apply_window_action(
+                                        crate::traffic_controls::WindowAction::ToggleFullscreen,
+                                        &mut dialog.minimized,
+                                        &mut dialog.fullscreen,
+                                    );
+                                }
+                            }
+                        }
+                    }};
+                }
                 match dialogs.top_dialog {
                     Some(crate::dialogs::DialogId::Settings) => {
-                        *dialogs.settings_dialog = None;
-                        return;
+                        if traffic == 0 {
+                            *dialogs.settings_dialog = None;
+                        }
                     }
                     Some(crate::dialogs::DialogId::Provider) => {
-                        *dialogs.provider_dialog = None;
-                        return;
+                        window_control!(dialogs.provider_dialog);
                     }
                     Some(crate::dialogs::DialogId::AddProvider) => {
-                        *dialogs.add_dialog = None;
-                        return;
+                        window_control!(dialogs.add_dialog);
                     }
                     Some(crate::dialogs::DialogId::Theme) => {
-                        if let Some(dialog) = dialogs.theme_dialog.take() {
-                            crate::cancel_theme_dialog(&dialog);
+                        if traffic == 0 {
+                            if let Some(dialog) = dialogs.theme_dialog.take() {
+                                crate::cancel_theme_dialog(&dialog);
+                            }
+                        } else if let Some(dialog) = dialogs.theme_dialog.as_mut() {
+                            let action = if traffic == 1 {
+                                crate::traffic_controls::WindowAction::Minimize
+                            } else {
+                                crate::traffic_controls::WindowAction::ToggleFullscreen
+                            };
+                            crate::traffic_controls::apply_window_action(
+                                action,
+                                &mut dialog.minimized,
+                                &mut dialog.fullscreen,
+                            );
                         }
-                        return;
                     }
                     Some(crate::dialogs::DialogId::Connect) => {
-                        // The red close button closes the connection center
-                        // outright; step-level Esc presses stay in the dialog.
-                        *dialogs.connect_dialog = None;
-                        *status = "已关闭 CrewRouter 连接".to_owned();
-                        return;
+                        if traffic == 0 {
+                            // The red close button closes the connection center
+                            // outright; step-level Esc presses stay in the dialog.
+                            *dialogs.connect_dialog = None;
+                            *status = "已关闭 CrewRouter 连接".to_owned();
+                        } else if let Some(dialog) = dialogs.connect_dialog.as_mut() {
+                            let action = if traffic == 1 {
+                                crate::traffic_controls::WindowAction::Minimize
+                            } else {
+                                crate::traffic_controls::WindowAction::ToggleFullscreen
+                            };
+                            crate::traffic_controls::apply_window_action(
+                                action,
+                                &mut dialog.minimized,
+                                &mut dialog.fullscreen,
+                            );
+                        }
                     }
                     Some(crate::dialogs::DialogId::Permission) => {
-                        *dialogs.permission_dialog = None;
-                        return;
+                        window_control!(dialogs.permission_dialog);
                     }
                     Some(crate::dialogs::DialogId::Harness) => {
-                        *dialogs.harness_dialog = None;
-                        return;
+                        window_control!(dialogs.harness_dialog);
                     }
                     Some(crate::dialogs::DialogId::Project) => {
-                        *dialogs.project_picker = None;
-                        return;
+                        window_control!(dialogs.project_picker);
                     }
                     Some(crate::dialogs::DialogId::Folder) => {
-                        *dialogs.folder_picker = None;
-                        return;
+                        window_control!(dialogs.folder_picker);
+                    }
+                    Some(crate::dialogs::DialogId::Session) => {
+                        window_control!(picker);
+                    }
+                    Some(crate::dialogs::DialogId::Mode) => {
+                        window_control!(menu);
                     }
                     Some(crate::dialogs::DialogId::Context) => {
-                        *context = None;
-                        return;
+                        window_control!(context);
+                    }
+                    Some(crate::dialogs::DialogId::Mcp) => {
+                        window_control!(dialogs.mcp_dialog);
+                    }
+                    Some(crate::dialogs::DialogId::Tool) => {
+                        window_control!(dialogs.tool_dialog);
+                    }
+                    Some(crate::dialogs::DialogId::ToolDetail) => {
+                        window_control!(dialogs.tool_detail_dialog);
                     }
                     _ => {}
+                }
+                if dialogs
+                    .top_dialog
+                    .is_some_and(|id| id != crate::dialogs::DialogId::Git)
+                {
+                    return;
                 }
             }
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::AddProvider)
@@ -6178,5 +6248,150 @@ mod daemon_project_pointer_tests {
             );
         });
         assert!(menu.is_none(), "status: {status}");
+    }
+
+    #[test]
+    fn session_and_provider_traffic_lights_work_in_daemon_tui() {
+        let daemon = fake_daemon();
+        let permissions = NoopPreferences;
+        let mut ui = Ui::default();
+        let mut input = String::new();
+        let mut status = String::new();
+        let mut notice = None;
+        let mut scroll = 0usize;
+        let mut sidebar = crate::view::SidebarState::default();
+        let coordinator = crate::session_picker::PickerCoordinator::new(2);
+        let active = SessionId::generate();
+        let sessions = vec![session(active.clone(), "/workspace/project")];
+        let mut picker = Some(crate::session_picker::SessionPicker::new(
+            &sessions,
+            Some(&active),
+            coordinator.next_generation(),
+        ));
+        let mut menu = None;
+        let mut question = None;
+        let mut permission = blora_policy::PermissionMode::Ask;
+        let mut confirmed_permission = blora_policy::PermissionMode::Ask;
+        let mut right = crate::right_panel::RightPanel::default();
+        let mut context = None;
+        let mut git_dialog = None;
+        let mut slash_selected = 0usize;
+        let mut stack = DialogStack::default();
+        stack.activate(DialogId::Session);
+        let mut project_picker = None;
+        let mut folder_picker = None;
+        let mut mcp_dialog = None;
+        let mut settings_dialog = None;
+        let mut provider_dialog = None;
+        let mut add_dialog = None;
+        let mut provider_jobs = crate::provider_jobs::ProviderJobs::default();
+        let mut theme_dialog = None;
+        let mut connect_dialog = None;
+        let mut permission_dialog = None;
+        let mut harness_dialog = None;
+        let mut tool_dialog = None;
+        let mut tool_detail_dialog = None;
+        let mut onboarding = None;
+        let mut reduce_motion = false;
+        let mut message_roles = true;
+        let mut hide_tools = false;
+        let mut model = String::new();
+        let mut provider = String::new();
+        let mut search = None;
+
+        let mut hits = HitMap::default();
+        hits.traffic_lights[0] = Some(Rect::new(2, 4, 1, 1));
+        hits.traffic_lights[1] = Some(Rect::new(4, 4, 1, 1));
+        hits.traffic_lights[2] = Some(Rect::new(6, 4, 1, 1));
+        macro_rules! click {
+            ($column:expr, $row:expr) => {{
+                let event = left_down($column, $row);
+                std::thread::scope(|scope| {
+                    ui.event(
+                        &daemon,
+                        event,
+                        &hits,
+                        &mut input,
+                        &mut status,
+                        &mut notice,
+                        &mut scroll,
+                        &mut sidebar,
+                        &mut picker,
+                        &coordinator,
+                        &sessions,
+                        &mut menu,
+                        None,
+                        &mut question,
+                        std::path::Path::new("/workspace/project"),
+                        &mut permission,
+                        &mut right,
+                        &mut context,
+                        &mut git_dialog,
+                        &mut slash_selected,
+                        DaemonDialogTargets {
+                            top_dialog: stack.top(),
+                            dialog_stack: &mut stack,
+                            mcp_dialog: &mut mcp_dialog,
+                            settings_dialog: &mut settings_dialog,
+                            provider_dialog: &mut provider_dialog,
+                            add_dialog: &mut add_dialog,
+                            provider_jobs: &mut provider_jobs,
+                            scope,
+                            theme_dialog: &mut theme_dialog,
+                            connect_dialog: &mut connect_dialog,
+                            permission_dialog: &mut permission_dialog,
+                            confirmed_permission: &mut confirmed_permission,
+                            harness_dialog: &mut harness_dialog,
+                            project_picker: &mut project_picker,
+                            folder_picker: &mut folder_picker,
+                            tool_dialog: &mut tool_dialog,
+                            tool_detail_dialog: &mut tool_detail_dialog,
+                            onboarding: &mut onboarding,
+                            logged_in: false,
+                            display_preferences: &permissions,
+                            reduce_motion: &mut reduce_motion,
+                            message_roles: &mut message_roles,
+                            hide_tools: &mut hide_tools,
+                            model: &mut model,
+                            provider: &mut provider,
+                            search: &mut search,
+                        },
+                    );
+                });
+            }};
+        }
+
+        // Session picker: yellow minimizes, green restores/fullscreens, red closes.
+        click!(4, 4);
+        assert!(picker.as_ref().is_some_and(|picker| picker.minimized));
+        click!(6, 4);
+        assert!(picker.as_ref().is_some_and(|picker| !picker.minimized));
+        click!(6, 4);
+        assert!(picker.as_ref().is_some_and(|picker| picker.fullscreen));
+        click!(2, 4);
+        assert!(picker.is_none());
+
+        // Provider dialog (model selector) uses the same window controls.
+        stack = DialogStack::default();
+        stack.activate(DialogId::Provider);
+        provider_dialog = Some(crate::provider_dialog::open_provider_dialog(
+            "crewrouter",
+            "",
+            false,
+        ));
+        click!(4, 4);
+        assert!(
+            provider_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.minimized)
+        );
+        click!(6, 4);
+        assert!(
+            provider_dialog
+                .as_ref()
+                .is_some_and(|dialog| !dialog.minimized)
+        );
+        click!(2, 4);
+        assert!(provider_dialog.is_none());
     }
 }

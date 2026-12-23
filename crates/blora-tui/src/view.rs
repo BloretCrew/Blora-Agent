@@ -3226,20 +3226,41 @@ mod tests {
     }
 
     #[test]
-    fn crewrouter_picker_renders_one_stage_with_breadcrumb_and_team_hits() {
-        let dialog = sample_crewrouter_dialog();
+    fn crewrouter_picker_keeps_provider_column_and_team_stage_together() {
+        let mut dialog = sample_crewrouter_dialog();
+        dialog.options.push(ProviderOption {
+            id: "openai".to_owned(),
+            display: "OpenAI".to_owned(),
+            hint: "已保存".to_owned(),
+            available: true,
+            models: Vec::new(),
+        });
+        dialog.options.push(ProviderOption {
+            id: blora_catalog::ADD_PROVIDER_ID.to_owned(),
+            display: "+ 添加供应商".to_owned(),
+            hint: "从 models.dev 接入".to_owned(),
+            available: true,
+            models: Vec::new(),
+        });
         let (lines, hits) = render_provider_with_hits(Rect::new(0, 0, 100, 30), &dialog, None);
         let text = lines.iter().map(|line| flatten(line)).collect::<Vec<_>>();
         assert!(text.iter().any(|line| line.contains("CrewRouter·选择Team")));
         assert!(text.iter().any(|line| line.contains("Alpha")));
         assert!(text.iter().any(|line| line.contains("Beta")));
         assert!(text.iter().any(|line| line.contains("个人")));
+        // Other providers must stay reachable from the model selector.
+        assert_eq!(hits.provider_rows.len(), 3);
+        let provider_text = lines.iter().map(|line| flatten(line)).collect::<Vec<_>>();
+        assert!(provider_text.iter().any(|line| line.contains("CrewRouter")));
+        assert!(provider_text.iter().any(|line| line.contains("OpenAI")));
         assert!(
-            text.iter()
-                .all(|line| !line.contains("https://router.example")),
-            "the provider column must not compete with the CrewRouter stage"
+            provider_text
+                .iter()
+                .any(|line| line.contains("+添加供应商"))
         );
-        assert!(hits.provider_rows.is_empty());
+        for (rect, index) in &hits.provider_rows {
+            assert_eq!(hits.hit(rect.x, rect.y), Some(Hit::ProviderRow(*index)));
+        }
         assert_eq!(hits.crew_team_rows.len(), 2);
         for (rect, index) in &hits.crew_team_rows {
             assert_eq!(hits.hit(rect.x, rect.y), Some(Hit::CrewTeamRow(*index)));

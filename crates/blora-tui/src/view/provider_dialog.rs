@@ -120,13 +120,18 @@ impl ProviderDialog {
         let Some(_) = self.options.get(index) else {
             return false;
         };
+        let was_crewrouter = self.is_crewrouter();
         self.selected = index;
         self.model_selected = 0;
         self.confirmation = None;
         self.error = None;
         if self.is_crewrouter() {
-            self.crew_nav = CrewNav::Teams;
-            self.crew_filter.clear();
+            // Keep the CrewRouter drill-down when the same row stays selected
+            // (for example while the pointer moves over the provider column).
+            if !was_crewrouter {
+                self.crew_nav = CrewNav::Teams;
+                self.crew_filter.clear();
+            }
         } else {
             self.pane = ProviderPane::Providers;
         }
@@ -156,6 +161,7 @@ impl ProviderDialog {
         self.crew_provider_selected = 0;
         self.crew_model_selected = 0;
         self.crew_nav = CrewNav::Teams;
+        self.pane = ProviderPane::Models;
         self.error = None;
         true
     }
@@ -174,6 +180,7 @@ impl ProviderDialog {
         self.crew_model_selected = 0;
         self.crew_filter.clear();
         self.crew_nav = CrewNav::Providers;
+        self.pane = ProviderPane::Models;
         self.error = None;
         true
     }
@@ -184,6 +191,7 @@ impl ProviderDialog {
         }
         self.crew_model_selected = index;
         self.crew_nav = CrewNav::Models;
+        self.pane = ProviderPane::Models;
         self.error = None;
         true
     }
