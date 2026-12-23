@@ -518,7 +518,7 @@ pub(super) fn dispatch_harness_pointer(
         }
         return true;
     }
-    if top.is_some() || !matches!(hit, Some(view::Hit::Harness)) {
+    if top.is_some_and(|id| id != DialogId::Settings) || !matches!(hit, Some(view::Hit::Harness)) {
         return false;
     }
     if running {

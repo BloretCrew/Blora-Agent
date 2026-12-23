@@ -3519,8 +3519,28 @@ impl Ui {
                     return;
                 }
             }
+            // Settings is a page, not a modal: sidebar session navigation,
+            // the header switchers, and the `[`/`]` session shortcuts must
+            // reach the normal handlers.
+            let settings_page_bypass =
+                matches!(
+                    hit_for_dialog,
+                    Some(
+                        Hit::SidebarSession(_)
+                            | Hit::SidebarSettings
+                            | Hit::SidebarToggle
+                            | Hit::PrevSession
+                            | Hit::NextSession
+                            | Hit::ProjectPicker
+                            | Hit::SessionPicker
+                            | Hit::SessionSearch
+                            | Hit::Mode
+                            | Hit::Harness
+                    )
+                ) || matches!(key_for_dialog, Some(KeyCode::Char('[' | ']')));
             if dialogs.top_dialog == Some(crate::dialogs::DialogId::Settings)
                 && dialogs.settings_dialog.is_some()
+                && !settings_page_bypass
             {
                 let main_owner = right.dialog_owner_is_main(dialogs.top_dialog);
                 let previous_permission = *permission;
@@ -4698,6 +4718,9 @@ impl Ui {
                     None
                 }
                 (_, Some(Hit::Mode)) => {
+                    dialogs
+                        .dialog_stack
+                        .activate(crate::dialogs::DialogId::Mode);
                     *menu = Some(mode_menu(projection));
                     None
                 }
@@ -5856,5 +5879,170 @@ mod daemon_project_pointer_tests {
         });
         assert!(project_picker.is_some(), "status: {status}");
         assert_eq!(stack.top(), Some(DialogId::Project));
+    }
+
+    #[test]
+    fn clicking_header_mode_button_opens_mode_menu_in_daemon_tui() {
+        let daemon = fake_daemon();
+        let permissions = NoopPreferences;
+        let mut ui = Ui::default();
+        let mut input = String::new();
+        let mut status = String::new();
+        let mut notice = None;
+        let mut scroll = 0usize;
+        let mut sidebar = crate::view::SidebarState::default();
+        let mut picker = None;
+        let coordinator = crate::session_picker::PickerCoordinator::new(2);
+        let sessions = vec![session(SessionId::generate(), "/workspace/project")];
+        let mut menu = None;
+        let mut question = None;
+        let mut permission = blora_policy::PermissionMode::Ask;
+        let mut confirmed_permission = blora_policy::PermissionMode::Ask;
+        let mut right = crate::right_panel::RightPanel::default();
+        let mut context = None;
+        let mut git_dialog = None;
+        let mut slash_selected = 0usize;
+        let mut stack = DialogStack::default();
+        let mut project_picker = None;
+        let mut folder_picker = None;
+        let mut mcp_dialog = None;
+        let mut settings_dialog = None;
+        let mut provider_dialog = None;
+        let mut add_dialog = None;
+        let mut provider_jobs = crate::provider_jobs::ProviderJobs::default();
+        let mut theme_dialog = None;
+        let mut connect_dialog = None;
+        let mut permission_dialog = None;
+        let mut harness_dialog = None;
+        let mut tool_dialog = None;
+        let mut tool_detail_dialog = None;
+        let mut onboarding = None;
+        let mut reduce_motion = false;
+        let mut message_roles = true;
+        let mut hide_tools = false;
+        let mut model = String::new();
+        let mut provider = String::new();
+        let mut search = None;
+
+        let mut hits = HitMap::default();
+        hits.mode = Some(Rect::new(2, 0, 6, 1));
+        let event = left_down(3, 0);
+        std::thread::scope(|scope| {
+            ui.event(
+                &daemon,
+                event,
+                &hits,
+                &mut input,
+                &mut status,
+                &mut notice,
+                &mut scroll,
+                &mut sidebar,
+                &mut picker,
+                &coordinator,
+                &sessions,
+                &mut menu,
+                None,
+                &mut question,
+                std::path::Path::new("/workspace/project"),
+                &mut permission,
+                &mut right,
+                &mut context,
+                &mut git_dialog,
+                &mut slash_selected,
+                DaemonDialogTargets {
+                    top_dialog: stack.top(),
+                    dialog_stack: &mut stack,
+                    mcp_dialog: &mut mcp_dialog,
+                    settings_dialog: &mut settings_dialog,
+                    provider_dialog: &mut provider_dialog,
+                    add_dialog: &mut add_dialog,
+                    provider_jobs: &mut provider_jobs,
+                    scope,
+                    theme_dialog: &mut theme_dialog,
+                    connect_dialog: &mut connect_dialog,
+                    permission_dialog: &mut permission_dialog,
+                    confirmed_permission: &mut confirmed_permission,
+                    harness_dialog: &mut harness_dialog,
+                    project_picker: &mut project_picker,
+                    folder_picker: &mut folder_picker,
+                    tool_dialog: &mut tool_dialog,
+                    tool_detail_dialog: &mut tool_detail_dialog,
+                    onboarding: &mut onboarding,
+                    logged_in: false,
+                    display_preferences: &permissions,
+                    reduce_motion: &mut reduce_motion,
+                    message_roles: &mut message_roles,
+                    hide_tools: &mut hide_tools,
+                    model: &mut model,
+                    provider: &mut provider,
+                    search: &mut search,
+                },
+            );
+        });
+        assert!(menu.is_some(), "status: {status}");
+        assert_eq!(stack.top(), Some(DialogId::Mode));
+
+        // The Settings page is non-modal and keeps the header reachable, so
+        // clicking the header mode button there must still open the dialog.
+        menu = None;
+        stack = DialogStack::default();
+        stack.activate(DialogId::Settings);
+        settings_dialog = Some(crate::view::SettingsDialog::new(0));
+        let event = left_down(3, 0);
+        std::thread::scope(|scope| {
+            ui.event(
+                &daemon,
+                event,
+                &hits,
+                &mut input,
+                &mut status,
+                &mut notice,
+                &mut scroll,
+                &mut sidebar,
+                &mut picker,
+                &coordinator,
+                &sessions,
+                &mut menu,
+                None,
+                &mut question,
+                std::path::Path::new("/workspace/project"),
+                &mut permission,
+                &mut right,
+                &mut context,
+                &mut git_dialog,
+                &mut slash_selected,
+                DaemonDialogTargets {
+                    top_dialog: stack.top(),
+                    dialog_stack: &mut stack,
+                    mcp_dialog: &mut mcp_dialog,
+                    settings_dialog: &mut settings_dialog,
+                    provider_dialog: &mut provider_dialog,
+                    add_dialog: &mut add_dialog,
+                    provider_jobs: &mut provider_jobs,
+                    scope,
+                    theme_dialog: &mut theme_dialog,
+                    connect_dialog: &mut connect_dialog,
+                    permission_dialog: &mut permission_dialog,
+                    confirmed_permission: &mut confirmed_permission,
+                    harness_dialog: &mut harness_dialog,
+                    project_picker: &mut project_picker,
+                    folder_picker: &mut folder_picker,
+                    tool_dialog: &mut tool_dialog,
+                    tool_detail_dialog: &mut tool_detail_dialog,
+                    onboarding: &mut onboarding,
+                    logged_in: false,
+                    display_preferences: &permissions,
+                    reduce_motion: &mut reduce_motion,
+                    message_roles: &mut message_roles,
+                    hide_tools: &mut hide_tools,
+                    model: &mut model,
+                    provider: &mut provider,
+                    search: &mut search,
+                },
+            );
+        });
+        assert!(menu.is_some(), "status: {status}");
+        assert_eq!(stack.top(), Some(DialogId::Mode));
+        assert!(settings_dialog.is_some());
     }
 }

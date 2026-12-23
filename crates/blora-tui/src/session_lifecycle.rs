@@ -118,7 +118,9 @@ impl ModeInput {
         session: Option<&SessionId>,
         status: &mut String,
     ) -> ModePointerRoute {
-        if matches!(hit, Some(crate::view::Hit::Mode)) && top.is_none() {
+        if matches!(hit, Some(crate::view::Hit::Mode))
+            && matches!(top, None | Some(crate::dialogs::DialogId::Settings))
+        {
             stack.activate(crate::dialogs::DialogId::Mode);
             *menu = Some(open_mode_menu(projection));
             return ModePointerRoute::Opened;
@@ -778,6 +780,23 @@ mod tests {
             ModePointerRoute::Opened
         );
         assert_eq!(stack.top(), Some(crate::dialogs::DialogId::Mode));
+        let mut settings_stack = crate::dialogs::DialogStack::default();
+        settings_stack.activate(crate::dialogs::DialogId::Settings);
+        let mut settings_menu = None;
+        assert_eq!(
+            ModeInput::route_pointer(
+                Some(&crate::view::Hit::Mode),
+                Some(crate::dialogs::DialogId::Settings),
+                &mut settings_menu,
+                &mut settings_stack,
+                None,
+                &runtime,
+                None,
+                &mut status,
+            ),
+            ModePointerRoute::Opened
+        );
+        assert_eq!(settings_stack.top(), Some(crate::dialogs::DialogId::Mode));
         assert_eq!(
             ModeInput::route_pointer(
                 Some(&crate::view::Hit::Notice),

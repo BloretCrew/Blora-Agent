@@ -517,7 +517,7 @@ pub(super) fn dialog_accepts_hit(top: Option<DialogId>, hit: Option<&view::Hit>)
             )
             | (
                 Some(DialogId::Settings),
-                Some(Hit::SettingsRow(_) | Hit::SettingsTab(_))
+                Some(Hit::SettingsRow(_) | Hit::SettingsTab(_) | Hit::Mode | Hit::Harness)
             )
             | (
                 Some(DialogId::Context),
@@ -1356,6 +1356,9 @@ mod tests {
             Some(DialogId::Provider),
             Some(&view::Hit::ProviderRow(0))
         ));
+        for hit in [view::Hit::Mode, view::Hit::Harness] {
+            assert!(dialog_accepts_hit(Some(DialogId::Settings), Some(&hit)));
+        }
         for hit in [
             view::Hit::CrewTeamRow(0),
             view::Hit::CrewProviderRow(0),
