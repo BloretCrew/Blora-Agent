@@ -4517,11 +4517,28 @@ impl Ui {
                 None
             }
         } else if let Some(open) = menu.as_mut() {
+            let mut close = false;
             let selected = match (code, hit) {
                 (Some(KeyCode::Enter), _) => Some(open.selected),
                 (_, Some(Hit::ModeRow(row))) => Some(row),
-                (Some(KeyCode::Esc), _) => {
-                    *menu = None;
+                (Some(KeyCode::Esc), _) | (_, Some(Hit::TrafficClose)) => {
+                    close = true;
+                    None
+                }
+                (_, Some(Hit::TrafficMinimize)) => {
+                    crate::traffic_controls::apply_window_action(
+                        crate::traffic_controls::WindowAction::Minimize,
+                        &mut open.minimized,
+                        &mut open.fullscreen,
+                    );
+                    None
+                }
+                (_, Some(Hit::TrafficOpenBrowser)) => {
+                    crate::traffic_controls::apply_window_action(
+                        crate::traffic_controls::WindowAction::ToggleFullscreen,
+                        &mut open.minimized,
+                        &mut open.fullscreen,
+                    );
                     None
                 }
                 (Some(KeyCode::Up), _) => {
@@ -4534,6 +4551,9 @@ impl Ui {
                 }
                 _ => None,
             };
+            if close {
+                *menu = None;
+            }
             if let Some(row) = selected {
                 *menu = None;
                 id.clone()
@@ -6101,5 +6121,62 @@ mod daemon_project_pointer_tests {
         assert!(menu.is_some(), "status: {status}");
         assert_eq!(stack.top(), Some(DialogId::Mode));
         assert!(settings_dialog.is_some());
+
+        // Clicking the red close control must dismiss the mode dialog.
+        hits.traffic_lights[0] = Some(Rect::new(20, 5, 1, 1));
+        let event = left_down(20, 5);
+        std::thread::scope(|scope| {
+            ui.event(
+                &daemon,
+                event,
+                &hits,
+                &mut input,
+                &mut status,
+                &mut notice,
+                &mut scroll,
+                &mut sidebar,
+                &mut picker,
+                &coordinator,
+                &sessions,
+                &mut menu,
+                None,
+                &mut question,
+                std::path::Path::new("/workspace/project"),
+                &mut permission,
+                &mut right,
+                &mut context,
+                &mut git_dialog,
+                &mut slash_selected,
+                DaemonDialogTargets {
+                    top_dialog: stack.top(),
+                    dialog_stack: &mut stack,
+                    mcp_dialog: &mut mcp_dialog,
+                    settings_dialog: &mut settings_dialog,
+                    provider_dialog: &mut provider_dialog,
+                    add_dialog: &mut add_dialog,
+                    provider_jobs: &mut provider_jobs,
+                    scope,
+                    theme_dialog: &mut theme_dialog,
+                    connect_dialog: &mut connect_dialog,
+                    permission_dialog: &mut permission_dialog,
+                    confirmed_permission: &mut confirmed_permission,
+                    harness_dialog: &mut harness_dialog,
+                    project_picker: &mut project_picker,
+                    folder_picker: &mut folder_picker,
+                    tool_dialog: &mut tool_dialog,
+                    tool_detail_dialog: &mut tool_detail_dialog,
+                    onboarding: &mut onboarding,
+                    logged_in: false,
+                    display_preferences: &permissions,
+                    reduce_motion: &mut reduce_motion,
+                    message_roles: &mut message_roles,
+                    hide_tools: &mut hide_tools,
+                    model: &mut model,
+                    provider: &mut provider,
+                    search: &mut search,
+                },
+            );
+        });
+        assert!(menu.is_none(), "status: {status}");
     }
 }
