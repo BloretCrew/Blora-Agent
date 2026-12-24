@@ -4537,4 +4537,61 @@ mod dialog_layer_tests {
         assert_eq!(map.hit(20, 10), None);
         assert!(!map.over_slash(20, 10));
     }
+
+    #[test]
+    fn ui_program_transcript_renders_fallback_text() {
+        let mut projection = SessionProjection::new();
+        let program = blora_ui_protocol::UiProgram {
+            lang_version: 1,
+            source: "$n = 3\nroot = Col([Title(\"数量\"), Slider($n, 0, 10, 1, \"个数\")], 2)"
+                .to_owned(),
+            fallback_text: "数量\n个数: 3".to_owned(),
+        };
+        let document = blora_ui_protocol::UiDocument::from_program(
+            "ui_1",
+            "数量",
+            program.source.clone(),
+            program.fallback_text.clone(),
+        );
+        projection.transcript.push(TranscriptItem::Ui {
+            document,
+            event_id: blora_types::EventId::generate(),
+            streaming: false,
+        });
+        let rendered = transcript_lines(&projection, None, false, true, 78, "you", &Theme::plain());
+        let text = crate::view::plain_transcript_lines(&rendered.lines).join("\n");
+        assert!(text.contains("数量"), "{text}");
+        assert!(text.contains("个数: 3"), "{text}");
+        assert!(!text.contains("root = Col"), "{text}");
+    }
+
+    #[test]
+    fn streaming_ui_transcript_uses_star_spinner_line() {
+        let mut projection = SessionProjection::new();
+        let document = blora_ui_protocol::UiDocument {
+            ui_id: "ui_live".to_owned(),
+            version: 2,
+            revision: 0,
+            summary: String::new(),
+            components: Vec::new(),
+            program: Some(blora_ui_protocol::UiProgram {
+                lang_version: 1,
+                source: "$n = 1\n".to_owned(),
+                fallback_text: String::new(),
+            }),
+        };
+        projection.transcript.push(TranscriptItem::Ui {
+            document,
+            event_id: blora_types::EventId::generate(),
+            streaming: true,
+        });
+        let rendered = transcript_lines(&projection, None, false, true, 78, "you", &Theme::plain());
+        let text = crate::view::plain_transcript_lines(&rendered.lines).join("\n");
+        assert!(text.contains("正在生成界面"), "{text}");
+        assert!(
+            text.starts_with(crate::view::text_helpers::spinner(0)),
+            "{text:?}"
+        );
+        assert_eq!(rendered.ui_spinner_lines.len(), 1);
+    }
 }

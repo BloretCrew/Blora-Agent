@@ -1214,7 +1214,7 @@ pub fn format_number(value: f64) -> String {
 fn format_value(value: f64, style: &str) -> String {
     match style {
         "percent" => format!("{}%", format_number(round_to(value * 100.0, 1))),
-        "currency" => format!("${}", group_digits(&format!("{value:.2}"))),
+        "currency" => format!("${}", group_digits(&format_number(round_to(value, 2)))),
         "compact" => {
             let absolute = value.abs();
             if absolute >= 1_000_000_000.0 {

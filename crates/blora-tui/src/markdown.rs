@@ -979,6 +979,29 @@ mod tests {
     }
 
     #[test]
+    fn renders_valid_blora_ui_fence_as_fallback_text() {
+        let md = "结论如下。\n\n```blora-ui\n$n = 3\nroot = Col([Title(\"数量\"), Slider($n, 0, 10, 1, \"个数\")], 2)\n```\n\n后记";
+        let lines = render(md, 40, None, &theme());
+        let text = flat(&lines);
+        assert!(text.contains("数量"), "{text}");
+        assert!(text.contains("个数: 3"), "{text}");
+        assert!(
+            !text.contains("root = Col"),
+            "the fence source is replaced: {text}"
+        );
+        assert!(text.contains("结论如下"), "{text}");
+        assert!(text.contains("后记"), "{text}");
+    }
+
+    #[test]
+    fn keeps_invalid_blora_ui_fence_as_code_block() {
+        let md = "```blora-ui\nroot = Missing(\"x\")\n```";
+        let lines = render(md, 40, None, &theme());
+        let text = flat(&lines);
+        assert!(text.contains("root = Missing"), "{text}");
+    }
+
+    #[test]
     fn renders_fenced_code() {
         let md = "```rs\nfn main() {}\n```";
         let lines = render(md, 40, None, &theme());

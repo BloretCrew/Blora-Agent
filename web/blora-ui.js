@@ -1114,19 +1114,19 @@
   }
   function gapValue(v) { return typeof v === 'number' ? (v * 4) + 'px' : null; }
 
-  function appendChildren(parent, value) {
+  function appendChildren(parent, value, runtime) {
     if (value === null || value === undefined) return;
-    if (Array.isArray(value)) { for (const item of value) appendChildren(parent, item); return; }
+    if (Array.isArray(value)) { for (const item of value) appendChildren(parent, item, runtime); return; }
     if (typeof value === 'string' || typeof value === 'number') { parent.appendChild(document.createTextNode(String(value))); return; }
-    if (isNode(value)) { parent.appendChild(renderNode(value)); return; }
+    if (isNode(value)) { parent.appendChild(renderNode(value, runtime)); return; }
   }
 
-  function renderInline(parent, value) {
+  function renderInline(parent, value, runtime) {
     if (value === null || value === undefined) return;
-    if (Array.isArray(value)) { for (const item of value) renderInline(parent, item); return; }
+    if (Array.isArray(value)) { for (const item of value) renderInline(parent, item, runtime); return; }
     if (typeof value === 'string') { parent.appendChild(renderMarkdownInline(value)); return; }
     if (typeof value === 'number') { parent.appendChild(document.createTextNode(formatNumber(value))); return; }
-    if (isNode(value)) parent.appendChild(renderNode(value));
+    if (isNode(value)) parent.appendChild(renderNode(value, runtime));
   }
 
   // Minimal safe inline markdown: **bold**, *italic*, `code`, [text](url).
@@ -1196,7 +1196,7 @@
         const node = wrap('div', 'bui-col');
         if (typeof args[1] === 'number') node.style.gap = gapValue(args[1]);
         if (typeof args[2] === 'string') node.style.alignItems = alignValue(args[2]);
-        appendChildren(node, args[0]);
+        appendChildren(node, args[0], rt);
         return node;
       }
       case 'Row': {
@@ -1205,7 +1205,7 @@
         if (typeof args[2] === 'string') node.style.alignItems = alignValue(args[2]);
         if (typeof args[3] === 'string') node.style.justifyContent = justifyValue(args[3]);
         if (args[4] === true) node.classList.add('bui-wrap');
-        appendChildren(node, args[0]);
+        appendChildren(node, args[0], rt);
         return node;
       }
       case 'Box': {
@@ -1224,7 +1224,7 @@
         if (typeof args[10] === 'string') node.style.alignItems = alignValue(args[10]);
         if (typeof args[11] === 'string') node.style.justifyContent = justifyValue(args[11]);
         if (args[12] === true) node.classList.add('bui-wrap');
-        appendChildren(node, args[0]);
+        appendChildren(node, args[0], rt);
         return node;
       }
       case 'Grid': {
@@ -1233,14 +1233,14 @@
         node.style.gridTemplateColumns = 'repeat(' + columns + ', minmax(0, 1fr))';
         if (typeof args[2] === 'number') node.style.setProperty('--bui-grid-min', args[2] + 'px');
         if (typeof args[3] === 'number') node.style.gap = gapValue(args[3]);
-        appendChildren(node, args[0]);
+        appendChildren(node, args[0], rt);
         return node;
       }
       case 'Card': {
         const node = wrap('div', 'bui-card' + (args[1] === 'soft' ? ' bui-card--soft' : ''));
         if (typeof args[2] === 'number') node.style.gap = gapValue(args[2]);
         if (typeof args[3] === 'number') node.style.padding = gapValue(args[3]);
-        appendChildren(node, args[0]);
+        appendChildren(node, args[0], rt);
         return node;
       }
       case 'Carousel': {
@@ -1249,7 +1249,7 @@
         if (typeof args[2] === 'number') node.style.gap = gapValue(args[2]);
         if (Array.isArray(args[0])) for (const child of args[0]) {
           const slot = el('div', 'bui-carousel__item');
-          appendChildren(slot, child);
+          appendChildren(slot, child, rt);
           node.appendChild(slot);
         }
         return node;
@@ -1257,9 +1257,9 @@
       case 'Popover': {
         const node = wrap('details', 'bui-popover');
         const summary = el('summary', 'bui-popover__trigger');
-        renderInline(summary, args[0]);
+        renderInline(summary, args[0], rt);
         const content = el('div', 'bui-popover__content');
-        appendChildren(content, args[1]);
+        appendChildren(content, args[1], rt);
         node.appendChild(summary); node.appendChild(content);
         return node;
       }
@@ -1268,7 +1268,7 @@
       case 'Title': {
         const node = wrap('div', 'bui-title bui-title--' + (typeof args[1] === 'string' ? args[1] : 'md'));
         const c = colorValue(args[2]); if (c) node.style.color = c;
-        renderInline(node, args[0]);
+        renderInline(node, args[0], rt);
         return node;
       }
       case 'Text': {
@@ -1279,16 +1279,16 @@
         if (args[5] === true) node.style.textDecoration = 'line-through';
         if (args[6] === true) node.style.fontVariantNumeric = 'tabular-nums';
         if (typeof args[7] === 'number') { node.style.webkitLineClamp = String(args[7]); node.classList.add('bui-clamp'); }
-        renderInline(node, args[0]);
+        renderInline(node, args[0], rt);
         return node;
       }
       case 'Caption': {
         const node = wrap('div', 'bui-caption');
         const c = colorValue(args[1]); if (c) node.style.color = c;
-        renderInline(node, args[0]);
+        renderInline(node, args[0], rt);
         return node;
       }
-      case 'Label': { const node = wrap('div', 'bui-label'); renderInline(node, args[0]); return node; }
+      case 'Label': { const node = wrap('div', 'bui-label'); renderInline(node, args[0], rt); return node; }
       case 'Badge': {
         const node = wrap('span', 'bui-badge bui-badge--' + (typeof args[1] === 'string' ? args[1] : 'neutral'));
         node.textContent = display(args[0]);
@@ -1311,10 +1311,10 @@
           marker.textContent = variant === 'number' ? (index + 1) + '.' : (variant === 'timeline' ? '•' : '•');
           const body = el('div', 'bui-list__body');
           if (isNode(item) && item.__node === 'ListItem') {
-            const text = el('div', 'bui-list__text'); renderInline(text, item.args[0]);
+            const text = el('div', 'bui-list__text'); renderInline(text, item.args[0], rt);
             body.appendChild(text);
             if (item.args[1]) { const detail = el('div', 'bui-caption'); detail.textContent = display(item.args[1]); body.appendChild(detail); }
-          } else appendChildren(body, item);
+          } else appendChildren(body, item, rt);
           row.appendChild(marker); row.appendChild(body);
           node.appendChild(row);
         });
@@ -1322,7 +1322,7 @@
       }
       case 'ListItem': {
         const node = wrap('div', 'bui-list__text');
-        renderInline(node, args[0]);
+        renderInline(node, args[0], rt);
         if (args[1]) { const d = el('div', 'bui-caption'); d.textContent = display(args[1]); node.appendChild(d); }
         return node;
       }
@@ -1360,14 +1360,14 @@
       }
       case 'Pressable': {
         const node = wrap('button', 'bui-pressable', { type: 'button' });
-        appendChildren(node, args[0]);
+        appendChildren(node, args[0], rt);
         node.addEventListener('click', (event) => { event.preventDefault(); if (rt) rt.dispatch(actionSteps(args[1])); });
         return node;
       }
       case 'Form': {
         const node = wrap('form', 'bui-form');
         node.addEventListener('submit', (event) => event.preventDefault());
-        appendChildren(node, args[0]);
+        appendChildren(node, args[0], rt);
         return node;
       }
       case 'Input': case 'TextArea': case 'DatePicker': {
@@ -1538,8 +1538,8 @@
       case 'Flashcard': {
         const node = wrap('button', 'bui-flashcard', { type: 'button' });
         const inner = el('div', 'bui-flashcard__inner');
-        const front = el('div', 'bui-flashcard__face bui-flashcard__front'); appendChildren(front, args[0]);
-        const back = el('div', 'bui-flashcard__face bui-flashcard__back'); appendChildren(back, args[1]);
+        const front = el('div', 'bui-flashcard__face bui-flashcard__front'); appendChildren(front, args[0], rt);
+        const back = el('div', 'bui-flashcard__face bui-flashcard__back'); appendChildren(back, args[1], rt);
         inner.appendChild(front); inner.appendChild(back);
         node.appendChild(inner);
         if (args[2]) { const hint = el('div', 'bui-caption'); hint.textContent = display(args[2]); node.appendChild(hint); }
@@ -1728,7 +1728,7 @@
         return;
       }
       const frag = document.createDocumentFragment();
-      if (output.root !== null) appendChildren(frag, output.root);
+      if (output.root !== null) appendChildren(frag, output.root, runtime);
       container.replaceChildren(frag);
       if (options.onRendered) options.onRendered(container);
     }

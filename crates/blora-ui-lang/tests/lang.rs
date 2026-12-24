@@ -32,6 +32,7 @@ fn parses_validates_and_evaluates_calculator() {
     let text = fallback_text(&program).expect("fallback");
     assert!(text.contains("储蓄增长计算器"), "{text}");
     assert!(text.contains("$60,000"), "{text}");
+    assert!(!text.contains("$60,000.00"), "{text}");
     assert!(!text.contains("chart"));
     assert!(text.contains("year"), "{text}");
 }

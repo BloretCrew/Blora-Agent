@@ -427,6 +427,11 @@
         }
         continue;
       }
+      // Program-based interfaces are rendered in place from the ```blora-ui
+      // fence inside the assistant message; showing the ui row too would
+      // duplicate the answer.
+      if (kind === 'ui' && item.details?.document?.program) continue;
+      if (kind === 'ui' && item.details?.type === 'ui' && item.details.document?.program) continue;
       let role = 'system';
       if (kind === 'user') role = 'user';
       else if (kind === 'assistant') role = 'assistant';

@@ -291,6 +291,20 @@ mod tests {
     }
 
     #[test]
+    fn index_loads_the_intelligent_ui_runtime_assets() {
+        assert!(super::INDEX_HTML.contains("/blora-ui.css"));
+        assert!(super::INDEX_HTML.contains("/blora-ui.js"));
+        assert!(super::INDEX_HTML.contains("/blora-ui-charts.js"));
+        assert!(super::BLORA_UI_JS.contains("BloraUI"));
+        assert!(super::BLORA_UI_CHARTS_JS.contains("BloraUICharts"));
+        assert!(super::BLORA_UI_CSS.contains(".bui-ui"));
+        // Script order: the UI runtime must load before the chat page.
+        let ui = super::INDEX_HTML.find("/blora-ui.js").unwrap();
+        let agent = super::INDEX_HTML.find("/blora-agent.js").unwrap();
+        assert!(ui < agent);
+    }
+
+    #[test]
     fn static_assets_support_etag_and_304_not_modified() {
         let body = "console.log('ok');";
         let etag = asset_etag(body);

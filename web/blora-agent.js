@@ -4293,8 +4293,13 @@
         const key = host.dataset.buiKey || '';
         const source = host.dataset.buiSource || '';
         const streaming = host.dataset.buiStreaming === 'true';
-        if (host._buiSource === source && host._buiMounted) return;
-        host._buiSource = source;
+        let mountedSource = source;
+        if (streaming && typeof ui.completePrefixLen === 'function') {
+          mountedSource = source.slice(0, ui.completePrefixLen(source));
+        }
+        if (!mountedSource.trim()) return;
+        if (host._buiMountedSource === mountedSource && host._buiMounted) return;
+        host._buiMountedSource = mountedSource;
         let target = host._buiTarget;
         if (!target) {
           target = document.createElement('div');
@@ -4303,11 +4308,6 @@
           host._buiTarget = target;
         }
         host._buiMounted = true;
-        let mountedSource = source;
-        if (streaming && typeof ui.completePrefixLen === 'function') {
-          mountedSource = source.slice(0, ui.completePrefixLen(source));
-          if (!mountedSource.trim()) return;
-        }
         ui.mount(key, target, mountedSource, {
           streaming,
           storageKey: 'blora-ui:' + (this.localThreadId || this.activeId || 'local'),
