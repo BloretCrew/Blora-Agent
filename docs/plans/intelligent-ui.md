@@ -1,6 +1,6 @@
 # Blora Intelligent UI 实施计划
 
-状态：M1 已实施（提交 7f081eb）；M2 流式声明式语言已实现（`crates/blora-ui-lang`、`web/blora-ui.js`、`web/blora-ui-charts.js`、`web/blora-ui.css`、`ui.streaming`/`ui.presented.program`、TUI 降级与星动画），见 `docs/protocols/intelligent-ui-lang.md`。已交付：`blora-ui-protocol`（六类只读组件、校验、纯文本降级）、`ui.presented` 事件与会话投影（同 id 去重、高版本覆盖）、`present_ui` 工具与 `intelligent_ui` 开关（默认关闭，`BLORA_INTELLIGENT_UI=1` 开启）、Web / TUI / CLI 渲染、协议文档。Choice / Form 为只读展示，交互仍走既有 `ask_user`；M2 起的动态工作流、隔离产物与增量编译尚未开始。依据：[Codex 与 OpenAI 机制调研](../research/codex-intelligent-ui.md)。本计划不假定有可复用的上游编译器，不复制外部实现。以下工具、类型、开关及测试文件凡标注新增者均为设计目标。
+状态：M1 已实施（提交 7f081eb）；M2 流式声明式语言已实现（`crates/blora-ui-lang`、`web/blora-ui.js`、`web/blora-ui-charts.js`、`web/blora-ui.css`、`ui.streaming`/`ui.presented.program`、TUI 降级与星动画，Rust/Web 共用语义向量与注册表签名见 `crates/blora-ui-lang/tests/vectors/`），见 `docs/protocols/intelligent-ui-lang.md`。已交付：`blora-ui-protocol`（六类只读组件、校验、纯文本降级）、`ui.presented` 事件与会话投影（同 id 去重、高版本覆盖）、`present_ui` 工具与 `intelligent_ui` 开关（默认关闭，`BLORA_INTELLIGENT_UI=1` 开启）、Web / TUI / CLI 渲染、协议文档。Choice / Form 为只读展示，交互仍走既有 `ask_user`；M2 起的动态工作流、隔离产物与增量编译尚未开始。依据：[Codex 与 OpenAI 机制调研](../research/codex-intelligent-ui.md)。本计划不假定有可复用的上游编译器，不复制外部实现。以下工具、类型、开关及测试文件凡标注新增者均为设计目标。
 
 ## 交付目标
 

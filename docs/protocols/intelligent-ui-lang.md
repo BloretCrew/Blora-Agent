@@ -55,5 +55,10 @@ root = Col([Title("标题"), Slider($n, 0, 10, 1, "数量")], 2)
 
 ```sh
 cargo test -p blora-ui-lang -p blora-ui-protocol -p blora-runtime -p blora-session -p blora-tui -p blora-server
-node --test web/blora-ui.test.js
+node --test web/blora-ui.test.js web/blora-ui-runtime.test.js
 ```
+
+- `crates/blora-ui-lang/tests/vectors/semantics.json`：Rust 求值器与 Web 运行时共用的语义一致性向量（同一份 JSON 由两侧测试读取，防止两边语义漂移）。
+- `crates/blora-ui-lang/tests/vectors/registry.json`：Rust `registry.rs` 与 Web `blora-ui.js` 共用的组件/函数签名表（参数个数、必填性、枚举值），两侧测试均校验自身表与之完全一致。
+- 客户端校验与 Rust 校验规则一致（预算、未使用变量/语句、枚举值、`Svg` 内仅绘图组件、动作参数、`@OpenUrl` 协议白名单）；流式阶段使用 `partial` 模式跳过整程序规则（`root` 存在、无未使用名），语句级规则仍然生效。
+- `@ToAssistant` 每个 `ui_id + 消息` 只提交一次，触发后按钮禁用并重新渲染。

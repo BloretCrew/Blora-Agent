@@ -770,7 +770,7 @@ pub const FUNCTIONS: &[FunctionSpec] = &[
     func(
         "Flatten",
         1,
-        1,
+        2,
         "data",
         "One list from a list of lists; pass a field name as arg1 for nested list fields",
     ),
@@ -806,7 +806,7 @@ pub const FUNCTIONS: &[FunctionSpec] = &[
     func(
         "Between",
         3,
-        3,
+        4,
         "stats",
         "Rows whose field is between min and max, inclusive",
     ),

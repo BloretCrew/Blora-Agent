@@ -1,8 +1,8 @@
 use blora_ui_lang::ast::Expr;
 use blora_ui_lang::value::{ActionStep, Value};
 use blora_ui_lang::{
-    FENCE_LANG, State, StreamCompiler, compile_and_render, evaluate, fallback_text, find_fences,
-    parse, validate,
+    FENCE_LANG, State, StreamCompiler, compile_and_render, evaluate, evaluate_with_state,
+    fallback_text, find_fences, parse, validate,
 };
 
 const CALC: &str = r#"
@@ -215,4 +215,146 @@ fn debug_open_fence_in_sniffer_sequence() {
     let update = compiler.push(body);
     assert_eq!(update.statements.len(), 1);
     assert!(update.error.is_none());
+}
+
+#[test]
+fn shared_semantic_vectors_match_the_rust_evaluator() {
+    let raw = include_str!("vectors/semantics.json");
+    let doc: serde_json::Value = serde_json::from_str(raw).expect("vectors json");
+    let cases = doc["cases"].as_array().expect("cases");
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let source = case["program"].as_str().unwrap();
+        let program = parse(source).unwrap_or_else(|error| panic!("{name}: parse {error}"));
+        validate(source, &program).unwrap_or_else(|error| panic!("{name}: validate {error}"));
+        let mut state = State::new();
+        if let Some(map) = case["state"].as_object() {
+            for (key, value) in map {
+                let converted = match value {
+                    serde_json::Value::Number(number) => Value::Num(number.as_f64().unwrap()),
+                    serde_json::Value::String(text) => Value::Str(text.clone()),
+                    serde_json::Value::Bool(flag) => Value::Bool(*flag),
+                    other => panic!("{name}: unsupported state value {other:?}"),
+                };
+                state.insert(key.clone(), converted);
+            }
+        }
+        let output = evaluate_with_state(&program, &state, 1)
+            .unwrap_or_else(|error| panic!("{name}: eval {error}"));
+        let root = output.root.expect("root");
+        let fixture = case["expect_root"].as_str().unwrap_or("");
+        let actual = format_value_for_vector(&root);
+        assert_eq!(actual, fixture, "{name}: root mismatch");
+    }
+    let invalid = doc["invalid"].as_array().expect("invalid");
+    for case in invalid {
+        let name = case["name"].as_str().unwrap();
+        let source = case["program"].as_str().unwrap();
+        let result = match parse(source) {
+            Ok(program) => validate(source, &program).map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        assert!(result.is_err(), "{name}: expected validation failure");
+    }
+}
+
+/// Canonical text for a vector's root value: nodes, lists, objects, strings
+/// and actions rendered recursively with one shared grammar so the JS runtime
+/// can produce the identical string.
+fn format_value_for_vector(value: &Value) -> String {
+    match value {
+        Value::Node(node) => {
+            let args = node
+                .args
+                .iter()
+                .map(format_value_for_vector)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{}({args})", node.name)
+        }
+        Value::Action(steps) => steps
+            .iter()
+            .map(|step| match step {
+                ActionStep::Set { var, value } => {
+                    format!("Set({var}={})", format_value_for_vector(value))
+                }
+                ActionStep::Reset { var } => format!("Reset({})", var.clone().unwrap_or_default()),
+                ActionStep::ToAssistant { message } => format!("ToAssistant({message})"),
+                ActionStep::OpenUrl { url } => format!("OpenUrl({url})"),
+                ActionStep::CopyToClipboard { text } => format!("CopyToClipboard({text})"),
+            })
+            .collect::<Vec<_>>()
+            .join(";"),
+        Value::List(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(format_value_for_vector)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Value::Obj(fields) => format!(
+            "{{{}}}",
+            fields
+                .iter()
+                .map(|(key, value)| format!("{key}:{}", format_value_for_vector(value)))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Value::Str(text) => serde_json::to_string(text).unwrap_or_default(),
+        Value::Num(number) => blora_ui_lang::eval::format_number(*number),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Null => "null".to_owned(),
+    }
+}
+
+#[test]
+fn shared_registry_matches_the_rust_tables() {
+    let raw = include_str!("vectors/registry.json");
+    let doc: serde_json::Value = serde_json::from_str(raw).expect("registry json");
+    let components = doc["components"].as_array().expect("components");
+    assert_eq!(components.len(), blora_ui_lang::registry::COMPONENTS.len());
+    for spec in blora_ui_lang::registry::COMPONENTS {
+        let entry = components
+            .iter()
+            .find(|entry| entry["name"].as_str() == Some(spec.name))
+            .unwrap_or_else(|| panic!("{} missing from registry.json", spec.name));
+        let params = entry["params"].as_array().expect("params");
+        assert_eq!(params.len(), spec.params.len(), "{} param count", spec.name);
+        for (param, expected) in spec.params.iter().zip(params) {
+            assert_eq!(expected["name"].as_str(), Some(param.name), "{}", spec.name);
+            assert_eq!(
+                expected["required"].as_bool().unwrap(),
+                !param.optional,
+                "{} {} required",
+                spec.name,
+                param.name
+            );
+            let choices: Vec<&str> = expected["choices"]
+                .as_array()
+                .map(|values| values.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(
+                choices, param.choices,
+                "{} {} choices",
+                spec.name, param.name
+            );
+        }
+        let is_input = blora_ui_lang::registry::COMPONENTS
+            .iter()
+            .find(|s| s.name == spec.name)
+            .unwrap()
+            .is_input;
+        assert_eq!(is_input, spec.is_input);
+    }
+    let functions = doc["functions"].as_array().expect("functions");
+    assert_eq!(functions.len(), blora_ui_lang::registry::FUNCTIONS.len());
+    for spec in blora_ui_lang::registry::FUNCTIONS {
+        let entry = functions
+            .iter()
+            .find(|entry| entry["name"].as_str() == Some(spec.name))
+            .unwrap_or_else(|| panic!("@{} missing from registry.json", spec.name));
+        assert_eq!(entry["min_args"].as_u64().unwrap() as usize, spec.min_args);
+        assert_eq!(entry["max_args"].as_u64().unwrap() as usize, spec.max_args);
+    }
 }

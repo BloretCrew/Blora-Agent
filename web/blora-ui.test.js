@@ -65,7 +65,7 @@ test('operators match precedence', () => {
 test('validation rejects bad programs', () => {
   const cases = [
     ['root = Missing("x")', 'not a component'],
-    ['x = Text("a")', 'must define root'],
+    ['x = Text("a")', 'must define'],
     ['root = Text($nope)', 'before it is declared'],
     ['$n = @Count([1])\nroot = Text($n)', 'must be literals'],
     ['root = Slider(5, 0, 10)', 'must be a $variable'],
@@ -126,4 +126,85 @@ test('chart renders an svg element in a fake DOM', () => {
   const pieWrap = pie.children.find(c => c.tag === 'div');
   assert.equal(pieWrap.children.find(c => c.tag === 'svg').children.filter(c => c.tag === 'path').length, 2);
   delete global.document;
+});
+
+// Shared semantic vectors: the same JSON file is consumed by the Rust tests
+// (crates/blora-ui-lang/tests/lang.rs) so the two evaluators cannot drift.
+const VECTORS = require('../crates/blora-ui-lang/tests/vectors/semantics.json');
+
+function canonicalValue(value) {
+  if (value && typeof value === 'object' && typeof value.__node === 'string') {
+    return value.__node + '(' + value.args.map(canonicalValue).join(',') + ')';
+  }
+  if (value && typeof value === 'object' && Array.isArray(value.__action)) {
+    return value.__action.map((step) => {
+      if (step.kind === 'set') return 'Set(' + step.var + '=' + canonicalValue(step.value) + ')';
+      if (step.kind === 'reset') return 'Reset(' + (step.var || '') + ')';
+      if (step.kind === 'to_assistant') return 'ToAssistant(' + step.message + ')';
+      if (step.kind === 'open_url') return 'OpenUrl(' + step.url + ')';
+      if (step.kind === 'copy_to_clipboard') return 'CopyToClipboard(' + step.text + ')';
+      return step.kind;
+    }).join(';');
+  }
+  if (Array.isArray(value)) return '[' + value.map(canonicalValue).join(',') + ']';
+  if (value && typeof value === 'object') {
+    return '{' + Object.keys(value).map(k => k + ':' + canonicalValue(value[k])).join(',') + '}';
+  }
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') return ui.formatNumber(value);
+  return String(value);
+}
+
+test('shared semantic vectors match the JS evaluator', () => {
+  for (const c of VECTORS.cases) {
+    const program = ui.parse(c.program);
+    const invalid = ui.validateProgram(program);
+    assert.equal(invalid, null, c.name + ': ' + invalid);
+    const out = ui.evaluate(program, new Map(Object.entries(c.state || {})), 1);
+    assert.equal(canonicalValue(out.root), c.expect_root, c.name);
+  }
+  for (const c of VECTORS.invalid) {
+    let rejected = false;
+    let message = '';
+    try {
+      const program = ui.parse(c.program);
+      message = ui.validateProgram(program) || '';
+      rejected = !!message;
+    } catch (error) {
+      rejected = true;
+      message = error.message;
+    }
+    assert.ok(rejected, c.name + ' should be rejected');
+  }
+});
+
+test('partial streaming programs validate without whole-program rules', () => {
+  const partial = '$n = 5\nslider = Slider($n, 0, 10, 1, "n")\n';
+  const program = ui.parse(partial);
+  assert.ok(ui.validateProgram(program) !== null, 'full validation requires root');
+  assert.equal(ui.validateProgram(program, { partial: true }), null);
+  // Statement-level rules still apply while streaming.
+  const bad = ui.parse('$n = 5\nslider = Slider(3, 0, 10)\n');
+  assert.ok((ui.validateProgram(bad, { partial: true }) || '').includes('must be a $variable'));
+});
+
+const REGISTRY = require('../crates/blora-ui-lang/tests/vectors/registry.json');
+
+test('shared registry matches the JS tables', () => {
+  const reg = ui.registry;
+  assert.deepEqual(Object.keys(reg.COMPONENT_ARITY).sort(), REGISTRY.components.map(c => c.name).sort());
+  for (const comp of REGISTRY.components) {
+    const arity = reg.COMPONENT_ARITY[comp.name];
+    const required = comp.params.filter(p => p.required).length;
+    assert.deepEqual(arity, [required, comp.params.length], comp.name + ' arity');
+    const choices = {};
+    comp.params.forEach((p, index) => { if (p.choices) choices[index] = p.choices; });
+    assert.deepEqual(reg.COMPONENT_CHOICES[comp.name] || {}, choices, comp.name + ' choices');
+  }
+  assert.deepEqual(Object.keys(reg.FUNCTION_ARITY).sort(), REGISTRY.functions.map(f => f.name).sort());
+  for (const fn of REGISTRY.functions) {
+    assert.deepEqual(reg.FUNCTION_ARITY[fn.name], [fn.min_args, fn.max_args], '@' + fn.name + ' arity');
+  }
 });

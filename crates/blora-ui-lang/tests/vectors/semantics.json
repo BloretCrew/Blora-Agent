@@ -1,0 +1,228 @@
+{
+  "description": "Shared semantic vectors for Blora UI Lang: evaluated root and actions must match between the Rust evaluator (crates/blora-ui-lang) and the Web runtime (web/blora-ui.js). 'invalid' programs must be rejected by both validators.",
+  "cases": [
+    {
+      "name": "arithmetic_precedence",
+      "program": "root = Text(1 + 2 * 3, (1 + 2) * 3, 10 % 3, 2 * 3 + 4 * 5, 10 / 4, 2 - 3 - 4)",
+      "expect_root": "Text(7,9,1,26,2.5,-5)"
+    },
+    {
+      "name": "string_concat_and_coercion",
+      "program": "root = Text(\"a\" + \"b\", 1 + \"x\", \"n=\" + 5, true + 1)",
+      "expect_root": "Text(\"ab\",\"1x\",\"n=5\",2)"
+    },
+    {
+      "name": "comparisons_and_logic",
+      "program": "a = Text(1 < 2, 2 <= 2, 3 > 4, \"a\" == \"a\", \"a\" != \"b\", true && false, false || true, !true)\nb = Text(!0, !\"x\", 1 && 2, 0 || \"\")\nroot = Col([a, b])",
+      "expect_root": "Col([Text(true,true,false,true,true,false,true,false),Text(true,false,true,false)])"
+    },
+    {
+      "name": "ternary_and_null",
+      "program": "root = Text(1 > 0 ? \"yes\" : \"no\", null ? 1 : 2, null == null, null + 1)",
+      "expect_root": "Text(\"yes\",2,true,1)"
+    },
+    {
+      "name": "format_numbers",
+      "program": "root = Text(@Format(1234.567, \"number\"), @Format(1234.5, \"currency\"), @Format(0.1234, \"percent\"), @Format(1500000, \"compact\"), @Format(12345.678, \"decimal\"), @Format(1234, \"integer\"))",
+      "expect_root": "Text(\"1,234.567\",\"$1,234.5\",\"12.3%\",\"1.5M\",\"12,345.678\",\"1,234\")"
+    },
+    {
+      "name": "format_text",
+      "program": "t = Text(@UpperCase(\"abc\"), @LowerCase(\"ABC\"), @Capitalize(\"hello world\"), @Join([\"a\", \"b\"], \"-\"), @Split(\"a,b,c\", \",\"), @Replace(\"a-b\", \"-\", \"+\"))\nu = Text(@Default(null, \"fb\"), @Default(\"\", \"fb\"), @Default(\"ok\", \"fb\"))\nroot = Col([t, u])",
+      "expect_root": "Col([Text(\"ABC\",\"abc\",\"Hello world\",\"a-b\",[\"a\",\"b\",\"c\"],\"a+b\"),Text(\"fb\",\"fb\",\"ok\")])"
+    },
+    {
+      "name": "plural_and_percent",
+      "program": "root = Text(@Plural(1, \"item\"), @Plural(2, \"item\"), @Plural(0, \"item\", \"items\"), @Percent(1, 4), @Format(@Percent(1, 3), \"percent\"))",
+      "expect_root": "Text(\"1 item\",\"2 items\",\"0 items\",0.25,\"33.3%\")"
+    },
+    {
+      "name": "math_functions",
+      "program": "m = Text(@Pow(2, 10), @Sqrt(144), @Mod(10, 3), @Clamp(15, 0, 10), @Abs(-3), @Floor(2.9), @Ceil(2.1), @Round(2.5))\nn = Text(@Round(3.14159, 2))\nroot = Col([m, n])",
+      "expect_root": "Col([Text(1024,12,1,10,3,2,3,3),Text(3.14)])"
+    },
+    {
+      "name": "trig_functions",
+      "program": "root = Text(@Round(@Sin(30), 4), @Round(@Cos(60), 4), @Round(@Tan(45), 4), @Round(@Pi(), 4), @Degrees(@Pi()))",
+      "expect_root": "Text(0.5,0.5,1,3.1416,180)"
+    },
+    {
+      "name": "array_basics",
+      "program": "a = Text(@Count([1, 2, 3]), @First([1, 2, 3]), @Last([1, 2, 3]), @Sum([1, 2, 3]), @Avg([1, 2, 3]), @Min([3, 1, 2]), @Max([3, 1, 2]))\nb = Text(@Includes([1, 2, 3], 2), @IndexOf([1, 2, 3], 3), @Unique([1, 1, 2]), @Reverse([1, 2, 3]))\nroot = Col([a, b])",
+      "expect_root": "Col([Text(3,1,3,6,2,1,3),Text(true,2,[1,2],[3,2,1])])"
+    },
+    {
+      "name": "array_slice_take",
+      "program": "a = Text(@Take([1, 2, 3, 4], 2), @Slice([1, 2, 3, 4], 1, 3), @Append([1], 2), @Prepend([1], 0))\nb = Text(@Concat([1], [2, 3]), @Remove([1, 2, 3], \"\", 2), @RemoveAt([1, 2, 3], 0), @Flatten([[1, 2], [3]]))\nroot = Col([a, b])",
+      "expect_root": "Col([Text([1,2],[2,3],[1,2],[0,1]),Text([1,2,3],[1,3],[2,3],[1,2,3])])"
+    },
+    {
+      "name": "array_range_sort",
+      "program": "a = Text(@Range(1, 5), @Range(0, 10, 2), @Sort([3, 1, 2], \"\"), @Chunk([1, 2, 3, 4, 5], 2))\nb = Text(@Each(@Sort([{n: 2}, {n: 1}], \"n\"), \"r\", r.n))\nroot = Col([a, b])",
+      "expect_root": "Col([Text([1,2,3,4],[0,2,4,6,8],[3,1,2],[[1,2],[3,4],[5]]),Text([1,2])])"
+    },
+    {
+      "name": "each_template",
+      "program": "rows = [{name: \"a\", v: 2}, {name: \"b\", v: 3}]\nroot = Text(@Each(rows, \"r\", r.name + \":\" + (r.v * 10)))",
+      "expect_root": "Text([\"a:20\",\"b:30\"])"
+    },
+    {
+      "name": "filter_ops",
+      "program": "rows = [{n: \"a\", v: 1}, {n: \"b\", v: 5}, {n: \"c\", v: 3}]\nroot = Text(@Each(@Filter(rows, \"v\", \">\", 2), \"r\", r.n), @Each(@Filter(rows, \"n\", \"contains\", \"b\"), \"r\", r.n), @Count(@Filter(rows, \"v\", \"==\", 1)))",
+      "expect_root": "Text([\"b\",\"c\"],[\"b\"],1)"
+    },
+    {
+      "name": "find_toggle_update",
+      "program": "$items = [{id: 1, on: false, label: \"x\"}, {id: 2, on: true, label: \"y\"}]\nfound = @Find($items, \"id\", 2)\nupd = @Update($items, \"id\", 1, \"on\", true)\nroot = Text(found.label, @Count(@Filter(upd, \"on\", \"==\", true)))",
+      "expect_root": "Text(\"y\",2)"
+    },
+    {
+      "name": "toggle_helper",
+      "program": "root = Text(@Toggle([1, 2], 3), @Toggle([1, 2], 2))",
+      "expect_root": "Text([1,2,3],[1])"
+    },
+    {
+      "name": "group_pivot_top",
+      "program": "rows = [{cat: \"A\", v: 2}, {cat: \"B\", v: 5}, {cat: \"A\", v: 3}, {cat: \"C\", v: 1}]\ngroups = @GroupBy(rows, \"cat\")\npivot = @Pivot(rows, \"cat\", \"v\")\ntop = @Top(rows, \"v\", 2)\nroot = Text(@Count(groups), @Each(groups, \"g\", g.key + \"=\" + g.count), @Each(pivot, \"p\", p.key + \":\" + p.value), @Each(top, \"t\", t.cat))",
+      "expect_root": "Text(3,[\"A=2\",\"B=1\",\"C=1\"],[\"A:5\",\"B:5\",\"C:1\"],[\"B\",\"A\"])"
+    },
+    {
+      "name": "between_cumulative_stats",
+      "program": "rows = [{d: \"2026-01-01\", v: 10}, {d: \"2026-01-02\", v: 20}, {d: \"2026-01-03\", v: 30}]\ncum = @Cumulative(rows, \"v\")\nwin = @Between(rows, \"v\", 10, 20)\nst = @Stats(rows, \"v\")\nroot = Text(@Each(cum, \"c\", c), @Count(win), st.sum, @Round(st.avg, 2), st.min, st.max, st.count)",
+      "expect_root": "Text([10,30,60],2,60,20,10,30,3)"
+    },
+    {
+      "name": "date_functions",
+      "program": "a = Text(@FormatDate(\"2026-03-05\"), @FormatDate(\"2026-03-05\", \"long\"), @FormatDate(\"2026-03-05\", \"weekday\"), @FormatDate(\"2026-03-05\", \"month\"))\nb = Text(@AddDays(\"2026-03-05\", 10), @AddDays(\"2026-12-30\", 5), @AddMonths(\"2026-01-31\", 1), @DaysBetween(\"2026-03-01\", \"2026-03-05\"))\nc = Text(@StartOf(\"2026-03-05\", \"month\"), @StartOf(\"2026-03-05\", \"week\"))\nroot = Col([a, b, c])",
+      "expect_root": "Col([Text(\"2026-03-05\",\"2026年3月5日\",\"3月5日 星期四\",\"2026年3月\"),Text(\"2026-03-15\",\"2027-01-04\",\"2026-02-28\",4),Text(\"2026-03-01\",\"2026-03-02\")])"
+    },
+    {
+      "name": "display_of_values",
+      "program": "root = Text([1, \"a\", true, null], {a: 1, b: \"x\"}, true, false, null)",
+      "expect_root": "Text([1,\"a\",true,null],{a:1,b:\"x\"},true,false,null)"
+    },
+    {
+      "name": "embedded_quotes_and_unicode",
+      "program": "root = Text(\"引号 \\\" 内\\n换行\", @UpperCase(\"héllo\"))",
+      "expect_root": "Text(\"引号 \\\" 内\\n换行\",\"HÉLLO\")"
+    },
+    {
+      "name": "default_state_overlay",
+      "program": "$n = 5\n$label = \"x\"\ndoubled = Text($n * 2, $label)\nroot = Col([doubled, Slider($n, 0, 10, 1, \"n\")], 2)",
+      "state": {
+        "n": 7
+      },
+      "expect_root": "Col([Text(14,\"x\"),Slider(7,0,10,1,\"n\")],2)"
+    },
+    {
+      "name": "actions_set_reset",
+      "program": "$n = 1\nb = Button(\"go\", Action([@Set($n, $n + 1), @Reset($n)]))\nroot = Col([Text($n), b], 2)",
+      "expect_root": "Col([Text(1),Button(\"go\",Set(n=2);Reset(n))],2)"
+    },
+    {
+      "name": "actions_misc",
+      "program": "root = Row([Button(\"ask\", @ToAssistant(\"hi\")), Button(\"open\", @OpenUrl(\"https://example.com\")), Button(\"copy\", @CopyToClipboard(\"txt\"))], 2)",
+      "expect_root": "Row([Button(\"ask\",ToAssistant(hi)),Button(\"open\",OpenUrl(https://example.com)),Button(\"copy\",CopyToClipboard(txt))],2)"
+    },
+    {
+      "name": "svg_drawing",
+      "program": "$angle = 30\narm = Line(120, 120, 120 + 60 * @Cos($angle), 120 - 60 * @Sin($angle))\nroot = Svg([G([Circle(120, 120, 80, null, \"info\")], \"rotate(10 120 120)\"), arm, SvgText(\"A\", 120, 20, 12, \"muted\", \"middle\")], \"0 0 240 240\", \"clock\")",
+      "expect_root": "Svg([G([Circle(120,120,80,null,\"info\")],\"rotate(10 120 120)\"),Line(120,120,171.9615,90),SvgText(\"A\",120,20,12,\"muted\",\"middle\")],\"0 0 240 240\",\"clock\")"
+    },
+    {
+      "name": "chart_and_table_nodes",
+      "program": "rows = [{year: 1, balance: 100}, {year: 2, balance: 250}]\nroot = Col([Chart(\"area\", rows, \"year\", [\"balance\"], \"number\", 220), Table([\"年\", \"余额\"], @Each(rows, \"r\", [r.year, @Format(r.balance, \"currency\")]))], 3)",
+      "expect_root": "Col([Chart(\"area\",[{year:1,balance:100},{year:2,balance:250}],\"year\",[\"balance\"],\"number\",220),Table([\"年\",\"余额\"],[[1,\"$100\"],[2,\"$250\"]])],3)"
+    },
+    {
+      "name": "svg_optional_args",
+      "program": "root = Svg([Circle(10, 10, 5)], \"0 0 20 20\", \"dot\", 120, 80)",
+      "expect_root": "Svg([Circle(10,10,5)],\"0 0 20 20\",\"dot\",120,80)"
+    },
+    {
+      "name": "box_extra_arg",
+      "program": "root = Box([Text(\"x\")], \"col\", 2, 3, \"surface\", \"md\", true, 100, 50, 1, \"center\", \"center\", true)",
+      "expect_root": "Box([Text(\"x\")],\"col\",2,3,\"surface\",\"md\",true,100,50,1,\"center\",\"center\",true)"
+    },
+    {
+      "name": "between_arity",
+      "program": "rows = [{v: 1}, {v: 3}, {v: 5}]\nw1 = @Count(@Between(rows, \"v\", 2, 4))\nw2 = @Count(@Between(rows, \"v\", 2))\nroot = Text(w1, w2)",
+      "expect_root": "Text(1,2)"
+    },
+    {
+      "name": "flatten_field",
+      "program": "rows = [{tags: [1, 2]}, {tags: [3]}]\nroot = Text(@Flatten(rows, \"tags\"), @Flatten([[1], [2, 3]]))",
+      "expect_root": "Text([1,2,3],[1,2,3])"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "unknown_component",
+      "program": "root = Missing(\"x\")"
+    },
+    {
+      "name": "missing_root",
+      "program": "x = Text(\"a\")"
+    },
+    {
+      "name": "unused_statement",
+      "program": "unused = Text(\"a\")\nroot = Text(\"b\")"
+    },
+    {
+      "name": "unused_var",
+      "program": "$n = 1\nroot = Text(\"b\")"
+    },
+    {
+      "name": "var_before_declared",
+      "program": "root = Text($nope)"
+    },
+    {
+      "name": "set_undeclared",
+      "program": "$n = 1\nroot = Button(\"x\", @Reset($m))"
+    },
+    {
+      "name": "var_non_literal",
+      "program": "$n = @Count([1])\nroot = Text($n)"
+    },
+    {
+      "name": "input_needs_var",
+      "program": "root = Slider(5, 0, 10)"
+    },
+    {
+      "name": "enum_choice",
+      "program": "root = Row([Text(\"a\")], 2, \"center\", \"sideways\")"
+    },
+    {
+      "name": "svg_non_drawing",
+      "program": "root = Svg([Text(\"x\")], \"0 0 10 10\")"
+    },
+    {
+      "name": "unknown_function",
+      "program": "root = Text(@Nope(1))"
+    },
+    {
+      "name": "undefined_ident",
+      "program": "x = Text(\"a\")\nroot = Text(y)"
+    },
+    {
+      "name": "button_needs_action",
+      "program": "root = Button(\"x\", \"not-an-action\")"
+    },
+    {
+      "name": "open_url_scheme",
+      "program": "root = Button(\"x\", @OpenUrl(\"javascript:alert(1)\"))"
+    },
+    {
+      "name": "fn_arity",
+      "program": "root = Text(@Count(1, 2))"
+    },
+    {
+      "name": "duplicate_var",
+      "program": "$n = 1\n$n = 2\nroot = Text($n)"
+    },
+    {
+      "name": "set_first_not_var",
+      "program": "$n = 1\nroot = Button(\"x\", @Set(n, 2))"
+    }
+  ]
+}

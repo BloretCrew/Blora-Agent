@@ -1,0 +1,1794 @@
+{
+  "description": "Signature tables shared by Rust (crates/blora-ui-lang/src/registry.rs) and JS (web/blora-ui.js). Both test suites assert their own tables match this file.",
+  "components": [
+    {
+      "name": "Col",
+      "params": [
+        {
+          "name": "children",
+          "required": true
+        },
+        {
+          "name": "gap",
+          "required": false
+        },
+        {
+          "name": "align",
+          "required": false,
+          "choices": [
+            "start",
+            "center",
+            "end",
+            "stretch"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Row",
+      "params": [
+        {
+          "name": "children",
+          "required": true
+        },
+        {
+          "name": "gap",
+          "required": false
+        },
+        {
+          "name": "align",
+          "required": false,
+          "choices": [
+            "start",
+            "center",
+            "end",
+            "stretch"
+          ]
+        },
+        {
+          "name": "justify",
+          "required": false,
+          "choices": [
+            "start",
+            "center",
+            "end",
+            "between"
+          ]
+        },
+        {
+          "name": "wrap",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Box",
+      "params": [
+        {
+          "name": "children",
+          "required": false
+        },
+        {
+          "name": "direction",
+          "required": false,
+          "choices": [
+            "row",
+            "col"
+          ]
+        },
+        {
+          "name": "gap",
+          "required": false
+        },
+        {
+          "name": "padding",
+          "required": false
+        },
+        {
+          "name": "background",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "radius",
+          "required": false,
+          "choices": [
+            "sm",
+            "md",
+            "lg",
+            "xl",
+            "full"
+          ]
+        },
+        {
+          "name": "border",
+          "required": false
+        },
+        {
+          "name": "width",
+          "required": false
+        },
+        {
+          "name": "height",
+          "required": false
+        },
+        {
+          "name": "flex",
+          "required": false
+        },
+        {
+          "name": "align",
+          "required": false,
+          "choices": [
+            "start",
+            "center",
+            "end",
+            "stretch"
+          ]
+        },
+        {
+          "name": "justify",
+          "required": false,
+          "choices": [
+            "start",
+            "center",
+            "end",
+            "between"
+          ]
+        },
+        {
+          "name": "wrap",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Grid",
+      "params": [
+        {
+          "name": "children",
+          "required": true
+        },
+        {
+          "name": "columns",
+          "required": false
+        },
+        {
+          "name": "minChildWidth",
+          "required": false
+        },
+        {
+          "name": "gap",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Card",
+      "params": [
+        {
+          "name": "children",
+          "required": true
+        },
+        {
+          "name": "variant",
+          "required": false,
+          "choices": [
+            "outline",
+            "soft"
+          ]
+        },
+        {
+          "name": "gap",
+          "required": false
+        },
+        {
+          "name": "padding",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Carousel",
+      "params": [
+        {
+          "name": "children",
+          "required": true
+        },
+        {
+          "name": "itemWidth",
+          "required": false
+        },
+        {
+          "name": "gap",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Popover",
+      "params": [
+        {
+          "name": "trigger",
+          "required": true
+        },
+        {
+          "name": "content",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "Divider",
+      "params": []
+    },
+    {
+      "name": "Spacer",
+      "params": []
+    },
+    {
+      "name": "Title",
+      "params": [
+        {
+          "name": "text",
+          "required": true
+        },
+        {
+          "name": "size",
+          "required": false,
+          "choices": [
+            "xs",
+            "sm",
+            "md",
+            "lg",
+            "xl",
+            "2xl",
+            "3xl"
+          ]
+        },
+        {
+          "name": "color",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Text",
+      "params": [
+        {
+          "name": "text",
+          "required": true
+        },
+        {
+          "name": "size",
+          "required": false,
+          "choices": [
+            "xs",
+            "sm",
+            "md",
+            "lg"
+          ]
+        },
+        {
+          "name": "color",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "weight",
+          "required": false,
+          "choices": [
+            "normal",
+            "medium",
+            "semibold"
+          ]
+        },
+        {
+          "name": "italic",
+          "required": false
+        },
+        {
+          "name": "lineThrough",
+          "required": false
+        },
+        {
+          "name": "tabularNums",
+          "required": false
+        },
+        {
+          "name": "maxLines",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Caption",
+      "params": [
+        {
+          "name": "text",
+          "required": true
+        },
+        {
+          "name": "color",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Label",
+      "params": [
+        {
+          "name": "text",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "Badge",
+      "params": [
+        {
+          "name": "text",
+          "required": true
+        },
+        {
+          "name": "color",
+          "required": false,
+          "choices": [
+            "neutral",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink"
+          ]
+        },
+        {
+          "name": "icon",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Link",
+      "params": [
+        {
+          "name": "text",
+          "required": true
+        },
+        {
+          "name": "url",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "List",
+      "params": [
+        {
+          "name": "items",
+          "required": true
+        },
+        {
+          "name": "variant",
+          "required": false,
+          "choices": [
+            "bullet",
+            "number",
+            "timeline"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "ListItem",
+      "params": [
+        {
+          "name": "text",
+          "required": true
+        },
+        {
+          "name": "detail",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Markdown",
+      "params": [
+        {
+          "name": "text",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "Quote",
+      "params": [
+        {
+          "name": "text",
+          "required": true
+        },
+        {
+          "name": "source",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Code",
+      "params": [
+        {
+          "name": "code",
+          "required": true
+        },
+        {
+          "name": "language",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Button",
+      "params": [
+        {
+          "name": "label",
+          "required": true
+        },
+        {
+          "name": "action",
+          "required": true
+        },
+        {
+          "name": "variant",
+          "required": false,
+          "choices": [
+            "solid",
+            "outline",
+            "soft",
+            "ghost"
+          ]
+        },
+        {
+          "name": "disabled",
+          "required": false
+        },
+        {
+          "name": "icon",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Pressable",
+      "params": [
+        {
+          "name": "children",
+          "required": true
+        },
+        {
+          "name": "action",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "Input",
+      "params": [
+        {
+          "name": "value",
+          "required": true
+        },
+        {
+          "name": "label",
+          "required": false
+        },
+        {
+          "name": "type",
+          "required": false,
+          "choices": [
+            "text",
+            "number"
+          ]
+        },
+        {
+          "name": "placeholder",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "TextArea",
+      "params": [
+        {
+          "name": "value",
+          "required": true
+        },
+        {
+          "name": "label",
+          "required": false
+        },
+        {
+          "name": "placeholder",
+          "required": false
+        },
+        {
+          "name": "rows",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Select",
+      "params": [
+        {
+          "name": "value",
+          "required": true
+        },
+        {
+          "name": "options",
+          "required": true
+        },
+        {
+          "name": "label",
+          "required": false
+        },
+        {
+          "name": "placeholder",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "SegmentedControl",
+      "params": [
+        {
+          "name": "value",
+          "required": true
+        },
+        {
+          "name": "options",
+          "required": true
+        },
+        {
+          "name": "block",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Slider",
+      "params": [
+        {
+          "name": "value",
+          "required": true
+        },
+        {
+          "name": "min",
+          "required": true
+        },
+        {
+          "name": "max",
+          "required": true
+        },
+        {
+          "name": "step",
+          "required": false
+        },
+        {
+          "name": "label",
+          "required": false
+        },
+        {
+          "name": "unit",
+          "required": false
+        },
+        {
+          "name": "marks",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Checkbox",
+      "params": [
+        {
+          "name": "checked",
+          "required": true
+        },
+        {
+          "name": "label",
+          "required": true
+        },
+        {
+          "name": "lineThrough",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "RadioGroup",
+      "params": [
+        {
+          "name": "value",
+          "required": true
+        },
+        {
+          "name": "options",
+          "required": true
+        },
+        {
+          "name": "label",
+          "required": false
+        },
+        {
+          "name": "variant",
+          "required": false,
+          "choices": [
+            "list",
+            "pills",
+            "cards"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "DatePicker",
+      "params": [
+        {
+          "name": "value",
+          "required": true
+        },
+        {
+          "name": "label",
+          "required": false
+        },
+        {
+          "name": "min",
+          "required": false
+        },
+        {
+          "name": "max",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Form",
+      "params": [
+        {
+          "name": "children",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "Timer",
+      "params": [
+        {
+          "name": "seconds",
+          "required": true
+        },
+        {
+          "name": "label",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Image",
+      "params": [
+        {
+          "name": "src",
+          "required": true
+        },
+        {
+          "name": "alt",
+          "required": true
+        },
+        {
+          "name": "aspectRatio",
+          "required": false
+        },
+        {
+          "name": "radius",
+          "required": false,
+          "choices": [
+            "sm",
+            "md",
+            "lg",
+            "xl",
+            "full"
+          ]
+        },
+        {
+          "name": "fit",
+          "required": false,
+          "choices": [
+            "cover",
+            "contain"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Icon",
+      "params": [
+        {
+          "name": "name",
+          "required": true
+        },
+        {
+          "name": "size",
+          "required": false,
+          "choices": [
+            "sm",
+            "md",
+            "lg",
+            "xl"
+          ]
+        },
+        {
+          "name": "color",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Table",
+      "params": [
+        {
+          "name": "columns",
+          "required": true
+        },
+        {
+          "name": "rows",
+          "required": true
+        },
+        {
+          "name": "caption",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Chart",
+      "params": [
+        {
+          "name": "type",
+          "required": true
+        },
+        {
+          "name": "data",
+          "required": true
+        },
+        {
+          "name": "x",
+          "required": false
+        },
+        {
+          "name": "series",
+          "required": false
+        },
+        {
+          "name": "format",
+          "required": false,
+          "choices": [
+            "number",
+            "percent"
+          ]
+        },
+        {
+          "name": "stacked",
+          "required": false
+        },
+        {
+          "name": "height",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Flashcard",
+      "params": [
+        {
+          "name": "front",
+          "required": true
+        },
+        {
+          "name": "back",
+          "required": true
+        },
+        {
+          "name": "hint",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Celebration",
+      "params": [
+        {
+          "name": "when",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "Svg",
+      "params": [
+        {
+          "name": "children",
+          "required": true
+        },
+        {
+          "name": "viewBox",
+          "required": true
+        },
+        {
+          "name": "label",
+          "required": false
+        },
+        {
+          "name": "width",
+          "required": false
+        },
+        {
+          "name": "height",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "G",
+      "params": [
+        {
+          "name": "children",
+          "required": true
+        },
+        {
+          "name": "transform",
+          "required": false
+        },
+        {
+          "name": "opacity",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Circle",
+      "params": [
+        {
+          "name": "cx",
+          "required": true
+        },
+        {
+          "name": "cy",
+          "required": true
+        },
+        {
+          "name": "r",
+          "required": true
+        },
+        {
+          "name": "fill",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "stroke",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "strokeWidth",
+          "required": false
+        },
+        {
+          "name": "opacity",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Ellipse",
+      "params": [
+        {
+          "name": "cx",
+          "required": true
+        },
+        {
+          "name": "cy",
+          "required": true
+        },
+        {
+          "name": "rx",
+          "required": true
+        },
+        {
+          "name": "ry",
+          "required": true
+        },
+        {
+          "name": "fill",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "stroke",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "strokeWidth",
+          "required": false
+        },
+        {
+          "name": "opacity",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Rect",
+      "params": [
+        {
+          "name": "x",
+          "required": true
+        },
+        {
+          "name": "y",
+          "required": true
+        },
+        {
+          "name": "width",
+          "required": true
+        },
+        {
+          "name": "height",
+          "required": true
+        },
+        {
+          "name": "fill",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "stroke",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "strokeWidth",
+          "required": false
+        },
+        {
+          "name": "opacity",
+          "required": false
+        },
+        {
+          "name": "rx",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Line",
+      "params": [
+        {
+          "name": "x1",
+          "required": true
+        },
+        {
+          "name": "y1",
+          "required": true
+        },
+        {
+          "name": "x2",
+          "required": true
+        },
+        {
+          "name": "y2",
+          "required": true
+        },
+        {
+          "name": "stroke",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "strokeWidth",
+          "required": false
+        },
+        {
+          "name": "opacity",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Path",
+      "params": [
+        {
+          "name": "d",
+          "required": true
+        },
+        {
+          "name": "fill",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "stroke",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "strokeWidth",
+          "required": false
+        },
+        {
+          "name": "opacity",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Polyline",
+      "params": [
+        {
+          "name": "points",
+          "required": true
+        },
+        {
+          "name": "fill",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "stroke",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "strokeWidth",
+          "required": false
+        },
+        {
+          "name": "opacity",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "Polygon",
+      "params": [
+        {
+          "name": "points",
+          "required": true
+        },
+        {
+          "name": "fill",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "stroke",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "strokeWidth",
+          "required": false
+        },
+        {
+          "name": "opacity",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "SvgText",
+      "params": [
+        {
+          "name": "text",
+          "required": true
+        },
+        {
+          "name": "x",
+          "required": true
+        },
+        {
+          "name": "y",
+          "required": true
+        },
+        {
+          "name": "size",
+          "required": false
+        },
+        {
+          "name": "fill",
+          "required": false,
+          "choices": [
+            "ink",
+            "muted",
+            "faint",
+            "surface",
+            "info",
+            "success",
+            "warning",
+            "danger",
+            "purple",
+            "pink",
+            "chart1",
+            "chart2",
+            "chart3",
+            "chart4",
+            "chart5",
+            "chart6"
+          ]
+        },
+        {
+          "name": "anchor",
+          "required": false,
+          "choices": [
+            "start",
+            "middle",
+            "end"
+          ]
+        },
+        {
+          "name": "weight",
+          "required": false,
+          "choices": [
+            "normal",
+            "medium",
+            "semibold"
+          ]
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "Count",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "First",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Last",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Sum",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Avg",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Min",
+      "min_args": 1,
+      "max_args": 9
+    },
+    {
+      "name": "Max",
+      "min_args": 1,
+      "max_args": 9
+    },
+    {
+      "name": "Sort",
+      "min_args": 2,
+      "max_args": 3
+    },
+    {
+      "name": "Filter",
+      "min_args": 4,
+      "max_args": 4
+    },
+    {
+      "name": "Round",
+      "min_args": 1,
+      "max_args": 2
+    },
+    {
+      "name": "Abs",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Floor",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Ceil",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Each",
+      "min_args": 3,
+      "max_args": 3
+    },
+    {
+      "name": "Append",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Prepend",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Concat",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Remove",
+      "min_args": 3,
+      "max_args": 3
+    },
+    {
+      "name": "RemoveAt",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Update",
+      "min_args": 5,
+      "max_args": 5
+    },
+    {
+      "name": "Toggle",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Includes",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Find",
+      "min_args": 3,
+      "max_args": 3
+    },
+    {
+      "name": "IndexOf",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Take",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Slice",
+      "min_args": 2,
+      "max_args": 3
+    },
+    {
+      "name": "Unique",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Reverse",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Range",
+      "min_args": 2,
+      "max_args": 3
+    },
+    {
+      "name": "Pick",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Shuffle",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Flatten",
+      "min_args": 1,
+      "max_args": 2
+    },
+    {
+      "name": "Chunk",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "GroupBy",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Pivot",
+      "min_args": 3,
+      "max_args": 3
+    },
+    {
+      "name": "Top",
+      "min_args": 2,
+      "max_args": 3
+    },
+    {
+      "name": "Between",
+      "min_args": 3,
+      "max_args": 4
+    },
+    {
+      "name": "Cumulative",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Stats",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Pow",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Sin",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Cos",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Tan",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Pi",
+      "min_args": 0,
+      "max_args": 0
+    },
+    {
+      "name": "Degrees",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Radians",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Sqrt",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Mod",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Clamp",
+      "min_args": 3,
+      "max_args": 3
+    },
+    {
+      "name": "Percent",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Random",
+      "min_args": 0,
+      "max_args": 2
+    },
+    {
+      "name": "Default",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Join",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Split",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "Replace",
+      "min_args": 3,
+      "max_args": 3
+    },
+    {
+      "name": "Capitalize",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Plural",
+      "min_args": 2,
+      "max_args": 3
+    },
+    {
+      "name": "Format",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "UpperCase",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "LowerCase",
+      "min_args": 1,
+      "max_args": 1
+    },
+    {
+      "name": "Today",
+      "min_args": 0,
+      "max_args": 0
+    },
+    {
+      "name": "FormatDate",
+      "min_args": 1,
+      "max_args": 2
+    },
+    {
+      "name": "AddDays",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "AddMonths",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "DaysBetween",
+      "min_args": 2,
+      "max_args": 2
+    },
+    {
+      "name": "StartOf",
+      "min_args": 2,
+      "max_args": 2
+    }
+  ]
+}

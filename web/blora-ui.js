@@ -20,12 +20,17 @@
   const MAX_LIST = 500;
   const MAX_STRING = 8000;
   const MAX_DEPTH = 64;
+  const MAX_NESTING = 48;
+  const MAX_SVG_NODES = 150;
+  // One @ToAssistant submission per ui id + message, so a double click
+  // sends the assistant request only once.
+  const sentAssistant = new Set();
 
   // -------------------------------------------------------------------------
   // Component registry: name -> [required, max] argument counts.
   // -------------------------------------------------------------------------
   const COMPONENT_ARITY = {
-    Col: [1, 3], Row: [1, 5], Box: [0, 12], Grid: [1, 4], Card: [1, 4],
+    Col: [1, 3], Row: [1, 5], Box: [0, 13], Grid: [1, 4], Card: [1, 4],
     Carousel: [1, 3], Popover: [2, 2], Divider: [0, 0], Spacer: [0, 0],
     Title: [1, 3], Text: [1, 8], Caption: [1, 2], Label: [1, 1], Badge: [1, 3],
     Link: [2, 2], List: [1, 2], ListItem: [1, 2], Markdown: [1, 1],
@@ -36,9 +41,37 @@
     Timer: [1, 2],
     Image: [2, 5], Icon: [1, 3], Table: [2, 3], Chart: [2, 7],
     Flashcard: [2, 3], Celebration: [1, 1],
-    Svg: [2, 4], G: [1, 3], Circle: [3, 7], Ellipse: [4, 8], Rect: [4, 9],
+    Svg: [2, 5], G: [1, 3], Circle: [3, 7], Ellipse: [4, 8], Rect: [4, 9],
     Line: [4, 7], Path: [1, 5], Polyline: [1, 5], Polygon: [1, 5],
     SvgText: [3, 7],
+  };
+  const COLORS = ['ink', 'muted', 'faint', 'surface', 'info', 'success', 'warning', 'danger', 'purple', 'pink', 'chart1', 'chart2', 'chart3', 'chart4', 'chart5', 'chart6'];
+  // Component enum parameters: name -> { argIndex: allowed strings }.
+  // Mirrors the `choice(...)` parameters in the Rust registry.
+  const COMPONENT_CHOICES = {
+    Col: { 2: ["start", "center", "end", "stretch"] },
+    Row: { 2: ["start", "center", "end", "stretch"], 3: ["start", "center", "end", "between"] },
+    Box: { 1: ["row", "col"], 4: COLORS, 5: ["sm", "md", "lg", "xl", "full"], 10: ["start", "center", "end", "stretch"], 11: ["start", "center", "end", "between"] },
+    Card: { 1: ["outline", "soft"] },
+    Title: { 1: ["xs", "sm", "md", "lg", "xl", "2xl", "3xl"], 2: COLORS },
+    Text: { 1: ["xs", "sm", "md", "lg"], 2: COLORS, 3: ["normal", "medium", "semibold"] },
+    Caption: { 1: COLORS },
+    Badge: { 1: ["neutral", "info", "success", "warning", "danger", "purple", "pink"] },
+    List: { 1: ["bullet", "number", "timeline"] },
+    Button: { 2: ["solid", "outline", "soft", "ghost"] },
+    Input: { 2: ["text", "number"] },
+    RadioGroup: { 3: ["list", "pills", "cards"] },
+    Image: { 3: ["sm", "md", "lg", "xl", "full"], 4: ["cover", "contain"] },
+    Icon: { 1: ["sm", "md", "lg", "xl"], 2: COLORS },
+    Chart: { 4: ["number", "percent"] },
+    Circle: { 3: COLORS, 4: COLORS },
+    Ellipse: { 4: COLORS, 5: COLORS },
+    Rect: { 4: COLORS, 5: COLORS },
+    Line: { 4: COLORS },
+    Path: { 1: COLORS, 2: COLORS },
+    Polyline: { 1: COLORS, 2: COLORS },
+    Polygon: { 1: COLORS, 2: COLORS },
+    SvgText: { 4: COLORS, 5: ["start", "middle", "end"], 6: ["normal", "medium", "semibold"] },
   };
   const INPUT_COMPONENTS = new Set([
     'Input', 'TextArea', 'Select', 'SegmentedControl', 'Slider', 'Checkbox',
@@ -57,7 +90,7 @@
     IndexOf: [2, 2], Take: [2, 2], Slice: [2, 3], Unique: [1, 1],
     Reverse: [1, 1], Range: [2, 3], Pick: [1, 1], Shuffle: [1, 1],
     Flatten: [1, 2], Chunk: [2, 2], GroupBy: [2, 2], Pivot: [3, 3],
-    Top: [2, 3], Between: [3, 3], Cumulative: [2, 2], Stats: [2, 2],
+    Top: [2, 3], Between: [3, 4], Cumulative: [2, 2], Stats: [2, 2],
     Pow: [2, 2], Sqrt: [1, 1], Mod: [2, 2], Clamp: [3, 3], Percent: [2, 2],
     Random: [0, 2], Default: [2, 2], Join: [2, 2], Split: [2, 2],
     Replace: [3, 3], Capitalize: [1, 1], Plural: [2, 3], Format: [2, 2],
@@ -395,23 +428,50 @@
     return { statements: program.statements, consumed: cut };
   }
 
-  // Static checks matching the Rust validator's spirit; returns null or message.
-  function validateProgram(program) {
-    const defined = new Set();
-    const vars = new Set();
+  // Static checks mirroring the Rust validator (`crates/blora-ui-lang/src/validate.rs`).
+  // Returns null or a human-readable message. With `{ partial: true }` the
+  // whole-program rules (root present, no unused names) are skipped so an
+  // incomplete streaming prefix can render; statement and expression rules
+  // still apply to what has arrived.
+  function validateProgram(program, options) {
+    const partial = !!(options && options.partial);
+    const source = options && typeof options.source === 'string' ? options.source : null;
+    if (source !== null && source.length > MAX_SOURCE_BYTES) {
+      return 'the program is ' + source.length + ' bytes, over the ' + MAX_SOURCE_BYTES + ' byte limit';
+    }
+    if (program.statements.length > MAX_STATEMENTS) {
+      return 'the program has ' + program.statements.length + ' statements, over the ' + MAX_STATEMENTS + ' statement limit';
+    }
+    const checker = { defined: new Set(), vars: new Set(), used: new Set(), varUsed: new Set(), svgNodes: 0, depth: 0, inSvg: false, scopes: [] };
     let hasRoot = false;
     for (const st of program.statements) {
       if (st.name.var) {
-        if (vars.has(st.name.var)) return 'line ' + st.line + ': $' + st.name.var + ' is declared more than once';
-        if (!isLiteral(st.expr)) return 'line ' + st.line + ': $' + st.name.var + ' defaults must be literals';
-        vars.add(st.name.var);
-      } else { if (st.name.id === 'root') hasRoot = true; defined.add(st.name.id); }
+        if (checker.vars.has(st.name.var)) return 'line ' + st.line + ': $' + st.name.var + ' is declared more than once';
+        if (!isLiteral(st.expr)) return 'line ' + st.line + ': $' + st.name.var + ' defaults must be literals (numbers, strings, lists, objects, booleans or null), never expressions or @calls';
+        checker.vars.add(st.name.var);
+      } else {
+        if (st.name.id === 'root' && hasRoot) return 'line ' + st.line + ': root is defined more than once';
+        if (st.name.id === 'root') hasRoot = true;
+        checker.defined.add(st.name.id);
+      }
     }
     for (const st of program.statements) {
-      const err = checkExpr(st.expr, st.line, defined, vars, []);
+      checker.depth = 0;
+      checker.inSvg = false;
+      checker.scopes = [];
+      const err = checkExpr(st.expr, st.line, checker);
       if (err) return err;
     }
-    if (!hasRoot) return 'every program must define root = Col(...)';
+    if (!partial) {
+      if (!hasRoot) return 'every program must define `root = Col(...)`';
+      for (const st of program.statements) {
+        if (st.name.var) {
+          if (!checker.varUsed.has(st.name.var)) return 'line ' + st.line + ': $' + st.name.var + ' is declared but never read; bind it to an input or use it in an expression';
+        } else if (st.name.id !== 'root' && !checker.used.has(st.name.id)) {
+          return 'line ' + st.line + ': `' + st.name.id + '` is defined but never used by another statement or by root';
+        }
+      }
+    }
     return null;
   }
   function isLiteral(e) {
@@ -424,64 +484,126 @@
     if (e.k === 'unary' && e.op === 'neg') return isLiteral(e.e);
     return false;
   }
-  function checkExpr(e, line, defined, vars, scopes) {
+  function checkExpr(e, line, c) {
     if (!e) return null;
+    c.depth += 1;
+    if (c.depth > MAX_NESTING) { c.depth -= 1; return 'line ' + line + ': expressions are nested more than ' + MAX_NESTING + ' levels deep'; }
+    const result = checkExprInner(e, line, c);
+    c.depth -= 1;
+    return result;
+  }
+  function checkExprInner(e, line, c) {
     switch (e.k) {
       case 'lit': return null;
       case 'var':
-        if (!vars.has(e.name)) return 'line ' + line + ': $' + e.name + ' is used before it is declared';
+        if (!c.vars.has(e.name)) return 'line ' + line + ': $' + e.name + ' is used before it is declared; add `$' + e.name + ' = <default>` first';
+        c.varUsed.add(e.name);
         return null;
       case 'ident':
-        if (scopes.includes(e.name) || defined.has(e.name)) return null;
+        if (c.scopes.includes(e.name) || c.defined.has(e.name)) {
+          if (c.defined.has(e.name)) c.used.add(e.name);
+          return null;
+        }
         return 'line ' + line + ': `' + e.name + '` is not defined; define it on an earlier line';
-      case 'list': for (const it of e.items) { const r = checkExpr(it, line, defined, vars, scopes); if (r) return r; } return null;
-      case 'obj': for (const [, v] of e.fields) { const r = checkExpr(v, line, defined, vars, scopes); if (r) return r; } return null;
-      case 'member': return checkExpr(e.o, line, defined, vars, scopes);
-      case 'index': return checkExpr(e.o, line, defined, vars, scopes) || checkExpr(e.i, line, defined, vars, scopes);
-      case 'unary': return checkExpr(e.e, line, defined, vars, scopes);
-      case 'binary': return checkExpr(e.l, line, defined, vars, scopes) || checkExpr(e.r, line, defined, vars, scopes);
-      case 'ternary': return checkExpr(e.c, line, defined, vars, scopes) || checkExpr(e.a, line, defined, vars, scopes) || checkExpr(e.b, line, defined, vars, scopes);
+      case 'list': for (const it of e.items) { const r = checkExpr(it, line, c); if (r) return r; } return null;
+      case 'obj': for (const [, v] of e.fields) { const r = checkExpr(v, line, c); if (r) return r; } return null;
+      case 'member': return checkExpr(e.o, line, c);
+      case 'index': return checkExpr(e.o, line, c) || checkExpr(e.i, line, c);
+      case 'unary': return checkExpr(e.e, line, c);
+      case 'binary': return checkExpr(e.l, line, c) || checkExpr(e.r, line, c);
+      case 'ternary': return checkExpr(e.c, line, c) || checkExpr(e.a, line, c) || checkExpr(e.b, line, c);
       case 'func': {
-        if (ACTIONS.has(e.name)) return checkAction(e.name, e.args, line, defined, vars, scopes);
-        if (!Object.prototype.hasOwnProperty.call(FUNCTION_ARITY, e.name)) return 'line ' + line + ': @' + e.name + ' is not a built-in function';
+        if (ACTIONS.has(e.name)) return checkAction(e.name, e.args, line, c);
+        if (!Object.prototype.hasOwnProperty.call(FUNCTION_ARITY, e.name)) return 'line ' + line + ': @' + e.name + ' is not a built-in function; only the listed @functions exist';
         const ar = FUNCTION_ARITY[e.name];
-        if (e.args.length < ar[0] || e.args.length > ar[1]) return 'line ' + line + ': @' + e.name + ' takes ' + ar[0] + '-' + ar[1] + ' arguments';
+        if (e.args.length < ar[0] || e.args.length > ar[1]) {
+          const expected = ar[0] === ar[1] ? String(ar[0]) : ar[0] + ' to ' + ar[1];
+          return 'line ' + line + ': @' + e.name + ' takes ' + expected + ' argument(s), got ' + e.args.length;
+        }
         if (e.name === 'Each') {
           if (!e.args[1] || e.args[1].k !== 'lit' || typeof e.args[1].v !== 'string') return 'line ' + line + ": @Each's second argument must be a string naming the loop variable";
-          const r = checkExpr(e.args[0], line, defined, vars, scopes); if (r) return r;
-          return checkExpr(e.args[2], line, defined, vars, scopes.concat([e.args[1].v]));
+          if (e.args[1].v.length === 0) return 'line ' + line + ': @Each needs a loop variable name';
+          const r = checkExpr(e.args[0], line, c); if (r) return r;
+          c.scopes.push(e.args[1].v);
+          const inner = checkExpr(e.args[2], line, c);
+          c.scopes.pop();
+          return inner;
         }
-        for (const a of e.args) { const r = checkExpr(a, line, defined, vars, scopes); if (r) return r; }
+        for (const a of e.args) { const r = checkExpr(a, line, c); if (r) return r; }
         return null;
       }
       case 'call': {
-        if (ACTIONS.has(e.name)) return checkAction(e.name, e.args, line, defined, vars, scopes);
-        if (e.name === 'Action') { for (const a of e.args) { const r = checkExpr(a, line, defined, vars, scopes); if (r) return r; } return null; }
+        if (ACTIONS.has(e.name)) return checkAction(e.name, e.args, line, c);
+        if (e.name === 'Action') { for (const a of e.args) { const r = checkExpr(a, line, c); if (r) return r; } return null; }
         const ar = COMPONENT_ARITY[e.name];
-        if (!ar) return 'line ' + line + ': `' + e.name + '` is not a component in this library';
-        if (e.args.length < ar[0] || e.args.length > ar[1]) return 'line ' + line + ': ' + e.name + ' takes ' + ar[0] + '-' + ar[1] + ' arguments';
-        if (INPUT_COMPONENTS.has(e.name) && (!e.args[0] || e.args[0].k !== 'var')) return 'line ' + line + ": " + e.name + "'s first argument must be a $variable";
-        if (DRAWING_COMPONENTS.has(e.name)) { const r = checkExpr(e.args[0], line, defined, vars, scopes); if (r) return r; }
-        for (const a of e.args) { const r = checkExpr(a, line, defined, vars, scopes); if (r) return r; }
-        return null;
+        if (!ar) return 'line ' + line + ': `' + e.name + '` is not a component in this library; use only the listed components';
+        if (c.inSvg && !DRAWING_COMPONENTS.has(e.name)) return 'line ' + line + ': Svg may only contain drawing shapes (G, Circle, Ellipse, Rect, Line, Path, Polyline, Polygon, SvgText), found ' + e.name;
+        if (e.args.length < ar[0] || e.args.length > ar[1]) {
+          const expected = ar[0] === ar[1] ? String(ar[0]) : ar[0] + ' to ' + ar[1];
+          return 'line ' + line + ': ' + e.name + ' takes ' + expected + ' argument(s), got ' + e.args.length;
+        }
+        if (INPUT_COMPONENTS.has(e.name) && (!e.args[0] || e.args[0].k !== 'var')) return 'line ' + line + ": " + e.name + "'s first argument must be a $variable, e.g. " + e.name + '($value, ...)';
+        if (e.name === 'Svg' || DRAWING_COMPONENTS.has(e.name)) {
+          c.svgNodes += 1;
+          if (c.svgNodes > MAX_SVG_NODES) return 'the drawing has more than ' + MAX_SVG_NODES + ' shapes';
+        }
+        if ((e.name === 'Button' || e.name === 'Pressable') && e.args.length > 1 && !isActionExpr(e.args[1])) {
+          return 'line ' + line + ": " + e.name + "'s second argument must be an action like @Set($var, value) or Action([@Set(...), ...])";
+        }
+        const choices = COMPONENT_CHOICES[e.name];
+        if (choices) {
+          for (const key of Object.keys(choices)) {
+            const idx = Number(key);
+            const arg = e.args[idx];
+            if (arg && arg.k === 'lit' && typeof arg.v === 'string' && !choices[key].includes(arg.v)) {
+              return 'line ' + line + ': ' + e.name + ' argument ' + (idx + 1) + ' must be one of ' + JSON.stringify(choices[key]) + ', got "' + arg.v + '"';
+            }
+          }
+        }
+        const previousSvg = c.inSvg;
+        if (e.name === 'Svg') c.inSvg = true;
+        let result = null;
+        for (const a of e.args) {
+          result = checkExpr(a, line, c);
+          if (result) break;
+        }
+        c.inSvg = previousSvg;
+        return result;
       }
       default: return null;
     }
   }
-  function checkAction(name, args, line, defined, vars, scopes) {
+  function isActionExpr(e) {
+    if (!e) return false;
+    if (e.k === 'func') return ACTIONS.has(e.name);
+    if (e.k === 'call') return e.name === 'Action';
+    return e.k === 'ident' || e.k === 'ternary';
+  }
+  function checkAction(name, args, line, c) {
     if (name === 'Set') {
-      if (args.length !== 2 || args[0].k !== 'var') return 'line ' + line + ': @Set($var, value) needs a declared $variable';
-      if (!vars.has(args[0].name)) return 'line ' + line + ': @Set targets an undeclared variable';
-      return checkExpr(args[1], line, defined, vars, scopes);
+      if (args.length !== 2) return 'line ' + line + ': @Set($var, value) takes 2 arguments';
+      if (!args[0] || args[0].k !== 'var') return 'line ' + line + ": @Set's first argument must be a $variable";
+      if (!c.vars.has(args[0].name)) return 'line ' + line + ': @Set($' + args[0].name + ', ...) targets an undeclared variable; declare `$' + args[0].name + ' = <default>`';
+      c.varUsed.add(args[0].name);
+      return checkExpr(args[1], line, c);
     }
     if (name === 'Reset') {
       if (args.length > 1) return 'line ' + line + ': @Reset() takes no argument or one $variable';
-      if (args[0] && args[0].k !== 'var') return 'line ' + line + ': @Reset() takes a $variable';
-      if (args[0] && !vars.has(args[0].name)) return 'line ' + line + ': @Reset targets an undeclared variable';
+      if (args.length === 1) {
+        if (args[0].k !== 'var') return 'line ' + line + ': @Reset() takes a $variable';
+        if (!c.vars.has(args[0].name)) return 'line ' + line + ': @Reset($' + args[0].name + ') targets an undeclared variable';
+        c.varUsed.add(args[0].name);
+        return null;
+      }
+      for (const name2 of c.vars) c.varUsed.add(name2);
       return null;
     }
     if (args.length !== 1) return 'line ' + line + ': @' + name + ' takes 1 argument';
-    return checkExpr(args[0], line, defined, vars, scopes);
+    if (name === 'OpenUrl' && args[0].k === 'lit' && typeof args[0].v === 'string'
+      && !(args[0].v.startsWith('https://') || args[0].v.startsWith('http://') || args[0].v.startsWith('mailto:'))) {
+      return 'line ' + line + ': @OpenUrl only accepts http(s) or mailto URLs';
+    }
+    return checkExpr(args[0], line, c);
   }
 
   // -------------------------------------------------------------------------
@@ -518,7 +640,7 @@
     if (text.includes('.')) {
       const [whole, frac] = text.split('.');
       const trimmed = frac.replace(/0+$/, '');
-      text = whole + '.' + (trimmed.length >= 2 ? trimmed : (trimmed + '00').slice(0, 2));
+      text = whole + '.' + trimmed;
     }
     return text;
   }
@@ -1352,16 +1474,19 @@
         const node = wrap('button', 'bui-button bui-button--' + variant, { type: 'button' });
         if (args[3] === true) node.disabled = true;
         node.textContent = display(args[0]);
+        if (rt && rt.isAssistantSent && rt.isAssistantSent(actionSteps(args[1]))) node.disabled = true;
         node.addEventListener('click', (event) => {
           event.preventDefault();
-          if (rt) rt.dispatch(actionSteps(args[1]));
+          if (node.disabled) return;
+          if (rt) rt.dispatch(actionSteps(args[1]), node);
         });
         return node;
       }
       case 'Pressable': {
         const node = wrap('button', 'bui-pressable', { type: 'button' });
         appendChildren(node, args[0], rt);
-        node.addEventListener('click', (event) => { event.preventDefault(); if (rt) rt.dispatch(actionSteps(args[1])); });
+        if (rt && rt.isAssistantSent && rt.isAssistantSent(actionSteps(args[1]))) node.disabled = true;
+        node.addEventListener('click', (event) => { event.preventDefault(); if (node.disabled) return; if (rt) rt.dispatch(actionSteps(args[1]), node); });
         return node;
       }
       case 'Form': {
@@ -1660,7 +1785,10 @@
         persist();
         rerender();
       },
-      dispatch(steps) {
+      isAssistantSent(steps) {
+        return steps.some(step => step.kind === 'to_assistant' && sentAssistant.has(uiId + '\u0000' + step.message));
+      },
+      dispatch(steps, sourceEl) {
         let assistantMessage = null;
         for (const step of steps) {
           if (step.kind === 'set') state.set(step.var, cloneValue(step.value));
@@ -1675,6 +1803,14 @@
         persist();
         rerender();
         if (assistantMessage !== null && typeof options.onToAssistant === 'function') {
+          const key = uiId + '\u0000' + assistantMessage;
+          if (sentAssistant.has(key)) {
+            if (sourceEl) sourceEl.disabled = true;
+            return;
+          }
+          sentAssistant.add(key);
+          if (sourceEl) sourceEl.disabled = true;
+          rerender();
           const values = {};
           for (const [k, v] of state) values[k] = v;
           options.onToAssistant(assistantMessage, { uiId, values });
@@ -1836,9 +1972,10 @@
   const STATE_BY_UI = new Map();
   function mount(uiId, element, source, options) {
     let program;
+    const streaming = !!(options && options.streaming);
     try {
       program = parse(source);
-      const invalid = validateProgram(program);
+      const invalid = validateProgram(program, streaming ? { partial: true, source } : { source });
       if (invalid) throw new Error(invalid);
     } catch (error) {
       const err = el('div', 'bui-error');
@@ -1861,6 +1998,7 @@
   const BloraUI = {
     FENCE_LANG,
     UI_CONTEXT_HEADER,
+    registry: { COMPONENT_ARITY, COMPONENT_CHOICES, FUNCTION_ARITY, INPUT_COMPONENTS, DRAWING_COMPONENTS },
     parse,
     validateProgram,
     mount,

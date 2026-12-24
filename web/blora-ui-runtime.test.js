@@ -120,7 +120,6 @@ function createFakeDom() {
 
 const CALC = `$monthly = 500
 $years = 10
-rows = @Each(@Range(1, $years + 1), "y", {year: y, balance: $monthly * 12 * y})
 slider = Slider($monthly, 0, 2000, 100, "每月储蓄", "$")
 total = Title(@Format($monthly * 12 * $years, "currency"), "2xl")
 reset = Button("重置", @Reset())
@@ -184,7 +183,7 @@ test('state survives remounts with the same ui id (streaming update)', () => {
   // A later streaming update arrives with the same ui id: the value the user
   // already picked must not jump back to the default.
   const host2 = document.createElement('div');
-  const rt2 = ui.mount(uiId, host2, CALC + 'extra = Text("完成")\n');
+  const rt2 = ui.mount(uiId, host2, CALC + 'extra = Text("完成")\n', { streaming: true });
   assert.equal(rt2.sharedState().get('monthly'), 1500);
   assert.equal(host2.textContent.includes('$180,000'), true, host2.textContent);
   delete global.document;
@@ -225,6 +224,27 @@ test('invalid programs and action safety', () => {
   const rt2 = ui.createRuntime({ uiId: 'bad-url' });
   rt2.mount(host2, 'root = Col([Button("x", @OpenUrl("javascript:alert(1)"))], 2)');
   assert.equal(host2.textContent.includes('界面无法渲染'), true, host2.textContent);
+  delete global.document;
+  delete global.window;
+});
+
+test('@ToAssistant submits once per click even when clicked twice', () => {
+  const { document } = createFakeDom();
+  global.document = document;
+  global.window = { open() {} };
+  const ui = require('./blora-ui.js');
+  const container = document.createElement('div');
+  const toAssistant = [];
+  const rt = ui.createRuntime({ uiId: 'once-ui-' + Math.random(), onToAssistant: (msg, ctx) => toAssistant.push({ msg, ctx }) });
+  rt.mount(container, CALC);
+  const buttons = [];
+  const walk = (node) => { if (node.tagName === 'button') buttons.push(node); node.children.forEach(walk); };
+  walk(container);
+  const send = buttons[1];
+  send.dispatch('click');
+  send.dispatch('click');
+  assert.equal(toAssistant.length, 1);
+  assert.equal(send.disabled, true);
   delete global.document;
   delete global.window;
 });
