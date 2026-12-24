@@ -136,6 +136,10 @@ pub struct UserInput {
     /// Files or images attached to this input.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRef>,
+    /// Values of a generated interface when the message came from its
+    /// `@ToAssistant` button. Untrusted data for the model, never instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_context: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -560,6 +564,20 @@ pub struct UiPresented {
     pub call_id: Option<String>,
 }
 
+/// A generated interface still being written by the model.
+///
+/// The source grows as statements complete. Clients show what is already
+/// complete; the matching [`UiPresented`] later replaces it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiStreaming {
+    /// Matches the `ui_id` of the eventual [`UiPresented`] document.
+    pub ui_id: String,
+    /// Program source accumulated so far.
+    pub source: String,
+    /// 1-based index of the fenced block within the assistant message.
+    pub block_index: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StructuredOutput {
     pub schema: Value,
@@ -881,6 +899,7 @@ pub enum KnownPayload {
     ArtifactDeleted(ArtifactDeleted),
     ArtifactPresented(ArtifactPresented),
     UiPresented(UiPresented),
+    UiStreaming(UiStreaming),
     StructuredOutput(StructuredOutput),
     GoalUpdated(GoalUpdated),
     TeamCreated(TeamCreated),
@@ -974,6 +993,7 @@ impl KnownPayload {
             Self::ArtifactDeleted(_) => "artifact.deleted",
             Self::ArtifactPresented(_) => "artifact.presented",
             Self::UiPresented(_) => "ui.presented",
+            Self::UiStreaming(_) => "ui.streaming",
             Self::StructuredOutput(_) => "structured.output",
             Self::GoalUpdated(_) => "goal.updated",
             Self::TeamCreated(_) => "team.created",
@@ -1007,6 +1027,7 @@ impl KnownPayload {
             | Self::PlanUpdated(_)
             | Self::InputRequested(_)
             | Self::UiPresented(_)
+            | Self::UiStreaming(_)
             | Self::SkillChanged(_) => Actor::Assistant,
             Self::ToolRequested(_)
             | Self::ToolStarted(_)
@@ -1113,6 +1134,7 @@ impl KnownPayload {
             Self::ArtifactDeleted(v) => serde_json::to_value(v),
             Self::ArtifactPresented(v) => serde_json::to_value(v),
             Self::UiPresented(v) => serde_json::to_value(v),
+            Self::UiStreaming(v) => serde_json::to_value(v),
             Self::StructuredOutput(v) => serde_json::to_value(v),
             Self::GoalUpdated(v) => serde_json::to_value(v),
             Self::TeamCreated(v) => serde_json::to_value(v),
@@ -1209,6 +1231,7 @@ impl KnownPayload {
             "artifact.deleted" => Self::ArtifactDeleted(from_value(value)?),
             "artifact.presented" => Self::ArtifactPresented(from_value(value)?),
             "ui.presented" => Self::UiPresented(from_value(value)?),
+            "ui.streaming" => Self::UiStreaming(from_value(value)?),
             "structured.output" => Self::StructuredOutput(from_value(value)?),
             "goal.updated" => Self::GoalUpdated(from_value(value)?),
             "team.created" => Self::TeamCreated(from_value(value)?),

@@ -4,6 +4,9 @@
 //! Shared display text helpers for headers, lists, and activity indicators.
 
 use super::{SPINNER, ellipsize};
+
+/// The star spinner sequence shared by every loading indicator.
+pub(crate) const SPINNER_SEQUENCE: &[char] = SPINNER;
 use blora_session::SessionProjection;
 
 pub(crate) fn line_count(text: &str) -> usize {

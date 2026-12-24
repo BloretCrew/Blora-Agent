@@ -66,6 +66,7 @@ impl Runtime {
                 KnownPayload::UserInput(blora_events::UserInput {
                     text,
                     attachments: Vec::new(),
+                    ui_context: None,
                 }),
             )
             .with_run(run_id.clone())
@@ -136,6 +137,7 @@ impl Runtime {
                         agent.role, agent.id
                     ),
                     attachments: Vec::new(),
+                    ui_context: None,
                 }),
             )
             .with_run(run_id.clone())

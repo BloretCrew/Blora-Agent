@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
+use super::ui::UiStreamSniffer;
 use super::*;
 
 pub(super) struct CompletionCall<'a> {
@@ -20,7 +21,7 @@ impl Runtime {
     pub(super) fn request_completion(
         &self,
         call: CompletionCall<'_>,
-    ) -> Result<(Completion, String)> {
+    ) -> Result<(Completion, String, Option<UiStreamSniffer>)> {
         let CompletionCall {
             session_id,
             run_id,
@@ -111,18 +112,27 @@ impl Runtime {
         model: &str,
         request: &CompletionRequest,
         cancel: &CancelToken,
-    ) -> Result<(Completion, String)> {
+    ) -> Result<(Completion, String, Option<UiStreamSniffer>)> {
         let max_retries = retry::max_retries();
+        let mut ui_sniffer: Option<UiStreamSniffer> = None;
         loop {
             let provider = providers[*provider_index].as_ref();
             let mut attempt = 0u32;
             let outcome = loop {
                 let mut streamed = String::new();
                 let mut reasoning = String::new();
+                ui_sniffer = None;
                 let result = provider
                     .complete(request, cancel, &mut |event| match event {
                         StreamEvent::TextDelta(text) => {
                             streamed.push_str(&text);
+                            self.observe_ui_delta(
+                                session_id,
+                                run_id,
+                                turn_id,
+                                &mut ui_sniffer,
+                                &text,
+                            )?;
                             self.emit(
                                 session_id,
                                 Some(run_id),
@@ -173,7 +183,7 @@ impl Runtime {
                                 }),
                             )?;
                         }
-                        break Ok((completion, streamed));
+                        break Ok((completion, streamed, ui_sniffer.take()));
                     }
                     Err(BloraError::Cancelled) => {
                         if !streamed.trim().is_empty() {

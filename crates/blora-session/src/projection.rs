@@ -809,6 +809,7 @@ mod tests {
                 body: Some("正文".to_owned()),
                 items: Vec::new(),
             })],
+            program: None,
         };
         let published = |sequence: u64, revision: u64| {
             envelope(
@@ -885,6 +886,7 @@ mod tests {
                 body: None,
                 items: Vec::new(),
             })],
+            program: None,
         };
         let projection = rebuild(&[
             created,

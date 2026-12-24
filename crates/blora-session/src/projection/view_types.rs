@@ -132,10 +132,14 @@ pub enum TranscriptItem {
         status: String,
         event_id: EventId,
     },
-    /// A generated interface published by the agent.
+    /// A generated interface published by the agent, or still streaming in.
     Ui {
         document: UiDocument,
         event_id: EventId,
+        /// Set while the interface is still being written: a live-only
+        /// partial document that is never part of a saved snapshot.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        streaming: bool,
     },
 }
 

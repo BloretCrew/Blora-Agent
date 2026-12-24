@@ -106,7 +106,11 @@ impl Runtime {
     ) -> Result<()> {
         let mut event = NewEvent::new(
             session_id.clone(),
-            KnownPayload::UserInput(UserInput { text, attachments }),
+            KnownPayload::UserInput(UserInput {
+                text,
+                attachments,
+                ui_context: None,
+            }),
         )
         .with_run(run_id.clone())
         .with_turn(turn_id.clone());

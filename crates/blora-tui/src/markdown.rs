@@ -141,6 +141,7 @@ fn render_with_state(
         checkpoint_block = state.last_block;
     }
     let mut in_fence = false;
+    let mut fence_lang = String::new();
     let mut fence_buf: Vec<String> = Vec::new();
     let mut table_buf: Vec<String> = Vec::new();
     let mut paragraph: Vec<String> = Vec::new();
@@ -198,13 +199,15 @@ fn render_with_state(
                     &mut out,
                     &mut last_block,
                     BlockKind::Code,
-                    render_code_block(&fence_buf, width, needle, theme),
+                    render_fence(&fence_lang, &fence_buf, width, needle, theme),
                 );
                 fence_buf.clear();
+                fence_lang.clear();
                 in_fence = false;
             } else {
                 flush_para(&mut out, &mut last_block, &mut paragraph);
-                let _lang = rest.trim();
+                fence_lang.clear();
+                fence_lang.push_str(rest.trim());
                 checkpoint_start = Some(raw_start);
                 checkpoint_end = Some(out.len());
                 checkpoint_block = last_block;
@@ -268,7 +271,7 @@ fn render_with_state(
             &mut out,
             &mut last_block,
             BlockKind::Code,
-            render_code_block(&fence_buf, width, needle, theme),
+            render_fence(&fence_lang, &fence_buf, width, needle, theme),
         );
     }
     if !table_buf.is_empty() {
@@ -289,6 +292,29 @@ fn render_with_state(
         state.commit_checkpoint(text, &out, tail_start, prefix_end, checkpoint_block);
     }
     out
+}
+
+/// Render a fenced block: an interface fence that parses and validates is
+/// shown as its plain-text fallback; anything else stays a code block so the
+/// raw source (including user examples) is never lost.
+fn render_fence(
+    lang: &str,
+    lines: &[String],
+    width: usize,
+    needle: Option<&str>,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if lang.trim() == blora_ui_lang::FENCE_LANG {
+        let source = lines.join("\n");
+        if let Ok(parsed) = blora_ui_lang::parse(&source)
+            && blora_ui_lang::validate(&source, &parsed).is_ok()
+            && let Ok(fallback) = blora_ui_lang::fallback_text(&parsed)
+            && !fallback.trim().is_empty()
+        {
+            return render_block(&fallback, width, needle, theme);
+        }
+    }
+    render_code_block(lines, width, needle, theme)
 }
 
 fn fence_marker(line: &str) -> Option<&str> {

@@ -174,7 +174,7 @@ impl Runtime {
             &request,
             cancel,
         );
-        let (completion, streamed) = match response {
+        let (completion, streamed, _) = match response {
             Ok(response) => response,
             Err(BloraError::Cancelled) if cancel.is_cancelled() => {
                 return Ok(TurnLimitReview::Cancelled);

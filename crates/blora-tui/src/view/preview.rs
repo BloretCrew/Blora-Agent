@@ -27,6 +27,7 @@ fn projection() -> SessionProjection {
         KnownPayload::UserInput(UserInput {
             text: "帮我看看 blora-tui 的主题是怎么加载的？".to_owned(),
             attachments: Vec::new(),
+            ui_context: None,
         }),
         KnownPayload::AssistantReasoning(AssistantReasoning {
             text: "先读 theme.rs".to_owned(),
@@ -53,6 +54,7 @@ fn projection() -> SessionProjection {
         KnownPayload::UserInput(UserInput {
             text: "好的，顺便把对话框也做成玻璃窗口。".to_owned(),
             attachments: Vec::new(),
+            ui_context: None,
         }),
     ];
     let events: Vec<EventEnvelope> = payloads

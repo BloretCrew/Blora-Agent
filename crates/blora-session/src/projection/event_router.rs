@@ -92,7 +92,7 @@ pub fn apply_event(projection: &mut SessionProjection, event: &EventEnvelope) ->
         | KnownPayload::SubagentFailed(_) => {
             apply_work_event(projection, event, &payload);
         }
-        KnownPayload::UiPresented(_) => {
+        KnownPayload::UiPresented(_) | KnownPayload::UiStreaming(_) => {
             apply_ui_event(projection, event, payload)?;
         }
         KnownPayload::ModelRequested(_)

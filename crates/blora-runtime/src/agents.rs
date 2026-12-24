@@ -1771,6 +1771,7 @@ impl Runtime {
             KnownPayload::UserInput(blora_events::UserInput {
                 text: format_agent_message_text(sender_session, item.text.clone()),
                 attachments: Vec::new(),
+                ui_context: None,
             }),
         );
         let mut event = if let Some(run_id) = run_id {

@@ -21,6 +21,7 @@ blora-session.workspace = true
 blora-storage.workspace = true
 blora-types.workspace = true
 blora-ui-protocol.workspace = true
+blora-ui-lang.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true

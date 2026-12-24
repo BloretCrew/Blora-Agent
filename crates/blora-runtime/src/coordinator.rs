@@ -12,7 +12,7 @@ use blora_events::{
     ProviderChanged, RetryStarted, RoutingChanged, RunCompleted, RunCreated, RunFailed, RunStarted,
     SessionArchived, SessionCwdChanged, SessionResumed, SessionTitleChanged, StructuredOutput,
     TaskCompleted, TaskFailed, TaskPaused, TaskStarted, ToolCompleted, ToolDiscovered, ToolFailed,
-    ToolOutput, ToolRequested, ToolStarted, UiPresented, UsageRecorded,
+    ToolOutput, ToolRequested, ToolStarted, UiPresented, UiStreaming, UsageRecorded,
 };
 use blora_exec::{LocalBackend, WorktreeHandle};
 use blora_model::retry::{self, RetryClass};
@@ -27,7 +27,7 @@ use blora_tools::ToolRegistry;
 use blora_types::{
     AgentId, BloraError, CancelToken, Mode, Result, RunId, SessionId, TaskId, TaskStatus, TurnId,
 };
-use blora_ui_protocol::UiRequest;
+use blora_ui_protocol::{UiDocument, UiRequest};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Mutex;
@@ -90,7 +90,7 @@ mod turn_inputs;
 #[path = "coordinator_turn_policy.rs"]
 mod turn_policy;
 #[path = "coordinator_ui.rs"]
-mod ui;
+pub(crate) mod ui;
 #[path = "coordinator_usage.rs"]
 mod usage;
 #[path = "web_access.rs"]
@@ -668,7 +668,7 @@ impl Runtime {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(session_id);
             }
-            let (completion, streamed) = match response {
+            let (completion, streamed, _ui_sniffer) = match response {
                 Err(BloraError::Cancelled) if sampling.is_cancelled() && !cancel.is_cancelled() => {
                     self.emit(
                         session_id,
@@ -680,7 +680,7 @@ impl Runtime {
                     )?;
                     continue;
                 }
-                Ok(pair) => pair,
+                Ok((completion, streamed, sniffer)) => (completion, streamed, sniffer),
                 Err(BloraError::Cancelled) => {
                     return self.cancel_run(session_id, &run_id, &turn_id);
                 }
@@ -691,6 +691,14 @@ impl Runtime {
             };
 
             self.record_model_response(session_id, &run_id, &turn_id, &completion, &streamed)?;
+            {
+                let text = if completion.text.is_empty() {
+                    streamed.as_str()
+                } else {
+                    completion.text.as_str()
+                };
+                self.publish_ui_blocks(session_id, &run_id, &turn_id, text)?;
+            }
 
             if completion.tool_calls.is_empty() {
                 if turn_policy.should_continue_after_length_limit(

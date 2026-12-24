@@ -72,6 +72,11 @@ impl Runtime {
             use_env_home,
             stable_prompt: self.config.prompt.system.clone(),
             mode_label: self.config.prompt.mode_label.clone(),
+            extra_context: self
+                .config
+                .features
+                .intelligent_ui
+                .then(blora_ui_lang::system_prompt),
             ..CompileOptions::default()
         }
     }

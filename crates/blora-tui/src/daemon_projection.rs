@@ -137,6 +137,7 @@ mod tests {
                 KnownPayload::UserInput(UserInput {
                     text: "hello".into(),
                     attachments: Vec::new(),
+                    ui_context: None,
                 }),
             ),
             2,

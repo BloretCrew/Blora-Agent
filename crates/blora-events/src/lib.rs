@@ -24,6 +24,6 @@ pub use payload::{
     SubagentCompleted, SubagentFailed, SubagentMessage, SubagentResumeFailed, SubagentResumed,
     SubagentSpawned, TaskCompleted, TaskCreated, TaskDeleted, TaskFailed, TaskPaused, TaskProgress,
     TaskStarted, TaskUpdated, TaskWakeup, TeamCreated, TeamTaskUpdated, ToolCompleted,
-    ToolDiscovered, ToolFailed, ToolOutput, ToolRequested, ToolStarted, UiPresented, UsageRecorded,
-    UserInput, WorkflowUpdated,
+    ToolDiscovered, ToolFailed, ToolOutput, ToolRequested, ToolStarted, UiPresented, UiStreaming,
+    UsageRecorded, UserInput, WorkflowUpdated,
 };

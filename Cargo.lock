@@ -737,6 +737,7 @@ dependencies = [
  "blora-storage",
  "blora-tools",
  "blora-types",
+ "blora-ui-lang",
  "blora-ui-protocol",
  "blora-web",
  "chrono",
@@ -899,6 +900,7 @@ dependencies = [
  "blora-session",
  "blora-storage",
  "blora-types",
+ "blora-ui-lang",
  "blora-ui-protocol",
  "chrono",
  "crossterm",
@@ -926,6 +928,15 @@ dependencies = [
  "serde",
  "thiserror 2.0.20",
  "uuid",
+]
+
+[[package]]
+name = "blora-ui-lang"
+version = "27.0.0-beta.5"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

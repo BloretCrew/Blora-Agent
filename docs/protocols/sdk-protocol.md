@@ -42,7 +42,7 @@ additive and carry `#[serde(default)]` semantics.
 ## Server notifications
 
 - `event`: a full canonical `EventEnvelope` in `params.event`.
-- Generated interfaces arrive through that generic `event` notification as `ui.presented` envelopes; the SDK adds no dedicated method for them, and hosts that cannot render components can still show `document.summary`.
+- Generated interfaces arrive through that generic `event` notification as `ui.presented` envelopes (and `ui.streaming` live partials while the model is still writing a fenced program); the SDK adds no dedicated method for them. Hosts that cannot render components can show `document.program.fallback_text` when present, else `document.summary`. A fenced ```` ```blora-ui ```` block published automatically gets the deterministic id `ui_<turn_id>_b<index>`.
 - `approval.requested`: `approvalId`, `sessionId`, `runId`, `capability`,
   `summary`, `policyVersion`, `timeoutMs`.
 - `input.requested`: `sessionId`, `requestId`, `question`, `options`,

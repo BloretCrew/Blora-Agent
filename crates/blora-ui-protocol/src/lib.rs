@@ -19,7 +19,7 @@ pub use component::{
     ComparisonRow, ComponentKind, FormBlock, FormField, FormFieldKind, TableBlock, TableRow,
     UiComponent,
 };
-pub use document::{UiDocument, plain_text};
+pub use document::{UiDocument, UiProgram, plain_text};
 pub use limits::{
     MAX_CARD_BODY_CHARS, MAX_CHECKLIST_ITEMS, MAX_CHOICE_OPTIONS, MAX_COLUMN_COUNT, MAX_COMPONENTS,
     MAX_DOCUMENT_BYTES, MAX_FIELD_COUNT, MAX_FORM_OPTIONS, MAX_LABEL_CHARS, MAX_ROW_COUNT,

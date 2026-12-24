@@ -47,6 +47,14 @@ pub(super) fn compile(
         out.push_str("\n\nMemories:\n");
         out.push_str(&memory);
     }
+    if let Some(extra) = options
+        .extra_context
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        out.push_str("\n\n");
+        out.push_str(extra);
+    }
     out
 }
 

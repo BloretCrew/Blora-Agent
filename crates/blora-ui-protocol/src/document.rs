@@ -7,6 +7,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::component::UiComponent;
 
+/// A source program of the Blora UI language carried inside a document.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiProgram {
+    /// Language version of the source (1).
+    pub lang_version: u32,
+    /// The complete program source.
+    pub source: String,
+    /// Plain-text rendering at the default state; surfaces without a renderer
+    /// show this, and clients that cannot execute the language can fall back
+    /// to it too.
+    #[serde(default)]
+    pub fallback_text: String,
+}
+
 /// A validated, server-identified document ready to be shown to a user.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiDocument {
@@ -18,8 +32,12 @@ pub struct UiDocument {
     pub revision: u64,
     /// Summary shown to clients that cannot render the document.
     pub summary: String,
-    /// The components, in display order.
+    /// The components, in display order. Empty for program documents.
+    #[serde(default)]
     pub components: Vec<UiComponent>,
+    /// A streaming declarative program, when the document carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<UiProgram>,
 }
 
 impl UiDocument {
@@ -36,6 +54,29 @@ impl UiDocument {
             revision: 1,
             summary: summary.into(),
             components,
+            program: None,
+        }
+    }
+
+    /// Build a document that carries a declarative program.
+    #[must_use]
+    pub fn from_program(
+        ui_id: impl Into<String>,
+        summary: impl Into<String>,
+        source: impl Into<String>,
+        fallback_text: impl Into<String>,
+    ) -> Self {
+        Self {
+            ui_id: ui_id.into(),
+            version: crate::request::DOCUMENT_VERSION + 1,
+            revision: 1,
+            summary: summary.into(),
+            components: Vec::new(),
+            program: Some(UiProgram {
+                lang_version: 1,
+                source: source.into(),
+                fallback_text: fallback_text.into(),
+            }),
         }
     }
 }
@@ -47,6 +88,11 @@ impl UiDocument {
 /// with what it displayed.
 #[must_use]
 pub fn plain_text(document: &UiDocument) -> String {
+    if let Some(program) = &document.program {
+        if !program.fallback_text.trim().is_empty() {
+            return program.fallback_text.clone();
+        }
+    }
     let mut lines = Vec::new();
     for component in &document.components {
         component_lines(component, &mut lines);

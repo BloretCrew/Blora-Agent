@@ -1659,6 +1659,7 @@ mod tests {
                 KnownPayload::UserInput(UserInput {
                     text: "hi".to_owned(),
                     attachments: Vec::new(),
+                    ui_context: None,
                 }),
             )
             .unwrap();

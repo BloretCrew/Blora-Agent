@@ -38,6 +38,9 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         .route("/blora-agent-watch.js", get(assets::blora_agent_watch_js))
         .route("/blora-agent.css", get(assets::blora_agent_css))
         .route("/blora-agent-watch.css", get(assets::blora_agent_watch_css))
+        .route("/blora-ui.js", get(assets::blora_ui_js))
+        .route("/blora-ui-charts.js", get(assets::blora_ui_charts_js))
+        .route("/blora-ui.css", get(assets::blora_ui_css))
         .route("/ba-right-panel.js", get(assets::ba_right_panel_js))
         .route("/ba-pty.js", get(assets::ba_pty_js))
         .route(

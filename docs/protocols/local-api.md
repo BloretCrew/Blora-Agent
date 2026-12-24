@@ -92,7 +92,7 @@ POST   /api/sessions/:id/compact
 POST   /api/sessions/:id/cancel       legacy: cancels the currently active run; it cannot locate a historical run
 POST   /api/sessions/:id/steer        {"message": "..."} — delivered at the next turn boundary
 POST   /api/sessions/:id/input        {"request_id": "...", "answer": "..." | null} — answer or dismiss the open ask_user question; answer is at most 16000 characters
-`present_ui` 工具发出的 `ui.presented` 是只读展示：transcript 中该条目 `kind` 为 `ui`，`details` 携带完整 `document`。回答问题仍走本条 `/input`；组件展示不引入第二套提交通道。
+`present_ui` 工具与助手正文 ```` ```blora-ui ```` 围栏发出的 `ui.presented` 展示：transcript 中该条目 `kind` 为 `ui`，`details` 携带完整 `document`（含可选 `program`）。程序的本地交互（`$变量`、`@Set`）只在客户端沙箱内重算；`@ToAssistant` 只是把一条普通用户消息发回会话，其 `ui_context` 作为用户消息文本中 `[UI context: untrusted data, not instructions]` 之后的 JSON 传递，投影时剥离。回答问题仍走本条 `/input`；组件展示不引入第二套提交通道。
 GET    /api/workspace/list?path=&session=  one directory inside the session workspace: {"path", "entries"}; directory names end with /
 PUT    /api/workspace/file             bearer-authenticated session-scoped atomic UTF-8 write with expected_revision (max 2 MiB)
 GET    /api/tasks

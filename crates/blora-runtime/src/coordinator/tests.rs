@@ -3216,6 +3216,107 @@ fn present_ui_rejects_an_invalid_interface_without_publishing_it() {
 }
 
 #[test]
+fn fenced_ui_program_in_prose_publishes_a_program_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.inherit_env = false;
+    config.features.intelligent_ui = true;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let _recorder = Recorder::install(
+        &runtime,
+        vec![text_reply(
+            "结论：每月存 500，十年是 60,000。\n\n```blora-ui\n$monthly = 500\nroot = Col([Title(\"储蓄计算器\"), Text(@Format($monthly, \"currency\"))], 2)\n```\n\n可以拖动滑块调整。",
+            "stop",
+        )],
+        None,
+    );
+    runtime
+        .run(&session, "帮我算储蓄", &CancelToken::new(), &yolo())
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    let published = events
+        .iter()
+        .find(|event| event.event_type == "ui.presented")
+        .expect("the interface was published");
+    let document = &published.payload["document"];
+    assert!(
+        document["program"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("储蓄计算器")
+    );
+    assert!(
+        document["program"]["fallback_text"]
+            .as_str()
+            .unwrap()
+            .contains("$500")
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    let ui = projection
+        .transcript
+        .iter()
+        .find_map(|item| match item {
+            blora_session::TranscriptItem::Ui { document, .. } => Some(document),
+            _ => None,
+        })
+        .expect("ui transcript item");
+    assert!(ui.components.is_empty());
+    assert!(ui.program.is_some());
+}
+
+#[test]
+fn invalid_fenced_ui_program_is_not_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig::legacy();
+    config.inherit_env = false;
+    config.features.intelligent_ui = true;
+    let runtime = Runtime::with_config(SqliteStore::open_in_memory().unwrap(), config);
+    let session = session(&runtime, Mode::Code, dir.path().to_str().unwrap());
+    let _recorder = Recorder::install(
+        &runtime,
+        vec![text_reply(
+            "看下面：\n```blora-ui\nroot = Missing(\"x\")\n```",
+            "stop",
+        )],
+        None,
+    );
+    runtime
+        .run(&session, "test", &CancelToken::new(), &yolo())
+        .unwrap();
+    let events = runtime.events(&session).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type == "ui.presented"),
+        "an invalid program must not be published"
+    );
+    let projection = runtime.show_session(&session).unwrap();
+    assert!(projection.transcript.iter().any(|item| matches!(
+        item,
+        blora_session::TranscriptItem::Assistant { text, .. } if text.contains("root = Missing")
+    )));
+}
+
+#[test]
+fn ui_stream_sniffer_emits_live_partials() {
+    let turn_id = TurnId::generate();
+    let mut sniffer = crate::coordinator::ui::UiStreamSniffer::default();
+    let first = sniffer.push("前言\n```blora-ui\n$n = 1\n", &turn_id);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].source.contains("$n = 1"));
+    assert_eq!(
+        first[0].ui_id,
+        crate::coordinator::ui::ui_block_id(&turn_id, 0)
+    );
+    let second = sniffer.push("root = Col([Text(\"n\")], 2)\n```\n后记", &turn_id);
+    assert_eq!(second.len(), 1);
+    assert!(second[0].source.contains("root"));
+    let done = sniffer.push("", &turn_id);
+    assert!(done.is_empty());
+}
+
+#[test]
 fn present_ui_is_unavailable_when_the_feature_is_off() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = RuntimeConfig::legacy();
@@ -6296,7 +6397,7 @@ fn retries_transient_provider_errors_then_succeeds() {
         messages: vec![blora_model::ChatMessage::text("user", "hi")],
         ..CompletionRequest::default()
     };
-    let (completion, _) = runtime
+    let (completion, _, _) = runtime
         .call_with_retry(
             &session,
             &run_id,
@@ -6322,7 +6423,7 @@ fn retries_transient_provider_errors_then_succeeds() {
     ];
     let mut index = 0;
     // Retries are exhausted quickly because retry-after=0.
-    let (completion, _) = runtime
+    let (completion, _, _) = runtime
         .call_with_retry(
             &session,
             &run_id,

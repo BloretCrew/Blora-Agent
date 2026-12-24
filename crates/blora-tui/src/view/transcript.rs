@@ -89,6 +89,9 @@ pub(super) struct RenderedTranscript {
     pub(super) marks: Vec<ToolSummaryMark>,
     pub(super) live_visible: bool,
     pub(super) assistant_blocks: Vec<AssistantBlock>,
+    /// Indices of transcript lines whose leading cell is a star spinner that
+    /// must be repainted every tick while an interface is streaming in.
+    pub(super) ui_spinner_lines: Vec<usize>,
 }
 
 fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
@@ -171,9 +174,20 @@ fn transcript_item_fingerprint(item: &TranscriptItem, seed: u64) -> u64 {
             status.hash(&mut hasher);
             event_id.hash(&mut hasher);
         }
-        TranscriptItem::Ui { event_id, .. } => {
+        TranscriptItem::Ui {
+            document,
+            event_id,
+            streaming,
+        } => {
             8u8.hash(&mut hasher);
             event_id.hash(&mut hasher);
+            streaming.hash(&mut hasher);
+            document.revision.hash(&mut hasher);
+            document
+                .program
+                .as_ref()
+                .map_or(0, |program| program.source.len())
+                .hash(&mut hasher);
         }
     }
     hasher.finish()
@@ -204,6 +218,7 @@ pub(crate) struct TranscriptCache {
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) marks: Vec<ToolSummaryMark>,
     pub(crate) live_visible: bool,
+    ui_spinner_lines: Vec<usize>,
     assistant_blocks: Vec<AssistantBlock>,
     reveal: RevealState,
     rebuilds: u64,
@@ -316,6 +331,7 @@ impl TranscriptCache {
             self.live_text.clear();
             self.live_key.clear();
         }
+        self.ui_spinner_lines = rendered.ui_spinner_lines;
         self.base_lines = std::mem::take(&mut lines);
         self.base_marks = std::mem::take(&mut marks);
         self.base_blocks = std::mem::take(&mut blocks);
@@ -488,6 +504,11 @@ impl TranscriptCache {
                     line_count,
                     model.scroll,
                     theme,
+                    if self.ui_spinner_lines.is_empty() {
+                        None
+                    } else {
+                        Some((&self.ui_spinner_lines[..], model.tick))
+                    },
                 );
                 render_transcript_scrollbar(frame, inner, line_count, model.scroll, theme);
                 return tool_summary_hit_rows(&self.marks, line_count, inner, model.scroll);
@@ -566,6 +587,7 @@ fn render_cached_transcript(
     total: usize,
     scroll: usize,
     theme: &Theme,
+    ui_spinners: Option<(&[usize], u64)>,
 ) {
     let height = inner.height as usize;
     let start = window_start(total, height, scroll);
@@ -580,6 +602,32 @@ fn render_cached_transcript(
         let area = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
         render_cached_line(area, buf, line, theme_style);
     }
+    if let Some((indices, tick)) = ui_spinners {
+        let mut symbol = [0u8; 4];
+        let symbol = spinner(tick).encode_utf8(&mut symbol);
+        for &line_index in indices {
+            if line_index < start || line_index >= visible_end {
+                continue;
+            }
+            let area = Rect::new(
+                inner.x,
+                inner.y + (line_index - start) as u16,
+                inner.width,
+                1,
+            );
+            for x in area.x..area.right() {
+                let is_spinner = buf
+                    .cell((x, area.y))
+                    .is_some_and(|cell| is_spinner_symbol(cell.symbol()));
+                if is_spinner {
+                    if let Some(cell) = buf.cell_mut((x, area.y)) {
+                        cell.set_symbol(symbol);
+                    }
+                    break;
+                }
+            }
+        }
+    }
     let shown_lines = visible_end.saturating_sub(start);
     if let Some(tick) = spinner_tick
         && shown_lines < height
@@ -592,6 +640,14 @@ fn render_cached_transcript(
             theme,
         );
     }
+}
+
+fn is_spinner_symbol(symbol: &str) -> bool {
+    symbol.chars().count() == 1
+        && symbol
+            .chars()
+            .next()
+            .is_some_and(|ch| crate::view::text_helpers::SPINNER_SEQUENCE.contains(&ch))
 }
 
 fn render_cached_line(area: Rect, buf: &mut Buffer, line: &Line<'static>, base_style: Style) {
@@ -1591,6 +1647,7 @@ fn imagine_lines(
         marks: Vec::new(),
         live_visible: false,
         assistant_blocks: Vec::new(),
+        ui_spinner_lines: Vec::new(),
     }
 }
 
@@ -1905,6 +1962,36 @@ fn push_recap_card(
     }
 }
 
+/// Text a terminal shows for a generated interface: the program's own
+/// plain-text rendering when there is one, else the document summary.
+fn ui_fallback_text(document: &blora_ui_protocol::UiDocument, streaming: bool) -> String {
+    if let Some(program) = &document.program {
+        let body = if program.fallback_text.trim().is_empty() {
+            blora_ui_lang::parse(&program.source)
+                .ok()
+                .and_then(|parsed| blora_ui_lang::fallback_text(&parsed).ok())
+                .unwrap_or_default()
+        } else {
+            program.fallback_text.clone()
+        };
+        if streaming && !body.trim().is_empty() {
+            return format!(
+                "{} {}",
+                crate::view::text_helpers::spinner(0),
+                crate::i18n::tr("ui.generating", "正在生成界面…")
+            );
+        }
+        if !body.trim().is_empty() {
+            return body;
+        }
+    }
+    blob_plain(document)
+}
+
+fn blob_plain(document: &blora_ui_protocol::UiDocument) -> String {
+    blora_ui_protocol::plain_text(document)
+}
+
 pub(super) fn transcript_lines(
     projection: &SessionProjection,
     search: Option<&str>,
@@ -1926,6 +2013,7 @@ pub(super) fn transcript_lines(
     let mut out = Vec::new();
     let mut marks = Vec::new();
     let mut assistant_blocks = Vec::new();
+    let mut ui_spinner_lines = Vec::new();
     let visible: Vec<(usize, &TranscriptItem)> = projection
         .transcript
         .iter()
@@ -2114,19 +2202,38 @@ pub(super) fn transcript_lines(
                     _ => {}
                 }
             }
-            TranscriptItem::Ui { document, event_id } => {
+            TranscriptItem::Ui {
+                document,
+                event_id,
+                streaming,
+            } => {
                 let start_line = out.len();
-                let text = blora_ui_protocol::plain_text(document);
-                push_block(
-                    &mut out,
-                    "Blora",
-                    theme.sage,
-                    &text,
-                    width,
-                    needle.as_deref(),
-                    message_roles,
-                    theme,
-                );
+                let text = ui_fallback_text(document, *streaming);
+                if *streaming {
+                    let line = Line::from(vec![
+                        Span::styled(
+                            format!("{} ", crate::view::text_helpers::spinner(0)),
+                            theme.rose_bold(),
+                        ),
+                        Span::styled(
+                            crate::i18n::tr("ui.generating", "正在生成界面…"),
+                            theme.mute(),
+                        ),
+                    ]);
+                    ui_spinner_lines.push(out.len());
+                    out.push(line);
+                } else {
+                    push_block(
+                        &mut out,
+                        "Blora",
+                        theme.sage,
+                        &text,
+                        width,
+                        needle.as_deref(),
+                        message_roles,
+                        theme,
+                    );
+                }
                 assistant_blocks.push(AssistantBlock {
                     start_line,
                     body_start_line: assistant_body_start_line(start_line, message_roles),
@@ -2213,6 +2320,7 @@ pub(super) fn transcript_lines(
         marks,
         live_visible,
         assistant_blocks,
+        ui_spinner_lines,
     }
 }
 
@@ -2325,7 +2433,11 @@ fn item_matches(item: &TranscriptItem, needle: Option<&str>) -> bool {
                     .as_deref()
                     .is_some_and(|text| text.to_ascii_lowercase().contains(needle))
         }
-        TranscriptItem::Ui { document, .. } => blora_ui_protocol::plain_text(document)
+        TranscriptItem::Ui {
+            document,
+            streaming,
+            ..
+        } => ui_fallback_text(document, *streaming)
             .to_ascii_lowercase()
             .contains(needle),
         TranscriptItem::Routing {

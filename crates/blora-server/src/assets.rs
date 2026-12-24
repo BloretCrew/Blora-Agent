@@ -14,6 +14,9 @@ const BLORA_AGENT_JS: &str = include_str!("../../../web/blora-agent.js");
 const BLORA_AGENT_WATCH_JS: &str = include_str!("../../../web/blora-agent-watch.js");
 const BLORA_AGENT_CSS: &str = include_str!("../../../web/blora-agent.css");
 const BLORA_AGENT_WATCH_CSS: &str = include_str!("../../../web/blora-agent-watch.css");
+const BLORA_UI_JS: &str = include_str!("../../../web/blora-ui.js");
+const BLORA_UI_CHARTS_JS: &str = include_str!("../../../web/blora-ui-charts.js");
+const BLORA_UI_CSS: &str = include_str!("../../../web/blora-ui.css");
 const BA_RIGHT_PANEL_JS: &str = include_str!("../../../web/ba-right-panel.js");
 const BA_PTY_JS: &str = include_str!("../../../web/ba-pty.js");
 const BLORA_LOCAL_ADAPTER_JS: &str = include_str!("../../../web/blora-local-adapter.js");
@@ -51,6 +54,18 @@ pub(super) async fn blora_agent_css(headers: HeaderMap) -> Response {
 
 pub(super) async fn blora_agent_watch_css(headers: HeaderMap) -> Response {
     css_with_headers(&headers, BLORA_AGENT_WATCH_CSS)
+}
+
+pub(super) async fn blora_ui_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BLORA_UI_JS)
+}
+
+pub(super) async fn blora_ui_charts_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BLORA_UI_CHARTS_JS)
+}
+
+pub(super) async fn blora_ui_css(headers: HeaderMap) -> Response {
+    css_with_headers(&headers, BLORA_UI_CSS)
 }
 
 pub(super) async fn ba_right_panel_js(headers: HeaderMap) -> Response {

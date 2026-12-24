@@ -71,6 +71,10 @@ pub struct CompileOptions {
     pub stable_prompt: Option<String>,
     /// Replace the `Mode: …` label in the context block.
     pub mode_label: Option<String>,
+    /// Extra system-context text appended to the context block (for optional
+    /// feature instructions such as the interface language). Stable for the
+    /// session so it never invalidates the shared prompt prefix.
+    pub extra_context: Option<String>,
 }
 
 impl Default for CompileOptions {
@@ -86,6 +90,7 @@ impl Default for CompileOptions {
             use_env_home: true,
             stable_prompt: None,
             mode_label: None,
+            extra_context: None,
         }
     }
 }
