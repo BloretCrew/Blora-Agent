@@ -30,12 +30,23 @@ root = Col([Title("标题"), Slider($n, 0, 10, 1, "数量")], 2)
 
 - 布局：`Col Row Box Grid Card Carousel Popover Divider Spacer`
 - 文本：`Title Text Caption Label Badge Link List ListItem Markdown Quote Code`
-- 输入：`Button Pressable Input TextArea Select SegmentedControl Slider Checkbox RadioGroup DatePicker Form Timer`
+- 输入：`Button Pressable Input TextArea Select SegmentedControl Slider Switch Checkbox RadioGroup DatePicker Form Timer`
 - 媒体/数据：`Image Icon Table Chart`
 - 互动：`Flashcard Celebration`
 - 绘图（仅 `Svg` 内）：`G Circle Ellipse Rect Line Path Polyline Polygon SvgText`
 
 颜色：`ink muted faint surface info success warning danger purple pink chart1..chart6`；圆角 `sm md lg xl full` 或 px；`gap/padding` 以 4px 为步长。
+
+## Web 晶液玻璃材质（BloraDesign3 / Liquid Glass）
+
+Intelligent UI 不使用独立的扁平皮肤，而是直接复用 Blora 2 原生控件与 Liquid Glass 材质：
+
+- 每个挂载根（`.bui-ui`）同时带有 `lg-scope`，因此落在 `.lg-page` 内或独立挂载时都命中 `web/liquid-glass.css` 的原生选择器：按钮 `.blora-button[data-variant]`（`solid→primary`、`soft→secondary`）、卡片 `.blora-card`（`--sheet-2` 纸面，18px 圆角）、标签 `.blora-tag[data-variant]`、下拉 `<blora-select>`（未注册时回退原生 `<select class="blora-input">`）、滑块 `.blora-slider__input`（`--blora-slider-fill`）、勾选 `.blora-checkbox` / `.blora-radio`、开关 `.blora-switch`、表格 `.blora-table-wrap` / `.blora-table`。
+- **控件层是玻璃，内容留在纸面**：普通卡片、表格、图表放在 `--sheet` / `--sheet-2` 纸面上；只有悬浮控制层才用玻璃——`Card(children, "soft")`、带背景或 `border=true` 的 `Box`、`Pressable`、弹层菜单使用 `bui-glass` / `--g-tint-menu` 材质（28px 外圆角、同心内圆角、`--g-depth` 软阴影、无描边发光）。
+- **边缘折射而非磨砂**：`web/blora-ui-glass.js` 调用 `public/js/liquid-optics.js`（`window.CrewRouterLiquidOptics`）为玻璃面板（`panel` 剖面）、菜单（`menu` 剖面）和分段控件水滴边缘（`rim` 剖面）生成 SVG `feDisplacementMap` 滤镜，写入 `--lens` 供 `backdrop-filter: var(--lens, var(--g-fallback))` 使用；不支持 `url(#…)` backdrop-filter 的浏览器自动回退到 `blur()`。
+- **选择即水滴**：`SegmentedControl` 与 `RadioGroup` 的 `pills` 变体渲染 `.blora-segmented` 轨道，选中项只有一颗水滴胶囊（`.bui-droplet` 用 `--selection-glass` 渐变 + `.bui-droplet-rim` 边缘光学折射层）以 `--glide` 弹簧曲线滑动，支持按住拖动切换分段；每次渲染后同步定位。
+- **开关拇指透镜**：`liquid-switch.js` 挂载在文档级作用域上，按住 `.blora-switch__track` 时把拇指变成带折射的水滴（`--switch-lens`）。`Switch($var, label)` 是新增的开关组件，输入组件同样遵循 `$variable` 双向绑定。
+- 相关脚本由 `blora-server` 内嵌并提供路由，且在 `/blora-ui.js` 之前加载：`/js/liquid-optics.js`、`/js/liquid-switch.js`、`/blora-ui-glass.js`（入口 `web/index.html`）。不加载完整 `liquid-glass.js` 主题挂载器，避免覆盖聊天页自身的壁纸与主题设置。
 
 ## 函数（注册表 `FUNCTIONS`）
 
@@ -55,7 +66,7 @@ root = Col([Title("标题"), Slider($n, 0, 10, 1, "数量")], 2)
 
 ```sh
 cargo test -p blora-ui-lang -p blora-ui-protocol -p blora-runtime -p blora-session -p blora-tui -p blora-server
-node --test web/blora-ui.test.js web/blora-ui-runtime.test.js
+node --test web/blora-ui.test.js web/blora-ui-runtime.test.js web/blora-ui-glass.test.js
 ```
 
 - `crates/blora-ui-lang/tests/vectors/semantics.json`：Rust 求值器与 Web 运行时共用的语义一致性向量（同一份 JSON 由两侧测试读取，防止两边语义漂移）。

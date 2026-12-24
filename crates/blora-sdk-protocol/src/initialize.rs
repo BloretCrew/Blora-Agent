@@ -76,6 +76,15 @@ pub(super) fn build_agent(
             *manual_input = question == "manual";
         }
     }
+    let intelligent_ui = params
+        .get("intelligentUi")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if intelligent_ui {
+        builder = builder.configure(|config| {
+            config.features.intelligent_ui = true;
+        });
+    }
     if let Some(tools) = params.get("hostTools").and_then(Value::as_array) {
         for remote in host_tools::parse_tools(tools, rpc.clone())? {
             builder = builder.tool(remote);

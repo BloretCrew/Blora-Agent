@@ -46,7 +46,8 @@
     <link rel="stylesheet" href="/blora-agent-watch.css" />
     <link rel="stylesheet" href="/blora-ui.css" />
   </head>
-  <body class="blora-page blora-scope">
+    <body class="blora-page blora-scope">
+    <div id="lg-wallpaper" class="lg-wallpaper" data-mode="theme" aria-hidden="true"><svg viewBox="0 0 1800 1200" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><rect width="1800" height="1200" fill="var(--wp-bg)"/><path d="M-180-100H1120C997 91 844 230 613 332L-180 686Z" fill="var(--wp-1)"/><path d="M-160 1200V884L514 545C835 384 1021 191 1120-100H1287C1207 255 1008 475 666 664L-160 1121Z" fill="var(--wp-2)"/><path d="M-160 1200V1121L666 664C998 480 1203 260 1287-100H1370C1310 272 1112 537 765 743L-20 1200Z" fill="var(--wp-3)"/><path d="M-160 1200H-20L765 743C1061 567 1246 347 1332 68C1283 398 1080 666 790 850L237 1200Z" fill="var(--wp-4)"/><path d="M237 1200 790 850C983 727 1138 566 1236 374C1170 601 1012 792 817 926L419 1200Z" fill="var(--wp-5)"/><path d="M1800 1200H885C1027 1098 1168 992 1311 909C1477 813 1644 774 1800 779Z" fill="var(--wp-6)"/></svg></div>
     <div id="toast-stack" class="ba-toast-stack" aria-live="polite"></div>
     <div class="app-container">
       <main class="main-content">
@@ -212,6 +213,12 @@
     <script src="/model-library-filter-bar.js"></script>
     <script src="/ba-pty.js"></script>
     <script src="/ba-right-panel.js"></script>
+    <!-- Liquid Glass material engine for Intelligent UI: edge-refraction lenses,
+         pressed-switch glass thumb lens, and the Intelligent UI lens driver.
+         Loaded before blora-ui.js so mounted interfaces get lenses immediately. -->
+    <script src="/js/liquid-optics.js"></script>
+    <script src="/js/liquid-switch.js"></script>
+    <script src="/blora-ui-glass.js"></script>
     <script src="/blora-ui.js"></script>
     <script src="/blora-ui-charts.js"></script>
     <script src="/blora-agent.js"></script>

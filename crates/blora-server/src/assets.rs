@@ -17,6 +17,9 @@ const BLORA_AGENT_WATCH_CSS: &str = include_str!("../../../web/blora-agent-watch
 const BLORA_UI_JS: &str = include_str!("../../../web/blora-ui.js");
 const BLORA_UI_CHARTS_JS: &str = include_str!("../../../web/blora-ui-charts.js");
 const BLORA_UI_CSS: &str = include_str!("../../../web/blora-ui.css");
+const BLORA_UI_GLASS_JS: &str = include_str!("../../../web/blora-ui-glass.js");
+const LIQUID_OPTICS_JS: &str = include_str!("../../../public/js/liquid-optics.js");
+const LIQUID_SWITCH_JS: &str = include_str!("../../../public/js/liquid-switch.js");
 const BA_RIGHT_PANEL_JS: &str = include_str!("../../../web/ba-right-panel.js");
 const BA_PTY_JS: &str = include_str!("../../../web/ba-pty.js");
 const BLORA_LOCAL_ADAPTER_JS: &str = include_str!("../../../web/blora-local-adapter.js");
@@ -66,6 +69,18 @@ pub(super) async fn blora_ui_charts_js(headers: HeaderMap) -> Response {
 
 pub(super) async fn blora_ui_css(headers: HeaderMap) -> Response {
     css_with_headers(&headers, BLORA_UI_CSS)
+}
+
+pub(super) async fn blora_ui_glass_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, BLORA_UI_GLASS_JS)
+}
+
+pub(super) async fn liquid_optics_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, LIQUID_OPTICS_JS)
+}
+
+pub(super) async fn liquid_switch_js(headers: HeaderMap) -> Response {
+    js_with_headers(&headers, LIQUID_SWITCH_JS)
 }
 
 pub(super) async fn ba_right_panel_js(headers: HeaderMap) -> Response {
@@ -298,10 +313,22 @@ mod tests {
         assert!(super::BLORA_UI_JS.contains("BloraUI"));
         assert!(super::BLORA_UI_CHARTS_JS.contains("BloraUICharts"));
         assert!(super::BLORA_UI_CSS.contains(".bui-ui"));
+        assert!(super::INDEX_HTML.contains("/blora-ui-glass.js"));
+        assert!(super::INDEX_HTML.contains("/js/liquid-optics.js"));
+        assert!(super::INDEX_HTML.contains("/js/liquid-switch.js"));
+        assert!(super::LIQUID_OPTICS_JS.contains("feDisplacementMap"));
+        assert!(super::LIQUID_SWITCH_JS.contains("crewrouter-liquid-switch"));
+        assert!(super::BLORA_UI_GLASS_JS.contains("CrewRouterLiquidOptics"));
+        assert!(super::INDEX_HTML.contains("id=\"lg-wallpaper\""));
+        assert!(super::LIQUID_GLASS_CSS.contains("--g-tint"));
+        assert!(super::BLORA_UI_CSS.contains("backdrop-filter: var(--lens"));
+
         // Script order: the UI runtime must load before the chat page.
         let ui = super::INDEX_HTML.find("/blora-ui.js").unwrap();
         let agent = super::INDEX_HTML.find("/blora-agent.js").unwrap();
         assert!(ui < agent);
+        let glass = super::INDEX_HTML.find("/blora-ui-glass.js").unwrap();
+        assert!(glass < agent);
     }
 
     #[test]

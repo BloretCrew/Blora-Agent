@@ -153,6 +153,11 @@
       "name": "flatten_field",
       "program": "rows = [{tags: [1, 2]}, {tags: [3]}]\nroot = Text(@Flatten(rows, \"tags\"), @Flatten([[1], [2, 3]]))",
       "expect_root": "Text([1,2,3],[1,2,3])"
+    },
+    {
+      "name": "switch_component",
+      "program": "$on = false\ns = Switch($on, \"离线模式\")\nroot = Col([s])",
+      "expect_root": "Col([Switch(false,\"离线模式\")])"
     }
   ],
   "invalid": [
@@ -223,6 +228,10 @@
     {
       "name": "set_first_not_var",
       "program": "$n = 1\nroot = Button(\"x\", @Set(n, 2))"
+    },
+    {
+      "name": "switch_needs_var",
+      "program": "root = Switch(true, \"x\")"
     }
   ]
 }

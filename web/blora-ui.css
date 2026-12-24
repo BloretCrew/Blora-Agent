@@ -186,3 +186,256 @@ textarea.bui-input { resize: vertical; min-height: 60px; }
 .bui-svg { max-width: 100%; height: auto; overflow: visible; }
 .bui-error { padding: 10px 12px; border-radius: var(--bui-radius-md); background: color-mix(in srgb, var(--bui-danger) 10%, transparent); color: var(--bui-danger); font-size: 13px; }
 .bui-ui--streaming { opacity: 0.96; }
+
+
+/* ---------------------------------------------------------------------------
+ * Liquid Glass skin (BloraDesign3-ARCHIVE/demos/01-liquid + liquid-glass.css).
+ * Text and data sit on --sheet paper; glass is only the control layer.
+ * Lens refraction (--lens, url(#feDisplacementMap)) is attached by
+ * web/blora-ui-glass.js; the CSS blur values below are the non-Chromium
+ * fallback, matching liquid-glass.css.
+ * ------------------------------------------------------------------------- */
+.bui-ui.lg-scope,
+.bui-ui {
+  --bui-sheet: var(--sheet, var(--chat-bg, #fff));
+  --bui-sheet-2: var(--sheet-2, var(--bui-panel));
+  --bui-glass-tint: var(--g-tint, rgb(255 255 255 / 30%));
+  --bui-glass-fallback: var(--g-fallback, blur(16px));
+  --bui-glass-depth: var(--g-depth, inset 0 1px 1px oklch(1 0 0 / 55%), inset 0 0 0 .5px oklch(1 0 0 / 30%));
+  --bui-glass-shadow: var(--shadow-win, 0 28px 56px -22px oklch(.28 .07 200 / 38%));
+  --bui-field-bg: var(--field, var(--bui-panel));
+  --bui-field-hover: var(--field-hover, var(--bui-panel));
+  --bui-accent: var(--accent, var(--bui-info));
+  --bui-accent-ink: var(--accent-ink, var(--bui-info));
+  --bui-on-accent: var(--on-accent, #fff);
+  --bui-spring: var(--spring, cubic-bezier(.3, 1.45, .55, 1));
+  --bui-glide: var(--glide, cubic-bezier(.3, 1.45, .55, 1));
+  --bui-ease-out: var(--ease-out, cubic-bezier(.2, .8, .2, 1));
+  color: var(--lg-fg, var(--text, var(--bui-ink)));
+  font-family: var(--lg-font, var(--font-sans, inherit));
+}
+:root:is(.dark, [data-theme="dark"], [data-blora-color-scheme="dark"]) .bui-ui {
+  --bui-sheet-2: var(--sheet-2, oklch(.25 .014 200 / 70%));
+}
+
+/* Glass surfaces (panels, soft cards, boxed groups, floating pills). */
+.bui-ui .bui-glass {
+  isolation: isolate;
+  border: 0;
+  background-color: var(--g-tint, oklch(.99 .006 var(--hue, 200) / 30%));
+  box-shadow: var(--g-depth, inset 0 1px 1px rgb(255 255 255 / 55%)), var(--shadow-win, 0 28px 56px -22px rgb(40 50 70 / 38%));
+  -webkit-backdrop-filter: var(--lens, var(--g-fallback, blur(16px)));
+  backdrop-filter: var(--lens, var(--g-fallback, blur(16px)));
+  border-radius: var(--lg-radius-panel, 28px);
+}
+.bui-ui .bui-card.blora-card {
+  padding: 16px 18px;
+  font-size: 14px;
+}
+.bui-ui .bui-card--soft.bui-glass {
+  background: var(--g-tint, oklch(.99 .006 var(--hue, 200) / 30%));
+  border: 0;
+  border-radius: var(--lg-radius-panel, 24px);
+}
+.bui-ui .bui-card:not(.bui-card--soft) {
+  background: var(--sheet-2, var(--bui-sheet));
+  border: 0;
+  border-radius: var(--lg-radius-card, 18px);
+  box-shadow: inset 0 0 0 .5px var(--line-strong, var(--bui-line));
+}
+.bui-ui .bui-carousel__item.bui-card.bui-glass { padding: 14px; }
+
+/* The UI canvas carries a faint wash of the liquid wallpaper palette so glass
+   controls refract tonal bands rather than a single flat paper color. Text and
+   cards still sit on opaque --sheet / --sheet-2 paper above it. */
+.bui-ui.lg-scope {
+  padding: 10px 12px;
+  border-radius: var(--lg-radius-panel, 28px);
+  background: linear-gradient(135deg,
+    color-mix(in oklch, var(--wp-1, var(--sheet)) 32%, transparent) 0%,
+    color-mix(in oklch, var(--wp-6, var(--sheet)) 30%, transparent) 48%,
+    color-mix(in oklch, var(--wp-2, var(--sheet)) 34%, transparent) 100%);
+}
+
+/* Buttons: liquid-glass.css supplies capsule variants inside .lg-scope.
+   Beat legacy .bui-button--* rules (1px border, 9px radius, ink fill). */
+.bui-ui .bui-button.blora-button,
+.bui-ui .bui-button.blora-button:hover { border-width: 0; border-color: transparent; border-radius: var(--lg-radius-pill, 999px); }
+.bui-ui .bui-button.blora-button { background: var(--blora-button-bg, var(--field)); color: var(--blora-button-fg, var(--lg-fg)); }
+.bui-ui .bui-button__icon { display: inline-flex; }
+.bui-ui .bui-button__icon svg { width: 15px; height: 15px; display: block; }
+.bui-ui .bui-pressable.blora-card { cursor: pointer; font: inherit; color: inherit; text-align: left; transition: box-shadow .25s var(--bui-ease-out), scale .32s var(--bui-spring); }
+.bui-ui .bui-pressable.blora-card:active { scale: .985; }
+
+/* Tinted badges (Apple tinted capsule, same colors as liquid-glass.css). */
+.bui-ui .bui-badge.blora-tag { border: 0; box-shadow: none; padding: 0.24em 0.72em; }
+.bui-ui .bui-badge.blora-tag.bui-badge--neutral { background: var(--lg-chip-bg); color: var(--lg-fg-secondary); }
+.bui-ui .bui-badge.blora-tag.bui-badge--primary,
+.bui-ui .bui-badge.blora-tag.bui-badge--info { background: var(--lg-accent-tint); color: var(--lg-accent-ink); }
+.bui-ui .bui-badge.blora-tag.bui-badge--success { background: color-mix(in srgb, var(--lg-green, #16a34a) 16%, transparent); color: var(--lg-green-ink, var(--bui-success)); }
+.bui-ui .bui-badge.blora-tag.bui-badge--warning { background: color-mix(in srgb, var(--lg-orange, #ea580c) 16%, transparent); color: var(--lg-orange-ink, var(--bui-warning)); }
+.bui-ui .bui-badge.blora-tag.bui-badge--danger { background: color-mix(in srgb, var(--lg-red, #dc2626) 14%, transparent); color: var(--lg-red-ink, var(--bui-danger)); }
+.bui-ui .bui-badge--purple { background: color-mix(in srgb, #a855f7 15%, transparent); color: var(--lg-purple, #7e22ce); }
+.bui-ui .bui-badge--pink { background: color-mix(in srgb, #ec4899 15%, transparent); color: var(--lg-pink, #be185d); }
+
+/* Inputs and fields (glass-control recipes when liquid-glass.css is present). */
+.bui-ui .blora-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.bui-ui .blora-field .blora-field__label { font-size: 12.5px; font-weight: 500; color: var(--text-2, var(--bui-muted)); }
+.bui-ui .blora-field > .blora-input { width: 100%; box-sizing: border-box; min-height: 34px; }
+.bui-ui .bui-input.blora-input {
+  border: 0;
+  border-radius: var(--lg-radius-field, 12px);
+  min-height: 38px;
+  padding: 8px 13px;
+}
+.bui-ui .bui-input.blora-input:focus { outline: 0; }
+.bui-ui textarea.blora-input { padding: 10px 13px; line-height: 1.5; resize: vertical; }
+.bui-ui blora-select { display: block; width: 100%; }
+
+/* Segmented control: recessed rail + one glass droplet with optical rim. */
+.bui-ui .blora-segmented.bui-segmented {
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: stretch;
+  gap: 0;
+  padding: 3px;
+  border: 0;
+  border-radius: 999px;
+  background: oklch(.3 .04 var(--hue, 200) / .07);
+  box-shadow: inset 0 1px 2px oklch(.3 .04 var(--hue, 200) / .08);
+  max-width: 100%;
+}
+.bui-ui.bui-ui .bui-segmented--block { display: flex; width: 100%; }
+.bui-ui .bui-segmented--block .bui-segment { flex: 1 1 0; justify-content: center; }
+:root:is(.dark, [data-theme="dark"], [data-blora-color-scheme="dark"]) .bui-ui .blora-segmented.bui-segmented {
+  background: oklch(0 0 0 / 25%);
+}
+.bui-ui .blora-segmented.bui-segmented .blora-segmented__item.bui-segment {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--text-2, var(--bui-muted));
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color .2s var(--bui-ease-out);
+}
+.bui-ui .blora-segmented.bui-segmented .blora-segmented__item.bui-segment[aria-checked="true"],
+.bui-ui .blora-segmented.bui-segmented .bui-segment--active {
+  color: var(--text, var(--bui-ink));
+  font-weight: 600;
+  background: none;
+  box-shadow: none;
+}
+.bui-ui .bui-droplet,
+.bui-ui .bui-droplet-rim {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 999px;
+  pointer-events: none;
+  opacity: 0;
+  transition: translate .45s var(--bui-glide, cubic-bezier(.3, 1.45, .55, 1)),
+              width .45s var(--bui-glide, cubic-bezier(.3, 1.45, .55, 1)),
+              height .45s var(--bui-glide, cubic-bezier(.3, 1.45, .55, 1)),
+              scale .28s var(--bui-spring), opacity .2s var(--bui-ease-out);
+}
+.bui-ui .bui-droplet {
+  z-index: 1;
+  background: var(--selection-glass, linear-gradient(180deg, oklch(1 0 0 / 71%), oklch(.99 .004 var(--hue, 200) / 53%)));
+  box-shadow: var(--selection-glass-shadow, inset 0 1px 1.5px -.5px #fff, 0 1px 2px oklch(.3 .06 200 / 8%), 0 4px 12px -5px oklch(.3 .06 200 / 20%));
+}
+.bui-ui .bui-droplet-rim {
+  z-index: 3;
+  background: transparent;
+  -webkit-backdrop-filter: var(--lens, none);
+  backdrop-filter: var(--lens, none);
+}
+.bui-ui .bui-droplet-drag .bui-droplet,
+.bui-ui .bui-droplet-drag .bui-droplet-rim {
+  transition-property: scale;
+  transition-duration: .12s;
+}
+:root[data-reduce-motion="true"] .bui-ui :is(.bui-droplet, .bui-droplet-rim) { transition: none; }
+
+/* Slider: label + value header above the liquid-glass range track. */
+.bui-ui .bui-slider { gap: 8px; }
+.bui-ui .bui-slider__head { display: flex; justify-content: space-between; align-items: baseline; }
+.bui-ui .bui-slider__value { font-weight: 600; font-variant-numeric: tabular-nums; font-size: 13.5px; color: var(--lg-fg, var(--text, var(--bui-ink))); }
+.bui-ui .blora-slider .blora-slider__value { display: none; }
+
+/* Checkbox & Radio: liquid-glass styles .blora-checkbox / .blora-radio inside .lg-scope. */
+.bui-ui .blora-checkbox.bui-checkbox { display: inline-flex; align-items: center; gap: 9px; font-size: 13.5px; }
+.bui-ui .blora-radio.bui-radio__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 13px;
+  border-radius: 14px;
+  background: var(--sheet-2, transparent);
+  box-shadow: inset 0 0 0 .5px var(--line, var(--bui-line));
+  cursor: pointer;
+  transition: background .15s, scale .3s var(--bui-spring);
+}
+.bui-ui .blora-radio.bui-radio__item.bui-radio__item--active {
+  background: var(--accent-soft, color-mix(in srgb, var(--bui-accent) 12%, transparent));
+  box-shadow: none;
+}
+.bui-ui .bui-radio--list .blora-radio.bui-radio__item { box-shadow: none; background: transparent; padding: 6px 2px; }
+.bui-ui .bui-radio--list .blora-radio.bui-radio__item.bui-radio__item--active { background: transparent; }
+.bui-ui .bui-radio__body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.bui-ui .bui-radio__title { font-size: 13.5px; font-weight: 500; color: var(--lg-fg, var(--text, var(--bui-ink))); }
+
+/* Form fieldset and datepicker. */
+.bui-ui form.blora-fieldset.bui-form { border: 0; padding: 14px 16px; border-radius: 18px; background: var(--hover, var(--bui-panel)); }
+.bui-ui .blora-datepicker { position: relative; display: block; }
+
+/* Tables and charts sit on calm sheet paper. */
+.bui-ui .blora-table-wrap.bui-table-wrap { border-radius: 18px; }
+.bui-ui .bui-chart-host { padding: 12px 14px 8px; }
+.bui-ui .bui-chart-host .bui-chart { padding: 4px 0 0; }
+
+/* Liquid popover: glass trigger + glass floating panel with edge lens. */
+.bui-ui .bui-popover { position: relative; display: inline-block; }
+.bui-ui .bui-popover__panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: var(--blora-z-dropdown, 1000);
+  display: none;
+  min-width: 200px;
+  max-width: min(320px, calc(100vw - 32px));
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 18px;
+  background: var(--g-tint-menu, oklch(.99 .005 var(--hue, 200) / 58%));
+  box-shadow: var(--g-depth, inset 0 1px 1px rgb(255 255 255 / 55%)), var(--shadow-float, 0 22px 44px -16px rgb(0 0 0 / 28%));
+  -webkit-backdrop-filter: var(--lens, var(--g-fallback-menu, blur(18px)));
+  backdrop-filter: var(--lens, var(--g-fallback-menu, blur(18px)));
+  color: var(--lg-fg, var(--text, var(--bui-ink)));
+}
+.bui-ui .bui-popover[open] .bui-popover__panel { display: block; }
+
+/* Close popovers when clicking outside. */
+.bui-flashcard { border: 0; }
+.bui-flashcard.blora-card { border-radius: 18px; background: var(--sheet-2, var(--bui-sheet)); box-shadow: inset 0 0 0 .5px var(--line-strong, var(--bui-line)); }
+
+/* Assistant bubbles hosting an Intelligent UI keep text on calm translucent
+   paper (backdrop blur) while letting the liquid wallpaper bands show through
+   behind glass panels and droplets so refraction is visibly optical. */
+.bui-host { margin: 8px 0; }
+.bui-host .bui-ui { margin: 0; }
+.lg-page .ba-bubble:has(.bui-host) {
+  background: color-mix(in oklch, var(--sheet, var(--lg-surface)) 58%, transparent);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}

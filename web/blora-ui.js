@@ -37,7 +37,7 @@
     Quote: [1, 2], Code: [1, 2],
     Button: [2, 5], Pressable: [2, 2], Input: [1, 4], TextArea: [1, 4],
     Select: [2, 4], SegmentedControl: [2, 3], Slider: [3, 7],
-    Checkbox: [2, 3], RadioGroup: [2, 4], DatePicker: [1, 4], Form: [1, 1],
+    Switch: [2, 2], Checkbox: [2, 3], RadioGroup: [2, 4], DatePicker: [1, 4], Form: [1, 1],
     Timer: [1, 2],
     Image: [2, 5], Icon: [1, 3], Table: [2, 3], Chart: [2, 7],
     Flashcard: [2, 3], Celebration: [1, 1],
@@ -75,7 +75,7 @@
   };
   const INPUT_COMPONENTS = new Set([
     'Input', 'TextArea', 'Select', 'SegmentedControl', 'Slider', 'Checkbox',
-    'RadioGroup', 'DatePicker', 'Timer',
+    'RadioGroup', 'DatePicker', 'Timer', 'Switch',
   ]);
   const DRAWING_COMPONENTS = new Set([
     'G', 'Circle', 'Ellipse', 'Rect', 'Line', 'Path', 'Polyline', 'Polygon', 'SvgText',
@@ -1222,6 +1222,205 @@
     }
     return node;
   }
+
+  // Bind a listener once per element; reconciliation swaps the handler so
+  // closures never read stale DOM nodes after an in-place re-render.
+  function listen(node, type, fn) {
+    if (!node._buiHandlers) node._buiHandlers = {};
+    if (!node._buiBound) node._buiBound = {};
+    node._buiHandlers[type] = fn;
+    if (!node._buiBound[type]) {
+      node._buiBound[type] = true;
+      node.addEventListener(type, (event) => {
+        const h = node._buiHandlers && node._buiHandlers[type];
+        const current = (event && event.currentTarget) || (event && event.target) || node;
+        if (h) h(current, event);
+      });
+    }
+  }
+
+  function nodeChildren(node) {
+    const list = node.childNodes || node.children || [];
+    return Array.prototype.slice.call(list);
+  }
+  function isTextNode(node) {
+    return !!node && (node.nodeType === 3 || node.tagName === '#text' || node.nodeName === '#text');
+  }
+  function nodeKey(node) {
+    if (isTextNode(node)) return '\u0000text';
+    const path = node.dataset && node.dataset.uiPath;
+    if (path) return 'p:' + path;
+    return 't:' + (node.tagName || node.nodeName || '');
+  }
+  function syncAttributes(oldNode, newNode) {
+    const keepOpen = oldNode.hasAttribute && oldNode.hasAttribute('open');
+    const newAttrs = newNode.attributes;
+    if (newAttrs && typeof newAttrs.length === 'number') {
+      for (let i = 0; i < newAttrs.length; i += 1) {
+        const a = newAttrs[i];
+        oldNode.setAttribute(a.name, a.value);
+      }
+      if (oldNode.attributes) {
+        for (let i = oldNode.attributes.length - 1; i >= 0; i -= 1) {
+          const name = oldNode.attributes[i].name;
+          if (!newNode.hasAttribute(name) && name !== 'open') oldNode.removeAttribute(name);
+        }
+      }
+    } else {
+      const oldAttrs = oldNode.attrs || {};
+      for (const name of Object.keys(oldAttrs)) {
+        if (name === 'open') continue;
+        if (!newNode.hasAttribute(name)) oldNode.removeAttribute(name);
+      }
+      const freshAttrs = newNode.attrs || {};
+      for (const name of Object.keys(freshAttrs)) {
+        const v = freshAttrs[name];
+        if (oldAttrs[name] !== v) oldNode.setAttribute(name, v);
+      }
+    }
+    if (oldNode.dataset && newNode.dataset) {
+      for (const k of Object.keys(oldNode.dataset)) {
+        if (!(k in newNode.dataset)) delete oldNode.dataset[k];
+      }
+      for (const k of Object.keys(newNode.dataset)) {
+        if (oldNode.dataset[k] !== newNode.dataset[k]) oldNode.dataset[k] = newNode.dataset[k];
+      }
+    }
+    // Local UI state survives re-renders (open popovers, flipped flashcards).
+    if (keepOpen && oldNode.classList && oldNode.classList.contains('bui-popover')) {
+      oldNode.setAttribute('open', '');
+      const panel = oldNode.querySelector ? oldNode.querySelector('.bui-popover__panel') : null;
+      if (panel) panel.setAttribute('data-open', '');
+      const trigger = oldNode.querySelector ? oldNode.querySelector('.bui-popover__trigger') : null;
+      if (trigger) trigger.setAttribute('aria-expanded', 'true');
+    }
+    if (oldNode.classList && oldNode.classList.contains('bui-flashcard') && oldNode._buiFlipped) {
+      oldNode.classList.add('bui-flashcard--flipped');
+    }
+    if (oldNode.tagName === 'blora-select') {
+      // handled below
+    } else if ('value' in oldNode && 'value' in newNode) {
+      const focused = document.activeElement === oldNode;
+      if (!focused || oldNode.type === 'range' || oldNode.type === 'radio' || oldNode.type === 'checkbox') {
+        if (oldNode.value !== newNode.value) oldNode.value = newNode.value;
+      }
+    } else if (oldNode.tagName === 'blora-select' && newNode.value !== undefined && oldNode.value !== newNode.value && document.activeElement !== oldNode) {
+      try { oldNode.value = newNode.value; } catch (_) { /* custom element may not expose value yet */ }
+    }
+    if ('checked' in oldNode && 'checked' in newNode) oldNode.checked = newNode.checked;
+    if ('disabled' in oldNode && 'disabled' in newNode) oldNode.disabled = newNode.disabled;
+  }
+
+  function syncStyle(oldNode, newNode) {
+    if (!oldNode.style || !newNode.style) return;
+    // Droplet position/size/opacity belong exclusively to BloraUIGlass.positionDrop
+    // so its CSS spring transition never sees an intermediate reset.
+    if (oldNode.classList && (oldNode.classList.contains('bui-droplet') || oldNode.classList.contains('bui-droplet-rim'))) return;
+    const wanted = new Map();
+    const read = (style) => {
+      const out = new Map();
+      if (typeof style.length === 'number' && typeof style.item === 'function') {
+        for (let i = 0; i < style.length; i += 1) {
+          const k = style[i];
+          out.set(k, style.getPropertyValue(k));
+        }
+      } else if (style._p && typeof style._p === 'object') {
+        for (const k of Object.keys(style._p)) out.set(k, style._p[k]);
+      } else {
+        for (const k of Object.keys(style)) {
+          if (typeof style[k] === 'string') out.set(k, style[k]);
+        }
+      }
+      return out;
+    };
+    const fresh = read(newNode.style);
+    for (const [k, v] of fresh) wanted.set(k, v);
+    const current = read(oldNode.style);
+    for (const k of current.keys()) {
+      if (k === '--lens' || k === '--switch-lens') continue;
+      if (!wanted.has(k)) oldNode.style.removeProperty(k);
+    }
+    for (const [k, v] of wanted) {
+      if (current.get(k) !== v) oldNode.style.setProperty(k, v);
+    }
+    // Properties assigned directly as expando props (e.g. node.style.width).
+    for (const k of Object.keys(newNode.style)) {
+      if (typeof newNode.style[k] === 'string' && k !== '_p') oldNode.style[k] = newNode.style[k];
+    }
+    for (const k of Object.keys(oldNode.style)) {
+      if (k === '--lens' || k === '--switch-lens' || k === '_p') continue;
+      if (typeof oldNode.style[k] === 'string' && !(k in newNode.style)) delete oldNode.style[k];
+    }
+  }
+
+  function reconcileNode(oldNode, newNode) {
+    if (isTextNode(oldNode) || isTextNode(newNode)) {
+      const text = newNode.nodeValue !== undefined ? newNode.nodeValue : (newNode._text !== undefined ? newNode._text : newNode.textContent);
+      if ('nodeValue' in oldNode && oldNode.nodeType === 3) oldNode.nodeValue = text;
+      else if (isTextNode(oldNode)) oldNode._text = String(text);
+      return oldNode;
+    }
+    if (oldNode.tagName !== newNode.tagName || oldNode.namespaceURI !== newNode.namespaceURI) {
+      const parent = oldNode.parentNode;
+      if (parent) {
+        if (parent.insertBefore && parent.removeChild) {
+          const siblings = nodeChildren(parent);
+          const idx = siblings.indexOf(oldNode);
+          parent.insertBefore(newNode, siblings[idx + 1] || null);
+          parent.removeChild(oldNode);
+        } else if (parent.replaceChildren) {
+          parent.replaceChildren(...nodeChildren(parent).map((n) => (n === oldNode ? newNode : n)));
+        }
+      }
+      return newNode;
+    }
+    syncAttributes(oldNode, newNode);
+    syncStyle(oldNode, newNode);
+    const freshKids = nodeChildren(newNode);
+    if (freshKids.length === 0) {
+      // Leaf node: set text directly without touching event handlers.
+      for (const kid of nodeChildren(oldNode)) {
+        if (oldNode.removeChild) oldNode.removeChild(kid);
+      }
+      oldNode.textContent = newNode.textContent;
+      return oldNode;
+    }
+    reconcileChildren(oldNode, freshKids);
+    return oldNode;
+  }
+
+  function reconcileChildren(parent, freshKids) {
+    const oldKids = nodeChildren(parent);
+    const byKey = new Map();
+    for (const kid of oldKids) {
+      const key = nodeKey(kid);
+      if (!byKey.has(key)) byKey.set(key, []);
+      byKey.get(key).push(kid);
+    }
+    const keep = new Set();
+    const ordered = freshKids.map((fresh) => {
+      const pool = byKey.get(nodeKey(fresh));
+      let match = null;
+      if (pool && pool.length) match = pool.shift();
+      const result = match ? reconcileNode(match, fresh) : fresh;
+      keep.add(result);
+      return result;
+    });
+    for (const kid of oldKids) {
+      if (!keep.has(kid) && parent.removeChild) parent.removeChild(kid);
+    }
+    if (typeof parent.insertBefore === 'function') {
+      for (let i = 0; i < ordered.length; i += 1) {
+        const child = ordered[i];
+        if (nodeChildren(parent)[i] === child) continue;
+        const others = nodeChildren(parent).filter((n) => n !== child);
+        if (i < others.length) parent.insertBefore(child, others[i]);
+        else parent.appendChild(child);
+      }
+    } else {
+      parent.replaceChildren(...ordered);
+    }
+  }
   function colorValue(c) {
     if (c === null || c === undefined || c === '') return null;
     const text = String(c);
@@ -1331,13 +1530,15 @@
         return node;
       }
       case 'Box': {
-        const node = wrap('div', 'bui-box');
+        const isGlass = args[4] !== undefined && args[4] !== null || args[6] === true;
+        const node = wrap('div', 'bui-box' + (isGlass ? ' bui-glass' : ''));
         const dir = args[1] === 'row' ? 'row' : 'col';
         node.classList.add(dir === 'row' ? 'bui-row' : 'bui-col');
         if (typeof args[2] === 'number') node.style.gap = gapValue(args[2]);
         if (typeof args[3] === 'number') node.style.padding = gapValue(args[3]);
         const bg = colorValue(args[4]);
-        if (bg) { node.style.background = bg; node.classList.add('bui-box--tint'); }
+        if (bg && isGlass) { node.style.setProperty('--bui-glass-tint', bg); node.style.background = 'color-mix(in srgb, ' + bg + ' 10%, var(--g-tint))'; }
+        else if (bg) { node.style.background = bg; node.classList.add('bui-box--tint'); }
         if (args[5] !== undefined && args[5] !== null) node.style.borderRadius = radiusValue(args[5]);
         if (args[6] === true) node.classList.add('bui-border');
         const w = sizeValue(args[7]); if (w) node.style.width = w;
@@ -1359,7 +1560,9 @@
         return node;
       }
       case 'Card': {
-        const node = wrap('div', 'bui-card' + (args[1] === 'soft' ? ' bui-card--soft' : ''));
+        const glass = args[1] === 'soft';
+        const node = wrap('div', 'blora-card bui-card' + (glass ? ' bui-card--soft bui-glass' : ''));
+        if (!glass) node.setAttribute('data-variant', 'flat');
         if (typeof args[2] === 'number') node.style.gap = gapValue(args[2]);
         if (typeof args[3] === 'number') node.style.padding = gapValue(args[3]);
         appendChildren(node, args[0], rt);
@@ -1371,18 +1574,41 @@
         if (typeof args[2] === 'number') node.style.gap = gapValue(args[2]);
         if (Array.isArray(args[0])) for (const child of args[0]) {
           const slot = el('div', 'bui-carousel__item');
+          if (!isNode(child) || child.__node !== 'Card') slot.classList.add('blora-card', 'bui-card', 'bui-glass');
           appendChildren(slot, child, rt);
           node.appendChild(slot);
         }
         return node;
       }
       case 'Popover': {
-        const node = wrap('details', 'bui-popover');
-        const summary = el('summary', 'bui-popover__trigger');
-        renderInline(summary, args[0], rt);
-        const content = el('div', 'bui-popover__content');
-        appendChildren(content, args[1], rt);
-        node.appendChild(summary); node.appendChild(content);
+        const node = wrap('div', 'blora-popover bui-popover');
+        const trigger = el('button', 'blora-button blora-popover__trigger bui-popover__trigger', { type: 'button', 'aria-expanded': 'false' });
+        trigger.dataset.variant = 'outline';
+        renderInline(trigger, args[0], rt);
+        const content = el('div', 'bui-popover__panel blora-popover__panel');
+        content.setAttribute('data-bui-glass-menu', '');
+        const body = el('div', 'bui-popover__content');
+        appendChildren(body, args[1], rt);
+        content.appendChild(body);
+        listen(trigger, 'click', (self, event) => {
+          event.preventDefault();
+          if (event.stopPropagation) event.stopPropagation();
+          const host = self.closest ? (self.closest('.bui-popover') || node) : node;
+          const panel = host.querySelector ? (host.querySelector('.bui-popover__panel') || content) : content;
+          const open = host.hasAttribute('open');
+          if (open) {
+            host.removeAttribute('open');
+            panel.removeAttribute('data-open');
+            self.setAttribute('aria-expanded', 'false');
+          } else {
+            host.setAttribute('open', '');
+            panel.setAttribute('data-open', '');
+            self.setAttribute('aria-expanded', 'true');
+          }
+          const glass = global.BloraUIGlass || (typeof globalThis !== 'undefined' && globalThis.BloraUIGlass);
+          if (glass && glass.scheduleScan) glass.scheduleScan(host);
+        });
+        node.appendChild(trigger); node.appendChild(content);
         return node;
       }
       case 'Divider': return wrap('hr', 'bui-divider');
@@ -1412,8 +1638,17 @@
       }
       case 'Label': { const node = wrap('div', 'bui-label'); renderInline(node, args[0], rt); return node; }
       case 'Badge': {
-        const node = wrap('span', 'bui-badge bui-badge--' + (typeof args[1] === 'string' ? args[1] : 'neutral'));
-        node.textContent = display(args[0]);
+        const color = typeof args[1] === 'string' ? args[1] : 'neutral';
+        const variant = color === 'purple' || color === 'pink' ? 'primary' : color;
+        const node = wrap('span', 'blora-tag blora-badge bui-badge bui-badge--' + color, { 'data-variant': variant });
+        if (args[2]) {
+          const ic = wrap('span', 'bui-icon bui-icon--sm');
+          ic.appendChild(iconSvg(display(args[2])));
+          node.appendChild(ic);
+        }
+        const label = el('span', 'bui-badge__text');
+        label.textContent = display(args[0]);
+        node.appendChild(label);
         return node;
       }
       case 'Link': {
@@ -1463,43 +1698,54 @@
         const node = wrap('div', 'bui-code');
         const pre = el('pre'); const code = el('code'); code.textContent = display(args[0]); pre.appendChild(code);
         node.appendChild(pre);
-        const copy = el('button', 'bui-code__copy', { type: 'button' });
+        const copy = el('button', 'blora-button bui-code__copy', { type: 'button', 'data-variant': 'ghost', 'data-size': 'sm' });
         copy.textContent = '复制';
-        copy.addEventListener('click', () => { if (rt) rt.copy(display(args[0])); });
+        copy._buiText = display(args[0]);
+        listen(copy, 'click', (self) => { if (rt) rt.copy(self._buiText || display(args[0])); });
         node.appendChild(copy);
         return node;
       }
       case 'Button': {
-        const variant = typeof args[2] === 'string' ? args[2] : 'solid';
-        const node = wrap('button', 'bui-button bui-button--' + variant, { type: 'button' });
+        const rawVariant = typeof args[2] === 'string' ? args[2] : 'solid';
+        const variant = rawVariant === 'solid' ? 'primary' : (rawVariant === 'soft' ? 'secondary' : rawVariant);
+        const node = wrap('button', 'blora-button bui-button bui-button--' + rawVariant, { type: 'button', 'data-variant': variant });
         if (args[3] === true) node.disabled = true;
-        node.textContent = display(args[0]);
-        if (rt && rt.isAssistantSent && rt.isAssistantSent(actionSteps(args[1]))) node.disabled = true;
-        node.addEventListener('click', (event) => {
+        if (args[4]) {
+          const ic = el('span', 'bui-button__icon');
+          ic.appendChild(iconSvg(display(args[4])));
+          node.appendChild(ic);
+        }
+        const label = el('span', 'bui-button__label');
+        label.textContent = display(args[0]);
+        node.appendChild(label);
+        node._buiAction = actionSteps(args[1]);
+        if (rt && rt.isAssistantSent && rt.isAssistantSent(node._buiAction)) node.disabled = true;
+        listen(node, 'click', (self, event) => {
           event.preventDefault();
-          if (node.disabled) return;
-          if (rt) rt.dispatch(actionSteps(args[1]), node);
+          if (self.disabled) return;
+          if (rt) rt.dispatch(self._buiAction || actionSteps(args[1]), self);
         });
         return node;
       }
       case 'Pressable': {
-        const node = wrap('button', 'bui-pressable', { type: 'button' });
+        const node = wrap('button', 'blora-card bui-pressable bui-glass', { type: 'button' });
         appendChildren(node, args[0], rt);
-        if (rt && rt.isAssistantSent && rt.isAssistantSent(actionSteps(args[1]))) node.disabled = true;
-        node.addEventListener('click', (event) => { event.preventDefault(); if (node.disabled) return; if (rt) rt.dispatch(actionSteps(args[1]), node); });
+        node._buiAction = actionSteps(args[1]);
+        if (rt && rt.isAssistantSent && rt.isAssistantSent(node._buiAction)) node.disabled = true;
+        listen(node, 'click', (self, event) => { event.preventDefault(); if (self.disabled) return; if (rt) rt.dispatch(self._buiAction || actionSteps(args[1]), self); });
         return node;
       }
       case 'Form': {
-        const node = wrap('form', 'bui-form');
-        node.addEventListener('submit', (event) => event.preventDefault());
+        const node = wrap('form', 'blora-fieldset bui-form');
+        listen(node, 'submit', (event) => event.preventDefault());
         appendChildren(node, args[0], rt);
         return node;
       }
       case 'Input': case 'TextArea': case 'DatePicker': {
-        const field = wrap('label', 'bui-field');
-        if (args[1]) { const label = el('span', 'bui-label'); label.textContent = display(args[1]); field.appendChild(label); }
+        const field = wrap('label', 'blora-field bui-field');
+        if (args[1]) { const label = el('span', 'blora-field__label bui-label'); label.textContent = display(args[1]); field.appendChild(label); }
         const isArea = name === 'TextArea';
-        const input = el(isArea ? 'textarea' : 'input', 'bui-input');
+        const input = el(isArea ? 'textarea' : 'input', 'blora-input bui-input');
         if (!isArea) input.type = name === 'DatePicker' ? 'date' : (args[2] === 'number' ? 'number' : 'text');
         if (name === 'Input' && args[3]) input.placeholder = display(args[3]);
         if (name === 'TextArea' && args[2]) input.placeholder = display(args[2]);
@@ -1509,95 +1755,204 @@
         input.value = raw === null || raw === undefined ? '' : display(raw);
         if (value.binding) {
           input.dataset.uiBinding = value.binding;
-          input.addEventListener('input', () => {
-            let next;
-            if (name === 'Input' && args[2] === 'number') next = input.value === '' ? null : Number(input.value);
-            else next = input.value;
-            if (rt) rt.set(input.dataset.uiBinding, next, input);
+          if (name === 'Input' && args[2] === 'number') input.setAttribute('data-ui-number', '1');
+          listen(input, 'input', (self) => {
+            const numeric = self.getAttribute('data-ui-number') === '1';
+            const v = self.value;
+            const next = numeric ? (v === '' ? null : Number(v)) : v;
+            if (rt) rt.set(self.dataset.uiBinding, next, self);
           });
         }
         field.appendChild(input);
         return field;
       }
       case 'Select': {
-        const field = wrap('label', 'bui-field');
-        if (args[2]) { const label = el('span', 'bui-label'); label.textContent = display(args[2]); field.appendChild(label); }
-        const select = el('select', 'bui-input bui-select');
+        const field = wrap('div', 'blora-field bui-field');
+        if (args[2]) { const label = el('span', 'blora-field__label bui-label'); label.textContent = display(args[2]); field.appendChild(label); }
         const current = display(args[0]);
         const options = Array.isArray(args[1]) ? args[1] : [];
-        if (args[3]) { const opt = el('option', null, { value: '' }); opt.textContent = display(args[3]); select.appendChild(opt); }
-        for (const option of options) {
-          const opt = el('option', null, { value: display(optionValue(option)) });
-          opt.textContent = optionLabel(option);
-          select.appendChild(opt);
+        const hasCustom = typeof global.customElements !== 'undefined' && !!global.customElements.get('blora-select');
+        if (hasCustom) {
+          const select = el('blora-select', 'bui-select');
+          select.setAttribute('value', current);
+          if (args[3]) select.setAttribute('placeholder', display(args[3]));
+          for (const option of options) {
+            const opt = el('blora-option');
+            opt.setAttribute('value', display(optionValue(option)));
+            opt.textContent = optionLabel(option);
+            select.appendChild(opt);
+          }
+          if (value.binding) {
+            select.dataset.uiBinding = value.binding;
+            listen(select, 'change', (self) => { if (rt) rt.set(self.dataset.uiBinding, self.value); });
+          }
+          field.appendChild(select);
+        } else {
+          const select = el('select', 'blora-input bui-input bui-select');
+          if (args[3]) { const opt = el('option', null, { value: '' }); opt.textContent = display(args[3]); select.appendChild(opt); }
+          for (const option of options) {
+            const opt = el('option', null, { value: display(optionValue(option)) });
+            opt.textContent = optionLabel(option);
+            select.appendChild(opt);
+          }
+          select.value = current;
+          if (value.binding) {
+            select.dataset.uiBinding = value.binding;
+            listen(select, 'change', (self) => { if (rt) rt.set(self.dataset.uiBinding, self.value); });
+          }
+          field.appendChild(select);
         }
-        select.value = current;
-        if (value.binding) {
-          select.dataset.uiBinding = value.binding;
-          select.addEventListener('change', () => { if (rt) rt.set(value.binding, select.value); });
-        }
-        field.appendChild(select);
         return field;
       }
       case 'SegmentedControl': {
-        const node = wrap('div', 'bui-segmented' + (args[2] === true ? ' bui-segmented--block' : ''));
+        const node = wrap('div', 'blora-segmented bui-segmented' + (args[2] === true ? ' bui-segmented--block' : ''), { role: 'radiogroup' });
+        const drop = el('span', 'bui-droplet');
+        drop.setAttribute('aria-hidden', 'true');
+        const rim = el('span', 'bui-droplet-rim');
+        rim.setAttribute('aria-hidden', 'true');
+        node.appendChild(drop); node.appendChild(rim);
         const current = display(args[0]);
         const options = Array.isArray(args[1]) ? args[1] : [];
         for (const option of options) {
-          const v = display(optionValue(option));
-          const button = el('button', 'bui-segment' + (v === current ? ' bui-segment--active' : ''), { type: 'button', 'aria-pressed': String(v === current) });
+          const raw = optionValue(option);
+          const v = display(raw);
+          const active = v === current;
+          const button = el('button', 'blora-segmented__item bui-segment', { type: 'button', role: 'radio', 'aria-checked': String(active), 'data-value': v });
+          if (active) button.setAttribute('data-active', '');
           button.textContent = optionLabel(option);
-          button.addEventListener('click', () => { if (rt && value.binding) rt.set(value.binding, optionValue(option)); });
+          button._buiRaw = raw;
+          listen(button, 'click', (self) => { if (rt && self._buiBinding) rt.set(self._buiBinding, self._buiRaw); });
+          if (value.binding) button._buiBinding = value.binding;
           node.appendChild(button);
         }
         return node;
       }
       case 'Slider': {
-        const field = wrap('label', 'bui-field bui-slider');
-        const head = el('div', 'bui-slider__head');
-        const label = el('span', 'bui-label'); label.textContent = display(args[4]);
-        const unit = args[5] !== undefined && args[5] !== null ? display(args[5]) : '';
-        const out = el('span', 'bui-slider__value'); out.textContent = unit + display(args[0]) + (unit === '%' ? '' : '');
-        head.appendChild(label); head.appendChild(out); field.appendChild(head);
-        const input = el('input', 'bui-range', { type: 'range' });
+        const field = wrap('div', 'bui-field bui-slider');
         const min = typeof args[1] === 'number' ? args[1] : 0;
         const max = typeof args[2] === 'number' ? args[2] : 100;
         const step = typeof args[3] === 'number' && args[3] > 0 ? args[3] : 1;
-        input.min = String(min); input.max = String(max); input.step = String(step);
-        input.value = String(typeof args[0] === 'number' ? args[0] : min);
+        const unit = args[5] !== undefined && args[5] !== null ? display(args[5]) : '';
+        const val = typeof args[0] === 'number' ? args[0] : min;
+        if (args[4] !== undefined && args[4] !== null) {
+          const head = el('div', 'bui-slider__head');
+          const label = el('span', 'blora-field__label bui-label'); label.textContent = display(args[4]);
+          const out = el('span', 'bui-slider__value'); out.textContent = unit === '%' ? formatNumber(val) + '%' : formatNumber(val) + unit;
+          head.appendChild(label); head.appendChild(out); field.appendChild(head);
+        }
+        const track = el('div', 'blora-slider');
+        const input = el('input', 'blora-slider__input bui-range', { type: 'range', min: String(min), max: String(max), step: String(step) });
+        input.value = String(val);
+        const syncFill = (v) => {
+          const pct = max > min ? Math.max(0, Math.min(100, ((v - min) / (max - min)) * 100)) : 0;
+          track.style.setProperty('--blora-slider-fill', pct.toFixed(1) + '%');
+          input.style.setProperty('--blora-slider-fill', pct.toFixed(1) + '%');
+        };
+        syncFill(val);
+        const out = el('output', 'blora-slider__value', { 'aria-hidden': 'true' });
+        out.textContent = formatNumber(val);
+        track.appendChild(input);
+        track.appendChild(out);
         if (value.binding) {
           input.dataset.uiBinding = value.binding;
-          input.addEventListener('input', () => { if (rt) rt.set(value.binding, Number(input.value), input); });
+          listen(input, 'input', (self) => {
+            const host = self.closest ? self.closest('.bui-slider') : null;
+            const trackEl = host ? host.querySelector('.blora-slider') : null;
+            const lo = parseFloat(self.getAttribute('min'));
+            const hi = parseFloat(self.getAttribute('max'));
+            const v = Number(self.value);
+            const pct = hi > lo ? Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100)) : 0;
+            if (trackEl) trackEl.style.setProperty('--blora-slider-fill', pct.toFixed(1) + '%');
+            self.style.setProperty('--blora-slider-fill', pct.toFixed(1) + '%');
+            if (rt) rt.set(self.dataset.uiBinding, v, self);
+          });
         }
-        field.appendChild(input);
+        field.appendChild(track);
+        return field;
+      }
+      case 'Switch': {
+        const field = wrap('label', 'blora-switch bui-switch');
+        const input = el('input', null, { type: 'checkbox' });
+        input.checked = truthy(args[0]);
+        const track = el('span', 'blora-switch__track');
+        track.setAttribute('aria-hidden', 'true');
+        const text = el('span', 'bui-switch__label');
+        text.textContent = display(args[1]);
+        if (value.binding) {
+          input.dataset.uiBinding = value.binding;
+          listen(input, 'change', (self) => { if (rt) rt.set(self.dataset.uiBinding, self.checked); });
+        }
+        field.appendChild(input); field.appendChild(track); field.appendChild(text);
         return field;
       }
       case 'Checkbox': {
-        const field = wrap('label', 'bui-checkbox' + (args[2] === true ? ' bui-checkbox--strike' : ''));
+        const field = wrap('label', 'blora-checkbox bui-checkbox' + (args[2] === true ? ' bui-checkbox--strike' : ''));
         const input = el('input', null, { type: 'checkbox' });
         input.checked = truthy(args[0]);
-        const label = el('span', 'bui-checkbox__label'); label.textContent = display(args[1]);
+        const box = el('span', 'blora-checkbox__box');
+        box.setAttribute('aria-hidden', 'true');
+        const label = el('span', 'bui-checkbox__label');
+        label.textContent = display(args[1]);
         if (args[2] === true && truthy(args[0])) label.classList.add('bui-strike');
         if (value.binding) {
           input.dataset.uiBinding = value.binding;
-          input.addEventListener('change', () => { if (rt) rt.set(value.binding, input.checked); });
+          listen(input, 'change', (self) => { if (rt) rt.set(self.dataset.uiBinding, self.checked); });
         }
-        field.appendChild(input); field.appendChild(label);
+        field.appendChild(input); field.appendChild(box); field.appendChild(label);
         return field;
       }
       case 'RadioGroup': {
-        const field = wrap('div', 'bui-field bui-radio bui-radio--' + (typeof args[3] === 'string' ? args[3] : 'list'));
-        if (args[2]) { const label = el('span', 'bui-label'); label.textContent = display(args[2]); field.appendChild(label); }
+        const variant = typeof args[3] === 'string' ? args[3] : 'list';
         const current = display(args[0]);
         const options = Array.isArray(args[1]) ? args[1] : [];
+        if (variant === 'pills') {
+          const node = wrap('div', 'blora-segmented bui-segmented bui-radio--pills', { role: 'radiogroup' });
+          const drop = el('span', 'bui-droplet'); drop.setAttribute('aria-hidden', 'true');
+          const rim = el('span', 'bui-droplet-rim'); rim.setAttribute('aria-hidden', 'true');
+          node.appendChild(drop); node.appendChild(rim);
+          for (const option of options) {
+            const raw = optionValue(option);
+            const active = display(raw) === current;
+            const item = el('button', 'blora-segmented__item bui-segment' + (active ? ' bui-segment--active' : ''), { type: 'button', role: 'radio', 'aria-checked': String(active), 'aria-pressed': String(active), 'data-value': display(raw) });
+            if (active) item.setAttribute('data-active', '');
+            item.textContent = optionLabel(option);
+            item._buiRaw = raw;
+            if (value.binding) item._buiBinding = value.binding;
+            listen(item, 'click', (self) => { if (rt && self._buiBinding) rt.set(self._buiBinding, self._buiRaw); });
+            node.appendChild(item);
+          }
+          return node;
+        }
+        const field = wrap('div', 'blora-field bui-field bui-radio bui-radio--' + variant);
+        if (args[2]) { const label = el('span', 'blora-field__label bui-label'); label.textContent = display(args[2]); field.appendChild(label); }
+        const groupName = value.binding || (rt ? 'rg' + Math.random().toString(36).slice(2) : 'rg');
         for (const option of options) {
-          const v = display(optionValue(option));
-          const item = el('button', 'bui-radio__item' + (v === current ? ' bui-radio__item--active' : ''), { type: 'button', role: 'radio', 'aria-checked': String(v === current) });
+          const raw = optionValue(option);
+          const active = display(raw) === current;
+          const label = el('label', 'blora-radio bui-radio__item' + (variant === 'cards' ? ' bui-radio__item--card' : '') + (active ? ' bui-radio__item--active' : ''));
+          const input = el('input', null, { type: 'radio', name: groupName, value: display(raw) });
+          input.checked = active;
+          const dot = el('span', 'blora-radio__dot'); dot.setAttribute('aria-hidden', 'true');
+          const body = el('span', 'bui-radio__body');
           const title = el('span', 'bui-radio__title'); title.textContent = optionLabel(option);
-          item.appendChild(title);
-          if (isObj(option) && option.description) { const d = el('span', 'bui-caption'); d.textContent = String(option.description); item.appendChild(d); }
-          item.addEventListener('click', () => { if (rt && value.binding) rt.set(value.binding, optionValue(option)); });
-          field.appendChild(item);
+          body.appendChild(title);
+          if (isObj(option) && option.description) { const d = el('span', 'blora-field__help'); d.textContent = String(option.description); body.appendChild(d); }
+          label.appendChild(input); label.appendChild(dot); label.appendChild(body);
+          if (value.binding) {
+            input.dataset.uiBinding = value.binding;
+            input._buiRaw = raw;
+            listen(input, 'change', (self) => { if (self.checked && rt) rt.set(self.dataset.uiBinding, self._buiRaw); });
+          } else {
+            input._buiGroup = true;
+            listen(input, 'change', (self) => {
+              const scope = self.closest ? self.closest('.bui-radio') : null;
+              if (!rt || !scope) return;
+              for (const peer of scope.querySelectorAll('input')) {
+                if (peer.getAttribute('type') === 'radio' || peer.type === 'radio') peer.checked = peer === self;
+              }
+            });
+          }
+          field.appendChild(label);
         }
         return field;
       }
@@ -1617,7 +1972,7 @@
         img.style.aspectRatio = String(ratio);
         if (args[4] === 'contain') img.style.objectFit = 'contain';
         const rad = radiusValue(args[3]); if (rad) node.style.borderRadius = rad;
-        img.addEventListener('error', () => node.classList.add('bui-image--missing'));
+        listen(img, 'error', (self) => { const p = self.parentNode || node; if (p && p.classList) p.classList.add('bui-image--missing'); });
         node.appendChild(img);
         return node;
       }
@@ -1628,8 +1983,8 @@
         return node;
       }
       case 'Table': {
-        const node = wrap('div', 'bui-table-wrap');
-        const table = el('table', 'bui-table');
+        const node = wrap('div', 'blora-table-wrap bui-table-wrap');
+        const table = el('table', 'blora-table bui-table');
         const columns = Array.isArray(args[0]) ? args[0] : [];
         const rows = Array.isArray(args[1]) ? args[1] : [];
         if (columns.length) {
@@ -1656,19 +2011,19 @@
         return node;
       }
       case 'Chart': {
-        const node = wrap('div', 'bui-chart-host');
+        const node = wrap('div', 'blora-card bui-chart-host');
         if (global.BloraUICharts) node.appendChild(global.BloraUICharts.render(args));
         return node;
       }
       case 'Flashcard': {
-        const node = wrap('button', 'bui-flashcard', { type: 'button' });
+        const node = wrap('button', 'blora-card bui-flashcard', { type: 'button' });
         const inner = el('div', 'bui-flashcard__inner');
         const front = el('div', 'bui-flashcard__face bui-flashcard__front'); appendChildren(front, args[0], rt);
         const back = el('div', 'bui-flashcard__face bui-flashcard__back'); appendChildren(back, args[1], rt);
         inner.appendChild(front); inner.appendChild(back);
         node.appendChild(inner);
         if (args[2]) { const hint = el('div', 'bui-caption'); hint.textContent = display(args[2]); node.appendChild(hint); }
-        node.addEventListener('click', () => node.classList.toggle('bui-flashcard--flipped'));
+        listen(node, 'click', (self) => { self._buiFlipped = !self._buiFlipped; self.classList.toggle('bui-flashcard--flipped'); });
         return node;
       }
       case 'Celebration': {
@@ -1865,7 +2220,15 @@
       }
       const frag = document.createDocumentFragment();
       if (output.root !== null) appendChildren(frag, output.root, runtime);
-      container.replaceChildren(frag);
+      // Patch the live DOM in place so droplet transitions, active drags and
+      // open popovers keep their history instead of being recreated.
+      const glass = global.BloraUIGlass || (typeof globalThis !== 'undefined' && globalThis.BloraUIGlass) || (typeof window !== 'undefined' && window.BloraUIGlass);
+      reconcileChildren(container, nodeChildren(frag));
+      if (glass && typeof glass.positionAllDroplets === 'function') {
+        glass.positionAllDroplets(container);
+      } else if (glass && typeof glass.scheduleScan === 'function') {
+        glass.scheduleScan(container);
+      }
       if (options.onRendered) options.onRendered(container);
     }
     runtime.mountLive = function (element, programOrSource, injectedState) {
@@ -1878,6 +2241,7 @@
     runtime.sharedState = () => state;
     runtime.mount = function (element, sourceOrProgram) {
       container = element;
+      container.classList.add('bui-ui', 'lg-scope');
       program = typeof sourceOrProgram === 'string' ? parse(sourceOrProgram) : sourceOrProgram;
       defaults.clear();
       // Seed state with variable defaults on first mount when nothing is saved.
@@ -1951,7 +2315,7 @@
           // keep the last good program when a completed line is malformed
         }
         if (!mountedBlock) {
-          mountedBlock = el('div', 'bui-ui bui-ui--streaming');
+          mountedBlock = el('div', 'bui-ui lg-scope bui-ui--streaming');
           mountedBlock.dataset.uiId = uiId;
           container.appendChild(mountedBlock);
         }
@@ -1971,6 +2335,7 @@
   // keep what the user already typed or dragged.
   const STATE_BY_UI = new Map();
   function mount(uiId, element, source, options) {
+    element.classList.add('bui-ui', 'lg-scope');
     let program;
     const streaming = !!(options && options.streaming);
     try {

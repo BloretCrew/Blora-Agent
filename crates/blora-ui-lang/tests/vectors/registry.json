@@ -660,6 +660,19 @@
       ]
     },
     {
+      "name": "Switch",
+      "params": [
+        {
+          "name": "checked",
+          "required": true
+        },
+        {
+          "name": "label",
+          "required": true
+        }
+      ]
+    },
+    {
       "name": "Checkbox",
       "params": [
         {

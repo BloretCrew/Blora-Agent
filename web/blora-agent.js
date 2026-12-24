@@ -4300,13 +4300,17 @@
         if (!mountedSource.trim()) return;
         if (host._buiMountedSource === mountedSource && host._buiMounted) return;
         host._buiMountedSource = mountedSource;
-        let target = host._buiTarget;
-        if (!target) {
+        // Keep one persistent mount node per uiKey across bubble innerHTML
+        // rewrites so in-place reconciliation and droplet transitions survive.
+        if (!mountUiHosts._targets) mountUiHosts._targets = new Map();
+        let target = host._buiTarget || mountUiHosts._targets.get(key);
+        if (!target || !target.classList.contains('bui-ui')) {
           target = document.createElement('div');
           target.className = 'bui-ui';
-          host.replaceChildren(target);
-          host._buiTarget = target;
         }
+        if (target.parentNode !== host) host.replaceChildren(target);
+        host._buiTarget = target;
+        mountUiHosts._targets.set(key, target);
         host._buiMounted = true;
         ui.mount(key, target, mountedSource, {
           streaming,

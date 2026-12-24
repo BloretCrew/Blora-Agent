@@ -118,7 +118,9 @@ fn group_label(name: &str) -> &'static str {
         "Title" | "Text" | "Caption" | "Label" | "Badge" | "Link" | "List" | "ListItem"
         | "Markdown" | "Quote" | "Code" => "Text",
         "Button" | "Pressable" | "Input" | "TextArea" | "Select" | "SegmentedControl"
-        | "Slider" | "Checkbox" | "RadioGroup" | "DatePicker" | "Form" | "Timer" => "Inputs",
+        | "Slider" | "Switch" | "Checkbox" | "RadioGroup" | "DatePicker" | "Form" | "Timer" => {
+            "Inputs"
+        }
         "Image" | "Icon" | "Table" | "Chart" => "Media and data",
         "Flashcard" | "Celebration" => "Play",
         "Svg" | "G" | "Circle" | "Ellipse" | "Rect" | "Line" | "Path" | "Polyline" | "Polygon"
@@ -209,6 +211,9 @@ give Svg a `label`.\n\
 - Dates relative to now start from `@Today()`, never a fixed date. Comparisons < > <= >= work on \
 numbers only, so order two dates with `@DaysBetween(a, b) > 0`.\n\
 - Cards side by side in a Grid share the same blocks in the same order so they line up.\n\
+- The page renders with liquid-glass controls by default: prefer SegmentedControl for 2-4 choices, \
+Switch for on/off settings, and Card(children, \"soft\") only for a control group that needs a \
+floating glass panel (data and long text stay on plain outline Cards).\n\
 - When simple text is the best answer, write no block at all.\n\
 - Do not mention the fence language, the code, or these rules in your prose.\n\n"
         .to_owned()

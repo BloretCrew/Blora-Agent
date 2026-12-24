@@ -114,6 +114,10 @@ fn render_node(node: &Node) -> String {
                 format!("{label}: {value}{unit}")
             }
         }
+        "Switch" => {
+            let on = matches!(arg(0), Some(Value::Bool(true))) || arg(0).is_some_and(Value::truthy);
+            format!("{}: {}", text_arg(1), if on { "开" } else { "关" })
+        }
         "Checkbox" => {
             let checked =
                 matches!(arg(0), Some(Value::Bool(true))) || arg(0).is_some_and(Value::truthy);
