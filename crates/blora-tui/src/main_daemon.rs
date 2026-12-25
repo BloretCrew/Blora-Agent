@@ -89,6 +89,7 @@ pub(crate) enum Command {
     WebStatus(SessionId, Option<serde_json::Value>),
     DaemonStatus,
     NetworkStatus(Option<serde_json::Value>),
+    NetworkAction(crate::network_settings::NetworkAction),
     RestartDaemon(std::path::PathBuf),
     StopDaemon {
         stop_running: bool,
@@ -121,6 +122,7 @@ pub(crate) enum Reply {
     McpStatus(SessionId, Result<McpPayload, String>),
     DaemonStatus(Box<Result<crate::daemon_client::DaemonRuntimeStatus, String>>),
     NetworkStatus(Result<serde_json::Value, String>),
+    NetworkAction(Result<serde_json::Value, String>),
     ShadowPreferences(Box<Result<crate::daemon_client::TuiPreferences, String>>),
     DaemonRestarted(Result<(), String>),
     DaemonStopped(Result<(), String>),
@@ -1632,6 +1634,29 @@ impl Worker {
                     });
                     self.send(Reply::NetworkStatus(result));
                 }
+                Command::NetworkAction(action) => {
+                    let request = match action {
+                        crate::network_settings::NetworkAction::Pairing => {
+                            self.client.create_network_pairing()
+                        }
+                        crate::network_settings::NetworkAction::RevokeSessions => {
+                            self.client.revoke_network_sessions()
+                        }
+                        crate::network_settings::NetworkAction::ClearFailures => {
+                            self.client.clear_network_failures()
+                        }
+                    };
+                    let result = request.map_err(|error| match error {
+                        DaemonClientError::Http {
+                            status: 404 | 405, ..
+                        } => "此 daemon 不支持该网络操作，请升级并重启 daemon".to_owned(),
+                        DaemonClientError::Http { status: 403, .. } => {
+                            "仅本机可执行该网络操作".to_owned()
+                        }
+                        other => text(other),
+                    });
+                    self.send(Reply::NetworkAction(result));
+                }
                 Command::ShadowPreferences => {
                     let preferences = self.client.tui_preferences().map_err(text);
                     self.send(Reply::ShadowPreferences(Box::new(preferences)));
@@ -2845,6 +2870,12 @@ impl Ui {
                         dialog.finish_network(result);
                     }
                 }
+                Ok(Reply::NetworkAction(result)) => {
+                    changed = true;
+                    if let Some(dialog) = settings_dialog.as_mut() {
+                        dialog.finish_network_action(result);
+                    }
+                }
                 Ok(Reply::ShadowPreferences(result)) => {
                     changed = true;
                     if let Some(dialog) = settings_dialog.as_mut() {
@@ -3703,7 +3734,13 @@ impl Ui {
                     provider: dialogs.provider,
                 };
                 if let Some(code) = key_for_dialog
-                    && let Some(action) = crate::settings::InputAction::key(code)
+                    && let Some(action) = crate::settings::InputAction::key_for(
+                        code,
+                        dialogs
+                            .settings_dialog
+                            .as_ref()
+                            .is_some_and(|d| d.page == crate::network_settings::PAGE),
+                    )
                 {
                     let mut daemon_action = None;
                     let was_focus = crate::settings::focus_mode();

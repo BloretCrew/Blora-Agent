@@ -31,14 +31,38 @@ pub(crate) const FIELDS: &[Field] = &[
     ("auth_required", "访问鉴权", AUTH),
     ("rate_limit", "登录失败限速", SWITCH),
 ];
+pub(crate) const PORT: usize = 1;
 pub(crate) const TOKEN: usize = FIELDS.len();
 pub(crate) const ROTATE: usize = TOKEN + 1;
 pub(crate) const SAVE: usize = ROTATE + 1;
 pub(crate) const RELOAD: usize = SAVE + 1;
 pub(crate) const RESTART: usize = RELOAD + 1;
 pub(crate) const ADDRESS: usize = RESTART + 1;
-pub(crate) const WARNING: usize = ADDRESS + 1;
-pub(crate) const ROWS: usize = WARNING + 1;
+pub(crate) const PAIRING: usize = ADDRESS + 1;
+pub(crate) const LAN_SESSIONS: usize = PAIRING + 1;
+pub(crate) const RATE_STATUS: usize = LAN_SESSIONS + 1;
+pub(crate) const WARNING: usize = RATE_STATUS + 1;
+pub(crate) const NOTICE: usize = WARNING + 1;
+pub(crate) const ROWS: usize = NOTICE + 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NetworkAction {
+    Pairing,
+    RevokeSessions,
+    ClearFailures,
+}
+
+fn parse_port(text: &str, lan: bool) -> Option<u16> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = trimmed.parse::<u32>().ok()?;
+    if port > u16::MAX as u32 || (port != 0 && port < 1024) || (lan && port == 0) {
+        return None;
+    }
+    Some(port as u16)
+}
 
 fn option_key(value: &Value) -> Option<String> {
     match value {
@@ -99,6 +123,12 @@ pub(crate) struct Editor {
     pub saving: bool,
     pub saved: bool,
     pub reveal_token: bool,
+    pub port_input: Option<String>,
+    pub pending_action: Option<NetworkAction>,
+    pub active_action: Option<NetworkAction>,
+    pub action_running: bool,
+    pub action_message: Option<String>,
+    pub action_error: Option<String>,
 }
 
 impl SettingsDialog {
@@ -107,6 +137,9 @@ impl SettingsDialog {
     }
 
     pub(crate) fn adjust_network(&mut self, forward: bool) {
+        if self.network_editor.port_input.is_some() {
+            return;
+        }
         let Some(&(key, _, options)) = FIELDS.get(self.selected) else {
             return;
         };
@@ -168,6 +201,139 @@ impl SettingsDialog {
         self.network_editor.draft.is_some()
     }
 
+    pub(crate) fn port_editing(&self) -> bool {
+        self.network_editor.port_input.is_some()
+    }
+
+    fn apply_port_buffer(&mut self) -> bool {
+        let Some(buffer) = self.network_editor.port_input.clone() else {
+            return true;
+        };
+        let Some(current) = self.network_current() else {
+            self.network_editor.port_input = None;
+            return false;
+        };
+        let lan = self.network_editor.draft.as_ref().unwrap_or(current)["listen_scope"].as_str()
+            == Some("lan");
+        let Some(port) = parse_port(&buffer, lan) else {
+            return false;
+        };
+        let mut draft = self
+            .network_editor
+            .draft
+            .clone()
+            .unwrap_or_else(|| current.clone());
+        draft["port"] = json!(port);
+        normalize(&mut draft);
+        self.network_editor.draft = (!same_settings(&draft, current)).then_some(draft);
+        self.network_editor.saved = false;
+        self.network_editor.port_input = None;
+        true
+    }
+
+    pub(crate) fn stop_network_port_input(&mut self, commit: bool) {
+        if commit {
+            self.apply_port_buffer();
+        }
+        self.network_editor.port_input = None;
+    }
+
+    pub(crate) fn begin_or_confirm_network_port(&mut self) {
+        if !self.daemon.available {
+            return;
+        }
+        if self.network_editor.port_input.is_some() {
+            self.apply_port_buffer();
+            return;
+        }
+        let Some(current) = self.network_current() else {
+            return;
+        };
+        let values = self.network_editor.draft.as_ref().unwrap_or(current);
+        let port = values["port"].as_u64().unwrap_or(0);
+        self.network_editor.port_input = Some(port.to_string());
+    }
+
+    pub(crate) fn type_network_port_char(&mut self, ch: char) {
+        if !self.daemon.available || self.network_current().is_none() {
+            return;
+        }
+        match self.network_editor.port_input.as_mut() {
+            Some(buffer) => {
+                if ch.is_ascii_digit() && buffer.len() < 5 {
+                    buffer.push(ch);
+                }
+            }
+            None if ch.is_ascii_digit() => {
+                self.network_editor.port_input = Some(ch.to_string());
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn backspace_network_port(&mut self) {
+        if let Some(buffer) = self.network_editor.port_input.as_mut() {
+            buffer.pop();
+        }
+    }
+
+    pub(crate) fn request_network_action(&mut self, action: NetworkAction) {
+        if !self.daemon.available
+            || self.network_editor.saving
+            || self.network_editor.action_running
+            || self.network_editor.submit
+            || self.network_dirty()
+        {
+            return;
+        }
+        if action == NetworkAction::Pairing
+            && self
+                .network_current()
+                .and_then(|current| current["auth_required"].as_bool())
+                != Some(true)
+        {
+            self.network_editor.action_error =
+                Some("请先将「访问鉴权」设为开启并保存，再生成配对码".to_owned());
+            self.network_editor.action_message = None;
+            return;
+        }
+        self.network_editor.pending_action = Some(action);
+        self.network_editor.active_action = Some(action);
+        self.network_editor.action_running = true;
+        self.network_editor.action_error = None;
+        self.network_editor.action_message = None;
+    }
+
+    pub(crate) fn take_network_action(&mut self) -> Option<NetworkAction> {
+        self.network_editor.pending_action.take()
+    }
+
+    pub(crate) fn finish_network_action(&mut self, result: Result<Value, String>) {
+        let action = self.network_editor.active_action.take();
+        self.network_editor.action_running = false;
+        match result {
+            Ok(view) => {
+                self.network_status = Some(Ok(view));
+                self.network_editor.action_error = None;
+                self.network_editor.action_message = Some(
+                    match action {
+                        Some(NetworkAction::Pairing) => {
+                            "配对码已生成（5 分钟内有效、仅可使用一次）"
+                        }
+                        Some(NetworkAction::RevokeSessions) => "已撤销全部局域网登录会话",
+                        Some(NetworkAction::ClearFailures) => "已清除登录失败与限速计数",
+                        None => "已完成",
+                    }
+                    .to_owned(),
+                );
+            }
+            Err(error) => {
+                self.network_editor.action_error = Some(error);
+                self.network_editor.action_message = None;
+            }
+        }
+    }
+
     pub(crate) fn take_network_update(&mut self) -> Option<Value> {
         if !std::mem::take(&mut self.network_editor.submit) {
             return None;
@@ -208,10 +374,27 @@ impl SettingsDialog {
         let mut rows: Vec<_> = FIELDS
             .iter()
             .map(|&(key, label_text, options)| {
-                (
-                    label_text.to_owned(),
-                    label(values.and_then(|value| value.get(key)), options),
-                )
+                let value = values.and_then(|value| value.get(key));
+                let text = if key == "port" {
+                    if let Some(buffer) = self.network_editor.port_input.as_ref() {
+                        let lan = values.and_then(|v| v["listen_scope"].as_str()) == Some("lan");
+                        if parse_port(buffer, lan).is_some() {
+                            format!("{buffer}▌")
+                        } else {
+                            format!("{buffer}▌（端口无效）")
+                        }
+                    } else if let Some(port) = value
+                        .and_then(Value::as_u64)
+                        .filter(|_| value.and_then(|v| position(v, options)).is_none())
+                    {
+                        format!("{port}（自定义）")
+                    } else {
+                        label(value, options)
+                    }
+                } else {
+                    label(value, options)
+                };
+                (label_text.to_owned(), text)
             })
             .collect();
         let rotating = self
@@ -324,7 +507,79 @@ impl SettingsDialog {
         } else {
             "仅回环，未开放网卡".to_owned()
         };
+        let busy_action = |action: NetworkAction| {
+            self.network_editor.action_running && self.network_editor.active_action == Some(action)
+        };
+        let guard_reason = if !self.daemon.available {
+            Some("不可用（仅 Daemon 模式）")
+        } else if self.network_editor.saving || self.network_dirty() {
+            Some("先保存或撤销更改")
+        } else {
+            None
+        };
+        let pairing_value = if let Some(reason) = guard_reason {
+            reason.to_owned()
+        } else if busy_action(NetworkAction::Pairing) {
+            format!("{} 正在生成", crate::view::spinner(tick))
+        } else if let Some(pairing) = current
+            .and_then(|value| value.get("pairing"))
+            .filter(|entry| entry.is_object())
+        {
+            let code = pairing["code"].as_str().unwrap_or("—");
+            let expires = pairing["expires_in"].as_u64().unwrap_or(0);
+            format!("{code} · 剩余 {expires} 秒 · Enter 重新生成")
+        } else if current.and_then(|value| value["auth_required"].as_bool()) != Some(true) {
+            "需开启访问鉴权（先启用并保存）".to_owned()
+        } else {
+            "Enter 生成 5 分钟一次性配对码".to_owned()
+        };
+        rows.push(("局域网登录配对码".to_owned(), pairing_value));
+
+        let session_count = current
+            .and_then(|value| value["lan_session_count"].as_u64())
+            .unwrap_or(0);
+        let sessions_value = if let Some(reason) = guard_reason {
+            reason.to_owned()
+        } else if busy_action(NetworkAction::RevokeSessions) {
+            format!("{} 正在撤销", crate::view::spinner(tick))
+        } else if session_count == 0 {
+            "0 个活跃会话".to_owned()
+        } else if self.daemon_confirm == Some(LAN_SESSIONS) {
+            format!("{session_count} 个活跃 · 再次 Enter 确认撤销")
+        } else {
+            format!("{session_count} 个活跃 · Enter 撤销全部")
+        };
+        rows.push(("局域网会话".to_owned(), sessions_value));
+
+        let recent_failures = current
+            .and_then(|value| value["recent_failures"].as_u64())
+            .unwrap_or(0);
+        let blocked_count = current
+            .and_then(|value| value["blocked_ips"].as_array())
+            .map_or(0, Vec::len);
+        let rate_value = if let Some(reason) = guard_reason {
+            reason.to_owned()
+        } else if busy_action(NetworkAction::ClearFailures) {
+            format!("{} 正在清除", crate::view::spinner(tick))
+        } else if self.daemon_confirm == Some(RATE_STATUS) {
+            "再次 Enter 确认清除计数".to_owned()
+        } else if blocked_count > 0 {
+            format!("{recent_failures} 次失败/分钟 · {blocked_count} 个 IP 限速中 · Enter 清除")
+        } else {
+            format!("近 1 分钟 {recent_failures} 次失败 · {blocked_count} 个 IP 限速中")
+        };
+        rows.push(("失败限速状态".to_owned(), rate_value));
         rows.push(("安全提示".to_owned(), warning));
+        let notice = if let Some(error) = self.network_editor.action_error.as_ref() {
+            format!("错误：{error}")
+        } else if let Some(message) = self.network_editor.action_message.as_ref() {
+            message.clone()
+        } else if self.port_editing() {
+            "输入 1024–65535（回环可 0）· Enter 确认 · Esc 取消输入".to_owned()
+        } else {
+            "远程浏览器访问局域网地址会自动跳转登录页 (/lan-login)".to_owned()
+        };
+        rows.push(("操作提示".to_owned(), notice));
         debug_assert_eq!(rows.len(), ROWS);
         rows
     }

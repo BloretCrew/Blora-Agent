@@ -657,6 +657,19 @@ fn run_main(
                         dialog.finish_web(Err("未连接到执行端".into()));
                     }
                 }
+                let network_action = dialog.take_network_action();
+                if let Some(action) = network_action {
+                    needs_redraw = true;
+                    if let Some(daemon) = &daemon {
+                        if let Err(error) =
+                            daemon_ui.dispatch(daemon, main_daemon::Command::NetworkAction(action))
+                        {
+                            dialog.finish_network_action(Err(error));
+                        }
+                    } else {
+                        dialog.finish_network_action(Err("网络操作仅支持 Daemon 模式".into()));
+                    }
+                }
                 let network_reload = dialog.take_network_reload();
                 let network_update = dialog.take_network_update();
                 if network_reload || network_update.is_some() {

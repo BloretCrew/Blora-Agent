@@ -729,6 +729,43 @@ fn lan_daemon_start_uses_saved_network_settings_and_requires_access_token() {
         200
     );
 
+    // Browser login via one-time pairing code: form POST sets an HttpOnly
+    // session cookie, the code is single-use, and revoking sessions kills it.
+    let browser = ureq::AgentBuilder::new().redirects(0).build();
+    let login_url = format!("http://127.0.0.1:{port}/api/lan-login");
+    let origin = format!("http://127.0.0.1:{port}");
+    let pairing_view = client
+        .create_network_pairing()
+        .expect("create pairing code");
+    let code = pairing_view["pairing"]["code"].as_str().unwrap().to_owned();
+    let login_response = browser
+        .post(&login_url)
+        .set("Origin", &origin)
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .send_string(&format!("code={code}"))
+        .expect("pairing login");
+    assert_eq!(login_response.status(), 303);
+    let cookie = login_response.header("set-cookie").unwrap().to_owned();
+    assert!(cookie.contains("HttpOnly"));
+    let cookie_pair = cookie.split(';').next().unwrap().to_owned();
+    let authed = browser
+        .get(&url)
+        .set("Cookie", &cookie_pair)
+        .call()
+        .expect("session cookie authorizes API");
+    assert_eq!(authed.status(), 200);
+    let reused = browser
+        .post(&login_url)
+        .set("Origin", &origin)
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .send_string(&format!("code={code}"));
+    assert_eq!(status(reused), 401);
+    client.revoke_network_sessions().expect("revoke sessions");
+    assert_eq!(
+        status(browser.get(&url).set("Cookie", &cookie_pair).call()),
+        401
+    );
+
     let status_output = daemon.command(&["daemon", "status", "--json"]);
     assert!(
         status_output.status.success(),

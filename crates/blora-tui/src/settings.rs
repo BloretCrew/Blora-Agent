@@ -59,6 +59,8 @@ pub(super) enum InputAction {
     SelectRow(usize),
     Confirm,
     Cancel,
+    Char(char),
+    Backspace,
 }
 
 pub(super) fn open_from_pointer(
@@ -95,6 +97,17 @@ impl InputAction {
         })
     }
 
+    pub(super) fn key_for(key: KeyCode, network_page: bool) -> Option<Self> {
+        if network_page {
+            match key {
+                KeyCode::Char(ch) if ch.is_ascii_digit() => return Some(Self::Char(ch)),
+                KeyCode::Backspace => return Some(Self::Backspace),
+                _ => {}
+            }
+        }
+        Self::key(key)
+    }
+
     pub(super) fn hit(hit: Option<&view::Hit>) -> Option<Self> {
         Some(match hit? {
             view::Hit::SettingsTab(index) => Self::SelectPage(*index),
@@ -129,6 +142,7 @@ impl InputAction {
             Self::Adjust(increase) => return InputOutcome::Adjust { increase },
             Self::Confirm => return InputOutcome::Saved,
             Self::Cancel => return InputOutcome::Close,
+            Self::Char(_) | Self::Backspace => (),
         }
         InputOutcome::Stay
     }
@@ -147,6 +161,7 @@ impl InputAction {
             Self::SelectPage(page) => dialog.select_page(page, SETTINGS_PAGE_COUNT),
             Self::Adjust(forward) => dialog.adjust_web(forward),
             Self::SelectRow(row) if row > RELOAD => (),
+            Self::Char(_) | Self::Backspace => (),
             Self::SelectRow(_) | Self::Confirm => {
                 if let Self::SelectRow(row) = self {
                     dialog.selected = row;
@@ -166,24 +181,62 @@ impl InputAction {
     }
 
     fn apply_network(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
-        use crate::network_settings::{RELOAD, RESTART, ROTATE, SAVE, TOKEN};
-        if dialog.network_editor.saving || dialog.network_editor.submit {
+        use crate::network_settings::{
+            LAN_SESSIONS, NetworkAction, PAIRING, PORT, RATE_STATUS, RELOAD, RESTART, ROTATE, SAVE,
+            TOKEN,
+        };
+        if dialog.network_editor.saving
+            || dialog.network_editor.submit
+            || dialog.network_editor.action_running
+        {
             return InputOutcome::Stay;
         }
         match self {
+            Self::Char(ch) => {
+                dialog.daemon_confirm = None;
+                dialog.type_network_port_char(ch);
+                InputOutcome::Stay
+            }
+            Self::Backspace => {
+                dialog.backspace_network_port();
+                InputOutcome::Stay
+            }
             Self::Move(down) => {
                 dialog.daemon_confirm = None;
+                dialog.stop_network_port_input(false);
                 dialog.move_selection(down, crate::network_settings::ROWS);
+                InputOutcome::Stay
+            }
+            Self::Cancel if dialog.port_editing() => {
+                dialog.stop_network_port_input(false);
+                InputOutcome::Stay
             }
             Self::Cancel if dialog.network_dirty() => {
                 dialog.network_editor.draft = None;
                 dialog.network_editor.saved = false;
                 dialog.daemon_confirm = None;
+                InputOutcome::Stay
             }
-            Self::Cancel => return InputOutcome::Close,
-            Self::NextPage | Self::SelectPage(_) if dialog.network_dirty() => (),
-            Self::NextPage => dialog.next_page(SETTINGS_PAGE_COUNT),
-            Self::SelectPage(page) => dialog.select_page(page, SETTINGS_PAGE_COUNT),
+            Self::Cancel => {
+                dialog.daemon_confirm = None;
+                return InputOutcome::Close;
+            }
+            Self::NextPage | Self::SelectPage(_)
+                if dialog.network_dirty() || dialog.port_editing() =>
+            {
+                dialog.stop_network_port_input(false);
+                InputOutcome::Stay
+            }
+            Self::NextPage => {
+                dialog.daemon_confirm = None;
+                dialog.next_page(SETTINGS_PAGE_COUNT);
+                InputOutcome::Stay
+            }
+            Self::SelectPage(page) => {
+                dialog.daemon_confirm = None;
+                dialog.select_page(page, SETTINGS_PAGE_COUNT);
+                InputOutcome::Stay
+            }
             Self::Adjust(forward) => {
                 dialog.daemon_confirm = None;
                 if dialog.selected < crate::network_settings::FIELDS.len() {
@@ -193,8 +246,9 @@ impl InputAction {
                 } else if dialog.selected == ROTATE && dialog.daemon.available {
                     dialog.toggle_network_rotate();
                 }
+                InputOutcome::Stay
             }
-            Self::SelectRow(row) if row > RESTART => (),
+            Self::SelectRow(row) if row > RATE_STATUS => InputOutcome::Stay,
             action @ (Self::SelectRow(_) | Self::Confirm) => {
                 if let Self::SelectRow(row) = action {
                     dialog.selected = row;
@@ -202,7 +256,14 @@ impl InputAction {
                 if !dialog.daemon.available {
                     return InputOutcome::Stay;
                 }
+                if dialog.port_editing() && dialog.selected != PORT {
+                    dialog.stop_network_port_input(false);
+                }
                 match dialog.selected {
+                    PORT => {
+                        dialog.daemon_confirm = None;
+                        dialog.begin_or_confirm_network_port();
+                    }
                     row if row < crate::network_settings::FIELDS.len() => {
                         dialog.daemon_confirm = None;
                         dialog.adjust_network(true);
@@ -217,12 +278,14 @@ impl InputAction {
                     }
                     SAVE => {
                         dialog.daemon_confirm = None;
+                        dialog.stop_network_port_input(true);
                         if dialog.network_dirty() {
                             dialog.network_editor.submit = true;
                         }
                     }
                     RELOAD => {
                         dialog.daemon_confirm = None;
+                        dialog.stop_network_port_input(false);
                         if dialog.network_status.is_some() {
                             dialog.network_editor.draft = None;
                             dialog.network_editor.reveal_token = false;
@@ -231,6 +294,7 @@ impl InputAction {
                         }
                     }
                     RESTART => {
+                        dialog.stop_network_port_input(false);
                         if dialog.network_dirty() {
                             dialog.daemon_confirm = None;
                         } else if dialog.daemon_confirm == Some(RESTART) {
@@ -240,11 +304,35 @@ impl InputAction {
                             dialog.daemon_confirm = Some(RESTART);
                         }
                     }
-                    _ => {}
+                    PAIRING => {
+                        dialog.daemon_confirm = None;
+                        dialog.request_network_action(NetworkAction::Pairing);
+                    }
+                    LAN_SESSIONS => {
+                        if dialog.network_dirty() {
+                            dialog.daemon_confirm = None;
+                        } else if dialog.daemon_confirm == Some(LAN_SESSIONS) {
+                            dialog.daemon_confirm = None;
+                            dialog.request_network_action(NetworkAction::RevokeSessions);
+                        } else {
+                            dialog.daemon_confirm = Some(LAN_SESSIONS);
+                        }
+                    }
+                    RATE_STATUS => {
+                        if dialog.network_dirty() {
+                            dialog.daemon_confirm = None;
+                        } else if dialog.daemon_confirm == Some(RATE_STATUS) {
+                            dialog.daemon_confirm = None;
+                            dialog.request_network_action(NetworkAction::ClearFailures);
+                        } else {
+                            dialog.daemon_confirm = Some(RATE_STATUS);
+                        }
+                    }
+                    _ => dialog.daemon_confirm = None,
                 }
+                InputOutcome::Stay
             }
         }
-        InputOutcome::Stay
     }
 
     fn apply_daemon(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
@@ -331,7 +419,7 @@ impl InputAction {
                     InputOutcome::Close
                 }
             }
-            Self::Confirm => InputOutcome::Stay,
+            Self::Confirm | Self::Char(_) | Self::Backspace => InputOutcome::Stay,
         }
     }
 }
@@ -1268,5 +1356,101 @@ mod appearance_settings_tests {
         MARKDOWN_BLOCK_SPACING.store(initial_spacing, Ordering::Relaxed);
         HIDE_EMPTY_SESSIONS.store(initial_hide, Ordering::Relaxed);
         INFO_PANEL_BARS.store(initial_bars, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn network_custom_port_input_and_security_actions() {
+        use crate::network_settings::{
+            LAN_SESSIONS, NetworkAction, PAGE, PAIRING, PORT, RATE_STATUS,
+        };
+        let mut dialog = view::SettingsDialog::new(PAGE);
+        dialog.daemon.available = true;
+        dialog.finish_network(Ok(serde_json::json!({
+            "version": 3, "listen_scope": "lan", "port": 8787,
+            "auth_required": true, "rate_limit": true, "token": "bld_abcdefgh1234",
+            "token_preview": "bld_…1234", "restart_required": false,
+            "lan_urls": [], "lan_session_count": 2, "recent_failures": 4,
+            "blocked_ips": []
+        })));
+
+        // Direct digit entry replaces preset cycling on the port row.
+        dialog.selected = PORT;
+        for ch in ['9', '1', '0', '0'] {
+            InputAction::Char(ch).apply(&mut dialog);
+        }
+        assert!(dialog.port_editing());
+        assert!(dialog.network_rows(0)[PORT].1.starts_with("9100▌"));
+        InputAction::Confirm.apply(&mut dialog);
+        assert!(!dialog.port_editing());
+        assert!(dialog.network_dirty());
+        assert_eq!(dialog.network_rows(0)[PORT].1, "9100（自定义）");
+        dialog.network_editor.submit = true;
+        assert_eq!(dialog.take_network_update().unwrap()["port"], 9100);
+        dialog.finish_network(Ok(serde_json::json!({
+            "version": 4, "listen_scope": "lan", "port": 9100,
+            "auth_required": true, "rate_limit": true, "token": "bld_abcdefgh1234",
+            "token_preview": "bld_…1234", "restart_required": true,
+            "lan_urls": []
+        })));
+        assert!(!dialog.network_dirty());
+
+        // Invalid privileged port stays in edit mode until Esc cancels.
+        InputAction::Confirm.apply(&mut dialog);
+        for _ in 0..2 {
+            InputAction::Backspace.apply(&mut dialog);
+        }
+        // Pre-filled "9100" -> after two backspaces "91" -> type "8" -> "918"
+        InputAction::Char('8').apply(&mut dialog);
+        assert_eq!(dialog.network_editor.port_input.as_deref(), Some("918"));
+        InputAction::Confirm.apply(&mut dialog);
+        assert!(
+            dialog.port_editing(),
+            "privileged ports below 1024 must be rejected"
+        );
+        InputAction::Cancel.apply(&mut dialog);
+        assert!(!dialog.port_editing());
+
+        assert!(dialog.network_rows(0)[PAIRING].1.contains("Enter 生成"));
+        assert!(!dialog.network_rows(0)[PAIRING].1.contains("剩余 0 秒"));
+
+        // Pairing action goes through pending_action and resolves via finish_network_action.
+        dialog.selected = PAIRING;
+        InputAction::Confirm.apply(&mut dialog);
+        assert_eq!(dialog.take_network_action(), Some(NetworkAction::Pairing));
+        assert!(dialog.network_editor.action_running);
+        dialog.finish_network_action(Ok(serde_json::json!({
+            "version": 4, "listen_scope": "lan", "port": 8787,
+            "auth_required": true, "rate_limit": true, "token": "bld_abcdefgh1234",
+            "token_preview": "bld_…1234", "restart_required": false,
+            "lan_urls": [], "lan_session_count": 2, "recent_failures": 4,
+            "pairing": {"code": "ABCD-EFGH-JKLM", "expires_in": 299}
+        })));
+        assert!(!dialog.network_editor.action_running);
+        assert!(dialog.network_rows(0)[PAIRING].1.contains("ABCD-EFGH-JKLM"));
+
+        // Revoke sessions requires a two-step confirmation; clear failures likewise.
+        dialog.selected = LAN_SESSIONS;
+        InputAction::Confirm.apply(&mut dialog);
+        assert_eq!(dialog.take_network_action(), None);
+        assert_eq!(dialog.daemon_confirm, Some(LAN_SESSIONS));
+        InputAction::Confirm.apply(&mut dialog);
+        assert_eq!(
+            dialog.take_network_action(),
+            Some(NetworkAction::RevokeSessions)
+        );
+        dialog.finish_network_action(Ok(serde_json::json!({
+            "version": 4, "listen_scope": "lan", "port": 9100,
+            "auth_required": true, "rate_limit": true, "lan_session_count": 0,
+            "recent_failures": 4
+        })));
+
+        dialog.selected = RATE_STATUS;
+        InputAction::Confirm.apply(&mut dialog);
+        assert_eq!(dialog.take_network_action(), None);
+        InputAction::Confirm.apply(&mut dialog);
+        assert_eq!(
+            dialog.take_network_action(),
+            Some(NetworkAction::ClearFailures)
+        );
     }
 }

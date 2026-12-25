@@ -169,6 +169,8 @@ where
             config: network_config,
             access_token,
             failed_auth: HashMap::new(),
+            pairing: None,
+            lan_sessions: HashMap::new(),
         })),
     };
     let connector_task = connector::spawn_connector_task(state.clone(), shutdown_rx.clone());

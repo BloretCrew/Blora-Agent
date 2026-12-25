@@ -84,6 +84,9 @@ impl DaemonNetworkConfig {
                 return Err("开放局域网访问时必须指定固定监听端口".to_owned());
             }
         }
+        if self.port != 0 && self.port < 1024 {
+            return Err("监听端口需为 1024–65535（回环可用 0 自动分配）".to_owned());
+        }
         Ok(())
     }
 
@@ -423,6 +426,10 @@ mod tests {
         config.auth_required = true;
         config.port = 0;
         assert!(config.validate().unwrap_err().contains("端口"));
+        config.port = 80;
+        assert!(config.validate().unwrap_err().contains("1024"));
+        config.port = 65535;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

@@ -441,81 +441,87 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         {
             apply_connect_outcome(&mut context);
         }
-        code if let Some(action) = settings::InputAction::key(code)
-            && {
-                let was_focus = settings::focus_mode();
-                let main_owner = permission_owner_is_main;
-                let previous_permission = if main_owner {
-                    *context.values.permission_mode
+        code if let Some(action) = settings::InputAction::key_for(
+            code,
+            context
+                .modal_presence
+                .settings_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.page == crate::network_settings::PAGE),
+        ) && {
+            let was_focus = settings::focus_mode();
+            let main_owner = permission_owner_is_main;
+            let previous_permission = if main_owner {
+                *context.values.permission_mode
+            } else {
+                context
+                    .right_panel
+                    .side_permission(*context.values.permission_mode)
+                    .unwrap_or(*context.values.permission_mode)
+            };
+            let mut settings_permission = previous_permission;
+            let handled = settings::dispatch_input(
+                action,
+                top_dialog,
+                context.modal_presence.settings_dialog,
+                context.modal_presence.dialog_stack,
+                context.modal_presence.onboarding,
+                context.runtime,
+                settings::Values {
+                    reduce_motion: context.values.reduce_motion,
+                    message_roles: context.values.message_roles,
+                    permission: &mut settings_permission,
+                    hide_tools: context.values.hide_tools,
+                    model: context.values.model,
+                    provider: context.values.provider,
+                },
+                context.values.status,
+                main_owner,
+                context.values.display_preferences,
+            );
+            if handled && settings_permission != previous_permission {
+                if main_owner {
+                    *context.values.permission_mode = settings_permission;
+                    *context.values.status = traffic_controls::commit_main_mode(
+                        previous_permission,
+                        settings_permission,
+                        context.values.confirmed_permission,
+                        context.values.display_preferences,
+                    );
                 } else {
-                    context
-                        .right_panel
-                        .side_permission(*context.values.permission_mode)
-                        .unwrap_or(*context.values.permission_mode)
-                };
-                let mut settings_permission = previous_permission;
-                let handled = settings::dispatch_input(
-                    action,
-                    top_dialog,
-                    context.modal_presence.settings_dialog,
-                    context.modal_presence.dialog_stack,
-                    context.modal_presence.onboarding,
-                    context.runtime,
-                    settings::Values {
-                        reduce_motion: context.values.reduce_motion,
-                        message_roles: context.values.message_roles,
-                        permission: &mut settings_permission,
-                        hide_tools: context.values.hide_tools,
-                        model: context.values.model,
-                        provider: context.values.provider,
-                    },
-                    context.values.status,
-                    main_owner,
-                    context.values.display_preferences,
-                );
-                if handled && settings_permission != previous_permission {
-                    if main_owner {
-                        *context.values.permission_mode = settings_permission;
-                        *context.values.status = traffic_controls::commit_main_mode(
-                            previous_permission,
-                            settings_permission,
-                            context.values.confirmed_permission,
-                            context.values.display_preferences,
-                        );
-                    } else {
-                        *context.values.status = traffic_controls::commit_side_mode(
-                            previous_permission,
-                            settings_permission,
-                            *context.values.permission_mode,
-                            context.right_panel,
-                        );
-                    }
+                    *context.values.status = traffic_controls::commit_side_mode(
+                        previous_permission,
+                        settings_permission,
+                        *context.values.permission_mode,
+                        context.right_panel,
+                    );
                 }
-                if let Some(dialog) = context.modal_presence.settings_dialog.as_mut()
-                    && dialog.page == settings::SETTINGS_DAEMON_PAGE
+            }
+            if let Some(dialog) = context.modal_presence.settings_dialog.as_mut()
+                && dialog.page == settings::SETTINGS_DAEMON_PAGE
+            {
+                if let Ok(enabled) = context
+                    .values
+                    .display_preferences
+                    .permission_shadow_evaluation()
                 {
-                    if let Ok(enabled) = context
-                        .values
-                        .display_preferences
-                        .permission_shadow_evaluation()
-                    {
-                        dialog.daemon.permission_shadow_evaluation = enabled;
-                    }
-                    if let Ok(records) = context
-                        .values
-                        .display_preferences
-                        .permission_shadow_evaluations()
-                    {
-                        dialog.daemon.shadow_evaluations = records;
-                    }
+                    dialog.daemon.permission_shadow_evaluation = enabled;
                 }
-                let now_focus = settings::focus_mode();
-                if now_focus != was_focus {
-                    context.sidebar.collapsed = now_focus;
-                    context.right_panel.set_collapsed(now_focus);
+                if let Ok(records) = context
+                    .values
+                    .display_preferences
+                    .permission_shadow_evaluations()
+                {
+                    dialog.daemon.shadow_evaluations = records;
                 }
-                handled
-            } => {}
+            }
+            let now_focus = settings::focus_mode();
+            if now_focus != was_focus {
+                context.sidebar.collapsed = now_focus;
+                context.right_panel.set_collapsed(now_focus);
+            }
+            handled
+        } => {}
         KeyCode::Up | KeyCode::Down if top_dialog.is_none() => {
             conversation::dispatch_main_navigation(
                 conversation::MainNavigation {

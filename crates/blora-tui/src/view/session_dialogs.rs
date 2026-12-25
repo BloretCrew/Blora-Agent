@@ -501,19 +501,48 @@ fn render_settings_body(
                 (crate::web_settings::PAGE, 0..=4) if matches!(dialog.web_status, Some(Ok(_))) => {
                     Some("  ‹ ›")
                 }
-                (crate::network_settings::PAGE, 0..=3) if dialog.daemon.available => Some("  ‹ ›"),
-                (crate::network_settings::PAGE, 4) if dialog.daemon.available => {
+                (crate::network_settings::PAGE, crate::network_settings::PORT)
+                    if dialog.port_editing() =>
+                {
+                    Some("  Enter 确认")
+                }
+                (crate::network_settings::PAGE, crate::network_settings::PORT)
+                    if dialog.daemon.available =>
+                {
+                    Some("  ‹ › / 数字输入")
+                }
+                (crate::network_settings::PAGE, 0 | 2 | 3) if dialog.daemon.available => {
+                    Some("  ‹ ›")
+                }
+                (crate::network_settings::PAGE, crate::network_settings::TOKEN)
+                    if dialog.daemon.available =>
+                {
                     Some("  Enter 显示/隐藏")
                 }
-                (crate::network_settings::PAGE, 5) if dialog.daemon.available => {
+                (crate::network_settings::PAGE, crate::network_settings::ROTATE)
+                    if dialog.daemon.available =>
+                {
                     Some("  Enter 切换")
                 }
-                (crate::network_settings::PAGE, 6) if dialog.network_dirty() => {
+                (crate::network_settings::PAGE, crate::network_settings::SAVE)
+                    if dialog.network_dirty() =>
+                {
                     Some("  Enter 保存")
                 }
-                (crate::network_settings::PAGE, 8) if dialog.daemon.available => {
+                (crate::network_settings::PAGE, crate::network_settings::RESTART)
+                    if dialog.daemon.available =>
+                {
                     Some("  Enter 重启")
                 }
+                (crate::network_settings::PAGE, crate::network_settings::PAIRING)
+                    if dialog.daemon.available =>
+                {
+                    Some("  Enter 生成")
+                }
+                (
+                    crate::network_settings::PAGE,
+                    crate::network_settings::LAN_SESSIONS | crate::network_settings::RATE_STATUS,
+                ) if dialog.daemon.available => Some("  Enter 执行"),
                 (0, 4) => Some("  Enter ↗"),
                 (2, 0..=1) if value != "默认" => Some("  ← 重置"),
                 (3, 5) if dialog.daemon.available => Some("  Enter"),
@@ -541,10 +570,12 @@ fn render_settings_body(
             "网络设置仅在连接 Daemon 时可用 · Tab 切换分类 · Esc 返回"
         } else if dialog.network_editor.saving {
             "正在保存网络设置"
+        } else if dialog.port_editing() {
+            "输入端口 1024–65535（回环可 0）· Enter 确认 · Esc 取消输入"
         } else if dialog.network_dirty() {
             "←→ 修改 · Enter 保存到 Daemon · Esc 撤销"
         } else {
-            "↑↓ 选择 · ←→ 修改 · Enter 保存/显示/重启 · Tab 切换 · Esc 返回"
+            "↑↓ 选择 · ←→/数字改端口 · Enter 操作 · Tab 切换 · Esc 返回"
         }
     } else if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
         if dialog.daemon_confirm.is_some() {

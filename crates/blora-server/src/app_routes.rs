@@ -27,6 +27,17 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
             "/daemon/network",
             get(network_api::read).put(network_api::update),
         )
+        .route("/daemon/network/pairing", post(network_api::create_pairing))
+        .route(
+            "/daemon/network/revoke-sessions",
+            post(network_api::revoke_sessions),
+        )
+        .route(
+            "/daemon/network/clear-failures",
+            post(network_api::clear_failures),
+        )
+        .route("/lan-login", get(network_api::login_page))
+        .route("/api/lan-login", post(network_api::login))
         .route(
             "/daemon/desktop/ticket",
             post(crate::desktop_auth::create_ticket),

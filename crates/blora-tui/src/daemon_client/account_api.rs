@@ -58,6 +58,31 @@ impl DaemonClient {
         })
     }
 
+    fn post_network_action(&self, suffix: &str) -> Result<Value, DaemonClientError> {
+        self.require_control_token()?;
+        self.execute(false, |connection| {
+            self.agent
+                .post(&format!("{}/daemon/network/{suffix}", connection.base_url))
+                .set(
+                    "X-Blora-Daemon-Control",
+                    connection.control_token.as_deref().unwrap_or_default(),
+                )
+                .send_json(serde_json::json!({}))
+        })
+    }
+
+    pub fn create_network_pairing(&self) -> Result<Value, DaemonClientError> {
+        self.post_network_action("pairing")
+    }
+
+    pub fn revoke_network_sessions(&self) -> Result<Value, DaemonClientError> {
+        self.post_network_action("revoke-sessions")
+    }
+
+    pub fn clear_network_failures(&self) -> Result<Value, DaemonClientError> {
+        self.post_network_action("clear-failures")
+    }
+
     /// Typed view of the runtime work reported by `/daemon/status`.
     pub fn runtime_status(&self) -> Result<DaemonRuntimeStatus, DaemonClientError> {
         let value = self.daemon_status()?;

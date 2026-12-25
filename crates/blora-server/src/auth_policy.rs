@@ -156,7 +156,8 @@ pub(super) async fn gateway_auth(
     if path.starts_with("/daemon/") {
         return next.run(request).await;
     }
-    if state.daemon_mode && (path.starts_with("/api/") || path == "/ws") {
+    if state.daemon_mode && (path.starts_with("/api/") || path == "/ws") && path != "/api/lan-login"
+    {
         let supplied = request
             .headers()
             .get(header::AUTHORIZATION)
@@ -173,7 +174,10 @@ pub(super) async fn gateway_auth(
                 network.config.rate_limit,
             )
         };
-        if !authorized && !crate::desktop_auth::authorized(&state, request.headers()) {
+        if !authorized
+            && !crate::desktop_auth::authorized(&state, request.headers())
+            && !crate::network_api::lan_session_authorized(&state, request.headers())
+        {
             if rate_limit
                 && let Some(peer) = request
                     .extensions()
@@ -224,6 +228,32 @@ pub(super) async fn gateway_auth(
         );
         return response;
     }
+    if path == "/" && request.method() == axum::http::Method::GET && state.daemon_mode {
+        let remote_peer = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| !peer.0.ip().is_loopback());
+        let auth_required = state
+            .network
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config
+            .auth_required;
+        if remote_peer
+            && auth_required
+            && !crate::desktop_auth::authorized(&state, request.headers())
+            && !crate::network_api::lan_session_authorized(&state, request.headers())
+        {
+            return (
+                axum::http::StatusCode::FOUND,
+                [
+                    (header::LOCATION, "/lan-login"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+            )
+                .into_response();
+        }
+    }
     next.run(request).await
 }
 
@@ -251,22 +281,7 @@ pub(super) fn constant_time_eq(expected: &str, supplied: &str) -> bool {
 }
 
 fn auth_failure_limited(state: &AppState, peer: std::net::IpAddr) -> bool {
-    const MAX_FAILURES: u32 = 20;
-    const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
-    let now = std::time::Instant::now();
-    let mut network = state
-        .network
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !network.config.rate_limit {
-        return false;
-    }
-    network
-        .failed_auth
-        .retain(|_, (_, first)| now.duration_since(*first) < WINDOW);
-    let entry = network.failed_auth.entry(peer).or_insert((0, now));
-    entry.0 = entry.0.saturating_add(1);
-    entry.0 > MAX_FAILURES
+    crate::network_api::record_auth_failure(state, peer)
 }
 
 pub(super) fn daemon_control_authorized(state: &AppState, headers: &HeaderMap) -> bool {
