@@ -638,3 +638,113 @@ fn live_client_follows_daemon_restart_to_a_new_endpoint() {
     let stopped = daemon.command(&["daemon", "stop"]);
     assert!(stopped.status.success());
 }
+
+#[test]
+fn lan_daemon_start_uses_saved_network_settings_and_requires_access_token() {
+    use blora_types::daemon_network::{
+        DaemonListenScope, DaemonNetworkConfig, read_daemon_access_token,
+        save_daemon_network_config,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let daemon = DaemonHome {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_blora")),
+        home: temp.path().join("home"),
+    };
+    let probe = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    save_daemon_network_config(
+        &daemon.home,
+        &DaemonNetworkConfig {
+            version: 1,
+            listen_scope: DaemonListenScope::Lan,
+            port,
+            auth_required: true,
+            rate_limit: true,
+        },
+    )
+    .unwrap();
+
+    let output = Command::new(&daemon.binary)
+        .arg("--home")
+        .arg(&daemon.home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["daemon", "start", "--background"])
+        .output()
+        .expect("start daemon");
+    assert!(
+        output.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("0.0.0.0:"),
+        "expected a LAN exposure notice, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let discovery: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(daemon.home.join("daemon.json")).unwrap()).unwrap();
+    assert_eq!(
+        discovery["endpoint"].as_str().unwrap(),
+        format!("127.0.0.1:{port}"),
+        "discovery must keep pointing local clients at loopback"
+    );
+    let token = read_daemon_access_token(&daemon.home)
+        .unwrap()
+        .expect("LAN daemon must provision an access token");
+    assert!(token.starts_with("bld_"), "unexpected token: {token}");
+
+    let client = blora_tui::daemon_client::DaemonClient::connect_discovered(&daemon.home)
+        .expect("attach to the running daemon");
+    let view = client.network_settings().expect("read network settings");
+    assert_eq!(view["listen_scope"], "lan");
+    assert_eq!(view["port"], port);
+    assert_eq!(view["auth_required"], true);
+    assert_eq!(view["token"], token);
+    assert_eq!(view["active_bind"], format!("0.0.0.0:{port}"));
+    assert_eq!(view["restart_required"], false);
+
+    let url = format!("http://127.0.0.1:{port}/api/tui/preferences");
+    let status = |result: Result<ureq::Response, ureq::Error>| match result {
+        Ok(response) => response.status(),
+        Err(ureq::Error::Status(status, _)) => status,
+        Err(error) => panic!("request failed: {error}"),
+    };
+    assert_eq!(status(ureq::get(&url).call()), 401);
+    assert_eq!(
+        status(ureq::get(&url).set("Authorization", "Bearer wrong").call()),
+        401
+    );
+    assert_eq!(
+        status(
+            ureq::get(&url)
+                .set("Authorization", &format!("Bearer {token}"))
+                .call()
+        ),
+        200
+    );
+
+    let status_output = daemon.command(&["daemon", "status", "--json"]);
+    assert!(
+        status_output.status.success(),
+        "daemon status failed: {}",
+        String::from_utf8_lossy(&status_output.stderr)
+    );
+    let status_json: serde_json::Value = serde_json::from_slice(&status_output.stdout).unwrap();
+    assert_eq!(status_json["network"]["listen_scope"], "lan");
+    assert_eq!(status_json["network"]["auth_required"], true);
+    assert_eq!(status_json["network"]["access_token_configured"], true);
+    assert_eq!(status_json["network"]["bind"], format!("0.0.0.0:{port}"));
+
+    let stopped = daemon.command(&["daemon", "stop"]);
+    assert!(
+        stopped.status.success(),
+        "daemon stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+}

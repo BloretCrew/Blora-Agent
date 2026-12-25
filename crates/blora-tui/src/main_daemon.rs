@@ -88,6 +88,7 @@ pub(crate) enum Command {
     LoadSettings,
     WebStatus(SessionId, Option<serde_json::Value>),
     DaemonStatus,
+    NetworkStatus(Option<serde_json::Value>),
     RestartDaemon(std::path::PathBuf),
     StopDaemon {
         stop_running: bool,
@@ -119,6 +120,7 @@ pub(crate) enum Reply {
     GitIndicator(SessionId, Option<crate::view::GitStatusInfo>),
     McpStatus(SessionId, Result<McpPayload, String>),
     DaemonStatus(Box<Result<crate::daemon_client::DaemonRuntimeStatus, String>>),
+    NetworkStatus(Result<serde_json::Value, String>),
     ShadowPreferences(Box<Result<crate::daemon_client::TuiPreferences, String>>),
     DaemonRestarted(Result<(), String>),
     DaemonStopped(Result<(), String>),
@@ -1611,6 +1613,25 @@ impl Worker {
                     let status = self.client.runtime_status().map_err(text);
                     self.send(Reply::DaemonStatus(Box::new(status)));
                 }
+                Command::NetworkStatus(update) => {
+                    let result = match update {
+                        Some(body) => self.client.update_network_settings(&body),
+                        None => self.client.network_settings(),
+                    }
+                    .map_err(|error| match error {
+                        DaemonClientError::Http {
+                            status: 404 | 405, ..
+                        } => "此 daemon 不支持网络设置，请升级并重启 daemon".to_owned(),
+                        DaemonClientError::Http { status: 409, .. } => {
+                            "网络设置已改变，请重新读取后再修改".to_owned()
+                        }
+                        DaemonClientError::Http { status: 403, .. } => {
+                            "仅本机可管理 daemon 网络设置".to_owned()
+                        }
+                        other => text(other),
+                    });
+                    self.send(Reply::NetworkStatus(result));
+                }
                 Command::ShadowPreferences => {
                     let preferences = self.client.tui_preferences().map_err(text);
                     self.send(Reply::ShadowPreferences(Box::new(preferences)));
@@ -2545,6 +2566,7 @@ impl Ui {
         dialog.daemon.loading = true;
         *dialogs.settings_dialog = Some(dialog);
         let _ = self.dispatch(daemon, Command::DaemonStatus);
+        let _ = self.dispatch(daemon, Command::NetworkStatus(None));
         let _ = self.dispatch(daemon, Command::ShadowPreferences);
         if !self.settings_loaded {
             let _ = self.dispatch(daemon, Command::LoadSettings);
@@ -2800,9 +2822,27 @@ impl Ui {
                                 dialog.daemon.waiting_sessions = status.waiting_sessions.len();
                                 dialog.daemon.interrupted_requests =
                                     status.interrupted_requests.len();
+                                if let Some(network) = status.network {
+                                    if let Some(bind) = network.bind {
+                                        dialog.daemon.bind_address = bind;
+                                    }
+                                    if let Some(scope) = network.listen_scope {
+                                        dialog.daemon.listen_scope = scope;
+                                    }
+                                    if let Some(auth_required) = network.auth_required {
+                                        dialog.daemon.auth_required = auth_required;
+                                    }
+                                    dialog.daemon.lan_urls = network.lan_urls;
+                                }
                             }
                             Err(error) => dialog.daemon.error = Some(error),
                         }
+                    }
+                }
+                Ok(Reply::NetworkStatus(result)) => {
+                    changed = true;
+                    if let Some(dialog) = settings_dialog.as_mut() {
+                        dialog.finish_network(result);
                     }
                 }
                 Ok(Reply::ShadowPreferences(result)) => {
@@ -2826,7 +2866,10 @@ impl Ui {
                             if let Some(dialog) = settings_dialog.as_mut() {
                                 dialog.daemon.loading = false;
                                 dialog.daemon.error = None;
+                                dialog.network_status = None;
+                                dialog.network_editor = Default::default();
                             }
+                            let _ = self.dispatch(daemon, Command::NetworkStatus(None));
                             *status = "daemon 已重启，已自动重新连接".to_owned();
                         }
                         Err(error) => {
@@ -5408,6 +5451,9 @@ fn restart_daemon(client: &DaemonClient, workspace: &std::path::Path) -> Result<
     }
     // The process removes discovery before releasing the home lock.
     std::thread::sleep(Duration::from_millis(200));
+    let bind = blora_types::daemon_network::resolve_tui_bind(&home)
+        .map_err(text)?
+        .to_string();
     let executable = std::env::current_exe().map_err(text)?;
     let mut last_error = String::new();
     for _ in 0..3 {
@@ -5420,7 +5466,7 @@ fn restart_daemon(client: &DaemonClient, workspace: &std::path::Path) -> Result<
             .arg("start")
             .arg("--background")
             .arg("--bind")
-            .arg("127.0.0.1:0")
+            .arg(&bind)
             .output()
             .map_err(text)?;
         if output.status.success() {

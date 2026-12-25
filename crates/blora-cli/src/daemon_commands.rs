@@ -11,8 +11,9 @@ use std::sync::Arc;
 pub(crate) enum DaemonCommands {
     /// Run the daemon in the foreground or detach on Unix.
     Start {
-        #[arg(long, default_value = "127.0.0.1:8787")]
-        bind: String,
+        /// Bind address; defaults to saved TUI network settings or 127.0.0.1:8787.
+        #[arg(long)]
+        bind: Option<String>,
         /// Detach the daemon into a background process (Unix and Windows).
         #[arg(long)]
         background: bool,
@@ -27,8 +28,9 @@ pub(crate) enum DaemonCommands {
     Attach,
     /// Supervise a foreground daemon and restart it after unexpected exit.
     Supervise {
-        #[arg(long, default_value = "127.0.0.1:8787")]
-        bind: String,
+        /// Bind address; defaults to saved TUI network settings or 127.0.0.1:8787.
+        #[arg(long)]
+        bind: Option<String>,
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Maximum automatic restarts; 0 means unlimited with capped backoff.
@@ -52,17 +54,15 @@ pub(crate) fn dispatch(
     match command {
         DaemonCommands::Start { bind, background } => {
             if background {
-                return start_background(&home, explicit_workspace, &bind);
+                return start_background(&home, explicit_workspace, bind.as_deref());
             }
-            let address: std::net::SocketAddr = bind.parse()?;
-            if !address.ip().is_loopback() {
-                return Err("daemon only supports loopback addresses".into());
-            }
+            let address = daemon::resolve_start_bind(&home, bind.as_deref())?;
             let owner = daemon::acquire_exclusive_home(&home)?;
             let runtime_handle = tokio::runtime::Runtime::new()?;
             let listener =
                 runtime_handle.block_on(async { tokio::net::TcpListener::bind(address).await })?;
             let bound_address = listener.local_addr()?;
+            let discovery_address = blora_types::daemon_network::discovery_endpoint(bound_address);
             let control_token = uuid::Uuid::new_v4().to_string();
             let instance_id = uuid::Uuid::new_v4();
             let runtime = Arc::new(crate::state_commands::agent_runtime(
@@ -77,11 +77,16 @@ pub(crate) fn dispatch(
             let lock = daemon::DaemonLock::publish(
                 owner,
                 &home,
-                bound_address,
+                discovery_address,
                 instance_id,
                 &control_token,
             )?;
             println!("Blora daemon listening on http://{bound_address}");
+            if !bound_address.ip().is_loopback() {
+                println!(
+                    "network access enabled (token authentication required); local endpoint http://{discovery_address}"
+                );
+            }
             runtime_handle.block_on(blora_server::serve_with_listener_and_control_at(
                 runtime,
                 listener,
@@ -103,7 +108,7 @@ pub(crate) fn dispatch(
         } => daemon::supervise(
             &home,
             workspace.as_deref().or(explicit_workspace),
-            &bind,
+            bind.as_deref(),
             max_restarts,
         ),
         DaemonCommands::Stop { stop_running } => {
@@ -135,7 +140,7 @@ pub(crate) fn dispatch(
 fn start_background(
     home: &Path,
     workspace: Option<&Path>,
-    bind: &str,
+    bind: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     daemon::start_background(home, workspace, bind)
 }

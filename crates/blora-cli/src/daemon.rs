@@ -11,16 +11,25 @@ use serde::{Deserialize, Serialize};
 
 const PROTOCOL_VERSION: u32 = 1;
 
+pub(super) fn resolve_start_bind(
+    home: &Path,
+    explicit: Option<&str>,
+) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    let address = match explicit {
+        Some(bind) => bind.parse::<SocketAddr>()?,
+        None => blora_types::daemon_network::resolve_default_bind(home)?,
+    };
+    blora_types::daemon_network::authorize_bind(home, address)?;
+    Ok(address)
+}
+
 pub(super) fn supervise(
     home: &Path,
     workspace: Option<&Path>,
-    bind: &str,
+    bind: Option<&str>,
     max_restarts: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let address: SocketAddr = bind.parse()?;
-    if !address.ip().is_loopback() {
-        return Err("daemon supervisor only supports loopback addresses".into());
-    }
+    let _ = resolve_start_bind(home, bind)?;
     let executable = std::env::current_exe()?;
     let mut restarts = 0u32;
     loop {
@@ -29,7 +38,10 @@ pub(super) fn supervise(
         if let Some(workspace) = workspace {
             command.arg("--workspace").arg(workspace);
         }
-        command.args(["daemon", "start", "--bind", bind]);
+        command.args(["daemon", "start"]);
+        if let Some(bind) = bind {
+            command.args(["--bind", bind]);
+        }
         let status = command.status()?;
         if status.success() {
             eprintln!("supervised daemon exited normally; supervisor stopping");
@@ -98,16 +110,13 @@ impl Drop for BackgroundChild {
 pub(super) fn start_background(
     home: &Path,
     workspace: Option<&Path>,
-    bind: &str,
+    bind: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
-    let address: SocketAddr = bind.parse()?;
-    if !address.ip().is_loopback() {
-        return Err("background daemon only supports loopback addresses".into());
-    }
+    let address = resolve_start_bind(home, bind)?;
     if read_discovery(home)?.is_some() {
         return Err("daemon is already running".into());
     }
@@ -119,7 +128,7 @@ pub(super) fn start_background(
         .arg("daemon")
         .arg("start")
         .arg("--bind")
-        .arg(bind)
+        .arg(address.to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -148,6 +157,12 @@ pub(super) fn start_background(
             && verify_health(endpoint).is_ok()
         {
             println!("daemon started in background (pid {pid}) at http://{endpoint}");
+            if !address.ip().is_loopback() {
+                let local = blora_types::daemon_network::discovery_endpoint(address);
+                println!(
+                    "network access enabled on {address} (token authentication required); local endpoint http://{local}"
+                );
+            }
             child.0.take();
             return Ok(());
         }
@@ -249,7 +264,8 @@ pub(super) fn ensure_running(
                 .into());
         }
         attempts += 1;
-        if let Err(error) = start_background(home, workspace, "127.0.0.1:0") {
+        let bind = blora_types::daemon_network::resolve_tui_bind(home)?.to_string();
+        if let Err(error) = start_background(home, workspace, Some(&bind)) {
             // A concurrently starting client, or a previous daemon that is
             // still shutting down, can win the home lock after the initial
             // discovery check. Keep watching for its discovery record and
@@ -285,7 +301,7 @@ mod background_tests {
 pub(super) fn start_background(
     _home: &Path,
     _workspace: Option<&Path>,
-    _bind: &str,
+    _bind: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     Err("background daemon start requires Unix or Windows".into())
 }
@@ -858,6 +874,51 @@ foreach ($path in @($env:BLORA_TEST_HOME, $env:BLORA_TEST_TOKEN)) {
         drop(first);
         assert!(read_discovery(dir.path()).unwrap().is_none());
         assert!(!dir.path().join("daemon.control").exists());
+    }
+
+    #[test]
+    fn start_bind_follows_saved_network_settings_and_requires_auth() {
+        use blora_types::daemon_network::{
+            DaemonListenScope, DaemonNetworkConfig, read_daemon_access_token,
+            save_daemon_network_config,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert_eq!(
+            resolve_start_bind(home, None).unwrap(),
+            "127.0.0.1:8787".parse().unwrap()
+        );
+        assert!(
+            resolve_start_bind(home, Some("0.0.0.0:8787"))
+                .unwrap_err()
+                .to_string()
+                .contains("network exposure requires")
+        );
+        let config = DaemonNetworkConfig {
+            version: 1,
+            listen_scope: DaemonListenScope::Lan,
+            port: 9000,
+            auth_required: true,
+            rate_limit: true,
+        };
+        save_daemon_network_config(home, &config).unwrap();
+        assert_eq!(
+            resolve_start_bind(home, None).unwrap(),
+            "0.0.0.0:9000".parse().unwrap()
+        );
+        assert!(read_daemon_access_token(home).unwrap().is_some());
+        assert_eq!(
+            resolve_start_bind(home, Some("0.0.0.0:9000")).unwrap(),
+            "0.0.0.0:9000".parse().unwrap()
+        );
+        assert_eq!(
+            blora_types::daemon_network::resolve_tui_bind(home).unwrap(),
+            "0.0.0.0:9000".parse().unwrap()
+        );
+        assert_eq!(
+            blora_types::daemon_network::discovery_endpoint("0.0.0.0:9000".parse().unwrap()),
+            "127.0.0.1:9000".parse().unwrap()
+        );
     }
 }
 

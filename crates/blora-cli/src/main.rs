@@ -66,7 +66,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn start_daemon_background(
     home: &std::path::Path,
     workspace: Option<&std::path::Path>,
-    bind: &str,
+    bind: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     daemon::start_background(home, workspace, bind)
 }
@@ -97,11 +97,15 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
-    fn background_start_rejects_non_loopback_before_creating_home() {
+    fn background_start_rejects_unconfigured_network_bind_before_creating_home() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
-        let error = start_daemon_background(&home, None, "0.0.0.0:0").unwrap_err();
-        assert!(error.to_string().contains("only supports loopback"));
+        let error = start_daemon_background(&home, None, Some("0.0.0.0:0")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("network exposure requires daemon network settings")
+        );
         assert!(!home.exists());
     }
 
@@ -110,8 +114,9 @@ mod tests {
     fn background_start_failure_cleans_discovery_and_home_lock() {
         let dir = tempfile::tempdir().unwrap();
         let missing_workspace = dir.path().join("workspace-does-not-exist");
-        let error = start_daemon_background(dir.path(), Some(&missing_workspace), "127.0.0.1:0")
-            .unwrap_err();
+        let error =
+            start_daemon_background(dir.path(), Some(&missing_workspace), Some("127.0.0.1:0"))
+                .unwrap_err();
         assert!(
             error
                 .to_string()

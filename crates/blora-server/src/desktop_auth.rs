@@ -108,6 +108,7 @@ mod tests {
             desktop_tickets: Arc::default(),
             desktop_sessions: Arc::default(),
             connector: crate::connector::ConnectorManager::from_env(false),
+            network: Default::default(),
             stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_file: None,

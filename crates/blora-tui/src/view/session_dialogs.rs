@@ -248,7 +248,14 @@ fn render_settings_body(
     hits: &mut HitMap,
 ) {
     let native_settings = i18n::tr("harness.native_settings", "Blora 原生设置");
-    let pages = ["常规", "外观", native_settings.as_str(), "Daemon", "联网"];
+    let pages = [
+        "常规",
+        "外观",
+        native_settings.as_str(),
+        "Daemon",
+        "联网",
+        "网络",
+    ];
     debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
     let tab_width = (tabs.width / pages.len() as u16).max(1);
     for (index, label) in pages.iter().enumerate() {
@@ -364,6 +371,7 @@ fn render_settings_body(
             ("响应方式".to_owned(), "流式".to_owned()),
         ],
         crate::web_settings::PAGE => dialog.web_rows(model.tick),
+        crate::network_settings::PAGE => dialog.network_rows(model.tick),
         _ => {
             let daemon = &dialog.daemon;
             let status = if let Some(error) = &daemon.error {
@@ -379,6 +387,20 @@ fn render_settings_body(
                 "-".to_owned()
             } else {
                 daemon.endpoint.clone()
+            };
+            let listen_value = if daemon.bind_address.is_empty() {
+                endpoint
+            } else {
+                let scope = if daemon.listen_scope == "lan" {
+                    if daemon.auth_required {
+                        "局域网 · 鉴权"
+                    } else {
+                        "局域网"
+                    }
+                } else {
+                    "仅本机"
+                };
+                format!("{} · {scope}", daemon.bind_address)
             };
             let action = |row: usize| {
                 if !daemon.available {
@@ -398,7 +420,7 @@ fn render_settings_body(
             };
             let rows = vec![
                 ("Daemon 状态".to_owned(), status),
-                ("监听地址".to_owned(), endpoint),
+                ("监听地址".to_owned(), listen_value),
                 ("活动运行".to_owned(), daemon.active_runs.to_string()),
                 ("等待处理".to_owned(), daemon.waiting_sessions.to_string()),
                 (
@@ -479,6 +501,19 @@ fn render_settings_body(
                 (crate::web_settings::PAGE, 0..=4) if matches!(dialog.web_status, Some(Ok(_))) => {
                     Some("  ‹ ›")
                 }
+                (crate::network_settings::PAGE, 0..=3) if dialog.daemon.available => Some("  ‹ ›"),
+                (crate::network_settings::PAGE, 4) if dialog.daemon.available => {
+                    Some("  Enter 显示/隐藏")
+                }
+                (crate::network_settings::PAGE, 5) if dialog.daemon.available => {
+                    Some("  Enter 切换")
+                }
+                (crate::network_settings::PAGE, 6) if dialog.network_dirty() => {
+                    Some("  Enter 保存")
+                }
+                (crate::network_settings::PAGE, 8) if dialog.daemon.available => {
+                    Some("  Enter 重启")
+                }
                 (0, 4) => Some("  Enter ↗"),
                 (2, 0..=1) if value != "默认" => Some("  ← 重置"),
                 (3, 5) if dialog.daemon.available => Some("  Enter"),
@@ -500,6 +535,16 @@ fn render_settings_body(
             "自动模式允许将查询发给备用服务 · ←→ 修改"
         } else {
             "↑↓ 选择 · ←→ 修改 · Enter 保存 · Tab 切换 · Esc 返回"
+        }
+    } else if dialog.page == crate::network_settings::PAGE {
+        if !dialog.daemon.available {
+            "网络设置仅在连接 Daemon 时可用 · Tab 切换分类 · Esc 返回"
+        } else if dialog.network_editor.saving {
+            "正在保存网络设置"
+        } else if dialog.network_dirty() {
+            "←→ 修改 · Enter 保存到 Daemon · Esc 撤销"
+        } else {
+            "↑↓ 选择 · ←→ 修改 · Enter 保存/显示/重启 · Tab 切换 · Esc 返回"
         }
     } else if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
         if dialog.daemon_confirm.is_some() {

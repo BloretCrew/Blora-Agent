@@ -55,9 +55,34 @@ where
     let control_token = control_token.into();
     let instance_id = instance_id.into();
     let bind = listener.local_addr().map_err(|err| err.to_string())?;
-    if control_token.is_some() && !bind.ip().is_loopback() {
-        return Err("daemon control endpoint requires a loopback bind address".to_owned());
+    let daemon_mode = control_token.is_some();
+    let non_loopback = !bind.ip().is_loopback();
+    if !daemon_mode && !require_auth && non_loopback {
+        return Err("single-user server requires a loopback bind address".to_owned());
     }
+    let (network_config, access_token) = if daemon_mode {
+        let (config, token) =
+            crate::network_api::runtime_config_for_start(connector_home.as_deref(), bind)?;
+        if non_loopback {
+            if !bind.ip().is_unspecified() {
+                return Err(
+                    "network exposure requires a wildcard bind address (0.0.0.0 or ::)".to_owned(),
+                );
+            }
+            if !config.listen_scope.is_lan() || !config.auth_required {
+                return Err(
+                    "network exposure requires LAN scope with token authentication enabled"
+                        .to_owned(),
+                );
+            }
+            if token.as_deref().is_none_or(str::is_empty) {
+                return Err("network exposure requires a daemon access token".to_owned());
+            }
+        }
+        (config, token)
+    } else {
+        (Default::default(), None)
+    };
     let runtime = if require_auth {
         Arc::new(runtime.for_multi_user())
     } else {
@@ -119,7 +144,6 @@ where
         }
     });
     let runtime_for_shutdown = runtime.clone();
-    let daemon_mode = control_token.is_some();
     let state = AppState {
         runtime,
         workspace,
@@ -139,6 +163,13 @@ where
         desktop_tickets: Arc::default(),
         desktop_sessions: Arc::default(),
         connector: connector::ConnectorManager::from_env_for_home(true, connector_home.as_deref()),
+        network: Arc::new(Mutex::new(crate::network_api::DaemonNetworkRuntime {
+            home: connector_home,
+            bind: Some(bind),
+            config: network_config,
+            access_token,
+            failed_auth: HashMap::new(),
+        })),
     };
     let connector_task = connector::spawn_connector_task(state.clone(), shutdown_rx.clone());
     tracing::info!(

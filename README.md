@@ -68,7 +68,7 @@ blora connect login --server https://crew.example.com
 
 `login` 一次 OAuth 设备授权会写入两份独立凭据：模型网关的 `crewrouter.json` 与远程连接的 `connector.json`。也可用 `--model-only` 只登录模型。旧配对码方式保留为高级/兼容选项：`blora connect pair --server <url> --code <CODE>`（标记 deprecated）。
 
-常用命令：`blora connect status`（模型与远程两行状态）、`blora connect start`（Daemon 立即重连）、`blora connect stop`（远程离线、凭据保留）、`blora connect logout`（撤销连接器并清除两份配置）。本地 Daemon 仅监听回环地址，`crc_` 连接器令牌与 Daemon 控制令牌分离保存（配置文件权限 `0600`）；`blora-connector` 作为 Daemon 不可用时的独立兜底保留。
+常用命令：`blora connect status`（模型与远程两行状态）、`blora connect start`（Daemon 立即重连）、`blora connect stop`（远程离线、凭据保留）、`blora connect logout`（撤销连接器并清除两份配置）。Daemon 默认仅监听回环地址，可在 TUI「设置 → 网络」显式开放局域网；`crc_` 连接器令牌、Daemon 控制令牌与局域网访问令牌分离保存（配置文件权限 `0600`）；`blora-connector` 作为 Daemon 不可用时的独立兜底保留。
 
 CrewRouter 里的项目选择只会使用 daemon 已知的工作区。默认允许 daemon 启动目录及其子目录；需要从其他目录添加项目时，启动 daemon 前设置 `BLORA_WORKSPACE_ROOTS`（平台路径列表，Unix 用 `:` 分隔）：
 
@@ -111,7 +111,23 @@ cargo run -p blora-cli -- run --session ses_… --yes "fix the failing test"
 
 离线验收：运行 `cargo build -p blora-cli && cargo test -p blora-server`（使用本地临时 home 与模拟服务）。
 
-默认 `blora` 与 `blora tui` 按需启动同一数据目录的回环 daemon，并打开主 TUI。退出客户端不等于停服；用 `blora daemon status --json` 检查活动与中断请求，用 `blora daemon stop` 停止空闲服务。旧 Web 和非交互 Runtime 命令不会打开 daemon 正占用的数据库。Web 共享接入、远程网络档位和完整跨平台验收尚未交付。
+默认 `blora` 与 `blora tui` 按需启动同一数据目录的回环 daemon，并打开主 TUI。退出客户端不等于停服；用 `blora daemon status --json` 检查活动与中断请求，用 `blora daemon stop` 停止空闲服务。旧 Web 和非交互 Runtime 命令不会打开 daemon 正占用的数据库。局域网浏览器共享登录与完整跨平台验收尚未交付。
+
+### Daemon 网络与访问鉴权
+
+Daemon 默认只监听 `127.0.0.1`（未保存网络设置时，直接 `blora daemon start` 使用 `127.0.0.1:8787`，TUI 自动拉起使用临时端口）。需要从同一局域网的其他设备访问时，在 TUI 打开「设置 → 网络」（需连接本机 daemon）调整：
+
+- 监听范围：`仅本机` 只绑定回环地址；`局域网` 绑定通配地址 `0.0.0.0`，并强制开启访问令牌鉴权与固定非零端口。
+- 监听端口：回环模式可选 `0`（自动分配临时端口）或 `8787` / `9000` / `8080` / `3000`；局域网模式必须固定端口。
+- 访问鉴权：除轮换的 Daemon 控制令牌外，另签发 `bld_…` 访问令牌供远程客户端使用；关闭鉴权时自动退回仅本机监听。令牌保存在 `$BLORA_HOME/daemon.access`（`0600`），可显示/隐藏或一键轮换，轮换后旧令牌立即失效。
+- 失败限速：开启后单个 IP 在 60 秒内累计 20 次鉴权失败返回 `429`；每次成功鉴权会清除该 IP 的失败计数。
+- 应用方式：保存写入 `$BLORA_HOME/daemon.network.json`（版本化，冲突时提示重新读取），部分修改需「重启 Daemon 应用」后生效；`blora daemon start [--background]` 与 supervise 在未显式传 `--bind` 时也会沿用已保存设置。显式指定非回环 `--bind` 时必须是通配地址，且必须已保存「局域网 + 鉴权开启」的网络设置，否则拒绝启动。
+
+安全约束与远程访问方式：
+
+- 发现文件 `daemon.json` 始终发布回环地址，本机 TUI/CLI 与 `blora daemon status` 继续走回环；`/daemon/*` 控制接口（含网络设置）仅接受回环对端，远程无法修改配置。
+- 远程 API 客户端使用 `Authorization: Bearer bld_…` 访问 daemon 模式的 `/api/*` 与 `/ws`；未开启鉴权时不接受访问令牌。
+- 局域网开放走明文 HTTP，仅用于可信局域网或置于 HTTPS 反向代理之后；TUI 网络页会显示该提示并预览当前局域网访问地址。
 
 ### Windows
 

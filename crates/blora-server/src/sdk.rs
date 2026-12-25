@@ -103,6 +103,7 @@ fn sdk_state(runtime: Arc<Runtime>, workspace: PathBuf, stop: watch::Sender<bool
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     }
 }
 

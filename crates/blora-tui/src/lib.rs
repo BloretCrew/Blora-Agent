@@ -45,6 +45,7 @@ pub(crate) use interaction_state::TOOL_SUMMARY_DOUBLE_CLICK;
 pub(crate) use interaction_state::global_quit;
 use interaction_state::{DrawerAnimation, ScrollAnimation, ToolSummaryClick, TranscriptSelection};
 mod markdown;
+mod network_settings;
 mod onboarding;
 mod project_picker;
 mod provider_dialog;
@@ -654,6 +655,21 @@ fn run_main(
                         }
                     } else {
                         dialog.finish_web(Err("未连接到执行端".into()));
+                    }
+                }
+                let network_reload = dialog.take_network_reload();
+                let network_update = dialog.take_network_update();
+                if network_reload || network_update.is_some() {
+                    needs_redraw = true;
+                    if let Some(daemon) = &daemon {
+                        let update = if network_reload { None } else { network_update };
+                        if let Err(error) =
+                            daemon_ui.dispatch(daemon, main_daemon::Command::NetworkStatus(update))
+                        {
+                            dialog.finish_network(Err(error));
+                        }
+                    } else {
+                        dialog.finish_network(Err("网络设置仅支持 Daemon 模式".into()));
                     }
                 }
             }

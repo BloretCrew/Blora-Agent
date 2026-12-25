@@ -1433,6 +1433,7 @@ mod tests {
             maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_file: None,
             connector: ConnectorManager::new(dir.join("connector.json"), false),
+            network: Default::default(),
         }
     }
 
@@ -1814,6 +1815,7 @@ mod workspace_tests {
             maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_file: None,
             connector: ConnectorManager::new(dir.join("connector.json"), false),
+            network: Default::default(),
         }
     }
 

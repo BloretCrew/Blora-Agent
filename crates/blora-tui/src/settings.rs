@@ -13,7 +13,7 @@ static MARKDOWN_BLOCK_SPACING: AtomicBool = AtomicBool::new(true);
 static HIDE_EMPTY_SESSIONS: AtomicBool = AtomicBool::new(true);
 static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
 
-pub(crate) const SETTINGS_PAGE_COUNT: usize = 5;
+pub(crate) const SETTINGS_PAGE_COUNT: usize = 6;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +110,9 @@ impl InputAction {
         if dialog.page == crate::web_settings::PAGE {
             return self.apply_web(dialog);
         }
+        if dialog.page == crate::network_settings::PAGE {
+            return self.apply_network(dialog);
+        }
         let onboarding_row = |row| dialog.page == 0 && row == 4;
         match self {
             Self::Move(down) => dialog.move_selection(down, settings_page_len(dialog.page)),
@@ -156,6 +159,88 @@ impl InputAction {
                     dialog.web_editor.submit = true;
                 } else if dialog.selected < SAVE && self != Self::Confirm {
                     dialog.adjust_web(true);
+                }
+            }
+        }
+        InputOutcome::Stay
+    }
+
+    fn apply_network(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        use crate::network_settings::{RELOAD, RESTART, ROTATE, SAVE, TOKEN};
+        if dialog.network_editor.saving || dialog.network_editor.submit {
+            return InputOutcome::Stay;
+        }
+        match self {
+            Self::Move(down) => {
+                dialog.daemon_confirm = None;
+                dialog.move_selection(down, crate::network_settings::ROWS);
+            }
+            Self::Cancel if dialog.network_dirty() => {
+                dialog.network_editor.draft = None;
+                dialog.network_editor.saved = false;
+                dialog.daemon_confirm = None;
+            }
+            Self::Cancel => return InputOutcome::Close,
+            Self::NextPage | Self::SelectPage(_) if dialog.network_dirty() => (),
+            Self::NextPage => dialog.next_page(SETTINGS_PAGE_COUNT),
+            Self::SelectPage(page) => dialog.select_page(page, SETTINGS_PAGE_COUNT),
+            Self::Adjust(forward) => {
+                dialog.daemon_confirm = None;
+                if dialog.selected < crate::network_settings::FIELDS.len() {
+                    dialog.adjust_network(forward);
+                } else if dialog.selected == TOKEN && dialog.daemon.available {
+                    dialog.network_editor.reveal_token = !dialog.network_editor.reveal_token;
+                } else if dialog.selected == ROTATE && dialog.daemon.available {
+                    dialog.toggle_network_rotate();
+                }
+            }
+            Self::SelectRow(row) if row > RESTART => (),
+            action @ (Self::SelectRow(_) | Self::Confirm) => {
+                if let Self::SelectRow(row) = action {
+                    dialog.selected = row;
+                }
+                if !dialog.daemon.available {
+                    return InputOutcome::Stay;
+                }
+                match dialog.selected {
+                    row if row < crate::network_settings::FIELDS.len() => {
+                        dialog.daemon_confirm = None;
+                        dialog.adjust_network(true);
+                    }
+                    TOKEN => {
+                        dialog.daemon_confirm = None;
+                        dialog.network_editor.reveal_token = !dialog.network_editor.reveal_token;
+                    }
+                    ROTATE => {
+                        dialog.daemon_confirm = None;
+                        dialog.toggle_network_rotate();
+                    }
+                    SAVE => {
+                        dialog.daemon_confirm = None;
+                        if dialog.network_dirty() {
+                            dialog.network_editor.submit = true;
+                        }
+                    }
+                    RELOAD => {
+                        dialog.daemon_confirm = None;
+                        if dialog.network_status.is_some() {
+                            dialog.network_editor.draft = None;
+                            dialog.network_editor.reveal_token = false;
+                            dialog.network_editor.saved = false;
+                            dialog.network_editor.reload_requested = true;
+                        }
+                    }
+                    RESTART => {
+                        if dialog.network_dirty() {
+                            dialog.daemon_confirm = None;
+                        } else if dialog.daemon_confirm == Some(RESTART) {
+                            dialog.daemon_confirm = None;
+                            return InputOutcome::Daemon(DaemonAction::Restart);
+                        } else {
+                            dialog.daemon_confirm = Some(RESTART);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -504,6 +589,7 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
         0 => 5,
         1 => 10,
         crate::web_settings::PAGE => crate::web_settings::ROWS,
+        crate::network_settings::PAGE => crate::network_settings::ROWS,
         SETTINGS_DAEMON_PAGE => 13,
         _ => 4,
     }
@@ -773,6 +859,115 @@ mod input_tests {
         InputAction::Move(false).apply(&mut dialog);
         assert_eq!(dialog.daemon_confirm, None);
         assert_eq!(dialog.selected, 7);
+    }
+
+    #[test]
+    fn network_settings_editor_enforces_invariants_and_builds_versioned_update() {
+        use crate::network_settings::{PAGE, RELOAD, RESTART, ROTATE, ROWS, SAVE, TOKEN};
+        let mut dialog = view::SettingsDialog::with_daemon(PAGE, "127.0.0.1:8787".to_owned());
+        dialog.finish_network(Ok(serde_json::json!({
+            "version": 0,
+            "listen_scope": "loopback",
+            "port": 0,
+            "auth_required": true,
+            "rate_limit": true,
+            "token": null,
+            "token_preview": null,
+            "active_bind": "127.0.0.1:43210",
+            "restart_required": false,
+            "lan_urls": []
+        })));
+        assert_eq!(dialog.network_rows(0).len(), ROWS);
+        dialog.selected = 1;
+        InputAction::Adjust(true).apply(&mut dialog);
+        assert_eq!(dialog.network_rows(0)[1].1, "8787");
+        assert!(dialog.network_dirty());
+        dialog.selected = 0;
+        InputAction::Adjust(true).apply(&mut dialog);
+        assert_eq!(dialog.network_rows(0)[0].1, "局域网 (所有网卡)");
+        assert_eq!(dialog.network_rows(0)[2].1, "开启（必需）");
+        dialog.selected = 2;
+        InputAction::Adjust(true).apply(&mut dialog);
+        assert_eq!(dialog.network_rows(0)[0].1, "仅本机 (127.0.0.1)");
+        assert_eq!(dialog.network_rows(0)[2].1, "关闭（仅回环）");
+        dialog.selected = TOKEN;
+        InputAction::Confirm.apply(&mut dialog);
+        assert!(dialog.network_editor.reveal_token);
+        dialog.selected = ROTATE;
+        InputAction::Confirm.apply(&mut dialog);
+        assert_eq!(dialog.network_rows(0)[TOKEN].1, "保存后重新生成");
+        dialog.selected = SAVE;
+        InputAction::Confirm.apply(&mut dialog);
+        let update = dialog.take_network_update().unwrap();
+        assert_eq!(update["version"], 0);
+        assert_eq!(update["rotate_token"], true);
+        assert_eq!(update["listen_scope"], "loopback");
+        assert_eq!(update["auth_required"], false);
+        assert_eq!(update["port"], 8787);
+        assert!(dialog.network_editor.saving);
+        assert!(
+            dialog.network_rows(0)[SAVE]
+                .1
+                .contains(crate::view::spinner(0))
+        );
+        dialog.finish_network(Ok(serde_json::json!({
+            "version": 1,
+            "listen_scope": "loopback",
+            "port": 8787,
+            "auth_required": false,
+            "rate_limit": true,
+            "token": "bld_new",
+            "token_preview": "bld_…new",
+            "restart_required": false,
+            "lan_urls": []
+        })));
+        assert!(dialog.network_editor.saved);
+        dialog.selected = RELOAD;
+        InputAction::Confirm.apply(&mut dialog);
+        assert!(dialog.take_network_reload());
+        assert!(dialog.network_status.is_none());
+        dialog.finish_network(Ok(serde_json::json!({
+            "version": 1,
+            "listen_scope": "lan",
+            "port": 8787,
+            "auth_required": true,
+            "rate_limit": true,
+            "token": "bld_new",
+            "token_preview": "bld_…new",
+            "restart_required": true,
+            "lan_urls": ["http://192.0.2.1:8787"]
+        })));
+        dialog.selected = RESTART;
+        assert!(matches!(
+            InputAction::Confirm.apply(&mut dialog),
+            InputOutcome::Stay
+        ));
+        assert_eq!(dialog.daemon_confirm, Some(RESTART));
+        assert!(matches!(
+            InputAction::Confirm.apply(&mut dialog),
+            InputOutcome::Daemon(DaemonAction::Restart)
+        ));
+    }
+
+    #[test]
+    fn local_tui_network_page_is_unavailable_without_daemon() {
+        let mut dialog = view::SettingsDialog::new(crate::network_settings::PAGE);
+        assert!(!dialog.daemon.available);
+        dialog.selected = 0;
+        assert!(matches!(
+            InputAction::Adjust(true).apply(&mut dialog),
+            InputOutcome::Stay
+        ));
+        assert!(!dialog.network_dirty());
+        assert!(
+            dialog.network_rows(0)[crate::network_settings::SAVE]
+                .1
+                .contains("仅 Daemon 模式")
+        );
+        assert_eq!(
+            settings_page_len(crate::network_settings::PAGE),
+            crate::network_settings::ROWS
+        );
     }
 }
 

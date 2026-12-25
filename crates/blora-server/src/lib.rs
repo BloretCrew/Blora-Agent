@@ -19,6 +19,7 @@ mod github_oidc_api;
 pub(crate) use api_types::{RunAccepted, TaskQuery};
 pub(crate) use error::ApiError;
 mod marketplace_api;
+mod network_api;
 mod process_api;
 mod run_controls;
 mod run_recovery;
@@ -104,6 +105,7 @@ pub(crate) struct AppState {
     maintenance: Arc<std::sync::atomic::AtomicBool>,
     maintenance_file: Option<PathBuf>,
     pub(crate) connector: Arc<connector::ConnectorManager>,
+    network: Arc<Mutex<network_api::DaemonNetworkRuntime>>,
 }
 
 pub async fn serve(

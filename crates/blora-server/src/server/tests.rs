@@ -118,6 +118,7 @@ pub(crate) fn message_test_state(runtime: Arc<Runtime>, workspace: PathBuf) -> A
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     }
 }
 
@@ -190,6 +191,7 @@ impl OAuthHarness {
             maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_file: None,
             connector: crate::connector::ConnectorManager::from_env(false),
+            network: Default::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -462,7 +464,7 @@ async fn single_user_rejects_cross_origin_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daemon_control_server_rejects_non_loopback_listener() {
+async fn daemon_without_lan_auth_settings_rejects_non_loopback_listener() {
     let Some(address) = std::net::UdpSocket::bind("0.0.0.0:0")
         .ok()
         .and_then(|socket| socket.local_addr().ok())
@@ -489,7 +491,7 @@ async fn daemon_control_server_rejects_non_loopback_listener() {
     )
     .await
     .unwrap_err();
-    assert!(error.contains("requires a loopback bind address"));
+    assert!(error.contains("network exposure requires"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -518,6 +520,7 @@ async fn daemon_control_routes_require_token_and_stop_gracefully() {
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     };
     let router = app(state);
     let response = daemon_status(State(h.state.clone()), HttpHeaderMap::new()).await;
@@ -605,6 +608,7 @@ fn shutdown_test_state(
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     }
 }
 
@@ -706,6 +710,7 @@ async fn agent_cancel_route_distinguishes_requested_and_terminal() {
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     };
     let workspace = state.workspace.to_string_lossy().into_owned();
     let parent = state
@@ -1325,6 +1330,7 @@ async fn daemon_projection_marks_interrupted_ledger_run_without_rewriting_events
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     };
     let daemon_json = to_json(&daemon_state, &session_id).unwrap_or_else(|err| panic!("{}", err.0));
     assert_eq!(daemon_json.run_status.as_deref(), Some("interrupted"));
@@ -1516,6 +1522,7 @@ async fn interrupted_pending_approval_is_visible_but_cannot_be_resolved() {
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     };
     let daemon_harness = OAuthHarness::with_state(daemon_state).await;
     let (list_status, _, list_body) = daemon_harness
@@ -2355,6 +2362,7 @@ async fn daemon_mode_requires_bearer_token_for_session_api() {
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     };
     let harness = OAuthHarness::with_state(state).await;
     assert_eq!(harness.request("/api/sessions", "", None, "").await.0, 401);
@@ -2459,6 +2467,7 @@ async fn daemon_tui_preferences_are_bearer_protected_and_persistent() {
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     };
     let harness = OAuthHarness::with_state(state).await;
     assert_eq!(
@@ -2556,6 +2565,7 @@ async fn workspace_defaults_round_trip_through_tui_preferences() {
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     };
     let harness = OAuthHarness::with_state(state).await;
 
@@ -4282,6 +4292,7 @@ async fn session_client_leases_cover_two_clients_and_atomic_last_leave() {
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     };
     let h = OAuthHarness::with_state(state).await;
     let (s1, _, c1) = h
@@ -4488,6 +4499,7 @@ async fn event_history_is_bounded_and_ordered() {
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     };
     let h = OAuthHarness::with_state(state).await;
     let (status, _, page) = h
@@ -5054,6 +5066,7 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         .unwrap();
     let mut daemon_state = h.state.clone();
     daemon_state.daemon_mode = true;
+    daemon_state.control_token = Some("async-run-daemon-token".to_owned());
     daemon_state.cancels = Arc::new(Mutex::new(HashMap::new()));
     let daemon_harness = OAuthHarness::with_state(daemon_state).await;
     let (interrupted_retry, _, interrupted_body) = daemon_harness
@@ -5066,7 +5079,7 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
                 "confirmed":true,
                 "request_id":request_id
             })),
-            "",
+            "async-run-daemon-token",
         )
         .await;
     assert_eq!(interrupted_retry, 409, "{interrupted_body}");
@@ -5098,6 +5111,7 @@ async fn http_serves_css_and_sessions() {
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -5422,6 +5436,7 @@ async fn submit_run_resumes_a_paused_run_under_the_same_id() {
         maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         maintenance_file: None,
         connector: crate::connector::ConnectorManager::from_env(false),
+        network: Default::default(),
     };
     let session = runtime
         .create_session(blora_storage::CreateSession {

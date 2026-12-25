@@ -257,6 +257,7 @@ mod tests {
             maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_file: None,
             connector: crate::connector::ConnectorManager::from_env(false),
+            network: Default::default(),
         };
         let response = update_tui_preferences(
             State(state.clone()),
@@ -329,6 +330,7 @@ mod tests {
             maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_file: None,
             connector: crate::connector::ConnectorManager::from_env(false),
+            network: Default::default(),
         }
     }
 

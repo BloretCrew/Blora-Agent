@@ -2093,6 +2093,53 @@ mod tests {
     }
 
     #[test]
+    fn settings_network_page_shows_exposure_and_auth_controls() {
+        let state = SidebarState::default();
+        let mut model = sidebar_model(&[], &state);
+        let mut dialog =
+            SettingsDialog::with_daemon(crate::network_settings::PAGE, "127.0.0.1:8787".to_owned());
+        dialog.finish_network(Ok(serde_json::json!({
+            "version": 2,
+            "listen_scope": "lan",
+            "port": 8787,
+            "auth_required": true,
+            "rate_limit": true,
+            "token": "bld_secret_token",
+            "token_preview": "bld_…oken",
+            "active_bind": "0.0.0.0:8787",
+            "restart_required": false,
+            "lan_urls": ["http://192.168.1.5:8787"]
+        })));
+        dialog.selected = crate::network_settings::TOKEN;
+        dialog.network_editor.reveal_token = true;
+        model.settings_dialog = Some(&dialog);
+        model.dialog_stack = &[DialogId::Settings];
+        let (page, hits) = sidebar_frame(120, 30, &model);
+        let text = frame_text(&page);
+        for label in [
+            "网卡开放",
+            "局域网 (所有网卡)",
+            "访问鉴权",
+            "开启（必需）",
+            "登录失败限速",
+            "访问令牌",
+            "bld_secret_token",
+            "轮换访问令牌",
+            "保存到 Daemon",
+            "重启 Daemon 应用",
+            "http://192.168.1.5:8787",
+            "明文 HTTP",
+        ] {
+            assert!(text.contains(label), "{label}: {text}");
+        }
+        let (rect, _) = hits.settings_rows[crate::network_settings::SAVE];
+        assert_eq!(
+            hits.hit(rect.x, rect.y),
+            Some(Hit::SettingsRow(crate::network_settings::SAVE))
+        );
+    }
+
+    #[test]
     fn settings_page_uses_main_area_and_blocks_background() {
         let state = SidebarState::default();
         let mut model = sidebar_model(&[], &state);

@@ -6,9 +6,9 @@
 use super::*;
 use crate::{
     AppState, agents_api, assets, attachments, auth_api, auth_policy, client_state_api, connector,
-    daemon_api, github_oidc_api, marketplace_api, process_api, run_controls, session_clients,
-    session_collection, session_controls, session_events, session_lifecycle_api, session_runs,
-    system_api, tasks_api, teams_api, usage_api, websocket, workbench,
+    daemon_api, github_oidc_api, marketplace_api, network_api, process_api, run_controls,
+    session_clients, session_collection, session_controls, session_events, session_lifecycle_api,
+    session_runs, system_api, tasks_api, teams_api, usage_api, websocket, workbench,
 };
 use axum::Router;
 
@@ -23,6 +23,10 @@ pub(super) fn build(state: AppState, instance_id: Option<String>) -> Router {
         .route("/daemon/status", get(daemon_api::status))
         .route("/daemon/stop", post(daemon_api::stop))
         .route("/daemon/maintenance", post(daemon_api::maintenance))
+        .route(
+            "/daemon/network",
+            get(network_api::read).put(network_api::update),
+        )
         .route(
             "/daemon/desktop/ticket",
             post(crate::desktop_auth::create_ticket),

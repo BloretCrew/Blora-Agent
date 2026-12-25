@@ -119,6 +119,7 @@ pub(super) async fn gateway_auth(
         || path == "/ws"
     {
         if !state.require_auth
+            && !state.daemon_mode
             && !request
                 .headers()
                 .get(header::HOST)
@@ -139,6 +140,17 @@ pub(super) async fn gateway_auth(
             }
         }
     }
+    if state.daemon_mode
+        && path.starts_with("/daemon/")
+        && request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| !peer.0.ip().is_loopback())
+    {
+        // Daemon control endpoints stay local-only even when the API is
+        // exposed to the LAN with an access token.
+        return ApiError::forbidden().into_response();
+    }
     let public_api =
         path.starts_with("/api/auth/") || path == "/api/login" || path == "/api/settings";
     if path.starts_with("/daemon/") {
@@ -151,10 +163,40 @@ pub(super) async fn gateway_auth(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .unwrap_or_default();
-        if !constant_time_eq(state.control_token.as_deref().unwrap_or_default(), supplied)
-            && !crate::desktop_auth::authorized(&state, request.headers())
-        {
+        let (authorized, rate_limit) = {
+            let network = state
+                .network
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                network.bearer_authorized(state.control_token.as_deref(), supplied),
+                network.config.rate_limit,
+            )
+        };
+        if !authorized && !crate::desktop_auth::authorized(&state, request.headers()) {
+            if rate_limit
+                && let Some(peer) = request
+                    .extensions()
+                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    .map(|peer| peer.0.ip())
+                && auth_failure_limited(&state, peer)
+            {
+                return ApiError::too_many_requests("too many authentication failures")
+                    .into_response();
+            }
             return ApiError::unauthorized().into_response();
+        }
+        if let Some(peer) = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|peer| peer.0.ip())
+        {
+            state
+                .network
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .failed_auth
+                .remove(&peer);
         }
     }
     if state.require_auth && ((path.starts_with("/api/") && !public_api) || path == "/ws") {
@@ -206,6 +248,25 @@ pub(super) fn constant_time_eq(expected: &str, supplied: &str) -> bool {
             .zip(supplied.bytes())
             .fold(0u8, |acc, (left, right)| acc | (left ^ right))
             == 0
+}
+
+fn auth_failure_limited(state: &AppState, peer: std::net::IpAddr) -> bool {
+    const MAX_FAILURES: u32 = 20;
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+    let now = std::time::Instant::now();
+    let mut network = state
+        .network
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !network.config.rate_limit {
+        return false;
+    }
+    network
+        .failed_auth
+        .retain(|_, (_, first)| now.duration_since(*first) < WINDOW);
+    let entry = network.failed_auth.entry(peer).or_insert((0, now));
+    entry.0 = entry.0.saturating_add(1);
+    entry.0 > MAX_FAILURES
 }
 
 pub(super) fn daemon_control_authorized(state: &AppState, headers: &HeaderMap) -> bool {

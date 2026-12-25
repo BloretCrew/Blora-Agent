@@ -856,6 +856,7 @@ mod tests {
             maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_file: None,
             connector: ConnectorManager::new(config_path.clone(), true),
+            network: Default::default(),
         };
         let connector_task = spawn_connector_task(state.clone(), shutdown_rx);
 
@@ -925,6 +926,7 @@ mod tests {
             maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_file: None,
             connector: ConnectorManager::new(config_path, true),
+            network: Default::default(),
         }
     }
 

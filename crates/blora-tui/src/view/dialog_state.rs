@@ -634,6 +634,10 @@ impl ContextDialog {
 pub struct DaemonSettings {
     pub available: bool,
     pub endpoint: String,
+    pub bind_address: String,
+    pub listen_scope: String,
+    pub auth_required: bool,
+    pub lan_urls: Vec<String>,
     pub active_runs: usize,
     pub waiting_sessions: usize,
     pub interrupted_requests: usize,
@@ -653,6 +657,8 @@ pub struct SettingsDialog {
     pub(crate) web_editor: crate::web_settings::Editor,
     pub web_session: Option<blora_types::SessionId>,
     pub web_status: Option<Result<serde_json::Value, String>>,
+    pub(crate) network_editor: crate::network_settings::Editor,
+    pub network_status: Option<Result<serde_json::Value, String>>,
     /// Row waiting for a second Enter press before a destructive action runs.
     pub daemon_confirm: Option<usize>,
 }
@@ -674,6 +680,8 @@ impl SettingsDialog {
             web_editor: Default::default(),
             web_session: None,
             web_status: None,
+            network_editor: Default::default(),
+            network_status: None,
             daemon_confirm: None,
         }
     }

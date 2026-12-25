@@ -299,6 +299,22 @@ pub struct DaemonRuntimeStatus {
     pub active_sessions: Vec<DaemonActiveSession>,
     #[serde(default)]
     pub interrupted_requests: Vec<DaemonInterruptedRequest>,
+    #[serde(default)]
+    pub network: Option<DaemonNetworkStatus>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DaemonNetworkStatus {
+    #[serde(default)]
+    pub bind: Option<String>,
+    #[serde(default)]
+    pub listen_scope: Option<String>,
+    #[serde(default)]
+    pub auth_required: Option<bool>,
+    #[serde(default)]
+    pub access_token_configured: bool,
+    #[serde(default)]
+    pub lan_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

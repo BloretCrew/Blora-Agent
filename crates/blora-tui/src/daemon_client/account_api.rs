@@ -30,6 +30,34 @@ impl DaemonClient {
         })
     }
 
+    /// Read daemon network exposure and access-token settings. This control
+    /// endpoint stays local-only even when the API is exposed to the LAN.
+    pub fn network_settings(&self) -> Result<Value, DaemonClientError> {
+        self.require_control_token()?;
+        self.execute(true, |connection| {
+            self.agent
+                .get(&format!("{}/daemon/network", connection.base_url))
+                .set(
+                    "X-Blora-Daemon-Control",
+                    connection.control_token.as_deref().unwrap_or_default(),
+                )
+                .call()
+        })
+    }
+
+    pub fn update_network_settings(&self, body: &Value) -> Result<Value, DaemonClientError> {
+        self.require_control_token()?;
+        self.execute(false, |connection| {
+            self.agent
+                .put(&format!("{}/daemon/network", connection.base_url))
+                .set(
+                    "X-Blora-Daemon-Control",
+                    connection.control_token.as_deref().unwrap_or_default(),
+                )
+                .send_json(body.clone())
+        })
+    }
+
     /// Typed view of the runtime work reported by `/daemon/status`.
     pub fn runtime_status(&self) -> Result<DaemonRuntimeStatus, DaemonClientError> {
         let value = self.daemon_status()?;

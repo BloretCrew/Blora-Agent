@@ -65,11 +65,31 @@ pub(super) async fn status(
             }
         }
     }
+    let (bind, listen_scope, auth_required, access_token_configured, lan_urls) = {
+        let network = state
+            .network
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            network.bind.map(|bind| bind.to_string()),
+            network.config.listen_scope.as_str(),
+            network.config.auth_required,
+            network.access_token.is_some(),
+            network.config.lan_urls(),
+        )
+    };
     Ok(Json(
         json!({"active_runs": active_runs, "active_agents": active_agents,
         "waiting_sessions": waiting_sessions, "active_sessions": active_sessions,
         "interrupted_requests": interrupted_requests,
-        "maintenance": state.maintenance.load(std::sync::atomic::Ordering::SeqCst)}),
+        "maintenance": state.maintenance.load(std::sync::atomic::Ordering::SeqCst),
+        "network": {
+            "bind": bind,
+            "listen_scope": listen_scope,
+            "auth_required": auth_required,
+            "access_token_configured": access_token_configured,
+            "lan_urls": lan_urls,
+        }}),
     ))
 }
 
@@ -322,6 +342,7 @@ mod tests {
             maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_file: Some(home.join("maintenance.json")),
             connector: crate::connector::ConnectorManager::from_env(false),
+            network: Default::default(),
         };
         (state, store)
     }
