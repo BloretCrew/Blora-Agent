@@ -33,7 +33,21 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy -p blora-sdk -p blora-sdk-protocol -p blora-runtime -p blora-storage -p blora-tools -p blora-exec -p blora-web -p blora-context -p blora-policy --all-targets -- -D warnings
       - name: Rust workspace tests
-        run: env -u BLORA_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u GEMINI_API_KEY cargo test --workspace
+        shell: bash
+        run: |
+          # Keep going after failures and surface failing test names as
+          # annotations, mirroring the failure block in ci.yml.
+          set +e
+          env -u BLORA_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u GEMINI_API_KEY \
+            cargo test --workspace --no-fail-fast 2>&1 | tee test.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            {
+              grep -E '^(error(\[[A-Za-z0-9]+\])?: |failures:|test .* FAILED$|    [a-zA-Z0-9_:]+$)' test.log | head -60
+              tail -30 test.log
+            } | sed 's/^/::error::/' || true
+          fi
+          exit "$status"
       - name: Build CLI
         run: cargo build -p blora-cli
       - name: Node SDK
