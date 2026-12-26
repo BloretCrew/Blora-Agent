@@ -2581,9 +2581,8 @@ pub(crate) fn same_workspace(left: &str, right: &str) -> bool {
     if left == right {
         return true;
     }
-    match (canonical_workspace(left), canonical_workspace(right)) {
-        (left, right) => left == right,
-    }
+    let (left, right) = (canonical_workspace(left), canonical_workspace(right));
+    left == right
 }
 
 pub(crate) fn canonical_workspace(workspace: &str) -> String {
@@ -3171,7 +3170,7 @@ mod tests {
             })
             .unwrap();
         let agent_id = AgentId::parse(
-            &runtime
+            runtime
                 .spawn_subagent_background(
                     &parent,
                     "worker",
@@ -3302,7 +3301,7 @@ mod tests {
             ..RunOptions::default()
         };
         let agent_id = AgentId::parse(
-            &runtime
+            runtime
                 .spawn_subagent_background(&parent, "worker", "initial task", &options)
                 .unwrap(),
         )
@@ -3454,7 +3453,7 @@ mod tests {
                 })
                 .unwrap();
             let agent_id = AgentId::parse(
-                &runtime
+                runtime
                     .spawn_subagent_background(
                         &parent,
                         "worker",

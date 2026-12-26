@@ -114,7 +114,7 @@ impl Runtime {
         cancel: &CancelToken,
     ) -> Result<(Completion, String, Option<UiStreamSniffer>)> {
         let max_retries = retry::max_retries();
-        let mut ui_sniffer: Option<UiStreamSniffer> = None;
+        let mut ui_sniffer: Option<UiStreamSniffer>;
         loop {
             let provider = providers[*provider_index].as_ref();
             let mut attempt = 0u32;

@@ -71,6 +71,7 @@ fn read_follow_up(
 }
 
 impl SqliteStore {
+    #[allow(clippy::too_many_arguments)]
     pub fn reserve_agent_follow_up(
         &self,
         owner_session: &SessionId,
@@ -191,7 +192,7 @@ impl SqliteStore {
         owner_session: &SessionId,
         request_key: &str,
     ) -> Result<Option<AgentFollowUpTask>> {
-        read_follow_up(&*self.lock(), owner_session, request_key)
+        read_follow_up(&self.lock(), owner_session, request_key)
     }
 
     pub fn update_agent_follow_up(

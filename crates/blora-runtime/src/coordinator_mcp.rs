@@ -64,47 +64,6 @@ impl Runtime {
     }
 }
 
-#[cfg(test)]
-mod cache_tests {
-    #[test]
-    fn mcp_status_and_run_manager_share_connections_until_config_changes() {
-        let directory = tempfile::tempdir().unwrap();
-        let config_dir = directory.path().join(".blora");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        let config_path = config_dir.join("mcp.json");
-        std::fs::write(
-            &config_path,
-            r#"{"servers":{"first":{"command":"unused"}}}"#,
-        )
-        .unwrap();
-        let mut config = crate::RuntimeConfig::legacy();
-        config.include_workspace_mcp = true;
-        config.inherit_env = false;
-        let runtime = crate::Runtime::with_config(
-            blora_storage::SqliteStore::open_in_memory().unwrap(),
-            config,
-        );
-        let run_manager = runtime.mcp_manager(directory.path()).unwrap();
-        let status_manager = runtime.mcp_manager(directory.path()).unwrap();
-        assert!(run_manager.shares_connection_pool(&status_manager));
-        assert_eq!(
-            runtime.mcp_server_statuses(directory.path())[0].name,
-            "first"
-        );
-        std::fs::write(
-            &config_path,
-            r#"{"servers":{"second":{"command":"unused"}}}"#,
-        )
-        .unwrap();
-        let reloaded = runtime.mcp_manager(directory.path()).unwrap();
-        assert!(!run_manager.shares_connection_pool(&reloaded));
-        assert_eq!(
-            runtime.mcp_server_statuses(directory.path())[0].name,
-            "second"
-        );
-    }
-}
-
 impl Runtime {
     pub(super) fn mcp_tools(
         &self,
@@ -161,5 +120,46 @@ impl Runtime {
                 "unknown MCP catalog tool: {name}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    #[test]
+    fn mcp_status_and_run_manager_share_connections_until_config_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join(".blora");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("mcp.json");
+        std::fs::write(
+            &config_path,
+            r#"{"servers":{"first":{"command":"unused"}}}"#,
+        )
+        .unwrap();
+        let mut config = crate::RuntimeConfig::legacy();
+        config.include_workspace_mcp = true;
+        config.inherit_env = false;
+        let runtime = crate::Runtime::with_config(
+            blora_storage::SqliteStore::open_in_memory().unwrap(),
+            config,
+        );
+        let run_manager = runtime.mcp_manager(directory.path()).unwrap();
+        let status_manager = runtime.mcp_manager(directory.path()).unwrap();
+        assert!(run_manager.shares_connection_pool(&status_manager));
+        assert_eq!(
+            runtime.mcp_server_statuses(directory.path())[0].name,
+            "first"
+        );
+        std::fs::write(
+            &config_path,
+            r#"{"servers":{"second":{"command":"unused"}}}"#,
+        )
+        .unwrap();
+        let reloaded = runtime.mcp_manager(directory.path()).unwrap();
+        assert!(!run_manager.shares_connection_pool(&reloaded));
+        assert_eq!(
+            runtime.mcp_server_statuses(directory.path())[0].name,
+            "second"
+        );
     }
 }

@@ -457,6 +457,7 @@ mod tests {
                 KnownPayload::UserInput(UserInput {
                     text: "subagent result".to_owned(),
                     attachments: Vec::new(),
+                    ui_context: None,
                 }),
             )
         };

@@ -100,6 +100,7 @@ pub trait RuntimeStore: Send + Sync {
     ) -> Result<Option<EventEnvelope>> {
         Err(BloraError::storage("team task cancellation not supported"))
     }
+    #[allow(clippy::type_complexity)]
     fn reconcile_stale_team_dispatches(
         &self,
         _stale_before: DateTime<Utc>,
@@ -120,6 +121,7 @@ pub trait RuntimeStore: Send + Sync {
     ) -> Result<(Option<EventEnvelope>, Option<EventEnvelope>)> {
         Err(BloraError::storage("atomic agent completion not supported"))
     }
+    #[allow(clippy::too_many_arguments)]
     fn reserve_agent_follow_up(
         &self,
         _owner: &SessionId,
@@ -227,6 +229,7 @@ pub trait RuntimeStore: Send + Sync {
     ) -> Result<Vec<InboxItem>> {
         Err(BloraError::storage("agent message listing not supported"))
     }
+    #[allow(clippy::too_many_arguments)]
     fn insert_agent_message(
         &self,
         _target_session: &SessionId,

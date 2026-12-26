@@ -1119,10 +1119,7 @@ impl McpClient {
                 let stderr_buffer = Arc::clone(&stderr);
                 thread::spawn(move || {
                     let mut chunk = [0_u8; 1024];
-                    loop {
-                        let Ok(count) = stderr_reader.read(&mut chunk) else {
-                            break;
-                        };
+                    while let Ok(count) = stderr_reader.read(&mut chunk) {
                         if count == 0 {
                             break;
                         }
@@ -1872,7 +1869,7 @@ fn open_http_sse(
             let mut request = ureq::get(&url)
                 .set("Accept", "text/event-stream")
                 .set("MCP-Protocol-Version", PROTOCOL_VERSION)
-                .timeout(Duration::from_secs(timeout_secs.min(2).max(1)));
+                .timeout(Duration::from_secs(timeout_secs.clamp(1, 2)));
             for (key, value) in &headers {
                 request = request.set(key, value);
             }
@@ -2933,7 +2930,7 @@ mod tests {
         let server = thread::spawn(move || {
             let mut initialize_count = 0;
             let mut methods = Vec::new();
-            while methods.iter().any(|method| method == "tools/list") == false {
+            while !methods.iter().any(|method| method == "tools/list") {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
@@ -3432,7 +3429,7 @@ mod tests {
         let statuses = manager.server_statuses();
         assert_eq!(statuses.len(), 2);
         assert!(statuses[0].enabled);
-        assert!(statuses[1].enabled == false);
+        assert!(!statuses[1].enabled);
         assert!(!statuses[1].connected);
         assert_eq!(statuses[1].tool_count, 0);
         assert!(statuses[1].error.is_none());

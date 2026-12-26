@@ -204,14 +204,6 @@ pub(super) fn runtime_handled_tool(name: &str) -> bool {
     )
 }
 
-#[cfg(test)]
-mod runtime_handled_tests {
-    #[test]
-    fn agent_message_is_dispatched_by_runtime() {
-        assert!(super::runtime_handled_tool("agent_message"));
-    }
-}
-
 /// Keep at most this many spilled tool outputs per workspace.
 const MAX_SPILLED_OUTPUTS: usize = 50;
 
@@ -359,3 +351,11 @@ pub(super) const MAX_REASONING_CHARS: usize = 32_000;
 pub(super) const CONTINUE_PROMPT: &str = "[auto-continue] Your previous reply hit the output limit. Continue exactly where it stopped, without repeating earlier text.";
 /// Tool output for calls whose arguments JSON was cut off by the output limit.
 pub(super) const TRUNCATED_TOOL_ARGUMENTS_PROMPT: &str = "[truncated] The tool arguments above were cut off before the JSON finished, so the call did not run. Re-issue the call with much shorter arguments: for long file contents, make several small apply_patch edits or write the file in pieces instead of one write_file.";
+
+#[cfg(test)]
+mod runtime_handled_tests {
+    #[test]
+    fn agent_message_is_dispatched_by_runtime() {
+        assert!(super::runtime_handled_tool("agent_message"));
+    }
+}

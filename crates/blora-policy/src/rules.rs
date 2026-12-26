@@ -483,7 +483,7 @@ fn domain_match(pattern: &str, value: &str) -> bool {
     let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
     let value = value.trim_end_matches('.').to_ascii_lowercase();
     pattern == value
-        || (pattern.starts_with("*.") && value.ends_with(&pattern[1..]) && value != &pattern[2..])
+        || (pattern.starts_with("*.") && value.ends_with(&pattern[1..]) && value != pattern[2..])
 }
 
 pub fn requires_human_confirmation_command(command: &str) -> bool {

@@ -909,6 +909,7 @@ impl SqliteStore {
         Ok(Some(envelope))
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn reconcile_stale_team_dispatches(
         &self,
         stale_before: chrono::DateTime<Utc>,

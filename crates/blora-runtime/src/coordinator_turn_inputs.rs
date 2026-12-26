@@ -10,6 +10,7 @@ pub(super) struct TurnInputs {
 }
 
 impl Runtime {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_turn_inputs(
         &self,
         session_id: &SessionId,

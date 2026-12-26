@@ -547,7 +547,6 @@ impl Runtime {
         let mcp = resources.mcp.as_ref();
         let plugins = &resources.plugins;
         let mut tool_catalog = resources.tool_catalog;
-        let mut tools = resources.tools;
         let attachments = resources.attachments;
         let attachments: &dyn blora_content::AttachmentResolver = &attachments;
         let context_budget = resources.context_budget;
@@ -620,7 +619,7 @@ impl Runtime {
                     return Err(error);
                 }
             };
-            tools = turn_inputs.tools;
+            let tools = turn_inputs.tools;
             let tool_names = turn_inputs.tool_names;
             let mut messages = match context::prepare_turn_messages(context::TurnMessageContext {
                 runtime: self,

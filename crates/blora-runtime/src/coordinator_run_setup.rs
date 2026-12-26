@@ -19,7 +19,6 @@ pub(super) struct RunResources<'a> {
     pub(super) _mcp_lease: Option<crate::mcp::McpLease>,
     pub(super) plugins: Vec<crate::plugins::PluginSpec>,
     pub(super) tool_catalog: super::tool_lifecycle::RunToolCatalog,
-    pub(super) tools: Vec<ToolDeclaration>,
     pub(super) attachments: blora_exec::AttachmentStore<'a>,
     pub(super) context_budget: super::ContextBudget,
 }
@@ -65,7 +64,6 @@ impl Runtime {
             mcp.as_ref(),
             &plugins,
         );
-        let tools = tool_catalog.active(&std::collections::HashSet::new(), plan_mode);
         let attachments = blora_exec::AttachmentStore::new(workspace);
         let context_budget = super::ContextBudget::new(
             self.config
@@ -77,7 +75,6 @@ impl Runtime {
             _mcp_lease: mcp_lease,
             plugins,
             tool_catalog,
-            tools,
             attachments,
             context_budget,
         }

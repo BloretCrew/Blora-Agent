@@ -212,7 +212,7 @@ pub(super) fn read_mcp(
         .lines()
         .filter_map(|line| line.strip_prefix("data:"))
         .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .last()
+        .next_back()
         .ok_or_else(protocol)?;
     Ok(data)
 }

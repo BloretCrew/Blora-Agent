@@ -233,10 +233,20 @@ pub fn render_composer(
 }
 
 fn compact_status_text(status: &str) -> String {
+    let joined = status
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let status = joined.as_str();
     if let Some((prefix, rest)) = status.split_once("ses_") {
-        let short: String = rest.chars().take(6).collect();
-        if rest.chars().count() > 6 {
-            return format!("{prefix}ses_{short}…");
+        let id_end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(rest.len());
+        if id_end > 6 {
+            let short: String = rest[..id_end].chars().take(6).collect();
+            return format!("{prefix}ses_{short}…{}", &rest[id_end..]);
         }
     }
     status.to_owned()
@@ -463,5 +473,20 @@ pub fn fmt_tokens(n: u64) -> String {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else {
         format!("{}M", n / 1_000_000)
+    }
+}
+
+#[cfg(test)]
+mod status_text_tests {
+    use super::compact_status_text;
+
+    #[test]
+    fn compact_status_keeps_suffix_and_flattens_multiline() {
+        assert_eq!(
+            compact_status_text("Run ses_01a2b3c4d5e6f7: succeeded"),
+            "Run ses_01a2b3…: succeeded"
+        );
+        let flattened = compact_status_text("登录提示\n中断结果未知");
+        assert_eq!(flattened, "登录提示 · 中断结果未知");
     }
 }

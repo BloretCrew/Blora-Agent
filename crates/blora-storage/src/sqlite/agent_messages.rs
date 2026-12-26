@@ -5,6 +5,7 @@ use super::inbox::read_item;
 use super::*;
 use sha2::{Digest, Sha256};
 
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1654,6 +1655,7 @@ mod tests {
             KnownPayload::UserInput(blora_events::UserInput {
                 text: format!("[agent message from {sender}]\ndeliver me"),
                 attachments: Vec::new(),
+                ui_context: None,
             }),
         );
         let delivered = store
@@ -2424,6 +2426,7 @@ impl SqliteStore {
         Ok(true)
     }
 
+    #[allow(clippy::type_complexity)]
     fn agent_message_status_payload(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -2472,6 +2475,7 @@ impl SqliteStore {
         .transpose()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_agent_message(
         &self,
         target_session: &SessionId,
@@ -2503,6 +2507,7 @@ impl SqliteStore {
                 serde_json::to_vec(&(kind, correlation_id, text)).map_err(BloraError::storage)?
             )
         );
+        #[allow(clippy::type_complexity)]
         let existing: Option<(i64, String, String, String, String, String, Option<String>, String, String, String)> = tx.query_row(
             "SELECT id, mode, message, attachments, client_message_id, status, submission_hash, sender_session_id, session_id, created_at
              FROM steers WHERE sender_session_id=?1 AND target_agent_id=?2 AND agent_message_key=?3",
@@ -2528,6 +2533,7 @@ impl SqliteStore {
                     "agent message idempotency key conflict",
                 ));
             }
+            #[allow(clippy::type_complexity)]
             let original_item: (Option<String>, Option<String>, Option<String>, bool, String, Option<String>, Option<String>) = tx.query_row(
                 "SELECT sender_session_id, sender_agent_id, message_team_id, wake_requested, message_kind, correlation_id, rejection_reason FROM steers WHERE id=?1",
                 [id],
@@ -2896,6 +2902,7 @@ impl SqliteStore {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(BloraError::storage)?;
+        #[allow(clippy::type_complexity)]
         let request: Option<(
             String,
             Option<String>,
@@ -3085,10 +3092,10 @@ impl SqliteStore {
              VALUES (?1,'agent_message',?2,'[]',?3,?4,?5,?6,?7,?8,'pending',?9,?10,1,?11)",
             params![sender_session_id.as_str(), response_body, format!("agent-message:{}:{}", responder_session, response_key), self.clock.now().to_rfc3339(), responder_session.as_str(), Some(target_agent.as_str()), target_agent_id.as_str(), response_key, response_kind, correlation_id, failure_reason],
         ).map_err(BloraError::storage)?;
-        let response_message_id = Some(tx.last_insert_rowid());
+        let response_row_id = tx.last_insert_rowid();
         let payload = blora_events::AgentMessageResponse {
             request_message_id: request_id,
-            response_message_id,
+            response_message_id: Some(response_row_id),
             correlation_id: correlation_id.clone(),
             sender_session_id: responder_session.clone(),
             sender_agent_id: tx
@@ -3109,7 +3116,7 @@ impl SqliteStore {
         let event = event(payload);
         let envelope = self.append_agent_event(&tx, responder_session.as_str(), event)?;
         let response_payload = blora_events::AgentMessage {
-            message_id: response_message_id.expect("response row was inserted"),
+            message_id: response_row_id,
             schema_version: 1,
             correlation_id: Some(correlation_id.clone()),
             kind: response_kind.to_owned(),
@@ -3138,7 +3145,7 @@ impl SqliteStore {
             tx.execute("UPDATE steers SET status='failed', rejection_reason=?2, consumed_at=?3 WHERE id=?1", params![request_id, failure_reason, self.clock.now().to_rfc3339()]).map_err(BloraError::storage)?;
         }
         tx.commit().map_err(BloraError::storage)?;
-        Ok(Some((response_message_id.unwrap_or(request_id), envelope)))
+        Ok(Some((response_row_id, envelope)))
     }
 
     fn response_event_in_transaction(
@@ -3182,6 +3189,7 @@ impl SqliteStore {
         Ok(envelope)
     }
 
+    #[allow(clippy::type_complexity)]
     fn update_agent_message_in_transaction(
         &self,
         tx: &rusqlite::Transaction<'_>,

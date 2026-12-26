@@ -55,7 +55,7 @@ fn real_write_file_execution_records_output_and_completion() {
     runtime
         .reserve_run_request(&session_id, "real-tool-complete", "prompt-hash")
         .unwrap();
-    let recorder = Recorder::install(
+    let _recorder = Recorder::install(
         &runtime,
         vec![
             tool_reply(
@@ -3058,12 +3058,11 @@ fn present_ui_publishes_a_validated_interface_and_keeps_it_in_history() {
         published.payload["document"]["components"][0]["type"],
         "comparison"
     );
-    assert_eq!(
+    assert!(
         published.payload["document"]["summary"]
             .as_str()
             .unwrap()
-            .contains("数据库取舍"),
-        true
+            .contains("数据库取舍")
     );
 
     // The document survives the run and is readable from the transcript.
@@ -3994,13 +3993,12 @@ fn team_dispatch_filters_dependencies_counts_only_dispatched_tasks_and_preserves
     assert_eq!(blocked_task.status, "ready");
     assert_eq!(blocked_task.attempt, 0);
     assert_eq!(blocked_task.dispatch_agent_id, None);
-    for task_id in [&first] {
-        let task = runtime.store.get_team_task(task_id).unwrap().unwrap();
-        assert_eq!(task.status, "in_progress");
-        assert_eq!(task.attempt, 1);
-        assert!(task.dispatch_agent_id.is_some());
-        assert_eq!(task.assignee_agent_id, task.dispatch_agent_id);
-    }
+    let task_id = &first;
+    let task = runtime.store.get_team_task(task_id).unwrap().unwrap();
+    assert_eq!(task.status, "in_progress");
+    assert_eq!(task.attempt, 1);
+    assert!(task.dispatch_agent_id.is_some());
+    assert_eq!(task.assignee_agent_id, task.dispatch_agent_id);
     let second_task = runtime.store.get_team_task(&second).unwrap().unwrap();
     assert_eq!(second_task.status, "ready");
     assert_eq!(second_task.attempt, 0);
@@ -4025,23 +4023,22 @@ fn team_dispatch_filters_dependencies_counts_only_dispatched_tasks_and_preserves
         assert_eq!(event.run_id.as_ref(), Some(&run_id));
         assert_eq!(event.turn_id.as_ref(), Some(&turn_id));
     }
-    for task_id in [&first] {
-        let agent_id = runtime
-            .store
-            .get_team_task(task_id)
-            .unwrap()
-            .unwrap()
-            .dispatch_agent_id
-            .unwrap();
-        let result = runtime
-            .wait_subagent(&agent_id, std::time::Duration::from_secs(5))
-            .unwrap();
-        assert!(result.contains("completed"), "{result}");
-        let task = runtime.store.get_team_task(task_id).unwrap().unwrap();
-        assert_eq!(task.status, "review");
-        assert_eq!(task.dispatch_agent_id, Some(agent_id));
-        assert!(task.completed_at.is_none());
-    }
+    let task_id = &first;
+    let agent_id = runtime
+        .store
+        .get_team_task(task_id)
+        .unwrap()
+        .unwrap()
+        .dispatch_agent_id
+        .unwrap();
+    let result = runtime
+        .wait_subagent(&agent_id, std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(result.contains("completed"), "{result}");
+    let task = runtime.store.get_team_task(task_id).unwrap().unwrap();
+    assert_eq!(task.status, "review");
+    assert_eq!(task.dispatch_agent_id, Some(agent_id));
+    assert!(task.completed_at.is_none());
 }
 
 #[test]

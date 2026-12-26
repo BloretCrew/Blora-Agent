@@ -394,7 +394,7 @@ fn daemon_candidates_for(executable: &Path) -> Option<[PathBuf; 2]> {
     };
     Some([
         directory.join(DAEMON_BINARY),
-        directory.join(format!("{DAEMON_BINARY}-{suffix}")),
+        directory.join(format!("blora-{suffix}{}", std::env::consts::EXE_SUFFIX)),
     ])
 }
 

@@ -430,10 +430,9 @@ impl Runtime {
                         }
                         AuthorizationResult::AwaitingApproval => false,
                     }
-                } else if backend.policy().mode() == PermissionMode::Auto {
-                    true
-                } else if baseline == Some(blora_policy::Decision::Ask)
-                    && backend.policy().mode() == PermissionMode::Yolo
+                } else if backend.policy().mode() == PermissionMode::Auto
+                    || (baseline == Some(blora_policy::Decision::Ask)
+                        && backend.policy().mode() == PermissionMode::Yolo)
                 {
                     true
                 } else {

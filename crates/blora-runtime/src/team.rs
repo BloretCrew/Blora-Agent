@@ -981,13 +981,7 @@ impl Runtime {
                     Some(task.attempt),
                 )?;
                 let Some(envelope) = self.store.set_team_task_status_with_event(
-                    &id,
-                    &status,
-                    column.as_deref(),
-                    assignee,
-                    None,
-                    review,
-                    event,
+                    &id, &status, column, assignee, None, review, event,
                 )?
                 else {
                     return Err(BloraError::IllegalTransition {

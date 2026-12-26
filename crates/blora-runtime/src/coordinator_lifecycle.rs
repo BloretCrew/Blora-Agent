@@ -302,9 +302,7 @@ impl Runtime {
 
     fn review_value(report: &str) -> Option<serde_json::Value> {
         let report = report.trim();
-        let Some((header, body)) = report.split_once('\n') else {
-            return None;
-        };
+        let (header, body) = report.split_once('\n')?;
         if !header.starts_with("<subagent ")
             || !header.contains("role=\"limit_review\"")
             || !header.contains("status=\"completed\"")
@@ -317,12 +315,8 @@ impl Runtime {
             .split("</subagent>")
             .next()?
             .trim();
-        let Some(start) = body.find('{') else {
-            return None;
-        };
-        let Some(end) = body.rfind('}') else {
-            return None;
-        };
+        let start = body.find('{')?;
+        let end = body.rfind('}')?;
         serde_json::from_str::<serde_json::Value>(&body[start..=end]).ok()
     }
 
