@@ -431,7 +431,7 @@ mod tests {
                 text: "reading files".into(),
             }),
         );
-        let failed = envelope(
+        let mut failed = envelope(
             &id,
             4,
             KnownPayload::SubagentFailed(SubagentFailed {
@@ -440,6 +440,9 @@ mod tests {
                 status: None,
             }),
         );
+        // Stamped envelopes use the wall clock; pin timestamps so duration_ms is
+        // deterministically zero rather than occasionally rolling to 1ms.
+        failed.timestamp = spawned.timestamp;
         let late_spawn = envelope(
             &id,
             5,
