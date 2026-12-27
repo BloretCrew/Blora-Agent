@@ -55,6 +55,7 @@ class FakeElement {
   }
 
   get className() { return [...this._classes].join(' '); }
+  set className(value) { this._classes = new Set(String(value || '').split(/\s+/).filter(Boolean)); }
 
   _applyAttr(name, rawValue) {
     const value = rawValue === undefined ? '' : decodeAttr(rawValue);
@@ -182,6 +183,20 @@ class FakeElement {
 
   focus() { this.ownerDocument.activeElement = this; }
 
+  select() {}
+
+  setAttribute(name, value) { this._applyAttr(name, String(value)); }
+
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this);
+    this.parent = null;
+    this.isConnected = false;
+  }
+
+  click() {
+    this.dispatchEvent({ type: 'click', target: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopImmediatePropagation() {} });
+  }
+
   close() {
     this.open = false;
     this.dispatchEvent({ type: 'blora-close', target: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
@@ -250,19 +265,28 @@ function createClock() {
 
 function makeHarness(routes = {}) {
   const clock = createClock();
+  const byId = new Map();
   const document = {
     hidden: false,
     activeElement: null,
-    getElementById: () => null,
+    body: null,
+    getElementById: id => byId.get(id) || null,
     querySelector: () => null,
     querySelectorAll: () => [],
     addEventListener() {},
+    execCommand: () => false,
     createElement: tag => new FakeElement(tag, document),
   };
+  document.body = new FakeElement('body', document);
+  document.body.isConnected = true;
+  byId.set('baModel', new FakeElement('input', document));
+  const storage = new Map();
+  const clipboardWrites = [];
+  const openedUrls = [];
   const requests = [];
   const respond = async (method, path, body) => {
     requests.push({ method, path, body });
-    const handler = routes[`${method} ${path}`];
+    const handler = routes[`${method} ${path}`] || routes[`${method} ${path.split('?')[0]}`];
     if (handler) return handler(body);
     if (method === 'GET' && path === '/api/crewrouter/connection') {
       return Response.json({ connected: false, base_url: null, has_api_key: false });
@@ -283,7 +307,9 @@ function makeHarness(routes = {}) {
     removeEventListener() {},
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     customElements: { whenDefined: async () => {} },
-    open: () => null,
+    open: (url) => { openedUrls.push(url); },
+    innerHeight: 900,
+    innerWidth: 1280,
     app: { showToast() {} },
     location: { origin: 'http://127.0.0.1:8787' },
   };
@@ -310,8 +336,9 @@ function makeHarness(routes = {}) {
       confirm: async () => (confirmAnswers.length ? confirmAnswers.shift() : true),
     },
     fetch: fetchMock,
-    navigator: { clipboard: { writeText: async () => {} } },
-    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    navigator: { clipboard: { writeText: async value => { clipboardWrites.push(String(value)); } } },
+    Blob,
+    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: k => storage.delete(k) },
     setTimeout: (fn, ms) => clock.setTimeout(fn, ms),
     clearTimeout: id => clock.clearTimeout(id),
     setInterval: (fn, ms) => clock.setInterval(fn, ms),
@@ -331,29 +358,45 @@ function makeHarness(routes = {}) {
   page.runLocation = 'local';
   page.messages = [];
   page.renderThread = () => {};
-  page.startNew = () => {};
+  page.startNew = async () => { page.localThreadId = null; page.localSession = null; page.activeId = null; page.messages = []; };
   page.csrfHeaders = async extra => extra;
   let loadedModels = 0;
   let loadedConnectors = 0;
   page.loadModels = async () => { loadedModels++; };
   page.loadConnectors = async () => { loadedConnectors++; return true; };
+  page.loadHistory = async () => { page.historyLoads = (page.historyLoads || 0) + 1; };
+  page.loadLocalThread = async id => {
+    (page.loadedThreads ||= []).push(id);
+    page.localThreadId = id;
+    page.activeId = id;
+    page.localSession = { threadId: id, daemonSessionId: id };
+  };
+  page.appendError = msg => { page.lastError = msg; };
+  page.syncLocalPermission = value => { page.localPermission = value; };
+  page.persistLocalPermission = async value => { page.localPermission = value; return true; };
+  page.selectedPermission = () => page.localPermission || 'auto';
+  page.openModelLibrary = async () => { page.modelLibraryOpened = (page.modelLibraryOpened || 0) + 1; };
   return {
     page,
     clock,
     requests,
     modals,
     confirmAnswers,
+    clipboardWrites,
+    openedUrls,
+    document,
+    byId,
     stats: () => ({ loadedModels, loadedConnectors }),
   };
 }
 
 function click(node) {
   assert.ok(node, 'click target must exist');
-  node.dispatchEvent({ type: 'click', target: node, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
+  node.dispatchEvent({ type: 'click', target: node, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopImmediatePropagation() {} });
 }
 
 async function submit(form) {
-  form.dispatchEvent({ type: 'submit', target: form, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
+  form.dispatchEvent({ type: 'submit', target: form, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopImmediatePropagation() {} });
 }
 
 async function testConnectSlashAndHelp() {
@@ -516,6 +559,283 @@ async function testRemotePairReconnectUnpair() {
   assert.equal(h.clock.pendingCount(), 0);
 }
 
+
+async function testSlashHelpAliasesAndPermissions() {
+  const h = makeHarness();
+  await h.page.runLocalCommand('/help');
+  const helpText = h.page.messages.at(-1).content;
+  for (const cmd of ['/fork', '/compact', '/checkpoint', '/memory', '/git', '/plan', '/connect', '/export', '/usage']) {
+    assert.ok(helpText.includes(cmd), `/help must list ${cmd}`);
+  }
+  await h.page.runLocalCommand('/help git');
+  const filtered = h.page.messages.at(-1).content;
+  assert.ok(filtered.includes('/git') && filtered.includes('/diff'));
+  assert.ok(!filtered.includes('/fork'), '/help filter must exclude unrelated commands');
+
+  await h.page.runLocalCommand('/id');
+  assert.ok(h.page.messages.at(-1).content.includes('尚未打开会话'));
+  h.page.localThreadId = 'ses_perm';
+  h.page.localSession = { daemonSessionId: 'ses_perm' };
+
+  await h.page.runLocalCommand('/permission');
+  assert.ok(h.page.messages.at(-1).content.includes('当前运行权限'));
+
+  await h.page.runLocalCommand('/plan');
+  assert.ok(h.page.messages.at(-1).content.includes('plan'));
+  assert.equal(h.page.localPermission, 'plan');
+
+  await h.page.runLocalCommand('/plan off');
+  assert.equal(h.page.localPermission, 'auto');
+
+  h.confirmAnswers.push(true);
+  await h.page.runLocalCommand('/yes');
+  assert.equal(h.page.localPermission, 'bypassPermissions');
+
+  await h.page.runLocalCommand('/no');
+  assert.equal(h.page.localPermission, 'auto');
+
+  // bare /model opens model library instead of failing
+  h.page.models = [{ id: 'm1', name: 'Model One' }];
+  h.page.modelLibraryDialog = null;
+  h.page.mode = 'chat';
+  await h.page.runLocalCommand('/model');
+  assert.equal(h.page.modelLibraryOpened, 1);
+
+  // /m alias switches model by name
+  await h.page.runLocalCommand('/m Model');
+  assert.equal(h.page.selectedModel(), 'm1');
+
+  await h.page.runLocalCommand('/not-a-command');
+  assert.ok(h.page.messages.at(-1).content.includes('未识别的命令'));
+}
+
+async function testSessionLifecycleCommands() {
+  const sessionRows = [
+    { id: 'ses_new', title: '重构网络层', status: 'active', workspace_path: '/repo/a', updated_at: '2026-12-27T09:00:00Z' },
+    { id: 'ses_old', title: '修复样式', status: 'active', workspace_path: '/repo/b', updated_at: '2026-12-27T08:00:00Z' },
+    { id: 'ses_arc', title: '旧归档', status: 'archived', workspace_path: '/repo/c', updated_at: '2026-12-26T08:00:00Z' },
+  ];
+  let compacted = false;
+  const h = makeHarness({
+    'GET /api/sessions': async () => Response.json(sessionRows),
+    'POST /api/sessions/ses_new/fork': async () => Response.json({ id: 'ses_fork' }),
+    'POST /api/sessions/ses_new/archive': async () => Response.json({ archived: 'ses_new' }),
+    'POST /api/sessions/ses_arc/resume': async () => Response.json({ resumed: 'ses_arc' }),
+    'POST /api/sessions/ses_new/compact': async () => {
+      compacted = true;
+      return Response.json({ summary: '摘要：完成了模型连接部分' });
+    },
+    'POST /api/sessions/ses_new/checkpoint': async (body) => {
+      assert.deepEqual(body, { note: '上线前' });
+      return Response.json({ id: 'ses_new' });
+    },
+    'GET /api/sessions/ses_new/context': async () => Response.json({
+      session_id: 'ses_new', workspace_path: '/repo/a', last_sequence: 42,
+      input_tokens: 1234, output_tokens: 567, permission_mode: 'auto', provider: 'cr', model: 'model-x',
+    }),
+    'GET /api/usage': async () => Response.json({ input_tokens: 1500, output_tokens: 700, cached_tokens: 200 }),
+  });
+
+  h.page.localThreadId = 'ses_new';
+  h.page.localSession = { threadId: 'ses_new', daemonSessionId: 'ses_new' };
+
+  await h.page.runLocalCommand('/checkpoint 上线前');
+  assert.ok(h.page.messages.at(-1).content.includes('检查点已写入'));
+
+  await h.page.runLocalCommand('/context');
+  assert.ok(h.page.messages.at(-1).content.includes('1,234'));
+  assert.ok(h.page.messages.at(-1).content.includes('/repo/a'));
+
+  await h.page.runLocalCommand('/usage');
+  assert.ok(h.page.messages.at(-1).content.includes('2,200'));
+
+  await h.page.runLocalCommand('/fork');
+  assert.equal(h.page.localThreadId, 'ses_fork', '/fork opens the forked session');
+  assert.ok(h.page.messages.at(-1).content.includes('ses_fork'));
+
+  h.page.localThreadId = 'ses_new';
+  h.page.localSession = { threadId: 'ses_new', daemonSessionId: 'ses_new' };
+  await h.page.runLocalCommand('/compact');
+  assert.equal(compacted, true);
+  assert.ok(h.page.messages.at(-1).content.includes('摘要：完成了模型连接部分'));
+
+  await h.page.runLocalCommand('/goto 修复样式');
+  assert.equal(h.page.localThreadId, 'ses_old', '/goto switches by title substring');
+
+  await h.page.runLocalCommand('/next');
+  assert.equal(h.page.localThreadId, 'ses_new', '/next moves to the next session in updated_at order');
+
+  // /sessions opens a clickable picker
+  await h.page.runLocalCommand('/ls-sessions');
+  await h.clock.settle();
+  const modal = h.modals.at(-1);
+  const buttons = modal.element.querySelectorAll('[data-session-pick]');
+  assert.equal(buttons.length, 2, 'archived sessions hidden from default picker');
+  click(buttons[1]);
+  await h.clock.settle();
+  assert.equal(h.page.localThreadId, 'ses_old');
+
+  await h.page.runLocalCommand('/resume ses_arc');
+  assert.equal(h.page.localThreadId, 'ses_arc', '/resume restores archived session');
+
+  h.page.localThreadId = 'ses_new';
+  h.page.localSession = { threadId: 'ses_new', daemonSessionId: 'ses_new' };
+  await h.page.runLocalCommand('/archive');
+  assert.equal(h.page.localThreadId, null, '/archive clears active session via startNew');
+  assert.ok(h.page.messages.at(-1).content.includes('已归档会话'));
+}
+
+async function testMemoryGitExtensionsAndExport() {
+  const memories = [{ key: 'lang', value: '中文' }];
+  let exportedUrl = 0;
+  const origCreate = URL.createObjectURL;
+  URL.createObjectURL = () => `blob:test-${++exportedUrl}`;
+  try {
+    const h = makeHarness({
+      'GET /api/sessions/ses_m/memory': async () => Response.json({ memories }),
+      'POST /api/sessions/ses_m/memory': async (body) => {
+        if (body.action === 'remember') memories.push({ key: body.key, value: body.value });
+        if (body.action === 'forget') {
+          const idx = memories.findIndex(item => item.key === body.key);
+          if (idx >= 0) memories.splice(idx, 1);
+        }
+        return Response.json({ ok: true });
+      },
+      'GET /api/sessions/ses_m/extensions': async () => Response.json({
+        skills: ['review.md'], plugins: [{ name: 'demo', description: '示例插件' }],
+        mcp_servers: [{ name: 'fs', transport: 'stdio', connected: true, tool_count: 5, enabled: true }],
+      }),
+      'GET /api/sessions/ses_m/git/status': async () => Response.json({ branch: 'main', added: 10, removed: 3, ahead: 1, behind: 0, stashes: 0, clean: false }),
+      'GET /api/sessions/ses_m/git/diff': async () => Response.json({ diff: 'diff --git a/a b/a\n+hello' }),
+      'GET /api/sessions/ses_m/git/log': async () => Response.json({ log: 'abc123 commit message' }),
+      'GET /api/sessions/ses_m/git/files': async () => Response.json({ files: [{ path: 'src/a.rs', status: 'M' }] }),
+      'GET /api/sessions/ses_m/export': async () => Response.json({ events: [{ type: 'session.created' }] }),
+      'GET /api/approvals': async () => Response.json([{ id: 'ap1', summary: '运行 shell 命令', status: 'pending' }]),
+      'GET /api/tasks': async () => Response.json([{ id: 't1', title: '夜间构建', status: 'scheduled', cron: '0 0 * * *' }]),
+    });
+    h.page.localThreadId = 'ses_m';
+    h.page.localSession = { daemonSessionId: 'ses_m', workspace: '/ws' };
+
+    await h.page.runLocalCommand('/remember owner=Detrital');
+    assert.ok(h.page.messages.at(-1).content.includes('已记住'));
+    await h.page.runLocalCommand('/recall Det');
+    assert.ok(h.page.messages.at(-1).content.includes('Detrital'));
+    await h.page.runLocalCommand('/memory');
+    assert.ok(h.page.messages.at(-1).content.includes('lang'));
+    await h.page.runLocalCommand('/forget owner');
+    assert.equal(memories.length, 1);
+
+    await h.page.runLocalCommand('/skills');
+    assert.ok(h.page.messages.at(-1).content.includes('review.md'));
+    await h.page.runLocalCommand('/mcp');
+    assert.ok(h.page.messages.at(-1).content.includes('已连接'));
+
+    await h.page.runLocalCommand('/git');
+    assert.ok(h.page.messages.at(-1).content.includes('main') && h.page.messages.at(-1).content.includes('+10'));
+    await h.page.runLocalCommand('/diff');
+    assert.ok(h.page.messages.at(-1).content.includes('```diff') && h.page.messages.at(-1).content.includes('+hello'));
+    await h.page.runLocalCommand('/log');
+    assert.ok(h.page.messages.at(-1).content.includes('abc123'));
+    await h.page.runLocalCommand('/ls');
+    assert.ok(h.page.messages.at(-1).content.includes('src/a.rs'));
+
+    await h.page.runLocalCommand('/tasks');
+    assert.ok(h.page.messages.at(-1).content.includes('夜间构建'));
+    await h.page.runLocalCommand('/approvals');
+    assert.ok(h.page.messages.at(-1).content.includes('运行 shell 命令'));
+
+    await h.page.runLocalCommand('/pwd');
+    assert.ok(h.page.messages.at(-1).content.includes('/ws'));
+
+    h.page.messages.push({ role: 'assistant', content: '回复内容 ABC' });
+    await h.page.runLocalCommand('/copy');
+    assert.deepEqual(h.clipboardWrites.at(-1), '回复内容 ABC');
+
+    await h.page.runLocalCommand('/export');
+    assert.equal(exportedUrl, 1, '/export builds a downloadable JSON blob');
+
+    // plain-text daemon errors surface cleanly without uncaught rejection
+    const failHarness = makeHarness({
+      'GET /api/sessions/ses_m/git/status': async () => new Response('not a git repository', { status: 400 }),
+    });
+    failHarness.page.localThreadId = 'ses_m';
+    failHarness.page.localSession = { daemonSessionId: 'ses_m' };
+    await failHarness.page.runLocalCommand('/git');
+    assert.ok(failHarness.page.messages.at(-1).content.includes('not a git repository'));
+  } finally {
+    URL.createObjectURL = origCreate;
+  }
+}
+
+function keyEvent(key, extra = {}) {
+  return { key, shiftKey: false, isComposing: false, preventDefault() {}, stopImmediatePropagation() {}, ...extra };
+}
+
+async function testSlashAutocomplete() {
+  const h = makeHarness();
+  h.page.localThreadId = 'ses_auto';
+  h.page.localSession = { daemonSessionId: 'ses_auto' };
+  const input = new FakeElement('textarea', h.document);
+  input.value = '';
+  input.style.height = '';
+  input.getBoundingClientRect = () => ({ left: 24, top: 700, width: 520 });
+  h.byId.set('baInput', input);
+
+  input.value = '/';
+  h.page.syncSlashMenu();
+  const menu = h.page._slashMenuEl;
+  assert.ok(menu && menu.hidden === false, 'typing / opens slash menu');
+  assert.ok(h.page._slashMatches.length >= 10, 'bare / lists common commands');
+
+  input.value = '/chec';
+  h.page.syncSlashMenu();
+  assert.equal(h.page._slashMatches.length, 1);
+  assert.equal(h.page._slashMatches[0].name, 'checkpoint');
+  const handledEnter = h.page.handleSlashMenuKey(keyEvent('Enter'));
+  assert.equal(handledEnter, true);
+  assert.equal(input.value, '', 'Enter on an executable command clears input and runs it');
+  assert.equal(menu.hidden, true, 'menu closes after execution');
+  await h.clock.settle();
+  assert.ok(h.requests.some(r => r.path === '/api/sessions/ses_auto/checkpoint' && r.method === 'POST'));
+
+  // needsArg command completes into input on Enter instead of running
+  input.value = '/rem';
+  input.value = '/remember';
+  h.page._slashDismissedFor = '';
+  h.page.syncSlashMenu();
+  assert.ok(h.page.handleSlashMenuKey(keyEvent('Tab')));
+  assert.equal(input.value, '/remember ');
+  input.value = '/forget';
+  h.page.syncSlashMenu();
+  h.page.handleSlashMenuKey(keyEvent('Enter'));
+  assert.equal(input.value, '/forget ');
+
+  // Escape dismisses for the current token
+  input.value = '/git';
+  h.page._slashDismissedFor = '';
+  h.page.syncSlashMenu();
+  assert.equal(menu.hidden, false);
+  assert.equal(h.page.handleSlashMenuKey(keyEvent('Escape')), true);
+  assert.equal(menu.hidden, true);
+  h.page.handleSlashMenuKey(keyEvent('ArrowDown'));
+  assert.equal(menu.hidden, true, 'dismissed token does not reopen on arrows');
+
+  // plain message text never opens slash menu
+  input.value = '普通消息';
+  h.page._slashDismissedFor = '';
+  h.page.syncSlashMenu();
+  assert.equal(menu.hidden, true);
+
+  // ArrowDown selection + Enter executes highlighted command (/status)
+  h.page.messages = [];
+  input.value = '/sta';
+  h.page.syncSlashMenu();
+  assert.equal(h.page._slashMatches[0].name, 'status');
+  assert.equal(h.page.handleSlashMenuKey(keyEvent('Enter')), true);
+  assert.equal(input.value, '');
+  assert.ok(h.page.messages.at(-1).content.includes('当前状态'));
+}
+
 (async () => {
   assert.ok(indexHtml.includes('data-open-connect'), 'composer tools popover offers the connect entry');
   assert.ok(agentCss.includes('.ba-connect-center'), 'connect center styles are embedded in blora-agent.css');
@@ -525,5 +845,9 @@ async function testRemotePairReconnectUnpair() {
   await testOAuthLoginFlow();
   await testApiKeyPlainTextErrorAndSave();
   await testRemotePairReconnectUnpair();
-  console.log('PASS: Web /connect command, OAuth device login, API key flow, remote connector lifecycle and cleanup');
+  await testSlashHelpAliasesAndPermissions();
+  await testSessionLifecycleCommands();
+  await testMemoryGitExtensionsAndExport();
+  await testSlashAutocomplete();
+  console.log('PASS: Web /connect command, common slash commands (/help fork archive compact memory git etc.) and autocomplete');
 })().catch(error => { console.error(error); process.exitCode = 1; });

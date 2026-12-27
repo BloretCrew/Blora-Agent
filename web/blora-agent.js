@@ -17,6 +17,83 @@
   }
 
   const BA_LOADER_INTERVAL = 420;
+  // Shared registry for Web slash commands: autocomplete, alias lookup and `/help`
+  // all derive from this table so they stay consistent.
+  const BA_SLASH_SPECS = [
+    { name: 'help', aliases: ['?'], args: '[关键词]', desc: '列出斜杠命令，或按关键词筛选', group: '常用' },
+    { name: 'connect', aliases: [], args: '[login|key|pair]', desc: '连接 CrewRouter（模型登录、API Key 接入与远程配对）', group: '常用' },
+    { name: 'new', aliases: ['clear'], args: '', desc: '新开会话（/clear 同义）', group: '常用' },
+    { name: 'model', aliases: ['m'], args: '[名称或 ID]', desc: '不带参数打开模型库，带参数直接切换模型', group: '常用' },
+    { name: 'copy', aliases: [], args: '', desc: '复制最后一条助手回复到剪贴板', group: '常用' },
+    { name: 'status', aliases: [], args: '', desc: '查看连接器、模型、权限与运行状态', group: '运行与上下文' },
+    { name: 'cancel', aliases: ['stop'], args: '', desc: '停止当前正在运行的任务', group: '运行与上下文' },
+    { name: 'context', aliases: [], args: '', desc: '查看 token 用量、事件序号、模型与工作区上下文', group: '运行与上下文' },
+    { name: 'compact', aliases: [], args: '', desc: '压缩当前会话历史并重新加载记录', group: '运行与上下文' },
+    { name: 'checkpoint', aliases: [], args: '[备注]', desc: '写入恢复检查点', group: '运行与上下文' },
+    { name: 'usage', aliases: [], args: '', desc: '查看本会话 token 消耗统计', group: '运行与上下文' },
+    { name: 'tasks', aliases: [], args: '', desc: '列出后台任务', group: '运行与上下文' },
+    { name: 'approvals', aliases: [], args: '', desc: '列出待审批请求', group: '运行与上下文' },
+    { name: 'sessions', aliases: ['ls-sessions'], args: '', desc: '打开会话列表弹窗，点击切换会话', group: '会话管理' },
+    { name: 'goto', aliases: ['open', 'switch'], args: '[ID、序号或标题]', desc: '切换会话；不带参数打开会话选择器', group: '会话管理' },
+    { name: 'next', aliases: [], args: '', desc: '切换到下一个会话', group: '会话管理' },
+    { name: 'prev', aliases: [], args: '', desc: '切换到上一个会话', group: '会话管理' },
+    { name: 'id', aliases: [], args: '', desc: '显示当前会话 ID', group: '会话管理' },
+    { name: 'pwd', aliases: [], args: '', desc: '显示当前工作区路径', group: '会话管理' },
+    { name: 'fork', aliases: [], args: '', desc: '分叉当前会话并打开副本', group: '会话管理' },
+    { name: 'archive', aliases: [], args: '', desc: '归档当前会话（可用 /resume 恢复）', group: '会话管理' },
+    { name: 'resume', aliases: [], args: '<ID或标题>', desc: '恢复已归档的会话', group: '会话管理', needsArg: true },
+    { name: 'reload', aliases: [], args: '', desc: '刷新会话、模型与连接器列表', group: '会话管理' },
+    { name: 'export', aliases: [], args: '', desc: '导出当前会话为 JSON 文件', group: '会话管理' },
+    { name: 'permission', aliases: ['permissions', 'policy'], args: '[模式]', desc: '查看或设置权限：auto / acceptEdits / default / plan / bypassPermissions', group: '权限与模式' },
+    { name: 'plan', aliases: [], args: '[on|off]', desc: '切换到只读 Plan 权限（off 恢复 auto）', group: '权限与模式' },
+    { name: 'yes', aliases: [], args: '[on|off]', desc: '开启 bypassPermissions 全部允许（off 恢复 auto）', group: '权限与模式' },
+    { name: 'no', aliases: [], args: '', desc: '恢复自动权限模式 auto', group: '权限与模式' },
+    { name: 'auto', aliases: [], args: '[on|off]', desc: '切换自动权限模式 auto', group: '权限与模式' },
+    { name: 'mode', aliases: [], args: '[code|work|agent]', desc: '查看或切换会话运行模式', group: '权限与模式' },
+    { name: 'code', aliases: [], args: '', desc: '以 code（编码）模式新开会话', group: '权限与模式' },
+    { name: 'work', aliases: [], args: '', desc: '以 work（办公）模式新开会话', group: '权限与模式' },
+    { name: 'agent', aliases: [], args: '', desc: '以 agent（智能体）模式新开会话', group: '权限与模式' },
+    { name: 'memory', aliases: ['mem'], args: '[键名]', desc: '列出工作区记忆或查看指定键', group: '记忆与扩展' },
+    { name: 'remember', aliases: [], args: '<键>=<内容>', desc: '保存一条工作区记忆', group: '记忆与扩展', needsArg: true },
+    { name: 'recall', aliases: [], args: '<关键词>', desc: '按关键词搜索工作区记忆', group: '记忆与扩展', needsArg: true },
+    { name: 'forget', aliases: [], args: '<键>', desc: '删除指定键名的记忆', group: '记忆与扩展', needsArg: true },
+    { name: 'skills', aliases: [], args: '', desc: '列出当前工作区可用技能', group: '记忆与扩展' },
+    { name: 'plugins', aliases: [], args: '', desc: '列出已安装插件', group: '记忆与扩展' },
+    { name: 'mcp', aliases: [], args: '', desc: '列出 MCP 服务器及连接状态', group: '记忆与扩展' },
+    { name: 'git', aliases: [], args: '', desc: '查看 Git 分支与增删行数统计', group: 'Git' },
+    { name: 'diff', aliases: [], args: '', desc: '查看 Git 工作区 diff', group: 'Git' },
+    { name: 'log', aliases: [], args: '', desc: '查看最近 Git 提交记录', group: 'Git' },
+    { name: 'files', aliases: ['ls'], args: '', desc: '列出 Git 变更文件', group: 'Git' },
+  ];
+
+  const BA_SLASH_BY_TOKEN = (() => {
+    const map = new Map();
+    for (const spec of BA_SLASH_SPECS) {
+      map.set(spec.name, spec);
+      for (const alias of spec.aliases) if (!map.has(alias)) map.set(alias, spec);
+    }
+    return map;
+  })();
+
+  function matchBaSlash(input) {
+    const raw = String(input || '');
+    if (!/^\/\S*$/.test(raw)) return [];
+    const query = raw.slice(1).toLowerCase();
+    if (!query) return BA_SLASH_SPECS.slice(0, 16);
+    const ranked = [];
+    BA_SLASH_SPECS.forEach((spec, order) => {
+      const name = spec.name;
+      let score = -1;
+      if (name === query) score = 0;
+      else if (name.startsWith(query)) score = 1;
+      else if (spec.aliases.some(alias => alias === query)) score = 1;
+      else if (spec.aliases.some(alias => alias.startsWith(query))) score = 2;
+      else if (name.includes(query)) score = 3;
+      if (score >= 0) ranked.push({ spec, score, order });
+    });
+    return ranked.sort((a, b) => a.score - b.score || a.order - b.order).slice(0, 12).map(item => item.spec);
+  }
+
   function safeSeriesIconUrl(value) {
     const raw = String(value ?? '').trim();
     if (!raw || raw.includes('\\') || /[\u0000-\u001f\u007f]/.test(raw)) return '';
@@ -622,6 +699,17 @@
         this.send();
       });
       document.getElementById('baInput')?.addEventListener('keydown', (event) => {
+        if (this.handleSlashMenuKey(event)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          return;
+        }
+      });
+      document.getElementById('baInput')?.addEventListener('focus', () => this.syncSlashMenu());
+      document.getElementById('baInput')?.addEventListener('blur', () => {
+        setTimeout(() => this.syncSlashMenu(), 120);
+      });
+      document.getElementById('baInput')?.addEventListener('keydown', (event) => {
         if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
           event.preventDefault();
           this.send();
@@ -641,6 +729,7 @@
       document.querySelector('#bloraAgentPage .chat-identity')?.addEventListener('click', () => this.toggleContextPanel());
       document.getElementById('baInput')?.addEventListener('input', ({ target }) => {
         this.syncComposerState();
+        this.syncSlashMenu();
         target.style.height = 'auto';
         target.style.height = `${target.scrollHeight + 2}px`;
       });
@@ -5643,6 +5732,7 @@
       if (this.mode === 'chat' && this.runLocation === 'local' && text.startsWith('/')) {
         input.value = '';
         input.style.height = '';
+        this._hideSlashMenu();
         this.syncComposerState();
         await this.runLocalCommand(text);
         return;
@@ -5690,91 +5780,671 @@
       return this.sendChat(text, model, chatAttachments);
     },
 
+    async localApi(path, options = {}) {
+      const method = options.method || (options.body !== undefined ? 'POST' : 'GET');
+      const headers = await this.csrfHeaders({
+        ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      });
+      const response = await fetch(path, {
+        method,
+        credentials: 'same-origin',
+        headers,
+        ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+      });
+      const text = await response.text();
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch (_) { data = null; }
+      }
+      if (!response.ok) {
+        const detail = (data && typeof data === 'object' && (data.error || data.message)) || text.trim();
+        const error = new Error(detail || `HTTP ${response.status}`);
+        error.status = response.status;
+        throw error;
+      }
+      return data;
+    },
+
+    localDaemonSessionId() {
+      return this.localSession?.daemonSessionId || this.localThreadId || '';
+    },
+
+    async applyLocalPermissionCommand(rawValue) {
+      const aliases = {
+        auto: 'auto', reviewed: 'auto',
+        default: 'default', ask: 'default', normal: 'default', confirm: 'default',
+        plan: 'plan', 'read-only': 'plan', readonly: 'plan', ro: 'plan',
+        acceptedits: 'acceptEdits', 'auto-edit': 'acceptEdits', autoedit: 'acceptEdits',
+        edit: 'acceptEdits', 'accept-edits': 'acceptEdits', edits: 'acceptEdits',
+        bypasspermissions: 'bypassPermissions', yolo: 'bypassPermissions', bypass: 'bypassPermissions',
+        'full-access': 'bypassPermissions', 'always-approve': 'bypassPermissions', yes: 'bypassPermissions',
+      };
+      const value = aliases[String(rawValue || '').trim().toLowerCase()];
+      if (!value) {
+        return `${t('运行权限无效')}。${t('可用值')}：auto, acceptEdits, default, plan, bypassPermissions`;
+      }
+      if (!this.localThreadId) return t('请先创建或打开本机会话');
+      const select = document.getElementById('baPermission');
+      const previous = this.localPermission || this._permissionAlias(select?.value || 'auto');
+      const previousBypass = this.confirmedBypassFor;
+      if (value === 'bypassPermissions') {
+        const confirmed = typeof Dialog !== 'undefined'
+          ? await Dialog.confirm(t('开启全部允许'), t('开启后将跳过所有审批，包括有风险的操作。确认仅在当前会话有效。'), {
+            danger: true, confirmText: t('开启全部允许'),
+          })
+          : false;
+        if (!confirmed) return t('已取消开启全部允许');
+        this.confirmedBypassFor = this.localThreadId || null;
+      } else {
+        this.confirmedBypassFor = null;
+      }
+      const persisted = await this.persistLocalPermission(value);
+      if (!persisted) {
+        if (select) select.value = previous;
+        this.localPermission = previous;
+        this.confirmedBypassFor = previousBypass;
+        return t('设置运行权限失败');
+      }
+      this.syncLocalPermission(value);
+      return `${t('已设置运行权限')}：${value}`;
+    },
+
+    formatSlashHelp(filter = '') {
+      const query = String(filter || '').trim().toLowerCase();
+      const matched = query
+        ? BA_SLASH_SPECS.filter(spec => spec.name.includes(query)
+          || spec.aliases.some(alias => alias.includes(query))
+          || spec.desc.toLowerCase().includes(query))
+        : BA_SLASH_SPECS;
+      const tip = t('提示：输入 / 可唤起命令补全菜单，↑↓ 选择、Tab 补全、Enter 执行，Esc 关闭菜单。');
+      if (!matched.length) return `${t('没有找到匹配')}「${filter}」${t('的命令')}\n\n${tip}`;
+      const groups = [];
+      for (const spec of matched) {
+        let group = groups.find(item => item.title === spec.group);
+        if (!group) { group = { title: spec.group, items: [] }; groups.push(group); }
+        group.items.push(spec);
+      }
+      const body = groups.map(group => {
+        const lines = group.items.map(spec => {
+          const usage = `/${spec.name}${spec.args ? ` ${spec.args}` : ''}`;
+          const aliasText = spec.aliases.length ? `（${spec.aliases.map(a => `/${a}`).join(' ')}）` : '';
+          return `- \`${usage}\` ${aliasText}：${t(spec.desc)}`;
+        });
+        return `**${t(group.title)}**\n${lines.join('\n')}`;
+      }).join('\n\n');
+      return `${t('可用命令')}（${matched.length}）：\n\n${body}\n\n${tip}`;
+    },
+
+    async listLocalSessions({ includeArchived = false } = {}) {
+      const rows = await this.localApi('/api/sessions');
+      return (Array.isArray(rows) ? rows : [])
+        .filter(item => includeArchived || item.status !== 'archived')
+        .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+    },
+
+    findLocalSession(sessions, query) {
+      const q = String(query || '').trim().toLowerCase();
+      if (!q) return { matches: [] };
+      const exact = sessions.filter(item => String(item.id).toLowerCase() === q);
+      if (exact.length) return { matches: exact };
+      if (/^\d+$/.test(q)) {
+        const index = Number(q) - 1;
+        if (index >= 0 && index < sessions.length) return { matches: [sessions[index]] };
+      }
+      const prefix = sessions.filter(item => String(item.id).toLowerCase().startsWith(q));
+      if (prefix.length) return { matches: prefix };
+      return { matches: sessions.filter(item => String(item.title || '').toLowerCase().includes(q)) };
+    },
+
+    async switchLocalThread(id) {
+      await this.loadLocalThread(id);
+      this.loadHistory();
+    },
+
+    async openLocalSessionPicker() {
+      if (typeof Dialog === 'undefined') return;
+      const sessions = await this.listLocalSessions();
+      const escape = Dom.escapeHtml;
+      const currentId = this.localDaemonSessionId();
+      const rowsHtml = sessions.length ? sessions.map(item => {
+        const active = String(item.id) === String(currentId);
+        const when = item.updated_at ? new Date(item.updated_at).toLocaleString() : '';
+        return `<button type="button" class="blora-button" data-variant="${active ? 'secondary' : 'outline'}" data-session-pick="${escape(item.id)}" style="display:flex;flex-direction:column;align-items:flex-start;gap:4px;height:auto;padding:10px 12px;text-align:left;width:100%;">
+          <span><strong>${escape(item.title || t('未命名会话'))}</strong> <small style="opacity:.65">${escape(String(item.id).slice(0, 16))}</small>${active ? ` · ${t('当前会话')}` : ''}</span>
+          <small style="opacity:.65">${escape(item.workspace_path || '')}${when ? ` · ${escape(when)}` : ''}</small>
+        </button>`;
+      }).join('') : `<p>${t('暂无会话')}</p>`;
+      const modal = Dialog.showModal({
+        title: t('切换会话'),
+        width: 640,
+        content: `<div class="ba-connect-center" style="max-height:62dvh">${rowsHtml}</div>`,
+        footer: `<button type="button" class="blora-button" data-variant="outline" data-session-close>${t('关闭')}</button>`,
+      });
+      const element = modal.element;
+      element.querySelector('[data-session-close]')?.addEventListener('click', () => element.close('close'));
+      element.addEventListener('click', async (event) => {
+        const button = event.target.closest?.('[data-session-pick]');
+        if (!button) return;
+        const id = button.dataset.sessionPick;
+        element.close('pick');
+        try { await this.switchLocalThread(id); } catch (error) { this.appendError(error.message || String(error)); }
+      });
+    },
+
+    async copyTextToClipboard(text) {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          return true;
+        }
+      } catch (_) {}
+      try {
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body?.appendChild(area);
+        area.select?.();
+        const ok = Boolean(document.execCommand?.('copy'));
+        area.remove?.();
+        if (ok) return true;
+      } catch (_) {}
+      return false;
+    },
+
+    _hideSlashMenu() {
+      if (this._slashMenuEl) this._slashMenuEl.hidden = true;
+      this._slashMatches = [];
+    },
+
+    _ensureSlashMenu() {
+      if (this._slashMenuEl?.isConnected) return this._slashMenuEl;
+      if (!document.body?.appendChild) return null;
+      const menu = document.createElement('div');
+      menu.className = 'ba-slash-menu';
+      menu.setAttribute('role', 'listbox');
+      menu.setAttribute('aria-label', t('斜杠命令'));
+      menu.hidden = true;
+      Object.assign(menu.style, {
+        position: 'fixed',
+        zIndex: '100000',
+        maxHeight: '288px',
+        overflowY: 'auto',
+        padding: '6px',
+        borderRadius: '12px',
+        border: '1px solid var(--blora-color-border, rgba(127,127,127,.25))',
+        background: 'var(--blora-color-bg-elevated, var(--popover, var(--blora-color-surface, #fff)))',
+        color: 'var(--blora-color-text, var(--foreground, #1c1c1e))',
+        boxShadow: '0 12px 32px rgba(0, 0, 0, 0.18)',
+      });
+      menu.addEventListener('mousedown', event => event.preventDefault());
+      menu.addEventListener('click', (event) => {
+        const row = event.target.closest?.('[data-slash-index]');
+        if (!row) return;
+        const spec = this._slashMatches?.[Number(row.dataset.slashIndex)];
+        if (!spec) return;
+        const input = document.getElementById('baInput');
+        if (!input) return;
+        this._pickSlashCompletion(spec, input);
+      });
+      document.body.appendChild(menu);
+      this._slashMenuEl = menu;
+      return menu;
+    },
+
+    _pickSlashCompletion(spec, input) {
+      if (spec.needsArg) {
+        input.value = `/${spec.name} `;
+        input.style.height = 'auto';
+        if (input.scrollHeight) input.style.height = `${input.scrollHeight + 2}px`;
+        this._slashDismissedFor = input.value;
+        this._hideSlashMenu();
+        this.syncComposerState();
+        input.focus?.();
+        return;
+      }
+      input.value = '';
+      input.style.height = '';
+      this._slashDismissedFor = '';
+      this._hideSlashMenu();
+      this.syncComposerState();
+      this.runLocalCommand(`/${spec.name}`).catch(error => this.appendError(error?.message || String(error)));
+    },
+
+    syncSlashMenu() {
+      const input = document.getElementById('baInput');
+      const value = input?.value || '';
+      if (!input || this.mode !== 'chat' || value === this._slashDismissedFor) {
+        this._hideSlashMenu();
+        return;
+      }
+      const matches = matchBaSlash(value);
+      if (!matches.length) { this._hideSlashMenu(); return; }
+      this._slashMatches = matches;
+      if (this._slashQuery !== value) {
+        this._slashQuery = value;
+        this._slashIndex = 0;
+      }
+      if (this._slashIndex < 0 || this._slashIndex >= matches.length) this._slashIndex = 0;
+      const menu = this._ensureSlashMenu();
+      if (!menu) return;
+      const escape = Dom.escapeHtml;
+      const active = this._slashIndex || 0;
+      menu.innerHTML = matches.map((spec, index) => {
+        const selected = index === active;
+        return `<div role="option" data-slash-index="${index}" aria-selected="${selected}" style="padding:7px 10px;border-radius:8px;cursor:pointer;display:flex;align-items:baseline;justify-content:space-between;gap:12px;${selected ? 'background:color-mix(in srgb, var(--blora-color-primary, #5b5bd6) 15%, transparent);' : ''}">
+          <span style="white-space:nowrap"><strong style="font-family:ui-monospace,SFMono-Regular,monospace">/${escape(spec.name)}</strong>${spec.args ? ` <small style="opacity:.55">${escape(spec.args)}</small>` : ''}</span>
+          <span style="font-size:12px;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escape(t(spec.desc))}</span>
+        </div>`;
+      }).join('');
+      menu.querySelectorAll('[data-slash-index]').forEach((row, index) => {
+        row.addEventListener('mouseenter', () => {
+          if (this._slashIndex === index) return;
+          this._slashIndex = index;
+          this.syncSlashMenu();
+        });
+      });
+      const rect = input.getBoundingClientRect?.() || { left: 0, top: 600, width: 420 };
+      const viewportH = window.innerHeight || 800;
+      const viewportW = window.innerWidth || 1200;
+      menu.style.bottom = `${Math.max(8, viewportH - rect.top + 6)}px`;
+      menu.style.left = `${Math.max(8, Math.min(rect.left, viewportW - 360))}px`;
+      menu.style.width = `${Math.min(Math.max(rect.width || 420, 340), viewportW - 16)}px`;
+      menu.hidden = false;
+    },
+
+    handleSlashMenuKey(event) {
+      const key = event.key;
+      if (!['ArrowDown', 'ArrowUp', 'Tab', 'Enter', 'Escape'].includes(key)) return false;
+      if (key === 'Enter' && (event.shiftKey || event.isComposing)) return false;
+      const input = document.getElementById('baInput');
+      if (!input) return false;
+      if (input.value !== this._slashDismissedFor) this.syncSlashMenu();
+      const menu = this._slashMenuEl;
+      if (!menu || menu.hidden) return false;
+      const list = this._slashMatches || [];
+      if (!list.length) return false;
+      if (key === 'ArrowDown') {
+        this._slashIndex = ((this._slashIndex || 0) + 1) % list.length;
+        this.syncSlashMenu();
+        return true;
+      }
+      if (key === 'ArrowUp') {
+        this._slashIndex = ((this._slashIndex || 0) - 1 + list.length) % list.length;
+        this.syncSlashMenu();
+        return true;
+      }
+      if (key === 'Escape') {
+        this._slashDismissedFor = input.value;
+        this._hideSlashMenu();
+        return true;
+      }
+      if (key === 'Tab') {
+        const spec = list[this._slashIndex || 0];
+        input.value = `/${spec.name}${spec.args ? ' ' : ''}`;
+        this._slashDismissedFor = input.value;
+        this._hideSlashMenu();
+        this.syncComposerState();
+        return true;
+      }
+      this._pickSlashCompletion(list[this._slashIndex || 0], input);
+      return true;
+    },
+
     async runLocalCommand(text) {
       const [rawCommand, ...rest] = text.slice(1).trim().split(/\s+/);
-      const command = (rawCommand || '').toLowerCase();
+      const typed = (rawCommand || '').toLowerCase();
       const arg = rest.join(' ').trim();
+      const spec = BA_SLASH_BY_TOKEN.get(typed) || null;
+      const command = spec ? spec.name : typed;
       const reply = (content) => {
         this.messages.push({ role: 'system', content });
         this.renderThread();
       };
-      const help = t('可用命令：\n/help 查看命令帮助\n/cancel 或 /stop 停止当前运行\n/new 或 /clear 新会话\n/model <名称或 ID> 切换模型\n/permission <auto|acceptEdits|default|plan|bypassPermissions> 设置运行权限\n/status 查看当前状态\n/connect [login|key|pair] 连接 CrewRouter（模型登录、API Key 接入与远程连接器配对）');
-      if (command === 'help' || command === '?') return reply(help);
-      if (command === 'connect') {
-        await this.openConnectCenter(arg.toLowerCase());
-        return;
-      }
-      if (command === 'status') {
-        const connector = this.connectorById(this.connectorId);
-        return reply([
-          `${t('连接器')}：${connector ? `${connector.name}${connector.online ? `（${t('在线')}）` : `（${t('离线')}）`}` : t('未选择')}`,
-          `${t('模型')}：${this.selectedModel() || '-'}`,
-          `${t('运行权限')}：${this.selectedPermission()}`,
-          `${t('本机会话')}：${this.localThreadId || '-'}`,
-        ].join('\n'));
-      }
-      if (command === 'cancel' || command === 'stop') {
-        if (!this.currentRequestId) return reply(t('当前没有运行中的任务'));
-        await this.stopCurrentRun();
-        return reply(t('已请求取消当前运行'));
-      }
-      if (this.streaming) return reply(t('当前有运行中的任务，请先 /cancel'));
-      switch (command) {
-        case 'new':
-        case 'clear':
-          this.startNew();
+      const sessionId = this.localDaemonSessionId();
+      const threadId = this.localThreadId || sessionId;
+      const requireSession = () => {
+        if (!sessionId) throw new Error(t('请先创建或打开本机会话'));
+        return sessionId;
+      };
+      const boolArg = (fallback) => {
+        const key = arg.trim().toLowerCase();
+        if (!key) return fallback;
+        if (['on', 'true', '1', 'yes'].includes(key)) return true;
+        if (['off', 'false', '0', 'no'].includes(key)) return false;
+        return null;
+      };
+      const fmtNum = value => Number(value || 0).toLocaleString('en-US');
+      const memoryLines = items => items.map(item => `- **${item.key}**：${item.value}`).join('\n');
+
+      try {
+        if (command === 'help') return reply(this.formatSlashHelp(arg));
+        if (command === 'connect') {
+          await this.openConnectCenter(arg.toLowerCase());
           return;
-        case 'model': {
-          if (!arg) return reply(`${t('当前模型')}：${this.selectedModel() || '-'}`);
-          const query = arg.toLowerCase();
-          const model = this.models.find(item => String(item.id).toLowerCase() === query
-            || String(item.name || '').toLowerCase() === query
-            || String(item.name || '').toLowerCase().includes(query));
-          if (!model) return reply(`${t('没有找到模型')}：${arg}`);
-          this.setModel(model.id);
-          return reply(`${t('已切换模型')}：${model.name || model.id}`);
         }
-        case 'permission': {
-          const key = arg.trim().toLowerCase();
-          const aliases = {
-            auto: 'auto', reviewed: 'auto',
-            default: 'default', ask: 'default', normal: 'default', confirm: 'default',
-            plan: 'plan', 'read-only': 'plan', readonly: 'plan', ro: 'plan',
-            acceptedits: 'acceptEdits', 'auto-edit': 'acceptEdits', autoedit: 'acceptEdits',
-            edit: 'acceptEdits', 'accept-edits': 'acceptEdits', edits: 'acceptEdits',
-            bypasspermissions: 'bypassPermissions', yolo: 'bypassPermissions', bypass: 'bypassPermissions',
-            'full-access': 'bypassPermissions', 'always-approve': 'bypassPermissions', yes: 'bypassPermissions',
-          };
-          const value = aliases[key];
-          const known = Boolean(value);
-          if (!known) return reply(`${t('运行权限无效')}。${t('可用值')}：auto, acceptEdits, default, plan, bypassPermissions`);
-          if (!this.localThreadId) return reply(t('请先创建或打开本机会话'));
-          const select = document.getElementById('baPermission');
-          const previous = this.localPermission || this._permissionAlias(select?.value || 'auto');
-          const previousBypass = this.confirmedBypassFor;
-          if (value === 'bypassPermissions') {
-            const confirmed = typeof Dialog !== 'undefined'
-              ? await Dialog.confirm(t('开启全部允许'), t('开启后将跳过所有审批，包括有风险的操作。确认仅在当前会话有效。'), {
-                danger: true, confirmText: t('开启全部允许'),
-              })
-              : false;
-            if (!confirmed) return reply(t('已取消开启全部允许'));
-            this.confirmedBypassFor = this.localThreadId || null;
-          } else {
-            this.confirmedBypassFor = null;
-          }
-          const persisted = await this.persistLocalPermission(value);
-          if (!persisted) {
-            if (select) select.value = previous;
-            this.localPermission = previous;
-            this.confirmedBypassFor = previousBypass;
-            return reply(t('设置运行权限失败'));
-          }
-          this.syncLocalPermission(value);
-          return reply(`${t('已设置运行权限')}：${value}`);
+        if (command === 'status') {
+          const connector = this.connectorById(this.connectorId);
+          return reply([
+            `**${t('当前状态')}**`,
+            `- ${t('连接器')}：${connector ? `${connector.name}${connector.online ? `（${t('在线')}）` : `（${t('离线')}）`}` : t('未选择')}`,
+            `- ${t('模型')}：${this.selectedModel() || '-'}`,
+            `- ${t('运行模式')}：${this.agentMode || 'code'}`,
+            `- ${t('运行权限')}：${this.selectedPermission()}`,
+            `- ${t('运行状态')}：${this.streaming ? t('运行中') : t('空闲')}`,
+            `- ${t('本机会话')}：${sessionId || '-'}`,
+          ].join('\n'));
         }
-        default:
-          return reply(`${t('CR 本机会话暂不支持该命令')}：/${command}\n${help}`);
+        if (command === 'cancel') {
+          if (!this.currentRequestId && !this.streaming) return reply(t('当前没有运行中的任务'));
+          await this.stopCurrentRun();
+          return reply(t('已请求取消当前运行'));
+        }
+        if (command === 'id') return reply(sessionId ? `${t('会话 ID')}：\`${sessionId}\`` : t('尚未打开会话，发送首条消息后自动创建'));
+        if (command === 'copy') {
+          const last = [...(this.messages || [])].reverse().find(item => item?.role === 'assistant' && item.content);
+          if (!last) return reply(t('当前还没有助手回复可复制'));
+          const copied = await this.copyTextToClipboard(String(last.content));
+          if (copied) return reply(t('已复制最后一条助手回复'));
+          if (typeof Dialog !== 'undefined') {
+            Dialog.showModal({
+              title: t('复制回复'),
+              width: 640,
+              content: `<textarea class="blora-textarea" rows="10" readonly style="width:100%">${Dom.escapeHtml(last.content)}</textarea>`,
+            });
+            return reply(t('当前浏览器不允许自动写入剪贴板，请在弹窗中手动复制'));
+          }
+          return reply(t('复制失败，当前环境不支持剪贴板写入'));
+        }
+
+        const streamingSafe = ['context', 'usage', 'approvals', 'git', 'diff', 'log', 'tasks', 'skills', 'plugins', 'mcp'];
+        if (this.streaming && !streamingSafe.includes(command)) {
+          return reply(t('当前有运行中的任务，请先 /cancel'));
+        }
+
+        switch (command) {
+          case 'new':
+            this.startNew();
+            return;
+          case 'model': {
+            if (!arg) {
+              await this.loadModels();
+              if (this.modelsForMode().length) await this.openModelLibrary();
+              return reply(`${t('当前模型')}：${this.selectedModel() || '-'}`);
+            }
+            const query = arg.toLowerCase();
+            const model = this.models.find(item => String(item.id).toLowerCase() === query
+              || String(item.name || '').toLowerCase() === query
+              || String(item.name || '').toLowerCase().includes(query)
+              || String(item.model_id || '').toLowerCase() === query);
+            if (!model) return reply(`${t('没有找到模型')}：${arg}`);
+            this.setModel(model.id);
+            return reply(`${t('已切换模型')}：${model.name || model.id}`);
+          }
+          case 'permission':
+            if (!arg) return reply(`${t('当前运行权限')}：${this.selectedPermission()}\n${t('可用值')}：auto, acceptEdits, default, plan, bypassPermissions`);
+            return reply(await this.applyLocalPermissionCommand(arg));
+          case 'plan': {
+            const enabled = boolArg(true);
+            if (enabled === null) return reply('用法：/plan [on|off]');
+            return reply(await this.applyLocalPermissionCommand(enabled ? 'plan' : 'auto'));
+          }
+          case 'yes': {
+            const enabled = boolArg(true);
+            if (enabled === null) return reply('用法：/yes [on|off]');
+            return reply(await this.applyLocalPermissionCommand(enabled ? 'bypassPermissions' : 'auto'));
+          }
+          case 'no':
+          case 'auto':
+            return reply(await this.applyLocalPermissionCommand('auto'));
+          case 'mode':
+          case 'code':
+          case 'work':
+          case 'agent': {
+            const target = command === 'mode' ? arg.trim().toLowerCase() : command;
+            if (!target) return reply(`${t('当前运行模式')}：${this.agentMode || 'code'}（可用值：code, work, agent）`);
+            if (!['code', 'work', 'agent'].includes(target)) return reply(t('运行模式无效，可选值：code, work, agent'));
+            await this.selectAgentMode(target);
+            if (command !== 'mode') {
+              await this.startNew();
+              return reply(`${t('已新开会话，运行模式')}：${target}`);
+            }
+            return reply(`${t('已切换运行模式')}：${this.agentMode}`);
+          }
+          case 'pwd': {
+            let path = this.localSession?.workspace || '';
+            if (!path && sessionId) {
+              const ctx = await this.localApi(`/api/sessions/${encodeURIComponent(sessionId)}/context`).catch(() => null);
+              path = ctx?.workspace_path || '';
+            }
+            if (!path && this.selectedWorkspaceId) {
+              path = (this.workspaces || []).find(item => item.id === this.selectedWorkspaceId)?.path || '';
+            }
+            return reply(path ? `${t('工作区路径')}：\`${path}\`` : t('尚未选择工作区'));
+          }
+          case 'context': {
+            const id = requireSession();
+            const ctx = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/context`);
+            const modelText = [ctx.provider, ctx.model].filter(Boolean).join(' / ') || this.selectedModel() || '-';
+            return reply([
+              `**${t('会话上下文')}**`,
+              `- ${t('会话 ID')}：\`${ctx.session_id || id}\``,
+              `- ${t('工作区')}：\`${ctx.workspace_path || '-'}\``,
+              `- ${t('模型')}：${modelText}`,
+              `- ${t('运行权限')}：${ctx.permission_mode || '-'}`,
+              `- ${t('输入 Tokens')}：${fmtNum(ctx.input_tokens)} · ${t('输出 Tokens')}：${fmtNum(ctx.output_tokens)}`,
+              `- ${t('事件序号')}：${fmtNum(ctx.last_sequence)}`,
+            ].join('\n'));
+          }
+          case 'compact': {
+            const id = requireSession();
+            const result = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/compact`, { method: 'POST' });
+            await this.switchLocalThread(threadId);
+            const summary = String(result?.summary || '').trim();
+            return reply(`${t('会话历史已压缩')}${summary ? `\n\n\`\`\`\n${summary.slice(0, 3000)}\n\`\`\`` : ''}`);
+          }
+          case 'checkpoint': {
+            const id = requireSession();
+            await this.localApi(`/api/sessions/${encodeURIComponent(id)}/checkpoint`, { method: 'POST', body: { note: arg || 'manual' } });
+            return reply(`${t('检查点已写入')}${arg ? `：${arg}` : ''}`);
+          }
+          case 'usage': {
+            const query = sessionId ? `?session=${encodeURIComponent(sessionId)}` : '';
+            const usage = await this.localApi(`/api/usage${query}`);
+            const total = Number(usage.input_tokens || 0) + Number(usage.output_tokens || 0);
+            return reply([
+              `**${t('Token 用量')}**${sessionId ? `（${sessionId}）` : ''}`,
+              `- ${t('输入')}：${fmtNum(usage.input_tokens)}`,
+              `- ${t('输出')}：${fmtNum(usage.output_tokens)}`,
+              `- ${t('缓存命中')}：${fmtNum(usage.cached_tokens)}`,
+              `- ${t('合计输入+输出')}：${fmtNum(total)}`,
+            ].join('\n'));
+          }
+          case 'tasks': {
+            const query = sessionId ? `?session=${encodeURIComponent(sessionId)}` : '';
+            const tasks = await this.localApi(`/api/tasks${query}`);
+            if (!Array.isArray(tasks) || !tasks.length) return reply(t('当前没有后台任务'));
+            return reply(`**${t('后台任务')}**\n${tasks.map(item =>
+              `- \`${item.id}\` **${item.title}** · ${item.status}${item.cron ? ` · cron: ${item.cron}` : ''}`
+            ).join('\n')}`);
+          }
+          case 'approvals': {
+            const query = sessionId ? `?session=${encodeURIComponent(sessionId)}` : '';
+            const approvals = await this.localApi(`/api/approvals${query}`);
+            if (!Array.isArray(approvals) || !approvals.length) return reply(t('当前没有待审批请求'));
+            return reply(`**${t('待审批请求')}**\n${approvals.map(item =>
+              `- \`${item.id}\` ${item.summary || item.capability || ''}（${item.status || 'pending'}）`
+            ).join('\n')}\n\n${t('也可直接在对话中的审批卡片里点允许或拒绝。')}`);
+          }
+          case 'sessions':
+            await this.openLocalSessionPicker();
+            return;
+          case 'goto': {
+            if (!arg) { await this.openLocalSessionPicker(); return; }
+            const sessions = await this.listLocalSessions({ includeArchived: true });
+            const { matches } = this.findLocalSession(sessions, arg);
+            if (!matches.length) return reply(`${t('没有找到会话')}：${arg}`);
+            if (matches.length > 1) {
+              return reply(`${t('匹配到多个会话，请输入更精确的标题或序号')}：\n${matches.slice(0, 10).map(item => {
+                const index = sessions.indexOf(item) + 1;
+                return `- ${index}. ${item.title || t('未命名会话')}（\`${item.id}\`）`;
+              }).join('\n')}`);
+            }
+            const target = matches[0];
+            if (target.status === 'archived') await this.localApi(`/api/sessions/${encodeURIComponent(target.id)}/resume`, { method: 'POST' });
+            await this.switchLocalThread(target.id);
+            return reply(`${t('已切换到会话')}：${target.title || target.id}`);
+          }
+          case 'next':
+          case 'prev': {
+            const sessions = await this.listLocalSessions();
+            if (sessions.length < 2) return reply(t('当前没有可切换的其他会话'));
+            const index = sessions.findIndex(item => String(item.id) === String(sessionId || this.activeId));
+            const step = command === 'next' ? 1 : -1;
+            const nextIndex = ((index < 0 ? 0 : index + step) % sessions.length + sessions.length) % sessions.length;
+            const target = sessions[nextIndex];
+            await this.switchLocalThread(target.id);
+            return reply(`${t('已切换到会话')}：${target.title || target.id}`);
+          }
+          case 'fork': {
+            const id = requireSession();
+            const created = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/fork`, { method: 'POST' });
+            if (!created?.id) throw new Error(t('分叉响应缺少会话 ID'));
+            await this.switchLocalThread(created.id);
+            return reply(`${t('已分叉到新会话')}：\`${created.id}\``);
+          }
+          case 'archive': {
+            const id = requireSession();
+            await this.localApi(`/api/sessions/${encodeURIComponent(id)}/archive`, { method: 'POST' });
+            await this.startNew();
+            await this.loadHistory();
+            return reply(`${t('已归档会话')} \`${id}\`，${t('输入')} \`/resume ${id}\` ${t('可恢复并重新打开')}`);
+          }
+          case 'resume': {
+            if (!arg) return reply('用法：/resume <ID或标题>');
+            const sessions = await this.listLocalSessions({ includeArchived: true });
+            const { matches } = this.findLocalSession(sessions, arg);
+            if (!matches.length) return reply(`${t('没有找到会话')}：${arg}`);
+            const target = matches[0];
+            if (target.status === 'archived') await this.localApi(`/api/sessions/${encodeURIComponent(target.id)}/resume`, { method: 'POST' });
+            await this.switchLocalThread(target.id);
+            return reply(`${t('已恢复并打开会话')}：${target.title || target.id}`);
+          }
+          case 'reload':
+            await Promise.allSettled([this.loadModels(), this.loadConnectors(true), this.loadHistory()]);
+            return reply(t('已刷新会话、模型与连接器列表'));
+          case 'export': {
+            const id = requireSession();
+            const data = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/export`);
+            const filename = `blora-session-${String(id).replace(/[^a-zA-Z0-9_-]/g, '')}.json`;
+            const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = filename;
+            document.body?.appendChild(link);
+            link.click?.();
+            link.remove?.();
+            setTimeout(() => URL.revokeObjectURL?.(url), 1000);
+            return reply(`${t('已导出会话 JSON')}：\`${filename}\``);
+          }
+          case 'memory': {
+            const id = requireSession();
+            const data = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/memory`);
+            const memories = Array.isArray(data?.memories) ? data.memories : [];
+            if (arg) {
+              const found = memories.filter(item => item.key === arg || String(item.key).includes(arg));
+              if (!found.length) return reply(`${t('没有找到记忆键')}：${arg}`);
+              return reply(`**${t('记忆')}**\n${memoryLines(found)}`);
+            }
+            if (!memories.length) return reply(t('当前工作区还没有保存记忆'));
+            return reply(`**${t('工作区记忆')}**（${memories.length}）\n${memoryLines(memories.slice(0, 50))}`);
+          }
+          case 'remember': {
+            const id = requireSession();
+            const sep = arg.indexOf('=') >= 0 ? '=' : ' ';
+            const splitAt = arg.indexOf(sep);
+            if (splitAt <= 0) return reply('用法：/remember <键>=<内容>（例如 /remember 偏好=回复用中文）');
+            const key = arg.slice(0, splitAt).trim();
+            const value = arg.slice(splitAt + 1).trim();
+            if (!key || !value) return reply('用法：/remember <键>=<内容>');
+            await this.localApi(`/api/sessions/${encodeURIComponent(id)}/memory`, { method: 'POST', body: { action: 'remember', key, value } });
+            return reply(`${t('已记住')} **${key}**`);
+          }
+          case 'recall': {
+            const id = requireSession();
+            if (!arg) return reply('用法：/recall <关键词>');
+            const data = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/memory`);
+            const q = arg.toLowerCase();
+            const found = (data?.memories || []).filter(item =>
+              String(item.key || '').toLowerCase().includes(q) || String(item.value || '').toLowerCase().includes(q));
+            if (!found.length) return reply(`${t('没有匹配的记忆')}：${arg}`);
+            return reply(`**${t('匹配的记忆')}**\n${memoryLines(found.slice(0, 30))}`);
+          }
+          case 'forget': {
+            const id = requireSession();
+            if (!arg) return reply('用法：/forget <键>');
+            await this.localApi(`/api/sessions/${encodeURIComponent(id)}/memory`, { method: 'POST', body: { action: 'forget', key: arg } });
+            return reply(`${t('已删除记忆')}：${arg}`);
+          }
+          case 'skills':
+          case 'plugins':
+          case 'mcp': {
+            const id = requireSession();
+            const ext = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/extensions`);
+            if (command === 'skills') {
+              const skills = ext?.skills || [];
+              return reply(skills.length ? `**${t('工作区技能')}**\n${skills.map(s => `- \`${s}\``).join('\n')}` : t('当前工作区 .blora/skills 下没有技能文件'));
+            }
+            if (command === 'plugins') {
+              const plugins = ext?.plugins || [];
+              return reply(plugins.length ? `**${t('插件')}**\n${plugins.map(item => `- **${item.name}**${item.description ? `：${item.description}` : ''}`).join('\n')}` : t('当前没有安装插件'));
+            }
+            const servers = ext?.mcp_servers || [];
+            return reply(servers.length ? `**MCP ${t('服务器')}**\n${servers.map(item =>
+              `- **${item.name}**：${item.connected ? t('已连接') : t('未连接')} · ${item.transport || '-'} · ${t('工具')} ${item.tool_count ?? 0}${item.enabled === false ? ` · ${t('已禁用')}` : ''}${item.error ? `\n  - ${item.error}` : ''}`
+            ).join('\n')}` : t('当前未配置 MCP 服务器'));
+          }
+          case 'git': {
+            const id = requireSession();
+            const st = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/git/status`);
+            return reply([
+              `**Git Status**（\`${st.branch || '-'}\`）`,
+              `- ${t('改动')}：+${Number(st.added || 0)} / -${Number(st.removed || 0)}`,
+              `- ${t('领先/落后')}：↑${Number(st.ahead || 0)} ↓${Number(st.behind || 0)} · stash ${Number(st.stashes || 0)}`,
+              `- ${st.clean ? t('工作区干净，无未提交改动') : t('工作区有未提交改动，输入 /diff 或 /files 查看')}`,
+            ].join('\n'));
+          }
+          case 'diff': {
+            const id = requireSession();
+            const data = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/git/diff`);
+            const textDiff = String(data?.diff || '').trim();
+            if (!textDiff) return reply(t('当前工作区没有 diff'));
+            const truncated = textDiff.length > 12000;
+            return reply(`\`\`\`diff\n${truncated ? textDiff.slice(0, 12000) : textDiff}\n\`\`\`${truncated ? `\n\n${t('（diff 过长已截断，完整内容可运行 git diff 查看）')}` : ''}`);
+          }
+          case 'log': {
+            const id = requireSession();
+            const data = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/git/log`);
+            const rawLog = String(data?.log || '').trim();
+            return reply(rawLog ? `**Git Log**\n\`\`\`\n${rawLog.slice(0, 6000)}\n\`\`\`` : t('没有提交记录'));
+          }
+          case 'files': {
+            const id = requireSession();
+            const data = await this.localApi(`/api/sessions/${encodeURIComponent(id)}/git/files`);
+            const files = Array.isArray(data?.files) ? data.files : [];
+            if (!files.length) return reply(t('当前没有变更文件'));
+            return reply(`**${t('变更文件')}**（${files.length}）\n${files.slice(0, 80).map(item => {
+              const file = typeof item === 'string' ? { path: item } : item;
+              return `- \`${file.status || ''}\` ${file.path || file.file || ''}`;
+            }).join('\n')}`);
+          }
+          default:
+            return reply(`${t('未识别的命令')}：/${typed}。${t('输入 /help 查看可用命令，或在输入框输入 / 选择。')}`);
+        }
+      } catch (error) {
+        return reply(`**${t('命令执行失败')}**：${error?.message || String(error)}`);
       }
     },
 

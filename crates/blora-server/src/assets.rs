@@ -341,6 +341,19 @@ mod tests {
         assert!(super::BLORA_AGENT_JS.contains("'/api/connector/status'"));
         assert!(super::BLORA_AGENT_JS.contains("'/api/crewrouter/oauth/device'"));
         assert!(super::BLORA_AGENT_CSS.contains(".ba-connect-center"));
+        assert!(super::BLORA_AGENT_JS.contains("const BA_SLASH_SPECS"));
+        assert!(super::BLORA_AGENT_JS.contains("syncSlashMenu()"));
+        for needle in [
+            "/api/sessions",
+            "/compact",
+            "/fork",
+            "/checkpoint",
+            "/extensions",
+            "/memory",
+            "/git/status",
+        ] {
+            assert!(super::BLORA_AGENT_JS.contains(needle), "missing {needle}");
+        }
     }
 
     #[test]
