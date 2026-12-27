@@ -56,4 +56,13 @@ assert.equal(iconOf('package-lock.json').icon, 'lock-closed-16-regular');
 assert.equal(iconOf('main.rs').icon, 'code-20-regular');
 assert.equal(iconOf('README.md').icon, 'document-text-16-regular');
 
+// Brand icon: ICO.jpg everywhere + assistant message avatars use the brand image
+const icoBytes = fs.readFileSync(path.join(root, 'ICO.jpg'));
+const brandBytes = fs.readFileSync(path.join(root, 'web/brand/avatar.jpg'));
+assert.ok(icoBytes.equals(brandBytes), 'web/brand/avatar.jpg matches root ICO.jpg');
+assert.ok(html.includes('<link rel="icon" href="/brand/avatar.jpg" type="image/jpeg" />'));
+assert.ok(html.includes('<link rel="apple-touch-icon" href="/brand/avatar.jpg" />'));
+assert.match(css, /#bloraAgentPage #baThread \.ba-bubble--assistant::before\s*\{[^}]*url\("\/brand\/avatar\.jpg"\)/);
+assert.doesNotMatch(css, /#baThread \.ba-bubble--assistant::before\s*\{[^}]*data:image\/svg\+xml/);
+
 console.log('PASS: BloraDesign3 liquid header, composer and file panel chrome checks');
