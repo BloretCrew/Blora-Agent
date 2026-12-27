@@ -365,7 +365,10 @@
     if (entry.directory) return { icon: 'folder-16-regular', kind: 'folder' };
     const name = String(entry.name || '').toLowerCase();
     const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : '';
-    if (name.startsWith('.env') || ['lock', 'pem', 'key', 'crt', 'cer'].includes(ext) || name.endsWith('-lock.json') || name.endsWith('.lock')) {
+    if (name.startsWith('.env') || ['pem', 'key', 'crt', 'cer'].includes(ext)) {
+      return { icon: 'key-16-regular', kind: 'lock' };
+    }
+    if (ext === 'lock' || name.endsWith('-lock.json') || name.endsWith('.lock')) {
       return { icon: 'lock-closed-16-regular', kind: 'lock' };
     }
     if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'bmp', 'avif'].includes(ext)) {
@@ -378,7 +381,7 @@
       return { icon: 'code-20-regular', kind: 'code' };
     }
     if (['json', 'yaml', 'yml', 'toml', 'ini', 'conf', 'config', 'xml'].includes(ext) || name === 'dockerfile' || name.startsWith('.')) {
-      return { icon: 'settings-16-regular', kind: 'config' };
+      return { icon: 'options-16-regular', kind: 'config' };
     }
     if (['sql', 'db', 'sqlite', 'sqlite3', 'csv', 'tsv'].includes(ext)) {
       return { icon: 'database-20-regular', kind: 'data' };

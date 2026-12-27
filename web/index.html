@@ -103,24 +103,30 @@
           <div id="baOverlay" class="ba-overlay"></div>
           <section class="ba-main">
             <div class="chat-heading">
-          <button type="button" id="baHistoryToggle" class="blora-button ba-history-toggle" data-variant="ghost" data-size="icon" title="历史" data-i18n-title="历史" aria-label="历史" data-i18n-aria-label="历史">
-            <span data-fluent-icon="chevron-left-16-regular" data-fluent-size="20" aria-hidden="true"></span>
-          </button>
-              <button type="button" class="chat-identity" aria-haspopup="dialog" aria-controls="baContextPanel"><span class="chat-avatar" aria-hidden="true"></span><span id="baChatName">Blora Agent</span></button>
-          <button type="button" id="baRightToggle" aria-label="右侧面板" class="blora-button" data-variant="outline" data-size="sm" aria-controls="baRightPanel" aria-expanded="false" aria-keyshortcuts="Control+i" title="Ctrl+I" hidden><span data-fluent-icon="board-20-regular" data-fluent-size="20" aria-hidden="true"></span> <span data-i18n="面板">面板</span></button>
-            </div>
-            <div id="baSessionBar" class="ba-session-bar" role="toolbar" aria-label="会话设置" data-i18n-aria-label="会话设置">
-              <button type="button" id="baContextBtn" class="blora-button ba-context-btn" data-variant="outline" data-size="sm" aria-haspopup="dialog" aria-controls="baContextPanel" aria-expanded="false" title="会话设置" data-i18n-title="会话设置" aria-label="会话设置" data-i18n-aria-label="会话设置">
-                <span data-fluent-icon="plug-connected-20-regular" data-fluent-size="16" aria-hidden="true"></span>
-                <span id="baContextSummary" class="ba-context-btn__label">本机</span>
-                <span data-fluent-icon="chevron-down-16-regular" data-fluent-size="16" aria-hidden="true"></span>
+              <button type="button" id="baHistoryToggle" class="blora-button ba-history-toggle" data-variant="ghost" data-size="icon" title="历史" data-i18n-title="历史" aria-label="历史" data-i18n-aria-label="历史">
+                <span data-fluent-icon="line-horizontal-3-16-regular" data-fluent-size="20" aria-hidden="true"></span>
               </button>
-              <input type="hidden" id="baModel" name="model">
-              <button type="button" id="baModelPicker" class="blora-button" data-variant="secondary" aria-haspopup="dialog" aria-controls="baModelLibraryFilterHost" title="模型库" data-i18n-title="模型库">
-                <span data-fluent-icon="library-20-regular" data-fluent-size="16" aria-hidden="true"></span>
-                <span class="ba-model-picker-label">模型库</span>
-                <span data-fluent-icon="chevron-down-16-regular" data-fluent-size="16" aria-hidden="true"></span>
-              </button>
+              <div class="chat-capsule bui-glass">
+                <button type="button" class="chat-identity" aria-haspopup="dialog" aria-controls="baContextPanel">
+                  <span class="chat-avatar" aria-hidden="true"></span><span id="baChatName">Blora Agent</span>
+                </button>
+                <span class="chat-capsule__sep" aria-hidden="true"></span>
+                <div id="baSessionBar" class="ba-session-bar" role="toolbar" aria-label="会话设置" data-i18n-aria-label="会话设置">
+                  <button type="button" id="baContextBtn" class="blora-button ba-context-btn" data-variant="ghost" data-size="sm" aria-haspopup="dialog" aria-controls="baContextPanel" aria-expanded="false" title="会话设置" data-i18n-title="会话设置" aria-label="会话设置" data-i18n-aria-label="会话设置">
+                    <span class="ba-context-btn__icon" data-fluent-icon="plug-connected-20-regular" data-fluent-size="16" aria-hidden="true"></span>
+                    <span id="baContextSummary" class="ba-context-btn__label">本机</span>
+                    <span class="chat-capsule__chev" data-fluent-icon="chevron-down-16-regular" data-fluent-size="16" aria-hidden="true"></span>
+                  </button>
+                  <input type="hidden" id="baModel" name="model">
+                  <span class="chat-capsule__sep" aria-hidden="true"></span>
+                  <button type="button" id="baModelPicker" class="blora-button" data-variant="ghost" data-size="sm" aria-haspopup="dialog" aria-controls="baModelLibraryFilterHost" title="模型库" data-i18n-title="模型库">
+                    <span class="ba-model-picker-icon" data-fluent-icon="library-20-regular" data-fluent-size="16" aria-hidden="true"></span>
+                    <span class="ba-model-picker-label">模型库</span>
+                    <span class="chat-capsule__chev" data-fluent-icon="chevron-down-16-regular" data-fluent-size="16" aria-hidden="true"></span>
+                  </button>
+                </div>
+              </div>
+              <button type="button" id="baRightToggle" aria-label="右侧面板" class="blora-button" data-variant="ghost" data-size="icon" aria-controls="baRightPanel" aria-expanded="false" aria-keyshortcuts="Control+i" title="Ctrl+I" hidden><span data-fluent-icon="board-20-regular" data-fluent-size="20" aria-hidden="true"></span> <span data-i18n="面板">面板</span></button>
             </div>
             <div id="baConnectorStatus" class="ba-connector-status" role="status" aria-live="polite" hidden></div>
             <div id="baThread" class="ba-thread" aria-live="polite"></div>
@@ -150,13 +156,16 @@
           <aside id="baRightPanel" aria-label="本机面板" tabindex="-1" hidden>
             <div class="ba-rp-bar">
               <div id="baRpTabs" role="tablist" aria-label="已打开面板"></div>
-              <select id="baRpAdd" aria-label="打开面板">
-                <option value="">＋</option>
-                <option value="files" data-i18n="文件">文件</option>
-                <option value="terminal" data-i18n="终端">终端</option>
-                <option value="artifacts" data-ba-desktop-only hidden data-i18n="产物">产物</option>
-                <option value="chat" data-i18n="侧边对话">侧边对话</option>
-              </select>
+              <span class="ba-rp-add-wrap" title="打开面板" data-i18n-title="打开面板">
+                <select id="baRpAdd" aria-label="打开面板" data-i18n-aria-label="打开面板">
+                  <option value="">＋</option>
+                  <option value="files" data-i18n="文件">文件</option>
+                  <option value="terminal" data-i18n="终端">终端</option>
+                  <option value="artifacts" data-ba-desktop-only hidden data-i18n="产物">产物</option>
+                  <option value="chat" data-i18n="侧边对话">侧边对话</option>
+                </select>
+                <span class="ba-rp-add-icon" data-fluent-icon="add-20-regular" data-fluent-size="16" aria-hidden="true"></span>
+              </span>
               <button id="baRpClose" type="button" aria-label="收起面板" title="Ctrl+I"><span data-fluent-icon="chevron-right-16-regular" data-fluent-size="18" aria-hidden="true"></span></button>
             </div>
             <div class="ba-rp-bar">
@@ -167,7 +176,7 @@
             </div>
             <div id="baRpHint" role="status" hidden></div>
             <section id="baRpFiles" role="tabpanel" aria-labelledby="baRpTab-files" hidden>
-              <div class="ba-rp-bar"><button type="button" id="baRpUp" aria-label="上一级"><span data-fluent-icon="arrow-up-16-regular" data-fluent-size="16" aria-hidden="true"></span></button><bdi id="baRpPath"></bdi></div>
+              <div class="ba-rp-bar"><button type="button" id="baRpUp" aria-label="上一级"><span data-fluent-icon="arrow-left-16-regular" data-fluent-size="16" aria-hidden="true"></span></button><bdi id="baRpPath"></bdi></div>
               <div id="baRpEntries"></div>
               <div id="baRpEditor" hidden>
                 <div class="ba-rp-bar"><bdi id="baRpFilename"></bdi><button type="button" id="baRpSave" data-i18n="保存">保存</button><button type="button" id="baRpDismiss" aria-label="关闭文件"><span data-fluent-icon="dismiss-16-regular" data-fluent-size="16" aria-hidden="true"></span></button></div>
