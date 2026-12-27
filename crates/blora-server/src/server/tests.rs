@@ -157,6 +157,13 @@ impl OAuthHarness {
     }
 
     async fn new(require_auth: bool) -> Self {
+        Self::new_with_provider(require_auth, None).await
+    }
+
+    async fn new_with_provider(
+        require_auth: bool,
+        provider: Option<Arc<dyn blora_model::Provider>>,
+    ) -> Self {
         let mock = MockOAuth::default();
         let oauth = Router::new()
             .route("/oauth/device/code", post(mock_device))
@@ -169,9 +176,15 @@ impl OAuthHarness {
             axum::serve(listener, oauth).await.unwrap();
         });
         let dir = tempfile::tempdir().unwrap();
-        let runtime = Arc::new(test_runtime(
-            blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap(),
-        ));
+        let store = blora_storage::SqliteStore::open(dir.path().join("state.sqlite")).unwrap();
+        let runtime = match provider {
+            Some(provider) => {
+                let mut config = blora_runtime::RuntimeConfig::legacy();
+                config.provider = blora_runtime::ProviderSource::Explicit(provider);
+                Arc::new(blora_runtime::Runtime::with_config(store, config))
+            }
+            None => Arc::new(test_runtime(store)),
+        };
         let state = AppState {
             runtime,
             workspace: dir.path().to_path_buf(),
@@ -4804,7 +4817,37 @@ fn late_message_event_does_not_roll_back_a_terminal_projection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run() {
-    let h = OAuthHarness::new(false).await;
+    struct SubmitGateProvider(Arc<std::sync::atomic::AtomicBool>);
+    impl blora_model::Provider for SubmitGateProvider {
+        fn name(&self) -> &str {
+            "submit-gate"
+        }
+        fn complete(
+            &self,
+            _request: &blora_model::CompletionRequest,
+            cancel: &blora_types::CancelToken,
+            _on_event: &mut dyn FnMut(blora_model::StreamEvent) -> blora_types::Result<()>,
+        ) -> blora_types::Result<blora_model::Completion> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !self.0.load(std::sync::atomic::Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                if cancel.is_cancelled() {
+                    return Err(blora_types::BloraError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(blora_model::Completion {
+                text: "held reply".to_owned(),
+                finish_reason: "stop".to_owned(),
+                ..blora_model::Completion::default()
+            })
+        }
+    }
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h =
+        OAuthHarness::new_with_provider(false, Some(Arc::new(SubmitGateProvider(release.clone()))))
+            .await;
     let (missing_session_status, _, _) = h
         .request(
             "/api/sessions/ses_missing/runs",
@@ -4919,6 +4962,7 @@ async fn async_run_submission_returns_accepted_and_rejects_duplicate_active_run(
         )
         .await;
     assert_eq!(second_status, 409, "{second_body}");
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
     for _ in 0..100 {
         if !h.state.cancels.lock().unwrap().contains_key(id) {
             let projection = h
