@@ -3,9 +3,8 @@
 
 //! ChannelManager: config persistence, per-channel supervised workers, hot start/stop/restart.
 
-use super::adapter::{
-    AdapterRunContext, ChannelAdapter, ChannelEvent, ChannelState,
-};
+use super::adapter::{AdapterRunContext, ChannelAdapter, ChannelEvent, ChannelState};
+use super::authz::{AuthzDecision, check_access, check_group_access};
 use super::login::LoginManager;
 use super::platforms::bluebubbles::{parse_webhook, verify_webhook_token};
 use super::platforms::build_adapter;
@@ -13,18 +12,20 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use blora_types::channels::{
-    ChannelConfig, ChannelStatusInfo, ChannelStore, PairingStore, SessionMapStore,
+    ChannelConfig, ChannelStatusInfo, ChannelStore, GroupStore, PairingStore, SessionMapStore,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 pub(crate) struct ChannelManager {
     pub store: Arc<ChannelStore>,
     pub pairing: Arc<PairingStore>,
+    pub groups: Arc<GroupStore>,
+    group_notices: Mutex<HashMap<String, Instant>>,
     pub sessions: Arc<SessionMapStore>,
     pub login: LoginManager,
     pub default_workspace: PathBuf,
@@ -50,18 +51,17 @@ struct RuntimeStatus {
 }
 
 impl ChannelManager {
-    pub fn new(
-        root: PathBuf,
-        default_workspace: PathBuf,
-        daemon_base: String,
-    ) -> Arc<Self> {
+    pub fn new(root: PathBuf, default_workspace: PathBuf, daemon_base: String) -> Arc<Self> {
         let store = Arc::new(ChannelStore::new(root.clone()));
         let pairing = Arc::new(PairingStore::load(&root));
+        let groups = Arc::new(GroupStore::load(&root));
         let sessions = Arc::new(SessionMapStore::load(&root));
         let (event_tx, event_rx) = mpsc::channel(512);
         Arc::new(Self {
             store,
             pairing,
+            groups,
+            group_notices: Mutex::new(HashMap::new()),
             sessions,
             login: LoginManager::new(),
             default_workspace,
@@ -241,9 +241,15 @@ impl ChannelManager {
         }
     }
 
-    pub async fn upsert_channel(&self, mut cfg: ChannelConfig) -> Result<ChannelStatusInfo, String> {
+    pub async fn upsert_channel(
+        &self,
+        mut cfg: ChannelConfig,
+    ) -> Result<ChannelStatusInfo, String> {
         cfg.apply_env_overrides();
-        cfg.name = cfg.name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        cfg.name = cfg
+            .name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         cfg.validate(true)?;
         self.store
             .save(&cfg)
@@ -291,6 +297,35 @@ impl ChannelManager {
             .await
             .get(channel_id)
             .map(|r| r.adapter.clone())
+    }
+
+    /// Evaluate inbound message access (DM pairing + group store authorization with 10-min notice throttle).
+    pub fn authorize_message(
+        &self,
+        cfg: &ChannelConfig,
+        msg: &super::adapter::InboundMessage,
+        now_ms: i64,
+    ) -> AuthzDecision {
+        if msg.chat_type == super::adapter::ChatType::Group {
+            let key = format!("{}|{}|{}", cfg.id, msg.chat_id, msg.user_id);
+            let due = {
+                let mut map = self.group_notices.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if map.len() > 2048 {
+                    map.retain(|_, t| now.duration_since(*t) < Duration::from_secs(3600));
+                }
+                match map.get(&key) {
+                    Some(last) if now.duration_since(*last) < Duration::from_secs(600) => false,
+                    _ => {
+                        map.insert(key, now);
+                        true
+                    }
+                }
+            };
+            check_group_access(cfg, &self.pairing, &self.groups, msg, now_ms, due)
+        } else {
+            check_access(cfg, &self.pairing, msg, now_ms)
+        }
     }
 
     pub async fn channel_config(&self, channel_id: &str) -> Option<ChannelConfig> {
@@ -348,17 +383,27 @@ impl ChannelManager {
         let cfg = match self.channel_config(channel_id).await {
             Some(c) if c.platform == "bluebubbles" && c.enabled => c,
             _ => {
-                return (StatusCode::NOT_FOUND, Json(json!({"error": "channel not found"})))
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": "channel not found"})),
+                )
                     .into_response();
             }
         };
         let password = cfg.password.clone().unwrap_or_default();
         if password.is_empty() || !verify_webhook_token(&password, token) {
-            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid token"})))
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid token"})),
+            )
                 .into_response();
         }
         let Ok(value) = serde_json::from_slice::<Value>(body_bytes) else {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid json"}))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid json"})),
+            )
+                .into_response();
         };
         if let Some(msg) = parse_webhook(channel_id, &cfg.mention_patterns, &value)
             && tokio::time::timeout(

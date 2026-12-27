@@ -538,3 +538,29 @@ test('open() works when Dialog is a top-level const lexical binding without wind
     env.cleanup();
   }
 });
+
+test('group authorization page renders pending/approved rows with member scope selectors and safe defaults', () => {
+  const html = mod.renderGroupAuthHtml({
+    items: [{ config: { id: 'qq-main' } }],
+    notice: null,
+    pairing: { pending: [{}, {}], approved: [] },
+    groups: {
+      pending: [{ channelId: 'qq-main', platform: 'qq', groupId: 'G_OPEN_1', status: 'pending', memberScope: 'authorized', requesterId: 'U1', requesterName: '小明', createdAtMs: 1000 }],
+      approved: [{ channelId: 'qq-main', platform: 'qq', groupId: 'G_OPEN_2', status: 'approved', memberScope: 'all', requesterId: 'U2', createdAtMs: 2000 }],
+    },
+  });
+  assert.ok(html.includes('data-sub="groups"'));
+  assert.ok(html.includes('data-action="group-approve" data-channel-id="qq-main" data-group-id="G_OPEN_1"'));
+  // Pending row defaults its select to "authorized" (safe default), NOT "all"
+  const pendingSelect = html.match(/data-group-approve-scope="qq-main\|G_OPEN_1"[^]*?<\/select>/)[0];
+  assert.ok(pendingSelect.includes('value="authorized" selected'));
+  assert.ok(!pendingSelect.includes('value="all" selected'));
+  // Approved "all" row shows "所有人可用" selected and exposes scope-save
+  assert.ok(html.includes('data-action="group-scope-save" data-channel-id="qq-main" data-group-id="G_OPEN_2"'));
+  assert.ok(html.includes('value="all" selected'));
+  assert.ok(html.includes('不是数字 QQ 群号') || html.includes('不是 QQ 群号'));
+  assert.ok(html.includes('工具审批（/approve、/deny）始终仅限私聊已授权用户'));
+  // Also works when groups snapshot omitted (older controller tests)
+  const fallback = mod.renderGroupAuthHtml({ items: [], notice: null, pairing: { pending: [], approved: [] } });
+  assert.ok(fallback.includes('当前没有待批准的群申请'));
+});

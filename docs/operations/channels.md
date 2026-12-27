@@ -14,12 +14,26 @@ Blora Agent 内置纯 Rust 实现的 IM 渠道框架（`crates/blora-server/src/
 
 ## 核心行为
 
-### 配对与白名单（防陌生人滥用）
+### 配对与白名单（私聊授权）与群聊授权（按群审批 + 成员范围）
 
-- 默认 `dmPolicy = "pairing"`：陌生人私聊机器人会收到一个 **8 位配对码**（1 小时有效；每渠道最多 3 个待批码；同一用户 10 分钟内只能请求一次；连续输错 5 次锁定 1 小时）。配对码落盘只存加盐哈希，永不打印到日志。
-- 批准方式：管理员运行 `blora channels pairing approve <渠道ID> <配对码或用户ID>`、调用 HTTP 接口，或在 TUI `/channels` 面板“配对”页批准。
-- 也可用 `allowedUsers` 白名单、`dmPolicy = "allowlist"` 限制仅白名单可用。**注意**：一旦 `allowedUsers` 非空，不在名单内的新用户会静默忽略（不发送配对码，避免向陌生人暴露机器人存在）；需要开放配对时保持 `allowedUsers` 为空或只用 `groupAllowedIds`/`dmPolicy` 配合默认空名单。
-- `open` 策略必须同时显式设置 `allowAllUsers: true` 才生效，避免误把 Agent 暴露给全网。
+群聊与私聊采用**两级独立授权**模型，避免「填错群号」或「路人误批工具」风险：
+
+#### 1. 私聊授权（用户维度）
+- 判定为「私聊已授权用户」的条件：`allowedUsers` 名单包含该用户 ID，或该用户在配对记录中已批准（`allowAllUsers: true` 仅限私聊开放配置）。白名单里的 ID 使用平台 OpenID（QQ 私聊为 `user_openid`）。
+- 默认 `dmPolicy = "pairing"`：陌生人私聊收到 **8 位配对码**（1 小时有效；每渠道最多 3 个待批码；同一用户 10 分钟内只能请求一次；连续输错 5 次锁定 1 小时）。批准方式：`blora channels pairing approve <渠道ID> <配对码或用户ID>`、HTTP `POST /api/channels/pairing/approve`、Web「设置 → 配对审批」或 TUI `/settings → 渠道` 按 `p`。
+- **安全底线**：工具审批 `/approve` / `/deny`、飞书卡片审批按钮，**永远只允许「私聊已授权用户」操作**——即便群设置为「所有人可用」，未在私聊授权的群成员回复 `/approve` 也会被明确拒绝。`/new`（重置上下文）同样仅限私聊已授权用户执行，避免群内路人清空他人上下文。
+
+#### 2. 群聊授权（群维度审批 + 成员范围选择）
+- 群授权持久化在 `<channels>/groups/groups.json`（Unix **0600** 权限），字段含 `channelId`、平台群 ID `groupId`（**QQ 为回调中的 `group_openid` 编码，不是数字 QQ 群号**）、`status`（`pending` 待批准 / `approved` 已授权）与 `memberScope`（`authorized` 或 `all`）。
+- **推荐工作流（自动申请）**：
+  1. **私聊已授权用户**在群里 `@机器人` 发消息 → 若本群尚未授权，机器人自动把本群登记为「待批准」（默认成员范围 **`authorized` 仅私聊已授权成员可用**），并在群里回复提示本群待批。
+  2. 未在私聊授权的路人在未授权群里 `@` 机器人 → 机器人只回复「请先私聊配对并完成本群授权」的指引，**不会把陌生人的群塞进管理员待批列表**（防骚扰污染）；所有回复按「渠道+群+用户」10 分钟限流防刷屏。
+  3. 管理员在 **Web「设置 → IM 渠道 → 群聊授权」**、**TUI `/settings → 渠道`（按 `g` 或点「群授权」）**、CLI `blora channels groups` 或 `POST /api/channels/groups` 批准该群，并可选择：
+     - **仅私聊已授权成员可用（`authorized`，默认）**：群已批准，但只有完成私聊授权的成员能在群里驱动 Agent；其他人 @ 会收到范围提示（10 分钟限流）。
+     - **所有人可用（`all`）**：群内任何人 @ 都能使用 Agent（但 `/approve` 工具审批依然仅限私聊已授权用户！）。
+  4. 撤销群授权后，该群回到「未授权」状态。手动添加群时请在群里发送 **`/group`** 获取真实群 `group_openid`，不要填 QQ 数字群号。
+- **群里随时查询状态**：群内发送 `/group`（或 `@机器人 /group`）立即回复本群当前是否已授权、成员范围及群 ID（只读、不受 10 分钟限流影响）。
+- **兼容旧字段**：`groupPolicy = "disabled"` 仍会完全关闭群聊；其他 `groupPolicy` 值保留兼容解析，群聊准入由新的 `GroupStore` 群授权状态决定。
 
 ### 权限与 IM 内审批
 
@@ -101,6 +115,12 @@ blora channels remove <id> --yes
 blora channels pairing list [--channel <id>]
 blora channels pairing approve <渠道ID> <配对码或用户ID>
 blora channels pairing revoke <渠道ID> <用户ID>
+
+# 群聊授权管理（群 ID 为平台 OpenID，例如 QQ 的 group_openid）
+blora channels groups list [--channel <渠道ID>]
+blora channels groups approve <渠道ID> <群ID> [--scope authorized|all]
+blora channels groups scope <渠道ID> <群ID> all
+blora channels groups revoke <渠道ID> <群ID>
 ```
 
 通用选项：`--id`、`--name`、`--workspace`、`--dm-policy`、`--group-policy`、`--allowed-user`（可重复或逗号分隔）、`--allow-all-users`。
@@ -116,9 +136,10 @@ blora channels pairing revoke <渠道ID> <用户ID>
   - **新增渠道**：按 `a`（或点底部「+ 新增渠道」）出现 5 个平台的简明选择页；微信直接进扫码二维码页，飞书先选「扫码一键创建（推荐）」或「手动填写凭证」，企微/iMessage/QQ 进入精简表单（QQ 表单常用区直接包含群聊策略，便于开启 `mention`）。
   - **精简编辑表单**：默认只显示名称、ID、工作区、权限模式、私聊策略和该平台核心凭证等少量常用字段；白名单、群策略等收在默认折叠的「高级设置」一行里（`←→` 或 `Enter` 展开）。`Enter` 编辑当前文本字段（再次 `Enter` 确认输入），`Ctrl+S` 保存并热应用。密钥留空即保持原值，绝不把掩码当新值提交。
   - **内嵌二维码**：Unicode 半块大二维码（自带白边）+ 统一星动画 `spinner(tick)` 与中文状态提示；过期自动刷新，成功后自动刷新列表并显示「渠道添加成功」。
+  - **群授权页**：列表页按 `g` 或点击底部「群授权」按钮进入。`Enter` 批准选中的待批群（默认「仅私聊已授权成员可用」），`m` 切换已批准群的成员范围为「所有人可用 / 仅已授权成员可用」，`x` 撤销授权或移除申请，`r` 刷新，`Esc` 返回。
   - **配对与授权**：分为「待批准」「已授权」两栏（`←→` 或 `b` 切换焦点分区），`Enter` 一键批准选中的待批用户（按用户 ID 批准，无需手抄配对码），`x` 撤销已授权用户，`Esc` 返回渠道列表。
   - **底部可点击快捷按钮栏**：内容区下方常驻一行药丸按钮（鼠标直接点击，悬停高亮），按钮与键盘快捷键走同一处理逻辑：
-    - 列表页：`[ + 新增渠道 ] [ 配对审批 ] [ 刷新 ]`；编辑表单：`[ 保存 (Ctrl+S) ] [ 取消返回 ]`（鼠标点保存等价于 `Ctrl+S`）。
+    - 列表页：`[ + 新增渠道 ] [ 配对审批 ] [ 群授权 ] [ 刷新 ]`；群授权页：`[ 批准选中申请 ] [ 切换成员范围 (m) ] [ 撤销选中 ] [ 返回列表 ]`；编辑表单：`[ 保存 (Ctrl+S) ] [ 取消返回 ]`（鼠标点保存等价于 `Ctrl+S`）。
     - 二维码页：`[ 重新获取二维码 ] [ 返回列表 ]`；配对页：`[ 批准选中待批 ] [ 撤销选中授权 ] [ 刷新 ] [ 返回列表 ]`（对应列表为空时按钮自动置灰且不可点击）。
 
 ### 3. Web 图形设置界面（推荐桌面/浏览器用户使用）
@@ -141,6 +162,7 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
 ### 4. HTTP 管理 API 与 Webhook
 
 - **管理 API**（`/api/channels*`，在 `daemon_mode` 下自动受 `gateway_auth` 的 `Authorization: Bearer <control_token>` 保护；返回视图对 `token`/`appSecret`/`secret`/`password` 脱敏，更新时省略或留空密钥会自动保留原密钥）：
+  - 群授权：`GET /api/channels/groups?channelId=` 返回 `{pending, approved}`；`POST /api/channels/groups`（`{channelId, groupId, memberScope}`）批准/添加群；`POST /api/channels/groups/scope`（`{channelId, groupId, memberScope}`）切换成员范围；`POST /api/channels/groups/revoke` 撤销。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |

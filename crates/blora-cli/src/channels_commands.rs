@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 use blora_tui::daemon_client::DaemonClient;
 use blora_types::channels::{
     ApprovedUser, ChannelConfig, ChannelSecretPreviews, ChannelStatusInfo, ChannelStore,
-    PLATFORM_BLUEBUBBLES, PLATFORM_FEISHU, PLATFORM_QQ, PLATFORM_WECOM, PLATFORM_WEIXIN,
-    PairingApproveOutcome, PairingSnapshot, PairingStore, PendingPairingView, QrLoginStartResponse,
-    QrLoginStatusResponse,
+    GROUP_SCOPE_ALL, GROUP_SCOPE_AUTHORIZED, GroupAuthView, GroupStore, PLATFORM_BLUEBUBBLES,
+    PLATFORM_FEISHU, PLATFORM_QQ, PLATFORM_WECOM, PLATFORM_WEIXIN, PairingApproveOutcome,
+    PairingSnapshot, PairingStore, PendingPairingView, QrLoginStartResponse, QrLoginStatusResponse,
 };
 use qrcode::QrCode;
 
-use crate::cli_schema::{AddChannelArgs, ChannelsCommands, PairingCommands};
+use crate::cli_schema::{AddChannelArgs, ChannelsCommands, GroupCommands, PairingCommands};
 
 const QR_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const QR_LOGIN_TIMEOUT: Duration = Duration::from_secs(8 * 60);
@@ -87,6 +87,9 @@ pub(crate) fn dispatch(
         }
         ChannelsCommands::Pairing { command } => {
             pairing_dispatch(&store, daemon_client.as_ref(), command)
+        }
+        ChannelsCommands::Groups { command } => {
+            groups_dispatch(&store, daemon_client.as_ref(), command)
         }
     }
 }
@@ -1017,4 +1020,155 @@ mod tests {
                 .is_empty()
         );
     }
+}
+
+fn groups_dispatch(
+    store: &ChannelStore,
+    client: Option<&DaemonClient>,
+    command: &GroupCommands,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    match command {
+        GroupCommands::List { channel } => {
+            let (pending, approved, online) = if let Some(client) = client {
+                let snap = client.channels_groups_list(channel.as_deref())?;
+                (snap.pending, snap.approved, true)
+            } else {
+                let gs = GroupStore::load(store.root());
+                let snap = gs.snapshot(channel.as_deref());
+                (snap.pending, snap.approved, false)
+            };
+            println!(
+                "群聊授权记录（{}，{} 条待批准 / {} 个已批准群）：",
+                if online {
+                    "daemon 在线"
+                } else {
+                    "本地离线文件"
+                },
+                pending.len(),
+                approved.len()
+            );
+            if pending.is_empty() {
+                println!("待批准群：无");
+            } else {
+                println!("待批准群：");
+                for g in &pending {
+                    print_group_line(g);
+                }
+            }
+            if approved.is_empty() {
+                println!("已授权群：无");
+            } else {
+                println!("已授权群：");
+                for g in &approved {
+                    print_group_line(g);
+                }
+            }
+            println!(
+                "提示：私聊已授权用户在群里 @ 机器人即可自动提交群授权申请；群 ID 为平台的群标识（QQ 为 group_openid，非 QQ 群号）。"
+            );
+        }
+        GroupCommands::Approve {
+            channel_id,
+            group_id,
+            scope,
+        } => {
+            if let Some(client) = client {
+                let v = client.channels_group_approve(channel_id, group_id, scope.as_deref())?;
+                println!(
+                    "已通过 daemon 批准群 {}（渠道 {}），当前范围：{}",
+                    v.group_id,
+                    v.channel_id,
+                    v.mode_label()
+                );
+            } else {
+                let gs = GroupStore::load(store.root());
+                let platform = store
+                    .get(channel_id)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.platform)
+                    .unwrap_or_else(|| "unknown".to_owned());
+                let v = gs.approve_group(
+                    channel_id,
+                    &platform,
+                    group_id,
+                    scope.as_deref(),
+                    None,
+                    now_ms,
+                )?;
+                println!(
+                    "已在本地批准群 {}（渠道 {}），当前范围：{}（重启/热应用后生效）。",
+                    v.group_id,
+                    v.channel_id,
+                    v.mode_label()
+                );
+            }
+        }
+        GroupCommands::Scope {
+            channel_id,
+            group_id,
+            scope,
+        } => {
+            if let Some(client) = client {
+                let v = client.channels_group_scope(channel_id, group_id, scope)?;
+                println!(
+                    "已通过 daemon 将群 {} 成员范围切换为：{}",
+                    v.group_id,
+                    v.mode_label()
+                );
+            } else {
+                let gs = GroupStore::load(store.root());
+                match gs.set_member_scope(channel_id, group_id, scope)? {
+                    Some(v) => println!(
+                        "已在本地将群 {} 成员范围切换为：{}",
+                        v.group_id,
+                        v.mode_label()
+                    ),
+                    None => {
+                        return Err(
+                            format!("群 {group_id} 尚未批准，请先执行 groups approve").into()
+                        );
+                    }
+                }
+            }
+        }
+        GroupCommands::Revoke {
+            channel_id,
+            group_id,
+        } => {
+            if let Some(client) = client {
+                client.channels_group_revoke(channel_id, group_id)?;
+                println!(
+                    "已通过 daemon 撤销群 {} 的授权（渠道 {}）。",
+                    group_id, channel_id
+                );
+            } else {
+                let gs = GroupStore::load(store.root());
+                gs.revoke_group(channel_id, group_id)?;
+                println!(
+                    "已在本地移除群 {} 的授权记录（渠道 {}）。",
+                    group_id, channel_id
+                );
+            }
+        }
+    }
+    let _ = (GROUP_SCOPE_ALL, GROUP_SCOPE_AUTHORIZED);
+    Ok(())
+}
+
+fn print_group_line(g: &GroupAuthView) {
+    println!(
+        "  - [{}] 群 {}（渠道 {}） 成员范围：{} 申请人：{}{}",
+        g.mode_label(),
+        g.group_id,
+        g.channel_id,
+        if g.status == "approved" {
+            "已授权"
+        } else {
+            &g.member_scope
+        },
+        g.requester_name.as_deref().unwrap_or("-"),
+        format!("（ID {}）", g.requester_id)
+    );
 }

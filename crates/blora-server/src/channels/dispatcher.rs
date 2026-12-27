@@ -8,7 +8,7 @@ use super::adapter::{
     ApprovalPrompt, ChannelAdapter, ChannelEvent, ChatTarget, ChatType, InboundMessage, chunk_text,
     short_id, truncate,
 };
-use super::authz::{AuthzDecision, check_access};
+use super::authz::{AuthzDecision, is_dm_authorized};
 use super::manager::ChannelManager;
 use super::platforms::bluebubbles::format_bubbles;
 use blora_runtime::{PermissionMode, RunOptions};
@@ -189,9 +189,7 @@ async fn handle_event(
             let Some(cfg) = mgr.channel_config(&channel_id).await else {
                 return;
             };
-            let authorized = cfg.allow_all_users
-                || cfg.allowed_users.contains(&user_id)
-                || mgr.pairing.is_approved(&channel_id, &user_id);
+            let authorized = is_dm_authorized(&cfg, &mgr.pairing, &user_id);
             if !authorized {
                 tracing::warn!(
                     channel = %channel_id,
@@ -273,7 +271,16 @@ async fn handle_message(
         return;
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
-    match check_access(&cfg, &mgr.pairing, &msg, now_ms) {
+    // Explicit group status query is read-only and never rate-limited.
+    if msg.chat_type == ChatType::Group
+        && (msg.text.trim() == "/group" || msg.text.trim().starts_with("/group "))
+    {
+        flush_specific_debounce(app_state, mgr, pipeline, &debounce_key_for(&msg)).await;
+        let text = super::authz::group_status_text(&cfg, &mgr.groups, &msg);
+        send_plain(mgr, &msg.channel_id, &msg.target(), &text).await;
+        return;
+    }
+    match mgr.authorize_message(&cfg, &msg, now_ms) {
         AuthzDecision::Ignore => return,
         AuthzDecision::Reply(text) => {
             send_plain(mgr, &msg.channel_id, &msg.target(), &text).await;
@@ -390,6 +397,119 @@ async fn flush_debounces(
     }
 }
 
+async fn handle_tool_approval(
+    app_state: &crate::AppState,
+    mgr: &Arc<ChannelManager>,
+    session_key: &str,
+    msg: &InboundMessage,
+    cmd: &str,
+    args: &str,
+) {
+    let allow = cmd == "approve";
+    let Some(session_id) = session_id_for(mgr, session_key) else {
+        send_plain(
+            mgr,
+            &msg.channel_id,
+            &msg.target(),
+            "当前还没有会话，请先发送一条消息。",
+        )
+        .await;
+        return;
+    };
+    let pending = tokio::task::spawn_blocking({
+        let runtime = app_state.runtime.clone();
+        let sid = session_id.clone();
+        move || runtime.pending_approvals(&sid)
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|rec| rec.status == "pending")
+    .collect::<Vec<_>>();
+
+    if pending.is_empty() {
+        send_plain(
+            mgr,
+            &msg.channel_id,
+            &msg.target(),
+            "当前没有待审批的工具调用。",
+        )
+        .await;
+        return;
+    }
+
+    let chosen = if args.is_empty() {
+        if pending.len() > 1 {
+            // Default to oldest pending, mention remaining count.
+            Some(&pending[0])
+        } else {
+            pending.first()
+        }
+    } else {
+        pending.iter().find(|rec| {
+            let id_str = rec.id.to_string();
+            id_str == args || id_str.starts_with(args) || short_id(&id_str) == args
+        })
+    };
+
+    let Some(rec) = chosen else {
+        let list = pending
+            .iter()
+            .map(|r| format!("- {}", short_id(&r.id.to_string())))
+            .collect::<Vec<_>>()
+            .join("\n");
+        send_plain(
+            mgr,
+            &msg.channel_id,
+            &msg.target(),
+            &format!("未找到匹配 `{args}` 的待审批请求。当前待审批 ID：\n{list}"),
+        )
+        .await;
+        return;
+    };
+
+    let rec_id = rec.id.clone();
+    let rec_summary = truncate(&rec.summary, 80);
+    let short = short_id(&rec_id.to_string());
+    let res = tokio::task::spawn_blocking({
+        let runtime = app_state.runtime.clone();
+        move || runtime.resolve_approval(&rec_id, allow)
+    })
+    .await;
+    let extra = if pending.len() > 1 {
+        format!("\n（还有其他 {} 条待审批请求）", pending.len() - 1)
+    } else {
+        String::new()
+    };
+    match res {
+        Ok(Ok(())) => {
+            let verb = if allow {
+                "✅ 已批准"
+            } else {
+                "🚫 已拒绝"
+            };
+            send_plain(
+                mgr,
+                &msg.channel_id,
+                &msg.target(),
+                &format!("{verb} `{short}`：{rec_summary}{extra}"),
+            )
+            .await;
+        }
+        _ => {
+            send_plain(
+                mgr,
+                &msg.channel_id,
+                &msg.target(),
+                &format!("审批 `{short}` 已处理或已过期。"),
+            )
+            .await;
+        }
+    }
+}
+
 fn help_text() -> &'static str {
     "支持的命令：\n\
      /new（或 /reset）开启新会话上下文\n\
@@ -397,6 +517,7 @@ fn help_text() -> &'static str {
      /approve [ID] 批准待执行的工具调用（多个时带前几位 ID）\n\
      /deny [ID] 拒绝待执行的工具调用\n\
      /status 查看当前会话与运行状态\n\
+     /group 查看本群授权状态（群聊内可用）\n\
      /help 显示本帮助\n\n\
      普通文本消息会直接交给 Blora Agent（Agent 模式）执行；任务运行中发送的普通消息会自动排队依次执行。"
 }
@@ -405,13 +526,30 @@ async fn handle_command(
     app_state: &crate::AppState,
     mgr: &Arc<ChannelManager>,
     pipeline: &mut Pipeline,
-    _cfg: &ChannelConfig,
+    cfg: &ChannelConfig,
     msg: &InboundMessage,
     session_key: &str,
     cmd: &str,
     args: &str,
 ) {
     match cmd {
+        "group" => {
+            let text = super::authz::group_status_text(cfg, &mgr.groups, msg);
+            send_plain(mgr, &msg.channel_id, &msg.target(), &text).await;
+        }
+        "approve" | "deny" => {
+            if !is_dm_authorized(cfg, &mgr.pairing, &msg.user_id) {
+                send_plain(
+                    mgr,
+                    &msg.channel_id,
+                    &msg.target(),
+                    "🔒 工具审批（/approve /deny）仅限已通过私聊授权的用户执行。请先私聊机器人完成配对审批。",
+                )
+                .await;
+                return;
+            }
+            handle_tool_approval(app_state, mgr, session_key, msg, cmd, args).await;
+        }
         "new" | "reset" => {
             let old_sid = session_id_for(mgr, session_key);
             if let Some(sid) = &old_sid {
@@ -452,111 +590,7 @@ async fn handle_command(
             };
             send_plain(mgr, &msg.channel_id, &msg.target(), &text).await;
         }
-        "approve" | "deny" => {
-            let allow = cmd == "approve";
-            let Some(session_id) = session_id_for(mgr, session_key) else {
-                send_plain(
-                    mgr,
-                    &msg.channel_id,
-                    &msg.target(),
-                    "当前还没有会话，请先发送一条消息。",
-                )
-                .await;
-                return;
-            };
-            let pending = tokio::task::spawn_blocking({
-                let runtime = app_state.runtime.clone();
-                let sid = session_id.clone();
-                move || runtime.pending_approvals(&sid)
-            })
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|rec| rec.status == "pending")
-            .collect::<Vec<_>>();
 
-            if pending.is_empty() {
-                send_plain(
-                    mgr,
-                    &msg.channel_id,
-                    &msg.target(),
-                    "当前没有待审批的工具调用。",
-                )
-                .await;
-                return;
-            }
-
-            let chosen = if args.is_empty() {
-                if pending.len() > 1 {
-                    // Default to oldest pending, mention remaining count.
-                    Some(&pending[0])
-                } else {
-                    pending.first()
-                }
-            } else {
-                pending.iter().find(|rec| {
-                    let id_str = rec.id.to_string();
-                    id_str == args || id_str.starts_with(args) || short_id(&id_str) == args
-                })
-            };
-
-            let Some(rec) = chosen else {
-                let list = pending
-                    .iter()
-                    .map(|r| format!("- {}", short_id(&r.id.to_string())))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                send_plain(
-                    mgr,
-                    &msg.channel_id,
-                    &msg.target(),
-                    &format!("未找到匹配 `{args}` 的待审批请求。当前待审批 ID：\n{list}"),
-                )
-                .await;
-                return;
-            };
-
-            let rec_id = rec.id.clone();
-            let rec_summary = truncate(&rec.summary, 80);
-            let short = short_id(&rec_id.to_string());
-            let res = tokio::task::spawn_blocking({
-                let runtime = app_state.runtime.clone();
-                move || runtime.resolve_approval(&rec_id, allow)
-            })
-            .await;
-            let extra = if pending.len() > 1 {
-                format!("\n（还有其他 {} 条待审批请求）", pending.len() - 1)
-            } else {
-                String::new()
-            };
-            match res {
-                Ok(Ok(())) => {
-                    let verb = if allow {
-                        "✅ 已批准"
-                    } else {
-                        "🚫 已拒绝"
-                    };
-                    send_plain(
-                        mgr,
-                        &msg.channel_id,
-                        &msg.target(),
-                        &format!("{verb} `{short}`：{rec_summary}{extra}"),
-                    )
-                    .await;
-                }
-                _ => {
-                    send_plain(
-                        mgr,
-                        &msg.channel_id,
-                        &msg.target(),
-                        &format!("审批 `{short}` 已处理或已过期。"),
-                    )
-                    .await;
-                }
-            }
-        }
         "status" => {
             let sid_opt = session_id_for(mgr, session_key);
             let (session_desc, perm, active_desc, pending_n) = match &sid_opt {

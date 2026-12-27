@@ -1290,3 +1290,347 @@ mod tests {
         assert_eq!(upd.qq_api_base(), "http://127.0.0.1:8080");
     }
 }
+
+// ---------------------------------------------------------------------------
+// GroupStore: group-level authorization + per-group member scope
+// ---------------------------------------------------------------------------
+
+/// Group access scope once the group itself is approved:
+/// - `authorized`: only users already authorized for DM (`allowedUsers` / pairing) may use the bot in this group.
+/// - `all`: any member in this group may use the bot (tool approvals still restricted to DM-authorized users).
+pub const GROUP_SCOPE_AUTHORIZED: &str = "authorized";
+pub const GROUP_SCOPE_ALL: &str = "all";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupAuthView {
+    pub channel_id: String,
+    pub platform: String,
+    /// Group identifier used by the platform adapter (for QQ this is `group_openid`).
+    pub group_id: String,
+    /// `pending` (awaiting admin approval in Web/TUI) or `approved` (granted).
+    pub status: String,
+    /// `authorized` (only DM-authorized members) or `all` (everyone in this group).
+    pub member_scope: String,
+    pub requester_id: String,
+    pub requester_name: Option<String>,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at_ms: Option<i64>,
+}
+
+impl GroupAuthView {
+    pub fn mode_label(&self) -> &'static str {
+        if self.status != "approved" {
+            "待批准"
+        } else if self.member_scope == GROUP_SCOPE_ALL {
+            "所有人可用"
+        } else {
+            "仅私聊已授权成员可用"
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSnapshot {
+    pub pending: Vec<GroupAuthView>,
+    pub approved: Vec<GroupAuthView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GroupFile {
+    entries: Vec<GroupAuthView>,
+}
+
+/// Outcome of a group mention check for an unauthorized (pending) group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupTouchOutcome {
+    /// Newly recorded as a pending group authorization request from a DM-authorized user.
+    RegisteredPending,
+    /// Group is already in the pending list (no duplicate entry, repeat notice may be rate-limited).
+    AlreadyPending { first_registration: bool },
+}
+
+pub struct GroupStore {
+    dir: PathBuf,
+    path: PathBuf,
+    entries: Mutex<Vec<GroupAuthView>>,
+}
+
+impl GroupStore {
+    pub fn load(root: &Path) -> Self {
+        let dir = root.join("groups");
+        let path = dir.join("groups.json");
+        let entries = read_private_bytes(&path)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<GroupFile>(&bytes).ok())
+            .map(|f| f.entries)
+            .unwrap_or_default();
+        Self {
+            dir,
+            path,
+            entries: Mutex::new(entries),
+        }
+    }
+
+    fn persist_locked(&self, entries: &[GroupAuthView]) -> io::Result<()> {
+        write_private_json(
+            &self.dir,
+            &self.path,
+            &GroupFile {
+                entries: entries.to_vec(),
+            },
+        )
+    }
+
+    pub fn is_group_approved(&self, channel_id: &str, group_id: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|g| g.channel_id == channel_id && g.group_id == group_id && g.status == "approved")
+    }
+
+    /// Returns `Some(member_scope)` if the group is approved.
+    pub fn approved_scope(&self, channel_id: &str, group_id: &str) -> Option<String> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|g| {
+                g.channel_id == channel_id && g.group_id == group_id && g.status == "approved"
+            })
+            .map(|g| g.member_scope.clone())
+    }
+
+    pub fn get(&self, channel_id: &str, group_id: &str) -> Option<GroupAuthView> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|g| g.channel_id == channel_id && g.group_id == group_id)
+            .cloned()
+    }
+
+    /// Record a group authorization request from a DM-authorized user.
+    /// Does not touch `member_scope` if the entry already exists.
+    pub fn register_pending(
+        &self,
+        channel_id: &str,
+        platform: &str,
+        group_id: &str,
+        requester_id: &str,
+        requester_name: Option<String>,
+        now_ms: i64,
+    ) -> io::Result<GroupTouchOutcome> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = entries
+            .iter()
+            .find(|g| g.channel_id == channel_id && g.group_id == group_id)
+        {
+            return Ok(GroupTouchOutcome::AlreadyPending {
+                first_registration: existing.status != "approved"
+                    && existing.requester_id != requester_id,
+            });
+        }
+        entries.push(GroupAuthView {
+            channel_id: channel_id.to_owned(),
+            platform: platform.to_owned(),
+            group_id: group_id.to_owned(),
+            status: "pending".to_owned(),
+            member_scope: GROUP_SCOPE_AUTHORIZED.to_owned(),
+            requester_id: requester_id.to_owned(),
+            requester_name,
+            created_at_ms: now_ms,
+            approved_at_ms: None,
+        });
+        self.persist_locked(&entries)?;
+        Ok(GroupTouchOutcome::RegisteredPending)
+    }
+
+    /// Approve (or upsert as approved) a group with a specific member scope.
+    pub fn approve_group(
+        &self,
+        channel_id: &str,
+        platform: &str,
+        group_id: &str,
+        member_scope: Option<&str>,
+        requester: Option<(String, Option<String>)>,
+        now_ms: i64,
+    ) -> io::Result<GroupAuthView> {
+        let scope = match member_scope {
+            Some(GROUP_SCOPE_ALL) => GROUP_SCOPE_ALL,
+            Some(GROUP_SCOPE_AUTHORIZED) => GROUP_SCOPE_AUTHORIZED,
+            _ => GROUP_SCOPE_AUTHORIZED,
+        };
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let existing_idx = entries
+            .iter()
+            .position(|g| g.channel_id == channel_id && g.group_id == group_id);
+        if let Some(idx) = existing_idx {
+            let e = &mut entries[idx];
+            e.status = "approved".to_owned();
+            // Only overwrite scope when explicitly supplied.
+            if let Some(s) = member_scope {
+                e.member_scope = if s == GROUP_SCOPE_ALL {
+                    GROUP_SCOPE_ALL
+                } else {
+                    GROUP_SCOPE_AUTHORIZED
+                }
+                .to_owned();
+            } else if !matches!(
+                e.member_scope.as_str(),
+                GROUP_SCOPE_ALL | GROUP_SCOPE_AUTHORIZED
+            ) {
+                e.member_scope = GROUP_SCOPE_AUTHORIZED.to_owned();
+            }
+            if e.approved_at_ms.is_none() {
+                e.approved_at_ms = Some(now_ms);
+            }
+        } else {
+            let (req_id, req_name) = requester.unwrap_or_default();
+            entries.push(GroupAuthView {
+                channel_id: channel_id.to_owned(),
+                platform: platform.to_owned(),
+                group_id: group_id.to_owned(),
+                status: "approved".to_owned(),
+                member_scope: scope.to_owned(),
+                requester_id: req_id,
+                requester_name: req_name,
+                created_at_ms: now_ms,
+                approved_at_ms: Some(now_ms),
+            });
+        }
+        let view = entries
+            .iter()
+            .find(|g| g.channel_id == channel_id && g.group_id == group_id)
+            .cloned()
+            .expect("just upserted group entry");
+        self.persist_locked(&entries)?;
+        Ok(view)
+    }
+
+    pub fn set_member_scope(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        member_scope: &str,
+    ) -> io::Result<Option<GroupAuthView>> {
+        let scope = if member_scope == GROUP_SCOPE_ALL {
+            GROUP_SCOPE_ALL
+        } else {
+            GROUP_SCOPE_AUTHORIZED
+        };
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = entries.iter_mut().find(|g| {
+            g.channel_id == channel_id && g.group_id == group_id && g.status == "approved"
+        }) {
+            e.member_scope = scope.to_owned();
+            let view = e.clone();
+            self.persist_locked(&entries)?;
+            return Ok(Some(view));
+        }
+        Ok(None)
+    }
+
+    /// Revoke group authorization (removes from both pending and approved).
+    pub fn revoke_group(&self, channel_id: &str, group_id: &str) -> io::Result<bool> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let before = entries.len();
+        entries.retain(|g| !(g.channel_id == channel_id && g.group_id == group_id));
+        let removed = entries.len() != before;
+        if removed {
+            self.persist_locked(&entries)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn snapshot(&self, channel_filter: Option<&str>) -> GroupSnapshot {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = Vec::new();
+        let mut approved = Vec::new();
+        for g in entries
+            .iter()
+            .filter(|g| channel_filter.is_none_or(|cid| g.channel_id == cid))
+        {
+            if g.status == "approved" {
+                approved.push(g.clone());
+            } else {
+                pending.push(g.clone());
+            }
+        }
+        GroupSnapshot { pending, approved }
+    }
+}
+
+#[cfg(test)]
+mod group_store_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn group_store_lifecycle_and_0600_persistence() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = GroupStore::load(tmp.path());
+        assert_eq!(
+            store
+                .register_pending("c1", "qq", "G1", "u1", Some("小明".into()), 1000)
+                .unwrap(),
+            GroupTouchOutcome::RegisteredPending
+        );
+        assert!(!store.is_group_approved("c1", "G1"));
+        assert!(store.approved_scope("c1", "G1").is_none());
+        assert_eq!(store.snapshot(Some("c1")).pending.len(), 1);
+
+        // Default member scope must be "authorized" (not open to everyone).
+        let v = store
+            .approve_group("c1", "qq", "G1", None, None, 2000)
+            .unwrap();
+        assert_eq!(v.status, "approved");
+        assert_eq!(v.member_scope, GROUP_SCOPE_AUTHORIZED);
+        assert_eq!(
+            store.approved_scope("c1", "G1").as_deref(),
+            Some("authorized")
+        );
+        assert_eq!(store.snapshot(Some("c1")).pending.len(), 0);
+        assert_eq!(store.snapshot(Some("c1")).approved.len(), 1);
+
+        // Switch scope to all, then back, then revoke; reload from disk each time to verify persistence.
+        assert_eq!(
+            store
+                .set_member_scope("c1", "G1", "all")
+                .unwrap()
+                .unwrap()
+                .member_scope,
+            "all"
+        );
+        assert_eq!(
+            GroupStore::load(tmp.path())
+                .approved_scope("c1", "G1")
+                .as_deref(),
+            Some("all")
+        );
+        // Re-approving without explicit scope preserves "all".
+        store
+            .approve_group("c1", "qq", "G1", None, None, 3000)
+            .unwrap();
+        assert_eq!(store.approved_scope("c1", "G1").as_deref(), Some("all"));
+
+        let file = tmp.path().join("groups/groups.json");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(store.revoke_group("c1", "G1").unwrap());
+        assert!(!store.is_group_approved("c1", "G1"));
+        assert!(
+            GroupStore::load(tmp.path())
+                .snapshot(Some("c1"))
+                .approved
+                .is_empty()
+        );
+    }
+}

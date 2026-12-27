@@ -342,12 +342,7 @@
 
   function renderListHtml(state) {
     const items = state.items || [];
-    const subTabs = '<div class="ba-settings-subtabs" role="tablist">'
-      + '<button type="button" class="ba-settings-subtab" data-active="true" data-action="switch-sub" data-sub="list">渠道列表 <span class="ba-settings-muted">(' + items.length + ')</span></button>'
-      + '<button type="button" class="ba-settings-subtab" data-active="false" data-action="switch-sub" data-sub="pairing">配对审批'
-      + (state.pairing.pending.length ? ' <span class="ba-settings-pill">' + state.pairing.pending.length + '</span>' : '')
-      + '</button>'
-      + '</div>';
+    const subTabs = renderSubTabs('list', state);
 
     let content = '';
     if (state.loading && !items.length) {
@@ -665,12 +660,76 @@
     try { return new Date(n).toLocaleString(); } catch (_) { return ''; }
   }
 
-  function renderPairingHtml(state) {
-    const subTabs = '<div class="ba-settings-subtabs" role="tablist">'
-      + '<button type="button" class="ba-settings-subtab" data-active="false" data-action="switch-sub" data-sub="list">渠道列表</button>'
-      + '<button type="button" class="ba-settings-subtab" data-active="true" data-action="switch-sub" data-sub="pairing">配对审批'
-      + (state.pairing.pending.length ? ' <span class="ba-settings-pill">' + state.pairing.pending.length + '</span>' : '')
+  function renderSubTabs(active, state) {
+    const userPending = ((state.pairing && state.pairing.pending) || []).length;
+    const gPending = ((state.groups && state.groups.pending) || []).length;
+    return '<div class="ba-settings-subtabs" role="tablist">'
+      + '<button type="button" class="ba-settings-subtab" data-active="' + (active === 'list' ? 'true' : 'false') + '" data-action="switch-sub" data-sub="list">渠道列表</button>'
+      + '<button type="button" class="ba-settings-subtab" data-active="' + (active === 'pairing' ? 'true' : 'false') + '" data-action="switch-sub" data-sub="pairing">配对审批'
+      + (userPending ? ' <span class="ba-settings-pill">' + userPending + '</span>' : '')
+      + '</button>'
+      + '<button type="button" class="ba-settings-subtab" data-active="' + (active === 'groups' ? 'true' : 'false') + '" data-action="switch-sub" data-sub="groups">群聊授权'
+      + (gPending ? ' <span class="ba-settings-pill">' + gPending + '</span>' : '')
       + '</button></div>';
+  }
+
+  function renderGroupAuthHtml(state) {
+    const g = state.groups || { pending: [], approved: [] };
+    const pending = g.pending || [];
+    const approved = g.approved || [];
+    const channelOptions = (state.items || []).map(item => {
+      const id = item.config && item.config.id;
+      return id ? '<option value="' + escapeHtml(id) + '">' + escapeHtml(id) + '</option>' : '';
+    }).join('');
+
+    const rowHtml = (item, isPending) => {
+      const scopeLabel = item.memberScope === 'all' ? '所有人可用' : '仅私聊已授权成员可用';
+      const scopeSelect = isPending
+        ? '<select class="blora-input" data-group-approve-scope="' + escapeHtml(item.channelId + '|' + item.groupId) + '">'
+          + '<option value="authorized" selected>仅私聊已授权成员可用（默认，更安全）</option>'
+          + '<option value="all">所有人可用</option></select>'
+        : '<select class="blora-input" data-group-scope-select data-channel-id="' + escapeHtml(item.channelId) + '" data-group-id="' + escapeHtml(item.groupId) + '">'
+          + '<option value="authorized"' + (item.memberScope !== 'all' ? ' selected' : '') + '>仅私聊已授权成员可用</option>'
+          + '<option value="all"' + (item.memberScope === 'all' ? ' selected' : '') + '>所有人可用</option></select>';
+      const reqLabel = item.requesterId
+        ? escapeHtml(item.requesterName || item.requesterId)
+        : '管理员手动添加';
+      return '<div class="ba-settings-pair-row" data-group-row="' + escapeHtml(item.channelId + '|' + item.groupId) + '">'
+        + '<div><strong>群 <code>' + escapeHtml(item.groupId) + '</code></strong> '
+        + '<span class="ba-settings-badge" data-tone="' + (isPending ? 'busy' : 'ok') + '">' + (isPending ? '待批准' : scopeLabel) + '</span>'
+        + '<div class="ba-settings-muted">渠道 <code>' + escapeHtml(item.channelId) + '</code> · 申请人：' + reqLabel + ' · ' + escapeHtml(formatTime(item.createdAtMs)) + '</div>'
+        + '<div class="ba-settings-muted">工具审批（/approve、/deny）始终仅限私聊已授权用户执行。</div></div>'
+        + '<div class="ba-settings-actions">'
+        + (isPending
+          ? scopeSelect + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="group-approve" data-channel-id="' + escapeHtml(item.channelId) + '" data-group-id="' + escapeHtml(item.groupId) + '">批准本群</button>'
+          : scopeSelect + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="group-scope-save" data-channel-id="' + escapeHtml(item.channelId) + '" data-group-id="' + escapeHtml(item.groupId) + '">保存范围</button>')
+        + '<button type="button" class="blora-button" data-variant="ghost" data-size="sm" data-action="group-revoke" data-channel-id="' + escapeHtml(item.channelId) + '" data-group-id="' + escapeHtml(item.groupId) + '">撤销/移除</button>'
+        + '</div></div>';
+    };
+
+    return '<div class="ba-settings-toolbar">'
+      + '<div><h3 class="ba-settings-heading">群聊授权（按群审批 + 成员范围）</h3>'
+      + '<p class="ba-settings-muted">私聊已授权用户在群里 @ 机器人即可自动提交本群授权申请；也可在这里手动添加群 ID。批准后选择「仅私聊已授权成员」或「所有人可用」。</p></div>'
+      + '<button type="button" class="blora-button" data-variant="outline" data-size="sm" data-action="refresh">刷新</button></div>'
+      + renderNotice(state)
+      + renderSubTabs('groups', state)
+      + '<section class="ba-settings-card ba-settings-form-section">'
+      + '<div class="ba-connect-card__head"><strong>手动添加 / 批准指定群</strong></div>'
+      + '<p class="ba-settings-hint">注意：QQ 的群 ID 是官方回调返回的 <code>group_openid</code>（在群内发送 <code>/group</code> 可查到本群 ID），不是数字 QQ 群号。填错将无法匹配消息来源。</p>'
+      + '<div class="ba-settings-code-bar">'
+      + '<select class="blora-input" data-group-add-channel>' + channelOptions + '</select>'
+      + '<input class="blora-input" data-group-add-id placeholder="输入群 ID（group_openid 等）" autocomplete="off" spellcheck="false">'
+      + '<select class="blora-input" data-group-add-scope><option value="authorized" selected>仅私聊已授权成员</option><option value="all">所有人可用</option></select>'
+      + '<button type="button" class="blora-button" data-variant="primary" data-size="sm" data-action="group-add-manual">添加并批准</button>'
+      + '</div></section>'
+      + '<section class="ba-settings-card ba-settings-form-section"><div class="ba-connect-card__head"><strong>待批准群申请 (' + pending.length + ')</strong></div>'
+      + (pending.length ? pending.map(i => rowHtml(i, true)).join('') : '<p class="ba-settings-muted">当前没有待批准的群申请。私聊已授权用户在群里 @ 机器人即可自动产生申请。</p>') + '</section>'
+      + '<section class="ba-settings-card ba-settings-form-section"><div class="ba-connect-card__head"><strong>已授权群 (' + approved.length + ')</strong></div>'
+      + (approved.length ? approved.map(i => rowHtml(i, false)).join('') : '<p class="ba-settings-muted">还没有已授权的群。</p>') + '</section>';
+  }
+
+  function renderPairingHtml(state) {
+    const subTabs = renderSubTabs('pairing', state);
 
     const filter = state.pairingFilter || '';
     const pendingList = filter
@@ -748,6 +807,7 @@
       case 'form': return renderFormHtml(state);
       case 'qr': return renderQrHtml(state);
       case 'pairing': return renderPairingHtml(state);
+      case 'groups': return renderGroupAuthHtml(state);
       default: return renderListHtml(state);
     }
   }
@@ -763,6 +823,7 @@
       sub: 'list',
       items: [],
       pairing: { pending: [], approved: [] },
+      groups: { pending: [], approved: [] },
       pairingFilter: '',
       highlightAllowAll: false,
       loading: false,
@@ -850,6 +911,16 @@
       } catch (_) { /* keep old snapshot */ }
     }
 
+    async function refreshGroups() {
+      try {
+        const data = await request('/api/channels/groups');
+        state.groups = {
+          pending: (data && data.pending) || [],
+          approved: (data && data.approved) || [],
+        };
+      } catch (_) { /* keep old snapshot */ }
+    }
+
     async function refreshAll(showToastNotice) {
       state.loading = true;
       if (state.sub === 'list') render();
@@ -857,6 +928,7 @@
         const [listRes] = await Promise.all([
           request('/api/channels'),
           refreshPairing(),
+          refreshGroups(),
         ]);
         state.items = Array.isArray(listRes) ? listRes : ((listRes && listRes.channels) || []);
         if (showToastNotice) state.notice = { text: '已刷新渠道状态与配对列表', tone: 'success' };
@@ -864,7 +936,7 @@
         state.notice = { text: err.message || '读取渠道失败', tone: 'danger' };
       } finally {
         state.loading = false;
-        if (state.sub === 'list' || state.sub === 'pairing' || state.section === 'about') render();
+        if (state.sub === 'list' || state.sub === 'pairing' || state.sub === 'groups' || state.section === 'about') render();
       }
     }
 
@@ -969,9 +1041,10 @@
         case 'switch-sub':
           stopQrTimer();
           state.pairingFilter = '';
-          state.sub = ds.sub === 'pairing' ? 'pairing' : 'list';
+          state.sub = (ds.sub === 'pairing' || ds.sub === 'groups') ? ds.sub : 'list';
           render();
           if (state.sub === 'pairing') refreshPairing();
+          if (state.sub === 'groups') refreshGroups();
           break;
         case 'filter-pairing':
           stopQrTimer();
@@ -1122,6 +1195,71 @@
           await refreshAll(false);
           break;
         }
+        case 'group-approve': {
+          const key = ds.channelId + '|' + ds.groupId;
+          const sel = root.querySelector('[data-group-approve-scope="' + key + '"]');
+          const memberScope = sel && sel.value === 'all' ? 'all' : 'authorized';
+          try {
+            await request('/api/channels/groups', { method: 'POST', body: { channelId: ds.channelId, groupId: ds.groupId, memberScope } });
+            state.notice = { text: '已批准群 ' + ds.groupId + '（' + (memberScope === 'all' ? '所有人可用' : '仅私聊已授权成员可用') + '）', tone: 'success' };
+          } catch (err) {
+            state.notice = { text: err.message || '批准群失败', tone: 'danger' };
+          }
+          await refreshGroups();
+          render();
+          break;
+        }
+        case 'group-scope-save': {
+          const sel = root.querySelector('[data-group-scope-select][data-group-id="' + ds.groupId + '"]');
+          const memberScope = sel && sel.value === 'all' ? 'all' : 'authorized';
+          try {
+            await request('/api/channels/groups/scope', { method: 'POST', body: { channelId: ds.channelId, groupId: ds.groupId, memberScope } });
+            state.notice = { text: '已切换群 ' + ds.groupId + ' 为「' + (memberScope === 'all' ? '所有人可用' : '仅私聊已授权成员可用') + '」', tone: 'success' };
+          } catch (err) {
+            state.notice = { text: err.message || '切换范围失败', tone: 'danger' };
+          }
+          await refreshGroups();
+          render();
+          break;
+        }
+        case 'group-revoke': {
+          const dlgApi = dialogApi();
+          const okRevoke = dlgApi && typeof dlgApi.confirm === 'function'
+            ? await dlgApi.confirm('撤销群授权', '确定撤销或移除群「' + ds.groupId + '」的授权吗？撤销后群内 @ 将提示本群未授权。', { danger: true, confirmText: '确定撤销' })
+            : true;
+          if (!okRevoke) break;
+          try {
+            await request('/api/channels/groups/revoke', { method: 'POST', body: { channelId: ds.channelId, groupId: ds.groupId } });
+            state.notice = { text: '已撤销/移除群 ' + ds.groupId, tone: 'success' };
+          } catch (err) {
+            state.notice = { text: err.message || '撤销失败', tone: 'danger' };
+          }
+          await refreshGroups();
+          render();
+          break;
+        }
+        case 'group-add-manual': {
+          const chSel = root.querySelector('[data-group-add-channel]');
+          const gidInput = root.querySelector('[data-group-add-id]');
+          const scSel = root.querySelector('[data-group-add-scope]');
+          const channelId = chSel ? chSel.value : '';
+          const groupId = gidInput && gidInput.value ? gidInput.value.trim() : '';
+          const memberScope = scSel && scSel.value === 'all' ? 'all' : 'authorized';
+          if (!channelId || !groupId) {
+            state.notice = { text: '请选择渠道并填写群 ID', tone: 'danger' };
+            render();
+            return;
+          }
+          try {
+            await request('/api/channels/groups', { method: 'POST', body: { channelId, groupId, memberScope } });
+            state.notice = { text: '已添加并批准群 ' + groupId, tone: 'success' };
+          } catch (err) {
+            state.notice = { text: err.message || '添加群失败', tone: 'danger' };
+          }
+          await refreshGroups();
+          render();
+          break;
+        }
         case 'pairing-approve':
           try {
             await request('/api/channels/pairing/approve', {
@@ -1220,7 +1358,7 @@
 
     async function quietRefreshStatus() {
       if (closed || quietInFlight || state.loading || state.busy) return;
-      if (state.section !== 'channels' || (state.sub !== 'list' && state.sub !== 'pairing')) return;
+      if (state.section !== 'channels' || (state.sub !== 'list' && state.sub !== 'pairing' && state.sub !== 'groups')) return;
       if (Date.now() < pointerActiveUntil) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       quietInFlight = true;
@@ -1426,6 +1564,7 @@
       renderFormHtml,
       renderQrHtml,
       renderPairingHtml,
+      renderGroupAuthHtml,
     };
   }
 })();

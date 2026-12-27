@@ -180,6 +180,7 @@ pub(crate) fn render_channels_settings(
         ChannelsScreen::Edit => render_edit(frame, content, channels, pointer, theme, hits),
         ChannelsScreen::Qr => render_qr(frame, content, channels, theme, tick),
         ChannelsScreen::Pairing => render_pairing(frame, content, channels, theme, tick, hits),
+        ChannelsScreen::Groups => render_groups(frame, content, channels, theme, hits),
     }
 }
 
@@ -188,7 +189,14 @@ fn quick_buttons_for(screen: ChannelsScreen) -> Vec<(&'static str, ChannelsQuick
         ChannelsScreen::List => vec![
             ("+ 新增渠道", ChannelsQuick::Add),
             ("配对审批", ChannelsQuick::Pairing),
+            ("群授权", ChannelsQuick::Groups),
             ("刷新", ChannelsQuick::Refresh),
+        ],
+        ChannelsScreen::Groups => vec![
+            ("批准选中申请", ChannelsQuick::Approve),
+            ("切换成员范围 (m)", ChannelsQuick::GroupScope),
+            ("撤销选中", ChannelsQuick::Revoke),
+            ("返回列表", ChannelsQuick::Back),
         ],
         ChannelsScreen::Detail => vec![("返回列表", ChannelsQuick::Back)],
         ChannelsScreen::AddPlatform
@@ -909,6 +917,89 @@ fn render_qr(
     );
 }
 
+fn render_groups(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    channels: &ChannelsState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    if area.height < 2 || area.width < 10 {
+        return;
+    }
+    let total = channels.groups.pending.len() + channels.groups.approved.len();
+    let intro = format!(
+        " 群聊授权（按群审批 + 成员范围） · 待批 {} / 已批准 {} · 工具审批始终仅限私聊已授权用户",
+        channels.groups.pending.len(),
+        channels.groups.approved.len(),
+    );
+    frame.render_widget(
+        Paragraph::new(ellipsize(&intro, usize::from(area.width))).style(theme.mute()),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+
+    let list_y = area.y.saturating_add(2);
+    let list_h = area.height.saturating_sub(3).max(1);
+    if total == 0 {
+        frame.render_widget(
+            Paragraph::new(
+                "（暂无待批准或已授权群：私聊已授权用户在群里 @ 机器人即可自动提交群授权申请）",
+            )
+            .style(theme.mute()),
+            Rect::new(area.x, list_y, area.width, 1),
+        );
+        return;
+    }
+    let offset = catalog_window_offset(channels.groups_cursor, usize::from(list_h), total);
+    for (pos, idx) in (offset..total).take(usize::from(list_h)).enumerate() {
+        let (text, row_hit) = if idx < channels.groups.pending.len() {
+            let g = &channels.groups.pending[idx];
+            (
+                format!(
+                    "⏳ [待批准] {} · 群 {} · 申请人 {} ({})",
+                    g.channel_id,
+                    g.group_id,
+                    g.requester_name.as_deref().unwrap_or("-"),
+                    g.requester_id
+                ),
+                ChannelsRow::GroupPending(idx),
+            )
+        } else {
+            let g = &channels.groups.approved[idx - channels.groups.pending.len()];
+            let scope = if g.member_scope == "all" {
+                "所有人可用"
+            } else {
+                "仅已授权成员"
+            };
+            (
+                format!("✅ [已授权·{}] {} · 群 {}", scope, g.channel_id, g.group_id),
+                ChannelsRow::GroupApproved(idx - channels.groups.pending.len()),
+            )
+        };
+        let selected = idx == channels.groups_cursor;
+        let line = format!(
+            "{}{}",
+            if selected { "❯ " } else { "  " },
+            ellipsize(&text, usize::from(area.width.saturating_sub(2)))
+        );
+        let style = if selected {
+            theme.base().bg(theme.bg_select)
+        } else {
+            theme.base()
+        };
+        let rect = Rect::new(area.x, list_y.saturating_add(pos as u16), area.width, 1);
+        frame.render_widget(Paragraph::new(line).style(style), rect);
+        hits.settings_channel_rows.push((rect, row_hit));
+    }
+    if area.height >= 4 {
+        let footer_y = area.y.saturating_add(area.height.saturating_sub(1));
+        frame.render_widget(
+            Paragraph::new(ellipsize(" 说明：QQ 的「群 ID」显示为 group_openid；默认仅私聊已授权成员可用，按 m 可切为群内所有人可用。", usize::from(area.width))).style(theme.mute()),
+            Rect::new(area.x, footer_y, area.width, 1),
+        );
+    }
+}
+
 fn render_pairing(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1094,6 +1185,12 @@ fn draw_pairing_section(
                 .push((row_rect, ChannelsRow::PairingApproved(index)));
         }
     }
+}
+
+#[cfg(test)]
+mod quick_bar_tests {
+    use super::*;
+    use crate::channels_wizard::ChannelsState;
 
     #[test]
     fn quick_bar_renders_clickable_actions_for_each_screen() {
@@ -1110,6 +1207,23 @@ fn draw_pairing_section(
             (ChannelsScreen::Pairing, ChannelsQuick::Approve),
         ] {
             let mut channels = ChannelsState::default();
+            if screen == ChannelsScreen::Pairing {
+                channels.pairing.pending.push(blora_types::channels::PendingPairingView {
+                    channel_id: "c1".into(),
+                    platform: "qq".into(),
+                    user_id: "u1".into(),
+                    user_name: None,
+                    created_at_ms: 1,
+                    expires_at_ms: 10_000,
+                });
+                channels.pairing.approved.push(blora_types::channels::ApprovedUser {
+                    channel_id: "c1".into(),
+                    platform: "qq".into(),
+                    user_id: "u2".into(),
+                    user_name: None,
+                    approved_at_ms: 1,
+                });
+            }
             channels.screen = screen;
             channels.initialized = true;
             channels.loading = false;

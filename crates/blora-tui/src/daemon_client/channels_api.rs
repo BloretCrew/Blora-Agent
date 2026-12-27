@@ -5,7 +5,8 @@
 
 use super::{DaemonClient, DaemonClientError, encode_query_component};
 use blora_types::channels::{
-    ChannelConfig, ChannelStatusInfo, PairingSnapshot, QrLoginStartResponse, QrLoginStatusResponse,
+    ChannelConfig, ChannelStatusInfo, GroupAuthView, GroupSnapshot, PairingSnapshot,
+    QrLoginStartResponse, QrLoginStatusResponse,
 };
 use serde_json::Value;
 
@@ -49,7 +50,10 @@ impl DaemonClient {
     ) -> Result<ChannelStatusInfo, DaemonClientError> {
         require_channels_capability(self)?;
         let body = serde_json::to_value(cfg).unwrap_or(Value::Null);
-        self.put_json(&format!("/api/channels/{}", encode_query_component(id)), &body)
+        self.put_json(
+            &format!("/api/channels/{}", encode_query_component(id)),
+            &body,
+        )
     }
 
     pub fn channel_delete(&self, id: &str) -> Result<Value, DaemonClientError> {
@@ -158,6 +162,72 @@ impl DaemonClient {
             &serde_json::json!({
                 "channelId": channel_id,
                 "userId": user_id,
+            }),
+        )
+    }
+}
+
+impl DaemonClient {
+    pub fn channels_groups_list(
+        &self,
+        channel_id: Option<&str>,
+    ) -> Result<GroupSnapshot, DaemonClientError> {
+        require_channels_capability(self)?;
+        let path = match channel_id {
+            Some(id) => format!(
+                "/api/channels/groups?channelId={}",
+                encode_query_component(id)
+            ),
+            None => "/api/channels/groups".to_owned(),
+        };
+        self.get_json(&path)
+    }
+
+    pub fn channels_group_approve(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        member_scope: Option<&str>,
+    ) -> Result<GroupAuthView, DaemonClientError> {
+        require_channels_capability(self)?;
+        self.post_json(
+            "/api/channels/groups",
+            &serde_json::json!({
+                "channelId": channel_id,
+                "groupId": group_id,
+                "memberScope": member_scope,
+            }),
+        )
+    }
+
+    pub fn channels_group_scope(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+        member_scope: &str,
+    ) -> Result<GroupAuthView, DaemonClientError> {
+        require_channels_capability(self)?;
+        self.post_json(
+            "/api/channels/groups/scope",
+            &serde_json::json!({
+                "channelId": channel_id,
+                "groupId": group_id,
+                "memberScope": member_scope,
+            }),
+        )
+    }
+
+    pub fn channels_group_revoke(
+        &self,
+        channel_id: &str,
+        group_id: &str,
+    ) -> Result<Value, DaemonClientError> {
+        require_channels_capability(self)?;
+        self.post_json(
+            "/api/channels/groups/revoke",
+            &serde_json::json!({
+                "channelId": channel_id,
+                "groupId": group_id,
             }),
         )
     }

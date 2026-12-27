@@ -6,8 +6,8 @@
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 use crate::view::{Hit, SettingsDialog};
 use blora_types::channels::{
-    ChannelConfig, ChannelSecretPreviews, ChannelStatusInfo, PairingSnapshot, QrLoginStartResponse,
-    QrLoginStatusResponse,
+    ChannelConfig, ChannelSecretPreviews, ChannelStatusInfo, GroupSnapshot, PairingSnapshot,
+    QrLoginStartResponse, QrLoginStatusResponse,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qrcode::QrCode;
@@ -43,6 +43,7 @@ pub(crate) enum ChannelsScreen {
     Edit,
     Qr,
     Pairing,
+    Groups,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +77,8 @@ pub(crate) enum ChannelsRow {
     Confirm(usize),
     PairingPending(usize),
     PairingApproved(usize),
+    GroupPending(usize),
+    GroupApproved(usize),
     /// Clickable quick-action button in the settings quick bar.
     Quick(ChannelsQuick),
 }
@@ -84,6 +87,8 @@ pub(crate) enum ChannelsRow {
 pub(crate) enum ChannelsQuick {
     Add,
     Pairing,
+    Groups,
+    GroupScope,
     Refresh,
     Back,
     Save,
@@ -695,6 +700,7 @@ struct JobResult {
 enum JobOutcome {
     List(Result<Vec<ChannelStatusInfo>, String>),
     Pairing(Result<PairingSnapshot, String>),
+    Groups(Result<GroupSnapshot, String>),
     Saved {
         result: Result<ChannelStatusInfo, String>,
         is_create: bool,
@@ -722,6 +728,7 @@ struct ChannelsJobs {
     active: Vec<JobKey>,
     last_refresh: Option<Instant>,
     last_pairing_refresh: Option<Instant>,
+    last_groups_refresh: Option<Instant>,
     last_qr_poll: Option<Instant>,
     last_qr_restart: Option<Instant>,
     next_mutation_seq: u64,
@@ -736,6 +743,7 @@ impl ChannelsJobs {
             active: Vec::new(),
             last_refresh: None,
             last_pairing_refresh: None,
+            last_groups_refresh: None,
             last_qr_poll: None,
             last_qr_restart: None,
             next_mutation_seq: 1,
@@ -840,9 +848,22 @@ fn spawn_pairing_refresh(dialog: &mut ChannelsState, client: Option<&DaemonClien
     });
 }
 
+fn spawn_groups_refresh(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
+    let Some(client) = client else { return };
+    dialog.jobs.last_groups_refresh = Some(Instant::now());
+    spawn_job(dialog, client, JobKey::Pairing, |client| {
+        JobOutcome::Groups(
+            client
+                .channels_groups_list(None)
+                .map_err(|err| error_text(&err)),
+        )
+    });
+}
+
 fn refresh_both(dialog: &mut ChannelsState, client: Option<&DaemonClient>, show_spinner: bool) {
     spawn_list_refresh(dialog, client, show_spinner);
     spawn_pairing_refresh(dialog, client);
+    spawn_groups_refresh(dialog, client);
 }
 
 fn next_mutation_job_key(dialog: &mut ChannelsState) -> JobKey {
@@ -876,6 +897,8 @@ pub(crate) struct ChannelsState {
     pub is_new: bool,
     pub edit_return: EditReturn,
     pub pairing: PairingSnapshot,
+    pub groups: GroupSnapshot,
+    pub groups_cursor: usize,
     pub pairing_section: PairingSection,
     pub pairing_cursor: usize,
     pub loading: bool,
@@ -939,6 +962,11 @@ impl ChannelsState {
             text_editing: false,
             is_new: false,
             edit_return: EditReturn::List,
+            groups: GroupSnapshot {
+                pending: Vec::new(),
+                approved: Vec::new(),
+            },
+            groups_cursor: 0,
             pairing: PairingSnapshot {
                 pending: Vec::new(),
                 approved: Vec::new(),
@@ -1104,6 +1132,7 @@ fn screen_menu_len(dialog: &ChannelsState) -> usize {
         ChannelsScreen::AddFeishuMode => 2,
         ChannelsScreen::Edit => dialog.form_rows().len(),
         ChannelsScreen::Pairing => dialog.active_pairing_len(),
+        ChannelsScreen::Groups => dialog.groups.pending.len() + dialog.groups.approved.len(),
         ChannelsScreen::Qr => 0,
     }
 }
@@ -1117,6 +1146,7 @@ fn screen_cursor_mut(dialog: &mut ChannelsState) -> Option<&mut usize> {
         ChannelsScreen::AddFeishuMode => Some(&mut dialog.feishu_mode_cursor),
         ChannelsScreen::Edit => Some(&mut dialog.field_cursor),
         ChannelsScreen::Pairing => Some(&mut dialog.pairing_cursor),
+        ChannelsScreen::Groups => Some(&mut dialog.groups_cursor),
         ChannelsScreen::Qr => None,
     }
 }
@@ -1140,7 +1170,10 @@ fn step_back(dialog: &mut ChannelsState) -> ChannelsInputOutcome {
     dialog.error = None;
     match dialog.screen {
         ChannelsScreen::List => return ChannelsInputOutcome::CloseSettings,
-        ChannelsScreen::Detail | ChannelsScreen::Pairing | ChannelsScreen::AddPlatform => {
+        ChannelsScreen::Detail
+        | ChannelsScreen::Pairing
+        | ChannelsScreen::Groups
+        | ChannelsScreen::AddPlatform => {
             dialog.screen = ChannelsScreen::List;
             dialog.status.clear();
         }
@@ -1247,6 +1280,12 @@ fn apply_job_result(
                         dialog.status = format!("获取配对列表失败：{err}");
                     }
                 }
+            }
+        }
+        JobOutcome::Groups(result) => {
+            if let Ok(snapshot) = result {
+                dialog.groups = snapshot;
+                dialog.clamp_cursors();
             }
         }
         JobOutcome::Saved { result, is_create } => {
@@ -1985,6 +2024,160 @@ fn handle_edit_key(
     ChannelsInputOutcome::Consumed
 }
 
+fn open_groups_screen(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
+    dialog.screen = ChannelsScreen::Groups;
+    dialog.groups_cursor = 0;
+    dialog.error = None;
+    spawn_groups_refresh(dialog, client);
+}
+
+fn selected_group_target(dialog: &ChannelsState) -> Option<(String, String, bool)> {
+    let plen = dialog.groups.pending.len();
+    let cur = dialog.groups_cursor;
+    if cur < plen {
+        dialog
+            .groups
+            .pending
+            .get(cur)
+            .map(|g| (g.channel_id.clone(), g.group_id.clone(), true))
+    } else {
+        dialog
+            .groups
+            .approved
+            .get(cur - plen)
+            .map(|g| (g.channel_id.clone(), g.group_id.clone(), false))
+    }
+}
+
+fn handle_groups_key(
+    settings: &mut SettingsDialog,
+    key: KeyEvent,
+    client: Option<&DaemonClient>,
+) -> ChannelsInputOutcome {
+    let dialog = &mut settings.channels;
+    match key.code {
+        KeyCode::Up => scroll_channels(dialog, true),
+        KeyCode::Down => scroll_channels(dialog, false),
+        KeyCode::Enter => group_approve_selected(dialog, client),
+        KeyCode::Char('m') if plain_char(key, 'm') => {
+            if let Some((cid, gid, is_pending)) = selected_group_target(dialog) {
+                if is_pending {
+                    dialog.status = "待批准群先按 Enter 批准（批准后默认「仅已授权成员可用」），再按 m 切换范围".to_owned();
+                } else {
+                    let cur_scope = dialog
+                        .groups
+                        .approved
+                        .iter()
+                        .find(|g| g.group_id == gid)
+                        .map(|g| g.member_scope.clone())
+                        .unwrap_or_else(|| "authorized".to_owned());
+                    let next = if cur_scope == "all" {
+                        "authorized"
+                    } else {
+                        "all"
+                    };
+                    group_set_scope(dialog, client, cid, gid, next);
+                }
+            } else {
+                dialog.status = "当前没有可切换范围的群".to_owned();
+            }
+        }
+        KeyCode::Char('x') if plain_char(key, 'x') => {
+            if let Some((cid, gid, _)) = selected_group_target(dialog) {
+                group_revoke_entry(dialog, client, cid, gid);
+            } else {
+                dialog.status = "当前没有可撤销的群记录".to_owned();
+            }
+        }
+        KeyCode::Char('r') if plain_char(key, 'r') => {
+            spawn_groups_refresh(dialog, client);
+            dialog.status = "正在刷新群授权…".to_owned();
+        }
+        KeyCode::Esc => return step_back(dialog),
+        _ if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            return ChannelsInputOutcome::PassThrough;
+        }
+        _ => {}
+    }
+    ChannelsInputOutcome::Consumed
+}
+
+fn group_approve_selected(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
+    if let Some((cid, gid, is_pending)) = selected_group_target(dialog) {
+        if !is_pending {
+            dialog.status =
+                "该群已批准；按 m 切换成员范围（仅授权成员 / 所有人），按 x 撤销".to_owned();
+            return;
+        }
+        if let Some(client) = client {
+            match client.channels_group_approve(&cid, &gid, Some("authorized")) {
+                Ok(v) => {
+                    dialog.status = format!(
+                        "已批准群 {}（默认：仅私聊已授权成员可用；按 m 可改为所有人可用）",
+                        v.group_id
+                    );
+                    dialog.error = None;
+                }
+                Err(e) => {
+                    dialog.status = format!("批准群失败：{e}");
+                    dialog.error = Some(format!("批准群失败：{e}"));
+                }
+            }
+            spawn_groups_refresh(dialog, Some(client));
+        }
+    } else {
+        dialog.status = "没有可批准的群申请（私聊已授权用户在群里 @ 机器人可自动提交）".to_owned();
+    }
+}
+
+fn group_set_scope(
+    dialog: &mut ChannelsState,
+    client: Option<&DaemonClient>,
+    cid: String,
+    gid: String,
+    scope: &str,
+) {
+    if let Some(client) = client {
+        match client.channels_group_scope(&cid, &gid, scope) {
+            Ok(v) => {
+                dialog.status = format!(
+                    "群 {} 已切换为：{}",
+                    v.group_id,
+                    if v.member_scope == "all" {
+                        "所有人可用"
+                    } else {
+                        "仅已授权成员可用"
+                    }
+                );
+                dialog.error = None;
+            }
+            Err(e) => dialog.error = Some(format!("切换成员范围失败：{e}")),
+        }
+        spawn_groups_refresh(dialog, Some(client));
+    }
+}
+
+fn group_revoke_entry(
+    dialog: &mut ChannelsState,
+    client: Option<&DaemonClient>,
+    cid: String,
+    gid: String,
+) {
+    if let Some(client) = client {
+        match client.channels_group_revoke(&cid, &gid) {
+            Ok(_) => {
+                dialog.status = format!("已撤销/移除群 {} 的授权记录", gid);
+                dialog.error = None;
+            }
+            Err(e) => dialog.error = Some(format!("撤销失败：{e}")),
+        }
+        spawn_groups_refresh(dialog, Some(client));
+    }
+}
+
 fn handle_pairing_key(
     settings: &mut SettingsDialog,
     key: KeyEvent,
@@ -2056,6 +2249,7 @@ pub(crate) fn handle_channels_key(
     match settings.channels.screen {
         ChannelsScreen::Edit => return handle_edit_key(settings, key, client),
         ChannelsScreen::Pairing => return handle_pairing_key(settings, key, client),
+        ChannelsScreen::Groups => return handle_groups_key(settings, key, client),
         _ => {}
     }
 
@@ -2078,6 +2272,9 @@ pub(crate) fn handle_channels_key(
                 dialog.screen = ChannelsScreen::AddPlatform;
                 dialog.platform_cursor = 0;
                 dialog.error = None;
+            }
+            _ if plain_char(key, 'g') => {
+                open_groups_screen(dialog, client);
             }
             _ if plain_char(key, 'p') => {
                 dialog.screen = ChannelsScreen::Pairing;
@@ -2281,6 +2478,17 @@ pub(crate) fn handle_channels_pointer(
                 dialog.pairing_cursor = index;
             }
         }
+        (ChannelsRow::GroupPending(index), ChannelsScreen::Groups) => {
+            if index < dialog.groups.pending.len() {
+                dialog.groups_cursor = index;
+            }
+        }
+        (ChannelsRow::GroupApproved(index), ChannelsScreen::Groups) => {
+            let flat = dialog.groups.pending.len() + index;
+            if flat < dialog.groups.pending.len() + dialog.groups.approved.len() {
+                dialog.groups_cursor = flat;
+            }
+        }
         _ => return ChannelsInputOutcome::PassThrough,
     }
     status.clone_from(&dialog.status);
@@ -2293,6 +2501,35 @@ fn run_quick_action(
     client: Option<&DaemonClient>,
     status: &mut String,
 ) -> ChannelsInputOutcome {
+    if settings.channels.screen == ChannelsScreen::Groups {
+        match action {
+            ChannelsQuick::Approve => {
+                return handle_channels_key(
+                    settings,
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    client,
+                    status,
+                );
+            }
+            ChannelsQuick::Revoke => {
+                return handle_channels_key(
+                    settings,
+                    KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                    client,
+                    status,
+                );
+            }
+            _ => {}
+        }
+    }
+    if action == ChannelsQuick::GroupScope {
+        return handle_channels_key(
+            settings,
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+            client,
+            status,
+        );
+    }
     match action {
         ChannelsQuick::Approve => {
             let dialog = &mut settings.channels;
@@ -2313,6 +2550,7 @@ fn run_quick_action(
     let key = match action {
         ChannelsQuick::Add => KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
         ChannelsQuick::Pairing => KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        ChannelsQuick::Groups => KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
         ChannelsQuick::Refresh | ChannelsQuick::QrRefresh => {
             KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)
         }
@@ -2320,6 +2558,7 @@ fn run_quick_action(
         ChannelsQuick::Save => KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
         ChannelsQuick::Approve => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         ChannelsQuick::Revoke => KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        ChannelsQuick::GroupScope => KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
     };
     handle_channels_key(settings, key, client, status)
 }
@@ -2332,7 +2571,7 @@ pub(crate) fn channels_hint(settings: &SettingsDialog) -> &'static str {
     }
     match dialog.screen {
         ChannelsScreen::List => {
-            "↑↓ 选择 · Enter 管理 · a 新增 · p 配对 · r 刷新 · Tab 切页 · Esc 关闭"
+            "↑↓ 选择 · Enter 管理 · a 新增 · p 配对 · g 群授权 · r 刷新 · Esc 关闭"
         }
         ChannelsScreen::Detail => "↑↓ 选择 · Enter 执行 · Esc 返回列表",
         ChannelsScreen::DeleteConfirm => "↑↓ 选择 · Enter 确认/取消 · Esc 取消删除",
@@ -2342,6 +2581,9 @@ pub(crate) fn channels_hint(settings: &SettingsDialog) -> &'static str {
         ChannelsScreen::Qr => "r 重新获取二维码 · Esc 返回列表",
         ChannelsScreen::Pairing => {
             "↑↓ 选择 · ←→/b 切换分区 · Enter 批准 · x 撤销 · r 刷新 · Esc 返回"
+        }
+        ChannelsScreen::Groups => {
+            "↑↓ 选择 · Enter 批准(默认仅授权成员) · m 切成员范围 · x 撤销 · Esc 返回"
         }
     }
 }
@@ -3005,5 +3247,64 @@ mod tests {
         let prod = apply_form_fields(&updated, &fields);
         assert_eq!(prod.domain, "qq");
         assert!(!prod.qq_is_sandbox());
+    }
+
+    #[test]
+    fn groups_screen_opens_via_g_or_quick_button_and_lists_scopes() {
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        let mut status = String::new();
+        handle_channels_key(
+            &mut settings,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            None,
+            &mut status,
+        );
+        assert_eq!(settings.channels.screen, ChannelsScreen::Groups);
+
+        settings.channels.groups = GroupSnapshot {
+            pending: vec![blora_types::channels::GroupAuthView {
+                channel_id: "qq-main".into(),
+                platform: "qq".into(),
+                group_id: "G_P1".into(),
+                status: "pending".into(),
+                member_scope: "authorized".into(),
+                requester_id: "u1".into(),
+                requester_name: Some("小明".into()),
+                created_at_ms: 100,
+                approved_at_ms: None,
+            }],
+            approved: vec![blora_types::channels::GroupAuthView {
+                channel_id: "qq-main".into(),
+                platform: "qq".into(),
+                group_id: "G_A1".into(),
+                status: "approved".into(),
+                member_scope: "all".into(),
+                requester_id: "u2".into(),
+                requester_name: None,
+                created_at_ms: 200,
+                approved_at_ms: Some(300),
+            }],
+        };
+        handle_channels_key(
+            &mut settings,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            None,
+            &mut status,
+        );
+        assert_eq!(settings.channels.groups_cursor, 1);
+
+        // Esc returns to List
+        handle_channels_key(
+            &mut settings,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            None,
+            &mut status,
+        );
+        assert_eq!(settings.channels.screen, ChannelsScreen::List);
+
+        // Quick bar Groups button opens it again via pointer
+        let hit = Hit::ChannelsSettingsRow(ChannelsRow::Quick(ChannelsQuick::Groups));
+        handle_channels_pointer(&mut settings, Some(&hit), None, &mut status);
+        assert_eq!(settings.channels.screen, ChannelsScreen::Groups);
     }
 }

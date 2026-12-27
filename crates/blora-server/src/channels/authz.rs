@@ -1,18 +1,177 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Blora Agent contributors
 
-//! Authorization ladder: explicit open switch, allowlists, pairing store, group mention policy.
+//! Two-tier authorization:
+//! 1. DM-level user authorization (`allowAllUsers` DM switch, `allowedUsers`, pairing-approved users).
+//! 2. Group-level authorization stored in `GroupStore` (`groups/groups.json`):
+//!    a group must be approved by an admin in Web/TUI, with per-group scope `authorized` (default)
+//!    or `all`. Tool approvals (`/approve`, `/deny`, approval buttons) ALWAYS require DM-level user authorization.
 
 use super::adapter::{ChatType, InboundMessage};
-use blora_types::channels::{ChannelConfig, PairingIssue, PairingStore};
+use blora_types::channels::{
+    ChannelConfig, GROUP_SCOPE_ALL, GroupStore, PairingIssue, PairingStore,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthzDecision {
     Allowed,
-    /// Send a pairing reply message (already formatted, never includes pairing codes in logs).
+    /// Send a reply to the originating chat (pairing code or group authorization status).
     Reply(String),
-    /// Silently ignore (no reply sent to stranger).
+    /// Silently ignore (rate-limited to avoid message spam in busy groups).
     Ignore,
+}
+
+/// Whether this user is authorized at the DM/user level (used both for private chat and for `/approve`/`/deny`).
+pub fn is_dm_authorized(cfg: &ChannelConfig, pairing: &PairingStore, user_id: &str) -> bool {
+    if cfg.allow_all_users {
+        return true;
+    }
+    cfg.allowed_users.iter().any(|u| u == user_id) || pairing.is_approved(&cfg.id, user_id)
+}
+
+fn short_id_label(user_id: &str) -> String {
+    if user_id.chars().count() <= 12 {
+        user_id.to_owned()
+    } else {
+        format!("{}…", user_id.chars().take(10).collect::<String>())
+    }
+}
+
+/// Read-only status text for `/group` or group mention status prompts.
+pub fn group_status_text(cfg: &ChannelConfig, groups: &GroupStore, msg: &InboundMessage) -> String {
+    group_status_text_inner(cfg, groups, msg, None)
+}
+
+fn group_status_text_inner(
+    cfg: &ChannelConfig,
+    groups: &GroupStore,
+    msg: &InboundMessage,
+    dm_ok_override: Option<bool>,
+) -> String {
+    match groups.get(&cfg.id, &msg.chat_id) {
+        Some(g) if g.status == "approved" => {
+            let who = if g.member_scope == GROUP_SCOPE_ALL {
+                "群内所有人可用"
+            } else {
+                "仅私聊已授权成员可用"
+            };
+            format!(
+                "✅ 本群已授权（渠道 {}，群 ID `{}`）\n成员范围：{}\n工具审批（/approve /deny）仅限私聊已授权用户执行。",
+                cfg.id, msg.chat_id, who
+            )
+        }
+        Some(_) => format!(
+            "⏳ 本群已登记、**等待管理员批准**（渠道 {}）\n群 ID：`{}`\n请管理员在 Web「设置 → 群聊授权」或 TUI `/settings` 的「群授权」中批准并选择「所有人可用」或「仅已授权成员可用」。\n（也可输入 `blora channels groups approve {} {}` 批准）",
+            cfg.id, msg.chat_id, cfg.id, msg.chat_id
+        ),
+        None => {
+            let dm_ok = dm_ok_override.unwrap_or(false);
+            if dm_ok {
+                format!(
+                    "📌 本群当前**未授权**（渠道 {}，群 ID `{}`）\n你已是私聊授权用户，在群里 @ 我即可提交本群授权申请，由管理员在 Web「设置 → 群聊授权」或 TUI `/settings` 批准。",
+                    cfg.id, msg.chat_id
+                )
+            } else {
+                format!(
+                    "🔒 本群当前**未授权**，且你的私聊尚未授权。\n请先私聊机器人完成配对审批；管理员批准后，你可在群内 @ 我提交本群授权申请。\n群 ID：`{}`",
+                    msg.chat_id
+                )
+            }
+        }
+    }
+}
+
+/// Evaluate group message access (with group store awareness and spam-safe replies).
+pub fn check_group_access(
+    cfg: &ChannelConfig,
+    pairing: &PairingStore,
+    groups: &GroupStore,
+    msg: &InboundMessage,
+    now_ms: i64,
+    group_notice_due: bool,
+) -> AuthzDecision {
+    if cfg.group_policy == "disabled" {
+        return AuthzDecision::Ignore;
+    }
+
+    // Legacy explicit open switch only applies when group_policy == "open" AND allowAllUsers is true
+    // and no per-group approvals exist yet (or per-group list also governs).
+    let dm_ok = is_dm_authorized(cfg, pairing, &msg.user_id);
+    let existing = groups.get(&cfg.id, &msg.chat_id);
+
+    if let Some(entry) = &existing {
+        if entry.status == "approved" {
+            if entry.member_scope == GROUP_SCOPE_ALL {
+                return AuthzDecision::Allowed;
+            }
+            if dm_ok {
+                return AuthzDecision::Allowed;
+            }
+            if !group_notice_due {
+                return AuthzDecision::Ignore;
+            }
+            return AuthzDecision::Reply(format!(
+                "🔒 本群已授权，但当前成员范围是「仅私聊已授权成员可用」。\n你的账号（{}）尚未完成私聊授权，请私聊机器人完成配对审批后再使用，或请管理员在群授权里把本群切换为「所有人可用」。",
+                short_id_label(&msg.user_id)
+            ));
+        }
+    }
+
+    // Group not yet approved (or pending).
+    let is_query = {
+        let t = msg.text.trim();
+        t == "/group" || t.starts_with("/group ")
+    };
+    if is_query {
+        return AuthzDecision::Reply(group_status_text_inner(cfg, groups, msg, Some(dm_ok)));
+    }
+
+    if dm_ok {
+        // DM-authorized user requesting this group: register (or keep) pending and report status.
+        let first = existing.is_none();
+        let _ = groups.register_pending(
+            &cfg.id,
+            &cfg.platform,
+            &msg.chat_id,
+            &msg.user_id,
+            msg.user_name.clone(),
+            now_ms,
+        );
+        if first {
+            return AuthzDecision::Reply(format!(
+                "📋 已收到 {} 提交的**群聊授权申请**并登记为待批准（群 ID `{}`，渠道 {}）。\n默认成员范围：**仅私聊已授权成员可用**。\n\n请管理员到 **Web「设置 → 群聊授权」** 或 **TUI `/settings → 渠道 → 群授权`** 批准本群，并选择是否「所有人可用」。批准后群内可正常使用。\n\n提示：管理员也可运行 `blora channels groups approve {} {}` 批准。",
+                msg.user_name.as_deref().unwrap_or("你"),
+                msg.chat_id,
+                cfg.id,
+                cfg.id,
+                msg.chat_id
+            ));
+        }
+        if !group_notice_due {
+            return AuthzDecision::Ignore;
+        }
+        return AuthzDecision::Reply(format!(
+            "⏳ 本群授权申请仍在等待管理员批准中（群 ID `{}`），管理员批准后即可使用。\n发送 `/group` 可随时查询授权状态。",
+            msg.chat_id
+        ));
+    }
+
+    // Non-DM-authorized user in an unauthorized group: do not register groups (prevents strangers flooding the admin panel).
+    if !group_notice_due {
+        return AuthzDecision::Ignore;
+    }
+    group_status_text_inner_reply(cfg, groups, msg)
+}
+
+fn group_status_text_inner_reply(
+    cfg: &ChannelConfig,
+    _groups: &GroupStore,
+    msg: &InboundMessage,
+) -> AuthzDecision {
+    AuthzDecision::Reply(format!(
+        "🔒 本群尚未获得管理员授权，且你的账号尚未完成私聊授权，暂时无法使用 Agent。\n\n1️⃣ 请先**私聊机器人**发送任意消息获取配对码并完成授权；\n2️⃣ 授权后回到本群 @ 我，即可为本群提交授权申请，由管理员在 Web「设置 → 群聊授权」或 TUI `/settings` 批准。\n\n（管理员可手动添加群 ID：`{}`，渠道 `{}`）",
+        msg.chat_id, cfg.id
+    ))
 }
 
 pub fn check_access(
@@ -21,61 +180,35 @@ pub fn check_access(
     msg: &InboundMessage,
     now_ms: i64,
 ) -> AuthzDecision {
-    // Group-level checks first.
     if msg.chat_type == ChatType::Group {
-        if cfg.group_policy == "disabled" {
+        // Group messages in production go through `check_group_access` (GroupStore aware).
+        if cfg.group_policy == "disabled" || !msg.mentioned_bot {
             return AuthzDecision::Ignore;
         }
-        if !cfg.group_allowed_ids.is_empty() && !cfg.group_allowed_ids.contains(&msg.chat_id) {
-            return AuthzDecision::Ignore;
-        }
-        if cfg.group_policy == "allowlist" {
-            if !cfg.allowed_users.contains(&msg.user_id) && !store.is_approved(&cfg.id, &msg.user_id) {
-                return AuthzDecision::Ignore;
-            }
-        } else if cfg.group_policy == "open" && !cfg.allow_all_users {
-            return AuthzDecision::Ignore;
-        }
-        let needs_mention = cfg.require_mention || cfg.group_policy == "mention";
-        if needs_mention && !msg.mentioned_bot {
-            return AuthzDecision::Ignore;
-        }
-        // Group chat: group membership policy + allow_all_users or explicit open group grants.
-        if cfg.group_policy == "open" || cfg.group_policy == "mention" {
-            // Still honor sender DM-level block unless explicitly open: in group contexts,
-            // allowing the group implicitly allows participants to talk to the bot.
+        if cfg.group_policy == "open" && cfg.allow_all_users {
             return AuthzDecision::Allowed;
         }
+        if !cfg.group_allowed_ids.is_empty()
+            && cfg.group_allowed_ids.contains(&msg.chat_id)
+            && (is_dm_authorized(cfg, store, &msg.user_id) || cfg.group_policy == "mention")
+        {
+            return AuthzDecision::Allowed;
+        }
+        return AuthzDecision::Ignore;
     }
 
-    // DM (or group_policy == allowlist/pairing which fell through for pairing).
-    if cfg.allow_all_users {
-        return AuthzDecision::Allowed;
-    }
-    if cfg.allowed_users.contains(&msg.user_id) || store.is_approved(&cfg.id, &msg.user_id) {
+    // DM path.
+    if is_dm_authorized(cfg, store, &msg.user_id) {
         return AuthzDecision::Allowed;
     }
 
-    let policy = if msg.chat_type == ChatType::Group {
-        if cfg.group_policy == "pairing" {
-            "pairing"
-        } else if cfg.group_policy == "open" && cfg.allow_all_users {
-            return AuthzDecision::Allowed;
-        } else {
-            "allowlist"
-        }
-    } else {
-        cfg.dm_policy.as_str()
-    };
-
-    match policy {
+    match cfg.dm_policy.as_str() {
         "open" if cfg.allow_all_users => AuthzDecision::Allowed,
         "open" | "disabled" => AuthzDecision::Ignore,
         "allowlist" => AuthzDecision::Ignore,
-        // pairing (default)
         _ => {
             if !cfg.allowed_users.is_empty() {
-                // Once allowlist is explicitly configured, do not leak bot presence by sending pairing codes.
+                // Explicit allowlist configured: do not send pairing codes to strangers.
                 return AuthzDecision::Ignore;
             }
             match store.issue_or_existing(cfg, &msg.user_id, msg.user_name.clone(), now_ms) {
@@ -83,9 +216,9 @@ pub fn check_access(
                     "👋 你好！我是 Blora Agent。你的配对码是：\n\n{code}\n\n请将配对码告诉管理员批准（1 小时内有效），或让管理员运行：\nblora channels pairing approve {} {code}\n\n批准后再发消息即可开始对话。",
                     cfg.id
                 )),
-                Ok(PairingIssue::AlreadyPending { .. }) => {
-                    AuthzDecision::Reply("你的配对码仍在有效期内，请联系管理员批准（或在批准后再发消息）。".to_owned())
-                }
+                Ok(PairingIssue::AlreadyPending { .. }) => AuthzDecision::Reply(
+                    "你的配对码仍在有效期内，请联系管理员批准（或在批准后再发消息）。".to_owned(),
+                ),
                 Ok(PairingIssue::TooSoon { retry_after_secs }) => AuthzDecision::Reply(format!(
                     "配对请求过于频繁，请约 {} 秒后再试。",
                     retry_after_secs
@@ -116,8 +249,17 @@ mod tests {
         }
     }
 
+    fn group_msg(group: &str, user: &str, text: &str) -> InboundMessage {
+        let mut m = dm(user);
+        m.chat_type = ChatType::Group;
+        m.chat_id = group.to_owned();
+        m.mentioned_bot = true;
+        m.text = text.to_owned();
+        m
+    }
+
     #[test]
-    fn pairing_then_allow() {
+    fn pairing_then_allow_dm() {
         let tmp = tempfile::tempdir().unwrap();
         let store = PairingStore::load(tmp.path());
         let cfg = ChannelConfig::new("weixin", "c1");
@@ -125,19 +267,18 @@ mod tests {
         let AuthzDecision::Reply(text) = decision else {
             panic!("expected pairing reply");
         };
-        // Extract the 8-char code from the first blank-line-separated block.
-        let code = text
-            .split("\n\n")
-            .nth(1)
-            .unwrap()
-            .trim()
-            .to_owned();
+        let code = text.split("\n\n").nth(1).unwrap().trim().to_owned();
         assert_eq!(code.len(), 8);
-        assert!(store
-            .approve_with_code("c1", &code, 2000)
-            .unwrap()
-            == blora_types::channels::PairingApproveOutcome::Approved { user_id: "u1".into() });
-        assert_eq!(check_access(&cfg, &store, &dm("u1"), 3000), AuthzDecision::Allowed);
+        assert_eq!(
+            store.approve_with_code("c1", &code, 2000).unwrap(),
+            blora_types::channels::PairingApproveOutcome::Approved {
+                user_id: "u1".into()
+            }
+        );
+        assert_eq!(
+            check_access(&cfg, &store, &dm("u1"), 3000),
+            AuthzDecision::Allowed
+        );
         assert!(matches!(
             check_access(&cfg, &store, &dm("u2"), 3000),
             AuthzDecision::Reply(_)
@@ -145,22 +286,98 @@ mod tests {
     }
 
     #[test]
-    fn open_requires_explicit_allow_all_and_group_mention() {
+    fn group_workflow_registers_pending_for_dm_user_and_respects_scope() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = PairingStore::load(tmp.path());
-        let mut cfg = ChannelConfig::new("feishu", "c1");
-        cfg.dm_policy = "open".into();
-        cfg.allow_all_users = false;
-        assert_eq!(check_access(&cfg, &store, &dm("u1"), 1000), AuthzDecision::Ignore);
-        cfg.allow_all_users = true;
-        assert_eq!(check_access(&cfg, &store, &dm("u1"), 1000), AuthzDecision::Allowed);
+        let pairing = PairingStore::load(tmp.path());
+        let groups = GroupStore::load(tmp.path());
+        let mut cfg = ChannelConfig::new("qq", "c1");
+        cfg.group_policy = "disabled".to_owned();
 
-        let mut group_msg = dm("u1");
-        group_msg.chat_type = ChatType::Group;
-        group_msg.chat_id = "oc_group".into();
-        cfg.group_policy = "open".into();
-        assert_eq!(check_access(&cfg, &store, &group_msg, 1000), AuthzDecision::Ignore);
-        group_msg.mentioned_bot = true;
-        assert_eq!(check_access(&cfg, &store, &group_msg, 1000), AuthzDecision::Allowed);
+        // 1. group_policy disabled -> silent ignore for everyone
+        let m = group_msg("G1", "u_dm", "hello");
+        assert_eq!(
+            check_group_access(&cfg, &pairing, &groups, &m, 1000, true),
+            AuthzDecision::Ignore
+        );
+
+        // Enable groups with mention policy
+        cfg.group_policy = "mention".to_owned();
+        // 2. Stranger (not DM-authorized) mentions bot in unregistered group -> polite refusal, NOT registered in pending
+        assert!(matches!(
+            check_group_access(&cfg, &pairing, &groups, &group_msg("G1", "stranger", "hi"), 2000, true),
+            AuthzDecision::Reply(t) if t.contains("尚未获得管理员授权") && t.contains("私聊")
+        ));
+        assert!(
+            groups.snapshot(Some("c1")).pending.is_empty(),
+            "stranger must not spam pending group list"
+        );
+
+        // 3. DM-authorized user (via pairing) @ bot in unregistered group -> registers group pending
+        pairing.approve_user("c1", "u_dm", 1500).unwrap();
+        let first = check_group_access(&cfg, &pairing, &groups, &m, 3000, true);
+        assert!(
+            matches!(&first, AuthzDecision::Reply(t) if t.contains("群聊授权申请") && t.contains("仅私聊已授权成员可用"))
+        );
+        let snap = groups.snapshot(Some("c1"));
+        assert_eq!(snap.pending.len(), 1);
+        assert_eq!(snap.pending[0].member_scope, "authorized");
+        assert!(!groups.is_group_approved("c1", "G1"));
+
+        // Repeat mention while pending within notice window -> rate-limited (Ignore)
+        assert_eq!(
+            check_group_access(&cfg, &pairing, &groups, &m, 3100, false),
+            AuthzDecision::Ignore
+        );
+        // Explicit /group query always returns status even inside throttle window
+        assert!(matches!(
+            check_group_access(&cfg, &pairing, &groups, &group_msg("G1", "u_dm", "/group"), 3200, false),
+            AuthzDecision::Reply(t) if t.contains("等待管理员批准")
+        ));
+
+        // 4. Admin approves group with default scope ("authorized" only)
+        groups
+            .approve_group("c1", "qq", "G1", None, None, 4000)
+            .unwrap();
+        assert_eq!(
+            check_group_access(&cfg, &pairing, &groups, &m, 4100, true),
+            AuthzDecision::Allowed
+        );
+        // Another non-authorized member in approved "authorized"-only group -> rejected with explanation
+        assert!(matches!(
+            check_group_access(&cfg, &pairing, &groups, &group_msg("G1", "stranger", "hello"), 4200, true),
+            AuthzDecision::Reply(t) if t.contains("仅私聊已授权成员可用")
+        ));
+        assert_eq!(
+            check_group_access(
+                &cfg,
+                &pairing,
+                &groups,
+                &group_msg("G1", "stranger", "hello"),
+                4250,
+                false
+            ),
+            AuthzDecision::Ignore
+        );
+
+        // 5. Admin switches group scope to "all" -> stranger member now allowed to talk
+        groups.set_member_scope("c1", "G1", "all").unwrap();
+        assert_eq!(
+            check_group_access(
+                &cfg,
+                &pairing,
+                &groups,
+                &group_msg("G1", "stranger", "hello"),
+                4300,
+                true
+            ),
+            AuthzDecision::Allowed
+        );
+        // But stranger still not DM-authorized -> /approve must check DM authorization (is_dm_authorized = false)
+        assert!(!is_dm_authorized(&cfg, &pairing, "stranger"));
+        assert!(is_dm_authorized(&cfg, &pairing, "u_dm"));
+
+        // 6. Revoke group -> back to unauthorized, registered request from another DM user
+        groups.revoke_group("c1", "G1").unwrap();
+        assert!(!groups.is_group_approved("c1", "G1"));
     }
 }

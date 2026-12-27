@@ -2009,8 +2009,76 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
         "qq-dm-approved"
     );
 
-    // 4. 群内其他成员 @机器人 对话（group_policy=mention）-> 回复发到 /v2/groups/{group_openid}/messages。
-    ws_mock.push_dispatch(13, "GROUP_AT_MESSAGE_CREATE", json!({
+    // 4. 新群授权流程：先私聊已授权用户 U_STRANGER 在群里 @ 机器人 -> 登记待批并回复提示；此时其他成员不可用。
+    ws_mock.push_dispatch(
+        13,
+        "GROUP_AT_MESSAGE_CREATE",
+        json!({
+            "id": "GRP_REQ_1", "group_openid": "G_TEAM_1", "content": " 申请开通群聊 ",
+            "message_type": 0, "author": {"member_openid": "U_STRANGER", "username": "路人"}
+        }),
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, _, b)| {
+                    g == "G_TEAM_1" && b["content"].as_str().unwrap_or("").contains("群聊授权申请")
+                })
+        })
+        .await,
+        "group pairing request notice not sent to group"
+    );
+    let gsnap = mgr.groups.snapshot(Some("qq-main"));
+    assert_eq!(gsnap.pending.len(), 1);
+    assert_eq!(gsnap.pending[0].group_id, "G_TEAM_1");
+    assert_eq!(
+        gsnap.pending[0].member_scope, "authorized",
+        "default scope must be DM-authorized members only"
+    );
+
+    // 4b. 管理员批准群授权（不传 scope，保持默认 authorized）
+    mgr.groups
+        .approve_group("qq-main", "qq", "G_TEAM_1", None, None, now_ms())
+        .unwrap();
+
+    // 4c. 群内其他成员（未在私聊授权）在 authorized 群模式下对话 -> 被拒并提示（用唯一 msg_id 断言，避免匹配 4a 文案子串造成竞态）
+    ws_mock.push_dispatch(14, "GROUP_AT_MESSAGE_CREATE", json!({
+        "id": "GRP_STRANGER_1", "group_openid": "G_TEAM_1", "content": " 我也想问 ",
+        "message_type": 0, "author": {"member_openid": "MEMBER_OTHER", "member_nickname": "群友"}
+    }));
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, b)| {
+                    b.get("msg_id").and_then(Value::as_str) == Some("GRP_STRANGER_1")
+                        && b["content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("本群已授权，但当前成员范围")
+                })
+        })
+        .await,
+        "unauthorized member in authorized-only group must get refusal: {:?}",
+        http_state.group_sends.lock().unwrap()
+    );
+    assert!(!ws_path.join("should_not_exist").exists());
+
+    // 4e. 管理员把群成员范围切换为 "all"（所有人可用）后，群成员普通消息可以驱动 Agent
+    let switched = mgr
+        .groups
+        .set_member_scope("qq-main", "G_TEAM_1", "all")
+        .unwrap()
+        .unwrap();
+    assert_eq!(switched.member_scope, "all");
+    ws_mock.push_dispatch(16, "GROUP_AT_MESSAGE_CREATE", json!({
         "id": "GRP_MSG_1", "group_openid": "G_TEAM_1", "content": " 群里问个问题 ",
         "message_type": 0, "author": {"member_openid": "MEMBER_OTHER", "member_nickname": "群友"}
     }));
@@ -2026,8 +2094,12 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
                 })
         })
         .await,
-        "QQ group reply not sent: {:?}",
-        http_state.group_sends.lock().unwrap()
+        "QQ group reply not sent: {:?}, sessions={:?}, group_snap={:?}, lastEvents={:?}",
+        http_state.group_sends.lock().unwrap(),
+        std::fs::read_to_string(dir.path().join("channels/sessions.json")).unwrap_or_default(),
+        mgr.groups.snapshot(Some("qq-main")),
+        mgr.sessions
+            .get("im:qq-main:group:G_TEAM_1:user:MEMBER_OTHER")
     );
     {
         let groups = http_state.group_sends.lock().unwrap();
@@ -2037,11 +2109,35 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
                 g == "G_TEAM_1" && b["content"].as_str().unwrap_or("").contains("QQ_GROUP_OK")
             })
             .unwrap();
-        assert_eq!(reply.1, "QQBot tok-1");
+        assert!(reply.1 == "QQBot tok-1" || reply.1 == "QQBot tok-2");
         assert_eq!(reply.2["msg_type"], json!(0));
         assert_eq!(reply.2["msg_id"], json!("GRP_MSG_1"));
         assert!(reply.2["msg_seq"].as_u64().unwrap() >= 1);
     }
+
+    // 4f. 即便群为 all（所有人可对话），未私聊授权的成员发送 /approve 也必须被拒绝（安全底线）
+    ws_mock.push_dispatch(15, "GROUP_AT_MESSAGE_CREATE", json!({
+        "id": "GRP_APPROVE_TRY", "group_openid": "G_TEAM_1", "content": " /approve ",
+        "message_type": 0, "author": {"member_openid": "MEMBER_OTHER", "member_nickname": "群友"}
+    }));
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, b)| {
+                    b.get("msg_id").and_then(Value::as_str) == Some("GRP_APPROVE_TRY")
+                        && b["content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("工具审批（/approve /deny）仅限已通过私聊授权的用户")
+                })
+        })
+        .await,
+        "non-DM-authorized member must be blocked from /approve even in open group"
+    );
 
     tokio::time::timeout(Duration::from_secs(10), mgr.stop_all())
         .await

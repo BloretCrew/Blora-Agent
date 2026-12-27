@@ -9,7 +9,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use blora_types::channels::{ChannelConfig, PairingApproveOutcome};
+use blora_types::channels::{
+    ChannelConfig, GROUP_SCOPE_ALL, GROUP_SCOPE_AUTHORIZED, PairingApproveOutcome,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -17,15 +19,18 @@ use std::sync::Arc;
 pub(crate) fn management_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route("/api/channels", get(list_channels).post(create_channel))
-        .route(
-            "/api/channels/pairing",
-            get(list_pairing),
-        )
+        .route("/api/channels/pairing", get(list_pairing))
         .route("/api/channels/pairing/approve", post(approve_pairing))
         .route("/api/channels/pairing/revoke", post(revoke_pairing))
+        .route("/api/channels/groups", get(list_groups).post(upsert_group))
+        .route("/api/channels/groups/scope", post(set_group_scope))
+        .route("/api/channels/groups/revoke", post(revoke_group_auth))
         .route("/api/channels/weixin/qr/start", post(weixin_qr_start))
         .route("/api/channels/weixin/qr/{login_id}", get(weixin_qr_status))
-        .route("/api/channels/feishu/onboard/start", post(feishu_onboard_start))
+        .route(
+            "/api/channels/feishu/onboard/start",
+            post(feishu_onboard_start),
+        )
         .route(
             "/api/channels/feishu/onboard/{login_id}",
             get(feishu_onboard_status),
@@ -45,12 +50,14 @@ fn err_json(status: StatusCode, message: &str) -> axum::response::Response {
 }
 
 fn ok_info(info: blora_types::channels::ChannelStatusInfo) -> axum::response::Response {
-    (StatusCode::OK, Json(serde_json::to_value(info).unwrap_or(Value::Null))).into_response()
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(info).unwrap_or(Value::Null)),
+    )
+        .into_response()
 }
 
-async fn list_channels(
-    Extension(mgr): Extension<Arc<ChannelManager>>,
-) -> axum::response::Response {
+async fn list_channels(Extension(mgr): Extension<Arc<ChannelManager>>) -> axum::response::Response {
     let list = mgr.list_status().await;
     (StatusCode::OK, Json(json!({"channels": list}))).into_response()
 }
@@ -97,7 +104,11 @@ async fn create_channel(
         return err_json(StatusCode::BAD_REQUEST, "platform 不能为空");
     }
     match mgr.upsert_channel(cfg).await {
-        Ok(info) => (StatusCode::CREATED, Json(serde_json::to_value(info).unwrap_or(Value::Null))).into_response(),
+        Ok(info) => (
+            StatusCode::CREATED,
+            Json(serde_json::to_value(info).unwrap_or(Value::Null)),
+        )
+            .into_response(),
         Err(err) => err_json(StatusCode::BAD_REQUEST, &err),
     }
 }
@@ -110,7 +121,12 @@ async fn update_channel(
     let existing = match mgr.store.get(&id) {
         Ok(Some(cfg)) => cfg,
         Ok(None) => return err_json(StatusCode::NOT_FOUND, "渠道不存在"),
-        Err(err) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("读取配置失败: {err}")),
+        Err(err) => {
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("读取配置失败: {err}"),
+            );
+        }
     };
     cfg.id = id.clone();
     if cfg.platform.trim().is_empty() {
@@ -141,7 +157,10 @@ async fn start_channel(
         Ok(Some(mut cfg)) => {
             cfg.enabled = true;
             if let Err(err) = mgr.store.save(&cfg) {
-                return err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("保存配置失败: {err}"));
+                return err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("保存配置失败: {err}"),
+                );
             }
             mgr.start_channel(cfg).await;
             match mgr.status_info(&id).await {
@@ -204,7 +223,11 @@ async fn weixin_qr_start(
         None => (None, None),
     };
     match mgr.login.start_weixin(&mgr, channel_id, base_url) {
-        Ok(resp) => (StatusCode::OK, Json(serde_json::to_value(resp).unwrap_or(Value::Null))).into_response(),
+        Ok(resp) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(resp).unwrap_or(Value::Null)),
+        )
+            .into_response(),
         Err(err) => err_json(StatusCode::BAD_REQUEST, &err),
     }
 }
@@ -214,7 +237,11 @@ async fn weixin_qr_status(
     Path(login_id): Path<String>,
 ) -> axum::response::Response {
     let resp = mgr.login.weixin_status(&login_id);
-    (StatusCode::OK, Json(serde_json::to_value(resp).unwrap_or(Value::Null))).into_response()
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(resp).unwrap_or(Value::Null)),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -233,7 +260,11 @@ async fn feishu_onboard_start(
         None => (None, None),
     };
     match mgr.login.start_feishu(&mgr, channel_id, accounts_base) {
-        Ok(resp) => (StatusCode::OK, Json(serde_json::to_value(resp).unwrap_or(Value::Null))).into_response(),
+        Ok(resp) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(resp).unwrap_or(Value::Null)),
+        )
+            .into_response(),
         Err(err) => err_json(StatusCode::BAD_REQUEST, &err),
     }
 }
@@ -243,7 +274,11 @@ async fn feishu_onboard_status(
     Path(login_id): Path<String>,
 ) -> axum::response::Response {
     let resp = mgr.login.feishu_status(&login_id);
-    (StatusCode::OK, Json(serde_json::to_value(resp).unwrap_or(Value::Null))).into_response()
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(resp).unwrap_or(Value::Null)),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -258,9 +293,11 @@ async fn list_pairing(
 ) -> axum::response::Response {
     let now_ms = chrono::Utc::now().timestamp_millis();
     match mgr.pairing.snapshot(query.channel_id.as_deref(), now_ms) {
-        Ok(snapshot) => {
-            (StatusCode::OK, Json(serde_json::to_value(snapshot).unwrap_or(Value::Null))).into_response()
-        }
+        Ok(snapshot) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(snapshot).unwrap_or(Value::Null)),
+        )
+            .into_response(),
         Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err}")),
     }
 }
@@ -293,7 +330,11 @@ async fn approve_pairing(
     }) {
         match mgr.pairing.approve_with_code(cid, code, now_ms) {
             Ok(PairingApproveOutcome::Approved { user_id }) => {
-                return (StatusCode::OK, Json(json!({"approved": true, "userId": user_id}))).into_response();
+                return (
+                    StatusCode::OK,
+                    Json(json!({"approved": true, "userId": user_id})),
+                )
+                    .into_response();
             }
             Ok(PairingApproveOutcome::Locked { remaining_secs }) => {
                 return err_json(
@@ -317,10 +358,15 @@ async fn approve_pairing(
         .or_else(|| body.code_or_user.clone())
         .or_else(|| body.code.clone());
     let Some(uid) = user_id.filter(|s| !s.trim().is_empty()) else {
-        return err_json(StatusCode::BAD_REQUEST, "需要提供 code、codeOrUser 或 userId");
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "需要提供 code、codeOrUser 或 userId",
+        );
     };
     match mgr.pairing.approve_user(cid, uid.trim(), now_ms) {
-        Ok(Some(u)) => (StatusCode::OK, Json(json!({"approved": true, "userId": u}))).into_response(),
+        Ok(Some(u)) => {
+            (StatusCode::OK, Json(json!({"approved": true, "userId": u}))).into_response()
+        }
         Ok(None) => err_json(StatusCode::NOT_FOUND, "未找到该用户的待批准配对请求"),
         Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err}")),
     }
@@ -340,5 +386,136 @@ async fn revoke_pairing(
     match mgr.pairing.revoke(&body.channel_id, &body.user_id) {
         Ok(()) => (StatusCode::OK, Json(json!({"revoked": true}))).into_response(),
         Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err}")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupQuery {
+    channel_id: Option<String>,
+}
+
+async fn list_groups(
+    Extension(mgr): Extension<Arc<ChannelManager>>,
+    Query(q): Query<GroupQuery>,
+) -> axum::response::Response {
+    let snap = mgr.groups.snapshot(q.channel_id.as_deref());
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(snap).unwrap_or(Value::Null)),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupApproveBody {
+    channel_id: String,
+    group_id: String,
+    member_scope: Option<String>,
+    /// Platform hint when manually adding a new group (defaults to channel's platform).
+    platform: Option<String>,
+}
+
+async fn upsert_group(
+    Extension(mgr): Extension<Arc<ChannelManager>>,
+    Json(body): Json<GroupApproveBody>,
+) -> axum::response::Response {
+    let cid = body.channel_id.trim();
+    let gid = body.group_id.trim();
+    if cid.is_empty() || gid.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "channelId 和 groupId 不能为空");
+    }
+    if body
+        .member_scope
+        .as_deref()
+        .is_some_and(|s| s != GROUP_SCOPE_ALL && s != GROUP_SCOPE_AUTHORIZED)
+    {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "memberScope 只能是 authorized（仅私聊已授权成员）或 all（所有人可用）",
+        );
+    }
+    let platform = body
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| mgr.store.get(cid).ok().flatten().map(|c| c.platform))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    match mgr.groups.approve_group(
+        cid,
+        &platform,
+        gid,
+        body.member_scope.as_deref(),
+        None,
+        now_ms,
+    ) {
+        Ok(view) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(view).unwrap_or(Value::Null)),
+        )
+            .into_response(),
+        Err(err) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("保存群授权失败: {err}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupScopeBody {
+    channel_id: String,
+    group_id: String,
+    member_scope: String,
+}
+
+async fn set_group_scope(
+    Extension(mgr): Extension<Arc<ChannelManager>>,
+    Json(body): Json<GroupScopeBody>,
+) -> axum::response::Response {
+    if body.member_scope != GROUP_SCOPE_ALL && body.member_scope != GROUP_SCOPE_AUTHORIZED {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "memberScope 只能是 authorized 或 all",
+        );
+    }
+    match mgr
+        .groups
+        .set_member_scope(&body.channel_id, &body.group_id, &body.member_scope)
+    {
+        Ok(Some(view)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(view).unwrap_or(Value::Null)),
+        )
+            .into_response(),
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "该群尚未批准，请先批准群授权"),
+        Err(err) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("切换成员范围失败: {err}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupRevokeBody {
+    channel_id: String,
+    group_id: String,
+}
+
+async fn revoke_group_auth(
+    Extension(mgr): Extension<Arc<ChannelManager>>,
+    Json(body): Json<GroupRevokeBody>,
+) -> axum::response::Response {
+    match mgr.groups.revoke_group(&body.channel_id, &body.group_id) {
+        Ok(removed) => (StatusCode::OK, Json(json!({"revoked": removed}))).into_response(),
+        Err(err) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("撤销群授权失败: {err}"),
+        ),
     }
 }

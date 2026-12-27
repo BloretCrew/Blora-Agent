@@ -378,6 +378,43 @@ pub(crate) enum ChannelsCommands {
         #[command(subcommand)]
         command: PairingCommands,
     },
+    /// 管理群聊授权（批准申请群、选择所有人可用或仅已授权成员）。
+    Groups {
+        #[command(subcommand)]
+        command: GroupCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum GroupCommands {
+    /// 查看待批准与已批准的群聊授权记录。
+    List {
+        /// 只看指定渠道 id 的群授权。
+        #[arg(long)]
+        channel: Option<String>,
+    },
+    /// 批准某个群（默认成员范围为仅私聊已授权成员）。
+    Approve {
+        /// 渠道 id。
+        channel_id: String,
+        /// 群 ID（QQ 填群聊授权申请里显示的 group_openid）。
+        group_id: String,
+        /// 成员范围：authorized（仅私聊已授权成员，默认）或 all（所有人可用）。
+        #[arg(long, value_parser = ["authorized", "all"])]
+        scope: Option<String>,
+    },
+    /// 切换已批准群的成员范围（all 或 authorized）。
+    Scope {
+        channel_id: String,
+        group_id: String,
+        #[arg(value_parser = ["authorized", "all"])]
+        scope: String,
+    },
+    /// 撤销某个群的授权或移除其待批准申请。
+    Revoke {
+        channel_id: String,
+        group_id: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -613,6 +650,20 @@ mod connect_tests {
         assert_eq!(args.app_id.as_deref(), Some("10200001"));
         assert_eq!(args.domain.as_deref(), Some("sandbox"));
         assert_eq!(args.group_policy.as_deref(), Some("mention"));
+
+        let cli = Cli::try_parse_from([
+            "blora", "channels", "groups", "approve", "qq-main", "G_OPENID", "--scope", "all",
+        ])
+        .unwrap();
+        let Some(Commands::Channels {
+            command: ChannelsCommands::Groups { command },
+        }) = cli.command
+        else {
+            panic!("expected channels groups approve");
+        };
+        assert!(
+            matches!(command, super::GroupCommands::Approve { ref scope, .. } if scope.as_deref() == Some("all"))
+        );
 
         assert!(Cli::try_parse_from(["blora", "channels", "add", "unknown"]).is_err());
     }
