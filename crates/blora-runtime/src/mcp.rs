@@ -2157,8 +2157,19 @@ mod tests {
                         break;
                     }
                     request.extend_from_slice(&buffer[..count]);
-                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
+                    if let Some(pos) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let len = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + len {
+                            break;
+                        }
                     }
                 }
                 if attempt == 0 {
@@ -2263,13 +2274,24 @@ mod tests {
                 let mut request = Vec::new();
                 let mut buffer = [0_u8; 1024];
                 loop {
-                    let count = stream.read(&mut buffer).unwrap();
+                    let count = stream.read(&mut buffer).unwrap_or(0);
                     if count == 0 {
                         break;
                     }
                     request.extend_from_slice(&buffer[..count]);
-                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
+                    if let Some(pos) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let len = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + len {
+                            break;
+                        }
                     }
                 }
                 let request_text = String::from_utf8_lossy(&request);
@@ -3134,9 +3156,10 @@ mod tests {
         }
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fake_mcp_server.py");
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".blora")).unwrap();
+        let dir_path = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(dir_path.join(".blora")).unwrap();
         std::fs::write(
-            dir.path().join(".blora/mcp.json"),
+            dir_path.join(".blora/mcp.json"),
             serde_json::to_string(&json!({
                 "servers": {
                     "default": {
@@ -3148,7 +3171,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let manager = McpManager::load(dir.path()).unwrap();
+        let manager = McpManager::load(&dir_path).unwrap();
         let tools = manager.tool_declarations();
         let echo = tools
             .iter()
@@ -3416,13 +3439,14 @@ mod tests {
     #[test]
     fn loads_configured_servers_and_honours_enabled() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".blora")).unwrap();
+        let dir_path = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(dir_path.join(".blora")).unwrap();
         std::fs::write(
-            dir.path().join(".blora/mcp.json"),
+            dir_path.join(".blora/mcp.json"),
             r#"{"servers":{"a":{"command":"echo"},"b":{"transport":"http","url":"http://example.test","enabled":false}}}"#,
         )
         .unwrap();
-        let manager = McpManager::load(dir.path()).unwrap();
+        let manager = McpManager::load(&dir_path).unwrap();
         assert_eq!(manager.servers.len(), 2);
         assert_eq!(manager.servers[0].name, "a");
         assert_eq!(manager.servers[1].name, "b");
@@ -3445,8 +3469,9 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("stdio-started");
-        let config = dir.path().join("mcp.json");
+        let dir_path = std::fs::canonicalize(dir.path()).unwrap();
+        let marker = dir_path.join("stdio-started");
+        let config = dir_path.join("mcp.json");
         std::fs::write(
             &config,
             serde_json::to_string(&json!({
@@ -3466,7 +3491,7 @@ mod tests {
         )
         .unwrap();
 
-        let manager = McpManager::load_with(dir.path(), Some(&config), false, false)
+        let manager = McpManager::load_with(&dir_path, Some(&config), false, false)
             .expect("disabled configuration stays diagnosable");
         let statuses = manager.server_statuses();
         assert_eq!(statuses.len(), 1);
@@ -3562,13 +3587,14 @@ mod tests {
     #[test]
     fn invalid_named_server_is_reported_in_status_without_connection() {
         let directory = tempfile::tempdir().unwrap();
-        let config = directory.path().join("mcp.json");
+        let directory_path = std::fs::canonicalize(directory.path()).unwrap();
+        let config = directory_path.join("mcp.json");
         std::fs::write(
             &config,
             r#"{"servers":{"broken":{"command":"echo","timeout_secs":0}}}"#,
         )
         .unwrap();
-        let manager = McpManager::load_with(directory.path(), Some(&config), false, false).unwrap();
+        let manager = McpManager::load_with(&directory_path, Some(&config), false, false).unwrap();
         let statuses = manager.server_statuses();
         assert_eq!(statuses.len(), 1);
         assert!(!statuses[0].connected);
@@ -3584,9 +3610,10 @@ mod tests {
     #[test]
     fn invalid_and_symlinked_config_files_are_reported_without_loading_servers() {
         let directory = tempfile::tempdir().unwrap();
-        let malformed = directory.path().join("malformed.json");
+        let directory_path = std::fs::canonicalize(directory.path()).unwrap();
+        let malformed = directory_path.join("malformed.json");
         std::fs::write(&malformed, r#"{\"token\":\"private-test-token\", broken}"#).unwrap();
-        let manager = McpManager::load_with(directory.path(), Some(&malformed), false, false)
+        let manager = McpManager::load_with(&directory_path, Some(&malformed), false, false)
             .expect("invalid config should remain visible in status");
         let status = manager.server_statuses().remove(0);
         let error = status.error.unwrap();
@@ -3596,11 +3623,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            let target = directory.path().join("target.json");
-            let link = directory.path().join("linked.json");
+            let target = directory_path.join("target.json");
+            let link = directory_path.join("linked.json");
             std::fs::write(&target, r#"{\"servers\":{}}"#).unwrap();
             symlink(&target, &link).unwrap();
-            let manager = McpManager::load_with(directory.path(), Some(&link), false, false)
+            let manager = McpManager::load_with(&directory_path, Some(&link), false, false)
                 .expect("symlink error should remain visible in status");
             let statuses = manager.server_statuses();
             let error = statuses[0].error.as_deref().unwrap();
@@ -3623,8 +3650,9 @@ mod tests {
     #[test]
     fn explicit_mcp_config_overrides_workspace_server_by_name() {
         let dir = tempfile::tempdir().unwrap();
-        let workspace = dir.path().join("workspace");
-        let explicit = dir.path().join("explicit.json");
+        let dir_path = std::fs::canonicalize(dir.path()).unwrap();
+        let workspace = dir_path.join("workspace");
+        let explicit = dir_path.join("explicit.json");
         std::fs::create_dir_all(workspace.join(".blora")).unwrap();
         std::fs::write(
             workspace.join(".blora/mcp.json"),
@@ -3650,11 +3678,12 @@ mod tests {
     #[test]
     fn config_sources_override_per_server_name_and_keep_other_servers() {
         let dir = tempfile::tempdir().unwrap();
-        let workspace = dir.path().join("workspace");
-        let home = dir.path().join("home");
+        let dir_path = std::fs::canonicalize(dir.path()).unwrap();
+        let workspace = dir_path.join("workspace");
+        let home = dir_path.join("home");
         std::fs::create_dir_all(workspace.join(".blora")).unwrap();
         std::fs::create_dir_all(&home).unwrap();
-        let explicit = dir.path().join("explicit.json");
+        let explicit = dir_path.join("explicit.json");
         std::fs::write(
             &explicit,
             r#"{"servers":{"shared":{"command":"explicit"},"explicit":{"command":"echo"}}}"#,

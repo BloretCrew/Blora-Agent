@@ -637,7 +637,7 @@ impl RpcContext {
         Ok(json!({
             "path": canonical.display().to_string(),
             "parent": parent,
-            "default": self.app.workspace.display().to_string(),
+            "default": self.app.workspace.canonicalize().unwrap_or_else(|_| self.app.workspace.clone()).display().to_string(),
             "roots": roots.iter().map(|root| root.display().to_string()).collect::<Vec<_>>(),
             "entries": entries,
         }))

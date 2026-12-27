@@ -219,16 +219,42 @@ pub(crate) mod tests {
     use std::net::TcpListener;
 
     /// Serve canned responses on 127.0.0.1; `handler` maps the request line to a response.
+    fn read_test_request(stream: &mut std::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let end = pos + 4;
+                let headers = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let len = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= end + len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     pub(crate) fn serve(count: usize, handler: impl Fn(&str) -> String + Send + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming().take(count) {
                 let mut stream = stream.unwrap();
-                let mut buf = [0u8; 8192];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let request = read_test_request(&mut stream);
                 let _ = stream.write_all(handler(&request).as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
             }
         });
         format!("http://{addr}")

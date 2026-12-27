@@ -5825,9 +5825,30 @@ mod tool_event_tests {
             let mut paths = Vec::new();
             for index in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 4096];
-                let size = stream.read(&mut request).unwrap();
-                let request = String::from_utf8_lossy(&request[..size]);
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    let size = stream.read(&mut chunk).unwrap();
+                    if size == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..size]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let len = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + len {
+                            break;
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
                 paths.push(request.lines().next().unwrap_or("").to_owned());
                 let body = if index == 0 {
                     r#"{"service":"blora-daemon","protocol_version":1,"status":"ready","capabilities":["sessions.read","sessions.create","sessions.search","sessions.previews","events.history","clients.lease","runs.recovery_checklist"]}"#

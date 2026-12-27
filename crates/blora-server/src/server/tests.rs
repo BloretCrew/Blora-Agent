@@ -2837,7 +2837,8 @@ async fn workbench_git_sync_requires_confirmation_clean_pull_and_uses_upstream()
         &["config", "user.email", "sync@example.invalid"],
     );
     std::fs::write(workspace.join("README.md"), "base\n").unwrap();
-    git(&workspace, &["add", "README.md"]);
+    std::fs::write(workspace.join(".gitattributes"), "* -text\n").unwrap();
+    git(&workspace, &["add", "README.md", ".gitattributes"]);
     git(&workspace, &["commit", "-m", "base"]);
     git(
         &workspace,

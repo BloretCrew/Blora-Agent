@@ -1219,7 +1219,9 @@ fn await_files(files: &mut Files, root: &Path) {
 #[test]
 fn files_refresh_return_selection_and_deleted_preview_do_not_stale() {
     let root = std::env::temp_dir().join(format!("blora-right-refresh-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join("folder")).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
     fs::write(root.join("a"), "old").unwrap();
     fs::write(root.join("b"), "last").unwrap();
     let mut files = Files::new();

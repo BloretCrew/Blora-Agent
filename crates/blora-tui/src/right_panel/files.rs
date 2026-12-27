@@ -1073,6 +1073,7 @@ mod editor_tests {
         let (root, files) = opened(b"original");
         let path = root.path().join("other.rs");
         fs::write(&path, "first\nsecond\nneedle here").unwrap();
+        let path = std::fs::canonicalize(&path).unwrap();
         let mut panel = RightPanel::default();
         panel.files = files;
         let mut picker = DocumentPicker::search(&panel.files);
@@ -1120,7 +1121,7 @@ mod editor_tests {
     #[test]
     fn tree_expansion_preserves_document_and_cancels_stale_children() {
         let (root, mut files) = opened(b"hello");
-        let path = root.path().join("example.rs");
+        let path = root.path().join("example.rs").canonicalize().unwrap();
         files.register_active_document(path.clone());
         files.editor.as_mut().unwrap().insert("draft");
         files.scroll = 5;
@@ -1128,6 +1129,8 @@ mod editor_tests {
         let nested = folder.join("nested");
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("child.rs"), "child").unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let nested = nested.canonicalize().unwrap();
         files.entries = vec![FileEntry {
             path: folder.clone(),
             directory: true,
