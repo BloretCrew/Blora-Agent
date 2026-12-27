@@ -1516,11 +1516,127 @@ impl QqWsMockHandle {
     }
 }
 
+struct QqWsIntentMockHandle {
+    stop: Arc<AtomicBool>,
+    identifies: Arc<Mutex<Vec<Value>>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Multi-connection mock gateway that rejects Identify requests containing any
+/// intent outside `allowed_intents` with close code 4014.
+fn start_qq_ws_intent_mock(
+    ws_listener: std::net::TcpListener,
+    allowed_intents: u64,
+) -> QqWsIntentMockHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let identifies = Arc::new(Mutex::new(Vec::new()));
+    let stop_c = stop.clone();
+    let ids_c = identifies.clone();
+    let join = std::thread::spawn(move || {
+        ws_listener
+            .set_nonblocking(true)
+            .expect("set ws listener nonblocking");
+        while !stop_c.load(Ordering::SeqCst) {
+            match ws_listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .expect("set ws stream blocking");
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(60)))
+                        .unwrap();
+                    let Ok(mut ws) = tungstenite::accept(stream) else {
+                        continue;
+                    };
+                    let _ = ws.send(WsMessage::Text(
+                        json!({"op": 10, "d": {"heartbeat_interval": 30000}})
+                            .to_string()
+                            .into(),
+                    ));
+                    while !stop_c.load(Ordering::SeqCst) {
+                        match ws.read() {
+                            Ok(WsMessage::Text(t)) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                                    let op = v.get("op").and_then(Value::as_i64).unwrap_or(-1);
+                                    if op == 2 {
+                                        ids_c.lock().unwrap().push(v.clone());
+                                        let intents = v
+                                            .pointer("/d/intents")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        if intents & !allowed_intents != 0 {
+                                            let _ = ws.send(WsMessage::Close(Some(
+                                                tungstenite::protocol::CloseFrame {
+                                                    code: 4014.into(),
+                                                    reason: "intent no permission".into(),
+                                                },
+                                            )));
+                                            break;
+                                        }
+                                        let _ = ws.send(WsMessage::Text(
+                                            json!({
+                                                "op": 0, "s": 1, "t": "READY",
+                                                "d": {
+                                                    "version": 1,
+                                                    "session_id": "qq-sess-intent",
+                                                    "user": {"id": "bot1", "bot": true},
+                                                    "shard": [0, 1]
+                                                }
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ));
+                                    } else if op == 1 {
+                                        let _ = ws.send(WsMessage::Text(
+                                            json!({"op": 11}).to_string().into(),
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok(WsMessage::Close(_)) => break,
+                            Err(tungstenite::Error::Io(ref e))
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(_) => break,
+                            _ => {}
+                        }
+                    }
+                    let _ = ws.close(None);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    if stop_c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    });
+    QqWsIntentMockHandle {
+        stop,
+        identifies,
+        join: Some(join),
+    }
+}
+
+impl Drop for QqWsIntentMockHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
 struct QqMockHttpState {
     token_calls: AtomicUsize,
     gateway_calls: AtomicUsize,
     group_sends: Mutex<Vec<(String, String, Value)>>, // (group_openid, Authorization, body)
     user_sends: Mutex<Vec<(String, String, Value)>>,  // (user_openid, Authorization, body)
+    interaction_acks: Mutex<Vec<(String, String, Value)>>, // (interaction_id, Authorization, body)
 }
 
 fn qq_mock_router(st: Arc<QqMockHttpState>, ws_port: u16) -> Router {
@@ -1611,6 +1727,26 @@ fn qq_mock_router(st: Arc<QqMockHttpState>, ws_port: u16) -> Router {
                 },
             ),
         )
+        .route(
+            "/interactions/{iid}",
+            put(
+                |State(st): State<Arc<QqMockHttpState>>,
+                 AxumPath(iid): AxumPath<String>,
+                 headers: axum::http::HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    st.interaction_acks
+                        .lock()
+                        .unwrap()
+                        .push((iid, auth, body));
+                    Json(json!({}))
+                },
+            ),
+        )
         .with_state(st)
 }
 
@@ -1624,6 +1760,7 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
         gateway_calls: AtomicUsize::new(0),
         group_sends: Mutex::new(Vec::new()),
         user_sends: Mutex::new(Vec::new()),
+        interaction_acks: Mutex::new(Vec::new()),
     });
     let (http_base, http_task) = spawn_http_mock(qq_mock_router(http_state.clone(), ws_port)).await;
     let mut ws_mock = start_qq_ws_mock(ws_listener);
@@ -1660,13 +1797,16 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
         "QQ WS never became online"
     );
 
-    // Identify 使用官方 "QQBot {token}" 格式，intents 精确为 1<<25。
+    // Identify 使用官方 "QQBot {token}" 格式：基础 intent 1<<25 + 默认探测扩展 intent 1<<24/1<<26。
     {
         let ids = ws_mock.identifies.lock().unwrap();
         assert_eq!(ids.len(), 1, "expected 1 Identify frame: {ids:?}");
         assert_eq!(ids[0]["op"], json!(2));
         assert_eq!(ids[0]["d"]["token"], json!("QQBot tok-1"));
-        assert_eq!(ids[0]["d"]["intents"], json!(1u64 << 25));
+        assert_eq!(
+            ids[0]["d"]["intents"],
+            json!((1u64 << 25) | (1u64 << 24) | (1u64 << 26))
+        );
     }
 
     // 群@消息、重复推送（同 msg_id + msg_idx）、机器人自己发的消息、单聊消息依次下发。
@@ -1720,6 +1860,47 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
             .is_err(),
         "duplicate or bot-self messages leaked through dedup filter"
     );
+
+    // 互动回调（type=11 消息按钮）：自动 PUT 回应并转为入站消息。
+    ws_mock.push_dispatch(
+        6,
+        "INTERACTION_CREATE",
+        json!({
+            "id": "INTERACTION_CREATE:IID_1",
+            "type": 11,
+            "scene": "group",
+            "chat_type": 1,
+            "timestamp": "2026-12-27T12:00:00+08:00",
+            "group_openid": "G_OPEN_1",
+            "group_member_openid": "MEMBER_1",
+            "data": {
+                "type": 11,
+                "resolved": {
+                    "button_data": "approve_task",
+                    "button_id": "btn_ok",
+                    "message_id": "MSG_G1"
+                }
+            }
+        }),
+    );
+    let btn_msg = match tokio::time::timeout(Duration::from_secs(5), in_rx.recv()).await {
+        Ok(Some(ChannelEvent::Message(m))) => m,
+        other => panic!("expected button callback message, got {other:?}"),
+    };
+    assert_eq!(btn_msg.chat_id, "G_OPEN_1");
+    assert_eq!(btn_msg.user_id, "MEMBER_1");
+    assert_eq!(btn_msg.message_id, "IID_1");
+    assert_eq!(btn_msg.reply_to_message_id.as_deref(), Some("IID_1"));
+    assert!(btn_msg.text.contains("[按钮回调]"));
+    assert!(btn_msg.text.contains("approve_task"));
+    assert!(btn_msg.text.contains("button_id=btn_ok"));
+    assert_eq!(btn_msg.chat_name.as_deref(), Some("测试群-G_OPEN_1"));
+    {
+        let acks = http_state.interaction_acks.lock().unwrap();
+        assert_eq!(acks.len(), 1, "expected 1 interaction ack: {acks:?}");
+        assert_eq!(acks[0].0, "IID_1");
+        assert_eq!(acks[0].2["code"], json!(0));
+    }
 
     // 第一次群回复遇到 40011027 -> 刷新 token (tok-2) 并用同一 msg_id + msg_seq 重试。
     adapter
@@ -1813,7 +1994,7 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
         "client must send heartbeats"
     );
 
-    // 网关关闭码 4014（intent 无权限）应终止为不可重试错误并给出指引。
+    // 网关关闭码 4014（intent 无权限）：当前会话已订阅扩展 intent，应自动降级为可重试错误。
     let _ = ws_mock
         .commands
         .send(WsMessage::Close(Some(tungstenite::protocol::CloseFrame {
@@ -1822,11 +2003,118 @@ async fn qq_official_ws_gateway_token_refresh_and_msg_seq_idempotency() {
         })));
     let run_res = tokio::time::timeout(Duration::from_secs(5), run_handle)
         .await
-        .expect("run should exit on fatal 4014 close")
+        .expect("run should exit on 4014 close")
         .unwrap();
     let err = run_res.expect_err("4014 close must return Err");
-    assert!(!err.retryable);
+    assert!(err.retryable, "extras should degrade gracefully: {err:?}");
     assert!(err.message.contains("4014") && err.message.contains("q.qq.com"));
+
+    ws_mock.stop.store(true, Ordering::SeqCst);
+    if let Some(j) = ws_mock.join.take() {
+        let _ = j.join();
+    }
+    http_task.abort();
+}
+
+#[tokio::test]
+async fn qq_extra_intents_degrade_to_base_when_platform_denies_permission() {
+    let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let http_state = Arc::new(QqMockHttpState {
+        token_calls: AtomicUsize::new(0),
+        gateway_calls: AtomicUsize::new(0),
+        group_sends: Mutex::new(Vec::new()),
+        user_sends: Mutex::new(Vec::new()),
+        interaction_acks: Mutex::new(Vec::new()),
+    });
+    let (http_base, http_task) = spawn_http_mock(qq_mock_router(http_state.clone(), ws_port)).await;
+    // 只允许基础 intent 1<<25 与 GROUP_MEMBER_EVENT 1<<24；INTERACTION 1<<26 未开通。
+    let mut ws_mock = start_qq_ws_intent_mock(ws_listener, (1u64 << 25) | (1u64 << 24));
+
+    let mut cfg = ChannelConfig::new("qq", "qq-intent-fallback");
+    cfg.enabled = true;
+    cfg.app_id = Some("102099887".to_owned());
+    cfg.app_secret = Some("qq-client-secret".to_owned());
+    cfg.base_url = Some(http_base.clone());
+    cfg.validate(true).unwrap();
+
+    let adapter = Arc::new(super::platforms::qq::QqAdapter::new(&cfg));
+    let (in_tx, _in_rx) = mpsc::channel(8);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let statuses = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let statuses_c = statuses.clone();
+    let adapter_c = adapter.clone();
+    let http_base_c = http_base.clone();
+    let run_handle = tokio::spawn(async move {
+        for _ in 0..5 {
+            let ctx = AdapterRunContext {
+                channel_id: "qq-intent-fallback".to_owned(),
+                daemon_base: http_base_c.clone(),
+                inbound: in_tx.clone(),
+                stop: stop_rx.clone(),
+                status: Arc::new({
+                    let statuses_c = statuses_c.clone();
+                    move |state: ChannelState, err: Option<String>| {
+                        statuses_c
+                            .lock()
+                            .unwrap()
+                            .push((state.as_str().to_owned(), err));
+                    }
+                }),
+            };
+            match adapter_c.run(ctx).await {
+                Ok(()) => return Ok(()),
+                Err(err) if err.retryable => {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(super::adapter::AdapterError::retryable(
+            "too many reconnect attempts".to_owned(),
+        ))
+    });
+
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            statuses.lock().unwrap().iter().any(|(s, _)| s == "online")
+        })
+        .await,
+        "QQ WS never became online after downgrade; statuses={:?}",
+        statuses.lock().unwrap()
+    );
+
+    {
+        let ids = ws_mock.identifies.lock().unwrap();
+        assert_eq!(ids.len(), 2, "expected 2 Identify frames: {ids:?}");
+        assert_eq!(
+            ids[0]["d"]["intents"],
+            json!((1u64 << 25) | (1u64 << 24) | (1u64 << 26))
+        );
+        assert_eq!(
+            ids[1]["d"]["intents"],
+            json!((1u64 << 25) | (1u64 << 24)),
+            "combined intents rejected -> probe lowest extra bit first"
+        );
+    }
+    {
+        let st = statuses.lock().unwrap();
+        let (_, warning) = st
+            .iter()
+            .find(|(s, e)| s == "online" && e.is_some())
+            .expect("online status should carry permission warning");
+        let warning = warning.as_deref().unwrap();
+        assert!(warning.contains("INTERACTION") && warning.contains("1<<26"));
+        assert!(warning.contains("q.qq.com"));
+        assert!(!warning.contains("GROUP_MEMBER_EVENT"));
+    }
+
+    let _ = stop_tx.send(true);
+    let res = tokio::time::timeout(Duration::from_secs(5), run_handle)
+        .await
+        .expect("run loop should stop")
+        .unwrap();
+    assert!(res.is_ok(), "clean stop should return Ok: {res:?}");
 
     ws_mock.stop.store(true, Ordering::SeqCst);
     if let Some(j) = ws_mock.join.take() {
@@ -1848,6 +2136,7 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
         gateway_calls: AtomicUsize::new(0),
         group_sends: Mutex::new(Vec::new()),
         user_sends: Mutex::new(Vec::new()),
+        interaction_acks: Mutex::new(Vec::new()),
     });
     let (http_base, http_task) = spawn_http_mock(qq_mock_router(http_state.clone(), ws_port)).await;
     let mut ws_mock = start_qq_ws_mock(ws_listener);

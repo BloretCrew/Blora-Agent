@@ -47,7 +47,20 @@ fn status_badge(
     theme: &Theme,
 ) -> (String, Style, String) {
     match state {
-        "online" => ("●".to_owned(), theme.fg(theme.sage), "在线".to_owned()),
+        "online" => {
+            let warning = last_error
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.replace('\n', " "));
+            match warning {
+                Some(warning) => (
+                    "●".to_owned(),
+                    theme.fg(theme.sage),
+                    format!("在线 · {warning}"),
+                ),
+                None => ("●".to_owned(), theme.fg(theme.sage), "在线".to_owned()),
+            }
+        }
         "starting" => (
             spin.to_string(),
             theme.fg(theme.amber),

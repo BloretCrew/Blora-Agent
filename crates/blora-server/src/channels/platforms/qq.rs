@@ -8,7 +8,8 @@
 //!   请求头 `Authorization: QQBot {access_token}`；`expires_in` 可能是字符串或数字。
 //! - 网关：`GET {base}/gateway` 获取 WSS 地址（可用 `websocketUrl` 覆盖）；Hello(op=10) ->
 //!   Identify(op=2) / Resume(op=6)，心跳 `{"op":1,"d":last_seq}`。
-//! - 群聊+C2C 共用一个 intent：`GROUP_AND_C2C_EVENT = 1 << 25`（默认只订阅它，避免无权限 intent 触发 4014）。
+//! - 群聊+C2C 基础 intent：`GROUP_AND_C2C_EVENT = 1 << 25`；扩展 intent `GROUP_MEMBER_EVENT = 1 << 24`
+//!   与 `INTERACTION = 1 << 26` 默认探测，未开通（4014）时自动降级回基础订阅，不影响机器人继续使用。
 //! - 被动回复携带 `msg_id` 与递增的 `msg_seq`（60 分钟有效；单聊最多 4 次、群聊默认 5 次），
 //!   重试复用同一 `msg_id + msg_seq`；过期/次数耗尽或超长任务完成后回退为主动消息。
 
@@ -31,6 +32,61 @@ const DEFAULT_C2C_MAX_SEQ: u32 = 4; // 单聊官方上限 4 次
 const DEFAULT_GROUP_MAX_SEQ: u32 = 4; // 群聊官方默认上限 5 次：留 1 次余量给后续交互
 const SEEN_CAP: usize = 2048;
 
+/// 官方群聊/C2C 基础事件 intent（必须可用，否则无法工作）。
+const BASE_INTENT: u64 = 1 << 25;
+/// `GROUP_MEMBER_EVENT`：群成员加入/退出、入群申请（需平台权限，默认尝试）。
+const INTENT_GROUP_MEMBER: u64 = 1 << 24;
+/// `INTERACTION`：消息按钮/快捷菜单等互动回调（需平台权限，默认尝试）。
+const INTENT_INTERACTION: u64 = 1 << 26;
+const DEFAULT_EXTRA_INTENTS: u64 = INTENT_GROUP_MEMBER | INTENT_INTERACTION;
+const SUPPORTED_EXTRA_INTENTS: u64 = INTENT_GROUP_MEMBER | INTENT_INTERACTION;
+const EXTRA_INTENTS_ENV: &str = "BLORA_QQ_EXTRA_INTENTS";
+
+/// 解析 `BLORA_QQ_EXTRA_INTENTS`：支持 `none`/`off`/`0` 关闭扩展订阅，
+/// 或逗号/空格分隔的 `group_member`、`interaction` 及 bit 序号（24/26）。
+fn parse_extra_intents_spec(spec: Option<&str>) -> u64 {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_EXTRA_INTENTS;
+    };
+    let mut mask = 0u64;
+    let mut recognized = false;
+    for token in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let token = token.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        match token.as_str() {
+            "none" | "off" | "false" | "0" | "disabled" => return 0,
+            "all" | "default" => {
+                mask |= DEFAULT_EXTRA_INTENTS;
+                recognized = true;
+            }
+            "group_member" | "group_member_event" | "member" | "24" => {
+                mask |= INTENT_GROUP_MEMBER;
+                recognized = true;
+            }
+            "interaction" | "interactions" | "interaction_create" | "26" => {
+                mask |= INTENT_INTERACTION;
+                recognized = true;
+            }
+            other => tracing::warn!(
+                env = EXTRA_INTENTS_ENV,
+                value = other,
+                "忽略未知的 QQ 扩展 intent 配置项（支持 group_member / interaction / none）"
+            ),
+        }
+    }
+    if recognized {
+        mask & SUPPORTED_EXTRA_INTENTS
+    } else {
+        DEFAULT_EXTRA_INTENTS
+    }
+}
+
+fn resolve_extra_intents_from_env() -> u64 {
+    parse_extra_intents_spec(std::env::var(EXTRA_INTENTS_ENV).ok().as_deref())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QqChatKind {
     C2c,
@@ -47,6 +103,7 @@ impl QqChatKind {
     }
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct ParsedQqMessage {
     pub message: InboundMessage,
     pub kind: QqChatKind,
@@ -548,6 +605,166 @@ pub(crate) fn parse_qq_message_event(
     })
 }
 
+fn interaction_resolved(d: &Value) -> Value {
+    d.get("resolved")
+        .filter(|v| v.is_object())
+        .or_else(|| d.pointer("/data/resolved").filter(|v| v.is_object()))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn resolve_interaction_id(d: &Value) -> Option<String> {
+    let raw = nonempty_str(d, "id")?;
+    let trimmed = raw
+        .strip_prefix("INTERACTION_CREATE:")
+        .unwrap_or(raw)
+        .trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedQqInteraction {
+    pub id: String,
+    pub interaction_type: i64,
+    pub scene: String,
+    pub needs_ack: bool,
+    pub resolved: Value,
+    pub message: Option<ParsedQqMessage>,
+}
+
+/// 解析官方 `INTERACTION_CREATE` 互动事件。仅 `type=11`（消息按钮）与
+/// `type=12`（快捷菜单）需要回应并转为入站消息，其余类型仅记录日志。
+pub(crate) fn parse_qq_interaction_event(
+    channel_id: &str,
+    d: &Value,
+) -> Option<ParsedQqInteraction> {
+    let id = resolve_interaction_id(d)?;
+    let interaction_type = d
+        .get("type")
+        .and_then(Value::as_i64)
+        .or_else(|| d.pointer("/data/type").and_then(Value::as_i64))
+        .unwrap_or(0);
+    let scene = nonempty_str(d, "scene")
+        .map(str::to_owned)
+        .or_else(|| match d.get("chat_type").and_then(Value::as_i64) {
+            Some(0) => Some("guild".to_owned()),
+            Some(1) => Some("group".to_owned()),
+            Some(2) => Some("c2c".to_owned()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let resolved = interaction_resolved(d);
+    let needs_ack = matches!(interaction_type, 11 | 12);
+    let message = if needs_ack {
+        build_interaction_message(channel_id, d, &id, interaction_type, &resolved)
+    } else {
+        None
+    };
+    Some(ParsedQqInteraction {
+        id,
+        interaction_type,
+        scene,
+        needs_ack,
+        resolved,
+        message,
+    })
+}
+
+fn build_interaction_message(
+    channel_id: &str,
+    d: &Value,
+    id: &str,
+    interaction_type: i64,
+    resolved: &Value,
+) -> Option<ParsedQqMessage> {
+    let group_openid = nonempty_str(d, "group_openid");
+    let user_openid = nonempty_str(d, "user_openid");
+    let channel_openid = nonempty_str(d, "channel_id");
+    let group_member_openid = nonempty_str(d, "group_member_openid");
+
+    let (chat_id, chat_type, user_id, kind) = if let Some(gid) = group_openid {
+        (
+            gid.to_owned(),
+            ChatType::Group,
+            group_member_openid
+                .or(user_openid)
+                .unwrap_or("unknown")
+                .to_owned(),
+            QqChatKind::Group,
+        )
+    } else if let Some(uid) = user_openid {
+        (
+            uid.to_owned(),
+            ChatType::Dm,
+            uid.to_owned(),
+            QqChatKind::C2c,
+        )
+    } else if let Some(cid) = channel_openid {
+        (
+            cid.to_owned(),
+            ChatType::Group,
+            nonempty_str(resolved, "user_id")
+                .or(group_member_openid)
+                .unwrap_or("unknown")
+                .to_owned(),
+            QqChatKind::Guild,
+        )
+    } else {
+        return None;
+    };
+
+    let button_data = nonempty_str(resolved, "button_data");
+    let button_id = nonempty_str(resolved, "button_id");
+    let feature_id = nonempty_str(resolved, "feature_id");
+    let text = match interaction_type {
+        11 => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(data) = button_data {
+                parts.push(data.to_owned());
+            }
+            if let Some(bid) = button_id {
+                parts.push(format!("(button_id={bid})"));
+            }
+            if parts.is_empty() {
+                "[按钮回调]".to_owned()
+            } else {
+                format!("[按钮回调] {}", parts.join(" "))
+            }
+        }
+        12 => {
+            if let Some(fid) = feature_id {
+                format!("[快捷菜单] {fid}")
+            } else if let Some(data) = button_data {
+                format!("[快捷菜单] {data}")
+            } else {
+                "[快捷菜单]".to_owned()
+            }
+        }
+        _ => return None,
+    };
+
+    Some(ParsedQqMessage {
+        message: InboundMessage {
+            channel_id: channel_id.to_owned(),
+            platform: "qq".to_owned(),
+            chat_id,
+            chat_type,
+            thread_id: None,
+            user_id,
+            user_name: None,
+            message_id: id.to_owned(),
+            text,
+            reply_to_message_id: Some(id.to_owned()),
+            mentioned_bot: true,
+            sender_role: None,
+            chat_name: None,
+            chat_member_count: None,
+        },
+        kind,
+        dedup_key: format!("interaction:{id}"),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // HTTP OpenAPI client (access_token cache + idempotent retry)
 // ---------------------------------------------------------------------------
@@ -885,6 +1102,83 @@ struct OutboundState {
     last_typing: HashMap<String, Instant>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct IntentNegotiation {
+    desired: u64,
+    active: u64,
+    denied: u64,
+    probing: bool,
+}
+
+impl IntentNegotiation {
+    fn new(desired: u64) -> Self {
+        let desired = desired & SUPPORTED_EXTRA_INTENTS;
+        Self {
+            desired,
+            active: desired,
+            denied: 0,
+            probing: false,
+        }
+    }
+
+    fn request_intents(&self) -> u64 {
+        BASE_INTENT | self.active
+    }
+
+    /// 成功完成 Identify 握手（READY）。如果当前是组合被拒后的单 bit 探测，
+    /// 则说明其余未包含的扩展位均未开通。
+    fn on_ready(&mut self) {
+        if self.probing {
+            self.denied |= self.desired & !self.active;
+            self.probing = false;
+        }
+    }
+
+    /// 处理网关 4014（intent 无权限）。返回 `true` 表示已缩小订阅范围并应重连；
+    /// 返回 `false` 表示基础 intent 本身被拒绝，应由调用方按致命错误处理。
+    fn on_rejected(&mut self, requested_extra: u64) -> bool {
+        let rejected = requested_extra & SUPPORTED_EXTRA_INTENTS;
+        if rejected == 0 {
+            return false;
+        }
+        if !self.probing && rejected.count_ones() > 1 {
+            // 组合订阅被拒绝：先探测最低位，其余位在探测成功后再判定为未开通。
+            self.active = rejected & rejected.wrapping_neg();
+            self.probing = true;
+            return true;
+        }
+        // 单个 intent 被拒绝：标记为未开通并尝试剩余位。
+        self.denied |= rejected;
+        let remaining = self.desired & !self.denied;
+        if remaining == 0 {
+            self.active = 0;
+            self.probing = false;
+        } else {
+            self.active = remaining & remaining.wrapping_neg();
+            self.probing = true;
+        }
+        true
+    }
+
+    fn warning(&self) -> Option<String> {
+        let missing = self.denied & SUPPORTED_EXTRA_INTENTS;
+        if missing == 0 {
+            return None;
+        }
+        let mut names = Vec::new();
+        if missing & INTENT_GROUP_MEMBER != 0 {
+            names.push("群成员变动/入群申请事件(GROUP_MEMBER_EVENT=1<<24)");
+        }
+        if missing & INTENT_INTERACTION != 0 {
+            names.push("消息按钮/快捷菜单互动事件(INTERACTION=1<<26)");
+        }
+        Some(format!(
+            "QQ 扩展事件权限未开通：{}。机器人已自动降级为仅接收群聊/C2C 基础事件(1<<25)，仍可继续正常使用；如需上述能力，请到 QQ 开放平台(q.qq.com) 控制台申请开通对应事件权限，通过后重启渠道即可自动启用。",
+            names.join("、")
+        ))
+    }
+}
+
 #[derive(Default)]
 struct QqShared {
     out: Mutex<OutboundState>,
@@ -895,6 +1189,8 @@ struct QqShared {
     names: Mutex<HashMap<String, (Option<String>, Instant)>>,
     /// Cached group metadata: group_openid -> (info, looked-up at).
     group_info: Mutex<HashMap<String, (Option<QqGroupInfo>, Instant)>>,
+    /// Extra intent negotiation state across reconnects.
+    intents: Mutex<IntentNegotiation>,
 }
 
 impl QqShared {
@@ -923,6 +1219,13 @@ impl QqShared {
             .unwrap_or_else(|e| e.into_inner())
             .kinds
             .insert(chat_id.to_owned(), kind);
+    }
+
+    fn invalidate_group_info(&self, group_openid: &str) {
+        self.group_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(group_openid);
     }
 
     fn lookup_kind(&self, chat_id: &str) -> QqChatKind {
@@ -981,11 +1284,21 @@ impl QqAdapter {
             &app_id,
             &app_secret,
         );
+        let extra_intents = resolve_extra_intents_from_env();
+        tracing::info!(
+            channel = %cfg.id,
+            extra_intents,
+            "QQ 扩展事件订阅配置（未开通时自动降级，不影响群聊/单聊基础能力）"
+        );
+        let shared = QqShared {
+            intents: Mutex::new(IntentNegotiation::new(extra_intents)),
+            ..QqShared::default()
+        };
         Self {
             cfg: cfg.clone(),
             api,
             ws_url_override: cfg.websocket_url.clone().filter(|s| !s.trim().is_empty()),
-            shared: Arc::new(QqShared::default()),
+            shared: Arc::new(shared),
         }
     }
 
@@ -1035,7 +1348,7 @@ fn classify_ws_close(
 ) -> AdapterError {
     match code {
         4013 | 4014 => AdapterError::fatal(format!(
-            "QQ 事件订阅权限不足（关闭码 {code}: {reason}）。请到 QQ 开放平台（q.qq.com）控制台为机器人开通「QQ 群聊 / C2C 单聊」能力后重启渠道（本适配器只订阅 1<<25 群聊与单聊事件）。"
+            "QQ 基础事件订阅权限不足（关闭码 {code}: {reason}）。请到 QQ 开放平台（q.qq.com）控制台为机器人开通「QQ 群聊 / C2C 单聊」能力后重启渠道（基础 intent 为 1<<25 群聊与单聊事件）。"
         )),
         4001 | 4002 | 4010 | 4012 => {
             AdapterError::fatal(format!("QQ WebSocket 协议/参数错误（关闭码 {code}: {reason}）"))
@@ -1054,6 +1367,98 @@ fn classify_ws_close(
         _ => AdapterError::retryable(format!(
             "QQ WebSocket 连接关闭（关闭码 {code}: {reason}），将尝试断线重连"
         )),
+    }
+}
+
+fn handle_interaction_event(
+    api: &QqApi,
+    shared: &QqShared,
+    ctx: &AdapterRunContext,
+    d: &Value,
+) {
+    let Some(parsed) = parse_qq_interaction_event(&ctx.channel_id, d) else {
+        tracing::warn!(
+            channel_id = %ctx.channel_id,
+            data = %d,
+            "QQ 互动事件缺少必要字段（已忽略）"
+        );
+        return;
+    };
+    let r = &parsed.resolved;
+    tracing::info!(
+        channel_id = %ctx.channel_id,
+        event = "INTERACTION_CREATE",
+        interaction_id = %parsed.id,
+        interaction_type = parsed.interaction_type,
+        scene = %parsed.scene,
+        chat_type = d.get("chat_type").and_then(serde_json::Value::as_i64),
+        group_openid = nonempty_str(d, "group_openid").unwrap_or(""),
+        group_member_openid = nonempty_str(d, "group_member_openid").unwrap_or(""),
+        user_openid = nonempty_str(d, "user_openid").unwrap_or(""),
+        guild_id = nonempty_str(d, "guild_id").unwrap_or(""),
+        qq_channel_id = nonempty_str(d, "channel_id").unwrap_or(""),
+        button_data = nonempty_str(r, "button_data").unwrap_or(""),
+        button_id = nonempty_str(r, "button_id").unwrap_or(""),
+        feature_id = nonempty_str(r, "feature_id").unwrap_or(""),
+        message_id = nonempty_str(r, "message_id").unwrap_or(""),
+        feedback_opt = nonempty_str(r, "feedback_opt").unwrap_or(""),
+        checked = r.get("checked").and_then(serde_json::Value::as_i64),
+        action = nonempty_str(r, "action").unwrap_or(""),
+        authorize_data = %r
+            .get("authorize_data")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        needs_ack = parsed.needs_ack,
+        "QQ 收到互动事件"
+    );
+
+    let dedup_key = format!("interaction:{}", parsed.id);
+    if !shared.remember_seen(&dedup_key) {
+        tracing::debug!(
+            channel_id = %ctx.channel_id,
+            interaction_id = %parsed.id,
+            "QQ 忽略重复的互动事件"
+        );
+        return;
+    }
+
+    if parsed.needs_ack {
+        let path = format!("/interactions/{}", url_segment(&parsed.id));
+        match api.authorized_call("PUT", &path, Some(&json!({"code": 0}))) {
+            Ok(_) => tracing::info!(
+                channel_id = %ctx.channel_id,
+                interaction_id = %parsed.id,
+                "QQ 已回应互动事件（code=0）"
+            ),
+            Err(err) => tracing::warn!(
+                channel_id = %ctx.channel_id,
+                interaction_id = %parsed.id,
+                error = %err,
+                "QQ 回应互动事件失败（仍继续处理，用户侧可能显示超时）"
+            ),
+        }
+    }
+
+    if let Some(mut parsed_msg) = parsed.message {
+        if parsed_msg.message.chat_type == ChatType::Group
+            && parsed_msg.kind == QqChatKind::Group
+            && let Some(info) = fetch_group_info(api, shared, &parsed_msg.message.chat_id)
+        {
+            parsed_msg.message.chat_name = info.name;
+            parsed_msg.message.chat_member_count = info.member_count;
+        }
+        tracing::info!(
+            channel_id = %ctx.channel_id,
+            interaction_id = %parsed.id,
+            chat_id = %parsed_msg.message.chat_id,
+            user_id = %parsed_msg.message.user_id,
+            text = %parsed_msg.message.text,
+            "QQ 互动事件转为入站消息"
+        );
+        shared.record_target(&parsed_msg.message.chat_id, parsed_msg.kind);
+        let _ = ctx
+            .inbound
+            .blocking_send(ChannelEvent::Message(parsed_msg.message));
     }
 }
 
@@ -1088,6 +1493,7 @@ fn run_ws_session_blocking(
     let hello_deadline = Instant::now() + Duration::from_secs(15);
     let mut last_hb = Instant::now();
     let mut last_ack = Instant::now();
+    let mut requested_extra: u64 = 0;
 
     loop {
         let stop_now = {
@@ -1120,32 +1526,53 @@ fn run_ws_session_blocking(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
-                        let frame = match sess {
+                        let (frame, extra) = match sess {
                             Some((sid, seq)) => {
+                                let extra = shared
+                                    .intents
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .active;
                                 last_seq = Some(seq);
-                                json!({
-                                    "op": 6,
-                                    "d": {
-                                        "token": format!("QQBot {access_token}"),
-                                        "session_id": sid,
-                                        "seq": seq,
-                                    }
-                                })
+                                (
+                                    json!({
+                                        "op": 6,
+                                        "d": {
+                                            "token": format!("QQBot {access_token}"),
+                                            "session_id": sid,
+                                            "seq": seq,
+                                        }
+                                    }),
+                                    extra,
+                                )
                             }
-                            None => json!({
-                                "op": 2,
-                                "d": {
-                                    "token": format!("QQBot {access_token}"),
-                                    "intents": 1u64 << 25,
-                                    "shard": [0, 1],
-                                    "properties": {
-                                        "$os": "linux",
-                                        "$browser": "blora-agent",
-                                        "$device": "blora-agent"
-                                    }
-                                }
-                            }),
+                            None => {
+                                let (intents, extra) = {
+                                    let neg = shared
+                                        .intents
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    (neg.request_intents(), neg.active)
+                                };
+                                (
+                                    json!({
+                                        "op": 2,
+                                        "d": {
+                                            "token": format!("QQBot {access_token}"),
+                                            "intents": intents,
+                                            "shard": [0, 1],
+                                            "properties": {
+                                                "$os": "linux",
+                                                "$browser": "blora-agent",
+                                                "$device": "blora-agent"
+                                            }
+                                        }
+                                    }),
+                                    extra,
+                                )
+                            }
                         };
+                        requested_extra = extra;
                         send_text(&mut ws, &frame.to_string()).map_err(|e| {
                             AdapterError::retryable(format!("QQ 登录包发送失败: {e}"))
                         })?;
@@ -1170,6 +1597,14 @@ fn run_ws_session_blocking(
                                     *shared.session.lock().unwrap_or_else(|e| e.into_inner()) =
                                         Some((sid.to_owned(), seq));
                                 }
+                                let warning = {
+                                    let mut neg = shared
+                                        .intents
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    neg.on_ready();
+                                    neg.warning()
+                                };
                                 last_ack = Instant::now();
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
@@ -1177,15 +1612,27 @@ fn run_ws_session_blocking(
                                     last_seq = last_seq,
                                     "QQ 网关 READY（登录成功）"
                                 );
-                                ctx.set_status(ChannelState::Online, None);
+                                if let Some(warning) = &warning {
+                                    tracing::warn!(
+                                        channel_id = %ctx.channel_id,
+                                        warning = %warning,
+                                        "QQ 扩展事件权限未开通，已自动降级（基础功能正常）"
+                                    );
+                                }
+                                ctx.set_status(ChannelState::Online, warning);
                             }
                             "RESUMED" => {
+                                let warning = shared
+                                    .intents
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .warning();
                                 last_ack = Instant::now();
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
                                     "QQ 网关 RESUMED（会话恢复成功）"
                                 );
-                                ctx.set_status(ChannelState::Online, None);
+                                ctx.set_status(ChannelState::Online, warning);
                             }
                             "GROUP_AT_MESSAGE_CREATE"
                             | "C2C_MESSAGE_CREATE"
@@ -1230,15 +1677,19 @@ fn run_ws_session_blocking(
                                 }
                             }
                             "GROUP_ADD_ROBOT" | "GROUP_DEL_ROBOT" => {
+                                let group_openid = nonempty_str(&d, "group_openid").unwrap_or("");
                                 tracing::info!(
                                     channel_id = %ctx.channel_id,
                                     event = t,
-                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    group_openid,
                                     op_member_openid = nonempty_str(&d, "op_member_openid").unwrap_or(""),
                                     union_group_openid = nonempty_str(&d, "union_group_openid").unwrap_or(""),
                                     timestamp = nonempty_str(&d, "timestamp").unwrap_or(""),
                                     "QQ 机器人进出群事件"
                                 );
+                                if !group_openid.is_empty() {
+                                    shared.invalidate_group_info(group_openid);
+                                }
                             }
                             "GROUP_BOT_RECV_SCOPE_CHANGE" => {
                                 tracing::info!(
@@ -1283,6 +1734,53 @@ fn run_ws_session_blocking(
                                     admin_permissions = %d.get("admin_permissions").cloned().unwrap_or(serde_json::Value::Null),
                                     "QQ 机器人群内角色变更事件"
                                 );
+                            }
+                            "GROUP_MEMBER_ADD" | "GROUP_MEMBER_REMOVE" => {
+                                let group_openid = nonempty_str(&d, "group_openid").unwrap_or("");
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    event = t,
+                                    group_openid,
+                                    member_openid = nonempty_str(&d, "member_openid").unwrap_or(""),
+                                    user_openid = nonempty_str(&d, "user_openid").unwrap_or(""),
+                                    union_group_openid = nonempty_str(&d, "union_group_openid").unwrap_or(""),
+                                    timestamp = d
+                                        .get("timestamp")
+                                        .and_then(json_scalar_text)
+                                        .unwrap_or_default(),
+                                    "QQ 群成员变动事件"
+                                );
+                                if !group_openid.is_empty() {
+                                    shared.invalidate_group_info(group_openid);
+                                }
+                            }
+                            "GROUP_JOIN_REQUEST" => {
+                                let verify = d
+                                    .get("verify_info")
+                                    .cloned()
+                                    .unwrap_or(serde_json::Value::Null);
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    event = t,
+                                    group_openid = nonempty_str(&d, "group_openid").unwrap_or(""),
+                                    join_request_id = nonempty_str(&d, "join_request_id").unwrap_or(""),
+                                    member_openid = nonempty_str(&d, "member_openid").unwrap_or(""),
+                                    union_openid = nonempty_str(&d, "union_openid").unwrap_or(""),
+                                    username = nonempty_str(&d, "username").unwrap_or(""),
+                                    apply_at = nonempty_str(&d, "apply_at").unwrap_or(""),
+                                    apply_source = nonempty_str(&d, "apply_source").unwrap_or(""),
+                                    invited_by = nonempty_str(&d, "invited_by").unwrap_or(""),
+                                    bot = d.get("bot").and_then(serde_json::Value::as_bool),
+                                    risk_tips = nonempty_str(&d, "risk_tips").unwrap_or(""),
+                                    verify_method = nonempty_str(&verify, "method").unwrap_or(""),
+                                    verify_message = nonempty_str(&verify, "verify_message").unwrap_or(""),
+                                    verify_info = %verify,
+                                    auto_approved = %d.get("auto_approved").cloned().unwrap_or(serde_json::Value::Null),
+                                    "QQ 收到入群申请事件（仅记录日志，未自动审批）"
+                                );
+                            }
+                            "INTERACTION_CREATE" => {
+                                handle_interaction_event(api, shared, &ctx, &d);
                             }
                             "FRIEND_ADD" | "FRIEND_DEL" => {
                                 tracing::info!(
@@ -1370,6 +1868,37 @@ fn run_ws_session_blocking(
                     "QQ WebSocket 收到关闭帧"
                 );
                 let _ = ws.close(None);
+                if code == 4014 && requested_extra != 0 {
+                    let (downgraded, next_intents, warning) = {
+                        let mut neg = shared
+                            .intents
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let changed = neg.on_rejected(requested_extra);
+                        (changed, neg.request_intents(), neg.warning())
+                    };
+                    if downgraded {
+                        // 清除旧会话，确保下次重连用降级后的 intents 重新 Identify。
+                        *shared.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        tracing::warn!(
+                            channel_id = %ctx.channel_id,
+                            code,
+                            reason = %reason,
+                            requested_extra,
+                            next_intents,
+                            "QQ 网关拒绝了部分扩展事件订阅，已自动降级并重连"
+                        );
+                        let msg = match warning {
+                            Some(w) => format!(
+                                "QQ 网关拒绝扩展事件订阅（关闭码 4014: {reason}），已自动降级为 intents={next_intents} 并重连；{w}"
+                            ),
+                            None => format!(
+                                "QQ 网关拒绝扩展事件订阅（关闭码 4014: {reason}），已自动降级为 intents={next_intents} 并重连；如平台尚未开通扩展事件权限，请到 QQ 开放平台(q.qq.com) 申请，未开通期间机器人会自动回退基础事件继续运行。"
+                            ),
+                        };
+                        return Err(AdapterError::retryable(msg));
+                    }
+                }
                 return Err(classify_ws_close(code, &reason, &shared.session));
             }
             Ok(_) => {}
@@ -2002,5 +2531,153 @@ mod tests {
             ),
             "https://proxy.example.com/token"
         );
+    }
+
+    #[test]
+    fn parses_extra_intent_env_spec() {
+        assert_eq!(parse_extra_intents_spec(None), DEFAULT_EXTRA_INTENTS);
+        assert_eq!(parse_extra_intents_spec(Some("")), DEFAULT_EXTRA_INTENTS);
+        assert_eq!(parse_extra_intents_spec(Some("none")), 0);
+        assert_eq!(parse_extra_intents_spec(Some("off")), 0);
+        assert_eq!(
+            parse_extra_intents_spec(Some("group_member")),
+            INTENT_GROUP_MEMBER
+        );
+        assert_eq!(
+            parse_extra_intents_spec(Some("interaction")),
+            INTENT_INTERACTION
+        );
+        assert_eq!(
+            parse_extra_intents_spec(Some("group_member, interaction")),
+            DEFAULT_EXTRA_INTENTS
+        );
+        assert_eq!(
+            parse_extra_intents_spec(Some("24")),
+            INTENT_GROUP_MEMBER
+        );
+        assert_eq!(
+            parse_extra_intents_spec(Some("26")),
+            INTENT_INTERACTION
+        );
+        // 未知配置项回退默认；与合法项混用时只保留合法项
+        assert_eq!(parse_extra_intents_spec(Some("bogus")), DEFAULT_EXTRA_INTENTS);
+        assert_eq!(
+            parse_extra_intents_spec(Some("bogus,interaction")),
+            INTENT_INTERACTION
+        );
+    }
+
+    #[test]
+    fn intent_negotiation_downgrades_on_4014_without_breaking_base() {
+        // 组合订阅直接成功
+        let mut neg = IntentNegotiation::new(DEFAULT_EXTRA_INTENTS);
+        assert_eq!(neg.request_intents(), BASE_INTENT | DEFAULT_EXTRA_INTENTS);
+        neg.on_ready();
+        assert!(neg.warning().is_none());
+
+        // 组合被拒 -> 探测 bit24 成功 -> 判定 bit26 未开通
+        let mut neg = IntentNegotiation::new(DEFAULT_EXTRA_INTENTS);
+        assert!(neg.on_rejected(DEFAULT_EXTRA_INTENTS));
+        assert_eq!(neg.active, INTENT_GROUP_MEMBER);
+        assert_eq!(neg.request_intents(), BASE_INTENT | INTENT_GROUP_MEMBER);
+        neg.on_ready();
+        assert_eq!(neg.active, INTENT_GROUP_MEMBER);
+        assert_eq!(neg.denied, INTENT_INTERACTION);
+        let w = neg.warning().expect("warning when interaction denied");
+        assert!(w.contains("1<<26") && w.contains("q.qq.com"));
+        assert!(!w.contains("GROUP_MEMBER_EVENT"));
+
+        // 组合被拒 -> 探测 bit24 也被拒 -> 探测 bit26 成功
+        let mut neg = IntentNegotiation::new(DEFAULT_EXTRA_INTENTS);
+        assert!(neg.on_rejected(DEFAULT_EXTRA_INTENTS));
+        assert!(neg.on_rejected(INTENT_GROUP_MEMBER));
+        assert_eq!(neg.active, INTENT_INTERACTION);
+        neg.on_ready();
+        assert_eq!(neg.denied, INTENT_GROUP_MEMBER);
+        assert_eq!(neg.request_intents(), BASE_INTENT | INTENT_INTERACTION);
+
+        // 两者都被拒 -> 回退基础 1<<25
+        let mut neg = IntentNegotiation::new(DEFAULT_EXTRA_INTENTS);
+        assert!(neg.on_rejected(DEFAULT_EXTRA_INTENTS));
+        assert!(neg.on_rejected(INTENT_GROUP_MEMBER));
+        assert!(neg.on_rejected(INTENT_INTERACTION));
+        assert_eq!(neg.active, 0);
+        assert!(!neg.probing);
+        assert_eq!(neg.request_intents(), BASE_INTENT);
+        neg.on_ready();
+        let w = neg.warning().unwrap();
+        assert!(w.contains("GROUP_MEMBER_EVENT") && w.contains("INTERACTION"));
+
+        // 基础 intent 本身被拒 -> 返回 false 交由致命错误处理
+        let mut neg = IntentNegotiation::new(0);
+        assert!(!neg.on_rejected(0));
+    }
+
+    #[test]
+    fn parses_interaction_events_for_buttons_menus_and_feedback() {
+        let group_btn = json!({
+            "id": "INTERACTION_CREATE:IID_1",
+            "type": 11,
+            "scene": "group",
+            "chat_type": 1,
+            "group_openid": "GROUP_OPENID_1",
+            "group_member_openid": "MEMBER_1",
+            "data": {
+                "type": 11,
+                "resolved": {
+                    "button_data": "approve_task",
+                    "button_id": "btn_ok",
+                    "message_id": "MSG_G1"
+                }
+            }
+        });
+        let p = parse_qq_interaction_event("qq-main", &group_btn).unwrap();
+        assert_eq!(p.id, "IID_1");
+        assert_eq!(p.interaction_type, 11);
+        assert_eq!(p.scene, "group");
+        assert!(p.needs_ack);
+        let msg = p.message.unwrap();
+        assert_eq!(msg.kind, QqChatKind::Group);
+        assert_eq!(msg.message.chat_id, "GROUP_OPENID_1");
+        assert_eq!(msg.message.chat_type, ChatType::Group);
+        assert_eq!(msg.message.user_id, "MEMBER_1");
+        assert_eq!(msg.message.message_id, "IID_1");
+        assert_eq!(msg.message.reply_to_message_id.as_deref(), Some("IID_1"));
+        assert!(msg.message.mentioned_bot);
+        assert!(msg.message.text.contains("[按钮回调]"));
+        assert!(msg.message.text.contains("approve_task"));
+        assert!(msg.message.text.contains("button_id=btn_ok"));
+        assert_eq!(msg.dedup_key, "interaction:IID_1");
+
+        let c2c_menu = json!({
+            "id": "IID_2",
+            "type": 12,
+            "scene": "c2c",
+            "chat_type": 2,
+            "user_openid": "USER_OPENID_1",
+            "resolved": { "feature_id": "FEATURE_9" }
+        });
+        let p = parse_qq_interaction_event("qq-main", &c2c_menu).unwrap();
+        assert!(p.needs_ack);
+        let msg = p.message.unwrap();
+        assert_eq!(msg.kind, QqChatKind::C2c);
+        assert_eq!(msg.message.chat_id, "USER_OPENID_1");
+        assert_eq!(msg.message.chat_type, ChatType::Dm);
+        assert_eq!(msg.message.text, "[快捷菜单] FEATURE_9");
+
+        let feedback = json!({
+            "id": "IID_3",
+            "type": 13,
+            "scene": "c2c",
+            "user_openid": "USER_OPENID_1",
+            "data": { "resolved": { "feedback_opt": "LIKE", "checked": 1 } }
+        });
+        let p = parse_qq_interaction_event("qq-main", &feedback).unwrap();
+        assert_eq!(p.interaction_type, 13);
+        assert!(!p.needs_ack);
+        assert!(p.message.is_none());
+        assert_eq!(p.resolved["feedback_opt"], json!("LIKE"));
+
+        assert!(parse_qq_interaction_event("qq-main", &json!({"type": 11})).is_none());
     }
 }

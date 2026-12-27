@@ -10,7 +10,7 @@ Blora Agent 内置纯 Rust 实现的 IM 渠道框架（`crates/blora-server/src/
 | 飞书 / Lark | `feishu` | WebSocket 长连接（`pbbp2`） | 不需要 | 扫码一键建应用或手填 App 凭证、流式编辑回复、Markdown post、卡片按钮审批、话题回复 |
 | 企业微信 AI Bot | `wecom` | 官方 WebSocket（WSS）长连接 | 不需要 | `bot_id`/`secret` 订阅、Markdown 回复、被动回复优先 + 主动发送降级、限流保护 |
 | iMessage | `bluebubbles` | BlueBubbles Server REST + 自动注册 webhook | BlueBubbles 所在 Mac 需能访问回调地址（本机回环即可，跨机用局域网/Tailscale 地址） | 自动注册与退出注销 webhook、气泡拆段、配对审批、可选 typing/已读回执 |
-| QQ 机器人（官方开放平台） | `qq` | 官方 WebSocket 网关长连接（intent `1<<25`）+ 官方 OpenAPI REST | 不需要公网回调，但 QQ 后台需配置服务器公网出口 IP 白名单 | QQ 群聊 @机器人（`GROUP_AT_MESSAGE_CREATE`）、QQ 单聊私聊（`C2C_MESSAGE_CREATE`）、AppID/AppSecret 换取 `access_token` 并自动刷新、沙箱开关、单聊“输入中”状态 |
+| QQ 机器人（官方开放平台） | `qq` | 官方 WebSocket 网关长连接（基础 intent `1<<25`，默认探测 `1<<24`/`1<<26` 扩展事件并在无权限时自动降级）+ 官方 OpenAPI REST | 不需要公网回调，但 QQ 后台需配置服务器公网出口 IP 白名单 | QQ 群聊 @机器人（`GROUP_AT_MESSAGE_CREATE`）、QQ 单聊私聊（`C2C_MESSAGE_CREATE`）、群成员变动/入群申请事件、消息按钮/快捷菜单互动回调、AppID/AppSecret 换取 `access_token` 并自动刷新、沙箱开关、单聊“输入中”状态 |
 
 ## 核心行为
 
@@ -68,7 +68,7 @@ Blora Agent 内置纯 Rust 实现的 IM 渠道框架（`crates/blora-server/src/
 | 飞书 | `BLORA_FEISHU_APP_ID`、`BLORA_FEISHU_APP_SECRET`、`BLORA_FEISHU_DOMAIN`（`feishu`/`lark`） |
 | 企业微信 | `BLORA_WECOM_BOT_ID`、`BLORA_WECOM_SECRET` |
 | BlueBubbles | `BLORA_BLUEBUBBLES_SERVER_URL`、`BLORA_BLUEBUBBLES_PASSWORD` |
-| QQ | `BLORA_QQ_APP_ID`、`BLORA_QQ_APP_SECRET`、`BLORA_QQ_BASE_URL`（通常无需改）、`BLORA_QQ_TOKEN_URL`（可选，单独覆盖凭证接口地址） |
+| QQ | `BLORA_QQ_APP_ID`、`BLORA_QQ_APP_SECRET`、`BLORA_QQ_BASE_URL`（通常无需改）、`BLORA_QQ_TOKEN_URL`（可选，单独覆盖凭证接口地址）、`BLORA_QQ_EXTRA_INTENTS`（可选，默认 `group_member,interaction`；设 `none` 关闭扩展事件探测） |
 
 ## 使用入口
 
@@ -232,14 +232,17 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
    - **正式 vs 沙箱**：正式环境 OpenAPI 基础地址为 `https://api.bot.qq.com`（WSS 接入点由 `GET /gateway` 动态返回，默认 `wss://api.bot.qq.com/websocket/`）。开启「沙箱环境」（`domain: "sandbox"`）后改用官方沙箱接口与网关 `https://sandbox.api.sgroup.qq.com`；若机器人未提交上线审核已下架，正式网关可能返回 `4914`，需先在沙箱联调或完成上线审核。
 2. **凭证与连接**：
    - 启动时向**固定凭证接口** `https://bots.qq.com/app/getAppAccessToken`（`{"appId", "clientSecret"}`，**正式与沙箱环境共用此地址**，不能用沙箱域名请求凭证，否则会报 `HTTP 404 code=11001 不支持的调用`）换取 `access_token` 并缓存（兼容 `expires_in` 为字符串或数字），REST 请求携带 `Authorization: QQBot <token>`。只有业务接口（`/gateway`、`/v2/...`）区分正式 `https://api.bot.qq.com` 与沙箱 `https://sandbox.api.sgroup.qq.com`。一般无需设置 `baseUrl`；仅当自定义 `baseUrl` 指向测试服务时默认连带使用 `{baseUrl}/app/getAppAccessToken`，也可用环境变量 `BLORA_QQ_TOKEN_URL` 单独指定凭证地址。
-   - WebSocket 先收 `op=10` Hello，发送 `op=2` Identify（`token: "QQBot <access_token>"`，`intents: 33554432` 即 `1 << 25` `GROUP_AND_C2C_EVENT`）。**默认只订阅这一个 intent**，避免订阅未开通的频道/全量消息 intent 触发 `4014` 连群聊也收不到。支持心跳 `op=1`/`op=11`、`op=6` Resume 断线补发、`op=7` 网关要求重连，以及 `op=9` 会话失效自动重登。
+   - WebSocket 先收 `op=10` Hello，发送 `op=2` Identify（`token: "QQBot <access_token>"`）。基础订阅始终包含 `1 << 25` `GROUP_AND_C2C_EVENT`（群聊 @ 与 C2C 单聊），并默认同时探测 `1 << 24` `GROUP_MEMBER_EVENT`（群成员加入/退出、入群申请）与 `1 << 26` `INTERACTION`（消息按钮/快捷菜单互动）；可用环境变量 `BLORA_QQ_EXTRA_INTENTS` 调整（`group_member`、`interaction`，或 `none` 关闭扩展探测）。若平台因未开通对应事件权限返回关闭码 `4014`，适配器会自动缩窄/逐位探测 intent 并回退到 `1 << 25` 基础订阅继续运行，同时在日志与渠道状态 `lastError` 中提示申请权限；**未申请也能正常使用群聊与单聊基础能力**。权限申请通过后重启渠道（或重启服务）即自动启用扩展事件，无需改代码。支持心跳 `op=1`/`op=11`、`op=6` Resume 断线补发、`op=7` 网关要求重连，以及 `op=9` 会话失效自动重登。
    - 收到 `40011027`（AccessToken 无效/过期）或 HTTP 401 时自动作废缓存重新换取 `access_token`，并**用完全相同的 `msg_id` 与 `msg_seq` 幂等重试一次**。
 3. **群聊与私聊权限策略**：
    - **群聊**：只响应 `GROUP_AT_MESSAGE_CREATE`（用户在群里 @ 机器人），`mentioned_bot` 恒为 `true`；明确忽略 `GROUP_MESSAGE_CREATE`（全量群消息）避免误处理非 @ 消息。`groupPolicy` 默认 `disabled`，群聊使用请设为 **`mention`**（@ 即可对话，也可配 `groupAllowedIds` 限定 `group_openid`）。
    - **QQ 单聊（C2C）**：响应 `C2C_MESSAGE_CREATE`，走标准 `dmPolicy`（默认 `pairing`，陌生人收到 8 位配对码，管理员用 `blora channels pairing approve` 或 Web/TUI 批准）。会话运行模式为 `Mode::Agent`。
    - **ID 说明**：QQ 官方 OpenAPI 返回的是 OpenID 而不是 QQ 号——群 ID 是 `group_openid`（32 位左右的字符串），发言人在群内标识是 `member_openid`，私聊用户标识是 `user_openid`，白名单与群白名单均填对应 OpenID。群内会话按 `(group_openid, member_openid)` 隔离成员上下文。
    - 消息去重按 `id` + `message_scene.ext` 中的 `msg_idx` 去重，并自动过滤机器人自己（`author.bot = true`）与「戳一戳」（`message_type = 104`）消息。
-   - **群资料与群状态事件**：群聊首次收到消息时调用 `GET /v2/groups/{group_openid}/info`（缓存 10 分钟）取 `group_name` 与 `group_member_num`，连同发送者 `author.member_role`（`member`/`admin`/`owner`）写入 `<im-meta>` 与会话 IM 上下文。网关在 `1<<25` 下推送的 `GROUP_ADD_ROBOT` / `GROUP_DEL_ROBOT`、`GROUP_BOT_RECV_SCOPE_CHANGE`、`GROUP_BOT_PROACTIVE_MSG_CHANGE`、`GROUP_BOT_PERMISSION_CHANGE`、`GROUP_MEMBER_ROLE_CHANGE`、`FRIEND_ADD` / `FRIEND_DEL`（含 `scene` / `scene_param`）、`C2C_MSG_RECEIVE` / `C2C_MSG_REJECT`、`SUBSCRIBE_MESSAGE_STATUS` 会按结构化字段记录日志（旧事件 `GROUP_MSG_RECEIVE` / `GROUP_MSG_REJECT` 官方已下线并合并到 `GROUP_BOT_RECV_SCOPE_CHANGE`）。
+   - **群资料与群状态事件**：群聊首次收到消息时调用 `GET /v2/groups/{group_openid}/info`（缓存 10 分钟）取 `group_name` 与 `group_member_num`，连同发送者 `author.member_role`（`member`/`admin`/`owner`）写入 `<im-meta>` 与会话 IM 上下文。网关在 `1<<25` 下推送的 `GROUP_ADD_ROBOT` / `GROUP_DEL_ROBOT`、`GROUP_BOT_RECV_SCOPE_CHANGE`、`GROUP_BOT_PROACTIVE_MSG_CHANGE`、`GROUP_BOT_PERMISSION_CHANGE`、`GROUP_MEMBER_ROLE_CHANGE`、`FRIEND_ADD` / `FRIEND_DEL`（含 `scene` / `scene_param`）、`C2C_MSG_RECEIVE` / `C2C_MSG_REJECT`、`SUBSCRIBE_MESSAGE_STATUS` 会按结构化字段记录日志（旧事件 `GROUP_MSG_RECEIVE` / `GROUP_MSG_REJECT` 官方已下线并合并到 `GROUP_BOT_RECV_SCOPE_CHANGE`）；机器人进出群与群成员变动会清空该群资料缓存，下条消息重新拉取最新群名与成员数。
+   - **扩展事件（`1<<24` / `1<<26`，未开通自动降级）**：
+     - `1<<24` `GROUP_MEMBER_EVENT`：`GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` 记录结构化日志（`group_openid`、`member_openid`、`user_openid`、`timestamp` 等）并使群资料缓存失效；`GROUP_JOIN_REQUEST` 记录 `join_request_id`、申请人、来源、验证信息、风险提示与自动审批策略 ID（仅记录日志，不自动审批；官方要求机器人是群管理员才能收到）。
+     - `1<<26` `INTERACTION`：收到 `INTERACTION_CREATE` 后，`type=11`（消息按钮回调）与 `type=12`（单聊快捷菜单）会立即调用 `PUT /interactions/{interaction_id}`（`{"code":0}`）回应，避免客户端一直 loading，并转换为入站消息交给 Agent（群聊场景 `chat_id=group_openid`、`user_id=group_member_openid`，私聊场景 `chat_id/user_id=user_openid`，`message_id` 与被动回复锚点为互动事件 ID，可直接被动回复）；`type=13` 消息反馈、`14` 清空会话、`15` 故事集、`16` 切换模型、`18/19` 授权等仅记录结构化日志，无需回应。同一 `interaction_id` 只回应一次。
 4. **回复方式与官方限制**：
    - **发消息地址**：群聊 `POST /v2/groups/{group_openid}/messages`，私聊 `POST /v2/users/{user_openid}/messages`；使用纯文本 `msg_type: 0`（不依赖 Markdown 模板审核权限），单条按段落切分（单段 ≤1600 字，避免触发 `40054007` 超长限制）。
    - **被动回复优先**：携带用户消息 `msg_id` 并自动递增 `msg_seq`（官方限制：单聊每条消息 60 分钟内最多被动回复 4 次、群聊默认 5 次，本框架保留 1 次余量给后续交互）。当遇到 `msg_id` 过期/无效/被动回复次数耗尽（`40034005`、`304103`、`40034128`、`40034024` 等），或长任务跑完后 `msg_seq` 已用满，**自动去掉 `msg_id` 转为官方主动消息发送兜底**。
@@ -249,7 +252,7 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
 5. **常见报错排查**：
    - `code=100016`（获取凭证失败）：AppID 或 AppSecret 填错，或复制时带了空格/换行。
    - `code=100007` / `10004`：AppID 无效或机器人已被封禁/删除。
-   - WS 关闭码 `4013` / `4014`：机器人未开通群聊/单聊事件权限（Blora 会停止自动重连并在状态里给出中文指引）。
+   - WS 关闭码 `4013` / `4014`：基础群聊/单聊事件权限未开通（若仅扩展 intent `1<<24`/`1<<26` 被拒，Blora 会自动降级到 `1<<25` 并继续运行，只在日志与渠道状态 `lastError` 中提示到 q.qq.com 申请；只有基础 intent 也被拒绝时才停止自动重连并给出中文指引）。
    - WS 关闭码 `4914` / `4915`：机器人已下架仅沙箱可用（勾选沙箱环境）/ 已被封禁（去 q.qq.com 查看处罚）。
    - 频道场景兼容：代码也能解析 `AT_MESSAGE_CREATE` / `DIRECT_MESSAGE_CREATE` 并回复到 `/channels/{channel_id}/messages`，但默认不订阅频道 intent；需要时可自行扩展 intents。
 
@@ -264,4 +267,4 @@ cargo test -p blora-cli --bin blora channels
 cargo test -p blora-tui --lib channels
 ```
 
-覆盖内容包括：QQ 官方 WSS Identify/心跳/重连意图、token 刷新幂等重试与 `msg_seq` 递增、过期主动兜底、QQ 配对→审批→Agent 写文件与群聊 @ 全链路 E2E、0600 权限与脱敏、配对限流/锁定/撤销、工具审批闭环端到端（未授权配对 → 创建 `Mode::Agent` 会话 → `write_file` 审批挂起 → `/approve` 放行写文件 → `/status`、`/new`、停止注销 webhook）、HTTP Bearer 鉴权与 webhook HMAC/1MB 限长、微信 `context_token` 失效回退与扫码状态机、飞书 protobuf 帧与卡片同步 ACK/回复降级/扫码建应用、企微订阅握手与被动回复 `req_id` 关联。
+覆盖内容包括：QQ 官方 WSS Identify/心跳/重连意图、扩展 intent 4014 自动降级与互动回调应答、token 刷新幂等重试与 `msg_seq` 递增、过期主动兜底、QQ 配对→审批→Agent 写文件与群聊 @ 全链路 E2E、0600 权限与脱敏、配对限流/锁定/撤销、工具审批闭环端到端（未授权配对 → 创建 `Mode::Agent` 会话 → `write_file` 审批挂起 → `/approve` 放行写文件 → `/status`、`/new`、停止注销 webhook）、HTTP Bearer 鉴权与 webhook HMAC/1MB 限长、微信 `context_token` 失效回退与扫码状态机、飞书 protobuf 帧与卡片同步 ACK/回复降级/扫码建应用、企微订阅握手与被动回复 `req_id` 关联。
