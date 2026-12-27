@@ -7,7 +7,7 @@ use clap::Subcommand;
 
 use blora_github::{
     AgentDriver, AgentRequest, AgentResponse, AuthConfig, CommandRepo, Config, DEFAULT_MENTIONS,
-    GithubApi, Status, TokenCache, UreqHttp, WorkflowOptions, execute, install_instructions,
+    GithubApi, Status, TokenCache, UreqHttp, WorkflowOptions, execute, install_instructions_for,
     install_workflow,
 };
 use blora_runtime::{CancelToken, PermissionMode, RunOptions, Runtime, RuntimeConfig};
@@ -50,6 +50,10 @@ pub(crate) enum GithubCommands {
         /// GitHub App private-key secret name written into the workflow.
         #[arg(long)]
         app_private_key_secret: Option<String>,
+        /// Authenticate to CrewRouter model gateway with GitHub Actions OIDC
+        /// instead of BLORA_API_KEY, using the given CrewRouter base URL.
+        #[arg(long, value_name = "URL")]
+        crewrouter_oidc: Option<String>,
     },
     /// Handle one GitHub event. Used by the GitHub Action.
     Run {
@@ -89,6 +93,7 @@ pub(super) fn dispatch(
             use_github_token,
             app_id,
             app_private_key_secret,
+            crewrouter_oidc,
         } => {
             let workspace = workspace.unwrap_or(std::env::current_dir()?);
             install(
@@ -104,6 +109,7 @@ pub(super) fn dispatch(
                 use_github_token,
                 app_id,
                 app_private_key_secret,
+                crewrouter_oidc,
             )
         }
         GithubCommands::Run {
@@ -130,8 +136,15 @@ pub fn install(
     use_github_token: bool,
     app_id: Option<String>,
     app_private_key_secret: Option<String>,
+    crewrouter_oidc: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     crate::startup::parse_permission(&permission)?;
+    let crewrouter_oidc_base = match crewrouter_oidc {
+        Some(url) if !url.trim().is_empty() => {
+            blora_crewrouter::normalize_base_url(url.trim()).map_err(|err| err.to_string())?
+        }
+        _ => String::new(),
+    };
     let opts = WorkflowOptions {
         provider: provider.unwrap_or_default(),
         model: model.unwrap_or_default(),
@@ -144,9 +157,10 @@ pub fn install(
         use_github_token,
         app_id: app_id.unwrap_or_default(),
         app_private_key_secret: app_private_key_secret.unwrap_or_default(),
+        crewrouter_oidc_base,
     };
     let path = install_workflow(workspace, &opts, force)?;
-    println!("{}", install_instructions(&path));
+    println!("{}", install_instructions_for(&opts, &path));
     Ok(())
 }
 
@@ -201,6 +215,10 @@ pub fn run(
     config.permission = permission;
     config.provider = env_nonempty("BLORA_PROVIDER").unwrap_or_default();
     config.model = env_nonempty("BLORA_MODEL").unwrap_or_default();
+    config.crewrouter_oidc_base = env_nonempty("BLORA_CREWROUTER_OIDC_BASE").unwrap_or_default();
+    if !config.crewrouter_oidc_base.is_empty() && config.provider.is_empty() {
+        config.provider = "crewrouter".into();
+    }
     config.max_turns = max_turns;
     config.dry_run = dry_run;
     config.attachment_dir = attachment_dir;

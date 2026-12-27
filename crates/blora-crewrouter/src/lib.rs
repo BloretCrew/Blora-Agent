@@ -22,10 +22,17 @@ pub use device_oauth::{
     poll_device_code, poll_until_authorized, refresh_oauth, request_device_code,
     request_device_code_with_scope, scope_for,
 };
+mod github_actions_oidc;
+pub use github_actions_oidc::{
+    GITHUB_ACTIONS_OIDC_CLIENT_ID, connect_github_actions_oidc, exchange_github_actions_oidc,
+    exchange_github_actions_oidc_with, is_github_actions_oidc, request_github_oidc_assertion,
+    save_oidc_connection_at,
+};
 mod oauth_refresh;
 use oauth_refresh::{DEFAULT_REFRESH_SKEW_SECS, ensure_fresh_at};
 pub use oauth_refresh::{
-    ensure_fresh, ensure_fresh_until, refresh_connection_if_stale, refresh_connection_if_stale_at,
+    ensure_fresh, ensure_fresh_until, refresh_connection_forced, refresh_connection_forced_at,
+    refresh_connection_if_stale, refresh_connection_if_stale_at,
 };
 
 const MAX_BODY: usize = 2 * 1024 * 1024;

@@ -18,6 +18,20 @@ blora github install
 2. 在仓库的 Actions secrets 里添加 `BLORA_API_KEY`
 3. 用有写权限的账号评论，例如 `/blora 总结这个问题` 或 `@blora 修好登录失败`
 
+使用 CrewRouter 时，可以让 GitHub Actions 通过 OIDC 直接换取短期模型 token，而不把 `BLORA_API_KEY` 放进仓库 Secrets：
+
+```bash
+blora github install --crewrouter-oidc https://你的CrewRouter地址
+```
+
+这个模式生成的 `.github/workflows/blora.yml` 会：
+- 在 `jobs.blora.permissions` 加上 `id-token: write`（同时保留 `contents` / `issues` / `pull-requests` 的写权限），并写入 `BLORA_PROVIDER: "crewrouter"` 和 `BLORA_CREWROUTER_OIDC_BASE`。
+- 不写入 `BLORA_API_KEY`。Blora 先确认评论者有仓库写权限（`write` / `admin`），再向 `<CrewRouter地址>/oauth/github-actions` 换取 `crh_` token；运行中在 token 临近过期或收到 401 时会自动重新换取，因此 10 分钟有效期不影响长任务。模型留空时默认使用 CrewRouter 的 Key 模型队列（`auto`）。
+
+服务端 CrewRouter 必须开启 `githubActionsOidc`（`eventName` 设为 `issue_comment`，或用 `eventNames` 包含 `issue_comment`），并在 `repositories` / `refs` / `workflows` / `subjects` 精确配置本仓库和默认分支对应的 claim 值。`refs` 和 `sub` 对应的是默认分支（如 `refs/heads/main`、`repo:owner/repo:ref:refs/heads/main`），`workflows` 要包含 `@refs/heads/main` 后缀。具体配置格式见 CrewRouter 仓库 `docs/github-actions-oidc.md`。
+
+注意：CrewRouter OIDC 不支持 `pull_request` / `pull_request_target` 和 `pull_request_review_comment` 事件。请从 Issue 或 Pull Request 的 **Conversation** 评论区触发（在那里评论 PR 也是 `issue_comment` 事件），不要在 Files 页对单行代码评论触发。
+
 也可以指定供应商：
 
 ```bash
@@ -130,6 +144,7 @@ Action 会按 runner 平台下载 Release 归档：Linux/macOS 使用 `.tar.gz`�
 - `jti` 防重放、仓库级限流和 installation token 缓存目前只保存在单个 `blora-server` 进程内；多实例部署前需要接入共享存储。仓库级并发锁和持久化运行 claim 仍未实现，同一 Issue 的并发运行仍可能竞争创建 PR。
 - `GITHUB_TOKEN` 通常推不回 fork。需要改 fork 上的 PR 时，换成对那个 fork 有写权限的 token。
 - 不会把改动推送到仓库的默认分支。
+- `--crewrouter-oidc` 模式下，Pull Request 的 Files 行内评论（`pull_request_review_comment`）会因 CrewRouter 的 OIDC 事件策略拒绝签发 token 而失败并回复原因；请在 Conversation 页评论。
 - 图片附件会保存成文件。当前模型输入看不到像素，`read_file` 只描述类型和尺寸。
 - `yolo`/`bypassPermissions` 会跳过确认，包括危险命令。CI 默认使用 `auto`，不要在没有独立隔离时改用 `yolo`。
 - Release 需要包含对应平台资产和 `SHA256SUMS.txt`；如果历史 Release 没有校验文件，需要在 Action 输入中显式提供 `checksum`。
