@@ -22,7 +22,7 @@ function runBin(binPath, args, env = {}) {
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += String(chunk); });
     child.stderr.on("data", (chunk) => { stderr += String(chunk); });
-    child.on("exit", (code, signal) => {
+    child.on("close", (code, signal) => {
       resolve({ code, signal, stdout, stderr, output: stdout + stderr });
     });
   });

@@ -200,12 +200,16 @@ async function startBackgroundConnector({
     });
 
     const deadline = Date.now() + 5000;
+    let sawPidFile = false;
     while (Date.now() < deadline) {
       if (spawnError) {
         err(`后台启动连接器失败: ${spawnError.message}`);
         return 1;
       }
       const pidInfo = await readPidFile(pidPath).catch(() => null);
+      if (pidInfo && pidInfo.pid === child.pid) {
+        sawPidFile = true;
+      }
       if (pidInfo && pidInfo.pid === child.pid && isProcessAlive(child.pid)) {
         child.unref?.();
         out(`连接器已在后台启动 (pid=${child.pid}, log=${logPath})`);
@@ -213,6 +217,18 @@ async function startBackgroundConnector({
       }
       if (exited) {
         const tail = readLogTail(logPath);
+        // The worker writes its PID file before entering the connect loop; if it
+        // already reached the loop and exited (e.g. immediate WS 1008 token
+        // revocation), the background launch itself succeeded.
+        let reachedLoop = sawPidFile;
+        try {
+          reachedLoop = reachedLoop || readFileSync(logPath, "utf8").includes("已附着本机 Daemon，正在连接 CrewRouter");
+        } catch {}
+        if (reachedLoop) {
+          child.unref?.();
+          out(`连接器已在后台启动 (pid=${child.pid}, log=${logPath})`);
+          return 0;
+        }
         if (tail) {
           err(tail);
         } else {

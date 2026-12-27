@@ -135,7 +135,9 @@ def summarize(log_paths, stall_notes):
                 target = s
             if s.startswith("test result: FAILED"):
                 failures_by_bin.append(f"{target} => {s}")
-        for name in re.findall(r"^test (\S+) \.\.\. FAILED\b", text, re.M):
+        names_here = re.findall(r"^---- (\S+) stdout ----", text, re.M)
+        names_here += re.findall(r"test (\S+) \.\.\. FAILED\b", text)
+        for name in names_here:
             if name not in failed_names:
                 failed_names.append(name)
         for name in failed_names:
