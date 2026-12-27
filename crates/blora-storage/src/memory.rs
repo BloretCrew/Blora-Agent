@@ -916,6 +916,12 @@ impl RuntimeStore for InMemoryStore {
     fn set_tui_permission_mode(&self, mode: &str) -> Result<()> {
         self.inner.set_tui_permission_mode(mode)
     }
+    fn tui_text_value(&self, key: &str) -> Result<Option<String>> {
+        self.inner.tui_text_value(key)
+    }
+    fn set_tui_text_value(&self, key: &str, value: &str) -> Result<()> {
+        self.inner.set_tui_text_value(key, value)
+    }
     fn tui_workspace_default(&self, workspace: &str) -> Result<Option<WorkspaceDefault>> {
         self.inner.tui_workspace_default(workspace)
     }

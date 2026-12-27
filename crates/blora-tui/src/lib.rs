@@ -1386,14 +1386,19 @@ fn run_main(
                                     if view::is_empty_session(projection, sessions.get(index)) {
                                         status = "当前已是新对话".to_owned();
                                     } else {
-                                        session_lifecycle::create_new_session(
-                                            runtime,
-                                            picker_backend,
-                                            &active_workspace,
-                                            &mut sessions,
-                                            &mut index,
-                                            &mut status,
-                                        );
+                                        if let Some(next_permission) =
+                                            session_lifecycle::create_new_session(
+                                                runtime,
+                                                picker_backend,
+                                                &active_workspace,
+                                                &mut sessions,
+                                                &mut index,
+                                                &mut status,
+                                            )
+                                        {
+                                            permission_mode = next_permission;
+                                            confirmed_permission = next_permission;
+                                        }
                                     }
                                 }
                                 main_keyboard::GlobalShortcut::OpenSlashMenu => {

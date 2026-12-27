@@ -17,7 +17,9 @@ mod workflows;
 
 pub use approvals::ApprovalRecord;
 pub use memory::InMemoryStore;
-pub use preferences::{ShadowEvaluationRecord, ShadowEvaluationSummary, WorkspaceDefault};
+pub use preferences::{
+    NewSessionDefaults, ShadowEvaluationRecord, ShadowEvaluationSummary, WorkspaceDefault,
+};
 pub use search::{SearchMatch, SearchPage};
 pub use sqlite::AgentMessageMetrics;
 pub use sqlite::InboxItem;

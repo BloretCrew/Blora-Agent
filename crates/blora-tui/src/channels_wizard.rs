@@ -3084,8 +3084,9 @@ mod tests {
 
     #[test]
     fn settings_page_count_and_tab_labels_include_channels() {
-        assert_eq!(crate::settings::SETTINGS_PAGE_COUNT, 7);
+        assert_eq!(crate::settings::SETTINGS_PAGE_COUNT, 8);
         assert_eq!(crate::settings::CHANNELS_SETTINGS_PAGE, 6);
+        assert_eq!(crate::settings::NEW_SESSION_PAGE, 7);
         let settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
         let text = render_channels(&settings, 0);
         assert!(text.contains("渠道"));

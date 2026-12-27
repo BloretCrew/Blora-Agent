@@ -1388,10 +1388,14 @@
           : (side ? '侧边对话' : undefined);
         let workspace = body?.workspace ? String(body.workspace) : '';
         if (!workspace && body?.workspaceId) workspace = await resolveWorkspace(body.workspaceId);
-        const mode = body?.mode || 'code';
+        const explicitMode = body?.mode ? String(body.mode) : undefined;
         const result = await nativeJson('/api/sessions', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...(title ? { title } : {}), ...(workspace ? { workspace } : {}), mode }),
+          body: JSON.stringify({
+            ...(title ? { title } : {}),
+            ...(workspace ? { workspace } : {}),
+            ...(explicitMode ? { mode: explicitMode } : {}),
+          }),
         });
         if (!result.response.ok) return jsonResponse(result.data, result.response.status);
         const session = result.data;
@@ -1403,8 +1407,8 @@
           sessionId: session.id,
           workspaceId,
           workspace: session.workspace_path,
-          agentMode: session.mode || mode,
-          mode: session.mode || mode,
+          agentMode: session.mode || explicitMode || 'code',
+          mode: session.mode || explicitMode || 'code',
           title: session.title || '',
           ...(side && body?.parentThreadId ? { parentThreadId: body.parentThreadId } : {}),
           lastSequence: Number(session.last_sequence || 0),

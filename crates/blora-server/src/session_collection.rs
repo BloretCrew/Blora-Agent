@@ -19,6 +19,12 @@ pub(crate) struct CreateBody {
     pub(crate) title: Option<String>,
     pub(crate) workspace: Option<String>,
     pub(crate) mode: Option<String>,
+    #[serde(default)]
+    pub(crate) provider: Option<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) permission_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -207,22 +213,86 @@ pub(super) async fn create_session(
     let workspace = workbench::bounded_path(&state, body.workspace.as_deref().unwrap_or("."))?
         .display()
         .to_string();
-    let mode = body
+    let new_session_defaults = state
+        .runtime
+        .new_session_defaults()
+        .map_err(ApiError::from)?;
+    let mode = match body
         .mode
         .as_deref()
-        .map(Mode::parse)
-        .transpose()
-        .map_err(ApiError::from)?
-        .unwrap_or(Mode::Code);
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        Some(m) => Mode::parse(m).map_err(ApiError::from)?,
+        None if !new_session_defaults.mode.trim().is_empty() => {
+            Mode::parse(new_session_defaults.mode.trim()).map_err(ApiError::from)?
+        }
+        None => Mode::Code,
+    };
     let id = state
         .runtime
         .create_session(CreateSession {
             title: body.title,
-            workspace_path: workspace,
+            workspace_path: workspace.clone(),
             mode,
             parent_session_id: None,
         })
         .map_err(ApiError::from)?;
+    // Apply per-session model routing from explicit body fields or new-conversation defaults.
+    let route = match (
+        body.provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty()),
+        body.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty()),
+    ) {
+        (Some(provider), Some(model)) => Some((provider.to_owned(), model.to_owned())),
+        _ if !new_session_defaults.model.trim().is_empty()
+            && !new_session_defaults.provider.trim().is_empty() =>
+        {
+            Some((
+                new_session_defaults.provider.trim().to_owned(),
+                new_session_defaults.model.trim().to_owned(),
+            ))
+        }
+        _ => state
+            .runtime
+            .tui_workspace_default(&workspace)
+            .ok()
+            .flatten()
+            .map(|d| (d.provider, d.model)),
+    };
+    if let Some((provider, model)) = route {
+        state
+            .runtime
+            .set_session_routing(&id, provider, model)
+            .map_err(ApiError::from)?;
+    }
+    let permission_text = body
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let stored = new_session_defaults.permission_mode.trim();
+            if stored.is_empty() {
+                None
+            } else {
+                Some(stored.to_owned())
+            }
+        });
+    if let Some(text) = permission_text {
+        let mode = blora_runtime::PermissionMode::parse(&text)
+            .ok_or_else(|| ApiError(format!("unknown permission_mode: {text}")))?;
+        state
+            .runtime
+            .set_permission_mode(&id, mode, "user")
+            .map_err(ApiError::from)?;
+    }
     if let Some(user) = user {
         state
             .runtime
@@ -230,4 +300,94 @@ pub(super) async fn create_session(
             .map_err(ApiError::from)?;
     }
     to_json(&state, &id).map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    fn test_state() -> AppState {
+        let runtime = Arc::new(blora_runtime::Runtime::from_store(
+            Arc::new(blora_storage::SqliteStore::open_in_memory().unwrap()),
+            blora_runtime::RuntimeConfig::legacy(),
+        ));
+        AppState {
+            runtime,
+            workspace: std::env::current_dir().unwrap(),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            require_auth: false,
+            passport: None,
+            device_attempts: Arc::new(Mutex::new(HashMap::new())),
+            passport_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            run_admission: Arc::new(Mutex::new(())),
+            shutdown: None,
+            control_token: None,
+            daemon_mode: false,
+            desktop_tickets: Arc::default(),
+            desktop_sessions: Arc::default(),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance_file: None,
+            connector: crate::connector::ConnectorManager::from_env(false),
+            network: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_session_applies_new_session_defaults() {
+        let state = test_state();
+        state
+            .runtime
+            .save_new_session_defaults(&blora_storage::NewSessionDefaults {
+                mode: "work".to_owned(),
+                permission_mode: "acceptEdits".to_owned(),
+                provider: "crewrouter".to_owned(),
+                model: "gpt-5".to_owned(),
+            })
+            .unwrap();
+
+        let created = create_session(
+            State(state.clone()),
+            HttpHeaderMap::new(),
+            Json(CreateBody {
+                title: None,
+                workspace: None,
+                mode: None,
+                provider: None,
+                model: None,
+                permission_mode: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(created.provider.as_deref(), Some("crewrouter"));
+        assert_eq!(created.model.as_deref(), Some("gpt-5"));
+        assert_eq!(created.mode, "work");
+        assert_eq!(created.permission_mode.as_deref(), Some("acceptEdits"));
+
+        // Explicit fields override defaults.
+        let explicit = create_session(
+            State(state.clone()),
+            HttpHeaderMap::new(),
+            Json(CreateBody {
+                title: None,
+                workspace: None,
+                mode: Some("agent".to_owned()),
+                provider: Some("openai".to_owned()),
+                model: Some("gpt-4o".to_owned()),
+                permission_mode: Some("plan".to_owned()),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(explicit.provider.as_deref(), Some("openai"));
+        assert_eq!(explicit.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(explicit.mode, "agent");
+        assert_eq!(explicit.permission_mode.as_deref(), Some("plan"));
+    }
 }

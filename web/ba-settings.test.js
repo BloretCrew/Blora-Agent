@@ -154,6 +154,7 @@ function makeFakeDialogEnv(routes) {
   const bodyNode = { innerHTML: '' };
   const badgeNode = { textContent: '', hidden: true };
   const fieldInputs = []; // test can populate fake [data-field] inputs before save
+  const nsInputs = []; // fake [data-new-session-field] controls
 
   const root = {
     innerHTML: '',
@@ -170,6 +171,7 @@ function makeFakeDialogEnv(routes) {
     },
     querySelectorAll(sel) {
       if (sel === '[data-field]') return fieldInputs;
+      if (sel === '[data-new-session-field]') return nsInputs;
       return [];
     },
     hasAttribute() { return true; },
@@ -231,6 +233,7 @@ function makeFakeDialogEnv(routes) {
     bodyNode,
     calls,
     fieldInputs,
+    nsInputs,
     emitClick(action, extraDs = {}) {
       const ds = { action, ...extraDs };
       const btn = {
@@ -563,4 +566,121 @@ test('group authorization page renders pending/approved rows with member scope s
   // Also works when groups snapshot omitted (older controller tests)
   const fallback = mod.renderGroupAuthHtml({ items: [], notice: null, pairing: { pending: [], approved: [] } });
   assert.ok(fallback.includes('当前没有待批准的群申请'));
+});
+
+test('new-session defaults group renders in nav and body with escaped values and star spinner', () => {
+  assert.equal(mod.normalizeOpenArg('new-session'), 'new-session');
+  assert.equal(mod.normalizeOpenArg('newSession'), 'new-session');
+  assert.equal(mod.normalizeOpenArg({ section: 'new-session' }), 'new-session');
+  assert.equal(mod.normalizeOpenArg('about'), 'about');
+  assert.equal(mod.normalizeOpenArg('bogus'), 'channels');
+
+  const navAbout = mod.renderNav({ section: 'about', pairing: { pending: [] } });
+  assert.match(navAbout, /data-active="true" data-action="switch-section" data-section="about"/);
+  const nav = mod.renderNav({ section: 'new-session', pairing: { pending: [] } });
+  assert.ok(nav.includes('开启新对话时'));
+  assert.match(nav, /data-active="true" data-action="switch-section" data-section="new-session"/);
+  assert.match(nav, /data-active="false" data-action="switch-section" data-section="channels"/);
+
+  const html = mod.renderNewSessionHtml({
+    newSession: {
+      mode: 'agent',
+      permission: 'acceptEdits',
+      model: 'crewrouter::gpt-5',
+      models: [{ id: 'crewrouter::gpt-5', provider_id: 'crewrouter', model_id: 'gpt-5', provider: '<b>CR</b>', name: 'GPT-5' }],
+    },
+    notice: null,
+  });
+  assert.ok(html.includes('开启新对话时'));
+  assert.ok(html.includes('data-new-session-field="model"'));
+  assert.ok(html.includes('data-new-session-field="mode"'));
+  assert.ok(html.includes('data-new-session-field="permission"'));
+  assert.ok(html.includes('<option value="agent" selected>'));
+  assert.ok(html.includes('<option value="acceptEdits" selected>'));
+  assert.ok(html.includes('<option value="crewrouter::gpt-5" selected>'));
+  assert.ok(html.includes('&lt;b&gt;CR&lt;/b&gt;'));
+  assert.ok(!html.includes('<b>CR</b>'));
+  assert.ok(!/[⠋-⣿]/u.test(html));
+
+  const bodyHtml = mod.renderBody({ section: 'new-session', newSession: { mode: '', permission: '', model: '', models: [] }, notice: null });
+  assert.ok(bodyHtml.includes('开启新对话时'));
+});
+
+test('new-session settings section loads preferences and models, saves and resets', async () => {
+  let stored = {
+    reduce_motion: false,
+    message_roles: true,
+    onboarding_version: 0,
+    new_session_mode: 'agent',
+    new_session_permission_mode: 'acceptEdits',
+    new_session_provider: 'crewrouter',
+    new_session_model: 'gpt-5',
+  };
+  const routes = baseRoutes([
+    {
+      method: 'GET', path: '/api/tui/preferences',
+      reply: () => stored,
+    },
+    {
+      method: 'POST', path: '/api/tui/preferences',
+      reply: (body) => {
+        const provider = body.new_session_provider || '';
+        const rawModel = body.new_session_model || '';
+        stored = {
+          ...stored,
+          new_session_mode: body.new_session_mode || '',
+          new_session_permission_mode: body.new_session_permission_mode || '',
+          new_session_provider: rawModel && !provider && rawModel.includes('/') ? rawModel.split('/')[0] : provider,
+          new_session_model: rawModel.includes('/') && !provider ? rawModel.split('/').slice(1).join('/') : rawModel,
+        };
+        return stored;
+      },
+    },
+    {
+      method: 'GET', path: '/api/user/models',
+      reply: [
+        { id: 'crewrouter::gpt-5', provider_id: 'crewrouter', model_id: 'gpt-5', provider: 'CrewRouter', name: 'GPT-5' },
+        { id: 'openai::gpt-4', provider_id: 'openai', model_id: 'gpt-4', provider: 'OpenAI', name: 'GPT-4' },
+      ],
+    },
+  ]);
+  const env = makeFakeDialogEnv(routes);
+  try {
+    const fresh = loadFreshModule();
+    await fresh.open('new-session');
+    await flush(80);
+    assert.ok(env.bodyNode.innerHTML.includes('开启新对话时'));
+    assert.ok(env.bodyNode.innerHTML.includes('GPT-5'));
+    assert.ok(env.bodyNode.innerHTML.includes('<option value="agent" selected>'));
+
+    env.nsInputs.push(
+      { value: 'openai::gpt-4', getAttribute: k => (k === 'data-new-session-field' ? 'model' : null) },
+      { value: 'work', getAttribute: k => (k === 'data-new-session-field' ? 'mode' : null) },
+      { value: 'plan', getAttribute: k => (k === 'data-new-session-field' ? 'permission' : null) },
+    );
+    env.emitClick('save-new-session');
+    await flush(80);
+    const posts = env.calls.filter(c => c.method === 'POST' && c.path === '/api/tui/preferences');
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0].body, {
+      new_session_mode: 'work',
+      new_session_permission_mode: 'plan',
+      new_session_provider: 'openai',
+      new_session_model: 'gpt-4',
+    });
+    assert.ok(env.bodyNode.innerHTML.includes('已保存「开启新对话时」默认设置'));
+
+    env.emitClick('reset-new-session');
+    await flush(80);
+    const posts2 = env.calls.filter(c => c.method === 'POST' && c.path === '/api/tui/preferences');
+    assert.equal(posts2.length, 2);
+    assert.deepEqual(posts2[1].body, {
+      new_session_mode: '',
+      new_session_permission_mode: '',
+      new_session_provider: '',
+      new_session_model: '',
+    });
+  } finally {
+    env.cleanup();
+  }
 });

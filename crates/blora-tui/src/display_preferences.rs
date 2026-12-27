@@ -55,6 +55,16 @@ pub trait DisplayPreferencesBackend {
         let _ = version;
         Ok(())
     }
+    fn new_session_defaults(&self) -> Result<blora_storage::NewSessionDefaults, String> {
+        Ok(blora_storage::NewSessionDefaults::default())
+    }
+    fn save_new_session_defaults(
+        &self,
+        defaults: &blora_storage::NewSessionDefaults,
+    ) -> Result<blora_storage::NewSessionDefaults, String> {
+        let _ = defaults;
+        Ok(blora_storage::NewSessionDefaults::default())
+    }
 }
 
 impl DisplayPreferencesBackend for blora_runtime::Runtime {
@@ -134,6 +144,19 @@ impl DisplayPreferencesBackend for blora_runtime::Runtime {
     fn complete_onboarding(&self, version: u32) -> Result<(), String> {
         blora_runtime::Runtime::complete_tui_onboarding(self, version)
             .map_err(|error| error.to_string())
+    }
+
+    fn new_session_defaults(&self) -> Result<blora_storage::NewSessionDefaults, String> {
+        blora_runtime::Runtime::new_session_defaults(self).map_err(|error| error.to_string())
+    }
+
+    fn save_new_session_defaults(
+        &self,
+        defaults: &blora_storage::NewSessionDefaults,
+    ) -> Result<blora_storage::NewSessionDefaults, String> {
+        blora_runtime::Runtime::save_new_session_defaults(self, defaults)
+            .map_err(|error| error.to_string())?;
+        DisplayPreferencesBackend::new_session_defaults(self)
     }
 }
 
@@ -243,6 +266,43 @@ impl DisplayPreferencesBackend for crate::daemon_client::DaemonClient {
         self.update_tui_preferences(None, None, Some(version), None)
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    fn new_session_defaults(&self) -> Result<blora_storage::NewSessionDefaults, String> {
+        self.tui_preferences()
+            .map(|p| blora_storage::NewSessionDefaults {
+                mode: p.new_session_mode,
+                permission_mode: p.new_session_permission_mode,
+                provider: p.new_session_provider,
+                model: p.new_session_model,
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn save_new_session_defaults(
+        &self,
+        defaults: &blora_storage::NewSessionDefaults,
+    ) -> Result<blora_storage::NewSessionDefaults, String> {
+        // Model input from the TUI editor is a single string such as `crewrouter/gpt-5`.
+        let model_text = if defaults.model.trim().is_empty() {
+            String::new()
+        } else if defaults.provider.trim().is_empty() {
+            defaults.model.trim().to_owned()
+        } else {
+            format!("{}/{}", defaults.provider.trim(), defaults.model.trim())
+        };
+        self.update_new_session_defaults(
+            defaults.mode.trim(),
+            defaults.permission_mode.trim(),
+            &model_text,
+        )
+        .map(|p| blora_storage::NewSessionDefaults {
+            mode: p.new_session_mode,
+            permission_mode: p.new_session_permission_mode,
+            provider: p.new_session_provider,
+            model: p.new_session_model,
+        })
+        .map_err(|error| error.to_string())
     }
 }
 

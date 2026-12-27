@@ -174,6 +174,9 @@ async fn sdk_create_session(
             title: body.title,
             workspace: None,
             mode: None,
+            provider: None,
+            model: None,
+            permission_mode: None,
         }),
     )
     .await

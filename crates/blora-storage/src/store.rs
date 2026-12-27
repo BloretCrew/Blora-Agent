@@ -630,6 +630,12 @@ pub trait RuntimeStore: Send + Sync {
         let _ = mode;
         Ok(())
     }
+    fn tui_text_value(&self, _key: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn set_tui_text_value(&self, _key: &str, _value: &str) -> Result<()> {
+        Ok(())
+    }
     /// Provider/model remembered for new sessions in `workspace`.
     ///
     /// Defaulted so third-party `RuntimeStore` implementations (the SDK
@@ -1626,6 +1632,12 @@ impl RuntimeStore for SqliteStore {
     }
     fn set_tui_permission_mode(&self, mode: &str) -> Result<()> {
         SqliteStore::set_tui_permission_mode(self, mode)
+    }
+    fn tui_text_value(&self, key: &str) -> Result<Option<String>> {
+        SqliteStore::tui_text_value(self, key)
+    }
+    fn set_tui_text_value(&self, key: &str, value: &str) -> Result<()> {
+        SqliteStore::set_tui_text_value(self, key, value)
     }
     fn tui_workspace_default(&self, workspace: &str) -> Result<Option<WorkspaceDefault>> {
         SqliteStore::tui_workspace_default(self, workspace)

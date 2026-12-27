@@ -462,13 +462,9 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
         {
             apply_connect_outcome(&mut context);
         }
-        code if let Some(action) = settings::InputAction::key_for(
+        code if let Some(action) = settings::InputAction::key_for_dialog(
             code,
-            context
-                .modal_presence
-                .settings_dialog
-                .as_ref()
-                .is_some_and(|dialog| dialog.page == crate::network_settings::PAGE),
+            context.modal_presence.settings_dialog.as_ref(),
         ) && {
             let was_focus = settings::focus_mode();
             let main_owner = permission_owner_is_main;

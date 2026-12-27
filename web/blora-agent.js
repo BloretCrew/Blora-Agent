@@ -679,7 +679,11 @@
           this.renderAgentMode();
           await this.loadHistory();
           if (this.activeId) await this.loadLocalThread(this.activeId);
-          else this.renderThread();
+          else {
+            await this.loadNewSessionDefaults();
+            this.applyNewSessionDefaultsToComposer();
+            this.renderThread();
+          }
         } finally {
           this.setLoading(false);
           this.syncComposerState();
@@ -692,6 +696,22 @@
     bind() {
       if (this.bound) return;
       this.bound = true;
+      if (typeof window !== 'undefined' && !window.__baNewSessionDefaultsBound) {
+        window.__baNewSessionDefaultsBound = true;
+        window.addEventListener('ba:new-session-defaults', event => {
+          const detail = event.detail || {};
+          const prefs = {
+            new_session_mode: detail.mode || '',
+            new_session_permission_mode: detail.permission || '',
+            new_session_provider: detail.provider || '',
+            new_session_model: detail.model || '',
+          };
+          this._newSessionDefaults = prefs;
+          if (!this.activeId && !this.localThreadId && !(this.messages && this.messages.length)) {
+            this.applyNewSessionDefaultsToComposer(prefs);
+          }
+        });
+      }
       this.installOptionsToggle();
       this.installPermissionSelect();
       this.installLocalContextControls();
@@ -3849,7 +3869,13 @@
       this.recapOverride = null;
       this.pendingUserEchoes = [];
       this.clearLocalRecovery();
-      this.syncLocalPermission('auto');
+      this.confirmedBypassFor = null;
+      const defaults = await this.loadNewSessionDefaults();
+      if (defaults && (defaults.new_session_mode || defaults.new_session_permission_mode || defaults.new_session_model)) {
+        this.applyNewSessionDefaultsToComposer(defaults);
+      } else {
+        this.syncLocalPermission('auto');
+      }
       this.localStopped = false;
       this.localSequence = 0;
       this.renderConnectorStatus();
@@ -3859,6 +3885,39 @@
       this._resetThreadWindow();
       this.renderThread();
       this.loadHistory();
+    },
+
+    async loadNewSessionDefaults() {
+      try {
+        const response = await fetch('/api/tui/preferences', { credentials: 'same-origin' });
+        if (!response.ok) return null;
+        this._newSessionDefaults = await response.json();
+        return this._newSessionDefaults;
+      } catch (_) {
+        return this._newSessionDefaults || null;
+      }
+    },
+
+    applyNewSessionDefaultsToComposer(prefs = this._newSessionDefaults) {
+      const p = prefs || {};
+      const mode = String(p.new_session_mode || '').trim();
+      if (['code', 'work', 'agent'].includes(mode)) {
+        this.agentMode = mode;
+        this.renderAgentMode();
+      }
+      this.confirmedBypassFor = null;
+      this.syncLocalPermission(p.new_session_permission_mode || 'auto');
+      const provider = String(p.new_session_provider || '').trim();
+      const modelName = String(p.new_session_model || '').trim();
+      if (modelName) {
+        const combined = provider ? `${provider}::${modelName}` : modelName;
+        const target = (Array.isArray(this.models) ? this.models : []).find(m => m && (
+          m.id === combined
+          || (provider && m.provider_id === provider && m.model_id === modelName)
+          || (!provider && m.model_id === modelName)
+        ));
+        if (target) this.setModel(target.id);
+      }
     },
 
     _resetThreadWindow() {

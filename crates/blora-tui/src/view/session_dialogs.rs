@@ -256,6 +256,7 @@ fn render_settings_body(
         "联网",
         "网络",
         "渠道",
+        "新对话",
     ];
     debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
     let tab_width = (tabs.width / pages.len() as u16).max(1);
@@ -316,6 +317,10 @@ fn render_settings_body(
             crate::channels_wizard::channels_hint(dialog),
             theme,
         );
+        return;
+    }
+    if dialog.page == crate::settings::NEW_SESSION_PAGE {
+        render_new_session_group(frame, body, hint, model, dialog, theme, hits);
         return;
     }
     let permission_name = i18n::permission_name(model.permission_mode);
@@ -610,6 +615,77 @@ fn render_settings_body(
     render_settings_hint(frame, hint, hint_text, theme);
 }
 
+fn render_new_session_group(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    hint: Rect,
+    model: &FrameModel<'_>,
+    dialog: &SettingsDialog,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    if body.height == 0 || body.width == 0 {
+        return;
+    }
+    let header = Rect::new(body.x, body.y, body.width, 1);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "开启新对话时",
+                theme.fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  新建对话时自动应用以下默认值", theme.mute()),
+        ])),
+        header,
+    );
+    let ns = &dialog.new_session;
+    let rows = [
+        ("默认模型", ns.model_display()),
+        ("运行模式", ns.mode_display()),
+        ("权限模式", ns.permission_display()),
+        ("恢复跟随默认", "清空以上三项覆盖".to_owned()),
+    ];
+    for (index, (label, value)) in rows.iter().enumerate() {
+        let y = body.y + 1 + index as u16;
+        if y >= body.bottom() {
+            break;
+        }
+        let rect = Rect::new(body.x, y, body.width, 1);
+        let selected = index == dialog.selected;
+        let hovered = model
+            .pointer
+            .is_some_and(|(col, row)| contains(rect, col, row));
+        let style = if selected || hovered {
+            theme.base().bg(theme.bg_select)
+        } else {
+            theme.base()
+        };
+        let mut spans = vec![
+            Span::styled(if selected { "❯ " } else { "  " }, theme.fg(theme.rose)),
+            Span::styled(pad_right(label, 16), theme.fg(theme.text)),
+            Span::styled(value.clone(), theme.fg(theme.sage)),
+        ];
+        if selected {
+            let suffix = match (index, ns.model_draft.is_some()) {
+                (0, true) => "  Enter 保存 · Esc 取消",
+                (0, false) => "  Enter 输入",
+                (1 | 2, _) => "  ‹ ›",
+                (3, _) => "  Enter 重置",
+                _ => "",
+            };
+            spans.push(Span::styled(suffix, theme.mute()));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
+        hits.settings_rows.push((rect, index));
+    }
+    let hint_text = if ns.model_draft.is_some() {
+        "输入 provider/model（如 crewrouter/gpt-5）· Enter 保存 · Esc 取消输入"
+    } else {
+        "↑↓ 选择 · ←→ 修改 · Enter 编辑/应用 · Tab 切换分类 · Esc 返回"
+    };
+    render_settings_hint(frame, hint, hint_text, theme);
+}
+
 fn render_settings_hint(frame: &mut Frame<'_>, hint: Rect, hint_text: &str, theme: &Theme) {
     let hint_width = hint_text.width();
     let hint_pad = usize::from(hint.width).saturating_sub(hint_width) / 2;
@@ -678,7 +754,8 @@ pub fn render_settings_page(
     let body = if dialog.page == crate::settings::CHANNELS_SETTINGS_PAGE {
         body
     } else {
-        let rows = crate::settings::settings_page_len(dialog.page) as u16;
+        let rows = crate::settings::settings_page_len(dialog.page) as u16
+            + u16::from(dialog.page == crate::settings::NEW_SESSION_PAGE);
         Rect::new(body.x, body.y, body.width, body.height.min(rows).max(1))
     };
     render_settings_body(frame, tabs, body, hint, model, dialog, theme, &mut hits);
@@ -693,7 +770,7 @@ pub fn render_settings_dialog(
     theme: &Theme,
 ) -> HitMap {
     let mut hits = HitMap::default();
-    let Some(modal) = dialog_outer(area, 76, 18, dialog.fullscreen, dialog.minimized) else {
+    let Some(modal) = dialog_outer(area, 88, 18, dialog.fullscreen, dialog.minimized) else {
         return hits;
     };
     let inner = paint_dialog_frame(frame, modal, "设置", model.pointer, theme, &mut hits);

@@ -234,6 +234,14 @@ pub struct TuiPreferences {
     pub permission_shadow_evaluation: bool,
     #[serde(default)]
     pub(crate) permission_shadow_evaluations: Vec<PermissionShadowEvaluation>,
+    #[serde(default)]
+    pub new_session_mode: String,
+    #[serde(default)]
+    pub new_session_permission_mode: String,
+    #[serde(default)]
+    pub new_session_provider: String,
+    #[serde(default)]
+    pub new_session_model: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

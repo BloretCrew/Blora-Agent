@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use blora_runtime::Runtime;
+use blora_runtime::{PermissionMode, Runtime};
 use blora_storage::{CreateSession, SessionSummary};
 use blora_types::{Mode, Result, SessionId};
 
@@ -608,10 +608,9 @@ pub(crate) fn initialize_sessions(
                         .iter()
                         .find(|row| row.status != blora_types::SessionStatus::Archived)
                 })
-                .map_or(
-                    crate::main_daemon::Command::Create(None, Mode::Code),
-                    |row| crate::main_daemon::Command::Select(row.id.clone()),
-                ),
+                .map_or(crate::main_daemon::Command::Create(None, None), |row| {
+                    crate::main_daemon::Command::Select(row.id.clone())
+                }),
         )
     } else {
         None
@@ -717,18 +716,30 @@ pub(crate) fn create_new_session<B: SessionPickerBackend + ?Sized>(
     sessions: &mut Vec<SessionSummary>,
     index: &mut usize,
     status: &mut String,
-) {
-    match create_and_select_session(
-        runtime,
-        backend,
-        workspace,
-        Mode::Code,
-        None,
-        sessions,
-        index,
-    ) {
-        CreateAndSelectResult::Created(id) => *status = format!("session {id}"),
-        CreateAndSelectResult::Failed(error) => *status = error,
+) -> Option<PermissionMode> {
+    let defaults = runtime.new_session_defaults().ok();
+    let mode = defaults
+        .as_ref()
+        .map(|d| d.mode.trim())
+        .filter(|m| !m.is_empty())
+        .and_then(|m| Mode::parse(m).ok())
+        .unwrap_or(Mode::Code);
+    match create_and_select_session(runtime, backend, workspace, mode, None, sessions, index) {
+        CreateAndSelectResult::Created(id) => {
+            *status = format!("session {id}");
+            let ws_key = crate::slash_support::workspace_preference_key(workspace);
+            match runtime.apply_new_session_defaults(&id, &ws_key) {
+                Ok(perm) => perm,
+                Err(error) => {
+                    *status = format!("session {id} · 默认设置应用失败：{error}");
+                    None
+                }
+            }
+        }
+        CreateAndSelectResult::Failed(error) => {
+            *status = error;
+            None
+        }
     }
 }
 

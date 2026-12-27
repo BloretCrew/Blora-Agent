@@ -42,7 +42,7 @@ pub(crate) struct ViewUpdate {
 
 pub(crate) enum Command {
     Select(SessionId),
-    Create(Option<SessionId>, Mode),
+    Create(Option<SessionId>, Option<Mode>),
     CreateAt {
         workspace: String,
         mode: Mode,
@@ -1315,7 +1315,7 @@ impl Worker {
                         .create_session_with_options(
                             None,
                             workspace.as_deref(),
-                            Some(mode.as_str()),
+                            mode.as_ref().map(|m| m.as_str()),
                         )
                         .map_err(text)?;
                     let id = SessionId::parse(body["id"].as_str().ok_or("daemon 未返回会话 ID")?)
@@ -3783,12 +3783,9 @@ impl Ui {
                     provider: dialogs.provider,
                 };
                 if let Some(code) = key_for_dialog
-                    && let Some(action) = crate::settings::InputAction::key_for(
+                    && let Some(action) = crate::settings::InputAction::key_for_dialog(
                         code,
-                        dialogs
-                            .settings_dialog
-                            .as_ref()
-                            .is_some_and(|d| d.page == crate::network_settings::PAGE),
+                        dialogs.settings_dialog.as_ref(),
                     )
                 {
                     let mut daemon_action = None;
@@ -4815,7 +4812,16 @@ impl Ui {
                         *status = "当前已是新对话".to_owned();
                         None
                     } else {
-                        Some(Command::Create(id.clone(), Mode::Code))
+                        Some(Command::Create(
+                            id.clone(),
+                            crate::settings::apply_new_session_ui_defaults(
+                                dialogs.display_preferences,
+                                permission,
+                                &mut *dialogs.confirmed_permission,
+                                &mut *dialogs.model,
+                                &mut *dialogs.provider,
+                            ),
+                        ))
                     }
                 }
                 (_, Some(Hit::ProjectPicker)) => {
@@ -4982,7 +4988,16 @@ impl Ui {
                         *status = "当前已是新对话".to_owned();
                         None
                     } else {
-                        Some(Command::Create(id.clone(), Mode::Code))
+                        Some(Command::Create(
+                            id.clone(),
+                            crate::settings::apply_new_session_ui_defaults(
+                                dialogs.display_preferences,
+                                permission,
+                                &mut *dialogs.confirmed_permission,
+                                &mut *dialogs.model,
+                                &mut *dialogs.provider,
+                            ),
+                        ))
                     }
                 }
                 (_, Some(Hit::ContextUsage)) => {
@@ -5326,7 +5341,16 @@ impl Ui {
                             }
                             None
                         }
-                        "new" => Some(Command::Create(id.clone(), Mode::Code)),
+                        "new" => Some(Command::Create(
+                            id.clone(),
+                            crate::settings::apply_new_session_ui_defaults(
+                                dialogs.display_preferences,
+                                permission,
+                                &mut *dialogs.confirmed_permission,
+                                &mut *dialogs.model,
+                                &mut *dialogs.provider,
+                            ),
+                        )),
                         "context" => id.clone().map(Command::Usage),
                         "git" if args.is_empty() => id
                             .clone()

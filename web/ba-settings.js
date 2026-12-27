@@ -300,10 +300,14 @@
   }
 
   function normalizeOpenArg(arg) {
-    if (typeof arg === 'string') {
-      return arg.toLowerCase() === 'about' ? 'about' : 'channels';
-    }
-    if (arg && typeof arg === 'object' && arg.section === 'about') return 'about';
+    const pick = (value) => {
+      const key = String(value || '').toLowerCase();
+      if (key === 'about') return 'about';
+      if (key === 'new-session' || key === 'newsession') return 'new-session';
+      return 'channels';
+    };
+    if (typeof arg === 'string') return pick(arg);
+    if (arg && typeof arg === 'object') return pick(arg.section);
     return 'channels';
   }
 
@@ -322,12 +326,17 @@
   function renderNav(state) {
     const pendingCount = (state.pairing.pending || []).length;
     const channelsActive = state.section === 'channels';
+    const newSessionActive = state.section === 'new-session';
+    const aboutActive = state.section === 'about';
     return '<nav class="ba-settings-nav" aria-label="设置分类">'
       + '<button type="button" class="ba-settings-nav__item" data-active="' + (channelsActive ? 'true' : 'false') + '" data-action="switch-section" data-section="channels">'
       + '<span class="ba-settings-nav__icon" aria-hidden="true">💬</span><span>IM 渠道</span>'
       + '<span class="ba-settings-count" data-nav-pairing-count' + (pendingCount ? '' : ' hidden') + '>' + (pendingCount ? pendingCount : '') + '</span>'
       + '</button>'
-      + '<button type="button" class="ba-settings-nav__item" data-active="' + (!channelsActive ? 'true' : 'false') + '" data-action="switch-section" data-section="about">'
+      + '<button type="button" class="ba-settings-nav__item" data-active="' + (newSessionActive ? 'true' : 'false') + '" data-action="switch-section" data-section="new-session">'
+      + '<span class="ba-settings-nav__icon" aria-hidden="true">✦</span><span>开启新对话时</span>'
+      + '</button>'
+      + '<button type="button" class="ba-settings-nav__item" data-active="' + (aboutActive ? 'true' : 'false') + '" data-action="switch-section" data-section="about">'
       + '<span class="ba-settings-nav__icon" aria-hidden="true">ℹ️</span><span>关于与说明</span>'
       + '</button>'
       + '<p class="ba-settings-nav__hint">配置保存在本机 0600 权限文件中，保存后自动热启动。</p>'
@@ -800,8 +809,73 @@
       + '</div></section>';
   }
 
+  const NEW_SESSION_MODE_OPTIONS = [
+    { value: '', label: '跟随默认（Code 编码）' },
+    { value: 'code', label: 'Code 编码' },
+    { value: 'work', label: 'Work 办公' },
+    { value: 'agent', label: 'Agent 智能体' },
+    { value: 'imagine', label: 'Imagine 想象' },
+  ];
+  const NEW_SESSION_PERMISSION_OPTIONS = [
+    { value: '', label: '跟随默认（自动模式 auto）' },
+    { value: 'auto', label: '自动模式 (auto)' },
+    { value: 'acceptEdits', label: '自动编辑 (acceptEdits)' },
+    { value: 'default', label: '每次询问 (default)' },
+    { value: 'plan', label: '计划模式 (plan)' },
+    { value: 'bypassPermissions', label: '完全放行 (bypassPermissions)' },
+  ];
+
+  function newSessionModelOptions(newSession) {
+    const ns = newSession || {};
+    const opts = [{ value: '', label: '跟随默认模型' }];
+    const seen = new Set(['']);
+    (ns.models || []).forEach(m => {
+      if (!m || !m.id) return;
+      const value = String(m.id);
+      if (seen.has(value)) return;
+      seen.add(value);
+      const providerLabel = m.provider || m.provider_id || '';
+      const modelLabel = m.name || m.model_id || value;
+      opts.push({ value, label: providerLabel ? (providerLabel + ' / ' + modelLabel) : modelLabel });
+    });
+    if (ns.model && !seen.has(String(ns.model))) {
+      opts.push({ value: String(ns.model), label: String(ns.model) + '（当前配置）' });
+    }
+    return opts;
+  }
+
+  function renderNewSessionHtml(state) {
+    const ns = (state && state.newSession) || { mode: '', permission: '', model: '', models: [] };
+    const saving = Boolean(ns.saving);
+    const busyStar = saving ? starHtml() + ' ' : '';
+    return '<div class="ba-settings-section" data-new-session-section>'
+      + '<div class="ba-settings-section__header"><h3>开启新对话时</h3>'
+      + '<p class="ba-settings-hint">设置新建对话时默认使用的模型、运行模式和权限模式。选择「跟随默认」则不覆盖系统默认。</p></div>'
+      + renderNotice(state)
+      + '<section class="ba-settings-card ba-settings-form-section">'
+      + '<label class="ba-settings-field"><span class="ba-settings-label">默认模型</span>'
+      + '<select class="blora-input" data-new-session-field="model"' + (saving ? ' disabled' : '') + '>'
+      + optionsHtml(newSessionModelOptions(ns), ns.model || '') + '</select>'
+      + '<span class="ba-settings-hint">模型列表来自已配置的提供商；保存后下次新建对话生效。</span></label>'
+      + '<label class="ba-settings-field"><span class="ba-settings-label">运行模式</span>'
+      + '<select class="blora-input" data-new-session-field="mode"' + (saving ? ' disabled' : '') + '>'
+      + optionsHtml(NEW_SESSION_MODE_OPTIONS, ns.mode || '') + '</select></label>'
+      + '<label class="ba-settings-field"><span class="ba-settings-label">权限模式</span>'
+      + '<select class="blora-input" data-new-session-field="permission"' + (saving ? ' disabled' : '') + '>'
+      + optionsHtml(NEW_SESSION_PERMISSION_OPTIONS, ns.permission || '') + '</select>'
+      + '<span class="ba-settings-hint">权限模式决定新对话执行工具时的审批策略。</span></label>'
+      + '<div class="ba-settings-actions">'
+      + '<button type="button" class="blora-button" data-variant="primary" data-action="save-new-session"' + (saving ? ' disabled' : '') + '>'
+      + busyStar + (saving ? '正在保存' : '保存') + '</button>'
+      + '<button type="button" class="blora-button" data-variant="outline" data-action="reset-new-session"' + (saving ? ' disabled' : '') + '>恢复跟随默认</button>'
+      + '</div>'
+      + '</section>'
+      + '</div>';
+  }
+
   function renderBody(state) {
     if (state.section === 'about') return renderAboutHtml(state);
+    if (state.section === 'new-session') return renderNewSessionHtml(state);
     switch (state.sub) {
       case 'add': return renderAddPickerHtml();
       case 'form': return renderFormHtml(state);
@@ -819,8 +893,9 @@
   function createController(modal, initialSection) {
     const root = modal.element;
     const state = {
-      section: initialSection === 'about' ? 'about' : 'channels',
+      section: (initialSection === 'about' || initialSection === 'new-session') ? initialSection : 'channels',
       sub: 'list',
+      newSession: { loading: false, saving: false, loaded: false, mode: '', permission: '', model: '', models: [] },
       items: [],
       pairing: { pending: [], approved: [] },
       groups: { pending: [], approved: [] },
@@ -1031,12 +1106,127 @@
       });
     }
 
+    function applyNewSessionPrefs(data) {
+      const d = data || {};
+      const provider = String(d.new_session_provider || '');
+      const model = String(d.new_session_model || '');
+      state.newSession.mode = String(d.new_session_mode || '');
+      state.newSession.permission = String(d.new_session_permission_mode || '');
+      state.newSession.model = model ? (provider ? (provider + '::' + model) : model) : '';
+      state.newSession.loaded = true;
+    }
+
+    function emitNewSessionDefaults(data) {
+      try {
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+          const payload = data || {};
+          window.dispatchEvent(new CustomEvent('ba:new-session-defaults', {
+            detail: {
+              mode: String(payload.new_session_mode || ''),
+              permission: String(payload.new_session_permission_mode || ''),
+              provider: String(payload.new_session_provider || ''),
+              model: String(payload.new_session_model || ''),
+            },
+          }));
+        }
+      } catch (_) { /* ignore */ }
+    }
+
+    async function refreshNewSession() {
+      if (state.newSession.loading) return;
+      state.newSession.loading = true;
+      render();
+      try {
+        const data = await request('/api/tui/preferences');
+        applyNewSessionPrefs(data);
+      } catch (err) {
+        state.notice = { text: '读取新对话默认设置失败：' + (err.message || err), tone: 'danger' };
+      }
+      try {
+        const list = await request('/api/user/models');
+        state.newSession.models = Array.isArray(list) ? list : ((list && list.models) || []);
+      } catch (_) {
+        state.newSession.models = [];
+      }
+      state.newSession.loading = false;
+      if (state.section === 'new-session') render();
+    }
+
+    function readNewSessionDom() {
+      root.querySelectorAll('[data-new-session-field]').forEach(el => {
+        const field = el.getAttribute('data-new-session-field');
+        if (field === 'model') state.newSession.model = el.value || '';
+        if (field === 'mode') state.newSession.mode = el.value || '';
+        if (field === 'permission') state.newSession.permission = el.value || '';
+      });
+    }
+
+    async function saveNewSessionDefaults(reset) {
+      readNewSessionDom();
+      const ns = state.newSession;
+      let provider = '';
+      let model = '';
+      const modelKey = reset ? '' : String(ns.model || '');
+      if (modelKey) {
+        const found = (ns.models || []).find(m => m && m.id === modelKey);
+        if (found) {
+          provider = String(found.provider_id || '');
+          model = String(found.model_id || modelKey);
+        } else {
+          const sep = modelKey.indexOf('::');
+          if (sep > 0) {
+            provider = modelKey.slice(0, sep);
+            model = modelKey.slice(sep + 2);
+          } else {
+            const slash = modelKey.indexOf('/');
+            if (slash > 0) {
+              provider = modelKey.slice(0, slash);
+              model = modelKey.slice(slash + 1);
+            } else {
+              model = modelKey;
+            }
+          }
+        }
+      }
+      ns.saving = true;
+      state.notice = null;
+      render();
+      try {
+        const body = {
+          new_session_mode: reset ? '' : (ns.mode || ''),
+          new_session_permission_mode: reset ? '' : (ns.permission || ''),
+          new_session_provider: provider,
+          new_session_model: model,
+        };
+        const saved = await request('/api/tui/preferences', { method: 'POST', body });
+        applyNewSessionPrefs(saved);
+        ns.loaded = true;
+        state.notice = {
+          text: reset ? '已恢复为跟随系统默认' : '已保存「开启新对话时」默认设置，下次新建对话生效',
+          tone: 'success',
+        };
+        emitNewSessionDefaults(saved);
+      } catch (err) {
+        state.notice = { text: err.message || '保存新对话默认设置失败', tone: 'danger' };
+      } finally {
+        ns.saving = false;
+      }
+      render();
+    }
+
     async function handleAction(action, ds, trigger) {
       switch (action) {
         case 'switch-section':
           syncFormFromDom();
-          state.section = ds.section === 'about' ? 'about' : 'channels';
+          state.section = (ds.section === 'about' || ds.section === 'new-session') ? ds.section : 'channels';
           render();
+          if (state.section === 'new-session') refreshNewSession();
+          break;
+        case 'save-new-session':
+          await saveNewSessionDefaults(false);
+          break;
+        case 'reset-new-session':
+          await saveNewSessionDefaults(true);
           break;
         case 'switch-sub':
           stopQrTimer();
@@ -1351,10 +1541,17 @@
         state.form[key] = el.type === 'checkbox' ? el.checked : el.value;
         if (key === 'allowAllUsers' && state.form[key]) state.highlightAllowAll = false;
       }
+      const nsKey = el.getAttribute('data-new-session-field');
+      if (nsKey && state.section === 'new-session') {
+        if (nsKey === 'model') state.newSession.model = el.value || '';
+        if (nsKey === 'mode') state.newSession.mode = el.value || '';
+        if (nsKey === 'permission') state.newSession.permission = el.value || '';
+      }
     });
 
     render();
     refreshAll(false);
+    if (state.section === 'new-session') refreshNewSession();
 
     async function quietRefreshStatus() {
       if (closed || quietInFlight || state.loading || state.busy) return;
@@ -1565,6 +1762,7 @@
       renderQrHtml,
       renderPairingHtml,
       renderGroupAuthHtml,
+      renderNewSessionHtml,
     };
   }
 })();

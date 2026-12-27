@@ -65,6 +65,22 @@ impl DaemonClient {
         )
     }
 
+    pub fn update_new_session_defaults(
+        &self,
+        mode: &str,
+        permission_mode: &str,
+        model: &str,
+    ) -> Result<TuiPreferences, DaemonClientError> {
+        self.post_json(
+            "/api/tui/preferences",
+            &serde_json::json!({
+                "new_session_mode": mode,
+                "new_session_permission_mode": permission_mode,
+                "new_session_model": model,
+            }),
+        )
+    }
+
     pub fn set_permission_shadow_evaluation(
         &self,
         enabled: bool,

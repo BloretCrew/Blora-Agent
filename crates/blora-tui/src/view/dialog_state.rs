@@ -662,6 +662,7 @@ pub struct SettingsDialog {
     /// Row waiting for a second Enter press before a destructive action runs.
     pub daemon_confirm: Option<usize>,
     pub channels: crate::channels_wizard::ChannelsState,
+    pub(crate) new_session: crate::settings::NewSessionEditor,
 }
 
 impl Default for SettingsDialog {
@@ -685,6 +686,7 @@ impl SettingsDialog {
             network_status: None,
             daemon_confirm: None,
             channels: crate::channels_wizard::ChannelsState::new(),
+            new_session: Default::default(),
         }
     }
 

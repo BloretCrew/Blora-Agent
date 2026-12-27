@@ -753,7 +753,7 @@ pub(super) fn dispatch(mut context: PointerContext<'_, '_, '_>) -> PointerOutcom
         ) {
             *context.status = "当前已是新对话".to_owned();
         } else {
-            session_lifecycle::create_new_session(
+            let _ = session_lifecycle::create_new_session(
                 context.runtime,
                 context.settings_values.picker_backend,
                 context.workspace,

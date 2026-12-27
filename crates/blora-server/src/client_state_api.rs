@@ -19,6 +19,10 @@ pub(super) struct TuiPreferencesBody {
     workspace: Option<String>,
     provider: Option<String>,
     model: Option<String>,
+    new_session_mode: Option<String>,
+    new_session_permission_mode: Option<String>,
+    new_session_provider: Option<String>,
+    new_session_model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +57,10 @@ fn preferences_json(
             .map_err(ApiError::from)?,
         None => None,
     };
+    let new_session = state
+        .runtime
+        .new_session_defaults()
+        .map_err(ApiError::from)?;
     Ok(serde_json::json!({
         "reduce_motion": state.runtime.tui_reduce_motion().map_err(ApiError::from)?,
         "message_roles": state.runtime.tui_message_roles().map_err(ApiError::from)?,
@@ -62,6 +70,10 @@ fn preferences_json(
         "permission_shadow_evaluations": state.runtime.list_shadow_evaluations(50).map_err(ApiError::from)?,
         "workspace_provider": workspace_default.as_ref().map(|default| default.provider.clone()),
         "workspace_model": workspace_default.as_ref().map(|default| default.model.clone()),
+        "new_session_mode": new_session.mode,
+        "new_session_permission_mode": new_session.permission_mode,
+        "new_session_provider": new_session.provider,
+        "new_session_model": new_session.model,
     }))
 }
 
@@ -112,6 +124,43 @@ pub(super) async fn update_tui_preferences(
             ));
         }
     };
+    let new_session_update = if body.new_session_mode.is_some()
+        || body.new_session_permission_mode.is_some()
+        || body.new_session_provider.is_some()
+        || body.new_session_model.is_some()
+    {
+        let current = state
+            .runtime
+            .new_session_defaults()
+            .map_err(ApiError::from)?;
+        let next_mode = body.new_session_mode.unwrap_or(current.mode);
+        let next_perm = body
+            .new_session_permission_mode
+            .unwrap_or(current.permission_mode);
+        let (next_provider, next_model) = match body.new_session_model {
+            Some(ref m) if m.trim().is_empty() => (String::new(), String::new()),
+            Some(m) => (body.new_session_provider.unwrap_or_default(), m),
+            None => match body.new_session_provider {
+                Some(p) => (p, current.model),
+                None => (current.provider, current.model),
+            },
+        };
+        Some(blora_storage::NewSessionDefaults {
+            mode: next_mode,
+            permission_mode: next_perm,
+            provider: next_provider,
+            model: next_model,
+        })
+    } else {
+        None
+    };
+    if let Some(defaults) = &new_session_update {
+        // Validate and normalize before any other preference is written.
+        state
+            .runtime
+            .save_new_session_defaults(defaults)
+            .map_err(|e| ApiError(e.to_string()))?;
+    }
     if let Some(enabled) = body.reduce_motion {
         state
             .runtime
@@ -270,6 +319,10 @@ mod tests {
                 workspace: None,
                 provider: None,
                 model: None,
+                new_session_mode: None,
+                new_session_permission_mode: None,
+                new_session_provider: None,
+                new_session_model: None,
             }),
         )
         .await
@@ -304,6 +357,59 @@ mod tests {
         assert!(validate_route_field("provider", "   ").is_err());
         assert!(validate_route_field("model", "m\u{7}").is_err());
         assert!(validate_route_field("model", &"m".repeat(ROUTE_FIELD_MAX + 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn new_session_defaults_round_trip_via_preferences_api() {
+        let state = test_state();
+        let empty: TuiPreferencesBody = serde_json::from_str("{}").unwrap();
+        let before = update_tui_preferences(State(state.clone()), Json(empty))
+            .await
+            .unwrap();
+        assert_eq!(before.0["new_session_mode"], "");
+        assert_eq!(before.0["new_session_model"], "");
+
+        let update: TuiPreferencesBody = serde_json::from_str(
+            r#"{"new_session_mode":"work","new_session_permission_mode":"acceptEdits","new_session_model":"crewrouter/gpt-5"}"#,
+        )
+        .unwrap();
+        let saved = update_tui_preferences(State(state.clone()), Json(update))
+            .await
+            .unwrap();
+        assert_eq!(saved.0["new_session_mode"], "work");
+        assert_eq!(saved.0["new_session_permission_mode"], "acceptEdits");
+        assert_eq!(saved.0["new_session_provider"], "crewrouter");
+        assert_eq!(saved.0["new_session_model"], "gpt-5");
+
+        // Partial update keeps untouched fields, clearing model clears both parts.
+        let partial: TuiPreferencesBody =
+            serde_json::from_str(r#"{"new_session_mode":"agent"}"#).unwrap();
+        let after_partial = update_tui_preferences(State(state.clone()), Json(partial))
+            .await
+            .unwrap();
+        assert_eq!(after_partial.0["new_session_mode"], "agent");
+        assert_eq!(after_partial.0["new_session_model"], "gpt-5");
+
+        // Invalid permission rejects without clobbering stored values or reduce_motion.
+        let bad: TuiPreferencesBody = serde_json::from_str(
+            r#"{"reduce_motion":true,"new_session_permission_mode":"not-a-perm"}"#,
+        )
+        .unwrap();
+        assert!(
+            update_tui_preferences(State(state.clone()), Json(bad))
+                .await
+                .is_err()
+        );
+        assert!(!state.runtime.tui_reduce_motion().unwrap());
+
+        let clear: TuiPreferencesBody =
+            serde_json::from_str(r#"{"new_session_model":""}"#).unwrap();
+        let cleared = update_tui_preferences(State(state.clone()), Json(clear))
+            .await
+            .unwrap();
+        assert_eq!(cleared.0["new_session_model"], "");
+        assert_eq!(cleared.0["new_session_provider"], "");
+        assert_eq!(cleared.0["new_session_mode"], "agent");
     }
 
     fn test_state() -> AppState {

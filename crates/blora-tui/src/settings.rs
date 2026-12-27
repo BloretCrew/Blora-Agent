@@ -13,9 +13,122 @@ static MARKDOWN_BLOCK_SPACING: AtomicBool = AtomicBool::new(true);
 static HIDE_EMPTY_SESSIONS: AtomicBool = AtomicBool::new(true);
 static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
 
-pub(crate) const SETTINGS_PAGE_COUNT: usize = 7;
+pub(crate) const SETTINGS_PAGE_COUNT: usize = 8;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
 pub(crate) const CHANNELS_SETTINGS_PAGE: usize = 6;
+pub(crate) const NEW_SESSION_PAGE: usize = 7;
+pub(crate) const NEW_SESSION_ROWS: usize = 4;
+
+const NEW_SESSION_MODES: [&str; 5] = ["", "code", "work", "agent", "imagine"];
+const NEW_SESSION_PERMISSIONS: [&str; 6] = [
+    "",
+    "auto",
+    "acceptEdits",
+    "default",
+    "plan",
+    "bypassPermissions",
+];
+
+#[derive(Default, Debug, Clone)]
+pub(crate) struct NewSessionEditor {
+    pub loaded: bool,
+    pub mode: String,
+    pub permission: String,
+    pub model: String,
+    pub model_draft: Option<String>,
+}
+
+impl NewSessionEditor {
+    pub(crate) fn apply_defaults(&mut self, defaults: &blora_storage::NewSessionDefaults) {
+        self.mode = defaults.mode.clone();
+        self.permission = defaults.permission_mode.clone();
+        self.model = display_model_text(&defaults.provider, &defaults.model);
+        self.model_draft = None;
+    }
+
+    pub(crate) fn model_display(&self) -> String {
+        if let Some(draft) = &self.model_draft {
+            return format!("{draft}▌");
+        }
+        if self.model.trim().is_empty() {
+            "跟随默认模型".to_owned()
+        } else {
+            self.model.clone()
+        }
+    }
+
+    pub(crate) fn mode_display(&self) -> String {
+        match self.mode.as_str() {
+            "code" => "Code 编码",
+            "work" => "Work 办公",
+            "agent" => "Agent 智能体",
+            "imagine" => "Imagine 想象",
+            _ => "跟随默认（Code）",
+        }
+        .to_owned()
+    }
+
+    pub(crate) fn permission_display(&self) -> String {
+        match self.permission.as_str() {
+            "auto" => "自动模式 (auto)",
+            "acceptEdits" => "自动编辑 (acceptEdits)",
+            "default" => "每次询问 (default)",
+            "plan" => "计划模式 (plan)",
+            "bypassPermissions" => "完全放行 (bypassPermissions)",
+            _ => "跟随默认（auto）",
+        }
+        .to_owned()
+    }
+
+    fn as_defaults(&self) -> blora_storage::NewSessionDefaults {
+        blora_storage::NewSessionDefaults {
+            mode: self.mode.clone(),
+            permission_mode: self.permission.clone(),
+            provider: String::new(),
+            model: self.model.trim().to_owned(),
+        }
+    }
+}
+
+fn display_model_text(provider: &str, model: &str) -> String {
+    if model.trim().is_empty() {
+        String::new()
+    } else if provider.trim().is_empty() {
+        model.trim().to_owned()
+    } else {
+        format!("{}/{}", provider.trim(), model.trim())
+    }
+}
+
+pub(crate) fn apply_new_session_ui_defaults(
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    permission: &mut PermissionMode,
+    confirmed: &mut PermissionMode,
+    provider: &mut String,
+    model: &mut String,
+) -> Option<blora_types::Mode> {
+    let defaults = preferences.new_session_defaults().ok()?;
+    let mode = blora_types::Mode::parse(defaults.mode.trim()).ok();
+    if let Some(perm) = blora_policy::PermissionMode::parse(defaults.permission_mode.trim()) {
+        *permission = perm;
+        *confirmed = perm;
+    }
+    if !defaults.model.trim().is_empty() && !defaults.provider.trim().is_empty() {
+        *provider = defaults.provider.trim().to_owned();
+        *model = defaults.model.trim().to_owned();
+    }
+    mode
+}
+
+fn cycle_new_session_value(options: &[&str], current: &str, increase: bool) -> String {
+    let index = options.iter().position(|v| *v == current).unwrap_or(0);
+    let next = if increase {
+        (index + 1) % options.len()
+    } else {
+        (index + options.len() - 1) % options.len()
+    };
+    options[next].to_owned()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DaemonAction {
@@ -83,6 +196,7 @@ pub(super) enum InputOutcome {
     Saved,
     OpenOnboarding,
     Adjust { increase: bool },
+    SaveNewSession,
     Daemon(DaemonAction),
 }
 
@@ -109,6 +223,26 @@ impl InputAction {
         Self::key(key)
     }
 
+    pub(super) fn key_for_dialog(
+        key: KeyCode,
+        dialog: Option<&view::SettingsDialog>,
+    ) -> Option<Self> {
+        if let Some(d) = dialog
+            && d.page == NEW_SESSION_PAGE
+            && (d.new_session.model_draft.is_some() || d.selected == 0)
+        {
+            match key {
+                KeyCode::Char(ch) if !ch.is_control() => return Some(Self::Char(ch)),
+                KeyCode::Backspace => return Some(Self::Backspace),
+                _ => {}
+            }
+        }
+        Self::key_for(
+            key,
+            dialog.is_some_and(|d| d.page == crate::network_settings::PAGE),
+        )
+    }
+
     pub(super) fn hit(hit: Option<&view::Hit>) -> Option<Self> {
         Some(match hit? {
             view::Hit::SettingsTab(index) => Self::SelectPage(*index),
@@ -126,6 +260,9 @@ impl InputAction {
         }
         if dialog.page == crate::network_settings::PAGE {
             return self.apply_network(dialog);
+        }
+        if dialog.page == NEW_SESSION_PAGE {
+            return self.apply_new_session(dialog);
         }
         if dialog.page == CHANNELS_SETTINGS_PAGE {
             return match self {
@@ -160,6 +297,116 @@ impl InputAction {
             Self::Char(_) | Self::Backspace => (),
         }
         InputOutcome::Stay
+    }
+
+    fn apply_new_session(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        if dialog.new_session.model_draft.is_some() {
+            match self {
+                Self::Char(ch) if !ch.is_control() => {
+                    let draft = dialog.new_session.model_draft.as_mut().unwrap();
+                    if draft.chars().count() < 200 {
+                        draft.push(ch);
+                    }
+                    return InputOutcome::Stay;
+                }
+                Self::Backspace => {
+                    if let Some(draft) = dialog.new_session.model_draft.as_mut() {
+                        draft.pop();
+                    }
+                    return InputOutcome::Stay;
+                }
+                Self::Confirm => {
+                    if let Some(draft) = dialog.new_session.model_draft.take() {
+                        dialog.new_session.model = draft.trim().to_owned();
+                    }
+                    return InputOutcome::SaveNewSession;
+                }
+                Self::Cancel => {
+                    dialog.new_session.model_draft = None;
+                    return InputOutcome::Stay;
+                }
+                Self::Move(down) => {
+                    dialog.new_session.model_draft = None;
+                    dialog.move_selection(down, NEW_SESSION_ROWS);
+                    return InputOutcome::Stay;
+                }
+                Self::NextPage => {
+                    dialog.new_session.model_draft = None;
+                    dialog.next_page(SETTINGS_PAGE_COUNT);
+                    return InputOutcome::Stay;
+                }
+                Self::SelectPage(page) => {
+                    dialog.new_session.model_draft = None;
+                    dialog.select_page(page, SETTINGS_PAGE_COUNT);
+                    return InputOutcome::Stay;
+                }
+                Self::Adjust(_) | Self::SelectRow(_) | Self::Char(_) => {
+                    dialog.new_session.model_draft = None;
+                }
+            }
+        }
+        match self {
+            Self::Move(down) => {
+                dialog.move_selection(down, NEW_SESSION_ROWS);
+                InputOutcome::Stay
+            }
+            Self::NextPage => {
+                dialog.next_page(SETTINGS_PAGE_COUNT);
+                InputOutcome::Stay
+            }
+            Self::SelectPage(page) => {
+                dialog.select_page(page, SETTINGS_PAGE_COUNT);
+                InputOutcome::Stay
+            }
+            Self::Cancel => InputOutcome::Close,
+            Self::SelectRow(row) if row >= NEW_SESSION_ROWS => InputOutcome::Stay,
+            Self::SelectRow(row) => {
+                dialog.select_row(row, NEW_SESSION_ROWS);
+                self.activate_new_session_row(dialog)
+            }
+            Self::Char(ch) if dialog.selected == 0 && !ch.is_control() => {
+                dialog.new_session.model_draft = Some(ch.to_string());
+                InputOutcome::Stay
+            }
+            Self::Char(_) | Self::Backspace => InputOutcome::Stay,
+            Self::Adjust(_) | Self::Confirm => self.activate_new_session_row(dialog),
+        }
+    }
+
+    fn activate_new_session_row(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        let increase = !matches!(self, Self::Adjust(false));
+        match dialog.selected {
+            0 => {
+                if matches!(self, Self::SelectRow(_))
+                    || matches!(self, Self::Confirm | Self::Adjust(_))
+                {
+                    let current = dialog.new_session.model.clone();
+                    dialog.new_session.model_draft = Some(current);
+                }
+                InputOutcome::Stay
+            }
+            1 => {
+                dialog.new_session.mode =
+                    cycle_new_session_value(&NEW_SESSION_MODES, &dialog.new_session.mode, increase);
+                InputOutcome::SaveNewSession
+            }
+            2 => {
+                dialog.new_session.permission = cycle_new_session_value(
+                    &NEW_SESSION_PERMISSIONS,
+                    &dialog.new_session.permission,
+                    increase,
+                );
+                InputOutcome::SaveNewSession
+            }
+            3 => {
+                dialog.new_session.mode.clear();
+                dialog.new_session.permission.clear();
+                dialog.new_session.model.clear();
+                dialog.new_session.model_draft = None;
+                InputOutcome::SaveNewSession
+            }
+            _ => InputOutcome::Stay,
+        }
     }
 
     fn apply_web(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
@@ -528,6 +775,9 @@ pub(super) fn handle_input(
             Err(error) => *status = format!("标注失败：{error}"),
         },
         InputOutcome::Daemon(action) => *daemon_action = Some(action),
+        InputOutcome::SaveNewSession => {
+            save_new_session_editor(dialog, preferences, status);
+        }
         InputOutcome::Adjust { increase } => {
             if let Err(error) = apply_settings_row(
                 preferences,
@@ -622,6 +872,14 @@ pub(super) fn dispatch_input_with(
     ) {
         stack.activate(crate::dialogs::DialogId::Onboarding);
         *onboarding = Some(crate::onboarding::Onboarding::new(false));
+    } else if let Some(dialog) = slot.as_mut()
+        && dialog.page == NEW_SESSION_PAGE
+        && !dialog.new_session.loaded
+    {
+        dialog.new_session.loaded = true;
+        if let Ok(defaults) = preferences.new_session_defaults() {
+            dialog.new_session.apply_defaults(&defaults);
+        }
     }
     true
 }
@@ -695,7 +953,28 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
         crate::network_settings::PAGE => crate::network_settings::ROWS,
         SETTINGS_DAEMON_PAGE => 13,
         CHANNELS_SETTINGS_PAGE => 24,
+        NEW_SESSION_PAGE => NEW_SESSION_ROWS,
         _ => 4,
+    }
+}
+
+fn save_new_session_editor(
+    dialog: &mut view::SettingsDialog,
+    preferences: &dyn display_preferences::DisplayPreferencesBackend,
+    status: &mut String,
+) {
+    match preferences.save_new_session_defaults(&dialog.new_session.as_defaults()) {
+        Ok(saved) => {
+            dialog.new_session.apply_defaults(&saved);
+            dialog.new_session.loaded = true;
+            *status = "新对话默认值已保存".to_owned();
+        }
+        Err(error) => {
+            *status = format!("保存新对话默认设置失败：{error}");
+            if let Ok(current) = preferences.new_session_defaults() {
+                dialog.new_session.apply_defaults(&current);
+            }
+        }
     }
 }
 
@@ -1051,6 +1330,92 @@ mod input_tests {
             InputAction::Confirm.apply(&mut dialog),
             InputOutcome::Daemon(DaemonAction::Restart)
         ));
+    }
+
+    #[test]
+    fn new_session_page_persists_model_mode_and_permission() {
+        let runtime =
+            blora_runtime::Runtime::new(blora_storage::SqliteStore::open_in_memory().unwrap());
+        let mut slot = Some(view::SettingsDialog::new(NEW_SESSION_PAGE));
+        let mut stack = crate::dialogs::DialogStack::default();
+        stack.activate(crate::dialogs::DialogId::Settings);
+        let mut onboarding = None;
+        let mut status = String::new();
+        let mut reduce_motion = false;
+        let mut message_roles = true;
+        let mut permission = PermissionMode::Auto;
+        let mut hide_tools = false;
+        let mut model = String::new();
+        let mut provider = String::new();
+        macro_rules! step {
+            ($action:expr) => {{
+                assert!(dispatch_input_with(
+                    $action,
+                    Some(crate::dialogs::DialogId::Settings),
+                    &mut slot,
+                    &mut stack,
+                    &mut onboarding,
+                    &runtime,
+                    &mut Values {
+                        reduce_motion: &mut reduce_motion,
+                        message_roles: &mut message_roles,
+                        permission: &mut permission,
+                        hide_tools: &mut hide_tools,
+                        model: &mut model,
+                        provider: &mut provider,
+                    },
+                    &mut status,
+                    &mut None,
+                ));
+            }};
+        }
+        // Lazy load triggers on first interaction with page 7.
+        step!(InputAction::Move(true));
+        assert!(slot.as_ref().unwrap().new_session.loaded);
+        // Select mode row and cycle forward once: "" -> "code" -> "work".
+        step!(InputAction::SelectRow(1));
+        step!(InputAction::Adjust(true));
+        assert_eq!(runtime.new_session_defaults().unwrap().mode, "work");
+        // Select permission row and cycle forward once: "" -> "auto" -> "acceptEdits".
+        step!(InputAction::SelectRow(2));
+        step!(InputAction::Adjust(true));
+        assert_eq!(
+            runtime.new_session_defaults().unwrap().permission_mode,
+            "acceptEdits"
+        );
+        // Model row: begin typing a fresh provider/model and confirm.
+        step!(InputAction::SelectRow(0));
+        for ch in "crewrouter/gpt-5".chars() {
+            assert!(InputAction::key_for_dialog(KeyCode::Char(ch), slot.as_ref()).is_some());
+            step!(InputAction::key_for_dialog(KeyCode::Char(ch), slot.as_ref()).unwrap());
+        }
+        assert!(slot.as_ref().unwrap().new_session.model_draft.is_some());
+        step!(InputAction::Confirm);
+        let saved = runtime.new_session_defaults().unwrap();
+        assert_eq!(saved.provider, "crewrouter");
+        assert_eq!(saved.model, "gpt-5");
+        assert_eq!(
+            slot.as_ref().unwrap().new_session.model_display(),
+            "crewrouter/gpt-5"
+        );
+        // Bare model without provider shows an error and reverts to last saved value.
+        step!(InputAction::SelectRow(0));
+        for _ in 0..40 {
+            step!(InputAction::Backspace);
+        }
+        for ch in "bare".chars() {
+            step!(InputAction::Char(ch));
+        }
+        step!(InputAction::Confirm);
+        assert!(status.contains("provider/model"), "{status}");
+        assert_eq!(runtime.new_session_defaults().unwrap().model, "gpt-5");
+        // Reset row clears all overrides.
+        step!(InputAction::SelectRow(3));
+        assert_eq!(
+            runtime.new_session_defaults().unwrap(),
+            blora_storage::NewSessionDefaults::default()
+        );
+        assert_eq!(settings_page_len(NEW_SESSION_PAGE), 4);
     }
 
     #[test]

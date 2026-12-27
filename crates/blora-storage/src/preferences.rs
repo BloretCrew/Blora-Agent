@@ -41,6 +41,15 @@ pub struct WorkspaceDefault {
     pub model: String,
 }
 
+/// Defaults applied when opening a brand-new conversation (empty string = 跟随默认).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewSessionDefaults {
+    pub mode: String,
+    pub permission_mode: String,
+    pub provider: String,
+    pub model: String,
+}
+
 /// Sanitized, non-authoritative record from an opt-in permission shadow review.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowEvaluationRecord {
@@ -294,6 +303,28 @@ impl SqliteStore {
                 "INSERT INTO tui_text_preferences (key, value) VALUES ('permission-mode', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [mode],
+            )
+            .map_err(BloraError::storage)?;
+        Ok(())
+    }
+
+    pub fn tui_text_value(&self, key: &str) -> Result<Option<String>> {
+        self.lock()
+            .query_row(
+                "SELECT value FROM tui_text_preferences WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(BloraError::storage)
+    }
+
+    pub fn set_tui_text_value(&self, key: &str, value: &str) -> Result<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO tui_text_preferences (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![key, value],
             )
             .map_err(BloraError::storage)?;
         Ok(())
@@ -589,6 +620,25 @@ mod tests {
                 .unwrap()
                 .tui_reduce_motion()
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn generic_tui_text_value_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("text-pref.sqlite")).unwrap();
+        assert_eq!(store.tui_text_value("new-session-mode").unwrap(), None);
+        store
+            .set_tui_text_value("new-session-mode", "agent")
+            .unwrap();
+        assert_eq!(
+            store.tui_text_value("new-session-mode").unwrap().as_deref(),
+            Some("agent")
+        );
+        store.set_tui_text_value("new-session-mode", "").unwrap();
+        assert_eq!(
+            store.tui_text_value("new-session-mode").unwrap().as_deref(),
+            Some("")
         );
     }
 }
