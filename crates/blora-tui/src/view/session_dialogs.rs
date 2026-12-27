@@ -255,6 +255,7 @@ fn render_settings_body(
         "Daemon",
         "联网",
         "网络",
+        "GitHub",
     ];
     debug_assert_eq!(pages.len(), crate::settings::SETTINGS_PAGE_COUNT);
     let tab_width = (tabs.width / pages.len() as u16).max(1);
@@ -372,6 +373,7 @@ fn render_settings_body(
         ],
         crate::web_settings::PAGE => dialog.web_rows(model.tick),
         crate::network_settings::PAGE => dialog.network_rows(model.tick),
+        crate::github_settings::PAGE => dialog.github_rows(model.tick),
         _ => {
             let daemon = &dialog.daemon;
             let status = if let Some(error) = &daemon.error {
@@ -543,6 +545,15 @@ fn render_settings_body(
                     crate::network_settings::PAGE,
                     crate::network_settings::LAN_SESSIONS | crate::network_settings::RATE_STATUS,
                 ) if dialog.daemon.available => Some("  Enter 执行"),
+                (crate::github_settings::PAGE, crate::github_settings::MODE) => Some("  ‹ ›"),
+                (crate::github_settings::PAGE, crate::github_settings::PERMISSION) => Some("  ‹ ›"),
+                (crate::github_settings::PAGE, crate::github_settings::BASE_URL)
+                | (crate::github_settings::PAGE, crate::github_settings::PROVIDER)
+                | (crate::github_settings::PAGE, crate::github_settings::MODEL)
+                | (crate::github_settings::PAGE, crate::github_settings::MENTIONS) => {
+                    Some("  Enter 编辑")
+                }
+                (crate::github_settings::PAGE, _) => Some("  Enter 执行"),
                 (0, 4) => Some("  Enter ↗"),
                 (2, 0..=1) if value != "默认" => Some("  ← 重置"),
                 (3, 5) if dialog.daemon.available => Some("  Enter"),
@@ -576,6 +587,14 @@ fn render_settings_body(
             "←→ 修改 · Enter 保存到 Daemon · Esc 撤销"
         } else {
             "↑↓ 选择 · ←→/数字改端口 · Enter 操作 · Tab 切换 · Esc 返回"
+        }
+    } else if dialog.page == crate::github_settings::PAGE {
+        if dialog.github_editor.input_editing() {
+            "输入内容 · Enter 确认 · Esc 取消输入"
+        } else if dialog.github_editor.busy {
+            "正在请求 GitHub 工作流接口 · Esc 返回"
+        } else {
+            "↑↓ 选择 · Enter 编辑/执行 · 预览/写入前先生效当前输入 · Tab 切换 · Esc 返回"
         }
     } else if dialog.page == crate::settings::SETTINGS_DAEMON_PAGE {
         if dialog.daemon_confirm.is_some() {

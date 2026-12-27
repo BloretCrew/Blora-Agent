@@ -13,7 +13,7 @@ static MARKDOWN_BLOCK_SPACING: AtomicBool = AtomicBool::new(true);
 static HIDE_EMPTY_SESSIONS: AtomicBool = AtomicBool::new(true);
 static INFO_PANEL_BARS: AtomicBool = AtomicBool::new(true);
 
-pub(crate) const SETTINGS_PAGE_COUNT: usize = 6;
+pub(crate) const SETTINGS_PAGE_COUNT: usize = 7;
 pub(crate) const SETTINGS_DAEMON_PAGE: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,10 +97,16 @@ impl InputAction {
         })
     }
 
-    pub(super) fn key_for(key: KeyCode, network_page: bool) -> Option<Self> {
+    pub(super) fn key_for(key: KeyCode, network_page: bool, github_page: bool) -> Option<Self> {
         if network_page {
             match key {
                 KeyCode::Char(ch) if ch.is_ascii_digit() => return Some(Self::Char(ch)),
+                KeyCode::Backspace => return Some(Self::Backspace),
+                _ => {}
+            }
+        } else if github_page {
+            match key {
+                KeyCode::Char(ch) => return Some(Self::Char(ch)),
                 KeyCode::Backspace => return Some(Self::Backspace),
                 _ => {}
             }
@@ -125,6 +131,9 @@ impl InputAction {
         }
         if dialog.page == crate::network_settings::PAGE {
             return self.apply_network(dialog);
+        }
+        if dialog.page == crate::github_settings::PAGE {
+            return self.apply_github(dialog);
         }
         let onboarding_row = |row| dialog.page == 0 && row == 4;
         match self {
@@ -176,6 +185,44 @@ impl InputAction {
                     dialog.adjust_web(true);
                 }
             }
+        }
+        InputOutcome::Stay
+    }
+
+    fn apply_github(self, dialog: &mut view::SettingsDialog) -> InputOutcome {
+        use crate::github_settings::ROWS;
+        if dialog.github_editor.busy {
+            if let Self::Move(down) = self {
+                dialog.github_stop_input(false);
+                dialog.move_selection(down, ROWS);
+            }
+            return InputOutcome::Stay;
+        }
+        match self {
+            Self::Char(ch) => dialog.github_type_char(ch),
+            Self::Backspace => dialog.github_backspace(),
+            Self::Move(down) => {
+                dialog.github_stop_input(false);
+                dialog.move_selection(down, ROWS);
+            }
+            Self::Cancel if dialog.github_editor.input_editing() => {
+                dialog.github_stop_input(false);
+            }
+            Self::Cancel => return InputOutcome::Close,
+            Self::NextPage => {
+                dialog.github_stop_input(false);
+                dialog.next_page(SETTINGS_PAGE_COUNT);
+            }
+            Self::SelectPage(page) => {
+                dialog.github_stop_input(false);
+                dialog.select_page(page, SETTINGS_PAGE_COUNT);
+            }
+            Self::Adjust(forward) => dialog.github_adjust(forward),
+            Self::SelectRow(row) => {
+                dialog.github_stop_input(false);
+                dialog.select_row(row, ROWS);
+            }
+            Self::Confirm => dialog.github_confirm(),
         }
         InputOutcome::Stay
     }
@@ -678,6 +725,7 @@ pub(crate) fn settings_page_len(page: usize) -> usize {
         1 => 10,
         crate::web_settings::PAGE => crate::web_settings::ROWS,
         crate::network_settings::PAGE => crate::network_settings::ROWS,
+        crate::github_settings::PAGE => crate::github_settings::ROWS,
         SETTINGS_DAEMON_PAGE => 13,
         _ => 4,
     }

@@ -448,6 +448,11 @@ pub(super) fn dispatch(mut context: KeyboardContext<'_, '_, '_>) -> KeyboardOutc
                 .settings_dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.page == crate::network_settings::PAGE),
+            context
+                .modal_presence
+                .settings_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.page == crate::github_settings::PAGE),
         ) && {
             let was_focus = settings::focus_mode();
             let main_owner = permission_owner_is_main;

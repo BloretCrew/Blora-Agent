@@ -87,6 +87,7 @@ pub(crate) enum Command {
     Usage(SessionId),
     LoadSettings,
     WebStatus(SessionId, Option<serde_json::Value>),
+    GithubWorkflow(SessionId, crate::github_settings::Request),
     DaemonStatus,
     NetworkStatus(Option<serde_json::Value>),
     NetworkAction(crate::network_settings::NetworkAction),
@@ -107,6 +108,11 @@ pub(crate) enum Reply {
     Panel(String),
     SettingsSnapshot(serde_json::Value),
     WebStatus(SessionId, Result<serde_json::Value, String>),
+    GithubWorkflow(
+        SessionId,
+        crate::github_settings::Kind,
+        Result<serde_json::Value, String>,
+    ),
     Exited,
     ExitRejected(String),
     RecoveryReview(SessionId, String, String),
@@ -1607,6 +1613,22 @@ impl Worker {
                     });
                     self.send(Reply::WebStatus(id, result));
                 }
+                Command::GithubWorkflow(id, request) => {
+                    let kind = request.kind();
+                    let result = match request {
+                        crate::github_settings::Request::Load => {
+                            self.client.github_workflow(id.as_str())
+                        }
+                        crate::github_settings::Request::Preview(body) => {
+                            self.client.preview_github_workflow(id.as_str(), &body)
+                        }
+                        crate::github_settings::Request::Install(body) => {
+                            self.client.install_github_workflow(id.as_str(), &body)
+                        }
+                    }
+                    .map_err(text);
+                    self.send(Reply::GithubWorkflow(id, kind, result));
+                }
                 Command::LoadSettings => {
                     let settings = self.client.settings().map_err(text)?;
                     self.send(Reply::SettingsSnapshot(settings));
@@ -2867,6 +2889,14 @@ impl Ui {
                         }
                     }
                 }
+                Ok(Reply::GithubWorkflow(id, kind, result)) => {
+                    if let Some(dialog) = settings_dialog.as_mut()
+                        && dialog.github_editor.session.as_ref() == Some(&id)
+                    {
+                        dialog.github_editor.finish(kind, result);
+                        changed = true;
+                    }
+                }
                 Ok(Reply::NetworkStatus(result)) => {
                     changed = true;
                     if let Some(dialog) = settings_dialog.as_mut() {
@@ -3744,6 +3774,10 @@ impl Ui {
                             .settings_dialog
                             .as_ref()
                             .is_some_and(|d| d.page == crate::network_settings::PAGE),
+                        dialogs
+                            .settings_dialog
+                            .as_ref()
+                            .is_some_and(|d| d.page == crate::github_settings::PAGE),
                     )
                 {
                     let mut daemon_action = None;

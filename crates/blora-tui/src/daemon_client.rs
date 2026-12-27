@@ -13,6 +13,7 @@ mod connection;
 mod connector_api;
 mod dto;
 mod events_api;
+mod github_api;
 mod preferences;
 mod run_api;
 mod session_api;

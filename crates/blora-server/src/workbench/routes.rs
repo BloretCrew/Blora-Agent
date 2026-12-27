@@ -15,6 +15,14 @@ pub(super) fn build() -> Router<AppState> {
         .route("/api/providers/catalog", get(providers::catalog))
         .route("/api/providers/{provider}/models", get(providers::models))
         .route(
+            "/api/github/workflow",
+            get(github_workflow::get_workflow).post(github_workflow::save_workflow),
+        )
+        .route(
+            "/api/github/workflow/preview",
+            post(github_workflow::preview_workflow),
+        )
+        .route(
             "/api/crewrouter/connection",
             get(crewrouter::connection)
                 .post(crewrouter::save_connection)
