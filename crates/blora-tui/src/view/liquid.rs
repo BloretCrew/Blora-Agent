@@ -67,7 +67,7 @@ pub(crate) fn desktop(area: Rect) -> Option<Desktop> {
 /// must go through this so the hit regions match what is painted.
 #[must_use]
 pub(crate) fn workspace_area(area: Rect) -> Rect {
-    desktop(area).map_or(area, |desktop| desktop.workspace)
+    area
 }
 
 fn rgb(color: Color, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
@@ -90,175 +90,34 @@ pub(crate) fn mix(a: Color, b: Color, t: f64) -> Color {
     Color::Rgb(lerp(ar, br), lerp(ag, bg), lerp(ab, bb))
 }
 
-thread_local! {
-    static WALLPAPER_CACHE: std::cell::RefCell<Option<WallpaperCache>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-struct WallpaperCache {
-    key: (u16, u16, u16, u16, Color, Color, Color),
-    rows: Vec<Vec<Color>>,
-}
-
 /// Paint the desktop wallpaper: a soft base with two diagonal light bands,
-/// echoing the Liquid skin's layered wave wallpaper. The trigonometric gradient
-/// is cached per geometry/palette so per-frame repaints are plain color blits.
+/// echoing the Liquid skin's layered wave wallpaper.
 pub(crate) fn paint_wallpaper(buf: &mut Buffer, area: Rect, theme: &Theme) {
     let area = area.intersection(buf.area);
     if area.is_empty() {
         return;
     }
-    let key = (
-        area.x,
-        area.y,
-        area.width,
-        area.height,
-        theme.wallpaper,
-        theme.wallpaper_band,
-        theme.wallpaper_glow,
-    );
-    WALLPAPER_CACHE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let fresh = !slot.as_ref().is_some_and(|cache| cache.key == key);
-        if fresh {
-            let width = f64::from(area.width.max(1));
-            let height = f64::from(area.height.max(1));
-            let mut rows = Vec::with_capacity(usize::from(area.height));
-            for y in 0..area.height {
-                let v = f64::from(y) / height;
-                let mut row = Vec::with_capacity(usize::from(area.width));
-                for x in 0..area.width {
-                    let u = f64::from(x) / width;
-                    let color = if theme.painted() {
-                        // Two long waves sweeping from the top right to the bottom left.
-                        let d = u * 1.1 - v * 0.9;
-                        let wave = (d * 4.6 + (v * 3.1).sin() * 0.8).sin() * 0.5 + 0.5;
-                        let band = wave.powf(1.6);
-                        let glow = (-((u - 0.82).powi(2) * 3.2 + (v - 0.95).powi(2) * 5.0)).exp();
-                        let base = mix(theme.wallpaper, theme.wallpaper_band, band);
-                        mix(base, theme.wallpaper_glow, glow * 0.8)
-                    } else {
-                        Color::Reset
-                    };
-                    row.push(color);
-                }
-                rows.push(row);
-            }
-            *slot = Some(WallpaperCache { key, rows });
-        }
-        if let Some(cache) = slot.as_ref() {
-            for y in area.y..area.bottom() {
-                let row = &cache.rows[usize::from(y - area.y)];
-                for x in area.x..area.right() {
-                    if let Some(cell) = buf.cell_mut((x, y)) {
-                        cell.reset();
-                        cell.set_bg(row[usize::from(x - area.x)]);
-                        cell.set_fg(theme.text);
-                    }
-                }
-            }
-        }
-    });
-}
-
-/// Fill a content sheet with the paper colour and round its corners against
-/// the glass frame that holds it. Only blank cells receive corner glyphs.
-pub(crate) fn paint_sheet(buf: &mut Buffer, rect: Rect, theme: &Theme) {
-    let rect = rect.intersection(buf.area);
-    if rect.is_empty() {
-        return;
-    }
-    for y in rect.y..rect.bottom() {
-        for x in rect.x..rect.right() {
+    let width = f64::from(area.width.max(1));
+    let height = f64::from(area.height.max(1));
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let u = f64::from(x - area.x) / width;
+            let v = f64::from(y - area.y) / height;
+            let color = if theme.painted() {
+                // Two long waves sweeping from the top right to the bottom left.
+                let d = u * 1.1 - v * 0.9;
+                let wave = (d * 4.6 + (v * 3.1).sin() * 0.8).sin() * 0.5 + 0.5;
+                let band = wave.powf(1.6);
+                let glow = (-((u - 0.82).powi(2) * 3.2 + (v - 0.95).powi(2) * 5.0)).exp();
+                let base = mix(theme.wallpaper, theme.wallpaper_band, band);
+                mix(base, theme.wallpaper_glow, glow * 0.8)
+            } else {
+                Color::Reset
+            };
             if let Some(cell) = buf.cell_mut((x, y)) {
                 cell.reset();
-                cell.set_bg(theme.bg);
+                cell.set_bg(color);
                 cell.set_fg(theme.text);
-            }
-        }
-    }
-    round_sheet(buf, rect, theme);
-}
-
-/// Paint only the outer glass border of `rect` (corners + glass rim), leaving
-/// interior cells untouched. Backdrop colours are captured before painting so
-/// quadrant glyphs blend against whatever was underneath. Used for the main
-/// window frame and dialogs, where repainting the interior twice is wasteful.
-pub(crate) fn paint_glass_frame(buf: &mut Buffer, rect: Rect, edge: Edge, theme: &Theme) {
-    let rect = rect.intersection(buf.area);
-    if rect.is_empty() || !theme.painted() || rect.width < 2 || rect.height < 2 {
-        return;
-    }
-    let bottom_y = rect.bottom() - 1;
-    let top_backdrop: Vec<Color> = (rect.x..rect.right())
-        .map(|x| {
-            buf.cell((x, rect.y))
-                .map_or(theme.wallpaper, |cell| cell.bg)
-        })
-        .collect();
-    let bottom_backdrop: Vec<Color> = (rect.x..rect.right())
-        .map(|x| {
-            buf.cell((x, bottom_y))
-                .map_or(theme.wallpaper, |cell| cell.bg)
-        })
-        .collect();
-    let fill_cell = |buf: &mut Buffer, x: u16, y: u16| {
-        if let Some(cell) = buf.cell_mut((x, y)) {
-            cell.reset();
-            cell.set_bg(theme.glass);
-            cell.set_fg(theme.text);
-        }
-    };
-    for x in rect.x..rect.right() {
-        fill_cell(buf, x, rect.y);
-        fill_cell(buf, x, bottom_y);
-    }
-    for y in rect.y + 1..bottom_y {
-        fill_cell(buf, rect.x, y);
-        fill_cell(buf, rect.right() - 1, y);
-    }
-    let last = usize::from(rect.width) - 1;
-    match edge {
-        Edge::Full => {
-            for (offset, x) in (rect.x..rect.right()).enumerate() {
-                if offset == 0 || offset == last {
-                    let (top, bottom) = if offset == 0 {
-                        ("▟", "▜")
-                    } else {
-                        ("▙", "▛")
-                    };
-                    for (y, symbol, under) in [
-                        (rect.y, top, top_backdrop[offset]),
-                        (bottom_y, bottom, bottom_backdrop[offset]),
-                    ] {
-                        if let Some(cell) = buf.cell_mut((x, y)) {
-                            cell.set_symbol(symbol);
-                            cell.set_fg(theme.glass);
-                            cell.set_bg(under);
-                        }
-                    }
-                }
-            }
-        }
-        Edge::Half => {
-            for (offset, x) in (rect.x..rect.right()).enumerate() {
-                let (top, bottom) = if offset == 0 {
-                    ("▗", "▝")
-                } else if offset == last {
-                    ("▖", "▘")
-                } else {
-                    ("▄", "▀")
-                };
-                for (y, symbol, under) in [
-                    (rect.y, top, top_backdrop[offset]),
-                    (bottom_y, bottom, bottom_backdrop[offset]),
-                ] {
-                    if let Some(cell) = buf.cell_mut((x, y)) {
-                        cell.set_symbol(symbol);
-                        cell.set_fg(theme.glass);
-                        cell.set_bg(under);
-                    }
-                }
             }
         }
     }
@@ -501,8 +360,6 @@ mod tests {
             workspace_area(Rect::new(0, 0, 80, 24)),
             Rect::new(0, 0, 80, 24)
         );
-        let large = Rect::new(0, 0, 160, 40);
-        assert_eq!(workspace_area(large), desktop(large).unwrap().workspace);
     }
 
     #[test]

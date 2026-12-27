@@ -30,19 +30,6 @@ pub(super) fn git_graph_lines(log: &str, theme: &Theme) -> Vec<Line<'static>> {
 }
 
 fn paint_dialog_chrome(frame: &mut Frame<'_>, area: Rect, theme: &Theme) -> Rect {
-    if theme.painted() && area.width >= 4 && area.height >= 4 {
-        // Liquid dialog: a glass rim with soft half-block corners holding a
-        // calm paper sheet — no 1px hairline outline or rim glow.
-        liquid::paint_glass_frame(frame.buffer_mut(), area, liquid::Edge::Half, theme);
-        let inner = Rect::new(
-            area.x + 1,
-            area.y + 1,
-            area.width.saturating_sub(2),
-            area.height.saturating_sub(2),
-        );
-        liquid::paint_sheet(frame.buffer_mut(), inner, theme);
-        return inner;
-    }
     frame.render_widget(ratatui::widgets::Clear, area);
     let block = Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
@@ -958,7 +945,7 @@ pub fn render_git_dialog(
     match dialog.page {
         0 => render_git_commit_page(frame, body, dialog, theme, &mut hits, tick),
         1 => {
-            render_git_graph_page(frame, body, dialog, theme, &mut hits, tick);
+            render_git_graph_page(frame, body, dialog, theme, &mut hits);
         }
         2 => {
             let lines = git_feedback_lines(dialog.feedback.as_deref(), body.width as usize);
@@ -1006,10 +993,9 @@ fn render_git_graph_page(
     dialog: &GitDialog,
     theme: &Theme,
     hits: &mut HitMap,
-    tick: u64,
 ) {
     if dialog.commit_hash.is_some() {
-        render_git_commit_detail(frame, body, dialog, theme, hits, tick);
+        render_git_commit_detail(frame, body, dialog, theme, hits);
         return;
     }
     let graph_area = Rect::new(
@@ -1064,7 +1050,6 @@ fn render_git_commit_detail(
     dialog: &GitDialog,
     theme: &Theme,
     hits: &mut HitMap,
-    tick: u64,
 ) {
     let inner = Rect::new(
         body.x.saturating_add(1),
@@ -1097,18 +1082,16 @@ fn render_git_commit_detail(
     let content_lines: Vec<Line<'static>> =
         if dialog.commit_loading && dialog.commit_detail.is_empty() {
             vec![Line::from(Span::styled(
-                format!(" {} 正在读取提交详情…", spinner(tick)),
+                format!(" {} 正在读取提交详情…", spinner(0)),
                 theme.mute(),
             ))]
         } else if dialog.commit_detail.is_empty() {
             vec![Line::from(Span::styled("暂无提交详情", theme.mute()))]
         } else {
-            let max_rows = usize::from(text_area.height).saturating_mul(2).max(1);
             dialog
                 .commit_detail
                 .lines()
                 .skip(dialog.scroll)
-                .take(max_rows)
                 .map(|line| {
                     let style = git_diff_style(line, theme);
                     Line::from(Span::styled(line.to_owned(), style)).style(style)
@@ -1143,7 +1126,7 @@ fn render_git_commit_detail(
             theme.fg(theme.text).bg(theme.bg_raised)
         };
         let text = if dialog.commit_working && index == 0 {
-            format!(" {} 处理中…", spinner(tick))
+            format!(" {} 处理中…", spinner(0))
         } else {
             label
         };
@@ -1203,7 +1186,7 @@ fn render_git_commit_page(
         (body, None)
     };
     if let Some(diff) = diff_area {
-        render_git_diff(frame, diff, dialog, theme, hits, tick);
+        render_git_diff(frame, diff, dialog, theme, hits);
     }
     let message = Rect::new(body.x + 1, body.y + 1, body.width.saturating_sub(2), 1);
     let left_width = message.width / 2;
@@ -1346,7 +1329,6 @@ fn render_git_diff(
     dialog: &GitDialog,
     theme: &Theme,
     hits: &mut HitMap,
-    tick: u64,
 ) {
     let block = Block::default()
         .borders(ratatui::widgets::Borders::LEFT)
@@ -1376,12 +1358,10 @@ fn render_git_diff(
         content.height.saturating_sub(3),
     );
     hits.git_diff = Some(text_area);
-    let max_rows = usize::from(text_area.height).saturating_mul(2).max(1);
     let lines: Vec<Line<'static>> = dialog
         .diff_text
         .lines()
         .skip(dialog.diff_scroll)
-        .take(max_rows)
         .map(|line| {
             let style = git_diff_style(line, theme);
             Line::from(Span::styled(line.to_owned(), style)).style(style)

@@ -252,8 +252,8 @@
     toggleButton.focus();
   }
   function toggle() { if (panel.hidden) { open(); panel.focus(); } else close(); }
-  async function removeTab() {
-    if (active === 'files' && !await dismiss()) return;
+  function removeTab() {
+    if (active === 'files' && !dismiss()) return;
     if (active === 'chat') {
       $('Prompt').value = '';
       $('Messages').replaceChildren();
@@ -343,17 +343,9 @@
 
   // Files: preserve the read revision and the original line endings on save.
   function dirty() { return file && file.text !== file.original; }
-  async function askConfirm(message) {
-    let dlg = null;
-    try { if (typeof Dialog !== 'undefined') dlg = Dialog; } catch (_) { /* not in scope */ }
-    if (dlg && typeof dlg.confirm === 'function') {
-      return Boolean(await dlg.confirm(t('确认'), message, { danger: true }));
-    }
-    return window.confirm(message);
-  }
-  async function discard() { return !dirty() || await askConfirm(t('放弃文件未保存的修改？')); }
-  async function dismiss() {
-    if (!await discard()) return false;
+  function discard() { return !dirty() || confirm(t('放弃文件未保存的修改？')); }
+  function dismiss() {
+    if (!discard()) return false;
     file = null;
     editor();
     return true;
@@ -445,11 +437,11 @@
   async function openFile(path) {
     const origin = session;
     if (active !== 'files' || panel.hidden) await open('files');
-    if (origin !== session || active !== 'files' || !view || !await discard()) return;
+    if (origin !== session || active !== 'files' || !view || !discard()) return;
     return task(async v => {
       const before = file?.text;
       const { contents, revision } = await api(v, `${v.base}/files/content?path=${enc(path)}`);
-      if (before !== file?.text && !await discard()) return;
+      if (before !== file?.text && !discard()) return;
       const text = contents.replace(/\r\n/g, '\n');
       file = { path, text, original: text, revision, crlf: contents.includes('\r\n') };
       editor();
@@ -495,7 +487,7 @@
     await output(v, items.find(item => item.id === process?.id) || items[0]);
   }
   $('Kill').onclick = () => task(async v => {
-    if (!process || !supports('processes.kill') || !(await askConfirm(`${t('终止后台进程？')}\n${process.command}`))) return;
+    if (!process || !supports('processes.kill') || !confirm(`${t('终止后台进程？')}\n${process.command}`)) return;
     const { message } = await api(v, `${v.base}/processes/${enc(process.id)}/kill?all=1`, {});
     hint(message);
     await processes(v);

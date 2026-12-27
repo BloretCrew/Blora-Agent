@@ -396,7 +396,7 @@ fn render_settings_body(
             let status = if let Some(error) = &daemon.error {
                 format!("错误：{error}")
             } else if daemon.loading {
-                format!("{} 读取中…", spinner(model.tick))
+                "读取中…".to_owned()
             } else if daemon.available {
                 "运行中".to_owned()
             } else {
@@ -425,7 +425,7 @@ fn render_settings_body(
                 if !daemon.available {
                     "不可用".to_owned()
                 } else if daemon.loading {
-                    format!("{} 处理中…", spinner(model.tick))
+                    "处理中…".to_owned()
                 } else if dialog.daemon_confirm == Some(row) {
                     "再次 Enter 确认".to_owned()
                 } else {

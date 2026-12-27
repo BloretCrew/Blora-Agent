@@ -73,9 +73,9 @@ pub(super) fn render_dialog(
             .map(|dialog| render_harness_dialog(frame, area, model, dialog, theme));
     }
     if id == DialogId::Mcp {
-        return model.mcp_dialog.map(|dialog| {
-            render_mcp_dialog(frame, area, dialog, model.pointer, theme, model.tick)
-        });
+        return model
+            .mcp_dialog
+            .map(|dialog| render_mcp_dialog(frame, area, dialog, model.pointer, theme));
     }
     if id == DialogId::Permission {
         return model

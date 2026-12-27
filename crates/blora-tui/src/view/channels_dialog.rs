@@ -180,7 +180,7 @@ pub(crate) fn render_channels_settings(
         ChannelsScreen::Edit => render_edit(frame, content, channels, pointer, theme, hits),
         ChannelsScreen::Qr => render_qr(frame, content, channels, theme, tick),
         ChannelsScreen::Pairing => render_pairing(frame, content, channels, theme, tick, hits),
-        ChannelsScreen::Groups => render_groups(frame, content, channels, theme, tick, hits),
+        ChannelsScreen::Groups => render_groups(frame, content, channels, theme, hits),
     }
 }
 
@@ -922,7 +922,6 @@ fn render_groups(
     area: Rect,
     channels: &ChannelsState,
     theme: &Theme,
-    tick: u64,
     hits: &mut HitMap,
 ) {
     if area.height < 2 || area.width < 10 {
@@ -957,8 +956,7 @@ fn render_groups(
             let g = &channels.groups.pending[idx];
             (
                 format!(
-                    "{} [待批准] {} · 群 {} · 申请人 {} ({})",
-                    spinner(tick),
+                    "⏳ [待批准] {} · 群 {} · 申请人 {} ({})",
                     g.channel_id,
                     g.group_id,
                     g.requester_name.as_deref().unwrap_or("-"),
@@ -1210,27 +1208,21 @@ mod quick_bar_tests {
         ] {
             let mut channels = ChannelsState::default();
             if screen == ChannelsScreen::Pairing {
-                channels
-                    .pairing
-                    .pending
-                    .push(blora_types::channels::PendingPairingView {
-                        channel_id: "c1".into(),
-                        platform: "qq".into(),
-                        user_id: "u1".into(),
-                        user_name: None,
-                        created_at_ms: 1,
-                        expires_at_ms: 10_000,
-                    });
-                channels
-                    .pairing
-                    .approved
-                    .push(blora_types::channels::ApprovedUser {
-                        channel_id: "c1".into(),
-                        platform: "qq".into(),
-                        user_id: "u2".into(),
-                        user_name: None,
-                        approved_at_ms: 1,
-                    });
+                channels.pairing.pending.push(blora_types::channels::PendingPairingView {
+                    channel_id: "c1".into(),
+                    platform: "qq".into(),
+                    user_id: "u1".into(),
+                    user_name: None,
+                    created_at_ms: 1,
+                    expires_at_ms: 10_000,
+                });
+                channels.pairing.approved.push(blora_types::channels::ApprovedUser {
+                    channel_id: "c1".into(),
+                    platform: "qq".into(),
+                    user_id: "u2".into(),
+                    user_name: None,
+                    approved_at_ms: 1,
+                });
             }
             channels.screen = screen;
             channels.initialized = true;

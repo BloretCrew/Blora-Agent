@@ -179,10 +179,10 @@ blora-search.ml-filter-search input {
 }
 
 .ml-filter-view-btn.is-active {
-  background: var(--selection-glass, var(--card, #fff));
-  color: var(--text, var(--foreground, #0f172a));
-  font-weight: 600;
-  box-shadow: var(--selection-glass-shadow, 0 1px 3px rgba(0, 0, 0, 0.08));
+  background: var(--card, #fff);
+  color: var(--foreground, #0f172a);
+  font-weight: 500;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
 .ml-filter-quick-row {
@@ -209,26 +209,24 @@ blora-search.ml-filter-search input {
   align-items: center;
   height: 26px;
   padding: 0 11px;
-  border: 0;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
   border-radius: 999px;
-  background: var(--field, var(--lg-chip-bg, rgba(128, 128, 128, 0.08)));
-  color: var(--text-2, var(--foreground, inherit));
+  background: var(--lg-chip-bg, rgba(128, 128, 128, 0.08));
+  color: var(--foreground, inherit);
   font-size: 12.5px;
   cursor: pointer;
-  box-shadow: none;
-  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.2s ease;
+  transition: all 0.15s ease;
 }
 
 .ml-filter-chip-btn:hover {
-  background: var(--field-hover, var(--hover));
-  color: var(--text, inherit);
+  border-color: var(--primary, #3b82f6);
 }
 
 .ml-filter-chip-btn.is-active {
-  background: var(--selection-glass, var(--lg-accent-tint, rgba(59, 130, 246, 0.16)));
-  box-shadow: var(--selection-glass-shadow);
-  color: var(--text, var(--lg-accent-ink, var(--primary, #2563eb)));
-  font-weight: 600;
+  background: var(--lg-accent-tint, rgba(59, 130, 246, 0.16));
+  border-color: var(--primary, #3b82f6);
+  color: var(--lg-accent-ink, var(--primary, #2563eb));
+  font-weight: 500;
 }
 
 .ml-filter-advanced[hidden] {
@@ -239,8 +237,8 @@ blora-search.ml-filter-search input {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
   gap: 8px;
-  padding-top: 4px;
-  border-top: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--border, rgba(128, 128, 128, 0.15));
 }
 
 .ml-filter-field {

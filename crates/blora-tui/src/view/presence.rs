@@ -182,7 +182,7 @@ fn entry_line<'a>(
                     let glyph = if animating {
                         spinner(model.tick)
                     } else {
-                        '✦'
+                        '◐'
                     };
                     (glyph, theme.amber)
                 }
