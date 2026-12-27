@@ -51,7 +51,7 @@ Blora Agent 内置纯 Rust 实现的 IM 渠道框架（`crates/blora-server/src/
 | 飞书 | `BLORA_FEISHU_APP_ID`、`BLORA_FEISHU_APP_SECRET`、`BLORA_FEISHU_DOMAIN`（`feishu`/`lark`） |
 | 企业微信 | `BLORA_WECOM_BOT_ID`、`BLORA_WECOM_SECRET` |
 | BlueBubbles | `BLORA_BLUEBUBBLES_SERVER_URL`、`BLORA_BLUEBUBBLES_PASSWORD` |
-| QQ | `BLORA_QQ_APP_ID`、`BLORA_QQ_APP_SECRET`、`BLORA_QQ_BASE_URL`（通常无需改） |
+| QQ | `BLORA_QQ_APP_ID`、`BLORA_QQ_APP_SECRET`、`BLORA_QQ_BASE_URL`（通常无需改）、`BLORA_QQ_TOKEN_URL`（可选，单独覆盖凭证接口地址） |
 
 ## 使用入口
 
@@ -203,7 +203,7 @@ Web 界面内置了正式的图形「设置」窗口（左侧分类栏 + 右侧�
    - 在控制台「开发设置 → IP 白名单」填入 **运行 Blora daemon 机器的公网出口 IP**（纯出站 WSS + HTTPS，不需要公网域名或入站端口，但调用正式 OpenAPI 校验来源 IP）。
    - **正式 vs 沙箱**：正式环境 OpenAPI 基础地址为 `https://api.bot.qq.com`（WSS 接入点由 `GET /gateway` 动态返回，默认 `wss://api.bot.qq.com/websocket/`）。开启「沙箱环境」（`domain: "sandbox"`）后改用官方沙箱接口与网关 `https://sandbox.api.sgroup.qq.com`；若机器人未提交上线审核已下架，正式网关可能返回 `4914`，需先在沙箱联调或完成上线审核。
 2. **凭证与连接**：
-   - 启动时用 `POST {base}/app/getAppAccessToken`（`{"appId", "clientSecret"}`）换取 `access_token` 并缓存（兼容 `expires_in` 为字符串或数字），REST 请求携带 `Authorization: QQBot <token>`。
+   - 启动时向**固定凭证接口** `https://bots.qq.com/app/getAppAccessToken`（`{"appId", "clientSecret"}`，**正式与沙箱环境共用此地址**，不能用沙箱域名请求凭证，否则会报 `HTTP 404 code=11001 不支持的调用`）换取 `access_token` 并缓存（兼容 `expires_in` 为字符串或数字），REST 请求携带 `Authorization: QQBot <token>`。只有业务接口（`/gateway`、`/v2/...`）区分正式 `https://api.bot.qq.com` 与沙箱 `https://sandbox.api.sgroup.qq.com`。一般无需设置 `baseUrl`；仅当自定义 `baseUrl` 指向测试服务时默认连带使用 `{baseUrl}/app/getAppAccessToken`，也可用环境变量 `BLORA_QQ_TOKEN_URL` 单独指定凭证地址。
    - WebSocket 先收 `op=10` Hello，发送 `op=2` Identify（`token: "QQBot <access_token>"`，`intents: 33554432` 即 `1 << 25` `GROUP_AND_C2C_EVENT`）。**默认只订阅这一个 intent**，避免订阅未开通的频道/全量消息 intent 触发 `4014` 连群聊也收不到。支持心跳 `op=1`/`op=11`、`op=6` Resume 断线补发、`op=7` 网关要求重连，以及 `op=9` 会话失效自动重登。
    - 收到 `40011027`（AccessToken 无效/过期）或 HTTP 401 时自动作废缓存重新换取 `access_token`，并**用完全相同的 `msg_id` 与 `msg_seq` 幂等重试一次**。
 3. **群聊与私聊权限策略**：

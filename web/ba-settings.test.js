@@ -515,3 +515,26 @@ test('QQ official platform card, form fields, sandbox switch and redacted secret
   assert.ok(listHtml.includes('App 10200001'));
   assert.ok(!listHtml.includes('start-qr'));
 });
+
+test('open() works when Dialog is a top-level const lexical binding without window.Dialog (real browser)', async () => {
+  const env = makeFakeDialogEnv(baseRoutes());
+  try {
+    let showCalls = 0;
+    const origShow = global.window.Dialog.showModal;
+    global.Dialog = {
+      showModal(opts) { showCalls += 1; return origShow(opts); },
+      confirm: async () => true,
+    };
+    // 浏览器里 blora-dialog.js 用顶层 const Dialog，不挂 window.Dialog。
+    delete global.window.Dialog;
+    const fresh = loadFreshModule();
+    const modal = await fresh.open('channels');
+    assert.ok(modal, 'open() must return a modal, not null');
+    await flush(60);
+    assert.equal(showCalls, 1, 'Dialog.showModal must be called via lexical Dialog binding');
+    assert.ok(env.bodyNode.innerHTML.includes('IM 消息渠道'));
+  } finally {
+    delete global.Dialog;
+    env.cleanup();
+  }
+});

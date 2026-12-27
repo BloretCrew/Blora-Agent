@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 use tungstenite::Message;
 
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 120;
+/// 官方获取 access_token 的固定地址（正式与沙箱环境共用，业务 OpenAPI 才分沙箱域名）。
+pub(crate) const DEFAULT_TOKEN_URL: &str = "https://bots.qq.com/app/getAppAccessToken";
 const DEFAULT_C2C_MAX_SEQ: u32 = 4; // 单聊官方上限 4 次
 const DEFAULT_GROUP_MAX_SEQ: u32 = 4; // 群聊官方默认上限 5 次：留 1 次余量给后续交互
 const SEEN_CAP: usize = 2048;
@@ -240,6 +242,7 @@ pub(crate) fn parse_qq_message_event(
 #[derive(Clone)]
 pub(crate) struct QqApi {
     base: String,
+    token_url: String,
     app_id: String,
     app_secret: String,
     is_custom_base: bool,
@@ -251,10 +254,32 @@ fn parse_body_json(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or(Value::Null)
 }
 
+/// 解析换 token 的完整 URL：默认固定 bots.qq.com（沙箱/正式一致）；
+/// 若显式配置了自定义 baseUrl（如测试 mock 服务）则默认随自定义 base 走，可用 BLORA_QQ_TOKEN_URL 单独覆盖。
+pub(crate) fn resolve_token_url(
+    base_url_override: Option<&str>,
+    env_token_url: Option<&str>,
+) -> String {
+    if let Some(env) = env_token_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return env.to_owned();
+    }
+    if let Some(custom) = base_url_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("{}/app/getAppAccessToken", custom.trim_end_matches('/'));
+    }
+    DEFAULT_TOKEN_URL.to_owned()
+}
+
 impl QqApi {
-    pub fn new(base: &str, is_custom_base: bool, app_id: &str, app_secret: &str) -> Self {
+    pub fn new(
+        base: &str,
+        token_url: String,
+        is_custom_base: bool,
+        app_id: &str,
+        app_secret: &str,
+    ) -> Self {
         Self {
             base: base.trim_end_matches('/').to_owned(),
+            token_url,
             app_id: app_id.to_owned(),
             app_secret: app_secret.to_owned(),
             is_custom_base,
@@ -271,9 +296,19 @@ impl QqApi {
         body: Option<&Value>,
     ) -> (u16, Value) {
         let url = format!("{}{}", self.base, path);
+        self.request_full_url(method, &url, token, body)
+    }
+
+    fn request_full_url(
+        &self,
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> (u16, Value) {
         let mut req = self
             .client
-            .request(method, &url)
+            .request(method, url)
             .set("Content-Type", "application/json; charset=utf-8");
         if let Some(tok) = token {
             req = req.set("Authorization", &format!("QQBot {tok}"));
@@ -308,30 +343,39 @@ impl QqApi {
                 return Ok(token.clone());
             }
         }
-        let (status, body) = self.raw_request(
+        let (status, body) = self.request_full_url(
             "POST",
-            "/app/getAppAccessToken",
+            &self.token_url,
             None,
             Some(&json!({
                 "appId": self.app_id,
                 "clientSecret": self.app_secret,
             })),
         );
-        let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
+        let code = body
+            .get("code")
+            .and_then(Value::as_i64)
+            .or_else(|| body.get("err_code").and_then(Value::as_i64))
+            .unwrap_or(0);
         let token = nonempty_str(&body, "access_token");
         if status != 200 || code != 0 || token.is_none() {
             let msg = nonempty_str(&body, "message").unwrap_or("未知错误");
-            let hint = match code {
-                100016 => "AppID 或 ClientSecret 不正确，请核对 q.qq.com 控制台凭证",
-                100007 => "AppID 无效或机器人状态异常（被封禁/已删除）",
-                10004 => "AppID 对应的机器人不存在",
-                100001 => "获取凭证过于频繁，请稍后重试",
-                _ => "",
+            let hint = match (status, code) {
+                (404, 11001) => "凭证接口路径不受支持：官方换 token 固定走 bots.qq.com/app/getAppAccessToken，请升级 Blora 或检查自定义 baseUrl".to_owned(),
+                (_, 100016) => "AppID 或 ClientSecret 不正确，请核对 q.qq.com 控制台凭证".to_owned(),
+                (_, 100007) => "AppID 无效或机器人状态异常（被封禁/已删除）".to_owned(),
+                (_, 10004) => "AppID 对应的机器人不存在，请确认填的是 q.qq.com 机器人的 AppID".to_owned(),
+                (_, 100001) => "获取凭证过于频繁，请稍后重试".to_owned(),
+                _ => msg.to_owned(),
             };
-            let friendly = if hint.is_empty() {
-                format!("获取 QQ access_token 失败 (HTTP {status}, code={code}): {msg}")
+            let host = url::Url::parse(&self.token_url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| format!("{h}{}", u.path())))
+                .unwrap_or_else(|| self.token_url.clone());
+            let friendly = if hint.contains(msg) {
+                format!("QQ 凭证接口失败 (HTTP {status}, code={code}): {hint} [{host}]")
             } else {
-                format!("获取 QQ access_token 失败 (code={code}): {hint}（{msg}）")
+                format!("QQ 凭证接口失败 (HTTP {status}, code={code}): {hint}；{msg} [{host}]")
             };
             let retryable = matches!(code, 100001) || status >= 500 || status == 0 || status == 429;
             return Err(AdapterError {
@@ -541,7 +585,17 @@ impl QqAdapter {
             .base_url
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        let api = QqApi::new(&cfg.qq_api_base(), is_custom_base, &app_id, &app_secret);
+        let token_url = resolve_token_url(
+            cfg.base_url.as_deref(),
+            std::env::var("BLORA_QQ_TOKEN_URL").ok().as_deref(),
+        );
+        let api = QqApi::new(
+            &cfg.qq_api_base(),
+            token_url,
+            is_custom_base,
+            &app_id,
+            &app_secret,
+        );
         Self {
             cfg: cfg.clone(),
             api,
@@ -1094,5 +1148,41 @@ mod tests {
         assert_eq!(shared.reserve_seq("m1", 4), None);
         assert!(shared.remember_seen("k1"));
         assert!(!shared.remember_seen("k1"));
+    }
+
+    #[test]
+    fn token_url_is_fixed_to_bots_qq_com_even_in_sandbox() {
+        // 沙箱业务地址为 sandbox.api.sgroup.qq.com，但换 token 仍必须走 bots.qq.com（防 404 code=11001 回归）
+        let mut cfg = ChannelConfig::new("qq", "qq-sb-token");
+        cfg.domain = "sandbox".to_owned();
+        let adapter = QqAdapter::new(&cfg);
+        assert_eq!(adapter.api.base, "https://sandbox.api.sgroup.qq.com");
+        assert_eq!(adapter.api.token_url, DEFAULT_TOKEN_URL);
+        assert_eq!(
+            adapter.api.token_url,
+            "https://bots.qq.com/app/getAppAccessToken"
+        );
+
+        // 正式环境同样固定 bots.qq.com
+        let prod_cfg = ChannelConfig::new("qq", "qq-prod-token");
+        let prod_api = QqAdapter::new(&prod_cfg);
+        assert_eq!(prod_api.api.token_url, DEFAULT_TOKEN_URL);
+
+        // 自定义 baseUrl（如本地 mock）默认跟随自定义 base，同时支持显式 token URL 覆盖
+        assert_eq!(
+            resolve_token_url(Some("http://127.0.0.1:12345"), None),
+            "http://127.0.0.1:12345/app/getAppAccessToken"
+        );
+        assert_eq!(
+            resolve_token_url(None, Some("https://proxy.example.com/token")),
+            "https://proxy.example.com/token"
+        );
+        assert_eq!(
+            resolve_token_url(
+                Some("http://127.0.0.1:12345"),
+                Some("https://proxy.example.com/token")
+            ),
+            "https://proxy.example.com/token"
+        );
     }
 }

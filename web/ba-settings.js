@@ -1108,8 +1108,9 @@
           await refreshAll(false);
           break;
         case 'delete-channel': {
-          const confirmed = window.Dialog && typeof window.Dialog.confirm === 'function'
-            ? await window.Dialog.confirm('删除渠道', '确定要删除渠道「' + ds.id + '」吗？配置会被删除，运行中的连接也会停止。', { danger: true, confirmText: '删除', cancelText: '取消' })
+          const dlgApi = dialogApi();
+          const confirmed = dlgApi && typeof dlgApi.confirm === 'function'
+            ? await dlgApi.confirm('删除渠道', '确定要删除渠道「' + ds.id + '」吗？配置会被删除，运行中的连接也会停止。', { danger: true, confirmText: '删除', cancelText: '取消' })
             : false;
           if (!confirmed) return;
           try {
@@ -1158,8 +1159,9 @@
           break;
         }
         case 'pairing-revoke': {
-          const confirmed = window.Dialog && typeof window.Dialog.confirm === 'function'
-            ? await window.Dialog.confirm('撤销授权', '确定撤销用户 ' + ds.userId + ' 在渠道 ' + ds.channelId + ' 的访问权限吗？', { danger: true, confirmText: '撤销', cancelText: '取消' })
+          const dlgApi = dialogApi();
+          const confirmed = dlgApi && typeof dlgApi.confirm === 'function'
+            ? await dlgApi.confirm('撤销授权', '确定撤销用户 ' + ds.userId + ' 在渠道 ' + ds.channelId + ' 的访问权限吗？', { danger: true, confirmText: '撤销', cancelText: '取消' })
             : false;
           if (!confirmed) return;
           try {
@@ -1307,17 +1309,34 @@
   let currentModal = null;
   let openingPromise = null;
 
+  // blora-dialog.js 使用顶层 const Dialog（只进全局词法作用域，不挂到 window 上）。
+  // 优先取 window.Dialog（兼容测试桩），否则解析全局裸标识符 Dialog。
+  function dialogApi() {
+    if (typeof window !== 'undefined' && window.Dialog) return window.Dialog;
+    try {
+      if (typeof Dialog !== 'undefined') return Dialog;
+    } catch (_) { /* ignore */ }
+    return null;
+  }
+
   async function open(arg) {
-    if (typeof window === 'undefined' || typeof window.Dialog === 'undefined') return null;
     const section = normalizeOpenArg(arg);
+    if (typeof window === 'undefined') return null;
+    const dlgApi = dialogApi();
+    if (!dlgApi || typeof dlgApi.showModal !== 'function') return null;
     if (currentModal) {
-      if (section === 'about') currentModal.renderSection('about');
+      try {
+        const btns = currentModal.element && currentModal.element.querySelectorAll
+          ? Array.from(currentModal.element.querySelectorAll('[data-action="switch-section"]')) : [];
+        const target = btns.find(b => (b.getAttribute('data-section') || '') === section);
+        if (target && target.click) target.click();
+      } catch (_) { /* ignore */ }
       return currentModal;
     }
     if (openingPromise) return openingPromise;
     openingPromise = (async () => {
       try { await window.customElements?.whenDefined?.('blora-dialog'); } catch (_) { /* ignore */ }
-      const modal = window.Dialog.showModal({
+      const modal = dlgApi.showModal({
         title: '设置',
         width: 980,
         content: '<div class="ba-settings-shell" data-settings-root>'
