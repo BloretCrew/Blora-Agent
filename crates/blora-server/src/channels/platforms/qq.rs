@@ -794,11 +794,38 @@ fn run_ws_session_blocking(
                                 if let Some(parsed) = parse_qq_message_event(&ctx.channel_id, t, &d)
                                     && shared.remember_seen(&parsed.dedup_key)
                                 {
+                                    tracing::info!(
+                                        channel_id = %ctx.channel_id,
+                                        event = t,
+                                        chat_id = %parsed.message.chat_id,
+                                        user_id = %parsed.message.user_id,
+                                        author_id = %d.pointer("/author/id").and_then(|v| v.as_str()).unwrap_or(""),
+                                        user_openid = %d.pointer("/author/user_openid").and_then(|v| v.as_str()).unwrap_or(""),
+                                        union_openid = %d.pointer("/author/union_openid").and_then(|v| v.as_str()).unwrap_or(""),
+                                        text_len = parsed.message.text.chars().count(),
+                                        "QQ 收到入站消息事件"
+                                    );
                                     shared.record_target(&parsed.message.chat_id, parsed.kind);
                                     let _ = ctx
                                         .inbound
                                         .blocking_send(ChannelEvent::Message(parsed.message));
+                                } else {
+                                    tracing::info!(
+                                        channel_id = %ctx.channel_id,
+                                        event = t,
+                                        "QQ 消息事件被解析器过滤或字段缺失"
+                                    );
                                 }
+                            }
+                            "GROUP_ADD_ROBOT" | "GROUP_DEL_ROBOT" | "GROUP_MSG_RECEIVE"
+                            | "GROUP_MSG_REJECT" | "C2C_MSG_RECEIVE" | "C2C_MSG_REJECT"
+                            | "FRIEND_ADD" | "FRIEND_DEL" => {
+                                tracing::info!(
+                                    channel_id = %ctx.channel_id,
+                                    event = t,
+                                    data = %d,
+                                    "QQ 收到群/好友关系或开关事件"
+                                );
                             }
                             _ => {}
                         }

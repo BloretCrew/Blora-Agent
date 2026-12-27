@@ -2139,6 +2139,30 @@ async fn qq_full_agent_mode_pairing_group_mention_and_approval_e2e() {
         "non-DM-authorized member must be blocked from /approve even in open group"
     );
 
+    // 4g. 未私聊授权的成员在群里发送 /new 也必须被拒绝，防止清空会话上下文
+    ws_mock.push_dispatch(16, "GROUP_AT_MESSAGE_CREATE", json!({
+        "id": "GRP_NEW_TRY", "group_openid": "G_TEAM_1", "content": " /new ",
+        "message_type": 0, "author": {"member_openid": "MEMBER_OTHER", "member_nickname": "群友"}
+    }));
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            http_state
+                .group_sends
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, b)| {
+                    b.get("msg_id").and_then(Value::as_str) == Some("GRP_NEW_TRY")
+                        && b["content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("开启新会话（/new /reset）仅限已通过私聊授权的用户")
+                })
+        })
+        .await,
+        "non-DM-authorized member must be blocked from /new in group"
+    );
+
     tokio::time::timeout(Duration::from_secs(10), mgr.stop_all())
         .await
         .expect("mgr.stop_all timed out");

@@ -281,8 +281,25 @@ async fn handle_message(
         return;
     }
     match mgr.authorize_message(&cfg, &msg, now_ms) {
-        AuthzDecision::Ignore => return,
+        AuthzDecision::Ignore => {
+            tracing::info!(
+                channel_id = %msg.channel_id,
+                group = msg.chat_type == ChatType::Group,
+                chat_id = %msg.chat_id,
+                user_id = %msg.user_id,
+                group_policy = %cfg.group_policy,
+                "渠道消息被准入规则忽略"
+            );
+            return;
+        }
         AuthzDecision::Reply(text) => {
+            tracing::info!(
+                channel_id = %msg.channel_id,
+                group = msg.chat_type == ChatType::Group,
+                chat_id = %msg.chat_id,
+                user_id = %msg.user_id,
+                "渠道消息准入返回提示回复"
+            );
             send_plain(mgr, &msg.channel_id, &msg.target(), &text).await;
             return;
         }
@@ -551,6 +568,16 @@ async fn handle_command(
             handle_tool_approval(app_state, mgr, session_key, msg, cmd, args).await;
         }
         "new" | "reset" => {
+            if !is_dm_authorized(cfg, &mgr.pairing, &msg.user_id) {
+                send_plain(
+                    mgr,
+                    &msg.channel_id,
+                    &msg.target(),
+                    "🔒 开启新会话（/new /reset）仅限已通过私聊授权的用户执行。请先私聊机器人完成配对审批。",
+                )
+                .await;
+                return;
+            }
             let old_sid = session_id_for(mgr, session_key);
             if let Some(sid) = &old_sid {
                 cancel_session_token(app_state, sid);
