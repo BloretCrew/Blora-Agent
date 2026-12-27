@@ -6,6 +6,7 @@
 use crate::channels_wizard::{
     ChannelsQuick, ChannelsRow, ChannelsScreen, ChannelsState, FormRow, PairingSection, QrKind,
     dm_policy_hint, group_policy_hint, permission_mode_hint, platform_label, qr_halfblock_rows,
+    scope_label, short_group_id,
 };
 use crate::theme::Theme;
 use ratatui::Frame;
@@ -188,15 +189,15 @@ fn quick_buttons_for(screen: ChannelsScreen) -> Vec<(&'static str, ChannelsQuick
     match screen {
         ChannelsScreen::List => vec![
             ("+ 新增渠道", ChannelsQuick::Add),
-            ("配对审批", ChannelsQuick::Pairing),
-            ("群授权", ChannelsQuick::Groups),
+            ("私聊用户", ChannelsQuick::Pairing),
+            ("群权限", ChannelsQuick::Groups),
             ("刷新", ChannelsQuick::Refresh),
         ],
         ChannelsScreen::Groups => vec![
-            ("批准选中申请", ChannelsQuick::Approve),
-            ("切换成员范围 (m)", ChannelsQuick::GroupScope),
-            ("撤销选中", ChannelsQuick::Revoke),
-            ("返回列表", ChannelsQuick::Back),
+            ("批准为所有人可用", ChannelsQuick::Approve),
+            ("批准为仅授权用户", ChannelsQuick::ApproveAll),
+            ("移除选中", ChannelsQuick::Revoke),
+            ("返回", ChannelsQuick::Back),
         ],
         ChannelsScreen::Detail => vec![("返回列表", ChannelsQuick::Back)],
         ChannelsScreen::AddPlatform
@@ -211,8 +212,8 @@ fn quick_buttons_for(screen: ChannelsScreen) -> Vec<(&'static str, ChannelsQuick
             ("返回列表", ChannelsQuick::Back),
         ],
         ChannelsScreen::Pairing => vec![
-            ("批准选中待批", ChannelsQuick::Approve),
-            ("撤销选中授权", ChannelsQuick::Revoke),
+            ("批准选中", ChannelsQuick::Approve),
+            ("撤销授权", ChannelsQuick::Revoke),
             ("刷新", ChannelsQuick::Refresh),
             ("返回列表", ChannelsQuick::Back),
         ],
@@ -229,12 +230,19 @@ fn render_quick_bar(
 ) {
     let mut x = area.x;
     let buttons = quick_buttons_for(channels.screen);
-    // Disable Approve pill visually when no pending item in that pane.
+    let groups_screen = channels.screen == ChannelsScreen::Groups;
     for (label, action) in buttons {
-        let is_approve_empty =
-            matches!(action, ChannelsQuick::Approve) && channels.pairing.pending.is_empty();
-        let is_revoke_empty =
-            matches!(action, ChannelsQuick::Revoke) && channels.pairing.approved.is_empty();
+        let is_approve_empty = matches!(action, ChannelsQuick::Approve | ChannelsQuick::ApproveAll)
+            && if groups_screen {
+                channels.groups.pending.is_empty()
+            } else {
+                channels.pairing.pending.is_empty()
+            };
+        let is_revoke_empty = if groups_screen {
+            channels.groups.pending.is_empty() && channels.groups.approved.is_empty()
+        } else {
+            matches!(action, ChannelsQuick::Revoke) && channels.pairing.approved.is_empty()
+        };
         let text = format!("[ {label} ]");
         let width = text.width() as u16;
         if x.saturating_add(width) > area.right() {
@@ -674,7 +682,7 @@ fn render_edit(
                 } else {
                     "▸ "
                 };
-                let label = format!("{icon}高级设置（访问策略与白名单）");
+                let label = format!("{icon}高级设置（白名单与兼容选项，一般不用改）");
                 Line::from(vec![
                     marker,
                     Span::styled(label, theme.fg(theme.text).add_modifier(Modifier::BOLD)),
@@ -731,14 +739,16 @@ fn render_edit(
                 ) {
                     let desc = match field.key.as_str() {
                         "group_policy" => group_policy_hint(&field.value),
-                        _ => "",
+                        _ => {
+                            if field.value == "true" {
+                                "是（开启）"
+                            } else {
+                                "否（关闭）"
+                            }
+                        }
                     };
                     (
-                        if desc.is_empty() {
-                            field.value.clone()
-                        } else {
-                            format!("{}  {}", field.value, desc)
-                        },
+                        desc.to_owned(),
                         theme.fg(theme.sage),
                         if selected {
                             "  ‹ ›".to_owned()
@@ -917,6 +927,71 @@ fn render_qr(
     );
 }
 
+fn short_user_id(uid: &str) -> String {
+    let chars: Vec<char> = uid.chars().collect();
+    if chars.len() <= 14 {
+        return uid.to_owned();
+    }
+    format!("{}…", chars[..10].iter().collect::<String>())
+}
+
+fn draw_choice_pill(
+    frame: &mut Frame<'_>,
+    x: &mut u16,
+    y: u16,
+    right: u16,
+    label: &str,
+    active: bool,
+    theme: &Theme,
+    hit_row: ChannelsRow,
+    hits: &mut HitMap,
+) {
+    let text = format!(" {} {} ", if active { "●" } else { "○" }, label);
+    let width = text.width() as u16;
+    if x.saturating_add(width) > right {
+        return;
+    }
+    let rect = Rect::new(*x, y, width, 1);
+    let style = if active {
+        theme
+            .fg(theme.on_accent)
+            .bg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        theme.fg(theme.text_dim).bg(theme.bg_select)
+    };
+    frame.render_widget(Paragraph::new(text).style(style), rect);
+    hits.settings_channel_rows.insert(0, (rect, hit_row));
+    *x = x.saturating_add(width).saturating_add(1);
+}
+
+fn draw_text_button(
+    frame: &mut Frame<'_>,
+    x: &mut u16,
+    y: u16,
+    right: u16,
+    label: &str,
+    accent: bool,
+    theme: &Theme,
+    hit_row: ChannelsRow,
+    hits: &mut HitMap,
+) {
+    let text = format!("[ {label} ]");
+    let width = text.width() as u16;
+    if x.saturating_add(width) > right {
+        return;
+    }
+    let rect = Rect::new(*x, y, width, 1);
+    let style = if accent {
+        theme.fg(theme.accent).bg(theme.bg_select)
+    } else {
+        theme.fg(theme.text_dim).bg(theme.bg_raised)
+    };
+    frame.render_widget(Paragraph::new(text).style(style), rect);
+    hits.settings_channel_rows.insert(0, (rect, hit_row));
+    *x = x.saturating_add(width).saturating_add(1);
+}
+
 fn render_groups(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -927,74 +1002,211 @@ fn render_groups(
     if area.height < 2 || area.width < 10 {
         return;
     }
-    let total = channels.groups.pending.len() + channels.groups.approved.len();
+    let pending_n = channels.groups.pending.len();
+    let approved_n = channels.groups.approved.len();
     let intro = format!(
-        " 群聊授权（按群审批 + 成员范围） · 待批 {} / 已批准 {} · 工具审批始终仅限私聊已授权用户",
-        channels.groups.pending.len(),
-        channels.groups.approved.len(),
+        "谁能在群里用机器人 · {} 个已开启 / {} 个待批准",
+        approved_n, pending_n
     );
     frame.render_widget(
-        Paragraph::new(ellipsize(&intro, usize::from(area.width))).style(theme.mute()),
+        Paragraph::new(ellipsize(&intro, usize::from(area.width)))
+            .style(theme.fg(theme.text).add_modifier(Modifier::BOLD)),
         Rect::new(area.x, area.y, area.width, 1),
     );
-
-    let list_y = area.y.saturating_add(2);
-    let list_h = area.height.saturating_sub(3).max(1);
-    if total == 0 {
+    if area.height >= 3 {
         frame.render_widget(
-            Paragraph::new(
-                "（暂无待批准或已授权群：私聊已授权用户在群里 @ 机器人即可自动提交群授权申请）",
-            )
+            Paragraph::new(ellipsize(
+                "提示：群成员报「尚未完成私聊授权」时，选「所有人可用」即可；改工具审批仍需私聊授权。",
+                usize::from(area.width),
+            ))
             .style(theme.mute()),
-            Rect::new(area.x, list_y, area.width, 1),
+            Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
         );
-        return;
     }
-    let offset = catalog_window_offset(channels.groups_cursor, usize::from(list_h), total);
-    for (pos, idx) in (offset..total).take(usize::from(list_h)).enumerate() {
-        let (text, row_hit) = if idx < channels.groups.pending.len() {
-            let g = &channels.groups.pending[idx];
-            (
-                format!(
-                    "⏳ [待批准] {} · 群 {} · 申请人 {} ({})",
+
+    let list_y = area.y.saturating_add(3);
+    let footer_reserve = if area.height >= 5 { 2u16 } else { 0 };
+    let list_h = area.height.saturating_sub(3).saturating_sub(footer_reserve);
+    if pending_n + approved_n == 0 {
+        if list_h > 0 {
+            frame.render_widget(
+                Paragraph::new(
+                    "还没有群记录。在群里 @ 机器人并说一句话，或等群成员提交申请后会出现在这里。",
+                )
+                .style(theme.mute()),
+                Rect::new(area.x, list_y, area.width, 1),
+            );
+        }
+    } else {
+        // Each group takes 2 visual rows: info line + scope toggle line.
+        let card_rows = (list_h / 2).max(1) as usize;
+        let total = pending_n + approved_n;
+        let offset = catalog_window_offset(channels.groups_cursor, card_rows, total);
+        for (pos, idx) in (offset..total).take(card_rows).enumerate() {
+            let y0 = list_y.saturating_add((pos as u16).saturating_mul(2));
+            if y0 >= area.bottom() {
+                break;
+            }
+            let selected = idx == channels.groups_cursor;
+            let bg = if selected { theme.bg_select } else { theme.bg };
+            let row_rect = Rect::new(
+                area.x,
+                y0,
+                area.width,
+                2.min(area.bottom().saturating_sub(y0)),
+            );
+            frame.render_widget(Block::default().style(Style::default().bg(bg)), row_rect);
+            let marker = if selected { "❯ " } else { "  " };
+            if idx < pending_n {
+                let g = &channels.groups.pending[idx];
+                let requester = g
+                    .requester_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| short_user_id(&g.requester_id));
+                let line1 = format!(
+                    "{marker}⏳ {} · 群 {}  · 申请人：{}",
                     g.channel_id,
-                    g.group_id,
-                    g.requester_name.as_deref().unwrap_or("-"),
-                    g.requester_id
-                ),
-                ChannelsRow::GroupPending(idx),
-            )
-        } else {
-            let g = &channels.groups.approved[idx - channels.groups.pending.len()];
-            let scope = if g.member_scope == "all" {
-                "所有人可用"
+                    short_group_id(&g.group_id),
+                    requester
+                );
+                frame.render_widget(
+                    Paragraph::new(ellipsize(&line1, usize::from(area.width)))
+                        .style(theme.fg(theme.amber).bg(bg)),
+                    Rect::new(area.x, y0, area.width, 1),
+                );
+                if y0 + 1 < area.bottom() {
+                    let mut x = area.x.saturating_add(2);
+                    draw_text_button(
+                        frame,
+                        &mut x,
+                        y0 + 1,
+                        area.right(),
+                        "批准：所有人可用",
+                        true,
+                        theme,
+                        ChannelsRow::GroupApproveWith {
+                            index: idx,
+                            scope: "all",
+                        },
+                        hits,
+                    );
+                    draw_text_button(
+                        frame,
+                        &mut x,
+                        y0 + 1,
+                        area.right(),
+                        "批准：仅私聊授权成员",
+                        false,
+                        theme,
+                        ChannelsRow::GroupApproveWith {
+                            index: idx,
+                            scope: "authorized",
+                        },
+                        hits,
+                    );
+                    draw_text_button(
+                        frame,
+                        &mut x,
+                        y0 + 1,
+                        area.right(),
+                        "忽略",
+                        false,
+                        theme,
+                        ChannelsRow::GroupRevokeBtn(idx),
+                        hits,
+                    );
+                }
+                hits.settings_channel_rows.push((
+                    Rect::new(area.x, y0, area.width, 1),
+                    ChannelsRow::GroupPending(idx),
+                ));
             } else {
-                "仅已授权成员"
-            };
-            (
-                format!("✅ [已授权·{}] {} · 群 {}", scope, g.channel_id, g.group_id),
-                ChannelsRow::GroupApproved(idx - channels.groups.pending.len()),
-            )
-        };
-        let selected = idx == channels.groups_cursor;
-        let line = format!(
-            "{}{}",
-            if selected { "❯ " } else { "  " },
-            ellipsize(&text, usize::from(area.width.saturating_sub(2)))
-        );
-        let style = if selected {
-            theme.base().bg(theme.bg_select)
-        } else {
-            theme.base()
-        };
-        let rect = Rect::new(area.x, list_y.saturating_add(pos as u16), area.width, 1);
-        frame.render_widget(Paragraph::new(line).style(style), rect);
-        hits.settings_channel_rows.push((rect, row_hit));
+                let local = idx - pending_n;
+                let g = &channels.groups.approved[local];
+                let is_all = g.member_scope == "all";
+                let line1 = format!(
+                    "{marker}✅ {} · 群 {}{}",
+                    g.channel_id,
+                    short_group_id(&g.group_id),
+                    if is_all {
+                        ""
+                    } else {
+                        "  （未私聊授权的成员会被拦下）"
+                    }
+                );
+                frame.render_widget(
+                    Paragraph::new(ellipsize(&line1, usize::from(area.width))).style(if is_all {
+                        theme.fg(theme.sage).bg(bg)
+                    } else {
+                        theme.fg(theme.text).bg(bg)
+                    }),
+                    Rect::new(area.x, y0, area.width, 1),
+                );
+                if y0 + 1 < area.bottom() {
+                    let mut x = area.x.saturating_add(2);
+                    draw_choice_pill(
+                        frame,
+                        &mut x,
+                        y0 + 1,
+                        area.right(),
+                        "所有人可用",
+                        is_all,
+                        theme,
+                        ChannelsRow::GroupScopePick {
+                            index: local,
+                            scope: "all",
+                        },
+                        hits,
+                    );
+                    draw_choice_pill(
+                        frame,
+                        &mut x,
+                        y0 + 1,
+                        area.right(),
+                        "仅私聊授权成员",
+                        !is_all,
+                        theme,
+                        ChannelsRow::GroupScopePick {
+                            index: local,
+                            scope: "authorized",
+                        },
+                        hits,
+                    );
+                    x = x.saturating_add(1);
+                    draw_text_button(
+                        frame,
+                        &mut x,
+                        y0 + 1,
+                        area.right(),
+                        "移除",
+                        false,
+                        theme,
+                        ChannelsRow::GroupRevokeBtn(idx),
+                        hits,
+                    );
+                }
+                hits.settings_channel_rows.push((
+                    Rect::new(area.x, y0, area.width, 1),
+                    ChannelsRow::GroupApproved(local),
+                ));
+            }
+        }
     }
-    if area.height >= 4 {
-        let footer_y = area.y.saturating_add(area.height.saturating_sub(1));
+
+    if footer_reserve > 0 {
+        let footer_y = area.y.saturating_add(area.height.saturating_sub(2));
         frame.render_widget(
-            Paragraph::new(ellipsize(" 说明：QQ 的「群 ID」显示为 group_openid；默认仅私聊已授权成员可用，按 m 可切为群内所有人可用。", usize::from(area.width))).style(theme.mute()),
+            Paragraph::new(ellipsize(
+                &format!(
+                    "「{}」= 群里任何人 @ 都能用；「{}」= 需先在「私聊用户」里授权。",
+                    scope_label("all"),
+                    scope_label("authorized")
+                ),
+                usize::from(area.width),
+            ))
+            .style(theme.mute()),
             Rect::new(area.x, footer_y, area.width, 1),
         );
     }
@@ -1009,24 +1221,49 @@ fn render_pairing(
     hits: &mut HitMap,
 ) {
     let theme = _theme;
-    if area.width >= 72 {
-        let left_w = (area.width.saturating_sub(2)) / 2;
-        let left = Rect::new(area.x, area.y, left_w, area.height);
+    if area.height < 2 {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(ellipsize(
+            "私聊授权用户（完成授权的成员，才能在设为「仅私聊授权成员」的群里使用）",
+            usize::from(area.width),
+        ))
+        .style(theme.mute()),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height - 1,
+    );
+    if body.width >= 76 {
+        let left_w = body.width.saturating_sub(2) / 2;
+        let left = Rect::new(body.x, body.y, left_w, body.height);
         let right = Rect::new(
-            area.x.saturating_add(left_w).saturating_add(2),
-            area.y,
-            area.width.saturating_sub(left_w).saturating_sub(2),
-            area.height,
+            body.x.saturating_add(left_w).saturating_add(2),
+            body.y,
+            body.width.saturating_sub(left_w).saturating_sub(2),
+            body.height,
         );
         draw_pairing_section(
             frame,
             left,
-            "待批准",
+            "待批准私聊请求",
             &channels
                 .pairing
                 .pending
                 .iter()
-                .map(|p| format!("{} · {}", p.channel_id, p.user_id))
+                .map(|p| {
+                    let name = p
+                        .user_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| short_user_id(&p.user_id));
+                    format!("{name}（{} · {}）", p.channel_id, short_user_id(&p.user_id))
+                })
                 .collect::<Vec<_>>(),
             channels.pairing_section == PairingSection::Pending,
             channels.pairing_cursor,
@@ -1037,12 +1274,20 @@ fn render_pairing(
         draw_pairing_section(
             frame,
             right,
-            "已授权",
+            "已授权用户",
             &channels
                 .pairing
                 .approved
                 .iter()
-                .map(|p| format!("{} · {}", p.channel_id, p.user_id))
+                .map(|p| {
+                    let name = p
+                        .user_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| short_user_id(&p.user_id));
+                    format!("{name}（{} · {}）", p.channel_id, short_user_id(&p.user_id))
+                })
                 .collect::<Vec<_>>(),
             channels.pairing_section == PairingSection::Approved,
             channels.pairing_cursor,
@@ -1051,16 +1296,24 @@ fn render_pairing(
             hits,
         );
     } else {
-        let half = area.height / 2;
+        let half = body.height / 2;
         draw_pairing_section(
             frame,
-            Rect::new(area.x, area.y, area.width, half),
-            "待批准",
+            Rect::new(body.x, body.y, body.width, half),
+            "待批准私聊请求",
             &channels
                 .pairing
                 .pending
                 .iter()
-                .map(|p| format!("{} · {}", p.channel_id, p.user_id))
+                .map(|p| {
+                    let name = p
+                        .user_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| short_user_id(&p.user_id));
+                    format!("{name}（{} · {}）", p.channel_id, short_user_id(&p.user_id))
+                })
                 .collect::<Vec<_>>(),
             channels.pairing_section == PairingSection::Pending,
             channels.pairing_cursor,
@@ -1071,17 +1324,25 @@ fn render_pairing(
         draw_pairing_section(
             frame,
             Rect::new(
-                area.x,
-                area.y.saturating_add(half),
-                area.width,
-                area.height - half,
+                body.x,
+                body.y.saturating_add(half),
+                body.width,
+                body.height - half,
             ),
-            "已授权",
+            "已授权用户",
             &channels
                 .pairing
                 .approved
                 .iter()
-                .map(|p| format!("{} · {}", p.channel_id, p.user_id))
+                .map(|p| {
+                    let name = p
+                        .user_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| short_user_id(&p.user_id));
+                    format!("{name}（{} · {}）", p.channel_id, short_user_id(&p.user_id))
+                })
                 .collect::<Vec<_>>(),
             channels.pairing_section == PairingSection::Approved,
             channels.pairing_cursor,
@@ -1109,7 +1370,7 @@ fn draw_pairing_section(
     }
     let header = format!(
         "{} {title}（{}）",
-        if focused { "▸" } else { " " },
+        if focused { "▾" } else { "▸" },
         rows.len()
     );
     let header_style = if focused {
@@ -1127,9 +1388,9 @@ fn draw_pairing_section(
     if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(if pending {
-                "（暂无待批准请求）"
+                "暂无待批准用户（成员私聊机器人即可发起配对）"
             } else {
-                "（暂无已授权用户）"
+                "暂无已授权用户"
             })
             .style(theme.mute()),
             Rect::new(rect.x, rect.y.saturating_add(1), rect.width, 1),
@@ -1169,12 +1430,10 @@ fn draw_pairing_section(
         } else {
             theme.mute().bg(theme.bg)
         };
+        let btn_space = 14usize;
+        let text_w = usize::from(rect.width).saturating_sub(2 + btn_space);
         frame.render_widget(
-            Paragraph::new(format!(
-                "{marker}{}",
-                ellipsize(text, usize::from(rect.width).saturating_sub(2))
-            ))
-            .style(style),
+            Paragraph::new(format!("{marker}{}", ellipsize(text, text_w))).style(style),
             row_rect,
         );
         if pending {
@@ -1184,6 +1443,25 @@ fn draw_pairing_section(
             hits.settings_channel_rows
                 .push((row_rect, ChannelsRow::PairingApproved(index)));
         }
+        let mut bx = row_rect
+            .x
+            .saturating_add(row_rect.width)
+            .saturating_sub(btn_space as u16);
+        draw_text_button(
+            frame,
+            &mut bx,
+            y,
+            row_rect.right(),
+            if pending { "批准" } else { "撤销" },
+            pending,
+            theme,
+            if pending {
+                ChannelsRow::PairingApproveBtn(index)
+            } else {
+                ChannelsRow::PairingRevokeBtn(index)
+            },
+            hits,
+        );
     }
 }
 
@@ -1208,21 +1486,27 @@ mod quick_bar_tests {
         ] {
             let mut channels = ChannelsState::default();
             if screen == ChannelsScreen::Pairing {
-                channels.pairing.pending.push(blora_types::channels::PendingPairingView {
-                    channel_id: "c1".into(),
-                    platform: "qq".into(),
-                    user_id: "u1".into(),
-                    user_name: None,
-                    created_at_ms: 1,
-                    expires_at_ms: 10_000,
-                });
-                channels.pairing.approved.push(blora_types::channels::ApprovedUser {
-                    channel_id: "c1".into(),
-                    platform: "qq".into(),
-                    user_id: "u2".into(),
-                    user_name: None,
-                    approved_at_ms: 1,
-                });
+                channels
+                    .pairing
+                    .pending
+                    .push(blora_types::channels::PendingPairingView {
+                        channel_id: "c1".into(),
+                        platform: "qq".into(),
+                        user_id: "u1".into(),
+                        user_name: None,
+                        created_at_ms: 1,
+                        expires_at_ms: 10_000,
+                    });
+                channels
+                    .pairing
+                    .approved
+                    .push(blora_types::channels::ApprovedUser {
+                        channel_id: "c1".into(),
+                        platform: "qq".into(),
+                        user_id: "u2".into(),
+                        user_name: None,
+                        approved_at_ms: 1,
+                    });
             }
             channels.screen = screen;
             channels.initialized = true;

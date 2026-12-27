@@ -79,6 +79,17 @@ pub(crate) enum ChannelsRow {
     PairingApproved(usize),
     GroupPending(usize),
     GroupApproved(usize),
+    GroupScopePick {
+        index: usize,
+        scope: &'static str,
+    },
+    GroupApproveWith {
+        index: usize,
+        scope: &'static str,
+    },
+    GroupRevokeBtn(usize),
+    PairingApproveBtn(usize),
+    PairingRevokeBtn(usize),
     /// Clickable quick-action button in the settings quick bar.
     Quick(ChannelsQuick),
 }
@@ -88,12 +99,12 @@ pub(crate) enum ChannelsQuick {
     Add,
     Pairing,
     Groups,
-    GroupScope,
     Refresh,
     Back,
     Save,
     QrRefresh,
     Approve,
+    ApproveAll,
     Revoke,
 }
 
@@ -199,12 +210,8 @@ pub(crate) fn dm_policy_hint(policy: &str) -> &'static str {
 
 pub(crate) fn group_policy_hint(policy: &str) -> &'static str {
     match policy {
-        "disabled" => "关闭群聊",
-        "mention" => "需 @ 机器人触发",
-        "allowlist" => "白名单群可用",
-        "open" => "开放群聊",
-        "pairing" => "配对审批",
-        _ => "",
+        "disabled" => "关闭群聊（不接收任何群消息）",
+        _ => "开启群聊（具体哪些群可用，请到「群授权」设置）",
     }
 }
 
@@ -456,7 +463,7 @@ pub(crate) fn build_form_fields(
     ));
     fields.push(FormField::new(
         "group_policy",
-        "群聊策略",
+        "群聊开关",
         cfg.group_policy.clone(),
         false,
         cfg.platform != PLATFORM_QQ,
@@ -483,7 +490,7 @@ pub(crate) fn build_form_fields(
         false,
         true,
         false,
-        "逗号分隔的群 ID（group_policy 为 allowlist 时生效）",
+        "兼容旧配置：群聊准入以「群授权」列表为准，通常无需填写",
     ));
     match cfg.platform.as_str() {
         PLATFORM_WEIXIN => {
@@ -2058,35 +2065,34 @@ fn handle_groups_key(
     match key.code {
         KeyCode::Up => scroll_channels(dialog, true),
         KeyCode::Down => scroll_channels(dialog, false),
-        KeyCode::Enter => group_approve_selected(dialog, client),
-        KeyCode::Char('m') if plain_char(key, 'm') => {
-            if let Some((cid, gid, is_pending)) = selected_group_target(dialog) {
-                if is_pending {
-                    dialog.status = "待批准群先按 Enter 批准（批准后默认「仅已授权成员可用」），再按 m 切换范围".to_owned();
-                } else {
-                    let cur_scope = dialog
-                        .groups
-                        .approved
-                        .iter()
-                        .find(|g| g.group_id == gid)
-                        .map(|g| g.member_scope.clone())
-                        .unwrap_or_else(|| "authorized".to_owned());
-                    let next = if cur_scope == "all" {
-                        "authorized"
-                    } else {
-                        "all"
-                    };
+        KeyCode::Left | KeyCode::Right => {
+            let forward = key.code == KeyCode::Right;
+            let plen = dialog.groups.pending.len();
+            if let Some(g) = dialog
+                .groups
+                .approved
+                .get(dialog.groups_cursor.saturating_sub(plen))
+                .filter(|_| dialog.groups_cursor >= plen)
+            {
+                let (cid, gid) = (g.channel_id.clone(), g.group_id.clone());
+                let next = if forward { "authorized" } else { "all" };
+                if g.member_scope != next {
                     group_set_scope(dialog, client, cid, gid, next);
                 }
-            } else {
-                dialog.status = "当前没有可切换范围的群".to_owned();
             }
         }
-        KeyCode::Char('x') if plain_char(key, 'x') => {
+        KeyCode::Enter => group_approve_selected(dialog, client, Some("all")),
+        KeyCode::Char('a') if plain_char(key, 'a') => {
+            group_approve_selected(dialog, client, Some("authorized"))
+        }
+        KeyCode::Char('m') if plain_char(key, 'm') => {
+            toggle_selected_group_scope(dialog, client);
+        }
+        KeyCode::Char('x') | KeyCode::Delete => {
             if let Some((cid, gid, _)) = selected_group_target(dialog) {
                 group_revoke_entry(dialog, client, cid, gid);
             } else {
-                dialog.status = "当前没有可撤销的群记录".to_owned();
+                dialog.status = "当前没有可移除的群记录".to_owned();
             }
         }
         KeyCode::Char('r') if plain_char(key, 'r') => {
@@ -2105,19 +2111,48 @@ fn handle_groups_key(
     ChannelsInputOutcome::Consumed
 }
 
-fn group_approve_selected(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
+fn toggle_selected_group_scope(dialog: &mut ChannelsState, client: Option<&DaemonClient>) {
     if let Some((cid, gid, is_pending)) = selected_group_target(dialog) {
-        if !is_pending {
-            dialog.status =
-                "该群已批准；按 m 切换成员范围（仅授权成员 / 所有人），按 x 撤销".to_owned();
+        if is_pending {
+            group_approve_selected(dialog, client, Some("authorized"));
             return;
         }
+        let cur_scope = dialog
+            .groups
+            .approved
+            .iter()
+            .find(|g| g.group_id == gid && g.channel_id == cid)
+            .map(|g| g.member_scope.as_str())
+            .unwrap_or("authorized");
+        let next = if cur_scope == "all" {
+            "authorized"
+        } else {
+            "all"
+        };
+        group_set_scope(dialog, client, cid, gid, next);
+    } else {
+        dialog.status = "请先选择一个群".to_owned();
+    }
+}
+
+fn group_approve_selected(
+    dialog: &mut ChannelsState,
+    client: Option<&DaemonClient>,
+    scope: Option<&str>,
+) {
+    if let Some((cid, gid, is_pending)) = selected_group_target(dialog) {
+        if !is_pending {
+            toggle_selected_group_scope(dialog, client);
+            return;
+        }
+        let scope = scope.unwrap_or("all");
         if let Some(client) = client {
-            match client.channels_group_approve(&cid, &gid, Some("authorized")) {
+            match client.channels_group_approve(&cid, &gid, Some(scope)) {
                 Ok(v) => {
                     dialog.status = format!(
-                        "已批准群 {}（默认：仅私聊已授权成员可用；按 m 可改为所有人可用）",
-                        v.group_id
+                        "已允许群 {} 使用（{}）",
+                        short_group_id(&v.group_id),
+                        scope_label(&v.member_scope)
                     );
                     dialog.error = None;
                 }
@@ -2129,7 +2164,24 @@ fn group_approve_selected(dialog: &mut ChannelsState, client: Option<&DaemonClie
             spawn_groups_refresh(dialog, Some(client));
         }
     } else {
-        dialog.status = "没有可批准的群申请（私聊已授权用户在群里 @ 机器人可自动提交）".to_owned();
+        dialog.status = "当前没有待批准的群申请".to_owned();
+    }
+}
+
+pub(crate) fn short_group_id(gid: &str) -> String {
+    let chars: Vec<char> = gid.chars().collect();
+    if chars.len() <= 16 {
+        return gid.to_owned();
+    }
+    let tail: String = chars[chars.len() - 6..].iter().collect();
+    format!("{}…{}", chars[..8].iter().collect::<String>(), tail)
+}
+
+pub(crate) fn scope_label(scope: &str) -> &'static str {
+    if scope == "all" {
+        "所有人可用"
+    } else {
+        "仅私聊已授权成员"
     }
 }
 
@@ -2144,17 +2196,13 @@ fn group_set_scope(
         match client.channels_group_scope(&cid, &gid, scope) {
             Ok(v) => {
                 dialog.status = format!(
-                    "群 {} 已切换为：{}",
-                    v.group_id,
-                    if v.member_scope == "all" {
-                        "所有人可用"
-                    } else {
-                        "仅已授权成员可用"
-                    }
+                    "已把群 {} 设为「{}」",
+                    short_group_id(&v.group_id),
+                    scope_label(&v.member_scope)
                 );
                 dialog.error = None;
             }
-            Err(e) => dialog.error = Some(format!("切换成员范围失败：{e}")),
+            Err(e) => dialog.error = Some(format!("切换群权限失败：{e}")),
         }
         spawn_groups_refresh(dialog, Some(client));
     }
@@ -2169,13 +2217,26 @@ fn group_revoke_entry(
     if let Some(client) = client {
         match client.channels_group_revoke(&cid, &gid) {
             Ok(_) => {
-                dialog.status = format!("已撤销/移除群 {} 的授权记录", gid);
+                dialog.status =
+                    format!("已移除群 {} 的授权（群内将不能使用）", short_group_id(&gid));
                 dialog.error = None;
             }
-            Err(e) => dialog.error = Some(format!("撤销失败：{e}")),
+            Err(e) => dialog.error = Some(format!("移除失败：{e}")),
         }
         spawn_groups_refresh(dialog, Some(client));
     }
+}
+
+fn do_approve_user_at(dialog: &mut ChannelsState, client: Option<&DaemonClient>, index: usize) {
+    dialog.pairing_section = PairingSection::Pending;
+    dialog.pairing_cursor = index;
+    do_approve(dialog, client);
+}
+
+fn do_revoke_user_at(dialog: &mut ChannelsState, client: Option<&DaemonClient>, index: usize) {
+    dialog.pairing_section = PairingSection::Approved;
+    dialog.pairing_cursor = index;
+    do_revoke(dialog, client);
 }
 
 fn handle_pairing_key(
@@ -2192,7 +2253,11 @@ fn handle_pairing_key(
                 PairingSection::Pending => PairingSection::Approved,
                 PairingSection::Approved => PairingSection::Pending,
             };
-            dialog.pairing_cursor = 0;
+            let len = match dialog.pairing_section {
+                PairingSection::Pending => dialog.pairing.pending.len(),
+                PairingSection::Approved => dialog.pairing.approved.len(),
+            };
+            dialog.pairing_cursor = dialog.pairing_cursor.min(len.saturating_sub(1));
             dialog.error = None;
         }
         KeyCode::Char('b') if plain_char(key, 'b') => {
@@ -2206,7 +2271,7 @@ fn handle_pairing_key(
         KeyCode::Char('x') if plain_char(key, 'x') => do_revoke(dialog, client),
         KeyCode::Char('r') if plain_char(key, 'r') => {
             spawn_pairing_refresh(dialog, client);
-            dialog.status = "正在刷新配对列表…".to_owned();
+            dialog.status = "正在刷新私聊用户列表…".to_owned();
         }
         KeyCode::Esc => return step_back(dialog),
         _ if key
@@ -2489,9 +2554,52 @@ pub(crate) fn handle_channels_pointer(
                 dialog.groups_cursor = flat;
             }
         }
+        (ChannelsRow::GroupScopePick { index, scope }, ChannelsScreen::Groups) => {
+            let flat = dialog.groups.pending.len() + index;
+            if let Some(g) = dialog.groups.approved.get(index) {
+                dialog.groups_cursor = flat;
+                let (cid, gid) = (g.channel_id.clone(), g.group_id.clone());
+                group_set_scope(dialog, client, cid, gid, scope);
+            }
+        }
+        (ChannelsRow::GroupApproveWith { index, scope }, ChannelsScreen::Groups) => {
+            if index < dialog.groups.pending.len() {
+                dialog.groups_cursor = index;
+                group_approve_selected(dialog, client, Some(scope));
+            }
+        }
+        (ChannelsRow::GroupRevokeBtn(index), ChannelsScreen::Groups) => {
+            let target = if index < dialog.groups.pending.len() {
+                dialog
+                    .groups
+                    .pending
+                    .get(index)
+                    .map(|g| (g.channel_id.clone(), g.group_id.clone()))
+            } else {
+                dialog
+                    .groups
+                    .approved
+                    .get(index - dialog.groups.pending.len())
+                    .map(|g| (g.channel_id.clone(), g.group_id.clone()))
+            };
+            if let Some((cid, gid)) = target {
+                group_revoke_entry(dialog, client, cid, gid);
+            }
+        }
+        (ChannelsRow::PairingApproveBtn(index), ChannelsScreen::Pairing) => {
+            do_approve_user_at(dialog, client, index);
+        }
+        (ChannelsRow::PairingRevokeBtn(index), ChannelsScreen::Pairing) => {
+            do_revoke_user_at(dialog, client, index);
+        }
         _ => return ChannelsInputOutcome::PassThrough,
     }
     status.clone_from(&dialog.status);
+    if dialog.error.is_some() {
+        if let Some(err) = &dialog.error {
+            *status = err.clone();
+        }
+    }
     ChannelsInputOutcome::Consumed
 }
 
@@ -2502,50 +2610,35 @@ fn run_quick_action(
     status: &mut String,
 ) -> ChannelsInputOutcome {
     if settings.channels.screen == ChannelsScreen::Groups {
+        let key = match action {
+            ChannelsQuick::Approve => Some(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ChannelsQuick::ApproveAll => {
+                Some(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+            }
+            ChannelsQuick::Revoke => Some(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            _ => None,
+        };
+        if let Some(key) = key {
+            return handle_channels_key(settings, key, client, status);
+        }
+    }
+    if settings.channels.screen == ChannelsScreen::Pairing {
+        let dialog = &mut settings.channels;
         match action {
             ChannelsQuick::Approve => {
-                return handle_channels_key(
-                    settings,
-                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                    client,
-                    status,
-                );
+                dialog.pairing_section = PairingSection::Pending;
+                dialog.pairing_cursor = dialog
+                    .pairing_cursor
+                    .min(dialog.pairing.pending.len().saturating_sub(1));
             }
             ChannelsQuick::Revoke => {
-                return handle_channels_key(
-                    settings,
-                    KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
-                    client,
-                    status,
-                );
+                dialog.pairing_section = PairingSection::Approved;
+                dialog.pairing_cursor = dialog
+                    .pairing_cursor
+                    .min(dialog.pairing.approved.len().saturating_sub(1));
             }
             _ => {}
         }
-    }
-    if action == ChannelsQuick::GroupScope {
-        return handle_channels_key(
-            settings,
-            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
-            client,
-            status,
-        );
-    }
-    match action {
-        ChannelsQuick::Approve => {
-            let dialog = &mut settings.channels;
-            dialog.pairing_section = PairingSection::Pending;
-            dialog.pairing_cursor = dialog
-                .pairing_cursor
-                .min(dialog.pairing.pending.len().saturating_sub(1));
-        }
-        ChannelsQuick::Revoke => {
-            let dialog = &mut settings.channels;
-            dialog.pairing_section = PairingSection::Approved;
-            dialog.pairing_cursor = dialog
-                .pairing_cursor
-                .min(dialog.pairing.approved.len().saturating_sub(1));
-        }
-        _ => {}
     }
     let key = match action {
         ChannelsQuick::Add => KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
@@ -2557,8 +2650,8 @@ fn run_quick_action(
         ChannelsQuick::Back => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         ChannelsQuick::Save => KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
         ChannelsQuick::Approve => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ChannelsQuick::ApproveAll => KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
         ChannelsQuick::Revoke => KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
-        ChannelsQuick::GroupScope => KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
     };
     handle_channels_key(settings, key, client, status)
 }
@@ -2580,10 +2673,10 @@ pub(crate) fn channels_hint(settings: &SettingsDialog) -> &'static str {
         ChannelsScreen::Edit => "↑↓ 字段 · ←→ 选项/展开 · Enter 编辑 · Ctrl+S 保存 · Esc 返回",
         ChannelsScreen::Qr => "r 重新获取二维码 · Esc 返回列表",
         ChannelsScreen::Pairing => {
-            "↑↓ 选择 · ←→/b 切换分区 · Enter 批准 · x 撤销 · r 刷新 · Esc 返回"
+            "点击右侧按钮批准/撤销 · ↑↓ 选择 · ←→ 切栏 · Enter 批准 · Esc 返回"
         }
         ChannelsScreen::Groups => {
-            "↑↓ 选择 · Enter 批准(默认仅授权成员) · m 切成员范围 · x 撤销 · Esc 返回"
+            "直接点击权限按钮即可切换 · ↑↓ 选择 · Enter 批准为所有人可用 · Esc 返回"
         }
     }
 }
@@ -3307,5 +3400,201 @@ mod tests {
         let hit = Hit::ChannelsSettingsRow(ChannelsRow::Quick(ChannelsQuick::Groups));
         handle_channels_pointer(&mut settings, Some(&hit), None, &mut status);
         assert_eq!(settings.channels.screen, ChannelsScreen::Groups);
+    }
+
+    #[test]
+    fn group_scope_pill_click_posts_scope_change_and_renders_pills() {
+        use crate::theme::Theme;
+        use crate::view::HitMap;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let posts = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let posts_bg = Arc::clone(&posts);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).is_err() {
+                        break;
+                    }
+                    raw.push(byte[0]);
+                }
+                let headers = String::from_utf8_lossy(&raw).to_string();
+                let len = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body_bytes = vec![0u8; len];
+                let _ = stream.read_exact(&mut body_bytes);
+                raw.extend_from_slice(&body_bytes);
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let resp = if req.starts_with("GET /health ") {
+                    serde_json::json!({
+                        "service": "blora-daemon",
+                        "protocol_version": 1,
+                        "status": "ready",
+                        "capabilities": [
+                            "channels.manage",
+                            "sessions.read",
+                            "sessions.create",
+                            "sessions.search",
+                            "sessions.previews",
+                            "events.history",
+                            "clients.lease",
+                            "runs.recovery_checklist"
+                        ]
+                    })
+                    .to_string()
+                } else if req.starts_with("GET /api/channels/groups") {
+                    serde_json::json!({"pending": [], "approved": []}).to_string()
+                } else if let Some(body) = req.split_once("\r\n\r\n").map(|(_, b)| b) {
+                    let v: serde_json::Value =
+                        serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                    if req.starts_with("POST /api/channels/groups/scope ")
+                        || req.starts_with("POST /api/channels/groups ")
+                    {
+                        posts_bg.lock().unwrap().push(v.clone());
+                    }
+                    serde_json::json!({
+                        "channelId": v.get("channelId").cloned().unwrap_or_else(|| serde_json::json!("qq-main")),
+                        "platform": "qq",
+                        "groupId": v.get("groupId").cloned().unwrap_or_else(|| serde_json::json!("G_A1")),
+                        "status": "approved",
+                        "memberScope": v.get("memberScope").cloned().unwrap_or_else(|| serde_json::json!("all")),
+                        "requesterId": "u2",
+                        "createdAtMs": 200,
+                    })
+                    .to_string()
+                } else {
+                    "{}".to_owned()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+            }
+        });
+
+        let client = crate::daemon_client::DaemonClient::connect(endpoint).unwrap();
+        let mut settings = SettingsDialog::new(crate::settings::CHANNELS_SETTINGS_PAGE);
+        settings.channels.screen = ChannelsScreen::Groups;
+        settings.channels.groups.approved = vec![blora_types::channels::GroupAuthView {
+            channel_id: "qq-main".into(),
+            platform: "qq".into(),
+            group_id: "G_A1".into(),
+            status: "approved".into(),
+            member_scope: "authorized".into(),
+            requester_id: "u2".into(),
+            requester_name: None,
+            created_at_ms: 200,
+            approved_at_ms: Some(300),
+        }];
+        settings.channels.groups.pending = vec![blora_types::channels::GroupAuthView {
+            channel_id: "qq-main".into(),
+            platform: "qq".into(),
+            group_id: "G_P1".into(),
+            status: "pending".into(),
+            member_scope: "authorized".into(),
+            requester_id: "u1".into(),
+            requester_name: Some("小明".into()),
+            created_at_ms: 100,
+            approved_at_ms: None,
+        }];
+
+        let theme = Theme::dark();
+        let mut hits = HitMap::default();
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::view::render_channels_settings(
+                    frame,
+                    Rect::new(0, 0, 100, 24),
+                    &settings.channels,
+                    None,
+                    &theme,
+                    0,
+                    &mut hits,
+                );
+            })
+            .unwrap();
+        let rendered: String = (0..28)
+            .map(|y| {
+                (0..100)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compact: String = rendered.chars().filter(|c| *c != ' ').collect();
+        assert!(compact.contains("所有人可用"), "{rendered}");
+        assert!(compact.contains("仅私聊授权成员"), "{rendered}");
+
+        // Verify clicking through HitMap resolves the scope pill (not the row underneath).
+        let pill_rect = hits
+            .settings_channel_rows
+            .iter()
+            .find(|(_, r)| matches!(r, ChannelsRow::GroupScopePick { scope: "all", .. }))
+            .map(|(rect, _)| *rect)
+            .expect("all-scope pill hit");
+        assert_eq!(
+            hits.hit(pill_rect.x + 1, pill_rect.y),
+            Some(Hit::ChannelsSettingsRow(ChannelsRow::GroupScopePick {
+                index: 0,
+                scope: "all"
+            }))
+        );
+        let mut status = String::new();
+        handle_channels_pointer(
+            &mut settings,
+            Some(&Hit::ChannelsSettingsRow(ChannelsRow::GroupScopePick {
+                index: 0,
+                scope: "all",
+            })),
+            Some(&client),
+            &mut status,
+        );
+        handle_channels_pointer(
+            &mut settings,
+            Some(&Hit::ChannelsSettingsRow(ChannelsRow::GroupApproveWith {
+                index: 0,
+                scope: "all",
+            })),
+            Some(&client),
+            &mut status,
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while posts.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(endpoint);
+        server.join().unwrap();
+
+        let posts = posts.lock().unwrap();
+        assert!(
+            posts.len() >= 2,
+            "expected scope + approve posts, got {posts:?}"
+        );
+        assert_eq!(posts[0]["groupId"], "G_A1");
+        assert_eq!(posts[0]["memberScope"], "all");
+        assert_eq!(posts[1]["groupId"], "G_P1");
+        assert_eq!(posts[1]["memberScope"], "all");
     }
 }
